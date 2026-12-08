@@ -53,7 +53,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
-from ...inputs.video import VideoSamplingSpec, prepare_video_inputs, uniform_video_frame_indices
+from ...inputs.video import VideoFrameSampler, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..modules.linear import Linear
@@ -287,6 +287,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     # image, when present) can be split across chunks safely.
     mm_bidirectional_blocks = False
 
+    # The checkpoint's HF sampler, also for Gemma 4 Unified.
+    video_frame_sampler = VideoFrameSampler()
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities
@@ -419,34 +422,6 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         normalized = _normalize_audio_inputs([audio], target_sr=target_sr)
         n_samples = len(normalized[0])
         return self.get_num_multimodal_tokens(audio_lengths=[n_samples])["num_audio_tokens"][0]
-
-    @staticmethod
-    def select_video_frames(
-        video_processor: Any,
-        spec: VideoSamplingSpec,
-        total_num_frames: int,
-        source_fps: float | None,
-        frame_budget: int,
-    ) -> list[int]:
-        from transformers.video_utils import VideoMetadata
-
-        if not spec.enabled(video_processor):
-            return uniform_video_frame_indices(total_num_frames, frame_budget)
-        num_frames = spec.num_frames
-        target_fps = spec.fps
-        if num_frames is None and target_fps is None:
-            num_frames = video_processor.num_frames
-            target_fps = video_processor.fps
-        if num_frames is None and target_fps is not None:
-            if source_fps is None:
-                raise ValueError(
-                    "Gemma4 video FPS sampling requires source fps or duration in video_metadata"
-                )
-            num_frames = max(1, int(total_num_frames / source_fps * target_fps))
-        count = min(num_frames or frame_budget, frame_budget)
-        source = VideoMetadata(total_num_frames=total_num_frames, fps=source_fps)
-        # The half-open uniform sampler can produce an extra floating-point endpoint.
-        return video_processor.sample_frames(source, num_frames=count)[:count].tolist()
 
     def get_num_tokens_per_video(self, *, video, num_frames: int | None = None, **kwargs) -> int:
         # Gemma4 uses different token geometry for images and video frames, so the base class's
@@ -810,7 +785,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 videos,
                 inputs.get("mm_processor_kwargs") or {},
                 self._video_processor,
-                self.select_video_frames,
+                self.video_frame_sampler,
             )
             video_frame_counts = [len(frames) for frames in decoded]
             norm_videos = []

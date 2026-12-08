@@ -385,7 +385,9 @@ def test_chat_video_url_binds_selector_with_null_video_options() -> None:
 
     processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
     processor._processor = Mock(
-        video_processor=SimpleNamespace(fps=2.0, max_duration=0, max_frames=2048)
+        video_processor=SimpleNamespace(
+            do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048
+        )
     )
     tracker = MultimodalDataTracker(
         "glm5_next", processor=processor, mm_processor_kwargs={"videos_kwargs": None}
@@ -393,7 +395,7 @@ def test_chat_video_url_binds_selector_with_null_video_options() -> None:
     part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
     parse_chat_message_content_part(part, tracker)["data"].close()
     selector = tracker.video_media_io_kwargs["video"]["select_video_frames"]
-    assert selector.func is Glm5NextInputProcessor.select_video_frames
+    assert selector(20, 10.0, 10) == [0, 5, 10, 15]
 
 
 @pytest.mark.cpu_only
@@ -424,11 +426,15 @@ def test_selector_follows_checkpoint_disabled_sampling() -> None:
 @pytest.mark.parametrize(
     "options,expected_indices",
     [
+        # The checkpoint samples at 1 FPS, as it does for an encoded file.
+        ({}, [0, 10]),
         ({"fps": 2}, [0, 5, 10, 15]),
+        # A count target turns sampling on, and the checkpoint rate places the frames.
+        ({"num_frames": 4}, [0, 10]),
         ({"fps": 2, "do_sample_frames": False}, list(range(20))),
         ({"fps": 2, "do_sample_frames": None}, list(range(20))),
     ],
-    ids=["fps-target", "explicit-false", "explicit-null"],
+    ids=["checkpoint-rule", "fps-target", "count-target", "explicit-false", "explicit-null"],
 )
 def test_full_predecoded_video_sampling(options: dict, expected_indices: list[int]) -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
@@ -439,7 +445,9 @@ def test_full_predecoded_video_sampling(options: dict, expected_indices: list[in
     processor._processor = Mock(
         image_token="<|image|>",
         video_token="<|video|>",
-        video_processor=SimpleNamespace(fps=1.0, max_duration=0, max_frames=2048),
+        video_processor=SimpleNamespace(
+            do_sample_frames=True, fps=1.0, max_duration=0, max_frames=2048
+        ),
         return_value={"input_ids": torch.tensor([[1, 2]])},
     )
     frames = [torch.full((3, 1, 1), i, dtype=torch.uint8) for i in range(20)]
@@ -490,12 +498,14 @@ def glm_processor():
 @pytest.mark.cpu_only
 def test_video_selection_uses_source_clock() -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.inputs.video import VideoSamplingSpec, prepare_video_inputs
+    from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource
 
-    def select(component, options: dict, total: int, fps: float, budget: int) -> list[int]:
-        spec = VideoSamplingSpec.from_kwargs(options)
-        return Glm5NextInputProcessor.select_video_frames(component, spec, total, fps, budget)
+    sampler = Glm5NextInputProcessor.video_frame_sampler
+
+    def select(component, options: dict, total: int, fps: float, cap: int) -> list[int]:
+        # An encoded file's duration is its frame count over its FPS.
+        source = VideoSource(total, fps, total / fps)
+        return sampler.select(component, VideoSamplingSpec.from_kwargs(options), source, cap)
 
     # HF samples at 2 FPS and repeats the final source frame to complete an odd pair.
     component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
@@ -518,17 +528,17 @@ def test_video_selection_uses_source_clock() -> None:
         2_000_000_000,
         3_000_000_000,
     ]
-    # GLM samples by FPS within the media I/O cap, even with a processor num_frames option.
+    # GLM samples by rate within the cap. A num_frames target only turns sampling on.
     assert select(component, {"num_frames": 2}, 120, 10.0, 2) == [0, 119]
     # A target above the source frame rate keeps the whole clip, as the native sampler does.
     assert select(component, {"fps": 6}, 14, 5.0, 14) == list(range(14))
     # max_frames caps the target before that comparison.
     assert select(component, {"fps": 40, "max_frames": 48}, 57, 30.0, 57) == list(range(40))
-    # Without an explicit duration, HF infers a whole-second span from the last timestamp.
-    clip = VideoData([torch.zeros(3, 1, 1)] * 44, {"fps": 10.0})
-    select_frames = Glm5NextInputProcessor.select_video_frames
-    _, options = prepare_video_inputs([clip], {"do_sample_frames": True}, component, select_frames)
-    assert options["video_metadata"][0]["frames_indices"] == [0, 4, 8, 13, 17, 22, 26, 31, 35, 40]
+    # Without a duration, HF infers a whole-second span from the last timestamp. A complete
+    # clip has one, its frame count over its FPS, as an encoded file does.
+    no_duration = VideoSource(44, 10.0)
+    indices = sampler.select(component, VideoSamplingSpec(), no_duration, 44)
+    assert indices == [0, 4, 8, 13, 17, 22, 26, 31, 35, 40]
 
 
 @pytest.mark.cpu_only

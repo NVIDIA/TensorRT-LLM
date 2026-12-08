@@ -16,12 +16,11 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from PIL import Image
-from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel, Qwen3VLVideoProcessor
+from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
 from transformers.activations import ACT2FN as HF_ACT2FN
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLVisionPatchEmbed as HFQwen3VLVisionPatchEmbed,
 )
-from transformers.video_utils import VideoMetadata
 
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
@@ -31,7 +30,6 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     vision_normalization_from_processor,
 )
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.video import VideoSamplingSpec, uniform_video_frame_indices
 
 from ..._utils import async_tensor_h2d
 from ...inputs import (
@@ -214,35 +212,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     than a ``tokens_per_second``-scaled stretch.
     """
 
-    @staticmethod
-    def select_video_frames(
-        video_processor: Qwen3VLVideoProcessor,
-        spec: VideoSamplingSpec,
-        total_num_frames: int,
-        source_fps: float | None,
-        frame_budget: int,
-    ) -> list[int]:
-        """Use the checkpoint's sampler within the media I/O budget."""
-        if not spec.enabled(video_processor):
-            return uniform_video_frame_indices(total_num_frames, frame_budget)
-        component = copy.copy(video_processor)
-        min_frames = spec.min_frames
-        max_frames = spec.max_frames
-        component.max_frames = min(
-            component.max_frames if max_frames is None else max_frames, frame_budget
-        )
-        component.min_frames = min(
-            component.min_frames if min_frames is None else min_frames, component.max_frames
-        )
-        count = spec.num_frames
-        target_fps = spec.fps
-        if count is None and target_fps is None:
-            count = component.num_frames
-        if count is not None:
-            count = min(count, frame_budget)
-        source = VideoMetadata(total_num_frames=total_num_frames, fps=source_fps)
-        return component.sample_frames(metadata=source, num_frames=count, fps=target_fps).tolist()
-
     def __init__(
         self,
         model_path: str,
@@ -260,10 +229,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         )
         # Qwen3-VL keeps ``torch_dtype`` only on ``text_config`` under transformers 5.x.
         self._dtype = self.config.text_config.dtype
-        media_options = self.get_preferred_media_io_kwargs().get("video", {})
-        if media_options.get("num_frames") == media_options.get("fps") == -1:
-            video_processor: Qwen3VLVideoProcessor = getattr(self.processor, "video_processor")
-            video_processor.do_sample_frames = False
 
     @classmethod
     def _build_temporal_block(

@@ -24,7 +24,6 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
                     List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
                     Union)
@@ -62,8 +61,8 @@ from .multimodal_data import (MEDIA_MODALITIES, _to_host,
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
-from .video import (VideoSamplingSpec, video_metadata_records,
-                    video_processor_options)
+from .video import (VideoFrameSampler, VideoSamplingSpec, bind_video_frame_plan,
+                    video_metadata_records, video_processor_options)
 
 if TYPE_CHECKING:
     from ..llmapi.llm_args import PromptTokenCacheConfig
@@ -213,11 +212,10 @@ class BaseMultimodalInputProcessor(ABC):
     processes the multimodal inputs.
     """
 
-    # Given the checkpoint's video component, request options, source count,
-    # FPS and frame budget, return ordered source indices (repeats allowed).
-    # None selects the media loader's uniform schedule.
-    select_video_frames: ClassVar[Optional[Callable[
-        [Any, VideoSamplingSpec, int, float, int], list[int]]]] = None
+    # The model's video frame rule. The loader runs it before decoding a file,
+    # and prepare_video_inputs runs it on a complete decoded clip. None keeps
+    # the loader's uniform schedule and the delivered frames.
+    video_frame_sampler: ClassVar[Optional[VideoFrameSampler]] = None
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -1300,20 +1298,19 @@ class InputProcessorRegistry:
         input_processor: object,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ) -> Optional["VideoFrameSelector"]:
-        """Bind the registered input processor's rule to this checkpoint and request."""
+        """Bind the processor's frame plan to this checkpoint and request.
+
+        None keeps the loader's uniform schedule.
+        """
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return None
-        hook = type(input_processor).select_video_frames
-        if hook is None:
+        sampler = type(input_processor).video_frame_sampler
+        if sampler is None:
             return None
         component = getattr(input_processor.processor, "video_processor", None)
-        if component is None:
-            return None
-        spec = VideoSamplingSpec.from_kwargs(mm_processor_kwargs)
-        if spec.do_sample_frames is False:
-            return None
-        # Encoded media use the clock and frame count probed from the container.
-        return partial(hook, component, replace(spec, video_metadata=None))
+        return bind_video_frame_plan(
+            component, sampler,
+            VideoSamplingSpec.from_kwargs(mm_processor_kwargs))
 
     def processor_classes(
         self,

@@ -15,6 +15,7 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
+from ...inputs.video import VideoFrameSampler
 from ..model_config import ModelConfig
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .checkpoints.hf.cosmos3_weight_mapper import Cosmos3HfWeightMapper
@@ -57,6 +58,9 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 
 
 class Cosmos3InputProcessor(Qwen3VLInputProcessorBase):
+    # Keep the frames of an already sampled clip unless the request asks for sampling.
+    video_frame_sampler = VideoFrameSampler(default_enabled=False)
+
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
         # Cosmos3 benchmark requests contain already-sampled videos. Preserve their
         # frames instead of applying the shared ten-frame loader default again.

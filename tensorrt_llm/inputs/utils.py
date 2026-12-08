@@ -2052,7 +2052,7 @@ def default_multimodal_input_loader(
                 config)
             if (processor_cls is not None
                     and issubclass(processor_cls, BaseMultimodalInputProcessor)
-                    and processor_cls.select_video_frames is not None):
+                    and processor_cls.video_frame_sampler is not None):
                 with hf_remote_code_lock():
                     input_processor = processor_cls(
                         model_dir,

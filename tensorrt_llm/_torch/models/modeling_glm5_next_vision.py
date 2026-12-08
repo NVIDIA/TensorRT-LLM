@@ -63,7 +63,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
-from ...inputs.video import VideoSamplingSpec, prepare_video_inputs, uniform_video_frame_indices
+from ...inputs.video import VideoFrameSampler, VideoSamplingSpec, VideoSource, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -775,6 +775,60 @@ class _Glm5NextProcessorWithVideo(Protocol):
     video_processor: "BaseVideoProcessor"
 
 
+class Glm5NextFrameSampler(VideoFrameSampler):
+    """GLM5-Next's HF frame rule, at a cost that scales with the selected frames.
+
+    The HF rule makes a timestamp for every source frame. This port finds the same frames
+    with a bisect over the source clock, as the container header sets the source count.
+    The rule samples by rate: a ``num_frames`` target turns sampling on, and the rate still
+    places the frames.
+    """
+
+    def select(
+        self, video_processor: Any, spec: VideoSamplingSpec, source: VideoSource, cap: int
+    ) -> list[int]:
+        total_num_frames, source_fps = source.total_num_frames, source.fps
+        if source_fps is None:
+            if source.available is not None:
+                # A rate needs the source clock. A clip without one keeps its frames.
+                return list(source.available)
+            raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
+        duration = source.duration or round((total_num_frames - 1) / source_fps) + 1
+        target_fps = spec.fps or video_processor.fps
+        max_duration = video_processor.max_duration
+        sample_duration = min(duration, max_duration) if max_duration > 0 else duration
+        max_frames = spec.max_frames or video_processor.max_frames
+        count = int(min(cap, max_frames, sample_duration * target_fps))
+        if count < 1:
+            return [0]
+        # HF spreads a target above the source frame count over the whole clip.
+        whole_clip = total_num_frames < int(min(sample_duration * target_fps, max_frames))
+
+        # Find the first source frame at each target time. HF stops at the last whole
+        # second, then redistributes excess candidates uniformly across the source.
+        source_frames = range(total_num_frames)
+        frame_period = 1 / source_fps
+        sample_period = 1 / target_fps
+        end_second = int(duration)
+        target_time = 0.0
+        index = 0
+        indices = []
+        while index < total_num_frames:
+            indices.append(index)
+            target_time += sample_period
+            if len(indices) > count or target_time >= end_second:
+                break
+            index = bisect_left(
+                source_frames, target_time, lo=index + 1, key=lambda i: i * frame_period
+            )
+        if whole_clip or len(indices) != count:
+            end = total_num_frames - 1 if whole_clip or len(indices) > count else indices[-1]
+            indices = list(dict.fromkeys(np.linspace(0, end, count, dtype=int).tolist()))
+        if len(indices) % 2 and len(indices) < cap:
+            indices.append(indices[-1])
+        return indices
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
@@ -782,6 +836,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     """
 
     supports_tokenization_cache = True
+    video_frame_sampler = Glm5NextFrameSampler()
 
     def __init__(
         self,
@@ -872,57 +927,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     @property
     def spatial_merge_unit(self) -> int:
         return self._merge_size**2
-
-    @staticmethod
-    def select_video_frames(
-        video_processor: Any,
-        spec: VideoSamplingSpec,
-        total_num_frames: int,
-        source_fps: float | None,
-        frame_budget: int,
-    ) -> list[int]:
-        if not spec.enabled(video_processor):
-            return uniform_video_frame_indices(total_num_frames, frame_budget)
-        if source_fps is None:
-            raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
-        source = spec.video_metadata
-        if source is None:
-            duration = total_num_frames / source_fps
-        else:
-            duration = source.get("duration") or round((total_num_frames - 1) / source_fps) + 1
-        target_fps = spec.fps or video_processor.fps
-        max_duration = video_processor.max_duration
-        sample_duration = min(duration, max_duration) if max_duration > 0 else duration
-        max_frames = spec.max_frames or video_processor.max_frames
-        count = int(min(frame_budget, max_frames, sample_duration * target_fps))
-        if count < 1:
-            return [0]
-        # HF spreads a target above the source frame count over the whole clip.
-        whole_clip = total_num_frames < min(int(sample_duration * target_fps), max_frames)
-
-        # Find the first source frame at each target time. HF stops at the last whole
-        # second, then redistributes excess candidates uniformly across the source.
-        source_frames = range(total_num_frames)
-        frame_period = 1 / source_fps
-        sample_period = 1 / target_fps
-        end_second = int(duration)
-        target_time = 0.0
-        index = 0
-        indices = []
-        while index < total_num_frames:
-            indices.append(index)
-            target_time += sample_period
-            if len(indices) > count or target_time >= end_second:
-                break
-            index = bisect_left(
-                source_frames, target_time, lo=index + 1, key=lambda i: i * frame_period
-            )
-        if whole_clip or len(indices) != count:
-            end = total_num_frames - 1 if whole_clip or len(indices) > count else indices[-1]
-            indices = list(dict.fromkeys(np.linspace(0, end, count, dtype=int).tolist()))
-        if len(indices) % 2 and len(indices) < frame_budget:
-            indices.append(indices[-1])
-        return indices
 
     def get_num_tokens_per_video(
         self,
@@ -1044,7 +1048,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             # milliseconds on long prompts.
             return self._tokenizer(text_prompt).input_ids, None
 
-        video_options = VideoSamplingSpec.from_kwargs(mm_processor_kwargs if video_datas else {})
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
         # Caller-supplied float tensors are already scaled to [0, 1].
@@ -1054,17 +1057,11 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         mm_processor_kwargs["images_kwargs"] = images_kwargs
         mm_processor_kwargs["videos_kwargs"] = videos_kwargs
         if video_datas:
-            if (
-                video_options.do_sample_frames is None
-                and video_options.fps is None
-                and video_options.num_frames is None
-            ):
-                videos_kwargs["do_sample_frames"] = False
             videos, mm_processor_kwargs = prepare_video_inputs(
                 video_datas,
                 mm_processor_kwargs,
                 cast(_Glm5NextProcessorWithVideo, self.processor).video_processor,
-                self.select_video_frames,
+                self.video_frame_sampler,
             )
             if "do_rescale" not in mm_processor_kwargs:
                 mm_processor_kwargs["videos_kwargs"].setdefault(

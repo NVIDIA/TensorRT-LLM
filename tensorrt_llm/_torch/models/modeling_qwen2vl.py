@@ -22,8 +22,6 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VisionPatchEmbed, Qwen2_5_VisionTransformerPretrainedModel)
 from transformers.models.qwen2_vl.modeling_qwen2_vl import \
     Qwen2VisionTransformerPretrainedModel
-from transformers.models.qwen2_vl.video_processing_qwen2_vl import \
-    Qwen2VLVideoProcessor
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.interface import \
@@ -39,8 +37,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
-from tensorrt_llm.inputs.video import (VideoSamplingSpec, prepare_video_inputs,
-                                       uniform_video_frame_indices)
+from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -354,42 +351,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
     supports_tokenization_cache = True
 
-    @staticmethod
-    def select_video_frames(video_processor: Qwen2VLVideoProcessor,
-                            spec: VideoSamplingSpec, total_num_frames: int,
-                            source_fps: float | None,
-                            frame_budget: int) -> list[int]:
-        """Choose source frames on the temporal patch grid."""
-        if not spec.enabled(video_processor):
-            return uniform_video_frame_indices(total_num_frames, frame_budget)
-        patch = video_processor.temporal_patch_size
-        count = spec.num_frames
-        target_fps = spec.fps
-        if count is None and target_fps is None:
-            count = video_processor.num_frames
-        if count is not None:
-            if target_fps is not None:
-                raise ValueError("num_frames and fps are mutually exclusive")
-            count = round(count / patch) * patch
-        else:
-            if source_fps is None:
-                raise ValueError(
-                    "Qwen2 video FPS sampling requires a source FPS or duration"
-                )
-            if target_fps is None:
-                target_fps = video_processor.fps or 2
-            count = total_num_frames / source_fps * target_fps
-            min_frames = spec.min_frames
-            max_frames = spec.max_frames
-            if min_frames is None:
-                min_frames = video_processor.min_frames
-            if max_frames is None:
-                max_frames = video_processor.max_frames
-            count = min(max(count, min_frames), max_frames)
-        count = max(1, math.floor(min(count, frame_budget) / patch) * patch)
-        # Floating point arange can emit an extra endpoint at total_num_frames.
-        return torch.arange(0, total_num_frames,
-                            total_num_frames / count).int()[:count].tolist()
+    # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
+    # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
+    video_frame_sampler = VideoFrameSampler()
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1484,7 +1448,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if videos and getattr(processor, "video_processor", None) is not None:
             frames, kwargs = prepare_video_inputs(video_data, kwargs,
                                                   processor.video_processor,
-                                                  self.select_video_frames)
+                                                  self.video_frame_sampler)
             patch = processor.video_processor.temporal_patch_size
             if kwargs.get("videos_kwargs",
                           {}).get("temporal_patch_size",

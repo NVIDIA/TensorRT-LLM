@@ -56,7 +56,6 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
-from tensorrt_llm.inputs.video import VideoSamplingSpec
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
@@ -1562,6 +1561,15 @@ def _make_qwen_media_processor(model):
     return processor
 
 
+def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
+    """The frames that the loader decodes from an encoded file."""
+    from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource, plan_video_frames
+
+    spec = VideoSamplingSpec.from_kwargs(options)
+    sampler = processor.video_frame_sampler
+    return plan_video_frames(component, sampler, spec, VideoSource(total, fps), cap)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 def test_qwen_select_frames_on_source_timeline(model: str) -> None:
@@ -1573,8 +1581,7 @@ def test_qwen_select_frames_on_source_timeline(model: str) -> None:
     for total, budget, count in [(210, 17, 14), (240, 10, 10)]:
         source = VideoMetadata(total_num_frames=total, fps=30)
         expected = component.sample_frames(metadata=source, num_frames=count).tolist()
-        spec = VideoSamplingSpec.from_kwargs({"fps": 2})
-        indices = processor.select_video_frames(component, spec, total, 30, budget)
+        indices = _select_qwen_frames(processor, component, {"fps": 2}, total, 30, budget)
         assert indices == expected
 
 
@@ -1584,10 +1591,12 @@ def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
     component = processor.processor.video_processor
     assert not component.do_sample_frames
     uniform = np.linspace(0, 59, 10, dtype=int).tolist()
-    spec = VideoSamplingSpec()
-    assert processor.select_video_frames(component, spec, 60, 30, 10) == uniform
+    assert _select_qwen_frames(processor, component, {}, 60, 30, 10) == uniform
+    # Without a target, the HF rule keeps every frame. The cap then spreads them uniformly.
     component.do_sample_frames = True
-    assert processor.select_video_frames(component, spec, 60, 30, 10) == [0, 15, 30, 45]
+    assert _select_qwen_frames(processor, component, {}, 60, 30, 10) == list(range(0, 60, 6))
+    # The rule rounds a count to temporal patches, within an odd cap.
+    assert _select_qwen_frames(processor, component, {}, 7, 30, 7) == [0, 1, 2, 3, 4, 5]
 
 
 @pytest.mark.cpu_only
@@ -1595,10 +1604,10 @@ def test_qwen3_video_selection_respects_disabled_sampling() -> None:
     processor = _make_qwen_media_processor("qwen3")
     component = processor.processor.video_processor
     uniform = np.linspace(0, 59, 10, dtype=int).tolist()
-    spec = VideoSamplingSpec(do_sample_frames=False, num_frames=4)
-    assert processor.select_video_frames(component, spec, 60, 30, 10) == uniform
+    options = {"do_sample_frames": False, "num_frames": 4}
+    assert _select_qwen_frames(processor, component, options, 60, 30, 10) == uniform
     component.do_sample_frames = False
-    assert processor.select_video_frames(component, VideoSamplingSpec(), 60, 30, 10) == uniform
+    assert _select_qwen_frames(processor, component, {}, 60, 30, 10) == uniform
 
 
 @pytest.mark.cpu_only
@@ -1614,9 +1623,8 @@ def test_cosmos3_prepares_all_video_frames_by_default(processor_cls) -> None:
         processor = processor_cls("unused", base.config, base.processor.tokenizer)
 
     clip = VideoData(np.zeros((12, 32, 32, 3), dtype=np.uint8), {"fps": 30})
-    selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor)
-    assert selector is not None
-    assert selector(12, 30, 12) == list(range(12))
+    # The loader keeps its uniform schedule, and a decoded clip keeps its frames.
+    assert INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor) is None
     _, frames, _ = processor._prepare_video_inputs(None, [clip], {})
     assert frames is not None and len(frames[0]) == 12
     _, frames, _ = processor._prepare_video_inputs(None, [clip], {"num_frames": 4})
@@ -1636,8 +1644,7 @@ def test_qwen3_video_selection_uses_request_frame_limits() -> None:
         ({"fps": 1, "min_frames": 6}, 3, 3),
     ]:
         expected = component.sample_frames(metadata=source, num_frames=count).tolist()
-        spec = VideoSamplingSpec.from_kwargs(options)
-        assert processor.select_video_frames(component, spec, 60, 30, budget) == expected
+        assert _select_qwen_frames(processor, component, options, 60, 30, budget) == expected
 
 
 @pytest.mark.cpu_only
