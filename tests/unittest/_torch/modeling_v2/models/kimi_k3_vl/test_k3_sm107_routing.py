@@ -12,6 +12,7 @@ DSpark with 7 draft tokens and at most 4 requests per step.
 
 from __future__ import annotations
 
+import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ import yaml
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl import routing
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
@@ -80,6 +82,8 @@ _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
+        mla_use_output_gate=True,
+        attn_res_block_size=12,
         linear_attn_config={"full_attn_layers": [i + 1 for i in _MLA_LAYERS]},
         **dict(zip(routing._SM107_SHAPE_FIELDS, routing._SM107_SHAPE)),
     )
@@ -547,7 +551,7 @@ def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
             _model_config(_helix16_moetp16()),
             _ull_args(env_overrides=_ull_env(TRTLLM_FP4_MLA_CUTEDSL_FUSED_V_TRANSPOSE="1")),
         )
-    # F2: non-CUTEDSL drafter backend or non-MLA / markov_rank=0 drafter checkpoint.
+    # F2: non-CUTEDSL drafter backend or non-MLA / incompatible Markov drafter checkpoint.
     with pytest.raises(NoTarget, match="attention_backend='VANILLA'"):
         _route_name(
             _model_config(_helix16_moetp16()),
@@ -555,34 +559,70 @@ def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
                 speculative_config=SimpleNamespace(max_draft_len=7, attention_backend="VANILLA")
             ),
         )
+    with pytest.raises(NoTarget, match="markov_rank=8"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(speculative_config=SimpleNamespace(max_draft_len=7, markov_rank=8)),
+        )
     bad_gqa = tmp_path / "gqa_drafter"
     bad_gqa.mkdir()
     (bad_gqa / "config.json").write_text('{"model_type": "dspark"}', encoding="utf-8")
-    with pytest.raises(NoTarget, match="kv_lora_rank"):
+    with pytest.raises(NoTarget, match="kv_lora_rank and qk_rope_head_dim"):
         _route_name(
             _model_config(_helix16_moetp16()),
             _ull_args(
                 speculative_config=SimpleNamespace(max_draft_len=7, speculative_model=str(bad_gqa))
             ),
         )
-    no_markov = tmp_path / "no_markov_drafter"
-    no_markov.mkdir()
-    (no_markov / "config.json").write_text(
-        '{"kv_lora_rank": 512, "dspark_config": {"markov_rank": 0}}', encoding="utf-8"
+    missing_rope = tmp_path / "missing_rope_drafter"
+    missing_rope.mkdir()
+    (missing_rope / "config.json").write_text(
+        '{"kv_lora_rank": 512, "dspark_config": {"markov_rank": 64}}', encoding="utf-8"
     )
-    with pytest.raises(NoTarget, match="markov_rank=0"):
+    with pytest.raises(NoTarget, match="qk_rope_head_dim"):
         _route_name(
             _model_config(_helix16_moetp16()),
             _ull_args(
                 speculative_config=SimpleNamespace(
-                    max_draft_len=7, speculative_model=str(no_markov)
+                    max_draft_len=7, speculative_model=str(missing_rope)
                 )
             ),
         )
+    for bad_name, bad_dspark, match in (
+        ("no_markov", {"markov_rank": 0}, "markov_rank=0"),
+        ("rank8", {"markov_rank": 8}, "markov_rank=8"),
+        ("rank320", {"markov_rank": 320}, "markov_rank=320"),
+        (
+            "ws_head",
+            {"markov_rank": 64, "markov_head_type": " vanilla "},
+            "markov_head_type=' vanilla '",
+        ),
+        (
+            "gated_head",
+            {"markov_rank": 64, "markov_head_type": "gated"},
+            "markov_head_type='gated'",
+        ),
+    ):
+        d_dir = tmp_path / bad_name
+        d_dir.mkdir()
+        (d_dir / "config.json").write_text(
+            json.dumps({"kv_lora_rank": 512, "qk_rope_head_dim": 64, "dspark_config": bad_dspark}),
+            encoding="utf-8",
+        )
+        with pytest.raises(NoTarget, match=match):
+            _route_name(
+                _model_config(_helix16_moetp16()),
+                _ull_args(
+                    speculative_config=SimpleNamespace(
+                        max_draft_len=7, speculative_model=str(d_dir)
+                    )
+                ),
+            )
     good_drafter = tmp_path / "good_drafter"
     good_drafter.mkdir()
     (good_drafter / "config.json").write_text(
-        '{"kv_lora_rank": 512, "dspark_config": {"markov_rank": 64}}', encoding="utf-8"
+        '{"kv_lora_rank": 512, "qk_rope_head_dim": 64, "dspark_config": {"markov_rank": 64}}',
+        encoding="utf-8",
     )
     assert _route_name(
         _model_config(_helix16_moetp16()),
@@ -592,30 +632,131 @@ def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
             )
         ),
     ).endswith("__helix16_moetp16ep1")
-    # F3: Ray orchestrator is unsupported by ULL repurposed collectives.
+    # F3: Ray orchestrator and prefill CUDA graphs are unsupported on generation-only ULL.
     with pytest.raises(NoTarget, match="orchestrator_type='ray'"):
         _route_name(_model_config(_helix16_moetp16()), _ull_args(orchestrator_type="ray"))
-    # F5: TLLM_OVERRIDE_LAYER_NUM truncates past the fixed 93-layer K3 schedule.
-    with pytest.raises(NoTarget, match="TLLM_OVERRIDE_LAYER_NUM='91'"):
-        _route_name(
-            _model_config(_helix16_moetp16()),
-            _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM="91")),
-        )
+    for bad_pcg in ("breakable", "piecewise"):
+        with pytest.raises(NoTarget, match="prefill_cuda_graph_backend"):
+            _route_name(
+                _model_config(_helix16_moetp16()),
+                _ull_args(prefill_cuda_graph_backend=bad_pcg),
+            )
     assert _route_name(
         _model_config(_helix16_moetp16()),
-        _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM="93")),
+        _ull_args(prefill_cuda_graph_backend="disabled"),
     ).endswith("__helix16_moetp16ep1")
-    # F6: disabled MLA output gate or BF16 layer-0 KDA projections.
-    mc_nogate = _model_config(_helix16_moetp16())
-    mc_nogate.pretrained_config.text_config.mla_use_output_gate = False
-    with pytest.raises(NoTarget, match="mla_use_output_gate"):
-        _route_name(mc_nogate, _ull_args())
+    # F5: TLLM_OVERRIDE_LAYER_NUM must parse as int (0 or 93) matching model_loader.
+    for bad_override in ("91", "", "   ", "invalid"):
+        with pytest.raises(NoTarget, match="TLLM_OVERRIDE_LAYER_NUM"):
+            _route_name(
+                _model_config(_helix16_moetp16()),
+                _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM=bad_override)),
+            )
+    for ok_override in ("0", "93", "+93", "093"):
+        assert _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM=ok_override)),
+        ).endswith("__helix16_moetp16ep1")
+    # F6 / attn_res_block_size: MLA output gate, block size 12, and FP8 o_proj checks.
+    for bad_gate in (False, None):
+        mc_nogate = _model_config(_helix16_moetp16())
+        mc_nogate.pretrained_config.text_config.mla_use_output_gate = bad_gate
+        with pytest.raises(NoTarget, match="mla_use_output_gate"):
+            _route_name(mc_nogate, _ull_args())
+    for bad_block in (16, None):
+        mc_bad_res = _model_config(_helix16_moetp16())
+        mc_bad_res.pretrained_config.text_config.attn_res_block_size = bad_block
+        with pytest.raises(NoTarget, match="attn_res_block_size"):
+            _route_name(mc_bad_res, _ull_args())
+
+    # Official ModelOpt Kimi-K3-NVFP4 metadata: raw FP8_PB_WO alias in quantized_layers
+    # alongside canonicalized FP8_BLOCK_SCALES in quant_config_dict must select ULL.
+    raw_fp8_layers = {
+        "language_model.model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+        **{
+            f"language_model.model.layers.0.self_attn.{proj}": {"quant_algo": "FP8_PB_WO"}
+            for proj in ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj")
+        },
+        **{
+            f"language_model.model.layers.{idx}.self_attn.o_proj": {"quant_algo": "FP8_PB_WO"}
+            for idx in _MLA_LAYERS
+        },
+    }
+    norm_fp8_layers = {
+        k: SimpleNamespace(
+            quant_algo=(
+                QuantAlgo.NVFP4 if v["quant_algo"] == "NVFP4" else QuantAlgo.FP8_BLOCK_SCALES
+            ),
+            group_size=v.get("group_size", 128),
+        )
+        for k, v in raw_fp8_layers.items()
+    }
+    mc_official_raw = _model_config(_helix16_moetp16())
+    mc_official_raw.pretrained_config.quantization_config = {"quantized_layers": raw_fp8_layers}
+    assert _route_name(mc_official_raw, _ull_args()).endswith("__helix16_moetp16ep1")
+
+    mc_official_both = _model_config(_helix16_moetp16())
+    mc_official_both.pretrained_config.quantization_config = {"quantized_layers": raw_fp8_layers}
+    mc_official_both.quant_config = SimpleNamespace(
+        quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=None
+    )
+    mc_official_both.quant_config_dict = dict(norm_fp8_layers)
+    assert _route_name(mc_official_both, _ull_args()).endswith("__helix16_moetp16ep1")
+
+    # Layer-0 Q/K/V/G in BF16 (absent from quantized_layers) is supported by k3_ull_chain.
+    mc_bf16_kda_inproj = _model_config(_helix16_moetp16())
+    mc_bf16_kda_inproj.pretrained_config.quantization_config = {
+        "quantized_layers": {
+            k: v
+            for k, v in raw_fp8_layers.items()
+            if not k.startswith("language_model.model.layers.0.self_attn.") or k.endswith(".o_proj")
+        }
+    }
+    assert _route_name(mc_bf16_kda_inproj, _ull_args()).endswith("__helix16_moetp16ep1")
+
+    # BF16 layer-0 o_proj or MLA o_proj must be declined (both resolved and raw configs).
     mc_bf16_kda = _model_config(_helix16_moetp16())
     mc_bf16_kda.quant_config_dict = {
-        "language_model.model.layers.0.self_attn.o_proj": SimpleNamespace(quant_algo=None)
+        **norm_fp8_layers,
+        "language_model.model.layers.0.self_attn.o_proj": SimpleNamespace(quant_algo=None),
     }
-    with pytest.raises(NoTarget, match="layer-0 KDA projections"):
+    with pytest.raises(NoTarget, match="layer 0 o_proj"):
         _route_name(mc_bf16_kda, _ull_args())
+
+    mc_bf16_mla = _model_config(_helix16_moetp16())
+    mc_bf16_mla.quant_config = SimpleNamespace(
+        quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=None
+    )
+    mc_bf16_mla.quant_config_dict = {
+        k: v
+        for k, v in norm_fp8_layers.items()
+        if k != "language_model.model.layers.3.self_attn.o_proj"
+    }
+    with pytest.raises(NoTarget, match="layer 3 o_proj"):
+        _route_name(mc_bf16_mla, _ull_args())
+
+    mc_excluded_mla = _model_config(_helix16_moetp16())
+    mc_excluded_mla.quant_config = SimpleNamespace(
+        quant_algo=QuantAlgo.MIXED_PRECISION,
+        kv_cache_quant_algo=None,
+        is_module_excluded_from_quantization=lambda name: name.endswith(
+            "layers.3.self_attn.o_proj"
+        ),
+    )
+    mc_excluded_mla.quant_config_dict = dict(norm_fp8_layers)
+    with pytest.raises(NoTarget, match="layer 3 o_proj is excluded"):
+        _route_name(mc_excluded_mla, _ull_args())
+
+    mc_raw_missing_mla = _model_config(_helix16_moetp16())
+    mc_raw_missing_mla.pretrained_config.quantization_config = {
+        "quantized_layers": {
+            k: v
+            for k, v in raw_fp8_layers.items()
+            if k != "language_model.model.layers.3.self_attn.o_proj"
+        }
+    }
+    with pytest.raises(NoTarget, match="layer 3 o_proj"):
+        _route_name(mc_raw_missing_mla, _ull_args())
 
 
 def test_ull_declines_disabled_shared_draft_kv(monkeypatch):

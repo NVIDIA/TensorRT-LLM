@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 from tensorrt_llm._torch import kimi_k3_cache_policy as _kimi_k3_cache_policy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.modelopt_config import canonicalize_quant_algo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 from . import drafter_config as _drafter_config
@@ -368,6 +369,19 @@ def _worker_env(llm_args: TorchLlmArgs, name: str) -> Optional[str]:
     return os.environ.get(name)
 
 
+def _mla_layer_ids(pretrained_config: Any) -> Optional[set[int]]:
+    text = getattr(pretrained_config, "text_config", None) or pretrained_config
+    linear_attn = getattr(text, "linear_attn_config", None)
+    if linear_attn is None:
+        return None
+    num_layers = int(text.num_hidden_layers)
+    return {
+        int(layer_number) - 1
+        for layer_number in linear_attn.get("full_attn_layers", ())
+        if 0 < int(layer_number) <= num_layers
+    }
+
+
 def _check_ull_fp8_kv_layers(
     pretrained_config: Any, llm_args: TorchLlmArgs, mapping: Mapping
 ) -> None:
@@ -375,18 +389,9 @@ def _check_ull_fp8_kv_layers(
     raw = _worker_env(llm_args, _FP8_KV_LAYERS_ENV)
     if raw is None:
         raw = _worker_env(llm_args, _DEPRECATED_BF16_KV_LAYERS_ENV)
-    text = getattr(pretrained_config, "text_config", None) or pretrained_config
-    linear_attn = getattr(text, "linear_attn_config", None)
-    mla_layers = None
-    if linear_attn is not None:
-        num_layers = int(text.num_hidden_layers)
-        mla_layers = {
-            int(layer_number) - 1
-            for layer_number in linear_attn.get("full_attn_layers", ())
-            if 0 < int(layer_number) <= num_layers
-        }
+    mla_layers = _mla_layer_ids(pretrained_config)
     if raw is None:
-        if linear_attn is not None and _kimi_k3_cache_policy.is_kimi_k3(pretrained_config):
+        if mla_layers is not None and _kimi_k3_cache_policy.is_kimi_k3(pretrained_config):
             resolved = _kimi_k3_cache_policy.get_kimi_k3_fp8_kv_layer_ids(
                 pretrained_config, nvfp4_enabled=True, mapping=mapping
             )
@@ -422,51 +427,136 @@ def _check_ull_fp8_kv_layers(
         )
 
 
-_ULL_KDA_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj")
+_ULL_MLA_LAYERS = (*range(3, 91, 4), 91, 92)
+_ULL_ATTN_RES_BLOCK_SIZE = 12
 
 
-def _check_ull_kda_fp8_projections(model_config: ModelConfig) -> None:
-    """Decline checkpoints whose layer-0 KDA projections are not FP8 block-scaled."""
+def _is_fp8_block_scales(algo: Any) -> bool:
+    if algo == QuantAlgo.FP8_BLOCK_SCALES:
+        return True
+    if isinstance(algo, str):
+        return canonicalize_quant_algo(algo) == QuantAlgo.FP8_BLOCK_SCALES
+    return False
+
+
+def _check_ull_fp8_o_projections(model_config: ModelConfig) -> None:
+    """Decline checkpoints whose layer-0 KDA or MLA ``o_proj`` is not 128x128 FP8 block-scaled."""
+    mla_layers = _mla_layer_ids(model_config.pretrained_config)
+    required_layers = (0, *(sorted(mla_layers) if mla_layers is not None else _ULL_MLA_LAYERS))
+
+    default_qc = getattr(model_config, "quant_config", None)
+    is_excluded = getattr(default_qc, "is_module_excluded_from_quantization", None)
+    if callable(is_excluded):
+        for layer_idx in required_layers:
+            candidates = (
+                f"language_model.model.layers.{layer_idx}.self_attn.o_proj",
+                f"model.layers.{layer_idx}.self_attn.o_proj",
+                f"layers.{layer_idx}.self_attn.o_proj",
+            )
+            if any(is_excluded(name) for name in candidates):
+                raise NoTarget(
+                    "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 and MLA "
+                    f"o_proj, but layer {layer_idx} o_proj is excluded from quantization"
+                )
+
     quant_dict = getattr(model_config, "quant_config_dict", None)
     if isinstance(quant_dict, dict) and quant_dict:
-        default_qc = getattr(model_config, "quant_config", None)
-        for proj in _ULL_KDA_PROJECTIONS:
+        default_algo = getattr(default_qc, "quant_algo", None)
+        is_mixed = default_algo == QuantAlgo.MIXED_PRECISION
+        has_attn_entries = any(".self_attn." in k for k in quant_dict)
+        missing_layers = []
+        for layer_idx in required_layers:
             candidates = (
-                f"language_model.model.layers.0.self_attn.{proj}",
-                f"model.layers.0.self_attn.{proj}",
-                f"layers.0.self_attn.{proj}",
-                proj,
+                f"language_model.model.layers.{layer_idx}.self_attn.o_proj",
+                f"model.layers.{layer_idx}.self_attn.o_proj",
+                f"layers.{layer_idx}.self_attn.o_proj",
             )
-            matched = next((quant_dict[k] for k in candidates if k in quant_dict), default_qc)
-            algo = getattr(matched, "quant_algo", None)
-            if algo != QuantAlgo.FP8_BLOCK_SCALES:
-                raise NoTarget(
-                    "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 KDA "
-                    f"projections, got {proj} quant_algo={algo!r}"
-                )
+            matches = [quant_dict[k] for k in candidates if k in quant_dict]
+            if matches:
+                for matched in matches:
+                    algo = getattr(matched, "quant_algo", None)
+                    group_size = getattr(matched, "group_size", None)
+                    if not _is_fp8_block_scales(algo) or group_size not in (None, 128):
+                        raise NoTarget(
+                            "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
+                            f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
+                            f"quant_algo={algo!r} group_size={group_size!r}"
+                        )
+            else:
+                missing_layers.append(layer_idx)
+        if missing_layers and (
+            is_mixed or (has_attn_entries and not _is_fp8_block_scales(default_algo))
+        ):
+            raise NoTarget(
+                "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 and MLA o_proj, "
+                f"but layer {missing_layers[0]} o_proj is absent from quant_config_dict"
+            )
+        return
+
     quant = getattr(model_config.pretrained_config, "quantization_config", None) or {}
     qlayers = quant.get("quantized_layers") or {}
     if isinstance(qlayers, dict) and qlayers:
         has_attn_entries = any(".self_attn." in k for k in qlayers)
-        for proj in _ULL_KDA_PROJECTIONS:
-            entry = qlayers.get(f"language_model.model.layers.0.self_attn.{proj}") or qlayers.get(
-                f"model.layers.0.self_attn.{proj}"
+        missing_layers = []
+        for layer_idx in required_layers:
+            candidates = (
+                f"language_model.model.layers.{layer_idx}.self_attn.o_proj",
+                f"model.layers.{layer_idx}.self_attn.o_proj",
+                f"layers.{layer_idx}.self_attn.o_proj",
             )
-            if entry is not None:
-                if entry.get("quant_algo") != "FP8_BLOCK_SCALES":
-                    raise NoTarget(
-                        "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 KDA "
-                        f"projections, got {proj} quant_algo={entry.get('quant_algo')!r}"
-                    )
-            elif has_attn_entries:
-                raise NoTarget(
-                    "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 KDA "
-                    f"projections, but layer 0 {proj} is absent from quantized_layers"
-                )
+            entries = [qlayers[k] for k in candidates if k in qlayers]
+            if entries:
+                for entry in entries:
+                    algo = entry.get("quant_algo") if isinstance(entry, dict) else None
+                    group_size = entry.get("group_size") if isinstance(entry, dict) else None
+                    if not _is_fp8_block_scales(algo) or group_size not in (None, 128):
+                        raise NoTarget(
+                            "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
+                            f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
+                            f"quant_algo={algo!r} group_size={group_size!r}"
+                        )
+            else:
+                missing_layers.append(layer_idx)
+        if missing_layers and has_attn_entries:
+            raise NoTarget(
+                "the sm107 Kimi K3 ULL target requires FP8 block-scaled layer-0 and MLA o_proj, "
+                f"but layer {missing_layers[0]} o_proj is absent from quantized_layers"
+            )
+
+
+def _check_ull_markov_head(markov_rank: Any, markov_head_type: Any) -> None:
+    try:
+        rank_int = int(markov_rank) if markov_rank is not None else 0
+    except (TypeError, ValueError) as exc:
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target requires a DSpark Markov head "
+            f"(markov_rank={markov_rank!r})"
+        ) from exc
+    if rank_int <= 0 or rank_int > 256 or rank_int % 16 != 0:
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target requires a DSpark Markov head with "
+            f"markov_rank in 16..256 divisible by 16, got markov_rank={markov_rank!r}"
+        )
+    head_type = str(markov_head_type).lower() if markov_head_type is not None else None
+    if head_type not in (None, "", "vanilla"):
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target supports only vanilla DSpark Markov head, got "
+            f"markov_head_type={head_type!r}"
+        )
 
 
 def _check_ull_drafter_checkpoint(spec: Any) -> None:
-    """When the standalone drafter checkpoint is readable locally, verify MLA + Markov head."""
+    """Validate DSpark drafter overrides and, when readable locally, its MLA + Markov config."""
+    spec_rank = getattr(spec, "markov_rank", None)
+    spec_head = getattr(spec, "markov_head_type", None)
+    if spec_rank is not None:
+        _check_ull_markov_head(spec_rank, spec_head)
+    elif spec_head is not None and str(spec_head).lower() not in ("", "vanilla"):
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target supports only vanilla DSpark Markov head, got "
+            f"markov_head_type={str(spec_head).lower()!r}"
+        )
+
     spec_model = getattr(spec, "speculative_model", None)
     if not isinstance(spec_model, (str, os.PathLike)):
         return
@@ -479,42 +569,36 @@ def _check_ull_drafter_checkpoint(spec: Any) -> None:
         return
     if not isinstance(cfg_data, dict):
         return
-    if not cfg_data.get("kv_lora_rank"):
+    if not (cfg_data.get("kv_lora_rank") and cfg_data.get("qk_rope_head_dim")):
         raise NoTarget(
-            "the sm107 Kimi K3 ULL target requires an MLA DSpark drafter (kv_lora_rank missing)"
+            "the sm107 Kimi K3 ULL target requires an MLA DSpark drafter "
+            "(kv_lora_rank and qk_rope_head_dim required)"
         )
     dspark_cfg = cfg_data.get("dspark_config") or {}
     dflash_cfg = cfg_data.get("dflash_config") or {}
-    markov_rank = None
-    for candidate in (
-        dspark_cfg.get("markov_rank") if isinstance(dspark_cfg, dict) else None,
-        dflash_cfg.get("markov_rank") if isinstance(dflash_cfg, dict) else None,
-        cfg_data.get("dspark_markov_rank"),
-        cfg_data.get("markov_rank"),
-    ):
-        if candidate is not None:
-            markov_rank = candidate
-            break
-    if not markov_rank or int(markov_rank) <= 0:
-        raise NoTarget(
-            "the sm107 Kimi K3 ULL target requires a DSpark Markov head "
-            f"(markov_rank={markov_rank!r})"
-        )
-    markov_head_type = None
-    for candidate in (
-        dspark_cfg.get("markov_head_type") if isinstance(dspark_cfg, dict) else None,
-        dflash_cfg.get("markov_head_type") if isinstance(dflash_cfg, dict) else None,
-        cfg_data.get("dspark_markov_head_type"),
-        cfg_data.get("markov_head_type"),
-    ):
-        if candidate is not None:
-            markov_head_type = str(candidate).strip().lower()
-            break
-    if markov_head_type not in (None, "", "vanilla"):
-        raise NoTarget(
-            "the sm107 Kimi K3 ULL target supports only vanilla DSpark Markov head, got "
-            f"markov_head_type={markov_head_type!r}"
-        )
+    markov_rank = spec_rank
+    if markov_rank is None:
+        for candidate in (
+            dspark_cfg.get("markov_rank") if isinstance(dspark_cfg, dict) else None,
+            dflash_cfg.get("markov_rank") if isinstance(dflash_cfg, dict) else None,
+            cfg_data.get("dspark_markov_rank"),
+            cfg_data.get("markov_rank"),
+        ):
+            if candidate is not None:
+                markov_rank = candidate
+                break
+    markov_head_type = spec_head
+    if markov_head_type is None:
+        for candidate in (
+            dspark_cfg.get("markov_head_type") if isinstance(dspark_cfg, dict) else None,
+            dflash_cfg.get("markov_head_type") if isinstance(dflash_cfg, dict) else None,
+            cfg_data.get("dspark_markov_head_type"),
+            cfg_data.get("markov_head_type"),
+        ):
+            if candidate is not None:
+                markov_head_type = candidate
+                break
+    _check_ull_markov_head(markov_rank, markov_head_type)
 
 
 def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping: Mapping) -> None:
@@ -540,12 +624,26 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
             "the sm107 Kimi K3 ULL target requires the MPI orchestrator "
             "(orchestrator_type='ray' is unsupported)"
         )
-    layer_override = (_worker_env(llm_args, "TLLM_OVERRIDE_LAYER_NUM") or "").strip()
-    if layer_override and layer_override not in ("0", str(_SM107_SHAPE[0])):
+    prefill_cg = getattr(llm_args, "prefill_cuda_graph_backend", None)
+    if prefill_cg is not None and str(prefill_cg).lower() != "disabled":
         raise NoTarget(
-            f"the sm107 Kimi K3 ULL target requires {_SM107_SHAPE[0]} layers, "
-            f"got TLLM_OVERRIDE_LAYER_NUM={layer_override!r}"
+            "the sm107 Kimi K3 ULL target is generation-only and does not support "
+            f"prefill_cuda_graph_backend={prefill_cg!r}"
         )
+    layer_override_raw = _worker_env(llm_args, "TLLM_OVERRIDE_LAYER_NUM")
+    if layer_override_raw is not None:
+        try:
+            layer_override = int(layer_override_raw)
+        except ValueError as exc:
+            raise NoTarget(
+                f"the sm107 Kimi K3 ULL target requires {_SM107_SHAPE[0]} layers, "
+                f"got invalid TLLM_OVERRIDE_LAYER_NUM={layer_override_raw!r}"
+            ) from exc
+        if layer_override > 0 and layer_override != _SM107_SHAPE[0]:
+            raise NoTarget(
+                f"the sm107 Kimi K3 ULL target requires {_SM107_SHAPE[0]} layers, "
+                f"got TLLM_OVERRIDE_LAYER_NUM={layer_override_raw!r}"
+            )
     fused_v = (
         (_worker_env(llm_args, "TRTLLM_FP4_MLA_CUTEDSL_FUSED_V_TRANSPOSE") or "").strip().lower()
     )
@@ -574,9 +672,18 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
         text_cfg is not None and hasattr(text_cfg, "llama_4_scaling")
     ):
         raise NoTarget("the sm107 Kimi K3 ULL target does not support llama_4_scaling")
-    if text_cfg is not None and getattr(text_cfg, "mla_use_output_gate", True) is False:
+    if text_cfg is not None and not getattr(text_cfg, "mla_use_output_gate", True):
         raise NoTarget("the sm107 Kimi K3 ULL target requires mla_use_output_gate=True")
-    _check_ull_kda_fp8_projections(model_config)
+    if (
+        text_cfg is not None
+        and getattr(text_cfg, "attn_res_block_size", _ULL_ATTN_RES_BLOCK_SIZE)
+        != _ULL_ATTN_RES_BLOCK_SIZE
+    ):
+        raise NoTarget(
+            f"the sm107 Kimi K3 ULL target requires attn_res_block_size={_ULL_ATTN_RES_BLOCK_SIZE}, "
+            f"got {getattr(text_cfg, 'attn_res_block_size', None)!r}"
+        )
+    _check_ull_fp8_o_projections(model_config)
     if getattr(llm_args, "disable_overlap_scheduler", False):
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires the overlap scheduler "

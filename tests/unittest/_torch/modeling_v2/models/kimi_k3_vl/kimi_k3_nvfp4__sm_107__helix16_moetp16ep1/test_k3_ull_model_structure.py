@@ -288,7 +288,7 @@ def test_every_feature_field_is_read():
         node.attr
         for p in _readers()
         for node in ast.walk(ast.parse(p.read_text()))
-        if isinstance(node, ast.Attribute)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
     }
     unread = [f.name for f in dataclasses.fields(features.K3Features) if f.name not in attrs]
     assert unread == []

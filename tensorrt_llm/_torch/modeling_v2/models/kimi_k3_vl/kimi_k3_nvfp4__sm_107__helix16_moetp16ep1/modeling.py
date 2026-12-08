@@ -2977,7 +2977,7 @@ class K3MLAAttention(nn.Module):
         self.fp4_kv = False
         self.fp8_cached_kv_context = False
         self._weights_transformed = False
-        # features.ull4_mla_plan_early: event of the step metadata the model pre-launched.
+        # Event of the FP4 MLA step metadata pre-launched on the model's plan stream.
         self.step_metadata_ready: Optional[torch.cuda.Event] = None
         # Side-gate forward: fork / join of the zero-KV mask and the gate on the side stream.
         self._gate_events = tuple(torch.cuda.Event() for _ in range(4))
@@ -3520,11 +3520,10 @@ class K3MLAAttention(nn.Module):
             self.mlain_released = None
 
     def prelaunch_step_metadata(self, attn_metadata: AttentionMetadata) -> bool:
-        """``features.ull4_mla_plan_early``: launch, on the current stream, the step metadata the
-        first FP4 MLA generation kernel would write (generation lengths fused with the packed
-        split plan of this layer's query heads, then the device page table). Returns whether
-        anything was launched; the caller sets :attr:`step_metadata_ready` to an event recorded
-        after it."""
+        """Launch, on the current stream, the step metadata the first FP4 MLA generation kernel
+        would write (generation lengths fused with the packed split plan of this layer's query
+        heads, then the device page table). Returns whether anything was launched; the caller sets
+        :attr:`step_metadata_ready` to an event recorded after it."""
         if not fp4_mla_decode.applies(self.mqa) or attn_metadata.num_contexts != 0:
             return False
         use_helix = (
@@ -3551,7 +3550,7 @@ class K3MLAAttention(nn.Module):
             raise TypeError(f"Kimi K3 MLA takes BF16 rows, got {type(hidden_states).__name__}")
         ready = self.step_metadata_ready
         if ready is not None:
-            # features.ull4_mla_plan_early: the step metadata written on the model's side stream.
+            # Join the FP4 MLA step metadata written on the model's side stream.
             self.step_metadata_ready = None
             torch.cuda.current_stream().wait_event(ready)
         try:

@@ -5,11 +5,11 @@
 This is the host side of the FP4 MLA generation decode for the reference deployment:
 the CuTe DSL backend on SM107 with K3's packed decode kernel module
 (``kernels/fp4_mla_mufu16``, served ``set_fp4_mla_cutedsl_kernel_module``), the packed per-request
-query layout, 8 task slots per request (``TRTLLM_FP4_MLA_SPLIT_KV=8``), the wave plan (no makespan
-plan) and the page plan. The task plan and the split reduction are ``kernels/fp4_mla_packed_reduce``
-(the served file); the KV cache layout, the length / page-table kernels and the workspaces are the
-FP4 MLA backend's (``metadata.fp4_mla_state``), whose helpers this module calls where #21996 kept
-them byte-identical.
+query layout, ``max_splits_per_seq`` task slots per request (default 128 on SM107,
+``packed_plan_geometry``), and the page plan. The task plan and the split reduction are
+``kernels/fp4_mla_packed_reduce`` (the served file); the KV cache layout, the length / page-table
+kernels and the workspaces are the FP4 MLA backend's (``metadata.fp4_mla_state``), whose helpers
+this module calls where #21996 kept them byte-identical.
 
 Per step, the first call that needs it (``prelaunch_generation_metadata`` on the model's plan stream,
 else the step's first FP4 MLA cache update) writes the generation lengths fused with the plan, then
@@ -474,12 +474,11 @@ def materialize_page_table(
 def prelaunch_generation_metadata(
     metadata: Any, *, num_heads: int, use_helix: bool, device: torch.device
 ) -> bool:
-    """``features.ull4_mla_plan_early``: launch on the current stream what the first FP4 MLA
-    generation layer of a step launches for the step's metadata: the generation lengths fused
-    with this module's plan of ``num_heads`` query heads, then the device page table. Later calls
-    of the step find them current and launch nothing. Returns whether it launched (a
-    generation-only step with the device page table); the caller orders the step's first FP4 MLA
-    kernel after this stream."""
+    """Launch on the current stream what the first FP4 MLA generation layer of a step launches
+    for the step's metadata: the generation lengths fused with this module's plan of ``num_heads``
+    query heads, then the device page table. Later calls of the step find them current and launch
+    nothing. Returns whether it launched (a generation-only step with the device page table); the
+    caller orders the step's first FP4 MLA kernel after this stream."""
     state = getattr(metadata, "fp4_mla_state", None)
     if state is None or not state.device_page_table:
         return False
