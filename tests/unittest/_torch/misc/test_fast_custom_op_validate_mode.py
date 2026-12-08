@@ -11,9 +11,12 @@ from pathlib import Path
 import pytest
 import torch
 
+from tensorrt_llm._utils import get_sm_version
+
 _UNITTEST_ROOT = Path(__file__).resolve().parents[2]
 
-# Short tests that between them call each ported op family.
+# Short tests that between them call each ported op family. Several need SM 10.0 kernels
+# (trtllm-gen MoE), so the set runs only there.
 _OP_TESTS = (
     "_torch/attention/test_mla_locality_domain.py",
     "_torch/compilation/test_add_norm.py",
@@ -32,7 +35,9 @@ _OP_TESTS = (
 )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 100, reason="needs an SM 10.0 GPU"
+)
 def test_op_tests_pass_with_validated_custom_ops() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rfE", *_OP_TESTS],
