@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import transformers
+from blake3 import blake3
 from einops import rearrange as einops_rearrange
 from PIL import Image
 
@@ -35,6 +36,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemPartition,
     MultimodalParams,
 )
+from tensorrt_llm.inputs.multimodal_data import serialize_item
 
 from ...inputs import (
     AudioData,
@@ -1416,6 +1418,11 @@ class NemotronHMultimodalInputProcessor(
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def get_cache_fingerprint(self) -> bytes:
+        # EVS drops video tokens, which changes the encoder output and the token count.
+        settings = serialize_item(("video_pruning_rate", self.video_pruning_rate))
+        return blake3(super().get_cache_fingerprint() + settings).digest()
 
     def get_vocab_size(self):
         return self.config.llm_config.vocab_size

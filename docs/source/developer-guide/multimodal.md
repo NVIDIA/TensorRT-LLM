@@ -121,11 +121,19 @@ runs alone.
 configuration and fixed preprocessing settings on first use. The same files
 give the same fingerprint at any path, except that a remote-code processor's
 module name includes its checkpoint directory, so such checkpoints match only
-under the same directory name. Override it when additional processor settings
-affect the encoded output. Use
-`get_cache_geometry_keys(modality)` to select output geometry fields that
-contain one entry per item. The default reads `image_sizes`, the modality's
-`*_grid_thw`, and `video_size`.
+under the same directory name. A processor with a fixed setting outside these
+files that changes the encoder output or the item layout overrides it and adds
+the setting to the digest, as Nemotron-H does for `video_pruning_rate`.
+
+`get_cache_item_settings(modality, items, processed, mm_processor_kwargs)`
+returns one mapping per image or video item with the preprocessing results
+that the item, the fingerprint and the request kwargs do not determine, such
+as a size or a scale chosen from the other items of the request. It is not
+called for audio. The default returns each item's processed geometry from
+`image_sizes`, the modality's `*_grid_thw`, and `video_size`. Qwen-VL adds the
+resolved `do_rescale`, and Qwen3-VL and Gemma 4 add whether the device
+normalized the pixels. Item digests read processor settings only through these
+two hooks and `mm_processor_kwargs`.
 
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available

@@ -22,7 +22,7 @@ is native TRT-LLM (``modeling_gemma4_audio.py``). Both replace the previous
 
 import dataclasses
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
@@ -661,6 +661,19 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def get_cache_item_settings(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        processed: Mapping[str, Any],
+        mm_processor_kwargs: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        settings = super().get_cache_item_settings(modality, items, processed, mm_processor_kwargs)
+        for entry in settings:
+            # A request can fall back to host normalization.
+            entry["device_normalize"] = "vision_normalization" in processed
+        return settings
 
     def _get_vision_normalization(self, images, processor) -> VisionNormalization | None:
         """Describe exact device normalization for RGB uint8 processor inputs."""
