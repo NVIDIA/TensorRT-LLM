@@ -535,10 +535,11 @@ deployment runs EPLB (`maybe_create_moe_load_balancer`,
 loading (`_torch/pyexecutor/model_loader.py`), a balancer iteration around
 every forward with statistics and updates off in warmup (`model_engine.py`,
 `MoeLoadBalancerIterContext`), and shutdown. The resolver builds a target for
-an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
+an EPLB deployment only if its innermost step target(s) declare the mode
+with `@MoeLoadBalancer.supported(when=...)`.
 
 **Target must honour.**
-- Implement the modes it lists in `EPLB_MODES`, through
+- Implement the modes its step targets declare, through
   `catalog/moe/eplb.py`: `eplb_slots` for each routed layer's slots,
   one `EplbLayers` whose `register` takes each routed layer at construction
   in run order (a one-model draft layer with `repeat_count=max_draft_len`),
@@ -572,7 +573,7 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
     `release()` after its last expert kernel. A draft layer goes back when
     the outer scope ends, also when the worker drafts nothing.
 
-**Grep.** `EPLB_MODES`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
+**Grep.** `MoeLoadBalancer.supported`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
 `EplbLayers`, `forward_scope`, `eplb_call`, `eplb_route`, `share_experts`, `bind_slots`,
 `moe_load_balancer_mode`, `maybe_create_moe_load_balancer`,
 `MoeLoadBalancerConfig`, `initial_global_assignments`, `num_slots`,

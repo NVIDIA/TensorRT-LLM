@@ -173,7 +173,7 @@ def route(
         )
 
     # Under EPLB the target loads its experts by slot and routes ids to slots. Which EPLB
-    # modes it implements is the resolver's check (`EPLB_MODES`); where it was measured
+    # modes it implements is the resolver's check (`MoeLoadBalancer`); where it was measured
     # is this one.
     eplb = moe_eplb_mode(model_config)
     if eplb is not None and layout not in _EPLB_LAYOUTS:

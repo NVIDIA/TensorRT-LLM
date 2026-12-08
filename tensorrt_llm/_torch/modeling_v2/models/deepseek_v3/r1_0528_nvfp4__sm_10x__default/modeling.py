@@ -55,6 +55,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -972,6 +973,15 @@ def _routed_block(core: DeepseekV3DefaultModelingV2) -> RoutedBlock:
     return _routed_attention_dp if core.dp_size > 1 else _routed_on_every_token
 
 
+def _static_or_online_eplb(feature: MoeLoadBalancer) -> bool:
+    """Static and online EPLB: the core registers its MoE layers with the engine's load
+    balancer, loads its experts by slot and routes expert ids to slots; under online EPLB it
+    also hands the balancer host copies of its experts, binds its slot weights and hands every
+    layer back once per forward (`catalog/moe/eplb.py`)."""
+    return feature.mode in ("static", "online")
+
+
+@MoeLoadBalancer.supported(when=_static_or_online_eplb)
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows beside them."""
 
@@ -1537,6 +1547,7 @@ class PrefillTarget:
         return _mtp_tail(self, M, attn_out, residual, dp_rows)
 
 
+@MoeLoadBalancer.supported(when=_static_or_online_eplb)
 class DecodeTarget:
     """The specialization: routed to only when there are no context rows.
 
@@ -2019,11 +2030,8 @@ class DraftModel:
 class ModelingV2DeepseekR10528Nvfp4Sm10xDefault(
     DecoderModelForCausalLM[DeepseekV3DefaultModelingV2, PretrainedConfig]
 ):
-    #: The core registers its MoE layers with the engine's load balancer, loads its experts
-    #: by slot and routes expert ids to slots; under online EPLB it also hands the balancer
-    #: host copies of its experts, binds its slot weights and hands every layer back once
-    #: per forward (`catalog/moe/eplb.py`).
-    EPLB_MODES = frozenset({"static", "online"})
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
