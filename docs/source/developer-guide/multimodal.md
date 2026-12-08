@@ -129,7 +129,14 @@ contain one entry per item. The default reads `image_sizes`, the modality's
 
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available
-markers and output lengths cannot identify every item.
+markers and output lengths cannot identify every item. An item is placeable
+when its modality has its own token ID, or when the item metadata gives the
+prompt order and exact output embedding lengths. Items that share one token
+group are cut in item order by those lengths. A request whose items cannot be
+placed runs without an item identity. Its KV blocks are keyed by its prompt
+tokens alone, and it shares no encoder outputs. Once hashing has worked for
+the processor, such a request with more than one modality is rejected
+instead.
 
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
