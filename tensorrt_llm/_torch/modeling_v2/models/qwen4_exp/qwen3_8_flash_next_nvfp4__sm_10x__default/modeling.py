@@ -13785,7 +13785,11 @@ class DecodeTarget:
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, gen_seqs, p)
-        gate_2d = gate.reshape(n, core.q_width) if gate.dim() == 3 else gate
+        gate_2d = (
+            gate.reshape(n, core.q_width)
+            if isinstance(gate, torch.Tensor) and gate.dim() == 3
+            else gate
+        )
         attn = _sparse_gqa_decode(
             core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate_2d,
             p if cont is None else 1,
