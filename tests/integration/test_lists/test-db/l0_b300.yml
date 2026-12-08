@@ -34,6 +34,7 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_tp1_argmax.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/moe/test_dsv4_route_quant.py
+  - unittest/_torch/moe/test_dsv4_fused_router_quant.py
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
   # Four disjoint attention batches use the default per-entry timeout.
@@ -197,6 +198,29 @@ l0_b300:
   - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_persistent_sm_reserve.py
   - unittest/_torch/moe/test_kimi_k3_route_sort.py
   - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_router_logits_kernel_matches_router_gemm
+  # DeepSeek-V4.1-Flash (sm_103): one entry per target and per family-op category (ops/<category>, the mirror of the
+  # family's ops/ package), so CBTS runs only what a change reaches. The multi-rank MegaMoE and all-to-all matrices
+  # launch their own mpirun and, with the 4-rank ops/comm collectives, run on l0_gb300_multi_gpus; the routing test is
+  # cpu_only (l0_cpu).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2 TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/engram/test_modeling_v2_engram_adp_exchange.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2 TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/activation TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/embedding TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a_vs_stock.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_expert_scalars.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_fc1_scale_fold.py
+  # The step-plan, target-select and encoder-recovery tests shared by the targets (parametrized over them).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_context_owner_plan.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_encoder_recovery.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_on_step.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_shared_bank_bound.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_small_m_opt_in.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_positions.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_target_select.py
   # K3 single-GPU kernel and wrapper checks.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_ctm_gemv/test_k3_ctm_gemv.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py

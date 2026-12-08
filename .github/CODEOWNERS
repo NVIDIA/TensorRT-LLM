@@ -204,7 +204,8 @@
 /scripts/check_pinned_memory_usage.py @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/bench @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/commands/bench.py @NVIDIA/trt-llm-perf-devs
-/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs
+/examples/layer_wise_benchmarks @NVIDIA/trt-llm-doc-owners @dc3671
+/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs @dc3671
 /tensorrt_llm/tools/profiler @NVIDIA/trt-llm-perf-devs
 /tests/microbenchmarks @NVIDIA/trt-llm-perf-devs
 # Last-match-wins: this rule must stay BELOW /tests/microbenchmarks above, or the
@@ -264,6 +265,7 @@
 /tests/integration/defs/accuracy/*disagg* @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/stress_test/disagg_cancel @NVIDIA/trt-llm-disagg-devs
+/tests/integration/defs/stress_test/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf-sanity/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/disaggregation @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
