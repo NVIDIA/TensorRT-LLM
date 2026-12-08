@@ -1181,8 +1181,8 @@ public:
             {
                 auto const beam = 0;
                 auto const& uniqueTokens = llmRequest.getUniqueTokens(beam);
-                auto lastBlockKey = BlockKey(
-                    llmRequest.getInputTokensExtraIds().has_value(), llmRequest.getLoraTaskId(), uniqueTokens);
+                auto lastBlockKey = BlockKey(llmRequest.getInputTokensExtraIds().has_value(),
+                    llmRequest.getLoraTaskId(), uniqueTokens, {}, llmRequest.getCacheSalt());
                 auto tokensPerBlock = cacheManager->getBlockManager().getTokensPerBlock();
                 SizeType32 startTokenIdx
                     = static_cast<SizeType32>(uniqueTokens.size() / tokensPerBlock) * tokensPerBlock;
