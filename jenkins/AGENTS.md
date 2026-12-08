@@ -84,6 +84,14 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
   The collection child disables mpi4py auto-initialization and TensorRT-LLM
   library initialization. Keep these environment overrides local to that child;
   normal test execution must retain its original runtime configuration.
+- Phase-2 execution in `scripts/run_tests.py` and `scripts/ci_test_runner/`
+  narrows positional targets to the unique test files referenced by the
+  rendered shard list (mapping `unittest/*` entries to `test_unittests.py` and
+  falling back to full discovery when any entry cannot be resolved). Each
+  Phase-2 pytest invocation also bounds collection with the same 1800-second
+  deadline: on timeout it sends `SIGTERM` (allowing `periodic_junit` to dump
+  stacks), escalates to `SIGKILL`, and raises `SetupError` (exit code `2`) so
+  Jenkins retries the stage as an infra setup failure.
 
 - For new or modified long pytest options that take a single file or directory
   path, use `--option=value` when supported. Keep the option and value in one

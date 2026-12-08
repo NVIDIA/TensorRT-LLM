@@ -170,6 +170,25 @@ def _cell_count(value: ast.expr | None) -> int:
     )
 
 
+def _declares(value: ast.expr | None) -> bool:
+    """Whether an ARCHS/CELLS assignment declares a symbolic or helper-built value."""
+    if value is None or isinstance(value, ast.Constant):
+        return False
+    if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        return any(_declares(elt) for elt in value.elts)
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in {"tuple", "list", "set", "frozenset"}
+    ):
+        return any(_declares(arg) for arg in value.args) or any(
+            _declares(kw.value) for kw in value.keywords
+        )
+    if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
+        return value.value.id != "OpWrapper"
+    return True
+
+
 def entry_contract(path: Path) -> EntryContract:
     """Read an entry's executable contract statically. See :class:`EntryContract`."""
     try:
@@ -196,11 +215,13 @@ def entry_contract(path: Path) -> EntryContract:
         for required in ("__call__", "reference"):
             if required not in methods:
                 problems.append(f"{cls.name} defines no {required}")
-        cls_cells = _cell_count(_class_assignment(cls, "CELLS"))
-        cls_archs = _arch_names(_class_assignment(cls, "ARCHS"))
-        if not cls_cells:
+        cells_expr = _class_assignment(cls, "CELLS")
+        archs_expr = _class_assignment(cls, "ARCHS")
+        cls_cells = _cell_count(cells_expr)
+        cls_archs = _arch_names(archs_expr)
+        if not cls_cells and not _declares(cells_expr):
             problems.append(f"{cls.name} declares no CELLS: nothing is certified")
-        if not cls_archs:
+        if not cls_archs and not _declares(archs_expr):
             problems.append(
                 f"{cls.name} declares no ARCHS: its cells were driven on no architecture"
             )
@@ -215,7 +236,9 @@ def entry_contract(path: Path) -> EntryContract:
 
 
 def _contract_detail(contract: EntryContract) -> str:
-    return f"{'/'.join(contract.classes)}: {contract.cells} cell(s) on {', '.join(contract.archs)}"
+    cells_text = f"{contract.cells} cell(s)" if contract.cells else "declared cells"
+    archs_text = ", ".join(contract.archs) if contract.archs else "declared archs"
+    return f"{'/'.join(contract.classes)}: {cells_text} on {archs_text}"
 
 
 def _entry_problems(wrapper: Path) -> tuple[list[str], EntryContract | None]:

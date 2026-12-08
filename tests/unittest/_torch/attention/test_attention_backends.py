@@ -295,8 +295,7 @@ def _flashinfer_jit_specs() -> list:
     the same prefill module on tensor cores for an FP8 KV cache or for at least
     four query heads per KV head; any other decode loads a split-K decode
     module. MLA generation loads the MLA decode module, KV-cache appends load
-    the page module, the sparse cases' indexer loads the RoPE module, and the
-    TRTLLM backend loads the trtllm-gen FMHA module.
+    the page module, and the sparse cases' indexer loads the RoPE module.
     """
     from flashinfer import jit
     from flashinfer.aot import gen_fa2
@@ -361,7 +360,6 @@ def _flashinfer_jit_specs() -> list:
         ),
         gen_page_module(),
         gen_rope_module(),
-        jit.gen_trtllm_gen_fmha_module(),
     ]
     return specs
 
