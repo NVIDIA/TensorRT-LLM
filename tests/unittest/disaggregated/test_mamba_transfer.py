@@ -229,61 +229,89 @@ def _create_managers(
         mapping = Mapping(
             world_size=tp, rank=rank, tp_size=tp, pp_size=1, enable_attention_dp=enable_attention_dp
         )
-        if not use_v2:
-            manager_cls = MixedMambaHybridCacheManager
-        elif with_ple:
-            manager_cls = Qwen4ExpHybridCacheManager
-        elif conv_state_layout == "q_k_v":
-            manager_cls = Qwen35HybridCacheManager
-        else:
-            manager_cls = NemotronHybridCacheManager
-        manager_kwargs = (
-            {
+        if use_v2:
+            from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+            if with_ple:
+                v2_manager_cls = Qwen4ExpHybridCacheManager
+            elif conv_state_layout == "q_k_v":
+                v2_manager_cls = Qwen35HybridCacheManager
+            else:
+                v2_manager_cls = NemotronHybridCacheManager
+            manager_kwargs: dict[str, object] = {
                 "is_disagg": True,
                 "conv_state_layout": conv_state_layout,
             }
-            if use_v2
-            else {}
-        )
-        if with_ple:
-            if not use_v2:
-                raise ValueError("PLE state requires the V2 cache manager")
-            manager_kwargs["qwen4_exp_ple_cache_params"] = Qwen4ExpPLECacheParams(
-                ple_layer_mask=[False, False, True, False, False],
-                num_ple_layers=1,
-                short_conv_channels=12,
-                short_conv_state_len=3,
-                ngram_context_len=2,
-                conv_state_dtype=torch.float32,
+            if with_ple:
+                manager_kwargs["qwen4_exp_ple_cache_params"] = Qwen4ExpPLECacheParams(
+                    ple_layer_mask=[False, False, True, False, False],
+                    num_ple_layers=1,
+                    short_conv_channels=12,
+                    short_conv_state_len=3,
+                    ngram_context_len=2,
+                    conv_state_dtype=torch.float32,
+                )
+            mgr = v2_manager_cls(
+                mamba_params=MambaKVCacheParams(
+                    state_size=MAMBA_D_STATE,
+                    conv_kernel=MAMBA_D_CONV,
+                    num_heads=MAMBA_NUM_HEADS,
+                    n_groups=MAMBA_N_GROUPS,
+                    head_dim=MAMBA_HEAD_DIM,
+                    mamba_layer_mask=_MAMBA_MASK,
+                    target_full_attention_layer_mask=_ATTN_MASK,
+                    num_mamba_layers=NUM_MAMBA_LAYERS,
+                    num_draft_layers=0,
+                    dtype=torch.float32,
+                    mamba_ssm_cache_dtype=torch.float32,
+                ),
+                # dummy attention layer (page table scaffolding)
+                kv_cache_config=KvCacheConfig(
+                    max_tokens=256 * max_batch_size,
+                    enable_block_reuse=False,
+                    event_buffer_max_size=0,
+                ),
+                kv_cache_type=CacheTypeCpp.SELF,
+                layer_mask=_ATTN_MASK,
+                num_kv_heads=4,
+                head_dim=64,
+                tokens_per_block=8,
+                max_seq_len=256,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=DataType.FLOAT,
+                **manager_kwargs,
             )
-        mgr = manager_cls(
-            mamba_d_state=MAMBA_D_STATE,
-            mamba_d_conv=MAMBA_D_CONV,
-            mamba_num_heads=MAMBA_NUM_HEADS,
-            mamba_n_groups=MAMBA_N_GROUPS,
-            mamba_head_dim=MAMBA_HEAD_DIM,
-            mamba_num_layers=NUM_MAMBA_LAYERS,
-            mamba_layer_mask=_MAMBA_MASK,
-            mamba_cache_dtype=torch.float32,
-            mamba_ssm_cache_dtype=torch.float32,
-            # dummy attention layer (page table scaffolding)
-            kv_cache_config=KvCacheConfig(
-                max_tokens=256 * max_batch_size,
-                enable_block_reuse=False,
-                event_buffer_max_size=0,
-            ),
-            kv_cache_type=CacheTypeCpp.SELF,
-            num_layers=1,
-            layer_mask=_ATTN_MASK,
-            num_kv_heads=4,
-            head_dim=64,
-            tokens_per_block=8,
-            max_seq_len=256,
-            max_batch_size=max_batch_size,
-            mapping=mapping,
-            dtype=DataType.FLOAT,
-            **manager_kwargs,
-        )
+        else:
+            if with_ple:
+                raise ValueError("PLE state requires the V2 cache manager")
+            mgr = MixedMambaHybridCacheManager(
+                mamba_d_state=MAMBA_D_STATE,
+                mamba_d_conv=MAMBA_D_CONV,
+                mamba_num_heads=MAMBA_NUM_HEADS,
+                mamba_n_groups=MAMBA_N_GROUPS,
+                mamba_head_dim=MAMBA_HEAD_DIM,
+                mamba_num_layers=NUM_MAMBA_LAYERS,
+                mamba_layer_mask=_MAMBA_MASK,
+                mamba_cache_dtype=torch.float32,
+                mamba_ssm_cache_dtype=torch.float32,
+                # dummy attention layer (page table scaffolding)
+                kv_cache_config=KvCacheConfig(
+                    max_tokens=256 * max_batch_size,
+                    enable_block_reuse=False,
+                    event_buffer_max_size=0,
+                ),
+                kv_cache_type=CacheTypeCpp.SELF,
+                num_layers=1,
+                layer_mask=_ATTN_MASK,
+                num_kv_heads=4,
+                head_dim=64,
+                tokens_per_block=8,
+                max_seq_len=256,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=DataType.FLOAT,
+            )
         managers.append(mgr)
     return managers
 
@@ -390,6 +418,7 @@ def _make_side_state_page_table(*, include_side: bool = True):
     )
 
 
+@pytest.mark.cpu_only
 def test_mamba_policy_rejects_incompatible_replicated_side_state():
     rank_info = _make_rank_info(tp_size=1)
     pt_with_side = _make_side_state_page_table()

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
 
@@ -25,9 +25,12 @@ from tensorrt_llm._device_copy import DeviceCopyBuffer
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
+from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     MIN_REPLAY_HISTORY_SIZE,
     ReplayStateUpdateMetadata,
@@ -302,6 +305,10 @@ class PythonMambaCacheManager(BaseResourceManager):
         kda_replay_num_spec: Optional[int] = None,
     ) -> None:
         warn_legacy_mamba_cache_manager("python", type(self).__name__)
+        if ssm_cache_dtype == torch.int8:
+            raise NotImplementedError(
+                "mamba_ssm_cache_dtype=int8 is implemented only by the V2 Mamba cache manager"
+            )
         self.mamba_ssm_cache_dtype = ssm_cache_dtype
         self.speculative_num_draft_tokens = speculative_num_draft_tokens
         self.spec_state_size = spec_state_size
@@ -1393,6 +1400,17 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
     # cache manager __init__ coerces a positive spec recompute tail to a full
     # re-prefill (see _has_recurrent_state on the attention-only base classes).
     _has_recurrent_state = True
+    # The GDN layers it serves verify drafts without the fused kernels.
+    gdn_fused_verify = False
+
+    def gdn_replay_partitioned(self, num_decodes: int) -> bool:
+        """Whether a GDN decode batch of num_decodes requests takes the
+        partitioned cached replay; smaller batches commit inside each layer."""
+        from tensorrt_llm._torch.modules.fla.cached_replay import (
+            CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE,
+        )
+
+        return not self.gdn_fused_verify and num_decodes >= CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 
     def __init__(
         self,
@@ -1450,11 +1468,11 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
         )
 
-        # Host-drafter spec modes (NGram) have no spec worker to call
-        # update_mamba_states; this manager promotes accepted states itself
-        # in update_resources. One-model modes (MTP/Eagle/DFlash) and the
-        # suffix-automaton worker promote from their spec workers and must
-        # NOT be promoted twice.
+        # Host-drafter spec modes (NGram) have no spec worker to raise the
+        # acceptance event; this manager promotes accepted states itself
+        # in update_resources. The workers of the one-model modes
+        # (MTP/Eagle/DFlash) and the suffix-automaton worker raise the event,
+        # and their states must NOT be promoted twice.
         self._promote_states_in_update_resources = (
             spec_config is not None and getattr(spec_config, "decoding_type", None) == "NGram"
         )
@@ -1538,8 +1556,9 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
         """Commit accepted verification states for host-drafter spec modes.
 
         One-model spec workers (MTP/Eagle/DFlash) and the suffix-automaton
-        worker call update_mamba_states themselves right after on-device
-        acceptance. Host-drafter modes (NGram) have no spec worker:
+        worker report the acceptance through ``on_speculative_acceptance``
+        right after it is decided on the device. Host-drafter modes (NGram)
+        have no spec worker:
         acceptance lands on the requests as
         ``py_num_accepted_draft_tokens`` during sampler update, and this
         hook — running right after, alongside the KV rewind — promotes the
@@ -1764,6 +1783,10 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         conv_dim = conv_dim // tp_size
         nheads = nheads // tp_size
         self.conv_state_shape = [conv_dim, mamba_d_conv - 1]
+        if self.ssm_state_dtype == torch.int8:
+            raise NotImplementedError(
+                "mamba_ssm_cache_dtype=int8 is implemented only by the V2 Mamba cache manager"
+            )
         self.ssm_state_shape = [nheads, mamba_head_dim, mamba_d_state]
         self.conv_state_dtype = mamba_cache_dtype
 
@@ -1970,6 +1993,17 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
     def use_gdn_cached_replay_all_layer_commit(self) -> bool:
         return self._use_gdn_cached_replay_all_layer_commit
 
+    def gdn_replay_partitioned(self, num_decodes: int) -> bool:
+        """Whether a GDN decode batch of num_decodes requests takes the
+        partitioned cached replay and one all-layer checkpoint commit; other
+        batches commit inside each layer, as the fused target verify of the
+        model's GDN layers (gdn_fused_verify) does at every batch size."""
+        from tensorrt_llm._torch.modules.fla.cached_replay import (
+            CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE,
+        )
+
+        return not self.gdn_fused_verify and num_decodes >= CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
+
     def _commit_gdn_cached_replay_history_layers(
         self,
         attn_metadata: "AttentionMetadata",
@@ -2164,25 +2198,30 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         # Conv: both paths save all intermediate conv windows, carry over the
         # accepted one. The replay path also advances PNAT and the active cache
         # buffer in this same launch.
-        replay_dummy_request_mask = None
         if self._use_replay_state_update:
-            replay_dummy_request_mask = self._dummy_request_mask[
-                num_contexts : num_contexts + num_gens
-            ]
-        _promote_mamba_state_triton(
-            self.all_conv_states,
-            self.intermediate_conv_states,
-            src_state_indices,
-            accepted_position_source,
-            state_indices_d,
-            num_accepted_tokens=accepted_tokens,
-            position_source_is_token_count=position_source_is_token_count,
-            replay_pnat=(self.prev_num_accepted_tokens if self._use_replay_state_update else None),
-            replay_cache_buf_idx=(self.cache_buf_idx if self._use_replay_state_update else None),
-            dummy_request_mask=replay_dummy_request_mask,
-            replay_step_width=(self.replay_step_width if self._use_replay_state_update else 0),
-            replay_history_size=(self.replay_history_size if self._use_replay_state_update else 0),
-        )
+            promote_conv_and_advance_replay_triton(
+                self.all_conv_states,
+                self.intermediate_conv_states,
+                src_state_indices,
+                accepted_position_source,
+                state_indices_d,
+                num_accepted_tokens=accepted_tokens,
+                replay_pnat=self.prev_num_accepted_tokens,
+                replay_cache_buf_idx=self.cache_buf_idx,
+                dummy_request_mask=self._dummy_request_mask[num_contexts : num_contexts + num_gens],
+                replay_step_width=self.replay_step_width,
+                replay_history_size=self.replay_history_size,
+                position_source_is_token_count=position_source_is_token_count,
+            )
+        else:
+            _promote_mamba_state_triton(
+                self.all_conv_states,
+                self.intermediate_conv_states,
+                src_state_indices,
+                accepted_position_source,
+                state_indices_d,
+                position_source_is_token_count=position_source_is_token_count,
+            )
 
     def get_num_available_tokens(
         self, token_num_upper_bound: int, max_num_draft_tokens: int = 0, **kwargs
@@ -2369,10 +2408,74 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         )
 
 
+def legacy_recurrent_manager_arguments(
+    kv_cache_manager_cls: type,
+    config: Any,
+    quant_config: Optional[QuantConfig],
+    mamba_params: MambaKVCacheParams,
+    model: Optional[torch.nn.Module],
+    *,
+    num_kv_heads: Union[int, List[int]],
+    head_dim: Union[int, List[int]],
+) -> Tuple[CacheTypeCpp, Union[int, List[int]], Union[int, List[int]], Dict[str, object]]:
+    """Attention geometry and family keyword arguments of a V1 hybrid manager.
+
+    V2 hybrid managers resolve their own attention geometry and family options in
+    ``__init__``; this helper keeps the V1 branches out of ``_create_kv_cache_manager``.
+
+    Returns:
+        The cache type, KV head counts and head dimension of the attention layers, and the
+        keyword arguments the family adds to the constructor call.
+    """
+    from tensorrt_llm._torch.pyexecutor.config_utils import (
+        is_kimi_linear,
+        is_nemotron_hybrid,
+        is_qwen3_hybrid,
+        is_qwen4_exp,
+    )
+
+    if is_kimi_linear(config):
+        # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
+        return (
+            CacheTypeCpp.SELFKONLY,
+            1,
+            config.kv_lora_rank + config.qk_rope_head_dim,
+            {"model_type": "kimi_linear"},
+        )
+    if is_nemotron_hybrid(config):
+        stochastic_rounding = getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
+        family_kwargs: Dict[str, object] = {
+            "model_type": "nemotron_hybrid",
+            "use_replay_state_update": None,
+            # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
+            # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
+            # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
+            "mamba_ssm_stochastic_rounding": (
+                stochastic_rounding and mamba_params.mamba_ssm_cache_dtype == torch.float16
+            ),
+        }
+        return CacheTypeCpp.SELF, num_kv_heads, head_dim, family_kwargs
+    if is_qwen3_hybrid(config) or is_qwen4_exp(config):
+        family_kwargs = {
+            "model_type": "qwen3_next",
+            "use_replay_state_update": None,
+        }
+        if model is not None and issubclass(kv_cache_manager_cls, CppMambaHybridCacheManager):
+            from tensorrt_llm._torch.modules.fla.cache_manager import uses_gdn_fused_verify
+
+            family_kwargs["gdn_fused_verify"] = uses_gdn_fused_verify(model)
+        return CacheTypeCpp.SELF, num_kv_heads, head_dim, family_kwargs
+    raise ValueError(
+        f"{kv_cache_manager_cls.__name__} does not hold the recurrent state "
+        f"of this model (architectures={getattr(config, 'architectures', None)!r})."
+    )
+
+
 __all__ = [
     "PythonMambaCacheManager",
     "MambaCacheManager",
     "MixedMambaHybridCacheManager",
     "CppMambaHybridCacheManager",
+    "legacy_recurrent_manager_arguments",
     "warn_legacy_mamba_cache_manager",
 ]

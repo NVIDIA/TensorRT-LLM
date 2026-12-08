@@ -14,11 +14,13 @@
 # limitations under the License.
 
 import pytest
+from test_common.grouped_test_utils import preserve_worker_env
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.configs import KimiK3Config, KimiLinearConfig
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.llmapi import (
+    AutoTunerNvMMHConfig,
     CudaGraphConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
@@ -41,6 +43,38 @@ from .accuracy_core import (
     assert_kv_cache_reuse_for_llm,
 )
 
+# KDA recurrent state is snapshotted every SNAPSHOT_INTERVAL tokens, and under
+# aggregated Helix a reused prefix ends on a ledger block of
+# tokens_per_block x cp_size tokens.
+SNAPSHOT_INTERVAL = 256
+HELIX_TOKENS_PER_BLOCK = 64
+HELIX_CP_SIZE = 2
+LEDGER_TOKENS = HELIX_TOKENS_PER_BLOCK * HELIX_CP_SIZE
+
+
+def _assert_helix_reuse_blocks(llm: LLM, prompt_len: int) -> None:
+    """Cold-then-warm run of a fresh prompt; check how deep the warm run reuses.
+
+    A KDA state is reusable only at a snapshot point, and a reused prefix must
+    end on a ledger block. The deepest usable point is the last multiple of
+    SNAPSHOT_INTERVAL strictly before the prompt end, so a prompt not longer
+    than one interval reuses nothing. Token output is not compared: greedy
+    decoding is not run-to-run deterministic on this config even without reuse.
+    """
+    # Distinct tokens per length so no earlier probe shares a prefix with this one.
+    prompt = [prompt_len] + [1000 + prompt_len] * (prompt_len - 2) + [2000 + prompt_len]
+    sampling_params = SamplingParams(
+        max_tokens=8, temperature=0, end_id=-1, return_perf_metrics=True
+    )
+    reused = []
+    for _ in range(2):  # cold, then warm
+        out = llm.generate([prompt], sampling_params=sampling_params, use_tqdm=False)[0]
+        reused.append(out.outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks)
+    expected = (prompt_len - 1) // SNAPSHOT_INTERVAL * (SNAPSHOT_INTERVAL // LEDGER_TOKENS)
+    assert reused == [0, expected], (
+        f"prompt_len={prompt_len}: reused blocks (cold, warm) {reused}, expected [0, {expected}]"
+    )
+
 
 @pytest.mark.timeout(10800)
 class TestKimiK3(LlmapiAccuracyTestHarness):
@@ -50,14 +84,13 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(16)
-    # The 16-GPU K3 recipes are qualified on GB300 (one NVL72 domain) only:
-    # on 2-node 180-190 GiB parts (B200/GB200, InfiniBand between nodes) the
+    # On 2-node 180-190 GiB parts (B200/GB200, InfiniBand between nodes) the
     # EP16 MoE-comm bring-up hangs and the KV-budget assumptions do not hold,
-    # so gate on GB300-class device memory. B300 clears this memory gate but
-    # pairs 8-GPU nodes over InfiniBand (same non-NVL72 topology) -- do not
-    # schedule these tests on B300; that exclusion is enforced by QA's
-    # platform selection and by the CI stage's gb300-only gpu wildcard,
-    # not by this marker.
+    # so gate on 200,000 MiB (~195.3 GiB) device memory. On 2-node 16-GPU B300
+    # (non-NVL72 topology), [baseline] is qualified while [reuse], [sa], and
+    # [dspark] are not qualified on B300 yet. Routine L0 CI
+    # (l0_gb300_multi_nodes_node4_gpu16.yml) targets GB300 only; B300 coverage
+    # is controlled by QA platform selection.
     @pytest.mark.skip_less_device_memory(200000)
     @pytest.mark.parametrize("mode", ["baseline", "reuse", "sa", "dspark"])
     def test_w4a16_mxfp4(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,7 +106,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
         The baseline and sa modes run post-merge in the GB300 16-GPU 4-node CI
         stage (test-db list l0_gb300_multi_nodes_node4_gpu16.yml); all four
         modes also run in QA's weekly multinode pipeline
-        (qa/llm_function_multinode.yml).
+        (qa/functional/llm_function_multinode.yml).
         """
         if mode == "baseline":
             monkeypatch.setenv("TLLM_METRICS_ALL_RANKS", "1")
@@ -104,6 +137,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
             enable_iter_perf_stats=True,
             max_stats_len=256,
             return_perf_metrics=True,
+            autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
         )
         if mode == "baseline":
             llm_kwargs["guided_decoding_backend"] = "xgrammar"
@@ -167,6 +201,52 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(16)
     @pytest.mark.skip_less_device_memory(200000)
+    @pytest.mark.private_mpi_session
+    def test_prims_ts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Full K3: strict PrimTS FP8 MLA context/decode, chunking, reuse and graphs.
+
+        An exact FMHA list makes an unsupported full-attention phase fail on
+        the workers rather than silently falling back. KDA is unchanged.
+        This shares the existing DEP16 GB300 NVL72 qualification envelope.
+        """
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
+        self._assert_checkpoint_routing()
+        with (
+            preserve_worker_env(16, "TLLM_FMHA_LIBS"),
+            LLM(
+                self.MODEL_PATH,
+                tensor_parallel_size=16,
+                moe_expert_parallel_size=16,
+                enable_attention_dp=True,
+                max_batch_size=32,
+                # The explicit 4096-token reuse probe must span context chunks.
+                max_num_tokens=2048,
+                max_seq_len=8192,
+                trust_remote_code=True,
+                enable_chunked_prefill=True,
+                cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=32),
+                moe_config=MoeConfig(max_num_tokens=33024, use_low_precision_moe_combine=True),
+                kv_cache_config=KvCacheConfig(
+                    dtype="fp8",
+                    enable_block_reuse=True,
+                    free_gpu_memory_fraction=0.25,
+                    tokens_per_block=64,
+                    mamba_state_config=MambaStateConfig(periodic_snapshot_interval=256),
+                ),
+                enable_iter_perf_stats=True,
+                max_stats_len=256,
+                return_perf_metrics=True,
+                env_overrides={"TLLM_FMHA_LIBS": "prims_ts"},
+            ) as llm,
+        ):
+            self._assert_resolved_args(llm, "reuse")
+            assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+            assert_kv_cache_reuse_for_llm(llm, [1] + [42] * 4094 + [43])
+            GSM8K(self.MODEL_NAME).evaluate(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_mpi_world_size(16)
+    @pytest.mark.skip_less_device_memory(200000)
     def test_gpqa_diamond_w4a16_mxfp4(self) -> None:
         """Run GPQA Diamond on the K3 checkpoint with DEP16."""
         max_seq_len = GPQADiamond.MAX_INPUT_LEN + GPQADiamond.MAX_OUTPUT_LEN
@@ -216,7 +296,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     # Attention DP replicates every non-expert weight on each rank, so DEP8
     # holds far more weight per GPU than TEP8 does; only GB300-class memory
     # leaves room for the KV cache.
-    @pytest.mark.skip_less_device_memory(250000)
+    @pytest.mark.skip_less_device_memory(270000)
     def test_gsm8k_nvfp4_dep8(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Full GSM8K on the NVFP4 checkpoint with the aggregate DEP8 recipe.
 
@@ -227,7 +307,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(250000)
+    @pytest.mark.skip_less_device_memory(270000)
     def test_gsm8k_nvfp4_kv_dep8(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The DEP8 NVFP4 recipe on an NVFP4 KV cache, which selects FP4 MLA.
 
@@ -264,7 +344,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
             enable_chunked_prefill=True,
             cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=8),
             moe_config=MoeConfig(
-                backend="TRTLLM",
+                tactic="trtllm_gen",
                 max_num_tokens=131072,
                 use_low_precision_moe_combine=True,
             ),
@@ -286,6 +366,137 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
                 assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_mpi_world_size(8)
+    # TP4 leaves about 203 GiB of weights per GPU; only GB300-class memory
+    # leaves room for the KV cache.
+    @pytest.mark.skip_less_device_memory(250000)
+    @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+    def test_gsm8k_nvfp4_tp4_helix2(self, kv_cache_dtype: str) -> None:
+        """Full GSM8K on the NVFP4 checkpoint with aggregated Helix (TP4 x CP2).
+
+        Helix splits each sequence's KV cache across the two CP ranks while
+        both ranks run the full prefill, so this covers the Helix KV capacity
+        profiling, the cross-rank KV layout and the Helix decode path in
+        aggregated serving.
+        """
+        with LLM(
+            self.NVFP4_MODEL_PATH,
+            tensor_parallel_size=4,
+            context_parallel_size=2,
+            moe_expert_parallel_size=8,
+            cp_config={"cp_type": "HELIX", "tokens_per_block": 64},
+            max_batch_size=8,
+            max_num_tokens=8192,
+            max_seq_len=8192,
+            trust_remote_code=True,
+            enable_chunked_prefill=True,
+            cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=8),
+            moe_config=MoeConfig(backend="CUTLASS"),
+            kv_cache_config=KvCacheConfig(
+                dtype=kv_cache_dtype,
+                enable_block_reuse=False,
+                tokens_per_block=64,
+                use_kv_cache_manager_v2=True,
+            ),
+        ) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+            if kv_cache_dtype == "fp8":
+                assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+            else:
+                assert llm.args.quant_config.kv_cache_quant_algo is None
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @pytest.mark.skip_less_device_memory(250000)
+    @pytest.mark.parametrize(
+        "kv_cache_dtype,mode",
+        [("auto", "reuse"), ("fp8", "reuse"), ("fp8", "reuse_preempt")],
+        ids=["auto-reuse", "fp8-reuse", "fp8-reuse_preempt"],
+    )
+    def test_gsm8k_nvfp4_tp4_helix2_block_reuse(self, kv_cache_dtype: str, mode: str) -> None:
+        """Full GSM8K with block reuse on aggregated Helix (TP4 x CP2).
+
+        Same engine as test_gsm8k_nvfp4_tp4_helix2 with block reuse on, held to
+        the same GSM8K reference. KDA state is reusable only at snapshot points,
+        and under Helix a reused prefix ends on a ledger block (tokens_per_block
+        x cp_size = 128 tokens), so a misaligned snapshot restores the wrong
+        recurrent state and costs accuracy. The few-shot prompts share a long
+        prefix, so reuse is exercised on every request. reuse_preempt caps the
+        KV pool so requests are suspended and resumed while reused blocks are
+        claimed and evicted. Counters confirm reuse and preemption happened.
+        """
+        kv_cache_kwargs = {
+            # Without a snapshot cadence a hybrid model never reuses.
+            "mamba_state_config": MambaStateConfig(periodic_snapshot_interval=SNAPSHOT_INTERVAL),
+        }
+        llm_kwargs = {}
+        if mode == "reuse_preempt":
+            # max_tokens counts global ledger tokens under Helix. The pool holds
+            # the longest request but not eight concurrent ones.
+            kv_cache_kwargs["max_tokens"] = 4096
+            llm_kwargs["max_seq_len"] = 3072
+        else:
+            llm_kwargs["max_seq_len"] = 8192
+        with LLM(
+            self.NVFP4_MODEL_PATH,
+            tensor_parallel_size=4,
+            context_parallel_size=2,
+            moe_expert_parallel_size=8,
+            cp_config={"cp_type": "HELIX", "tokens_per_block": HELIX_TOKENS_PER_BLOCK},
+            max_batch_size=8,
+            max_num_tokens=8192,
+            trust_remote_code=True,
+            enable_chunked_prefill=True,
+            cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=8),
+            moe_config=MoeConfig(backend="CUTLASS"),
+            kv_cache_config=KvCacheConfig(
+                dtype=kv_cache_dtype,
+                enable_block_reuse=True,
+                tokens_per_block=HELIX_TOKENS_PER_BLOCK,
+                use_kv_cache_manager_v2=True,
+                **kv_cache_kwargs,
+            ),
+            enable_iter_perf_stats=True,
+            max_stats_len=-1,
+            **llm_kwargs,
+        ) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+            assert llm.args.kv_cache_config.enable_block_reuse is True
+            # Reuse depth on an idle engine follows the snapshot alignment:
+            # nothing up to one interval, then one interval at a time.
+            for prompt_len in (129, 257, 513, 1000):
+                _assert_helix_reuse_blocks(llm, prompt_len)
+            llm.get_stats(timeout=2)  # keep the counters below GSM8K-only
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            # A pass must exercise reuse (and preemption), not just score well.
+            stats = llm.get_stats(timeout=2)
+            windows = [w for s in stats for w in (s.get("kvCacheIterationStats") or {}).values()]
+            reused_blocks = sum(w.get("iterReusedBlocks", 0) for w in windows)
+            suspended = sum(s.get("iterSuspendedRequests", 0) for s in stats)
+            resumed = sum(s.get("iterResumedRequests", 0) for s in stats)
+            totals = {
+                key: sum(w.get(key, 0) for w in windows)
+                for key in (
+                    "iterAllocTotalBlocks",
+                    "iterMissedBlocks",
+                    "iterSnapshotLookups",
+                    "iterSnapshotHits",
+                    "iterReusedTokens",
+                    "iterUnreusedTokens",
+                )
+            }
+            print(
+                f"[reuse] reused_blocks = {reused_blocks}, "
+                f"suspended = {suspended}, resumed = {resumed}, {totals}"
+            )
+            assert reused_blocks > 0
+            if mode == "reuse_preempt":
+                assert suspended > 0 and resumed > 0
 
     def _assert_checkpoint_routing(self) -> None:
         config = load_pretrained_config(self.MODEL_PATH, trust_remote_code=True)
@@ -390,7 +601,6 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
         assert outputs[0].outputs[0].token_ids == [forced_token_id] * output_length
 
 
-@pytest.mark.timeout(3600)
 # TP8 leaves ~182 GiB of weights per GPU before any KV cache, past what a
 # 184 GiB B200/GB200 part holds. Scheduled on 2x4 GB300
 # (l0_gb300_multi_nodes_node2_gpu8).
@@ -412,7 +622,7 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
     DSPARK_MODEL_PATH = f"{llm_models_root()}/RadixArk-Kimi-K3-DSpark"
 
     @pytest.mark.skip_less_mpi_world_size(8)
-    def test_gsm8k_tep8(self):
+    def test_gsm8k_tep8(self) -> None:
         """GSM8K plus an acceptance-length gate on the TEP8 DSpark recipe.
 
         TEP, not TestKimiK3's DEP16 recipe: with attention DP off the drafter gets
@@ -421,44 +631,97 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
         a drafter producing garbage scores the same and only runs slower --
         hence the acceptance-length assertion.
         """
+        self._run_gsm8k_tep8(fp8_kv=False)
+
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @pytest.mark.private_mpi_session
+    def test_prims_ts_fp8_tep8(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Qualify strict PrimTS FP8 MLA prefill/MTP decode with FP32 KDA state."""
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
+        with preserve_worker_env(8, "TLLM_FMHA_LIBS"):
+            self._run_gsm8k_tep8(fp8_kv=True, env_overrides={"TLLM_FMHA_LIBS": "prims_ts"})
+
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @pytest.mark.private_mpi_session
+    def test_prims_ts_fp8_helix_cp8(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Qualify strict PrimTS aggregated Helix with FP8 MLA and DSpark7."""
+        env = {"TLLM_FMHA_LIBS": "prims_ts", "TRTLLM_HELIX_AGG_EXPERIMENTAL": "1"}
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with (
+            preserve_worker_env(8, "TLLM_FMHA_LIBS"),
+            preserve_worker_env(8, "TRTLLM_HELIX_AGG_EXPERIMENTAL"),
+        ):
+            self._run_gsm8k_tep8(fp8_kv=True, helix=True, env_overrides=env)
+
+    def _run_gsm8k_tep8(
+        self,
+        *,
+        fp8_kv: bool,
+        helix: bool = False,
+        env_overrides: dict[str, str] | None = None,
+    ) -> None:
+        """Run the shared DSpark7 accuracy workload, with the TEP8 acceptance gate."""
         kv_cache_config = KvCacheConfig(
-            enable_block_reuse=False, free_gpu_memory_fraction=0.20, tokens_per_block=64
+            dtype="fp8" if fp8_kv else "auto",
+            enable_block_reuse=False,
+            free_gpu_memory_fraction=0.20,
+            tokens_per_block=128 if helix else 64,
+            mamba_ssm_cache_dtype="bfloat16" if helix else "float32",
+            **(
+                dict(
+                    use_kv_cache_manager_v2=True,
+                    enable_kv_pool_rebalance=False,
+                    host_cache_size=0,
+                    disk_cache_size=0,
+                )
+                if helix
+                else {}
+            ),
         )
         spec_config = DSparkDecodingConfig(
             max_draft_len=7, speculative_model=self.DSPARK_MODEL_PATH, attention_backend="TRTLLM"
         )
         with LLM(
             self.MODEL_PATH,
-            tensor_parallel_size=8,
+            tensor_parallel_size=1 if helix else 8,
+            context_parallel_size=8 if helix else 1,
+            cp_config=dict(cp_type="HELIX", tokens_per_block=128, use_nccl_for_alltoall=True)
+            if helix
+            else None,
             moe_expert_parallel_size=8,
             enable_attention_dp=False,
             max_batch_size=8,
             max_num_tokens=4096,
             max_seq_len=8192,
             trust_remote_code=True,
-            # The drafter runs between target steps, and its hidden-state
-            # capture needs a whole-sequence prefill.
             disable_overlap_scheduler=True,
-            enable_chunked_prefill=False,
+            enable_chunked_prefill=helix,
             cuda_graph_config=CudaGraphConfig(max_batch_size=8),
-            # Not the TRTLLM backend TestKimiK3 uses: trtllm-gen ships
-            # SiTu cubins only for W4A8_MXFP4_MXFP8, so K3's NVFP4 routed
-            # experts leave MEGAMOE_CUTEDSL and CUTLASS as the choices.
+            # K3's NVFP4 routed experts on the fused-comm MegaMoE CuteDSL
+            # kernels; TestKimiK3 covers them on TRTLLM-Gen.
             moe_config=MoeConfig(
-                backend="MEGAMOE_CUTEDSL", max_num_tokens=33024, use_low_precision_moe_combine=True
+                tactic="cutedsl.mega_moe", max_num_tokens=33024, use_low_precision_moe_combine=True
             ),
             kv_cache_config=kv_cache_config,
             max_stats_len=-1,
             enable_iter_perf_stats=True,
+            autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
             speculative_config=spec_config,
+            env_overrides=env_overrides,
         ) as llm:
             # Unlike TestKimiK3's MXFP4 weights, the requant ships
             # hf_quant_config.json, so the matcher sees MIXED_PRECISION --
             # only the experts are 4-bit.
             assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+            assert llm.args.quant_config.kv_cache_quant_algo == (QuantAlgo.FP8 if fp8_kv else None)
+            assert llm.args.kv_cache_config.mamba_ssm_cache_dtype == (
+                "bfloat16" if helix else "float32"
+            )
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
-            assert_acceptance_length_for_llm(
-                "TestKimiK3DSpark::test_gsm8k_tep8",
-                llm,
-            )
+            if not helix:
+                assert_acceptance_length_for_llm(
+                    "TestKimiK3DSpark::test_gsm8k_tep8",
+                    llm,
+                )

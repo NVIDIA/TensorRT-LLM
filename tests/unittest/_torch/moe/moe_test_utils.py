@@ -14,47 +14,34 @@
 # limitations under the License.
 """Shared MoE test utilities."""
 
+import importlib
 import logging
 import os
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import product
-from typing import Callable, Optional
+from types import SimpleNamespace
+from typing import Callable, NamedTuple, Optional, cast
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
-from tensorrt_llm._torch.moe.fused_moe import CuteDslFc12FusedMoE
+from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     ACTIVATION_PAYLOAD,
+    MoEActivation,
     SimpleActivation,
     SiTuActivation,
     SwigluActivation,
     SwigluBiasActivation,
     activation_constant_names,
 )
-from tensorrt_llm._torch.moe.fused_moe.cutedsl import (
-    cutedsl_grouped_gemm_leaf,
-    find_cutedsl_grouped_gemm_leaf,
-)
-from tensorrt_llm._torch.moe.fused_moe.cutlass import (
-    cutlass_leaf,
-    cutlass_leaves_in_resolution_order,
-    find_cutlass_leaf,
-)
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
-    CuteDslB12xNvfp4FusedMoE,
-    CuteDslB12xW4a16Nvfp4FusedMoE,
-)
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import DeepGemmFusedMoE
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_densegemm import DenseGEMMFusedMoE
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_marlin import find_marlin_leaf, marlin_leaf
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import (
-    find_trtllm_gen_leaf,
-    trtllm_gen_leaf,
-)
+from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Mxfp8Impl
+from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEProblem,
@@ -62,23 +49,29 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     canonical_quant,
     normalize_quant,
 )
-from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
-from tensorrt_llm._torch.moe.fused_moe.interface import MoE
-from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, MegaMoEDeepGemm
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep, collect_moe_environment
+from tensorrt_llm._torch.moe.fused_moe.impl_identity import MOE_IMPL_REGISTRY, MoEImplId
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     is_megamoe_cute_dsl_runtime_available,
 )
+from tensorrt_llm._torch.moe.fused_moe.moe_resolution import IMPL_PRIORITY, backend_family_of
 from tensorrt_llm._torch.utils import ActivationType, is_gated_activation
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 G_LOGGER = logging.getLogger(__name__)
 
 
 # ============================================================================
-# MoE Backend Types
+# MoE test policy groups
 # ============================================================================
-class MoeBackendType(str, Enum):
-    """Enum for MoE backend types."""
+class MoeTestFamily(str, Enum):
+    """Group implementations that share test input preparation and CI policy.
+
+    Some values also serve as ``moe_backend`` configuration literals. Tests
+    select a specific implementation by its full impl ID.
+    """
 
     CUTLASS = "CUTLASS"
     TRTLLM = "TRTLLM"
@@ -93,98 +86,100 @@ class MoeBackendType(str, Enum):
     MARLIN = "MARLIN"
 
 
-def get_backend_class(
-    backend_type: MoeBackendType, quant_algo: QuantAlgo | None = None
-) -> type[MoE]:
-    """Get the MoE backend class for a given backend type.
+def get_impl_class(impl_id: str) -> type[MoEImplBase]:
+    """Look up a MoE implementation by its exact ID.
 
-    Raises when the family publishes no leaf for the format. Callers enumerating
-    combinations to decide what is worth running want ``find_backend_classes``.
+    Args:
+        impl_id: Full ``provider.technique.kernel_name.quant`` ID.
+
+    Returns:
+        The implementation class registered under that ID.
+
+    Raises:
+        ValueError: If the ID is malformed or unregistered.
     """
-    backend_class = find_backend_class(backend_type, quant_algo)
-    if backend_class is None:
-        # Reuse the family's raising lookup for its message, which lists what
-        # *is* registered rather than only naming what is missing.
-        raising_lookup = {
-            MoeBackendType.CUTLASS: cutlass_leaf,
-            MoeBackendType.TRTLLM: trtllm_gen_leaf,
-            MoeBackendType.MARLIN: marlin_leaf,
-            MoeBackendType.CUTEDSL: cutedsl_grouped_gemm_leaf,
-        }.get(backend_type)
-        if raising_lookup is None:
-            raise ValueError(
-                f"{backend_type.value} has no implementation serving quant_algo={quant_algo} here"
-            )
-        return raising_lookup(quant_algo)
-    return backend_class
+    identity = MoEImplId.parse(impl_id)
+    impl_cls = MOE_IMPL_REGISTRY.lookup(identity)
+    if impl_cls is None:
+        raise ValueError(f"Unregistered MoE test implementation: {impl_id}")
+    return impl_cls
 
 
-def find_backend_class(
-    backend_type: MoeBackendType, quant_algo: QuantAlgo | None = None
-) -> type[MoE] | None:
-    """The MoE backend class, or ``None`` if the family has no leaf for the format.
+def impl_test_family(impl_id: str) -> MoeTestFamily:
+    """Find the test family for a pinned MoE implementation.
 
-    ``CUTLASS``, ``TRTLLM``, ``MARLIN``, ``CUTEDSL`` and ``CUTE_DSL_B12X`` are
-    not one class each but sets of leaves keyed by quant, so each needs
-    ``quant_algo``. CUTLASS publishes ``fp8_block_scales`` twice, once per SM
-    family, so for that format the leaf is the one this device runs.
-    TRTLLM-Gen has one leaf per format: native for every quantized one, and
-    ``FlashinferTrtllmGenBf16Impl`` for the unquantized one, so only bf16 tests
-    are exercising a FlashInfer class.
+    Args:
+        impl_id: Full ID of a registered implementation.
 
-    Absence is returned rather than raised so that a parameter generator can
-    tell it apart from a real failure: catching the exception instead would let
-    a leaf that got unregistered read as a combination nobody meant to run, and
-    the sweep would go green by shrinking.
+    Returns:
+        The family used for test input preparation and skip rules.
+
+    Raises:
+        ValueError: If the ID is malformed, unregistered, or has no test family.
     """
-    if backend_type is MoeBackendType.CUTLASS:
-        return find_cutlass_leaf(quant_algo)
-    if backend_type is MoeBackendType.TRTLLM:
-        return find_trtllm_gen_leaf(quant_algo)
-    if backend_type is MoeBackendType.MARLIN:
-        return find_marlin_leaf(quant_algo)
-    if backend_type is MoeBackendType.CUTEDSL:
-        return find_cutedsl_grouped_gemm_leaf(quant_algo)
-    if backend_type is MoeBackendType.CUTE_DSL_B12X:
-        # Two leaves, one format each: NVFP4 keeps the CUTLASS prefill path,
-        # W4A16_NVFP4 never leaves the b12x kernel. Compared after
-        # canonical_quant, as the leaves' can_implement sees the format.
-        quant = canonical_quant(quant_algo)
-        return next(
-            (
-                leaf
-                for leaf in (CuteDslB12xNvfp4FusedMoE, CuteDslB12xW4a16Nvfp4FusedMoE)
-                if canonical_quant(leaf.b12x_quant_algo) == quant
-            ),
-            None,
-        )
-
-    backend_class_map = {
-        MoeBackendType.CUTEDSL_FC12: CuteDslFc12FusedMoE,
-        MoeBackendType.DEEPGEMM: DeepGemmFusedMoE,
-        MoeBackendType.DENSEGEMM: DenseGEMMFusedMoE,
-        MoeBackendType.MEGAMOE_DEEPGEMM: MegaMoEDeepGemm,
-        MoeBackendType.MEGAMOE_CUTEDSL: MegaMoECuteDsl,
-    }
-    return backend_class_map[backend_type]
+    impl_cls = get_impl_class(impl_id)
+    if impl_cls.descriptor.identity.kernel_name == "b12x":
+        return MoeTestFamily.CUTE_DSL_B12X
+    return MoeTestFamily(backend_family_of(impl_cls))
 
 
-def find_backend_classes(
-    backend_type: MoeBackendType, quant_algo: QuantAlgo | None = None
-) -> tuple[type[MoE], ...]:
-    """The classes a resolution walk would try, in its order; empty if none.
+def get_test_impl_ids(families: list[MoeTestFamily]) -> list[str]:
+    """List implementation IDs for a test matrix.
 
-    A tuple and not one class because CUTLASS publishes ``fp8_block_scales``
-    twice, as the SM90 and SM120 leaves, and resolution asks each. A caller
-    asking whether a case is *supported* has to ask the same way, or it skips
-    cases the layer under test goes on to serve.
+    Args:
+        families: Test families to include.
 
-    :func:`find_backend_class` stays for callers that want to name one class.
+    Returns:
+        Matching IDs in ``IMPL_PRIORITY`` order, or an empty list if none match.
+
+    Raises:
+        ValueError: If an ID in the priority list cannot be mapped to a test family.
     """
-    if backend_type is MoeBackendType.CUTLASS:
-        return cutlass_leaves_in_resolution_order(quant_algo)
-    cls = find_backend_class(backend_type, quant_algo)
-    return () if cls is None else (cls,)
+    return [
+        cls.descriptor.impl_id
+        for cls in IMPL_PRIORITY
+        if getattr(cls, "descriptor", None) is not None
+        and impl_test_family(cls.descriptor.impl_id) in families
+    ]
+
+
+def impl_serves_quant(impl_id: str, quant_algo: QuantAlgo | None) -> bool:
+    """Check the quantization format published by a MoE implementation.
+
+    Args:
+        impl_id: Full implementation ID.
+        quant_algo: Quantization algorithm, or ``None`` for unquantized.
+
+    Returns:
+        Whether the ID's quantization field matches the canonical format.
+
+    Raises:
+        ValueError: If the implementation ID is malformed.
+    """
+    return MoEImplId.parse(impl_id).quant == normalize_quant(canonical_quant(quant_algo))
+
+
+def get_test_impl_id(family: MoeTestFamily, quant_algo: QuantAlgo | None) -> str:
+    """Find the unique implementation for a test family and quantization format.
+
+    Args:
+        family: Test family to search.
+        quant_algo: Quantization algorithm, or ``None`` for an unquantized implementation.
+
+    Returns:
+        The full ID of the implementation matching the family and canonical quantization format.
+
+    Raises:
+        ValueError: If zero or multiple implementations match. For an ambiguous
+            match, specify the intended implementation's full ID in the test.
+    """
+    matches = [
+        impl_id for impl_id in get_test_impl_ids([family]) if impl_serves_quant(impl_id, quant_algo)
+    ]
+    if len(matches) != 1:
+        quant = normalize_quant(canonical_quant(quant_algo))
+        raise ValueError(f"Test must name one exact impl for {family}/{quant}: {matches}")
+    return matches[0]
 
 
 # ============================================================================
@@ -259,29 +254,8 @@ def _is_fp4_fp8_standalone_gemm_available() -> bool:
     return result
 
 
-def _is_sm103_gpu() -> bool:
-    """Return whether the current test GPU is an SM103 device such as B300."""
-    if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability(0) == (10, 3)
-
-
-def skip_trtllm_bf16_on_sm103(
-    backend_type: MoeBackendType,
-    quant_algo: Optional[QuantAlgo],
-    dtype: torch.dtype,
-) -> None:
-    """Explicitly skip TRTLLM BF16 tests on SM103."""
-    if backend_type == MoeBackendType.TRTLLM and quant_algo is None and dtype == torch.bfloat16:
-        if _is_sm103_gpu():
-            pytest.skip(
-                "FIXME: TRTLLMGenFusedMoE BF16 (FlashInfer backend) is skipped on SM103 "
-                "due to CUDA errors"
-            )
-
-
 def should_skip_trtllm(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo],
     model_config: "MoeModelConfig",
     routing_method_cls=None,
@@ -289,6 +263,8 @@ def should_skip_trtllm(
     seq_len: Optional[int] = None,
     moe_tp_size: int = 1,
     parallel_mode: Optional[str] = None,
+    dtype: Optional[torch.dtype] = None,
+    activation_type: Optional[ActivationType] = None,
 ) -> Optional[str]:
     """
     Check TRTLLM Gen backend specific constraints.
@@ -307,11 +283,13 @@ def should_skip_trtllm(
         moe_tp_size: MoE TP parallelism size (default: 1, no TP sharding)
         parallel_mode: Optional multi-GPU parallel mode label (e.g. "DEP",
             "DTP", "TTP", "TEP") for parallel-mode-specific constraints.
+        dtype: Activation dtype for configuration-specific accuracy skips.
+        activation_type: Activation kind for configuration-specific accuracy skips.
 
     Returns:
         Skip reason string if test should be skipped, None otherwise
     """
-    if backend_type != MoeBackendType.TRTLLM:
+    if backend_type != MoeTestFamily.TRTLLM:
         return None
 
     # Routing method compatibility check (used by test_moe_module.py)
@@ -454,22 +432,30 @@ def should_skip_trtllm(
                 f"[Potential Bug] TRTLLMGenFusedMoE NVFP4 with large intermediate_size "
                 f"has known accuracy issues (intermediate_size={intermediate_size} >= 14336)."
             )
-        # NVFP4 flaky tactic failures with large model configs at seq=8.
-        # For example of observed failures:
-        #   - act=Relu2-e60_k4_h2048_i1408-seq=8: tactic[28] tile [32,36],
-        #     12.79% mismatch, 187/188 tactics pass.
+        # Keep unvalidated NVFP4 seq=8 configurations skipped, except for
+        # the restored Relu2 case below. This exemption assumes the single-GPU
+        # generators in test_moe_impl.py; multi-GPU sweeps use SwiGLU.
+        is_restored_relu2_seq8_case = (
+            model_config == MoeModelConfig(60, 4, 2048, 1408)
+            and dtype == torch.bfloat16
+            and activation_type == ActivationType.Relu2
+            and routing_method_cls is RenormalizeMoeRoutingMethod
+            and not swiglu_gptoss_style
+        )
         if (
             num_experts >= 60
             and model_config.top_k >= 4
             and model_config.hidden_size >= 2048
             and model_config.intermediate_size >= 1408
             and seq_len == 8
+            and not is_restored_relu2_seq8_case
         ):
             return (
-                f"[Potential Bug] TRTLLMGenFusedMoE NVFP4 with large model config"
+                f"TRTLLMGenFusedMoE NVFP4 seq_len=8 with large model config "
                 f"(num_experts={num_experts}, top_k={model_config.top_k}, "
-                f"hidden_size={model_config.hidden_size}, intermediate_size={model_config.intermediate_size})"
-                f"and seq_len=8: flaky happen tactics failure with tactic[24] and tactic[28]"
+                f"hidden_size={model_config.hidden_size}, intermediate_size={model_config.intermediate_size}) "
+                "is not yet validated on B200/B300; lift it per configuration once all tactics "
+                "pass the accuracy check"
             )
         # Issue: NVFP4 with large expert count + large hidden_size
         # has a single FP4BlockScaleMoERunner tactic with accuracy failure.
@@ -505,51 +491,10 @@ def should_skip_trtllm(
                 f"(mismatch ~20-22%). CUTLASS backend with the same config passes."
             )
 
-    # W4A8_MXFP4_FP8 used to share the GatedMLP+W4A8MXFP4FP8LinearMethod
-    # reference path with W4A8_MXFP4_MXFP8 and hit a ~50-70x ref-vs-fused gap
-    # caused by the ref module's dynamic FP8 quantization being miswired to
-    # ``trtllm::w4a8_mxfp4_fp8_gemm`` (FP4GemmType.W4A8_MXFP4_MXFP8, which
-    # expects per-block activation scales with alpha=1). The reference now
-    # dequantizes the MXFP4 weights at load time AND emulates the kernel's
-    # static per-tensor FP8 round-trip on FC1 and FC2 inputs (see
-    # ``MXFP4FP8RefGatedMLPFusedMoE.forward``), so the generic / default
-    # SwiGLU configs (any top_k, any model shape) see the same FP8 noise as
-    # the fused kernel and pass.
-    #
-    # The remaining failure surface is
-    # W4A8_MXFP4_FP8 + TRTLLM-Gen + ``swiglu_gptoss_style=True`` (any top_k,
-    # any model shape, single- or multi-GPU). The element-wise reproducer at
-    # ``tests/unittest/_torch/moe/test_w4a8_mxfp4_fp8_divergence_repro.py``
-    # holds the model config / weights / input identical and only toggles
-    # the SwiGLU shape; on ``e60_k4_h2048_i1408 seq=1`` it shows:
-    #   * default SwiGLU (alpha=1, beta=0, limit=inf):
-    #       kernel ~ ref (1.00x magnitude, 0% mismatch_frac, PASS)
-    #   * gpt-oss SwiGLU (alpha=1.702, beta=1.0, limit=7.0):
-    #       kernel ~ 600-800x SMALLER than ref (94% mismatch_frac, FAIL)
-    # Eight ref variants that toggle gate clamp single/double-sided, drop
-    # the ``+beta`` term, drop the limit clamp, or skip the FC1/FC2 FP8
-    # round-trip all stay at ~94% mismatch, so the ref activation algebra
-    # is not the source. The CUTLASS backend with the same gpt-oss SwiGLU
-    # passes (Phase B verification, 16 passed / 0 failed). The bug is
-    # therefore in the TRTLLM-Gen kernel's gpt-oss SwiGLU code path itself
-    # (likely a wrong scale wired into the gpt-oss epilogue path - see
-    # ``GemmGatedActOptions.h`` ``scaleC`` / ``dequantScaleAb`` plumbing).
-    #
-    # Skip removal must be tied to the kernel bug fix tracked in
-    # https://nvbugspro.nvidia.com/bug/6178914.
-    if quant_algo == QuantAlgo.W4A8_MXFP4_FP8 and swiglu_gptoss_style:
-        return (
-            "[Kernel Bug NVBUG-6178914] TRTLLMGenFusedMoE W4A8_MXFP4_FP8 with "
-            "swiglu_gptoss_style: the kernel produces output ~600-800x smaller "
-            "than the bf16 reference across all top_k / model shapes / "
-            "parallel modes, while the same kernel matches ref under default "
-            "SwiGLU and CUTLASS matches ref under gpt-oss SwiGLU. Bug is "
-            "isolated to the TRTLLM-Gen gpt-oss SwiGLU epilogue scale path."
-        )
-
     # TP per-shard alignment: when moe_tp_size > 1, intermediate_size is sharded.
-    # MXFP4 variants (W4A16_MXFP4, W4A8_MXFP4_MXFP8) auto-pad to 128 alignment,
-    # but other quants (FP8_BLOCK_SCALES, NVFP4, W4A8_NVFP4_FP8) crash:
+    # MXFP4 variants (W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8) auto-pad to
+    # 128 alignment, but other quants (FP8_BLOCK_SCALES, NVFP4, W4A8_NVFP4_FP8)
+    # crash:
     #   - FP8_BLOCK_SCALES: block scale tensor size mismatch
     #     (ceil(per_shard/128) vs floor(per_shard/128))
     #   - NVFP4: unswizzle_sf shape '[-1, w3_w1, 128]' invalid
@@ -572,7 +517,7 @@ def should_skip_trtllm(
 
 
 def should_skip_cutedsl(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo],
     model_config: "MoeModelConfig" = None,
     comm_method: Optional[str] = None,
@@ -585,7 +530,7 @@ def should_skip_cutedsl(
     Returns:
         Skip reason string if test should be skipped, None otherwise
     """
-    if backend_type not in (MoeBackendType.CUTEDSL, MoeBackendType.CUTEDSL_FC12):
+    if backend_type not in (MoeTestFamily.CUTEDSL, MoeTestFamily.CUTEDSL_FC12):
         return None
 
     if model_config is None:
@@ -593,6 +538,28 @@ def should_skip_cutedsl(
 
     backend_name = backend_type.value  # "CUTEDSL" or "CUTEDSL_FC12"
     intermediate_size = model_config.intermediate_size
+
+    # MXFP8 is served by the CuteDSL fused FC1+FC2 kernel, whose
+    # geometry is fixed: the FC1 scale-factor gather reads 16-byte chunks
+    # (16 UE8M0 scales x 32 elements = 512 K elements per row), the FC2 K /
+    # FC1 N extents must be whole 128-wide MMA tiles, and the gate/up
+    # interleave needs a 128-aligned expanded intermediate. Mirrors the
+    # checks in MXFP8CuteDslFusedMoEMethod.create_weights and the fused op.
+    if quant_algo == QuantAlgo.MXFP8:
+        hidden_size = model_config.hidden_size
+        per_shard = intermediate_size // moe_tp_size if moe_tp_size > 1 else intermediate_size
+        if hidden_size % 512 != 0:
+            return (
+                f"{backend_name} MXFP8: hidden_size={hidden_size} must be a "
+                "multiple of 512 (16-byte FC1 scale-factor gather in the fused "
+                "FC12 kernel)."
+            )
+        if per_shard % 128 != 0:
+            return (
+                f"{backend_name} MXFP8: per-shard intermediate_size={per_shard} "
+                "must be a multiple of 128 (fused FC12 kernel MMA tile / gate-up "
+                "interleave)."
+            )
 
     # NVFP4 with Llama4Renormalize routing has significant accuracy issues.
     # CuteDSL quantizes the FC1 output to NVFP4 from the fp32 accumulator, while
@@ -646,7 +613,7 @@ def should_skip_cutedsl(
 
 
 def should_skip_cutlass(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     comm_method: Optional[str] = None,
     quant_algo: Optional[QuantAlgo] = None,
     model_config: "MoeModelConfig" = None,
@@ -660,7 +627,7 @@ def should_skip_cutlass(
     Returns:
         Skip reason string if test should be skipped, None otherwise
     """
-    if backend_type != MoeBackendType.CUTLASS:
+    if backend_type != MoeTestFamily.CUTLASS:
         return None
 
     # W4A16_MXFP4 is the SM90 member of the MXFP4 family, and the family is the
@@ -715,7 +682,7 @@ def should_skip_cutlass(
 
 
 def should_skip_deepgemm(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     comm_method: Optional[str] = None,
     quant_algo: Optional[QuantAlgo] = None,
     model_config: "MoeModelConfig" = None,
@@ -727,7 +694,7 @@ def should_skip_deepgemm(
     Returns:
         Skip reason string if test should be skipped, None otherwise
     """
-    if backend_type != MoeBackendType.DEEPGEMM:
+    if backend_type != MoeTestFamily.DEEPGEMM:
         return None
 
     # TP per-shard alignment: FP8_BLOCK_SCALES requires 128-aligned per-shard
@@ -748,7 +715,7 @@ def should_skip_deepgemm(
 
 
 def should_skip_densegemm(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo] = None,
     model_config: "MoeModelConfig" = None,
     comm_method: Optional[str] = None,
@@ -771,7 +738,7 @@ def should_skip_densegemm(
     Returns:
         Skip reason string if test should be skipped, None otherwise
     """
-    if backend_type != MoeBackendType.DENSEGEMM:
+    if backend_type != MoeTestFamily.DENSEGEMM:
         return None
 
     # DenseGEMM only supports NVFP4
@@ -824,7 +791,7 @@ def should_skip_densegemm(
 
 
 def should_skip_megamoe_deepgemm(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo] = None,
     dtype: Optional[torch.dtype] = None,
     model_config: "MoeModelConfig" = None,
@@ -839,7 +806,7 @@ def should_skip_megamoe_deepgemm(
     backends share the FUSED_COMM contract but have different quant/shape
     constraints (W4A8_MXFP4_MXFP8 + 512-aligned vs NVFP4 + 32-aligned).
     """
-    if backend_type != MoeBackendType.MEGAMOE_DEEPGEMM:
+    if backend_type != MoeTestFamily.MEGAMOE_DEEPGEMM:
         return None
 
     if not torch.cuda.is_available():
@@ -876,28 +843,8 @@ def should_skip_megamoe_deepgemm(
     return None
 
 
-def should_skip_cute_dsl_b12x(
-    backend_type: MoeBackendType,
-    comm_method: Optional[str] = None,
-    moe_tp_size: int = 1,
-    parallel_mode: Optional[str] = None,
-) -> Optional[str]:
-    """Check multi-rank constraints omitted from the capability query."""
-    if backend_type != MoeBackendType.CUTE_DSL_B12X:
-        return None
-
-    if comm_method is not None or parallel_mode is not None:
-        return (
-            "CuteDslB12xFusedMoE rejects expert parallelism / alltoall; "
-            f"got comm_method={comm_method}, parallel_mode={parallel_mode}."
-        )
-    if moe_tp_size != 1:
-        return f"CuteDslB12xFusedMoE requires ep_size=1; got moe_tp_size={moe_tp_size}."
-    return None
-
-
 def should_skip_megamoe_cutedsl(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo] = None,
     dtype: Optional[torch.dtype] = None,
     model_config: "MoeModelConfig" = None,
@@ -920,7 +867,7 @@ def should_skip_megamoe_cutedsl(
     kernel's already-global routed output. TP modes shard intermediate, which
     would break the per-slot weight layout.
     """
-    if backend_type != MoeBackendType.MEGAMOE_CUTEDSL:
+    if backend_type != MoeTestFamily.MEGAMOE_CUTEDSL:
         return None
 
     if not torch.cuda.is_available():
@@ -1070,9 +1017,8 @@ def should_skip_routing_method(
 
 
 def supports_autotuner_capture(
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     _quant_algo: Optional[QuantAlgo],
-    use_flashinfer: bool,
 ) -> bool:
     """
     Determine if a backend+quant_algo combination supports AutoTuner capture/replay.
@@ -1089,15 +1035,12 @@ def supports_autotuner_capture(
     # autotuner capture (fused kernels own dispatch+combine, b12x has its own
     # dispatch/replay state).
     if backend_type in (
-        MoeBackendType.DEEPGEMM,
-        MoeBackendType.MEGAMOE_DEEPGEMM,
-        MoeBackendType.MEGAMOE_CUTEDSL,
-        MoeBackendType.CUTE_DSL_B12X,
-        MoeBackendType.MARLIN,
+        MoeTestFamily.DEEPGEMM,
+        MoeTestFamily.MEGAMOE_DEEPGEMM,
+        MoeTestFamily.MEGAMOE_CUTEDSL,
+        MoeTestFamily.CUTE_DSL_B12X,
+        MoeTestFamily.MARLIN,
     ):
-        return False
-
-    if use_flashinfer:
         return False
 
     return True
@@ -1138,11 +1081,15 @@ def build_test_activation(
     # cover the kinds this sweep supplies constants for, and a kind added to
     # ``ACTIVATION_PAYLOAD`` with a carrier of its own has to get that carrier.
     payload = ACTIVATION_PAYLOAD[kind]
-    return SimpleActivation(kind=kind) if payload is SimpleActivation else payload()
+    return (
+        SimpleActivation(kind=kind)
+        if payload is SimpleActivation
+        else cast(Callable[[], MoEActivation], payload)()
+    )
 
 
 def get_quick_skip_reason(
-    backend_type: MoeBackendType,
+    impl_id: str,
     quant_algo: Optional[QuantAlgo],
     dtype: torch.dtype,
     model_config: "MoeModelConfig",
@@ -1150,14 +1097,16 @@ def get_quick_skip_reason(
     swiglu_gptoss_style: bool = False,
     seq_len: Optional[int] = None,
     activation_type: ActivationType = ActivationType.Swiglu,
+    *,
+    b12x_mapping: Mapping | None = None,
 ) -> Optional[str]:
     """Return the first reason a test configuration is unsupported.
 
     ``activation_type`` is a parameter rather than a constant because it is a
     selection input: a leaf declares which kinds it reaches, so a caller that
     parametrizes over Relu2 or SiTu and does not pass it here would prune its
-    sweep against the verdict for SwiGLU. Defaulted because today's callers
-    sweep SwiGLU only, and that is the historical shape of every MoE signature.
+    sweep against the verdict for SwiGLU. The default preserves SwiGLU-only
+    callers; generators sweeping other activations must pass their current kind.
     """
     import logging as _logging
 
@@ -1167,18 +1116,9 @@ def get_quick_skip_reason(
     trtllm_logger.setLevel(_logging.ERROR)
 
     try:
-        # Every candidate a run would try, in resolution's order, because
-        # resolution falls through to the next leaf publishing the format when
-        # one rejects. Asking a single pre-picked class would skip cases the
-        # layer under test goes on to serve.
-        candidates = find_backend_classes(backend_type, quant_algo)
-        if not candidates:
-            # No leaf of this family publishes the format. Asked as a query,
-            # so any other failure in the lookup still raises instead of being
-            # reported as a skip.
-            quant = normalize_quant(canonical_quant(quant_algo))
-            return f"no {backend_type.value} implementation for quant={quant}"
-        is_minimax_megamoe = backend_type == MoeBackendType.MEGAMOE_CUTEDSL and swiglu_gptoss_style
+        impl_cls = get_impl_class(impl_id)
+        backend_type = impl_test_family(impl_id)
+        is_minimax_megamoe = backend_type == MoeTestFamily.MEGAMOE_CUTEDSL and swiglu_gptoss_style
         # Eligibility reads *which* constants an activation carries, not just
         # its kind: a backend declaring ``limit=UNSUPPORTED`` serves unclamped
         # SwiGLU and rejects clamped SwiGLU, and both are
@@ -1222,7 +1162,6 @@ def get_quick_skip_reason(
                 else activation_constant_names(activation)
             ),
         )
-        # Multi-rank constraints are checked by the helpers below.
         deployment = MoEDeployment(
             ep_size=1,
             tp_size=1,
@@ -1231,15 +1170,17 @@ def get_quick_skip_reason(
             num_slots=0 if model_config is None else model_config.num_experts,
             env=collect_moe_environment(),
         )
-        reason = None
-        for backend_cls in candidates:
-            verdict = backend_cls.can_implement(problem, deployment)
-            if verdict.eligible:
-                reason = None
-                break
-            reason = f"{verdict.reject_reason.value}: {verdict.detail}"
-        if reason is not None:
-            return reason
+        if backend_type == MoeTestFamily.CUTE_DSL_B12X and b12x_mapping is not None:
+            deployment = replace(
+                deployment,
+                ep_size=b12x_mapping.moe_ep_size,
+                tp_size=b12x_mapping.moe_tp_size,
+                parallel_size=b12x_mapping.tp_size,
+                use_dp=b12x_mapping.enable_attention_dp,
+            )
+        verdict = impl_cls.can_implement(problem, deployment)
+        if not verdict.eligible:
+            return f"{verdict.reject_reason.value}: {verdict.detail}"
 
         # Chain skip checks: routing method, then per-backend constraints
         skip_checks = [
@@ -1251,6 +1192,8 @@ def get_quick_skip_reason(
                 routing_method_cls,
                 swiglu_gptoss_style,
                 seq_len=seq_len,
+                dtype=dtype,
+                activation_type=activation_type,
             ),
             lambda: should_skip_cutlass(
                 backend_type,
@@ -1282,7 +1225,6 @@ def get_quick_skip_reason(
                 model_config=model_config,
                 swiglu_gptoss_style=swiglu_gptoss_style,
             ),
-            lambda: should_skip_cute_dsl_b12x(backend_type),
         ]
         for check in skip_checks:
             skip_reason = check()
@@ -1291,7 +1233,7 @@ def get_quick_skip_reason(
 
         # DEEPGEMM/DENSEGEMM: float16 reference module constraint
         if (
-            backend_type in (MoeBackendType.DEEPGEMM, MoeBackendType.DENSEGEMM)
+            backend_type in (MoeTestFamily.DEEPGEMM, MoeTestFamily.DENSEGEMM)
             and dtype == torch.float16
         ):
             return f"{backend_type.value} reference module requires bfloat16 input"
@@ -1310,7 +1252,7 @@ def get_quick_skip_reason(
                     QuantAlgo.W4A8_MXFP4_FP8,
                     QuantAlgo.W4A8_MXFP4_MXFP8,
                 }
-                is_trtllm_backend = backend_type == MoeBackendType.TRTLLM
+                is_trtllm_backend = backend_type == MoeTestFamily.TRTLLM
                 if not (is_trtllm_backend and is_mxfp4_variant):
                     return (
                         f"Non-128-aligned sizes (h={hidden_size}, i={intermediate_size}) "
@@ -1321,6 +1263,85 @@ def get_quick_skip_reason(
 
     finally:
         trtllm_logger.setLevel(original_level)
+
+
+class ExpectedMxfp8FusedFc12Sm(NamedTuple):
+    """What the MXFP8 fused FC12 leaf must declare for one SM."""
+
+    # The full-GPU ``torch.ops.trtllm`` op.
+    op_name: str
+    # Exactly the CuTe DSL dependencies ``can_implement`` requires.
+    deps: frozenset[MoEDep]
+    # Whether ``quantize_input`` leaves raw input for the op's reset to quantize.
+    defers_input_quant: bool
+
+
+# The MXFP8 fused FC12 leaf's per-SM declarations, written out by hand rather
+# than read from ``TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs``, so a wrong table
+# row fails the tests that parametrize from this one.
+_MXFP8_FUSED_FC12_BLACKWELL_EXPECTED = ExpectedMxfp8FusedFc12Sm(
+    op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+    deps=frozenset({MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL}),
+    defers_input_quant=False,
+)
+MXFP8_FUSED_FC12_EXPECTED_SMS = {
+    100: _MXFP8_FUSED_FC12_BLACKWELL_EXPECTED,
+    103: _MXFP8_FUSED_FC12_BLACKWELL_EXPECTED,
+    107: ExpectedMxfp8FusedFc12Sm(
+        op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+        deps=frozenset({MoEDep.CUTEDSL_RUBIN, MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN}),
+        defers_input_quant=True,
+    ),
+}
+
+
+# The smallest MXFP8 layer the fused FC12 leaf accepts on every SM it supports:
+# hidden a multiple of the 512-element FC1 scale gather, intermediate a multiple
+# of the 128-row MMA tile.
+_MXFP8_FUSED_FC12_GATE_CONFIG = MoeModelConfig(
+    num_experts=8, top_k=2, hidden_size=512, intermediate_size=128
+)
+
+
+def mxfp8_fused_fc12_skip_reason(op_name: Optional[str] = None) -> Optional[str]:
+    """Why the MXFP8 fused FC12 leaf, or the op named, cannot run on this device.
+
+    The leaf's ``can_implement`` answers through ``get_quick_skip_reason``, so
+    the SM and CuTe DSL dependency gates are the leaf's own SM table
+    (``TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs``) rather than a copy. With
+    ``op_name`` (a ``torch.ops.trtllm`` op name), the table must also launch
+    that op on this SM: an op test of the Rubin kernel skips on Blackwell.
+
+    Raises:
+        ValueError: ``op_name`` is not the full-GPU op of any SM in the table,
+            so a typo or a renamed op fails at collection instead of skipping.
+    """
+    sm_specs = TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs
+    if op_name is not None and op_name not in {spec.op_name for spec in sm_specs.values()}:
+        raise ValueError(
+            f"{op_name!r} is not an MXFP8 fused FC12 op the leaf launches: "
+            f"{sorted({spec.op_name for spec in sm_specs.values()})}"
+        )
+    reason = get_quick_skip_reason(
+        TrtllmCutedslFusedFc12Mxfp8Impl.descriptor.impl_id,
+        QuantAlgo.MXFP8,
+        torch.bfloat16,
+        _MXFP8_FUSED_FC12_GATE_CONFIG,
+    )
+    if reason is not None:
+        return f"MXFP8 fused FC12 MoE unavailable: {reason}"
+    if op_name is not None:
+        sm = collect_moe_environment().sm
+        spec = sm_specs[sm]
+        if spec.op_name != op_name:
+            return f"SM{sm} runs {spec.op_name}, not {op_name}"
+    return None
+
+
+def requires_mxfp8_fused_fc12(op_name: Optional[str] = None) -> pytest.MarkDecorator:
+    """A ``skipif`` mark for :func:`mxfp8_fused_fc12_skip_reason`, evaluated at collection."""
+    reason = mxfp8_fused_fc12_skip_reason(op_name)
+    return pytest.mark.skipif(reason is not None, reason=reason or "")
 
 
 # ============================================================================
@@ -1370,7 +1391,7 @@ def replay_tactics_and_check(
     run_moe_fn: Callable[[], torch.Tensor],
     check_accuracy_fn: Callable[[torch.Tensor, torch.Tensor], None],
     ref_output: torch.Tensor,
-    backend_type: MoeBackendType,
+    backend_type: MoeTestFamily,
     quant_algo: Optional[QuantAlgo],
     fail_fast: bool = False,
 ) -> None:
@@ -1444,7 +1465,7 @@ _CI_ROUTING_METHODS = {"Renormalize", "DeepSeekV3"}
 
 
 def should_skip_to_accelerate_ci(
-    backend_type: "MoeBackendType",
+    backend_type: "MoeTestFamily",
     quant_algo: Optional[QuantAlgo],
     model_config: "MoeModelConfig",
     routing_method_cls=None,
@@ -1493,11 +1514,11 @@ def should_skip_to_accelerate_ci(
         return None
 
     # --- Rule 0: Skip gated and unquantized (quant=None) for most backends ---
-    # Keep TRTLLM BF16 for FlashInfer and CuteDSL BF16 with locality domain for the
-    # dedicated locality domain backend matrix.
+    # Keep TRTLLM BF16, and CuteDSL BF16 with locality domain for the dedicated
+    # locality domain backend matrix.
     keeps_unquantized_bf16_coverage = dtype == torch.bfloat16 and (
-        backend_type == MoeBackendType.TRTLLM
-        or (backend_type == MoeBackendType.CUTEDSL and enable_locality_domains)
+        backend_type == MoeTestFamily.TRTLLM
+        or (backend_type == MoeTestFamily.CUTEDSL and enable_locality_domains)
     )
     if (
         quant_algo is None
@@ -1507,7 +1528,7 @@ def should_skip_to_accelerate_ci(
         return "[CI accel] Skip unquantized (quant=None) in CI"
 
     # --- Rule 0a: MARLIN backend only runs NVFP4 on Ada/Hopper (SM89-SM99) ---
-    if backend_type == MoeBackendType.MARLIN:
+    if backend_type == MoeTestFamily.MARLIN:
         from tensorrt_llm._torch.utils import is_nvfp4_marlin_supported_sm
         from tensorrt_llm._utils import get_sm_version
 
@@ -1559,7 +1580,7 @@ def should_skip_to_accelerate_ci(
         routing_name = routing_method_cls.__name__.replace("MoeRoutingMethod", "")
         if routing_name not in _CI_ROUTING_METHODS:
             allows_full_routing = (
-                backend_type == MoeBackendType.CUTLASS or backend_type == MoeBackendType.TRTLLM
+                backend_type == MoeTestFamily.CUTLASS or backend_type == MoeTestFamily.TRTLLM
             ) and quant_algo == QuantAlgo.NVFP4
             if not allows_full_routing:
                 return (
@@ -1591,12 +1612,35 @@ def module_timer(request):
 # Base Test Config Iterator
 # ============================================================================
 def iter_base_test_configs(
-    swiglu_combos, model_configs, seq_lens, dtypes, backend_types, quant_algos, routing_methods=None
-):
+    swiglu_combos: list[tuple[float, float, float]],
+    model_configs: list[MoeModelConfig],
+    seq_lens: list[int],
+    dtypes: list[torch.dtype],
+    impl_ids: list[str],
+    quant_algos: list[QuantAlgo | None],
+    routing_methods: list[type] | None = None,
+    *,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    b12x_mapping: Mapping | None = None,
+) -> Iterator[
+    tuple[
+        float,
+        float,
+        float,
+        MoeModelConfig,
+        int,
+        torch.dtype,
+        str,
+        QuantAlgo | None,
+        type,
+        str | None,
+        str,
+    ]
+]:
     """
     Iterate over base test configurations using itertools.product.
 
-    This is shared by test_moe_backend.py and test_moe_module.py.
+    This is shared by test_moe_impl.py and test_moe_module.py.
     When routing_methods is None, defaults to [RenormalizeMoeRoutingMethod].
 
     Args:
@@ -1604,35 +1648,43 @@ def iter_base_test_configs(
         model_configs: List of MoeModelConfig
         seq_lens: List of sequence lengths
         dtypes: List of data types
-        backend_types: List of backend types
+        impl_ids: Full registered implementation IDs
         quant_algos: List of quantization algorithms
         routing_methods: List of routing method classes (default: [RenormalizeMoeRoutingMethod])
+        activation_type: Activation kind for eligibility and accuracy skip checks.
+        b12x_mapping: Use the worker topology for B12x eligibility and TP shard alignment.
 
     Yields:
         Tuple of (swiglu_alpha, swiglu_beta, swiglu_limit, model_config, seq_len,
-                  dtype, backend_type, quant_algo, routing_method_cls, skip_reason, base_test_id)
+                  dtype, impl_id, quant_algo, routing_method_cls, skip_reason, base_test_id)
     """
     if routing_methods is None:
-        from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
-
         routing_methods = [RenormalizeMoeRoutingMethod]
 
+    impl_quant_pairs = [
+        (impl_id, quant_algo)
+        for impl_id in impl_ids
+        for quant_algo in quant_algos
+        if impl_serves_quant(impl_id, quant_algo)
+    ]
     for (
         swiglu_alpha,
         swiglu_beta,
         swiglu_limit,
-    ), model_config, seq_len, dtype, backend_type, quant_algo, routing_method_cls in product(
-        swiglu_combos, model_configs, seq_lens, dtypes, backend_types, quant_algos, routing_methods
+    ), model_config, seq_len, dtype, (impl_id, quant_algo), routing_method_cls in product(
+        swiglu_combos, model_configs, seq_lens, dtypes, impl_quant_pairs, routing_methods
     ):
         swiglu_gptoss_style = swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
         skip_reason = get_quick_skip_reason(
-            backend_type,
+            impl_id,
             quant_algo,
             dtype,
             model_config,
             routing_method_cls,
             swiglu_gptoss_style=swiglu_gptoss_style,
             seq_len=seq_len,
+            activation_type=activation_type,
+            b12x_mapping=b12x_mapping,
         )
         routing_name = routing_method_cls.__name__.replace("MoeRoutingMethod", "")
         swiglu_id = (
@@ -1642,7 +1694,7 @@ def iter_base_test_configs(
         )
         base_test_id = (
             f"{swiglu_id}{model_config}-seq={seq_len}-dtype={dtype}-"
-            f"backend={backend_type.value}-quant={quant_algo}-routing={routing_name}"
+            f"impl={impl_id}-quant={quant_algo}-routing={routing_name}"
         )
         yield (
             swiglu_alpha,
@@ -1651,9 +1703,78 @@ def iter_base_test_configs(
             model_config,
             seq_len,
             dtype,
-            backend_type,
+            impl_id,
             quant_algo,
             routing_method_cls,
             skip_reason,
             base_test_id,
         )
+
+
+# ============================================================================
+# RL weight refit
+# ============================================================================
+
+
+def _refit_extension(model: torch.nn.Module):
+    """A ``WorkerExtension`` that serves ``model`` in place of a running engine.
+
+    Its ``begin_weight_update`` and ``finalize_weight_update`` then run the
+    engine's own refit walk over ``model``: which modules it visits, which
+    hooks it calls, and in which order. Only what they touch outside the model
+    is stubbed, namely the model loader's update session and the
+    torch.compile unwrap.
+    """
+    # Imported here: rlhf_utils pulls in the Ray executor, which the other users
+    # of these utilities do not need.
+    from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
+
+    extension = WorkerExtension.__new__(WorkerExtension)
+    extension.engine = SimpleNamespace(
+        model_engine=SimpleNamespace(
+            model=model,
+            model_loader=MagicMock(),
+            unwrap_compiled_model_for_refit=MagicMock(),
+        )
+    )
+    return extension
+
+
+def begin_moe_refit(model: torch.nn.Module) -> None:
+    """Run ``WorkerExtension.begin_weight_update`` over ``model``."""
+    _refit_extension(model).begin_weight_update()
+
+
+def finalize_moe_refit(model: torch.nn.Module) -> None:
+    """Run ``WorkerExtension.finalize_weight_update`` over ``model``, then wait for the device."""
+    _refit_extension(model).finalize_weight_update()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def refit_moe_in_buckets(model: torch.nn.Module, buckets: list[dict[str, torch.Tensor]]) -> None:
+    """One RL refit of ``model``: begin, one partial load per bucket, finalize."""
+    begin_moe_refit(model)
+    for bucket in buckets:
+        model.load_weights([dict(bucket)], allow_partial_loading=True)
+    finalize_moe_refit(model)
+
+
+def count_separate_staging(patch: pytest.MonkeyPatch, staged: list) -> None:
+    """Record in ``staged`` every separate staging launch (not the DSV4 fused route+quant)."""
+    stage = MegaMoECuteDsl._stage_inputs
+    patch.setattr(
+        MegaMoECuteDsl,
+        "_stage_inputs",
+        lambda *a, **k: staged.append("_stage_inputs") or stage(*a, **k),
+    )
+    # Not the module's torch.ops: the worker is pickled by value, and that namespace does not pickle.
+    trtllm_ops = importlib.import_module("torch").ops.trtllm
+    for name in ("megamoe_stage_inputs", "megamoe_stage_routes"):
+        if hasattr(trtllm_ops, name):
+            staging_op = getattr(trtllm_ops, name)
+            patch.setattr(
+                trtllm_ops,
+                name,
+                lambda *a, _op=staging_op, _name=name, **k: staged.append(_name) or _op(*a, **k),
+            )

@@ -12,8 +12,8 @@ class from. The rule maps paths, not names, so it is safe only while:
 * no code reaches into a target except the target itself and the family's
   ``routing.py``;
 * test directories mirror source directories: every target has accuracy tests in
-  ``accuracy/modeling_v2/<family>/<D>/``, and every accuracy directory names a
-  target;
+  ``accuracy/modeling_v2/<family>/<D>/`` (except the targets in
+  ``_WAIVED_ACCURACY_TARGETS``), and every accuracy directory names a target;
 * some test-db entry runs every modeling_v2 unit test, and some test-db or QA list
   entry runs every target's accuracy tests;
 * every dynamic import names a module the rule's import analysis can read.
@@ -39,7 +39,7 @@ import yaml
 
 pytestmark = pytest.mark.cpu_only
 
-_PY = "tensorrt_llm/_torch/_experimental/modeling_v2"
+_PY = "tensorrt_llm/_torch/modeling_v2"
 _CPP = "cpp/tensorrt_llm/modeling_v2"
 _UNIT = "tests/unittest/_torch/modeling_v2"
 _ACC = "tests/integration/defs/accuracy/modeling_v2"
@@ -242,7 +242,36 @@ def test_accuracy_directories_are_targets(repo: Path = _REPO):
 
 # Families that ship directly constructed components without a registered model.
 # An exemption is invalid as soon as routing or registry imports are introduced.
-_COMPONENT_ONLY_FAMILIES: set[str] = {"beam"}
+_COMPONENT_ONLY_FAMILIES: set[str] = {"inkling2"}
+
+# Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
+# test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
+_WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "kimi_k31/kimi_k31_pro_nvfp4__sm_107__helix8": (
+        "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
+        "on six trays), which no CI stage or QA launcher can start"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1": (
+        "disaggregated one-GPU DWDP context servers (16 Rubin GPUs on four trays) paired with a "
+        "disaggregated generation server; no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__dep16": (
+        "a disaggregated DEP16 generation server behind 16 DWDP context servers (32 Rubin GPUs "
+        "on eight trays); no CI stage or QA functional launcher starts this deployment "
+        "(multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moeep8": (
+        "a disaggregated Helix CP8 MoE EP8 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moetp2ep4": (
+        "a disaggregated Helix CP8 MoE TP2xEP4 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+}
 
 
 def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
@@ -253,6 +282,7 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
     same way, and tests a family whole while one of its returns is unknown.
     """
     problems = []
+    waived = set()
     for family_dir in _families(repo):
         routing = family_dir / "routing.py"
         where = routing.relative_to(repo)
@@ -277,11 +307,23 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
                     f"{where}:{node.lineno}: returns something other than a name bound only by "
                     "`from .<D>.<module> import <Class>`, so its target is unknown"
                 )
+            elif f"{family_dir.name}/{target}" in _WAIVED_ACCURACY_TARGETS:
+                waived.add(f"{family_dir.name}/{target}")
             elif not (repo / _ACC / family_dir.name / target).is_dir():
                 problems.append(
                     f"{where}:{node.lineno}: {node.value.id} from {target}/ has no "
                     f"{_ACC}/{family_dir.name}/{target}/"
                 )
+    for key in sorted(_WAIVED_ACCURACY_TARGETS):
+        family = key.split("/")[0]
+        if not (repo / _PY / "models" / family).is_dir():
+            continue
+        if key not in waived:
+            problems.append(f"_WAIVED_ACCURACY_TARGETS: {key} is not a target its family routes to")
+        elif any((repo / _ACC / key).rglob("test_*.py")):
+            problems.append(
+                f"_WAIVED_ACCURACY_TARGETS: {key} has tests in {_ACC}/{key}/; remove the waiver"
+            )
     assert not problems, "\n".join(problems)
 
 
@@ -315,23 +357,42 @@ def _runs(entry: str, path: str) -> bool:
     return True
 
 
+def _qa_case(line: str) -> str:
+    """A QA list line without its optional trailing `` | HH:MM:SS`` timeout."""
+    return line.split(" | ", 1)[0].strip()
+
+
 def _qa_entries(repo: Path) -> list[str]:
-    """The QA list entries: the lines of each text list and the cases of each YAML case list."""
+    """The QA list entries: the lines of each text list and the cases of each YAML case list.
+
+    A YAML list holds its cases either as top-level ``tests: [{case: ...}, ...]`` or as
+    blocks ``<list name>: [{condition: ..., tests: [<case>, ...]}, ...]``
+    (``llm_perf_multinode.yml``).
+    """
     entries = [
-        line.strip()
-        for path in sorted((repo / _QA_LISTS).glob("*.txt"))
+        _qa_case(line)
+        for path in sorted((repo / _QA_LISTS).rglob("*.txt"))
         for line in path.read_text().splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    for path in sorted((repo / _QA_LISTS).glob("*.yml")):
+    for path in sorted((repo / _QA_LISTS).rglob("*.yml")):
         data = yaml.safe_load(path.read_text())
-        tests = data.get("tests") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        tests = data.get("tests")
         if isinstance(tests, list):
             entries.extend(
                 test["case"]
                 for test in tests
                 if isinstance(test, dict) and isinstance(test.get("case"), str)
             )
+        for key, blocks in data.items():
+            if key == "tests" or not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                block_tests = block.get("tests") if isinstance(block, dict) else None
+                if isinstance(block_tests, list):
+                    entries.extend(_qa_case(t) for t in block_tests if isinstance(t, str))
     return entries
 
 
@@ -341,10 +402,28 @@ _NO_CI_STAGE = {
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/comm": (
         "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/ops/comm": (
+        "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/comm": (
         "4 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/ops/comm": (
+        "4 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/comm": (
+        "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/comm": (
+        "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/comm": (
+        "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/ops/comm": (
+        "4 ranks on sm_103 or sm_107 (all-gather cast, DSpark Markov chain); not on a 4-GPU stage list yet"
+    ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
 }

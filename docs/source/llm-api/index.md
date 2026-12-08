@@ -133,7 +133,7 @@ The `py_executor` property contains the timed scopes in `create_py_executor()`, 
 | `speculative_decoding_resource_manager_creation_seconds` | Construct the speculative-decoding resource manager. |
 | `speculative_drafter_creation_seconds` | Construct the speculative drafter. |
 | `initial_py_executor_creation_seconds_for_kv_cache_estimation` | Construct the temporary PyExecutor for KV cache capacity estimation, which includes the initial model engine warmup. |
-| `kv_cache_capacity_configuration_seconds` | Determine final KV cache capacity from the temporary executor and available memory. |
+| `kv_cache_capacity_configuration_seconds` | Profile an eligible multimodal encoder before temporary executor allocation, then determine final KV cache capacity from the temporary executor and available memory. Includes both profiling phases when the encoder probe runs. |
 | `final_kv_cache_creation_seconds` | Construct the final KV cache retained for serving. |
 | `final_py_executor_creation_seconds` | Using the final KV cache, construct the final PyExecutor retained for serving, which includes the final model engine warmup. |
 | `worker_start_seconds` | Start the final PyExecutor worker. |
@@ -182,8 +182,8 @@ The `py_executor.model_engine_creation_seconds` timing includes the total `model
 | `draft_checkpoint_preparation_seconds` | Checkpoint preparation time for draft weights loaded as part of the model loader. |
 | `draft_weight_population_seconds` | Weight population time for draft weights loaded as part of the model loader. |
 | `draft_checkpoint_finalization_seconds` | Checkpoint finalization time for draft weights loaded as part of the model loader. |
-| `post_load_processing_seconds` | Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization and memory cleanup. |
-| `total_model_loading_seconds` | Overall model construction and loading interval measured after checkpoint configuration validation. It includes the named phases below. |
+| `post_load_processing_seconds` | Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization, memory cleanup and other work. |
+| `total_model_loading_seconds` | Overall model loading interval, from loading and validating the checkpoint configuration to the end of post-load processing. It includes the named phases above. |
 
 `trtllm-serve` exposes the same rank-0 payload in the `startup_metrics` field of the
 `GET /server_info` response:
@@ -203,6 +203,32 @@ curl http://localhost:8000/server_info
 }
 ```
 
+### Capturing Generation CUDA Graphs in One Pass (Prototype)
+
+By default the model engine captures its generation CUDA graphs in two passes: the warmup-only pass
+runs every graph shape once, so that shared buffers such as the attention workspace reach their
+largest size before any graph bakes in their addresses, and the capture pass then warms up and
+captures each shape. Setting `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` on every rank lets the final model
+engine skip the warmup-only pass:
+
+- Each shape still runs one eager warmup forward right before its capture. These forwards keep the
+  warmup MoE communication timeouts, each capture uses the serving ones, and the ranks line up
+  before each graph's first replay.
+- After the last capture, every rank checks that no captured graph's top-level attention or
+  speculative-decoding metadata tensor was reallocated, and the ranks agree on the result. If one
+  was on any rank, every rank discards the graphs and captures them again with both passes, so a
+  fallback costs one extra capture pass and logs a warning.
+- The check does not see other buffers, such as module buffers or tensors nested in the metadata.
+  Such a buffer that a smaller shape regrows after a larger shape's capture goes unnoticed, so
+  compare a model's outputs with and without the switch before relying on it.
+- The switch is ignored, with a warning, for LoRA CUDA graphs, FlashInfer MXFP8 decode GEMMs that
+  need autotuning, `TLLM_CUDA_GRAPH_GEMM_TUNING=1` on a single rank, encoder-decoder models, DWDP
+  and pipeline parallelism, and when not every rank sets it. The KV cache estimation executor
+  always uses both passes, so the KV cache size does not depend on the switch.
+- With the switch, the final model engine's `gen_cuda_graph_capture_seconds` includes each shape's
+  eager warmup forward and, after a fallback, the discarded pass; `gen_cuda_graph_warmup_seconds`
+  then covers only a fallback's warmup-only pass.
+
 ## Unified Cache for Compiled Artifacts
 
 Set `TRTLLM_CACHE_DIR` before importing TensorRT-LLM to place its compiled
@@ -216,12 +242,23 @@ configured environment variable takes precedence.
 | `TORCHINDUCTOR_CACHE_DIR` | `/tmp/torchinductor_$USER` | `inductor` |
 | `TRITON_CACHE_DIR` | `$HOME/.triton/cache` | `triton` |
 | `TORCH_EXTENSIONS_DIR` | `$HOME/.cache/torch_extensions` | `torch_extensions` |
-| `FLASHINFER_WORKSPACE_BASE` | `$HOME/.cache/flashinfer` | `flashinfer` |
+| `FLASHINFER_WORKSPACE_BASE` | `$HOME/.cache/tensorrt_llm/flashinfer/rank-N` in MPI workers (see below), `$HOME/.cache/flashinfer` otherwise | `flashinfer/rank-N` in MPI workers, `flashinfer` otherwise |
 | `CUTE_DSL_CACHE_DIR` | `/tmp/$USER/cutlass_python_cache` | `cute_dsl` |
 | `DG_JIT_CACHE_DIR` | `$HOME/.deep_gemm` | `deep_gemm` |
-| `TLLM_JIT_SHARE_DIR` | Disabled | Not set (one directory per launch, see below) |
+| `TLLM_JIT_SHARE_DIR` | Not set: `/tmp/tllm-jit-<uid>/<launch>` for a launch of several processes per node (see below) | Not set (one directory per launch, see below) |
 | `TRTLLM_DG_CACHE_DIR` | Disabled | `trtllm_deep_gemm` |
+| `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
+
+The TRTLLM-Gen FMHA JIT cache reuses NVRTC-compiled kernels across processes by
+default. Set `TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable it. The key
+includes the Gen build signature, CUDA and CUTLASS version headers, and the NVRTC
+version. In-place edits of headers can leave the key unchanged and cause stale
+cache hits. Entries contain executable GPU code, so only trusted accounts may
+modify them or redirect the cache path through its parent directories or
+symlinks. Cross-account reuse requires granting read access. Cache cleanup is
+manual. Stop processes using the cache, then delete the effective cache
+directory or delete a single signature subdirectory.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),
@@ -231,6 +268,18 @@ across model instances or long-term persistence, which may lead to errors
 and other unintended behavior. As such, we recommend using distinct 
 `TRTLLM_CACHE_DIR` caches for different models, and invalidating them anytime 
 a component in the software stack changes.
+
+TensorRT-LLM can also keep the results of `cute.compile`, which the CuTe DSL does not cache,
+so that later processes and ranks load the CuTe DSL kernels they need instead of compiling
+them again. Set `TRTLLM_CUTE_DSL_CACHE_DIR` to a directory before importing TensorRT-LLM to
+turn this on. `TRTLLM_CACHE_DIR` does not set it, because the cache hooks CuTe DSL internals
+and its directory only grows: nothing prunes it, and kernels whose generated names carry a
+per-process value add an entry on every launch. An entry is keyed on everything the compile
+reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
+architecture and the call's TVM-FFI signature, so a changed kernel or toolchain compiles anew.
+Entries run as compiled code, so only trusted users may write to the directory. A process
+killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cache never reads
+and which can be deleted.
 
 The directories are created by their respective consumers when needed.
 TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
@@ -257,6 +306,25 @@ ignores the setting with a warning. A process waits for another process's build
 at most `TLLM_JIT_SHARE_WAIT_S` seconds (default 60) and then builds the kernel
 itself, as it does whenever the directory cannot be used.
 `TLLM_JIT_SHARE_LOG=1` records each kernel in `<TLLM_JIT_SHARE_DIR>/log`.
+
+Without `TLLM_JIT_SHARE_DIR`, the processes of a launch that run on one node share their
+builds this way by default, through `/tmp/tllm-jit-<uid>/<launch>` on the node's local disk.
+This applies to a launch of several processes per node that its launcher names: a PMIx
+namespace, a Slurm job step, a torchrun run (`--rdzv_id` or `--standalone`), or a DWDP
+rendezvous. That directory leaves DeepGEMM's disk cache where it is, and launch directories
+whose processes have all exited are removed after six hours.
+`TLLM_JIT_SHARE_DEFAULT=0` turns the default directory off. Where it cannot be used (another
+user can write to `/tmp/tllm-jit-<uid>`, or no launcher names the launch), each process builds
+its kernels itself and logs why once.
+
+During the memory-profiling warmup, ops that opt in build their JIT kernels ahead, in
+parallel, on worker processes of each rank (KernelBuilder). The workers start only while the
+rank's GPU keeps 8 GiB free, and stop when the warmup ends.
+`TLLM_KERNEL_BUILDER_WORKERS` caps the workers of a rank (default: its share of the CPUs, up
+to 8). A worker that does not reply to a build within `TLLM_KERNEL_BUILDER_BUILD_TIMEOUT_S`
+seconds (default 900; `0` waits without a limit) is stopped, and that kernel builds where it is
+first used. `TLLM_KERNEL_BUILDER=0` starts no worker and turns the default sharing directory off:
+every kernel then builds where it is first used.
 
 Note that, when `TRTLLM_CACHE_DIR` is set, the FlashInfer workspace isolation
 mechanism described below still applies. This will prevent race conditions
@@ -352,14 +420,23 @@ Python launcher.
 
 ### FlashInfer JIT workspaces for MPI workers
 
-`trtllm-llmapi-launch` ranks and dynamically spawned `MpiPoolSession` workers
-isolate FlashInfer JIT workspaces by default. Each process claims a locked,
+`trtllm-llmapi-launch` ranks and dynamically spawned `MpiPoolSession` workers,
+single-rank and single-GPU ones included, isolate FlashInfer JIT workspaces by
+default. Each process claims a locked,
 persistent cache slot under `~/.cache/tensorrt_llm/flashinfer` that holds its
 generated sources, compiled modules and downloaded FlashInfer artifacts, so
 concurrent MPI processes never write to each other's compiler inputs while JIT
 artifacts stay warm across launches. Set
 `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` before invoking the launcher or
 creating the LLM instance to disable this behavior.
+
+Workspaces outside these slots, such as FlashInfer's default
+`~/.cache/flashinfer`, are not reused. The first launch, and each additional
+slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
+again. On a host without network access, pre-populate an explicit
+`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
+or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
+workspace.
 
 Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
 loads them and never compiles them, so ranks with persistent slots share them
@@ -457,3 +534,27 @@ mpirun -n 1 --oversubscribe --allow-run-as-root python my_llm_task.py
 ```
 
 This command can help avoid related runtime issues.
+
+### Multi-node hanging in OpenMPI TCP broadcast on multi-NIC hosts
+
+When launching multi-node MPI jobs with OpenMPI `--mca pml ob1 --mca btl self,tcp` on hosts that expose multiple IP interfaces (such as secondary RoCE or InfiniBand interfaces shared with RDMA traffic), OpenMPI establishes TCP connections across all active IP interfaces by default and stripes large rendezvous `MPI_Bcast` payloads (above `btl_tcp_eager_limit`, 64 KiB by default, e.g., large multimodal or long-context request broadcasts in `safe_broadcast`) across every interface. An MTU mismatch, asymmetric routing (`rp_filter=1`), or congestion on any secondary interface can stall large broadcasts while small eager messages continue to pass.
+
+Pin both OpenMPI TCP data-plane and out-of-band control traffic (PRRTE in Open MPI 5.x, ORTE in Open MPI 4.x) to the node's management or pod interface (avoid hardcoding an interface name across clusters with different NIC naming):
+
+```bash
+mpirun ... \
+  --mca pml ob1 \
+  --mca btl self,tcp \
+  --mca btl_tcp_if_include <mgmt_interface> \
+  --mca oob_tcp_if_include <mgmt_interface>
+```
+
+Equivalently, export the matching MCA environment variables before `mpirun` starts:
+
+```bash
+export OMPI_MCA_btl_tcp_if_include=<mgmt_interface>
+# Open MPI 5.x (PRRTE):
+export PRTE_MCA_oob_tcp_if_include=<mgmt_interface>
+# Open MPI 4.x (ORTE):
+export OMPI_MCA_oob_tcp_if_include=<mgmt_interface>
+```

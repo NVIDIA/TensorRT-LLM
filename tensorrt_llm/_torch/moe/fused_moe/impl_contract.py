@@ -40,6 +40,7 @@ class MoEStaticCapability:
 
     # Legacy gate: ``moe.backend.__class__ == CutlassFusedMoE`` in MoEScheduler.
     supports_moe_lora: bool = False
+    supports_graph_padding_trim: bool = False
     # Legacy gate: CuteDslFusedMoE isinstance check in ConfigurableMoE DWDP.
     supports_dwdp: bool = False
     # Legacy gate: ``assert moe_cls in supported_load_balancer_backends`` in
@@ -67,6 +68,36 @@ class MoEStaticCapability:
     supports_deep_ep_direct_metadata: bool = False
 
 
+#: ``ModelConfig.extra_attrs`` key of a model's MoEDecodeOptions.
+MOE_DECODE_OPTIONS = "moe_decode_options"
+
+
+@dataclass(frozen=True)
+class MoEDecodeOptions:
+    """MoE decode kernels a model declares at construction (``extra_attrs[MOE_DECODE_OPTIONS]``); the defaults are the
+    stock paths every other model keeps."""
+
+    # trtllm-gen FP4 op: decode-step tuning buckets and decode kernels (trtllm_gen.decode_moe.select).
+    tuning: bool = False
+    # Rows from which the decode engine releases its dependents right after its own wait (0: never).
+    early_release_rows: int = 0
+    # CuTe DSL NVFP4 calls of up to this many rows load the FC2 weights evict-first (0: none).
+    fc2_weights_evict_first_rows: int = 0
+    # TRTLLM-Gen BF16: logits-routed un-finalized SwiGLU runs of up to 32 rows take the BF16 decode MoE engine.
+    bf16_decode_engine: bool = False
+    # TRTLLM-Gen NVFP4 op without ``tuning``: un-finalized attention-TP calls of up to this many rows run FC2 on the
+    # CuTe DSL kernel where it reproduces the tactic's cubin (trtllm_gen.decode_moe.cute_fc2_opt_in; 0: none).
+    cute_fc2_rows: int = 0
+    # TRTLLM-Gen NVFP4 on the DS-V4 route kernel's tables: launches of the shapes dsv4_route_one.applies takes route
+    # in one cluster.
+    one_cluster_route: bool = False
+
+    @classmethod
+    def of(cls, extra_attrs: Dict) -> "MoEDecodeOptions":
+        """The options declared in a model config's ``extra_attrs``, else the defaults."""
+        return extra_attrs.get(MOE_DECODE_OPTIONS, cls())
+
+
 @dataclass(frozen=True)
 class MoEInputRequirement:
     """Caller-side inputs the scheduler must prepare; not a selection filter."""
@@ -89,6 +120,11 @@ class MoEInputRequirement:
     # output before the next chunk runs. ``FusedCommMoEScheduler`` copies no
     # chunk output, so it refuses a backend that declares this.
     run_moe_reuses_buffers: bool = False
+    # ``run_moe`` launches a persistent grid that needs all its CTAs resident
+    # at once and waits on its own progress counters. Two calls in flight on
+    # different streams can each hold part of the GPU and wait forever, so a
+    # multi-chunk forward runs every chunk on one stream.
+    run_moe_requires_coresident_grid: bool = False
 
     # No sentinel for invalid_token_expert_id: every Communication uses -1.
 
@@ -700,11 +736,38 @@ class MoECommPlan:
     recv_expert_count: Optional[torch.Tensor] = None
     deep_ep_expert_capacity: Optional[int] = None
     use_deep_ep_direct_metadata: bool = False
+    # True when dispatch avoids worst-case all-to-all row padding (eager DeepEP
+    # requests compact receives with num_worst_tokens=0).
+    compact_dispatch_output: bool = False
+
+
+@dataclass(frozen=True)
+class MoERoutingTables:
+    """Routing tables in the kernel's layout, one entry per tile of ``tiles``; a tactic with
+    another tile routes itself. ``max_ctas`` > 0 bounds the CTAs any of them assigns."""
+
+    tables: torch.Tensor
+    tiles: Tuple[int, ...]
+    max_ctas: int = 0
+
+
+@dataclass(frozen=True)
+class MoEFusedRouteQuant:
+    """``routing_method.apply`` and ``quantize_input`` results from one launch, plus the
+    backend kernel's optional routing tables."""
+
+    token_selected_experts: torch.Tensor
+    token_final_scales: torch.Tensor
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    routing_tables: Optional[MoERoutingTables] = None
+    # The launch also added its picks to the warmup expert placement's counters.
+    routes_counted: bool = False
 
 
 @dataclass(frozen=True)
 class PreroutedRouting:
-    """Routing a caller computed for one ``run_moe`` of an impl that declares
+    """Routing the caller computed for one ``run_moe`` of an impl that declares
     ``supports_prerouted_routing``: the routing tables of the kernels' tile
     (flat int32, layout of ``trtllm_gen.decode_front.prerouted_table_views``),
     the [tile, config] tactic they are built for, and the [num_tokens, top_k]
@@ -715,6 +778,23 @@ class PreroutedRouting:
     tactic: List[int]
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
+
+
+@dataclass(frozen=True)
+class EngineRouting(PreroutedRouting):
+    """Routing still to be done, by the decode MoE engine (``trtllm_gen.decode_moe``
+    ``ENGINE``, under ``engine_routes``): ``candidates`` ([num_tokens,
+    num_experts / 128, top_k] int32, the router GEMM's per-tile top-k keys).
+    ``tables``, ``topk_ids`` and ``topk_weights`` are buffers the engine writes
+    before it reads them: only the ENGINE path consumes this hand-off (the FP4
+    op raises for any other kernel), and nothing may read those buffers before
+    the op returns."""
+
+    candidates: Optional[torch.Tensor] = None
+
+    def __post_init__(self) -> None:
+        if self.candidates is None:
+            raise ValueError("EngineRouting needs the router GEMM's candidates")
 
 
 @dataclass(frozen=True)
@@ -733,6 +813,7 @@ class MoEReplicaPlan:
     ready_generation: int
     reserved_sms: int
     _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
+    ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resident = int(self.resident_experts_per_rank)
@@ -802,11 +883,25 @@ class MoERunContext:
     all_rank_num_tokens: Optional[List[int]] = None
     # produced by the comm strategy, one object per forward
     comm_plan: Optional[MoECommPlan] = None
-    # produced by a decode front end that routed the tokens itself; single
-    # chunk, no communication (see PreroutedRouting)
+    # produced by a fused route+quant launch for the routing above
+    routing_tables: Optional[MoERoutingTables] = None
+    # produced by a decode front end: the routing it computed
+    # (PreroutedRouting), or, as an EngineRouting, left to the decode MoE
+    # engine, which writes it before it reads it; single chunk, no
+    # communication
     prerouted: Optional[PreroutedRouting] = None
+    # produced by a caller whose all-reduce polls the un-finalized FC2 rows
+    # (trtllm_gen.decode_moe.LamportFc2Buffer); one un-finalized chunk of a
+    # backend that declares ``takes_lamport_fc2_out``
+    lamport_fc2_out: Optional[torch.Tensor] = None
     # produced by per-layer dynamic EPLB; None for standard EPLB and OFF.
     replica_plan: Optional[MoEReplicaPlan] = None
+    # produced by a fused-communication scheduler: the stream wait the impl must
+    # issue on its launch stream after its own input preparation and before
+    # its first kernel that waits for peer ranks (the load balancer's statistic
+    # allreduce on its auxiliary stream). Passed only to an impl that declares
+    # ``takes_before_launch``; None when there is nothing to wait for.
+    before_launch: Optional[Callable[[], None]] = None
     # produced by routing when the impl's ``try_route_with_sort`` routed this
     # forward: the ``moe_sort`` tables of ``token_selected_experts``.
     sort_tables: Optional[MoESortTables] = None

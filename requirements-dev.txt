@@ -30,13 +30,14 @@ distro==1.9.0
 # cannot perform (uninstall-no-record-file). Floors are the real requirement
 # (requests>=2.32.4 also clears CVE-2024-47081); ceilings block unvetted
 # releases -- pyyaml<6.0.3 excludes 6.0.3, which fails to import on Python 3.12
-# (pyyaml issue #891).
-pyyaml>=6.0.1,<6.0.3
+# (pyyaml issue #891). Python 3.14 has pyyaml wheels only from 6.0.3 on, so
+# there 6.0.3 is the floor; 6.0.4 is excluded because it changes which
+# mapping wins in a "<<" merge of several mappings.
+pyyaml>=6.0.1,<6.0.3; python_version < "3.14"
+pyyaml>=6.0.3,<6.0.4; python_version >= "3.14"
 requests>=2.32.4,<3
 boto3
 einops
-# Reference implementation for KDA kernel parity tests.
-flash-linear-attention==0.5.2
 lpips
 graphviz
 pyrefly==1.4.0
@@ -78,7 +79,7 @@ opentelemetry-api>=1.26.0
 opentelemetry-exporter-otlp>=1.26.0
 opentelemetry-semantic-conventions-ai>=0.4.1
 rapidfuzz==3.14.5
-aiperf==0.8.0
+aiperf==0.8.0; python_version < "3.14"
 nanobind>=2.9.0
 nixl-cu13==1.5.2
 cupti-python>=13.0,<13.5

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
+from _torch.helpers import triton_num_compiled
 
 from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention_op
 from tensorrt_llm._torch.custom_ops import dspark_rmsnorm_rope_custom_op as preparation_op
@@ -141,7 +142,8 @@ def _reference(
     ("invalid_case", "reason"),
     [
         ("q_dtype", "q dtype must be BF16"),
-        ("block_size", "draft block size must be 5 or 6"),
+        ("head_count", "q must have (8, 16, 32, 64, 128) heads"),
+        ("block_size", "draft block size must be 1 to 8"),
         ("valid_len_dtype", "valid_len must use INT64"),
         ("freqs_shape", "inverse_rope_freqs shape must be"),
     ],
@@ -158,9 +160,11 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
     inputs = [q, kv_cache, _legacy_valid_len(start_pos), sink, freqs]
     if invalid_case == "q_dtype":
         inputs[0] = q.float()
+    elif invalid_case == "head_count":
+        inputs[0] = q[:, :, :96].contiguous()
+        inputs[3] = sink[:96].contiguous()
     elif invalid_case == "block_size":
-        inputs[0] = q[:, :4].contiguous()
-        inputs[4] = freqs[:, :4].contiguous()
+        inputs[0] = q.repeat(1, 2, 1, 1)[:, :9].contiguous()
     elif invalid_case == "valid_len_dtype":
         inputs[2] = inputs[2].to(torch.int32)
     else:
@@ -184,7 +188,7 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
     [
         ("q_dtype", "must use BF16"),
         ("block_size", "block size must be one of"),
-        ("heads", r"num_heads must be one of \(64, 128\), got 24"),
+        ("heads", r"num_heads must be one of \(8, 16, 32, 64, 128\), got 24"),
         ("page_size", "page size must be one of"),
         ("page_stride", "positive 16-byte-aligned page stride"),
         ("draft_shape", "draft KV must have shape"),
@@ -205,7 +209,7 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
     if invalid_case == "q_dtype":
         inputs["q"] = inputs["q"].float()
     elif invalid_case == "block_size":
-        inputs["q"] = inputs["q"][:, :4].contiguous()
+        inputs["q"] = inputs["q"].repeat(1, 2, 1, 1)[:, :9].contiguous()
     elif invalid_case == "heads":
         inputs["q"] = inputs["q"][:, :, :24].contiguous()
     elif invalid_case == "page_size":
@@ -238,18 +242,33 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
         attention_op.fused_dsv4_dspark_attention(**inputs)
 
 
-@pytest.mark.parametrize("heads", (64, 128))
-@pytest.mark.parametrize("block", (5, 6))
-@pytest.mark.parametrize("page_size", (16, 32, 64, 128, 256))
+def _write_reference(cache, main_kv, inputs):
+    cache = cache.clone()
+    for row, (end, capacity) in enumerate(
+        zip(inputs["positions"].tolist(), inputs["capacities"].tolist())
+    ):
+        token = end - 1
+        if 0 <= token < capacity:
+            page = int(inputs["block_tables"][row, token // cache.shape[1]])
+            cache[page, token % cache.shape[1]] = main_kv[row, 0]
+    return cache
+
+
+@pytest.mark.parametrize(
+    "heads,block,page_size",
+    [(h, b, p) for h in (64, 128) for b in (5, 6) for p in (16, 32, 64, 128, 256)]
+    + [(h, b, 128) for h in (64, 128) for b in (1, 3, 8)],
+)
 def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
     inputs = _make_inputs(
         29,
         heads=heads,
         block=block,
         page_size=page_size,
-        positions=[0, 1, 17, 32, 33, 63, 64, 65, 127, 128, 129, 193, 257, 390, 99],
-        valid_lengths=[0, 1, 1, 3, 32, 1, 1, 127, 1, 0, 1, 127, 32, 3, 128],
-        capacities=[512] * 14 + [0],
+        positions=[0, 1, 17, 32, 33, 63, 64, 65, 127, 128, 129, 193, 257, 390, 99]
+        + [149, 191, 213, 300],
+        valid_lengths=[0, 1, 1, 3, 32, 1, 1, 127, 1, 0, 2, 127, 32, 3, 128] + [128] * 4,
+        capacities=[512] * 10 + [128] + [512] * 3 + [0] + [512] * 4,
     )
     original_cache = inputs["kv_pages"].clone()
     expected = _reference(**inputs)
@@ -259,10 +278,16 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
 
 
 @pytest.mark.parametrize(
-    "heads,page_size,batch_repeats",
-    [(64, 32, 1), (128, 64, 1), (128, 256, 1), (128, 64, 64)],
+    "heads,page_size,batch_repeats,page_write",
+    [
+        pytest.param(64, 32, 1, False, id="64-32-1"),
+        pytest.param(128, 64, 1, False, id="128-64-1"),
+        pytest.param(128, 256, 1, False, id="128-256-1"),
+        pytest.param(128, 64, 64, False, id="128-64-64"),
+        pytest.param(128, 256, 1, True, id="managed_page_write_256"),
+    ],
 )
-def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_repeats):
+def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_repeats, page_write):
     inputs = _make_inputs(
         3,
         heads=heads,
@@ -275,8 +300,21 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
     weight = torch.ones(512, device="cuda", dtype=torch.bfloat16)
     freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda")
     block_freqs = inputs["inverse_rope_freqs"].view(-1, 32, 2)
+    main_x = torch.randn(batch, 1, 512, device="cuda", dtype=torch.bfloat16) if page_write else None
+    main_freqs = torch.view_as_real(freqs[inputs["positions"]]).contiguous() if page_write else None
 
     def forward():
+        if main_x is not None and main_freqs is not None:
+            preparation_op.cute_dsl_dspark_rmsnorm_rope_page_write(
+                main_x,
+                weight,
+                main_freqs,
+                inputs["kv_pages"],
+                inputs["block_tables"],
+                inputs["positions"],
+                inputs["capacities"],
+                1e-6,
+            )
         draft = preparation_op.cute_dsl_dspark_rmsnorm_rope_draft_block(
             block_x, weight, block_freqs, 1e-6
         )
@@ -286,22 +324,45 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured, draft = forward()
-    for end in (17, 65, 127, 128, 129, 193, 255):
+    ends = (17, 65, 127, 128, 129, 193, 255)
+    if page_write:
+        ends += (256, 257, 383)
+    full_tables = inputs["block_tables"][:2].clone()
+    for end in ends:
         inputs["positions"][:2].copy_(torch.tensor([end, end + 1], device="cuda"))
-        inputs["valid_lengths"].copy_(torch.tensor([127, 1, 128] * batch_repeats, device="cuda"))
-        inputs["block_tables"][:2].copy_(inputs["block_tables"][:2].roll(1, dims=1))
+        lengths = [128 if end >= 256 else 127, 1, 128]
+        inputs["valid_lengths"].copy_(torch.tensor(lengths * batch_repeats, device="cuda"))
+        inputs["block_tables"][:2].copy_(full_tables.roll(end, dims=1))
+        if page_write:
+            # Native PRIVATE tables retain only the live window; capacity is
+            # the addressable table extent, including unmapped columns.
+            for row, position in enumerate((end, end + 1)):
+                first = max(0, position - min(128, lengths[row])) // page_size
+                last = (position + page_size - 1) // page_size
+                inputs["block_tables"][row, :first] = -1
+                inputs["block_tables"][row, last:] = -1
         inputs["kv_pages"].normal_()
         block_x.normal_()
         block_phases = freqs[inputs["positions"][:, None] + 1 + torch.arange(6, device="cuda")]
         inputs["inverse_rope_freqs"].copy_(torch.view_as_real(block_phases))
         expected_block = _norm_rope(block_x, weight, block_phases)
         expected_draft = F.pad(expected_block, (0, 0, 0, 2))
-        # The independent Torch oracle reads the current page table and page data.
-        expected = _reference(**(inputs | {"draft_block": expected_draft}))
         expected_cache = inputs["kv_pages"].clone()
+        if main_x is not None and main_freqs is not None:
+            main_x.normal_()
+            main_freqs.copy_(torch.view_as_real(freqs[inputs["positions"]]))
+            expected_main = _norm_rope(main_x, weight, freqs[inputs["positions"]][:, None])
+            expected_cache = _write_reference(expected_cache, expected_main, inputs)
+        # The independent Torch oracle reads the current page table and page data.
+        expected = _reference(
+            **(inputs | {"kv_pages": expected_cache, "draft_block": expected_draft})
+        )
         graph.replay()
         torch.testing.assert_close(captured, expected, rtol=5e-2, atol=3e-2)
-        torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=0, atol=0)
+        if page_write:
+            torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=2e-2, atol=2e-2)
+        else:
+            torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=0, atol=0)
         torch.testing.assert_close(draft, expected_draft, rtol=2e-2, atol=2e-2)
         assert torch.count_nonzero(draft[:, 6:]) == 0
 
@@ -400,6 +461,7 @@ def test_attention_cache_miss_rejects_cuda_graph_capture(monkeypatch):
 def test_preparation_cache_misses_reject_cuda_graph_capture(monkeypatch):
     preparation_op._compile_dspark_rmsnorm_rope_cache_write.cache_clear()
     preparation_op._compile_dspark_rmsnorm_rope_draft_block.cache_clear()
+    preparation_op._compile_dspark_paged_backfill.cache_clear()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
 
     def unexpected_compile(*args, **kwargs):
@@ -410,9 +472,67 @@ def test_preparation_cache_misses_reject_cuda_graph_capture(monkeypatch):
         preparation_op._compile_dspark_rmsnorm_rope_cache_write(1e-6)
     with pytest.raises(RuntimeError, match="draft-block must be warmed up"):
         preparation_op._compile_dspark_rmsnorm_rope_draft_block(5, 1e-6)
+    with pytest.raises(RuntimeError, match="paged backfill must be warmed up"):
+        preparation_op._compile_dspark_paged_backfill(3, 128, 1e-6, torch.cuda.current_device())
 
 
-def test_preparation_self_jit_covers_dynamic_batches():
+def test_context_page_writer_supports_more_than_65535_tokens():
+    from tensorrt_llm._torch.attention.kernels.dspark import (
+        _write_context_kernel,
+        write_dspark_context,
+    )
+
+    batch, tokens, dim, page_size = 2, 65536, 4, 128
+    values = torch.randn(batch, tokens, dim, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(1, tokens + 1, device="cuda").expand(batch, -1).clone()
+    positions[:, 0] = 0
+    positions[0, -1] = tokens + 1
+    mask = torch.ones_like(positions, dtype=torch.bool)
+    mask[:, 1::17] = False
+    tables = torch.arange(batch * tokens // page_size, device="cuda", dtype=torch.int32).view(
+        batch, -1
+    )
+    tables = F.pad(tables, (0, 1), value=-1)[:, :-1]
+    tables[0, 5] = -1
+    capacities = torch.tensor([tokens + 1, tokens - 5], device="cuda")
+    pool = torch.full((tables.numel(), page_size, dim), -1.0, device="cuda", dtype=values.dtype)
+    tables[0, 6] = pool.shape[0]
+    expected = pool.clone()
+    logical = (positions - 1).clamp(min=0)
+    columns = logical // page_size
+    pages = tables.gather(1, columns.clamp_max(tables.shape[1] - 1)).long()
+    valid = (
+        mask
+        & (positions > 0)
+        & (logical < capacities[:, None])
+        & (columns < tables.shape[1])
+        & (pages >= 0)
+        & (pages < pool.shape[0])
+    )
+    expected[pages[valid], (logical % page_size)[valid]] = values[valid]
+    write_dspark_context(values, positions, mask, pool, tables, capacities)
+    torch.testing.assert_close(pool, expected, rtol=0, atol=0)
+
+    compiled = triton_num_compiled(_write_context_kernel)
+    for width in (1, 3, 16, 128):
+        updated = -values[1:, :width]
+        write_dspark_context(
+            updated,
+            positions[1:, :width],
+            mask[1:, :width],
+            pool,
+            tables[1:],
+            capacities[1:],
+        )
+        assert triton_num_compiled(_write_context_kernel) == compiled
+        write_mask = valid[1:, :width]
+        expected[pages[1:, :width][write_mask], (logical[1:, :width] % page_size)[write_mask]] = (
+            updated[write_mask]
+        )
+        torch.testing.assert_close(pool, expected, rtol=0, atol=0)
+
+
+def test_preparation_self_jit_covers_dynamic_batches(monkeypatch):
     preparation_op._compile_dspark_rmsnorm_rope_cache_write.cache_clear()
     preparation_op._compile_dspark_rmsnorm_rope_draft_block.cache_clear()
     weight = torch.ones(512, device="cuda", dtype=torch.bfloat16)
@@ -430,17 +550,43 @@ def test_preparation_self_jit_covers_dynamic_batches():
         expected_main = _norm_rope(main, weight, main_freqs)
         expected_cache[slots, start % 128] = expected_main[:, 0]
         expected_block = _norm_rope(block, weight, block_freqs)
+        main_rope = torch.view_as_real(main_freqs).view(batch, 32, 2)
+        block_rope = inputs["inverse_rope_freqs"].view(-1, 32, 2)
+        if batch == 1:
+            supports = preparation_op.is_fused_dspark_attention_preparation_supported
+            tail = (block_rope, inputs["kv_pages"], slots, start)
+            assert supports(
+                main,
+                block,
+                weight,
+                main_rope,
+                *tail,
+                block_tables=inputs["block_tables"],
+                capacities=inputs["capacities"],
+            )
+            assert not supports(
+                main, block, weight, main_rope, *tail, block_tables=inputs["block_tables"]
+            )
+            assert not supports(
+                main,
+                block,
+                weight,
+                F.pad(main_rope, (0, 0, 0, 1)),
+                *tail,
+                block_tables=inputs["block_tables"],
+                capacities=inputs["capacities"],
+            )
         actual_slots, cache_seqs = preparation_op.cute_dsl_dspark_rmsnorm_rope_cache_write(
             main,
             weight,
-            torch.view_as_real(main_freqs).view(batch, 32, 2),
+            main_rope,
             cache,
             slots,
             start,
             1e-6,
         )
         draft = preparation_op.cute_dsl_dspark_rmsnorm_rope_draft_block(
-            block, weight, inputs["inverse_rope_freqs"].view(-1, 32, 2), 1e-6
+            block, weight, block_rope, 1e-6
         )
         torch.testing.assert_close(cache, expected_cache, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(actual_slots, slots.to(torch.int32), rtol=0, atol=0)
@@ -449,6 +595,62 @@ def test_preparation_self_jit_covers_dynamic_batches():
         assert torch.count_nonzero(draft[:, 6:]) == 0
     assert preparation_op._compile_dspark_rmsnorm_rope_cache_write.cache_info().misses == 1
     assert preparation_op._compile_dspark_rmsnorm_rope_draft_block.cache_info().misses == 1
+    preparation_op._compile_dspark_paged_backfill.cache_clear()
+    compile_kernel = preparation_op.cute.compile
+    compile_devices = []
+
+    def compile_on_device(*args, **kwargs):
+        compile_devices.append(torch.cuda.current_device())
+        return compile_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(preparation_op.cute, "compile", compile_on_device)
+    caller = torch.cuda.current_device()
+    cases = [(caller, 1), (caller, 3)]
+    if torch.cuda.device_count() > 1:
+        cases.append(((caller + 1) % torch.cuda.device_count(), 3))
+    for device, batch in cases:
+        with torch.cuda.device(device):
+            inputs = _make_inputs(
+                batch=batch,
+                page_size=128,
+                capacities=[512] * (batch - 1) + [0] if batch > 1 else [512],
+            )
+            width = min(batch, 2)
+            positions = inputs["positions"][:, None] + torch.arange(width, device="cuda")
+            mask = (inputs["capacities"] > 0)[:, None].expand_as(positions).clone()
+            if width == 2:
+                mask[0, 1] = False
+            kv = torch.randn(batch, width, 3, 512, device="cuda", dtype=torch.bfloat16)
+            norms = torch.randn(3, 512, device="cuda", dtype=kv.dtype)
+            freqs_table = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda")
+            freqs = freqs_table[positions]
+            normalized = _norm_rope(kv, norms, freqs)
+            pools = [inputs["kv_pages"].clone() for _ in range(3)]
+            expected = list(pools)
+            for frame in range(width):
+                frame_inputs = inputs | {
+                    "positions": positions[:, frame],
+                    "capacities": inputs["capacities"].masked_fill(~mask[:, frame], 0),
+                }
+                expected = [
+                    _write_reference(pool, normalized[:, frame : frame + 1, stage], frame_inputs)
+                    for stage, pool in enumerate(expected)
+                ]
+        preparation_op.cute_dsl_dspark_paged_backfill(
+            kv.flatten(2),
+            norms,
+            torch.view_as_real(freqs_table),
+            mask,
+            positions,
+            inputs["block_tables"].contiguous(),
+            inputs["capacities"],
+            pools,
+            1e-6,
+        )
+        assert torch.cuda.current_device() == caller
+        for actual, reference in zip(pools, expected):
+            torch.testing.assert_close(actual, reference, rtol=2e-2, atol=2e-2)
+    assert sorted(compile_devices) == sorted({device for device, _ in cases})
 
 
 def _norm_rope(x, weight, freqs):
@@ -914,3 +1116,378 @@ def test_production_ring_fused_qkv_layout_numbers_and_graph(monkeypatch, batch, 
         torch.testing.assert_close(captured, expected, rtol=8e-2, atol=1e-2)
         torch.testing.assert_close(cache, expected_cache, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(cache[1], initial[1], rtol=0, atol=0)
+
+
+# The PyTorch reference serves GPUs and shapes the fused kernel does not cover.
+@pytest.mark.parametrize("fused", (True, False), ids=("cute_dsl", "reference"))
+@pytest.mark.parametrize("persist", (False, True))
+@pytest.mark.parametrize("heads,block,q_b_norm_enabled", ((128, 6, True), (64, 5, False)))
+def test_dspark_attention_forward_batched_matches_scalar_reference(
+    monkeypatch, fused, persist, heads, block, q_b_norm_enabled
+):
+    import tensorrt_llm._torch.models.modeling_dspark as dspark_attention
+
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    batch, hidden = 2, 64
+    head_dim, rope_dim = 512, 64
+    q_rank, groups, o_rank, window = 1024, 8, 32, 128
+
+    def scaled_randn(*shape):
+        return torch.randn(*shape, device=device, dtype=dtype) * 0.02
+
+    x = torch.randn(batch, block, hidden, device=device, dtype=dtype) * 0.1
+    main_x = torch.randn(batch, 1, hidden, device=device, dtype=dtype) * 0.1
+    start_pos = torch.tensor([5, 390], device=device, dtype=torch.long)
+    slots = torch.tensor([1, 0], device=device, dtype=torch.long)
+    # The scalar reference attends every written window row.
+    valid_len = torch.tensor([6, 128], device=device, dtype=torch.long)
+    kwargs = {
+        "wq_a": scaled_randn(q_rank, hidden),
+        "q_norm_w": torch.ones(q_rank, device=device, dtype=dtype),
+        "wq_b": scaled_randn(heads * head_dim, q_rank),
+        "wkv": scaled_randn(head_dim, hidden),
+        "kv_norm_w": torch.ones(head_dim, device=device, dtype=dtype),
+        "wo_a": scaled_randn(groups * o_rank, heads * head_dim // groups),
+        "wo_b": scaled_randn(hidden, groups * o_rank),
+        "attn_sink": torch.randn(heads, device=device, dtype=torch.float32) * 0.1,
+        "n_heads": heads,
+        "head_dim": head_dim,
+        "rope_head_dim": rope_dim,
+        "n_groups": groups,
+        "o_lora_rank": o_rank,
+        "window_size": window,
+        "eps": 1e-6,
+        "softmax_scale": head_dim**-0.5,
+        "freqs_cis": dspark_attention.precompute_dspark_freqs_cis(rope_dim, 512, device=device),
+        "persist": persist,
+        "q_b_norm_enabled": q_b_norm_enabled,
+    }
+    cache_storage = torch.randn(3, 3, window, head_dim, device=device, dtype=dtype) * 0.1
+    op_cache = cache_storage[:, 1]
+    reference_cache = op_cache.clone()
+    calls = {
+        "fused_attention": 0,
+        "cache_write": 0,
+        "draft_block": 0,
+        "rmsnorm_rope": 0,
+    }
+    op_attention = dspark_attention.fused_dsv4_dspark_attention
+    op_cache_write = dspark_attention.cute_dsl_dspark_rmsnorm_rope_cache_write
+    op_draft_block = dspark_attention.cute_dsl_dspark_rmsnorm_rope_draft_block
+    op_rmsnorm_rope = dspark_attention.cute_dsl_dspark_rmsnorm_rope
+
+    def counted_attention(*args):
+        calls["fused_attention"] += 1
+        return op_attention(*args)
+
+    def counted_cache_write(*args):
+        calls["cache_write"] += 1
+        return op_cache_write(*args)
+
+    def counted_draft_block(*args):
+        calls["draft_block"] += 1
+        return op_draft_block(*args)
+
+    def counted_rmsnorm_rope(*args):
+        calls["rmsnorm_rope"] += 1
+        return op_rmsnorm_rope(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dspark_attention, "fused_dsv4_dspark_attention", counted_attention)
+        patch.setattr(
+            dspark_attention,
+            "cute_dsl_dspark_rmsnorm_rope_cache_write",
+            counted_cache_write,
+        )
+        patch.setattr(
+            dspark_attention,
+            "cute_dsl_dspark_rmsnorm_rope_draft_block",
+            counted_draft_block,
+        )
+        patch.setattr(dspark_attention, "cute_dsl_dspark_rmsnorm_rope", counted_rmsnorm_rope)
+        if not fused:
+            patch.setattr(
+                dspark_attention, "is_fused_dsv4_dspark_attention_supported", lambda *args: False
+            )
+        actual = dspark_attention.dspark_attention_forward_batched(
+            x, main_x, start_pos, op_cache, slots, valid_len, **kwargs
+        )
+
+    # Main K/V and block K/V reuse their existing RMSNorm/RoPE launches for
+    # physical preparation; q_a takes the row RMSNorm kernel and only the
+    # per-head q with its norm uses the generic op (without it the RoPE tails
+    # rotate in place).
+    if fused:
+        assert calls == {
+            "fused_attention": 1,
+            "cache_write": 1,
+            "draft_block": 1,
+            "rmsnorm_rope": int(q_b_norm_enabled),
+        }
+    else:
+        assert calls["fused_attention"] == 0
+
+    expected = torch.cat(
+        [
+            dspark_attention.dspark_attention_forward(
+                x[i : i + 1],
+                main_x[i : i + 1],
+                int(start_pos[i]),
+                reference_cache[int(slots[i]) : int(slots[i]) + 1],
+                **kwargs,
+            )
+            for i in range(batch)
+        ]
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=8e-2, atol=1e-2)
+    torch.testing.assert_close(op_cache, reference_cache, rtol=2e-2, atol=2e-2)
+
+
+_TP_HIDDEN, _TP_Q_RANK, _TP_HEADS, _TP_HEAD_DIM = 5120, 1280, 64, 512
+_TP_GROUPS, _TP_O_RANK, _TP_WINDOW, _TP_EPS = 8, 1024, 128, 1e-20
+
+
+def _fp8_rows(n, k, std, gen):
+    """E4M3 weight with UE8M0 32x32 block scales: (e4m3, linear [n, k/32] UE8M0, exact BF16)."""
+    w = torch.randn(n, k, generator=gen, device="cuda") * std
+    blocks = w.view(n // 32, 32, k // 32, 32).abs().amax(dim=(1, 3))
+    exp = torch.ceil(torch.log2(blocks / 448.0)).clamp(-127, 127)
+    scale = torch.exp2(exp).repeat_interleave(32, 0).repeat_interleave(32, 1)
+    q = (w / scale).to(torch.float8_e4m3fn)
+    rows = (exp + 127).to(torch.uint8).repeat_interleave(32, 0).contiguous()
+    return q, rows, (q.float() * scale).to(torch.bfloat16)
+
+
+def _tp_weights(tp):
+    import types
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    wq_a = _fp8_rows(_TP_Q_RANK, _TP_HIDDEN, 0.02, gen)
+    wkv = _fp8_rows(_TP_HEAD_DIM, _TP_HIDDEN, 0.02, gen)
+    wq_b = _fp8_rows(_TP_HEADS * _TP_HEAD_DIM, _TP_Q_RANK, 0.03, gen)
+    wo_a = _fp8_rows(_TP_GROUPS * _TP_O_RANK, _TP_HEADS * _TP_HEAD_DIM // _TP_GROUPS, 0.02, gen)
+    wo_b = _fp8_rows(_TP_HIDDEN, _TP_GROUPS * _TP_O_RANK, 0.02, gen)
+    full = dict(
+        wq_a=wq_a[2],
+        wq_b=wq_b[2],
+        wkv=wkv[2],
+        wo_a=wo_a[2],
+        wo_b=wo_b[2],
+        q_norm_w=(1 + 0.1 * torch.randn(_TP_Q_RANK, generator=gen, device="cuda")).bfloat16(),
+        kv_norm_w=(1 + 0.1 * torch.randn(_TP_HEAD_DIM, generator=gen, device="cuda")).bfloat16(),
+        attn_sink=torch.randn(_TP_HEADS, generator=gen, device="cuda"),
+    )
+    qkv = (
+        torch.cat([wq_a[0], wkv[0]]).contiguous(),
+        torch.cat([wq_a[1], wkv[1]]).contiguous(),
+        _TP_Q_RANK,
+    )
+    heads, groups = _TP_HEADS // tp, _TP_GROUPS // tp
+    shards = []
+    for r in range(tp):
+        q_rows = slice(r * heads * _TP_HEAD_DIM, (r + 1) * heads * _TP_HEAD_DIM)
+        g_rows = slice(r * groups * _TP_O_RANK, (r + 1) * groups * _TP_O_RANK)
+        attn = types.SimpleNamespace(
+            qk_head_dim=_TP_HEAD_DIM,
+            num_heads_tp=heads,
+            wq_b=types.SimpleNamespace(
+                weight=wq_b[0][q_rows].contiguous(), _lowm_scale_lin=wq_b[1][q_rows].contiguous()
+            ),
+            o_a_proj=wo_a[0][g_rows].contiguous().view(groups, _TP_O_RANK, -1),
+            o_b_proj=types.SimpleNamespace(
+                weight=wo_b[0][:, g_rows].contiguous(),
+                _lowm_scale_lin=wo_b[1][:, g_rows.start // 32 : g_rows.stop // 32].contiguous(),
+            ),
+            attn_sink=full["attn_sink"][r * heads : (r + 1) * heads].contiguous(),
+        )
+        shards.append((attn, wo_a[1][g_rows].contiguous()))
+    return full, qkv, shards
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["ring", "paged"])
+def test_tp_attention_shards_sum_to_replicated(paged):
+    """The TP head shards of ``dspark_attention_forward_tp`` sum to the replicated BF16 path on
+    the exact dequantization of the same FP8 weights, up to BF16 rounding, and every shard
+    writes the replicated path's main-KV frame."""
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        DSparkTPAttentionStep,
+        _prepare_dspark_attention_rope,
+        dspark_attention_forward_batched,
+        dspark_attention_forward_tp,
+    )
+
+    block, batch = 5, 3
+    full, qkv, shards = _tp_weights(8)
+    gen = torch.Generator(device="cuda").manual_seed(batch)
+    x = torch.randn(batch, block, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    main_x = torch.randn(batch, 1, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    window = (
+        torch.randn(batch + 1, _TP_WINDOW, _TP_HEAD_DIM, generator=gen, device="cuda") / 2
+    ).bfloat16()
+    slots = torch.arange(batch, device="cuda")
+    start_pos = 3000 + 7 * torch.arange(batch, device="cuda")
+    valid_len = torch.tensor([100, 128, 3][:batch], device="cuda")
+    page_args = {}
+    if paged:
+        pages_per_request = 2
+        tables = (
+            torch.arange(batch, device="cuda")[:, None] * pages_per_request
+            + torch.arange(32, device="cuda")[None, :] % pages_per_request
+        ).int()
+        window = (
+            torch.randn(
+                batch * pages_per_request, _TP_WINDOW, _TP_HEAD_DIM, generator=gen, device="cuda"
+            )
+            / 2
+        ).bfloat16()
+        page_args = dict(block_tables=tables, capacities=torch.full_like(start_pos, 4096))
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 4000, device="cuda")
+    rope = _prepare_dspark_attention_rope(start_pos, block, freqs)
+    softmax_scale = _TP_HEAD_DIM**-0.5
+
+    reference_window = window.clone()
+    expected = dspark_attention_forward_batched(
+        x,
+        main_x,
+        start_pos,
+        reference_window,
+        slots,
+        valid_len,
+        persist=True,
+        rope_metadata=rope,
+        freqs_cis=freqs,
+        q_b_norm_enabled=False,
+        n_heads=_TP_HEADS,
+        head_dim=_TP_HEAD_DIM,
+        rope_head_dim=_ROPE_DIM,
+        n_groups=_TP_GROUPS,
+        o_lora_rank=_TP_O_RANK,
+        window_size=_TP_WINDOW,
+        eps=_TP_EPS,
+        softmax_scale=softmax_scale,
+        **full,
+        **page_args,
+    )
+
+    rows = batch * block
+    inverse = torch.view_as_real(rope[1])
+    step = DSparkTPAttentionStep(
+        main_rope_freqs=torch.view_as_real(rope[0]).reshape(-1, _ROPE_DIM // 2, 2),
+        block_freqs=rope[1],
+        positions=torch.arange(rows, device="cuda", dtype=torch.int32),
+        rope_table=inverse.view(rows, _ROPE_DIM // 2, 2).transpose(1, 2).contiguous(),
+        inverse_rope_freqs=inverse,
+        block_rope_freqs=inverse.view(rows, _ROPE_DIM // 2, 2),
+    )
+    tp_window = window.clone()
+    partials = [
+        dspark_attention_forward_tp(
+            x,
+            main_x,
+            start_pos,
+            tp_window,
+            slots,
+            valid_len,
+            step,
+            attn=attn,
+            qkv=qkv,
+            wo_a_scale=wo_a_scale,
+            wkv=full["wkv"],
+            q_norm_w=full["q_norm_w"],
+            kv_norm_w=full["kv_norm_w"],
+            eps=_TP_EPS,
+            softmax_scale=softmax_scale,
+            **page_args,
+        )
+        for attn, wo_a_scale in shards
+    ]
+    torch.testing.assert_close(tp_window, reference_window, rtol=0, atol=0)
+    # The all-reduce: FP32 sum in rank order, one BF16 rounding.
+    actual = torch.stack([p.float() for p in partials]).sum(0).bfloat16()
+    diff = actual.float() - expected.float()
+    assert diff.norm() / expected.float().norm() < 1e-2
+
+
+@pytest.mark.parametrize(
+    "heads,page_size,fused",
+    [(64, 128, True), (128, 256, False)],
+    ids=["cute_dsl_128", "reference_256"],
+)
+def test_managed_dspark_attention_matches_reference(heads, page_size, fused, monkeypatch):
+    block = 5
+    if not fused:
+        monkeypatch.setattr(dspark, "IS_CUTLASS_DSL_AVAILABLE", False)
+    inputs = _make_inputs(
+        17,
+        block=block,
+        heads=heads,
+        page_size=page_size,
+        positions=[1, 33, 129, 390, 0],
+        valid_lengths=[1, 3, 128, 3, 0],
+        capacities=[512, 512, 512, 512, 0],
+    )
+    batch, hidden, rank, groups, o_rank = 5, 64, 64, 8, 32
+
+    def weight(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.02
+
+    x, main_x = weight(batch, block, hidden), weight(batch, 1, hidden)
+    kwargs = dict(
+        wq_a=weight(rank, hidden),
+        q_norm_w=torch.ones(rank, device="cuda", dtype=x.dtype),
+        wq_b=weight(heads * 512, rank),
+        wkv=weight(512, hidden),
+        kv_norm_w=torch.ones(512, device="cuda", dtype=x.dtype),
+        wo_a=weight(groups * o_rank, heads * 512 // groups),
+        wo_b=weight(hidden, groups * o_rank),
+        attn_sink=inputs["attn_sink"],
+        n_heads=heads,
+        head_dim=512,
+        rope_head_dim=_ROPE_DIM,
+        n_groups=groups,
+        o_lora_rank=o_rank,
+        window_size=128,
+        eps=1e-6,
+        softmax_scale=inputs["softmax_scale"],
+        freqs_cis=dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda"),
+    )
+    positions = inputs["positions"]
+    block_freqs = torch.view_as_complex(inputs["inverse_rope_freqs"])
+    q = F.linear(
+        dspark._rmsnorm(F.linear(x, kwargs["wq_a"]), kwargs["q_norm_w"], 1e-6), kwargs["wq_b"]
+    ).unflatten(-1, (heads, 512))
+    q = _norm_rope(q, torch.ones(512, device="cuda", dtype=x.dtype), block_freqs)
+    main = _norm_rope(
+        F.linear(main_x, kwargs["wkv"]),
+        kwargs["kv_norm_w"],
+        kwargs["freqs_cis"][positions][:, None],
+    )
+    draft = _norm_rope(F.linear(x, kwargs["wkv"]), kwargs["kv_norm_w"], block_freqs)
+    expected_cache = _write_reference(inputs["kv_pages"], main, inputs)
+    output = _reference(**(inputs | {"q": q, "draft_block": draft, "kv_pages": expected_cache}))
+    output = torch.einsum(
+        "bsgd,grd->bsgr",
+        output.reshape(batch, block, groups, -1),
+        kwargs["wo_a"].view(groups, o_rank, -1),
+    )
+    expected = F.linear(output.flatten(2), kwargs["wo_b"])
+    fused_attention = Mock(wraps=torch.ops.trtllm.fused_dsv4_dspark_attention)
+    monkeypatch.setattr(torch.ops.trtllm, "fused_dsv4_dspark_attention", fused_attention)
+    actual = dspark.dspark_attention_forward_batched(
+        x,
+        main_x,
+        positions,
+        inputs["kv_pages"],
+        None,
+        valid_len=inputs["valid_lengths"],
+        block_tables=inputs["block_tables"],
+        capacities=inputs["capacities"],
+        persist=True,
+        **kwargs,
+    )
+    assert fused_attention.called == fused
+    torch.testing.assert_close(actual, expected, rtol=8e-2, atol=1e-2)
+    torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=2e-2, atol=2e-2)

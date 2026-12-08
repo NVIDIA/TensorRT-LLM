@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Sequence
 
 import torch
 
-from tensorrt_llm.executor.result import reduce_prompt_logprobs
+from tensorrt_llm.executor.logprobs import reduce_prompt_logprobs
 from tensorrt_llm.logger import logger
+
+from .ced_replay import encoder_replay_tokens
 
 if TYPE_CHECKING:
     from ..modules.embedding import LMHead
@@ -19,7 +21,12 @@ if TYPE_CHECKING:
 
 
 def store_context_logits(
-    request: LlmRequest, logits: torch.Tensor, *, offset: int = 0, reusable: bool = False
+    request: LlmRequest,
+    logits: torch.Tensor,
+    *,
+    offset: int = 0,
+    reusable: bool = False,
+    retain_owned: bool = False,
 ) -> None:
     """Consume context rows from either projection path using one result contract.
 
@@ -33,6 +40,8 @@ def store_context_logits(
         offset: Row offset of ``logits`` within the current prefill chunk.
         reusable: ``logits`` is projection scratch that the caller overwrites
             next; host copies therefore complete before returning.
+        retain_owned: Store a view of the result buffer in the diff, so it
+            does not keep the whole logits batch alive.
     """
     if offset == 0 and request.prepopulated_prompt_len > 0:
         logger.warning(
@@ -41,7 +50,9 @@ def store_context_logits(
         )
     compact = request.py_prompt_logprobs is not None
     if request.py_context_logits_explicit or not compact:
-        request.py_result.append_context_logits(logits, reusable=reusable)
+        request.py_result.append_context_logits(
+            logits, reusable=reusable, retain_owned=retain_owned
+        )
     if not compact:
         return
     begin = request.context_current_position + offset + 1
@@ -53,6 +64,74 @@ def store_context_logits(
     )
     if offset + logits.shape[0] == request.context_chunk_size and request.is_last_context_chunk:
         request.py_result.set_prompt_last_logprobs(_normalized_host_row(logits[-1:]))
+
+
+def context_logits_rows(request: LlmRequest, *, context_logits_handled: bool) -> int:
+    """Rows a context request occupies in a step's logits, as the sampler reads them.
+
+    A request that returns context logits keeps its whole chunk, unless the
+    context-logits plan already stored them; every other context request keeps
+    only its last row, the one sampled from.
+
+    Args:
+        request: A context request of the step.
+        context_logits_handled: Whether the step's logits hold one row per
+            context request: the plan stored the context logits, or the forward
+            copied the sampling rows out of every-token logits.
+
+    Returns:
+        The number of rows.
+    """
+    if request.py_return_context_logits and not context_logits_handled:
+        return request.context_chunk_size
+    return 1
+
+
+# Key of a step's outputs that holds every-token logits whose context logits are
+# stored when the step is sampled, after the sampling rows were taken from them.
+FULL_CONTEXT_LOGITS_KEY = "full_context_logits"
+
+
+def sampling_rows_from_full_rows(
+    context_requests: Sequence[LlmRequest], logits: torch.Tensor
+) -> torch.Tensor:
+    """Take the sampling rows out of logits that hold every context token.
+
+    Without the context-logits plan, a step that gathers context logits projects
+    every scheduled context token, for every context request. The returned copy
+    has the plan's layout, one row per context request followed by the other
+    rows, so logits post-processors and guided-decoding masks edit the copy and
+    leave the context logits in ``logits`` as the model's own scores.
+    ``HandleLogits`` stores them when the step is sampled.
+
+    The rows are counted from ``context_chunk_size`` alone, so the step must
+    hold no encoder replay rows; ``ContextLogitsPlan.store_full_logits`` handles
+    a step that does.
+
+    Args:
+        context_requests: The step's context requests, in row order.
+        logits: ``[context_tokens + other_rows, vocab]`` with all context rows
+            first; rows after the context tokens are kept as they are.
+
+    Returns:
+        A new ``[num_contexts + other_rows, vocab]`` tensor: the last row of
+        each context chunk, then the remaining rows.
+    """
+    num_context_tokens = sum(request.context_chunk_size for request in context_requests)
+    if num_context_tokens > logits.shape[0]:
+        raise ValueError(
+            f"logits have {logits.shape[0]} rows, fewer than the "
+            f"{num_context_tokens} scheduled context tokens"
+        )
+    kept: list[torch.Tensor] = []
+    end = 0
+    for request in context_requests:
+        end += request.context_chunk_size
+        kept.append(logits[end - 1 : end])
+    kept.append(logits[end:])
+    # Slices rather than an index tensor, whose host-to-device copy would wait
+    # for the forward to finish.
+    return torch.cat(kept)
 
 
 def _normalized_host_row(row: torch.Tensor) -> torch.Tensor:
@@ -80,10 +159,24 @@ def _keeps_context_logits(request: LlmRequest) -> bool:
 
 
 class ContextLogitsPlan:
-    """Consume context chunks directly; return only rows needed by the sampler."""
+    """Store context logits and select the rows needed by the sampler.
 
-    def __init__(self, batch: ScheduledRequests) -> None:
+    Args:
+        batch: Requests scheduled for the current step.
+        project_in_forward: When True, project and store context logits during
+            the forward. When False, normalize full-row logits after the forward.
+    """
+
+    def __init__(self, batch: ScheduledRequests, *, project_in_forward: bool = True) -> None:
         self.batch = batch
+        self.project_in_forward = project_in_forward
+        # The model consumes the replay plan during forward. Input packing can
+        # reorder contexts, so key counts by request identity until projection.
+        self.replay_rows = {
+            id(request): count
+            for request in batch.context_requests
+            if (count := encoder_replay_tokens(request))
+        }
         self.handled = False
 
     @classmethod
@@ -93,26 +186,67 @@ class ContextLogitsPlan:
         batch: ScheduledRequests,
         *,
         is_spec_decode: bool,
+        returns_full_context_logits: bool = False,
     ) -> ContextLogitsPlan | None:
-        """Select eager projection only when a prepared, supported head can use it.
+        """Select bounded projection or account for replay in full-row logits.
 
         Args:
             heads: ``modules.context_logits.context_logits_heads`` of the model,
                 computed once.
             batch: The scheduled batch.
             is_spec_decode: Whether this step runs speculative decoding.
+            returns_full_context_logits: Whether the model returns every packed
+                prompt row when any request asks for context logits.
         """
         if is_spec_decode or not any(
             request.py_return_context_logits for request in batch.context_requests
         ):
             return None
-        if any(
+        project_in_forward = any(
+            head.context_logits_workspace is not None for head in heads
+        ) and not any(
             getattr(request, "py_logits_post_processors", None) for request in batch.all_requests()
-        ):
-            return None
-        if not any(head.context_logits_workspace is not None for head in heads):
-            return None
-        return cls(batch)
+        )
+        plan = cls(batch, project_in_forward=project_in_forward)
+        return (
+            plan if project_in_forward or returns_full_context_logits or plan.replay_rows else None
+        )
+
+    def _chunk_rows(self, contexts: Sequence[LlmRequest]) -> list[slice]:
+        """New prompt rows in packing order, excluding each replayed prefix."""
+        rows = []
+        end = 0
+        for request in contexts:
+            start = end + self.replay_rows.get(id(request), 0)
+            end = start + request.context_chunk_size
+            rows.append(slice(start, end))
+        return rows
+
+    def store_full_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Store raw prompt logits and retain the rows needed for sampling.
+
+        The stored prompt logits precede per-request logits post-processing.
+
+        Args:
+            logits: [physical_rows, vocab] logits in packing order, with each
+                context request's replay rows before its new prompt rows.
+
+        Returns:
+            [num_contexts + tail_rows, vocab] logits containing the last new
+            prompt row for each context request followed by the decode tail.
+        """
+        contexts = self.batch.context_requests
+        chunks = self._chunk_rows(contexts)
+        context_rows = chunks[-1].stop if chunks else 0
+        if context_rows > logits.shape[0]:
+            raise ValueError("Context logits input does not match scheduled token rows")
+        kept = []
+        for request, chunk in zip(contexts, chunks, strict=True):
+            if request.py_return_context_logits:
+                store_context_logits(request, logits[chunk], retain_owned=True)
+            kept.append(logits[chunk.stop - 1 : chunk.stop])
+        kept.append(logits[context_rows:])
+        return torch.cat(kept)
 
     def project(self, hidden: torch.Tensor, head: LMHead) -> torch.Tensor:
         """Store requested context rows and project the rows the sampler needs.
@@ -129,7 +263,8 @@ class ContextLogitsPlan:
         workspace = head.context_logits_workspace
         assert workspace is not None
         contexts = self.batch.context_requests
-        context_rows = sum(request.context_chunk_size for request in contexts)
+        chunks = self._chunk_rows(contexts)
+        context_rows = chunks[-1].stop if chunks else 0
         generation_rows = hidden.shape[0] - context_rows
         if generation_rows < 0:
             raise ValueError("Context logits input does not match scheduled token rows")
@@ -154,17 +289,15 @@ class ContextLogitsPlan:
 
         # A local storage failure is reported at the next TP vote, so no rank
         # raises while its peers enter a collective.
-        offset = 0
         tail_rows: list[int] = []
         tail_slots: list[int] = []
-        for index, request in enumerate(contexts):
+        for index, (request, chunk) in enumerate(zip(contexts, chunks, strict=True)):
             count = request.context_chunk_size
             if not request.py_return_context_logits:
-                tail_rows.append(offset + count - 1)
+                tail_rows.append(chunk.stop - 1)
                 tail_slots.append(index)
-                offset += count
                 continue
-            rows = hidden[offset : offset + count]
+            rows = hidden[chunk]
             host_storage = (
                 _keeps_context_logits(request) and request.py_result.context_logits_on_cpu
             )
@@ -188,7 +321,6 @@ class ContextLogitsPlan:
                 if end == count:
                     sampling[index].copy_(logits[-1])
             del logits, buffers
-            offset += count
 
         # Contexts without requested logits need only their last row; project
         # those together with the generation rows.

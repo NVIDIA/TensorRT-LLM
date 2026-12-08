@@ -16,12 +16,17 @@
 """Report and diff helpers used by the Pyrefly shell workflow."""
 
 import argparse
+import ast
 import glob
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from test_common.import_paths import declared_paths, resolve_entry  # noqa: E402
 
 try:
     import tomllib
@@ -64,7 +69,96 @@ def toml_value(value: object) -> str:
     return json.dumps(value)
 
 
-def write_test_config(source_path: Path, destination_path: Path) -> None:
+def test_import_path_sources(project_root: Path) -> list[Path]:
+    """Find declarations in tracked and untracked test files, or walk outside Git."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(project_root),
+                "grep",
+                "--full-name",
+                "-l",
+                "-z",
+                "-F",
+                "--untracked",
+                "--no-exclude-standard",
+                "__extra_import_path__",
+                "--",
+                ":(glob)tests/**/*.py",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        result = None
+    if result is not None and result.returncode in (0, 1):
+        return sorted(
+            project_root / os.fsdecode(path) for path in result.stdout.split(b"\0") if path
+        )
+    return sorted((project_root / "tests").rglob("*.py"))
+
+
+def extra_test_import_paths(project_root: Path, *, skip_ancestor_paths: bool) -> list[str]:
+    """Collect resolved literal import paths; the config writer deduplicates them."""
+    paths = []
+    for source_path in test_import_path_sources(project_root):
+        try:
+            source = source_path.read_text(encoding="utf-8")
+            if "__extra_import_path__" not in source:
+                continue
+            module = ast.parse(source)
+            ancestors = source_path.resolve().parents if skip_ancestor_paths else ()
+        except (
+            OSError,
+            UnicodeError,
+            SyntaxError,
+            ValueError,
+            RecursionError,
+            MemoryError,
+            RuntimeError,
+        ) as error:
+            print(f"Skipping __extra_import_path__ in {source_path}: {error}", file=sys.stderr)
+            continue
+        for node in module.body:
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            else:
+                continue
+            if not any(
+                isinstance(target, ast.Name) and target.id == "__extra_import_path__"
+                for target in targets
+            ):
+                continue
+            try:
+                entries = declared_paths(ast.literal_eval(node.value), str(source_path))
+            except (ValueError, TypeError, RecursionError, MemoryError) as error:
+                print(
+                    f"Skipping __extra_import_path__ at {source_path}:{node.lineno}: {error}",
+                    file=sys.stderr,
+                )
+                continue
+            for entry in entries:
+                try:
+                    path = Path(
+                        resolve_entry(entry, str(source_path.parent), str(project_root))
+                    ).resolve()
+                    if path not in ancestors and path.is_dir():
+                        paths.append(str(path))
+                except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+                    print(
+                        f"Skipping __extra_import_path__ entry {entry!r} at {source_path}:{node.lineno}: {error}",
+                        file=sys.stderr,
+                    )
+    return paths
+
+
+def write_test_config(
+    source_path: Path, destination_path: Path, *, discover_import_paths: bool = True
+) -> None:
     """Generate an isolated native test config from the wrapper's custom section."""
     source_path = source_path.resolve()
     config = tomllib.loads(source_path.read_text())["tool"]["pyrefly-tests"]
@@ -72,13 +166,25 @@ def write_test_config(source_path: Path, destination_path: Path) -> None:
     for key in ("project-includes", "project-excludes", "search-path"):
         if key in config:
             config[key] = [str(source_path.parent / path) for path in config[key]]
+    extra_paths = (
+        extra_test_import_paths(
+            source_path.parent,
+            skip_ancestor_paths=config.get("enable-fallback-search-path", False),
+        )
+        if discover_import_paths
+        else []
+    )
+    configured_paths = [
+        str(Path(path).resolve()) for path in config.get("search-path", [str(source_path.parent)])
+    ]
+    config["search-path"] = list(dict.fromkeys([*configured_paths, *extra_paths]))
     destination_path.write_text(
         "".join(f"{key} = {toml_value(value)}\n" for key, value in config.items())
     )
 
 
 def report_status(report_path: Path) -> int:
-    """Fail strict checks on remaining diagnostics or an unsuccessful tool invocation."""
+    """Determine the strict exit status of the Pyrefly pass."""
     report = json.loads(report_path.read_text())
     if report.get("report_error"):
         return 2
@@ -91,6 +197,59 @@ def report_status(report_path: Path) -> int:
     return int(bool(result["errors"]))
 
 
+def check_mock_interfaces(report_path: Path, project_root: Path) -> int:
+    """Check all registrations and append only failed or incomplete mock results."""
+    report = json.loads(report_path.read_text())
+    report["mock_interfaces"] = {
+        "report_error": "Mock interface check did not complete",
+        "check_exit_code": 2,
+    }
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+    from check_mock_interfaces import check, check_status
+
+    mocks = check(project_root, list((project_root / "tests").rglob("*.py")))
+    status = check_status(mocks)
+    mocks["check_exit_code"] = status
+    mocks["results"] = [
+        result
+        for result in mocks["results"]
+        if result["diagnostics"]
+        or not result["complete"]
+        or result["status"] in ("mismatched", "unverified")
+    ]
+    report["mock_interfaces"] = mocks
+    errors = report.setdefault("result", {}).setdefault("errors", [])
+    for result in mocks["results"]:
+        for diagnostic in result["diagnostics"]:
+            message = f"{result['target']}: {diagnostic['message']}"
+            errors.append(
+                {
+                    "path": result["path"],
+                    "line": diagnostic["line"],
+                    "name": "mock-interface/" + diagnostic["code"],
+                    "description": message,
+                    "concise_description": message,
+                    "severity": "error",
+                    "source": "mock-interface",
+                }
+            )
+    for error in mocks["analysis_errors"]:
+        errors.append(
+            {
+                "path": error["path"],
+                "line": error["line"],
+                "name": "mock-interface/analysis-error",
+                "description": error["message"],
+                "concise_description": error["message"],
+                "severity": "error",
+                "source": "mock-interface",
+            }
+        )
+    report["remaining_diagnostic_count"] = len(errors)
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return status
+
+
 def print_summary(report_path: Path, *, all_diagnostics: bool = False) -> None:
     """Print diagnostics from a Pyrefly report."""
     try:
@@ -98,21 +257,37 @@ def print_summary(report_path: Path, *, all_diagnostics: bool = False) -> None:
     except (OSError, json.JSONDecodeError) as error:
         print(f"Could not read Pyrefly report: {error}")
     else:
-        if report.get("report_error"):
-            print(f"Pyrefly report error: {report['report_error']}")
+        if mocks := report.get("mock_interfaces"):
+            if mocks.get("report_error"):
+                print(f"Mock interface report error: {mocks['report_error']}")
+            else:
+                print(
+                    f"Mock interfaces: {mocks['registrations']} registrations across all tests; "
+                    f"{mocks['counts']}"
+                )
         result = report.get("result", report)
         errors = result.get("errors", []) if isinstance(result, dict) else []
         if not isinstance(errors, list):
             errors = []
-        if not errors:
+        pyrefly_errors = [error for error in errors if error.get("source") != "mock-interface"]
+        mock_errors = [error for error in errors if error.get("source") == "mock-interface"]
+        if report.get("report_error"):
+            print(f"Pyrefly report error: {report['report_error']}")
+        elif report.get("pyrefly_skipped"):
+            print("Pyrefly skipped. No eligible Python files were supplied.")
+        elif not pyrefly_errors:
             print("No Pyrefly diagnostics.")
-        else:
-            if all_diagnostics:
-                print("Pyrefly type check on your changed files. Please fix the type errors below.")
-                print(
-                    "They are only warnings for now, but in the future they may block your commits and PR merges."
-                )
-            for error in errors if all_diagnostics else errors[:8]:
+        elif all_diagnostics:
+            print("Pyrefly type check on your changed files. Please fix the type errors below.")
+            print(
+                "They are only warnings for now, but in the future they may block your commits and PR merges."
+            )
+        shown_count = 0
+        for diagnostics in (pyrefly_errors, mock_errors):
+            shown = diagnostics if all_diagnostics else diagnostics[: 8 - shown_count]
+            if shown and diagnostics is mock_errors:
+                print("Mock interface diagnostics across all registered tests.")
+            for error in shown:
                 path = str(error.get("path", "<unknown>"))
                 line = error.get("line")
                 column = error.get("column")
@@ -122,14 +297,17 @@ def print_summary(report_path: Path, *, all_diagnostics: bool = False) -> None:
                 kind = error.get("name", "error")
                 message = (
                     error.get("description") or error.get("concise_description", "")
-                    if all_diagnostics
+                    if all_diagnostics and kind != "missing-import"
                     else error.get("concise_description") or error.get("description", "")
                 )
+                if kind == "missing-import":
+                    message = str(message).split("Looked in these locations", 1)[0].rstrip()
                 if not all_diagnostics:
                     message = str(message).replace("\n", " ")
                 print(f"{location}: [{kind}] {message}")
-            if not all_diagnostics and len(errors) > 8:
-                print(f"Showing 8 of {len(errors)} diagnostics.")
+            shown_count += len(shown)
+        if shown_count < len(errors):
+            print(f"Showing {shown_count} of {len(errors)} diagnostics.")
     print(f"See full Pyrefly report at: {report_path}")
 
 
@@ -345,6 +523,10 @@ def main() -> int:
     status_parser = subparsers.add_parser("report-status")
     status_parser.add_argument("report", type=Path)
 
+    mocks_parser = subparsers.add_parser("check-mock-interfaces")
+    mocks_parser.add_argument("report", type=Path)
+    mocks_parser.add_argument("project_root", type=Path)
+
     config_parser = subparsers.add_parser("clear-exclusions-config")
     config_parser.add_argument("source", type=Path)
     config_parser.add_argument("destination", type=Path)
@@ -352,6 +534,7 @@ def main() -> int:
     tests_config_parser = subparsers.add_parser("write-test-config")
     tests_config_parser.add_argument("source", type=Path)
     tests_config_parser.add_argument("destination", type=Path)
+    tests_config_parser.add_argument("--no-extra-import-paths", action="store_true")
 
     files_parser = subparsers.add_parser("select-project-files")
     files_parser.add_argument("input", type=Path)
@@ -382,10 +565,18 @@ def main() -> int:
         print_summary(args.report, all_diagnostics=True)
     elif args.command == "report-status":
         return report_status(args.report)
+    elif args.command == "check-mock-interfaces":
+        try:
+            return check_mock_interfaces(args.report, args.project_root)
+        except Exception as error:
+            print(f"Mock interface check failed: {type(error).__name__}: {error}", file=sys.stderr)
+            return 2
     elif args.command == "clear-exclusions-config":
         clear_path_module_exclusions(args.source, args.destination)
     elif args.command == "write-test-config":
-        write_test_config(args.source, args.destination)
+        write_test_config(
+            args.source, args.destination, discover_import_paths=not args.no_extra_import_paths
+        )
     elif args.command == "select-project-files":
         select_project_files(args.input, args.output, args.configs)
     elif args.command == "merge-reports":
