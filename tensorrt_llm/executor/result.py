@@ -664,11 +664,15 @@ class GenerationResultBase:
             context_phase_params = response_result.context_phase_params
             self.decoding_iter = response_result.decoding_iter
             self.cached_tokens = getattr(response_result, 'cached_tokens', 0)
-            self.ctx_computed_tokens = getattr(response_result,
-                                               'ctx_computed_tokens', 0)
-            self.ctx_first_begin = getattr(response_result, 'ctx_first_begin',
-                                           -1)
-            self.ctx_num_chunks = getattr(response_result, 'ctx_num_chunks', 0)
+            ctx_computed_tokens = getattr(response_result,
+                                          'ctx_computed_tokens', 0)
+            ctx_first_begin = getattr(response_result, 'ctx_first_begin', -1)
+            ctx_num_chunks = getattr(response_result, 'ctx_num_chunks', 0)
+            if (ctx_num_chunks > 0 or ctx_computed_tokens > 0
+                    or ctx_first_begin >= 0):
+                self.ctx_computed_tokens = ctx_computed_tokens
+                self.ctx_first_begin = ctx_first_begin
+                self.ctx_num_chunks = ctx_num_chunks
             self.per_pos_drafted = getattr(response_result, 'per_pos_drafted',
                                            None)
             self.per_pos_accepted = getattr(response_result, 'per_pos_accepted',
@@ -758,10 +762,13 @@ class GenerationResultBase:
                     self._disaggregated_params.first_gen_log_probs = \
                         first_gen_lp
 
-                first_gen_logits = [
-                    out.generation_logits for out in self._outputs
-                    if out.generation_logits is not None
-                ]
+                first_gen_logits = getattr(response_result, "first_gen_logits",
+                                           None)
+                if not first_gen_logits:
+                    first_gen_logits = [
+                        out.generation_logits for out in self._outputs
+                        if out.generation_logits is not None
+                    ]
                 if first_gen_logits:
                     self._disaggregated_params.first_gen_logits = \
                         first_gen_logits

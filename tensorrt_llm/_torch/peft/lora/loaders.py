@@ -98,6 +98,7 @@ def get_all_nemo_lora_weights(
     Raises:
         KeyError: If unsupported keys are found or layer extraction fails
         ValueError: If a key belongs to another owner or duplicates a destination
+        NotImplementedError: If a selected weight is a DoRA magnitude vector
     """
     layer_weights: Dict[int, Dict[str, torch.Tensor]] = defaultdict(dict)
     adapter_key = "self_attention.adapter_layer.lora_kqv_adapter"
@@ -246,6 +247,10 @@ def iterate_hf_lora(
         )
         if component is not None and component not in m.group(1):
             continue
+        if inout_or_mag == "magnitude":
+            raise NotImplementedError(
+                f"DoRA adapters are not supported: {key} is a DoRA magnitude vector"
+            )
         iter_fn(layer_idx, hf_module, expert_idx, inout_or_mag, weights)
         if not is_moe:
             all_weights[layer_idx][hf_module][inout_or_mag] = weights
@@ -376,6 +381,10 @@ class HfLoraLoader:
         lora_dir = lora_dirs[0]
         with open(f"{lora_dir}/adapter_config.json") as f:
             adapter_config = json.load(f)
+        if adapter_config.get("use_dora", False):
+            raise NotImplementedError(
+                f"DoRA adapters are not supported: {lora_dir}/adapter_config.json sets use_dora"
+            )
 
         model_path = get_model_path(lora_dir, "adapter_model")
         if model_path is None:

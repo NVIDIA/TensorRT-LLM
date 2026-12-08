@@ -99,7 +99,8 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
-                                           parse_chat_messages_coroutines)
+                                           parse_chat_messages_coroutines,
+                                           resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
@@ -166,7 +167,8 @@ from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason
 from tensorrt_llm.serve.rl_control_auth import validate_rl_control_request
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache, validate_runtime_control_request)
-from tensorrt_llm.serve.serving_extensions import load_builtin_extensions
+from tensorrt_llm.serve.serving_extensions import (get_serving_extension,
+                                                   load_builtin_extensions)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
@@ -696,7 +698,8 @@ class OpenAIServer(_VideoRoutesMixin):
             enable_runtime_control_endpoints: bool = False,
             runtime_control_api_key: Optional[str] = None,
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
-            graceful_shutdown_timeout: Optional[int] = None):
+            graceful_shutdown_timeout: Optional[int] = None,
+            enable_checkpoint_mode: bool = False):
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -704,6 +707,19 @@ class OpenAIServer(_VideoRoutesMixin):
         # Seconds uvicorn waits after a shutdown signal for request handlers
         # still running before it cancels them; None waits for every handler.
         self.graceful_shutdown_timeout = graceful_shutdown_timeout
+        from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+        if isinstance(generator, LLM) and checkpoint_enabled(
+                generator.args.env_overrides) != enable_checkpoint_mode:
+            raise ValueError(
+                "Native and HTTP checkpoint opt-in must match; use "
+                "--enable_checkpoint_mode for serving.")
+        if enable_checkpoint_mode and (not runtime_control_api_key
+                                       or not isinstance(generator, LLM) or
+                                       generator.args.num_serve_frontends != 1
+                                       or server_role is not None):
+            raise ValueError(
+                "Checkpoint mode requires an authenticated, single-frontend "
+                "aggregated LLM server.")
         if enable_rl_control_endpoints:
             logger.warning(
                 "RL control endpoints are deprecated; use generic runtime "
@@ -1011,9 +1027,26 @@ class OpenAIServer(_VideoRoutesMixin):
             self._media_load_executor.shutdown(wait=False, cancel_futures=True)
 
         self.app = FastAPI(lifespan=lifespan)
+        self.app.router.route_class = _MsgspecRoute
+        if enable_checkpoint_mode:
+            from tensorrt_llm.executor.checkpoint import CheckpointLifecycle
+            from tensorrt_llm.serve.checkpoint import (
+                ExecutorCheckpointBackend, register_checkpoint_routes)
+            checkpoint_backend = ExecutorCheckpointBackend(generator)
+            self.checkpoint_lifecycle = CheckpointLifecycle(checkpoint_backend)
+            register_checkpoint_routes(
+                self.app,
+                self.checkpoint_lifecycle,
+                self._require_runtime_control_auth,
+                checkpoint_backend.ingress,
+                self._check_health,
+                passive_paths=frozenset({
+                    "/health", "/memory_status", "/metrics", "/version",
+                    "/v1/models", "/energy_metrics"
+                }),
+                passive_prefixes=("/prometheus/metrics", ))
         self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
                                                   "0") == "1"
-        self.app.router.route_class = _MsgspecRoute
 
         @self.app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request, exc):
@@ -1193,7 +1226,14 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.debug("Failed to load AutoConfig for %s", hf_tokenizer_path)
             self.model_config = None
 
+        model_type = (resolve_top_level_model_type(self.model_config)
+                      if self.model_config is not None else None)
+        model_extension = get_serving_extension(model_type)
         self.chat_template = load_chat_template(chat_template)
+        if model_extension.ignores_server_chat_template and self.chat_template:
+            logger.warning("This model renders chats without a chat template; "
+                           "ignoring the server chat template.")
+            self.chat_template = None
 
         # Enable response storage for Responses API
         self.enable_store = (len(
@@ -1227,6 +1267,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 self.tool_call_id_type = "kimi_k2"
             elif self.model_config.model_type == "deepseek_v32":
                 self.tool_call_id_type = "deepseek_v32"
+        if model_extension.tool_call_id_type is not None:
+            self.tool_call_id_type = model_extension.tool_call_id_type
 
         if self.generator.args.return_perf_metrics:
             set_prometheus_multiproc_dir()
@@ -2511,6 +2553,30 @@ class OpenAIServer(_VideoRoutesMixin):
                         f"template, not enforced by a grammar: {e}",
                         key=f"required_tool_choice_without_grammar: {e}")
                     required_tool_grammar = False
+            # A model whose own grammar forces a required or named call takes
+            # it here, in place of the begin prefix and the required-tool modes
+            # below.
+            forced_tool_decoding = None
+            if request.tool_choice == "required" or isinstance(
+                    request.tool_choice, ChatCompletionNamedToolChoiceParam):
+                forced_tool_decoding = extension.forced_tool_call_decoding(
+                    request,
+                    self.tokenizer,
+                    tool_parser=self.tool_parser,
+                    guided_decoding_backend=self.generator.args.
+                    guided_decoding_backend)
+            if forced_tool_decoding is not None:
+                if sampling_params.guided_decoding is not None:
+                    raise ValueError(
+                        "Required or named tool calls cannot be combined with "
+                        "response_format.")
+                sampling_params.guided_decoding = forced_tool_decoding
+            elif (request.tool_choice == "required"
+                  and required_mode == "native"):
+                # Only the extension's grammar enforces "required" here; without
+                # it the request would silently degrade to "auto".
+                raise ValueError(
+                    "tool_choice='required' is not supported for this model.")
             # Pre-render, so the mode may be unresolved. Safe because the
             # boundary lookup reads the parser class attributes, not the
             # branch `__init__` picked.
@@ -2533,8 +2599,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
-            if isinstance(request.tool_choice,
-                          ChatCompletionNamedToolChoiceParam):
+            if forced_tool_decoding is None and isinstance(
+                    request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
                     return self.create_error_response(
                         message=("tool_choice with a named function requires "

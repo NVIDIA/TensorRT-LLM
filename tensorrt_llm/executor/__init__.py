@@ -14,6 +14,7 @@
 # limitations under the License.
 import importlib
 import types
+import warnings
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -69,6 +70,15 @@ _LAZY_EXPORTS = {
 _LAZY_SUBMODULES = frozenset(
     {"executor", "postproc_worker", "request", "result", "utils", "worker"})
 
+_LAZY_NAMES = {
+    "GenerationExecutorProxy": "tensorrt_llm.llmapi.engine_client.proxy",
+    "GenerationExecutorFrontendProxy":
+    "tensorrt_llm.llmapi.engine_client.proxy",
+}
+# Submodules that forward to moved modules, loaded on first attribute access so
+# ``tensorrt_llm.executor.proxy`` keeps working without importing it first.
+_FORWARDING_SUBMODULES = frozenset({"proxy"})
+
 
 def _import_lazy_module(module_name: str,
                         attr_name: str,
@@ -100,13 +110,34 @@ def __getattr__(name: str) -> Any:
         return value
     if name in _LAZY_SUBMODULES:
         return _import_lazy_module(f".{name}", name, __name__)
+    if name in _FORWARDING_SUBMODULES:
+        return _import_lazy_module(f"{__name__}.{name}", name)
+    if name in _LAZY_NAMES:
+        module = _import_lazy_module(_LAZY_NAMES[name], name)
+        try:
+            value = getattr(module, name)
+        except AttributeError as e:
+            raise ImportError(
+                f"cannot import {name!r} from {__name__!r}: "
+                f"{module.__name__!r} has no attribute {name!r}",
+                name=__name__,
+            ) from e
+        warnings.warn(
+            f"tensorrt_llm.executor.{name} has moved to {_LAZY_NAMES[name]} "
+            "and will be removed in the future.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        globals()[name] = value  # warn once: later reads skip __getattr__
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
     return sorted(
         set(__all__) | set(globals()) | set(_LAZY_EXPORTS)
-        | set(_LAZY_SUBMODULES))
+        | set(_LAZY_SUBMODULES) | set(_LAZY_NAMES)
+        | set(_FORWARDING_SUBMODULES))
 
 
 __all__ = [
@@ -132,4 +163,6 @@ __all__ = [
     "PostprocWorkerConfig",
     "RequestError",
     "GenerationExecutorWorker",
+    # Moved name: `from tensorrt_llm.executor import *` reads it through __getattr__.
+    "GenerationExecutorProxy",
 ]

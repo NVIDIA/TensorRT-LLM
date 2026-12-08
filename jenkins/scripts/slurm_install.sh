@@ -117,12 +117,6 @@ slurm_install_setup() {
             resourcePathNode=/tmp
             download_cpp_tests
             remove_artifactory_netrc
-            # mamba-ssm and causal-conv1d are compiled here rather than baked into the fat
-            # sqsh, as on the agent path in L0_Test.groovy: only Ray jobs pay for the build,
-            # and other stages keep the same environment as the non-fat path.
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$resourcePathNode/TensorRT-LLM/src/jenkins/scripts/install_mamba.sh"
-            fi
         else
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
@@ -155,9 +149,6 @@ slurm_install_setup() {
             llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt"
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$llmSrcNode/jenkins/scripts/install_mamba.sh"
-            fi
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
         llmSrcNode=$resourcePathNode/TensorRT-LLM/src
