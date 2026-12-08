@@ -333,7 +333,7 @@ def test_remap_keeps_already_expanded_ids() -> None:
         remap_prompt_embeds(on_frame, video, list(video), *spans)
 
 
-def _split_prompt_embeds(inputs: Dict[str, Any]) -> Any:
+def _split_prompt_embeds(inputs: Dict[str, Any], **overrides: Any) -> Any:
     """Call ``BaseLLM._split_prompt_embeds`` on a minimal decoder-only stand-in."""
     from tensorrt_llm.llmapi.llm import BaseLLM
 
@@ -345,7 +345,32 @@ def _split_prompt_embeds(inputs: Dict[str, Any]) -> Any:
         args=SimpleNamespace(backend="pytorch", mm_encoder_only=False),
         _encode_only=False,
     )
+    vars(llm).update(overrides)
     return BaseLLM._split_prompt_embeds(llm, inputs)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"_is_encoder_decoder_model": lambda: True},
+        {"args": SimpleNamespace(backend="pytorch", mm_encoder_only=True)},
+        {"_encode_only": True},
+    ],
+    ids=["decoder_only", "encoder_decoder", "mm_encoder_only", "encode_only"],
+)
+def test_prompt_embeds_needs_a_decoder_only_generation_model(overrides: Dict[str, Any]) -> None:
+    """Only a decoder-only generation model takes prompt_embeds."""
+    inputs = {
+        "prompt_token_ids": [5, 0, 0, 6],
+        "prompt_embeds": _rows(2),
+        "prompt_embeds_mask": [False, True, True, False],
+    }
+    if not overrides:
+        _split_prompt_embeds(inputs)
+        return
+    with pytest.raises(ValueError, match="decoder-only generation model"):
+        _split_prompt_embeds(inputs, **overrides)
 
 
 @pytest.mark.parametrize("gen_rows", ["matching", "omitted", "different"])
