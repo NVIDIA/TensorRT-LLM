@@ -150,13 +150,7 @@ def _build_single_device_feature_args(
     if features.mha_quantize:
         attention_config = AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=QuantAttentionConfig(
-                qk_dtype="fp8",
-                v_dtype="fp8",
-                q_block_size=0,
-                k_block_size=0,
-                v_block_size=0,
-            ),
+            quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
         )
 
     kwargs = dict(
@@ -222,9 +216,7 @@ def _assert_resolved_single_device_feature_config(
         assert quant_attention_config is not None
         assert quant_attention_config.qk_dtype == "fp8"
         assert quant_attention_config.v_dtype == "fp8"
-        assert quant_attention_config.q_block_size == 0
-        assert quant_attention_config.k_block_size == 0
-        assert quant_attention_config.v_block_size == 0
+        assert quant_attention_config.v_scale_granularity == "per_tensor"
     else:
         assert quant_attention_config is None
     assert config.attention.sparse_attention_config is None

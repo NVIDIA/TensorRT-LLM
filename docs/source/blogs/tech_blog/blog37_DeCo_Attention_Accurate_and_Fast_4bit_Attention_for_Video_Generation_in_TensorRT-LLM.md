@@ -350,15 +350,15 @@ Both halves are also general. The compensation needs no training, calibration, o
 
 ## Usage in TensorRT-LLM VisualGen
 
-DeCo-Attention is integrated into TensorRT-LLM VisualGen as an attention backend and was added in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). The kernels are written in CuTe DSL with FP8 PV for GB300 and VR200 and NVFP4 PV for RTX PRO 6000, and run on existing checkpoints of Wan2.2, HunyuanVideo-1.5, and MiniMax-H3. DeCo-Attention is a switch on the quantized attention configuration of VisualGen and does not need calibration or model-specific code. The following YAML enables DeCo-Attention with FP8 PV.
+DeCo-Attention is integrated into TensorRT-LLM VisualGen as an attention backend and was added in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). The kernels are written in CuTe DSL with FP8 PV for GB300 and VR200 and NVFP4 PV for RTX PRO 6000, and run on existing checkpoints of Wan2.2, HunyuanVideo-1.5, and MiniMax-H3. DeCo-Attention is selected by `algorithm` in the quantized attention configuration of VisualGen and does not need calibration or model-specific code. The following YAML enables DeCo-Attention with FP8 PV.
 
 ```yaml
 attention_config:
   backend: CUTEDSL
   quant_attention_config:
+    algorithm: deco_attention
     qk_dtype: nvfp4
     v_dtype: fp8
-    deco_attention: true
 ```
 
 For NVFP4 PV, set `v_dtype` to `nvfp4`. Pass the file to the server with `--visual_gen_args`.
@@ -374,10 +374,9 @@ args = VisualGenArgs(
     model="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
     attention_config=AttentionConfig(
         backend="CUTEDSL",
-        quant_attention_config=QuantAttentionConfig(
+        quant_attention_config=DeCoQuantAttentionConfig(
             qk_dtype="nvfp4",
             v_dtype="fp8",
-            deco_attention=True,
         ),
     ),
 )

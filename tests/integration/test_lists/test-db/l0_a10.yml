@@ -13,6 +13,10 @@ l0_a10:
       stage: pre_merge
       backend: pytorch
   tests:
+  - llmapi/test_llm_api_connector.py::test_connector_failed_load_recomputes_output[False-False]
+  - llmapi/test_llm_api_connector.py::test_connector_failed_load_recomputes_output[False-True]
+  - llmapi/test_llm_api_connector.py::test_connector_failed_load_recomputes_output[True-False]
+  - llmapi/test_llm_api_connector.py::test_connector_failed_load_recomputes_output[True-True]
   # ------------- PyTorch tests ---------------
   - unittest/_torch/sampler/test_torch_sampler.py
   - unittest/_torch/sampler/test_finish_reasons_fused.py
@@ -84,6 +88,7 @@ l0_a10:
   # unittest/tools as a directory.
   - unittest/tools/test_host_profiler.py
   - unittest/tools/test_infra_dry_run_pytest.py
+  - unittest/tools/test_layer_wise_benchmarks_engine_runner.py
   - unittest/usage/test_e2e_capture.py
   - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu
   - disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph
