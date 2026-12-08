@@ -162,9 +162,9 @@ Another example uses ``curl``:
 Precomputed Prompt Embeddings
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A server started with ``--enable_prompt_embeds`` accepts precomputed input embeddings in place of prompt tokens, on decoder models that support ``prompt_embeds`` in ``LLM.generate``. A payload is the base64 encoding of ``torch.save`` applied to one ``[num_tokens, hidden_size]`` float16, bfloat16 or float32 tensor whose rows equal the output of the model's input embedding module. The server never unpickles a payload: it accepts only an uncompressed, little-endian ``torch.save`` archive of one tensor, builds the tensor from its checked fields, and limits the decoded bytes of one request to ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` (default 256 MiB). Enable the flag only for trusted clients.
+A server started with ``--enable_prompt_embeds`` accepts precomputed input embeddings in place of prompt tokens, on decoder models that support ``prompt_embeds`` in ``LLM.generate`` (see :doc:`Prompt Embeddings <../../features/prompt-embeds>`). A payload is the base64 encoding of ``torch.save`` applied to one ``[num_tokens, hidden_size]`` float16, bfloat16 or float32 tensor whose rows equal the output of the model's input embedding module. The server never unpickles a payload: it accepts only an uncompressed, little-endian ``torch.save`` archive of one tensor, builds the tensor from its checked fields, and limits the decoded bytes of one request to ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` (default 256 MiB, read when the server starts). ``torch.save`` of a slice or view writes its whole underlying storage, and the request is charged for all of it; send ``embeds.contiguous().clone()``. Embedding positions are scheduled as token id 0, so they count toward repetition, presence and frequency penalties. Enable the flag only for trusted clients.
 
-The Completions API takes ``prompt_embeds`` as one payload or a list of payloads. Each payload is a whole prompt, and these prompts are served before any ``prompt`` entries of the same request. ``echo`` and ``truncate_prompt_tokens`` are not supported with ``prompt_embeds``:
+The Completions API takes ``prompt_embeds`` as one payload or a list of payloads. Each payload is a whole prompt, and these prompts are served before any ``prompt`` entries of the same request; an empty ``prompt`` (``""``) counts as none. The server adds no special tokens (such as BOS) to a payload, so include their rows if the model needs them. ``echo`` and ``truncate_prompt_tokens`` are not supported with ``prompt_embeds``:
 
 .. code-block:: python
 
@@ -175,7 +175,7 @@ The Completions API takes ``prompt_embeds`` as one payload or a list of payloads
     client.completions.create(model=model, prompt=None, max_tokens=32,
                               extra_body={"prompt_embeds": base64.b64encode(buf.getvalue()).decode()})
 
-The Chat API takes a ``prompt_embeds`` content part. The chat template renders the message as usual and the part's rows take the place where the part appears; text parts of the same message are joined with newlines, as they are without embeddings:
+The Chat API takes a ``prompt_embeds`` content part. The chat template renders the message as usual and the part's rows take the place where the part appears; text parts of the same message are joined with newlines, as they are without embeddings. Text after a part is tokenized as it reads mid-prompt, while text before a part is tokenized on its own, so a template that ends that text with a space (``[INST] `` in Mistral and Llama 2 templates) gives the space its own token before the part's rows, as vLLM does:
 
 .. code-block:: json
 
@@ -186,7 +186,7 @@ The Chat API takes a ``prompt_embeds`` content part. The chat template renders t
 
 The part also accepts the payload at the top level, ``{"type": "prompt_embeds", "data": "{embeddings_base64}"}``, as vLLM's chat API sends it.
 
-Chat requests with ``prompt_embeds`` parts cannot also carry multimodal parts, ``prompt_token_ids`` or ``truncate_prompt_tokens``. Disaggregated serving does not support ``prompt_embeds`` yet.
+Chat requests with ``prompt_embeds`` parts cannot also carry multimodal parts, ``prompt_token_ids``, ``truncate_prompt_tokens``, ``echo`` or ``mm_processor_kwargs``, and all parts of one request must share one dtype. Parts are refused on harmony (gpt-oss) models, on models whose chat renderer returns token ids, and on models that process prompts through their own input processor rather than the text tokenizer (vision-language and natively multimodal checkpoints); send those embeddings to ``/v1/completions``. The render endpoints and ``/v1/responses`` do not accept ``prompt_embeds``, and disaggregated serving refuses it on both APIs.
 
 
 More openai compatible examples can be found in the `compatibility examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/serve/compatibility>`_ directory.

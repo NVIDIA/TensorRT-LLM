@@ -445,7 +445,8 @@ def render_chat(
 ) -> RenderedPrompt:
     """Render a text-only chat request into a prompt, synchronously.
 
-    The whole pipeline for a caller that has only a request. A request that
+    The whole pipeline for a caller that has only a request. ``prompt_embeds``
+    parts raise :class:`UnsupportedRenderError`; otherwise a request that
     already carries ``prompt_token_ids`` renders to exactly those. Multimodal
     input raises :class:`UnsupportedRenderError` rather than returning ids that
     ignore the media, and so do messages the request model rejects unless the

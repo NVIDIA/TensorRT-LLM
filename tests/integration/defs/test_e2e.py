@@ -444,7 +444,7 @@ def test_openai_misc_example(llm_root, llm_venv, backend: str):
     ])
 
 
-def test_openai_prompt_embeds(llm_root, llm_venv):
+def test_openai_prompt_embeds(llm_root: str, llm_venv: Any) -> None:
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",

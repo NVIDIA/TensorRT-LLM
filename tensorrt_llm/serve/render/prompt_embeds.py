@@ -10,7 +10,7 @@ string (SentencePiece adds a leading space token) do not change it.
 """
 
 import os
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Sequence
 
 import torch
 
@@ -20,8 +20,8 @@ from .chat import tokenize_rendered
 from .prompt_types import UnsupportedRenderError
 from .resources import RenderResources
 
-Tokenize = Callable[[str, bool], List[int]]
-Continue = Callable[[str], Optional[List[int]]]
+Tokenize = Callable[[str, bool], list[int]]
+Continue = Callable[[str], list[int]]
 
 # Probe text for finding the special tokens a tokenizer wraps a prompt in.
 _PROBE = "a"
@@ -33,7 +33,7 @@ _CONTINUATION_PROBES = ("a", ".", ",")
 def resource_tokenizer(res: RenderResources) -> Tokenize:
     """Return ``tokenize(text, add_special_tokens)`` with the engine's tokenizer."""
 
-    def tokenize(text: str, add_special_tokens: bool) -> List[int]:
+    def tokenize(text: str, add_special_tokens: bool) -> list[int]:
         """Tokenize one segment of a rendered prompt."""
         return tokenize_rendered(res, text, add_special_tokens=add_special_tokens)
 
@@ -45,23 +45,24 @@ def resource_continuation(res: RenderResources) -> Continue:
 
     ``text`` is tokenized after a short probe that is then cut off: by offset
     mapping with a fast Hugging Face tokenizer, else by the probe's own ids.
-    Returns None for ``text`` when every probe merges into its first token.
+    ``continuation`` raises :class:`UnsupportedRenderError` when every probe
+    merges into the first token of ``text``.
     """
     hf_tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
     if not getattr(hf_tokenizer, "is_fast", False):
 
-        def id_continuation(text: str) -> Optional[List[int]]:
+        def id_continuation(text: str) -> list[int]:
             """Tokenize ``text`` after a probe and drop the probe's ids."""
             for probe in _CONTINUATION_PROBES:
                 head = hf_tokenizer.encode(probe, add_special_tokens=False)
                 ids = hf_tokenizer.encode(probe + text, add_special_tokens=False)
                 if ids[: len(head)] == head:
                     return ids[len(head) :]
-            return None
+            raise _no_continuation()
 
         return id_continuation
 
-    def continuation(text: str) -> Optional[List[int]]:
+    def continuation(text: str) -> list[int]:
         """Tokenize ``text`` after a probe and keep the tokens past the probe."""
         for probe in _CONTINUATION_PROBES:
             encoded = hf_tokenizer(
@@ -72,12 +73,20 @@ def resource_continuation(res: RenderResources) -> Continue:
             if any(start < cut < end for start, end in offsets):
                 continue  # the probe merged into the text's first token
             return [i for i, (start, _) in zip(encoded["input_ids"], offsets) if start >= cut]
-        return None
+        raise _no_continuation()
 
     return continuation
 
 
-def _special_token_wrap(tokenize: Tokenize) -> Tuple[List[int], List[int]]:
+def _no_continuation() -> UnsupportedRenderError:
+    """The error for text after a part that no probe can precede."""
+    return UnsupportedRenderError(
+        "The text after a prompt_embeds part cannot be tokenized as a continuation "
+        "with this tokenizer."
+    )
+
+
+def _special_token_wrap(tokenize: Tokenize) -> tuple[list[int], list[int]]:
     """Return the ids the tokenizer adds before and after a prompt."""
     plain = tokenize(_PROBE, False)
     wrapped = tokenize(_PROBE, True)
@@ -99,21 +108,21 @@ def splice_chat_prompt_embeds(
     rows: Sequence[torch.Tensor],
     tokenize: Tokenize,
     add_special_tokens: bool,
-    continuation: Optional[Continue] = None,
-) -> Dict[str, Any]:
+    continuation: Continue,
+) -> dict[str, Any]:
     """Turn a rendered chat prompt with part markers into an embeddings prompt.
 
     Args:
         text: The rendered chat prompt.
         parts: The request's parts; each marker must occur exactly once.
-        rows: Decoded rows of each part, in ``parts`` order.
+        rows: Decoded rows of each part, in ``parts`` order: ``[num_rows,
+            hidden_size]`` tensors of one dtype (float16, bfloat16 or float32).
         tokenize: ``tokenize(segment, add_special_tokens)`` with the engine's
             tokenizer.
         add_special_tokens: Whether the whole prompt gets the tokenizer's
             special tokens (e.g. BOS, EOS), placed once around it.
         continuation: Tokenizes text that follows a part as it reads
-            mid-prompt (see ``resource_continuation``); without it such text is
-            tokenized on its own.
+            mid-prompt (see ``resource_continuation``).
 
     Returns:
         ``prompt_token_ids``, ``prompt_embeds`` (the parts' rows in prompt
@@ -144,22 +153,14 @@ def splice_chat_prompt_embeds(
     if pending:
         raise ValueError("The chat template dropped a message holding a prompt_embeds part.")
 
-    token_ids: List[int] = []
-    mask: List[bool] = []
+    token_ids: list[int] = []
+    mask: list[bool] = []
 
     def add_text(segment: str, after_part: bool) -> None:
         """Append the ids of one text segment."""
         if not segment:
             return
-        if after_part and continuation is not None:
-            ids = continuation(segment)
-            if ids is None:
-                raise UnsupportedRenderError(
-                    "The text after a prompt_embeds part cannot be tokenized as "
-                    "a continuation with this tokenizer."
-                )
-        else:
-            ids = tokenize(segment, False)
+        ids = continuation(segment) if after_part else tokenize(segment, False)
         token_ids.extend(ids)
         mask.extend([False] * len(ids))
 

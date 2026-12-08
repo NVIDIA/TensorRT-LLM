@@ -6,7 +6,7 @@ import base64
 import io
 import os
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 import openai
 import pytest
@@ -29,7 +29,7 @@ def model_path() -> str:
 
 
 @pytest.fixture(scope="module")
-def server(model_path: str) -> RemoteOpenAIServer:
+def server(model_path: str) -> Iterator[RemoteOpenAIServer]:
     """A server with prompt_embeds enabled."""
     with RemoteOpenAIServer(model_path, ["--enable_prompt_embeds"]) as remote_server:
         yield remote_server

@@ -106,7 +106,7 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
 
 
 @pytest.mark.asyncio
-async def test_completion_with_prompt_embeds_is_client_error():
+async def test_completion_with_prompt_embeds_is_client_error() -> None:
     service = _make_service("context_first")
     service.is_ready = AsyncMock(return_value=True)
     request = CompletionRequest(model="model", prompt_embeds="AAAA")

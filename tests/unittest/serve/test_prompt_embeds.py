@@ -10,13 +10,16 @@ import warnings
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional
 
+import httpx
 import pytest
 import torch
+from fastapi.testclient import TestClient
 from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.prompt_embeds import (
     DISABLED_MESSAGE,
     PROMPT_EMBEDS_MAX_BYTES_ENV,
@@ -54,18 +57,18 @@ def serve_env(tmp_path) -> Iterator[ServeTestEnv]:
         yield env
 
 
-def _client(env: ServeTestEnv, enabled: bool = True):
+def _client(env: ServeTestEnv, enabled: bool = True) -> tuple[OpenAIServer, TestClient]:
     """Return (server, client) for a fake LLM server."""
     server = env.build_openai_server(AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN))
     return server, env.client(server.app, lifespan=False)
 
 
-def _completion(client, **body: Any):
+def _completion(client: TestClient, **body: Any) -> httpx.Response:
     """POST /v1/completions."""
     return client.post("/v1/completions", json={"model": "fake-model", "max_tokens": 1, **body})
 
 
-def _chat(client, messages: List[Dict[str, Any]], **body: Any):
+def _chat(client: TestClient, messages: List[Dict[str, Any]], **body: Any) -> httpx.Response:
     """POST /v1/chat/completions."""
     return client.post(
         "/v1/chat/completions",
@@ -565,7 +568,7 @@ def test_splice_text_after_part_reads_as_continuation(offsets: bool) -> None:
         [torch.zeros(1, 4)],
         tokenize,
         False,
-        continuation=resource_continuation(res),
+        resource_continuation(res),
     )
     # The ids the text would have had with one token in the part's place.
     in_context = hf.encode("AX\nok</s> fine", add_special_tokens=False)
@@ -587,11 +590,18 @@ def _bos_eos_tokenize(text: str, add_special_tokens: bool) -> List[int]:
     return [99] + ids + [98] if add_special_tokens else ids
 
 
+def _identity_continuation(text: str) -> List[int]:
+    """One id per character, as text reads mid-prompt."""
+    return [ord(c) for c in text]
+
+
 def test_splice_places_parts_in_rendered_order() -> None:
     """Parts the template renders out of request order take their own rows."""
     parts = [ChatPromptEmbedsPart("<A>", ""), ChatPromptEmbedsPart("<B>", "")]
     rows = [torch.full((1, 4), 1.0), torch.full((2, 4), 2.0)]
-    out = splice_chat_prompt_embeds("x<B>y<A>", parts, rows, _identity_tokenize, False)
+    out = splice_chat_prompt_embeds(
+        "x<B>y<A>", parts, rows, _identity_tokenize, False, _identity_continuation
+    )
     assert out["prompt_token_ids"] == [ord("x"), 0, 0, ord("y"), 0]
     assert out["prompt_embeds_mask"] == [False, True, True, False, True]
     assert torch.equal(out["prompt_embeds"], torch.cat([rows[1], rows[0]]))
@@ -601,7 +611,7 @@ def test_splice_wraps_whole_prompt_in_special_tokens() -> None:
     """EOS goes after the last segment, not after the first."""
     part = ChatPromptEmbedsPart(marker="<M>", data="")
     out = splice_chat_prompt_embeds(
-        "a<M>b", [part], [torch.zeros(1, 4)], _bos_eos_tokenize, add_special_tokens=True
+        "a<M>b", [part], [torch.zeros(1, 4)], _bos_eos_tokenize, True, _identity_continuation
     )
     assert out["prompt_token_ids"] == [99, ord("a"), 0, ord("b"), 98]
     assert out["prompt_embeds_mask"] == [False, False, True, False, False]
@@ -611,24 +621,10 @@ def test_splice_special_tokens_only_on_first_segment() -> None:
     """BOS is added once, before the first segment, even when it is empty."""
     part = ChatPromptEmbedsPart(marker="<M>", data="")
     out = splice_chat_prompt_embeds(
-        "<M>ab", [part], [torch.zeros(2, 4)], _identity_tokenize, add_special_tokens=True
+        "<M>ab", [part], [torch.zeros(2, 4)], _identity_tokenize, True, _identity_continuation
     )
     assert out["prompt_token_ids"] == [99, 0, 0, ord("a"), ord("b")]
     assert out["prompt_embeds_mask"] == [False, True, True, False, False]
-
-
-def test_splice_refuses_text_without_a_continuation() -> None:
-    """Text after a part that no probe can precede is refused, not tokenized on its own."""
-    part = ChatPromptEmbedsPart(marker="<M>", data="")
-    with pytest.raises(UnsupportedRenderError, match="continuation"):
-        splice_chat_prompt_embeds(
-            "a<M>b",
-            [part],
-            [torch.zeros(1, 4)],
-            _identity_tokenize,
-            False,
-            continuation=lambda text: None,
-        )
 
 
 @pytest.mark.parametrize(
@@ -639,7 +635,9 @@ def test_splice_marker_must_render_once(text: str, match: str) -> None:
     """A template that drops or repeats a part's message is an error."""
     part = ChatPromptEmbedsPart(marker="<M>", data="")
     with pytest.raises(ValueError, match=match):
-        splice_chat_prompt_embeds(text, [part], [torch.zeros(1, 4)], _identity_tokenize, False)
+        splice_chat_prompt_embeds(
+            text, [part], [torch.zeros(1, 4)], _identity_tokenize, False, _identity_continuation
+        )
 
 
 def test_splice_rejects_mixed_dtypes() -> None:
@@ -647,7 +645,9 @@ def test_splice_rejects_mixed_dtypes() -> None:
     parts = [ChatPromptEmbedsPart("<A>", ""), ChatPromptEmbedsPart("<B>", "")]
     rows = [torch.zeros(1, 4), torch.zeros(1, 4, dtype=torch.float16)]
     with pytest.raises(ValueError, match="dtype"):
-        splice_chat_prompt_embeds("<A><B>", parts, rows, _identity_tokenize, False)
+        splice_chat_prompt_embeds(
+            "<A><B>", parts, rows, _identity_tokenize, False, _identity_continuation
+        )
 
 
 class _MergingTokenizer:
@@ -671,7 +671,9 @@ class _MergingTokenizer:
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
         return [token for token, _ in self._tokens(text)]
 
-    def __call__(self, text: str, add_special_tokens: bool, return_offsets_mapping: bool):
+    def __call__(
+        self, text: str, add_special_tokens: bool, return_offsets_mapping: bool
+    ) -> Dict[str, List]:
         tokens = self._tokens(text)
         return {"input_ids": [t for t, _ in tokens], "offset_mapping": [o for _, o in tokens]}
 
@@ -685,5 +687,7 @@ def test_continuation_tries_the_next_probe(is_fast: bool) -> None:
 
 @pytest.mark.parametrize("is_fast", [True, False], ids=["offsets", "probe_ids"])
 def test_continuation_gives_up_when_every_probe_merges(is_fast: bool) -> None:
+    """Text after a part that no probe can precede is refused, not tokenized on its own."""
     res = SimpleNamespace(tokenizer=_MergingTokenizer({"ax", ".x", ",x"}, is_fast))
-    assert resource_continuation(res)("xy") is None
+    with pytest.raises(UnsupportedRenderError, match="continuation"):
+        resource_continuation(res)("xy")

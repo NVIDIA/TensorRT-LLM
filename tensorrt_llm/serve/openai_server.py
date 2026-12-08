@@ -3084,7 +3084,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
-            # generate_async places prompt_embeds rows itself.
+            # LLM.preprocess does not take prompt_embeds; generate_async
+            # places their rows itself.
             if preprocess_fn is not None and not prompt_embeds_parts:
                 preprocess = functools.partial(preprocess_fn, prompt,
                                                sampling_params,

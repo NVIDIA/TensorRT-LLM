@@ -18,7 +18,7 @@ and runs off the event loop.
 import os
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 
@@ -26,6 +26,7 @@ from tensorrt_llm.inputs.utils import load_base64_tensor_sized
 
 if TYPE_CHECKING:
     from starlette.requests import Request
+    from transformers import PretrainedConfig
 
 PROMPT_EMBEDS_PART_TYPE = "prompt_embeds"
 
@@ -33,8 +34,6 @@ PROMPT_EMBEDS_MAX_BYTES_ENV = "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"
 DEFAULT_PROMPT_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
 
 DISABLED_MESSAGE = "prompt_embeds requires the server to be started with --enable_prompt_embeds."
-
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 # Token id at embedding positions; matches build_prompt_embeds' default.
 PLACEHOLDER_TOKEN_ID = 0
@@ -74,7 +73,7 @@ def prompt_embeds_max_bytes() -> int:
     return limit
 
 
-def new_chat_part(part: Dict[str, Any]) -> ChatPromptEmbedsPart:
+def new_chat_part(part: dict[str, Any]) -> ChatPromptEmbedsPart:
     """Validate a ``prompt_embeds`` content part without decoding it."""
     if "data" in part and PROMPT_EMBEDS_PART_TYPE in part:
         raise ValueError("A prompt_embeds content part takes data or prompt_embeds.data, not both.")
@@ -93,7 +92,7 @@ def decode_prompt_embeds(
     *,
     max_bytes: int,
     hidden_size: Optional[int] = None,
-) -> List[torch.Tensor]:
+) -> list[torch.Tensor]:
     """Decode a request's ``prompt_embeds`` payloads under one byte budget.
 
     Blocking; run it off the event loop.
@@ -109,7 +108,7 @@ def decode_prompt_embeds(
     encoded_limit = 4 * ((max_bytes + 2) // 3)
     # load_base64_tensor's allowance for line-wrapped (MIME) text.
     encoded_limit += encoded_limit // 38 + 2 * len(payloads)
-    if sum(len(p) if isinstance(p, str) else 0 for p in payloads) > encoded_limit:
+    if sum(len(p) for p in payloads) > encoded_limit:
         raise ValueError(
             f"prompt_embeds payloads exceed the {max_bytes}-byte request limit "
             f"({PROMPT_EMBEDS_MAX_BYTES_ENV})."
@@ -131,11 +130,6 @@ def decode_prompt_embeds(
                 f"prompt_embeds[{index}] must have shape [num_tokens, hidden_size], "
                 f"got {tuple(tensor.shape)}."
             )
-        if tensor.dtype not in _SUPPORTED_DTYPES:
-            raise ValueError(
-                f"prompt_embeds[{index}] dtype must be float16, bfloat16 or float32, "
-                f"got {tensor.dtype}."
-            )
         if tensor.shape[0] == 0:
             raise ValueError(f"prompt_embeds[{index}] has no rows.")
         if hidden_size is not None and tensor.shape[1] != hidden_size:
@@ -147,7 +141,7 @@ def decode_prompt_embeds(
     return tensors
 
 
-def model_hidden_size(model_config: Any) -> Optional[int]:
+def model_hidden_size(model_config: Optional["PretrainedConfig"]) -> Optional[int]:
     """Return the text model's hidden size from a Hugging Face config, if known."""
     if model_config is None:
         return None
