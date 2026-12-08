@@ -158,6 +158,8 @@ class World(m.GitHub):
         self.overrides: dict[str, dict | list] = {}
         self.state = "BLOCKED"
         self.tamper_auto = False
+        self.in_queue = False
+        self.queue_removals: list[dict] = []
         self.fail_create = False
         self.comments: list[dict] = []
         self.fail_comment_before = False
@@ -252,9 +254,31 @@ class World(m.GitHub):
             query = payload["query"]
             pr = self.prs[99]
             if query.startswith("query"):
+                if "timelineItems" in query:
+                    return {
+                        "data": {
+                            "node": {
+                                "headRefOid": pr["head"]["sha"],
+                                "mergeCommit": {"oid": pr["merge_commit_sha"]},
+                                "timelineItems": {"nodes": self.queue_removals},
+                            }
+                        }
+                    }
                 return {
                     "data": {
-                        "node": {"headRefOid": pr["head"]["sha"], "mergeStateStatus": self.state}
+                        "node": {
+                            "headRefOid": pr["head"]["sha"],
+                            "mergeStateStatus": self.state,
+                            "isMergeQueueEnabled": any(
+                                rule["type"] == "merge_queue"
+                                for rule in self.overrides.get(
+                                    f"repos/{_CONSUMER}/rules/branches/main", []
+                                )
+                            ),
+                            "isInMergeQueue": self.in_queue,
+                            "autoMergeRequest": pr["auto_merge"],
+                            "merged": pr["merged"],
+                        }
                     }
                 }
             if "disablePullRequestAutoMerge" in query:
@@ -262,7 +286,13 @@ class World(m.GitHub):
                 return {"data": {}}
             data = payload["variables"]["input"]
             assert data["expectedHeadOid"] == pr["head"]["sha"]
-            if "enablePullRequestAutoMerge" in query:
+            if "enablePullRequestAutoMerge" in query and "mergeMethod" not in data:
+                assert set(data) == {"expectedHeadOid", "pullRequestId"}
+                if self.state == "CLEAN":
+                    self.in_queue = True
+                else:
+                    pr["auto_merge"] = {"enabled_by": {"login": "maintainer"}}
+            elif "enablePullRequestAutoMerge" in query:
                 pr["auto_merge"] = {
                     "merge_method": "squash",
                     "commit_title": data["commitHeadline"],
@@ -496,7 +526,14 @@ def test_resume_after_upstream_head_moves_retains_snapshot(world: World) -> None
     assert resumed.record == original.record
 
 
-def test_bot_attribution_survives_retry_and_squash_merge(world: World) -> None:
+@pytest.mark.parametrize("merge_path", ["direct", "queue-ready", "queue-waiting"])
+def test_bot_attribution_survives_retry_and_squash_merge(world: World, merge_path: str) -> None:
+    queued = merge_path != "direct"
+    if queued:
+        world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+            {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+        ]
+        world.state = "CLEAN" if merge_path == "queue-ready" else "BLOCKED"
     args = world.args(publish=True, auto_merge=True)
     original = m._make_plan(args, world)
     provenance = {
@@ -522,6 +559,18 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World) -> None:
     # Model GitHub completing the already-armed auto-merge asynchronously.
     followup = world.prs[99]
     saved = followup["auto_merge"]
+    if queued:
+        mutations = [
+            payload["query"]
+            for _, route, payload in world.calls
+            if route == "graphql" and payload["query"].startswith("mutation")
+        ]
+        assert len(mutations) == 1
+        assert "enablePullRequestAutoMerge" in mutations[0]
+        assert world.in_queue if merge_path == "queue-ready" else saved
+        squash_message = f"{original.title} (#99)\n"
+    else:
+        squash_message = f"{saved['commit_title']}\n\n{saved['commit_message']}\n"
     tree = _git(world.consumer, "rev-parse", f"{followup['head']['sha']}^{{tree}}")
     world.main = _git(
         world.consumer,
@@ -529,12 +578,24 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World) -> None:
         tree,
         "-p",
         world.main,
-        text=f"{saved['commit_title']}\n\n{saved['commit_message']}\n",
+        text=squash_message,
     )
     followup.update(merged=True, merged_at="today", state="closed", merge_commit_sha=world.main)
+    if queued:
+        world.queue_removals = [{"reason": "manual", "beforeCommit": {"oid": world.main}}]
+        with pytest.raises(ValueError, match="no matching completed queue merge"):
+            m._make_plan(args, world)
+        world.queue_removals[0]["reason"] = "merged"
     completed = m._make_plan(args, world)
     assert completed.completed_pr["merged"]
     assert completed.record == original.record
+    if queued:
+        endpoint = f"repos/{_CONSUMER}/commits/{world.main}"
+        landed = world.get(endpoint)
+        landed["files"].append({"filename": "unexpected.py"})
+        world.overrides[endpoint] = landed
+        with pytest.raises(ValueError, match="change only the vendor lock"):
+            m._make_plan(args, world)
 
 
 def test_scoped_attribution_preserves_excluded_tail_during_promotion_and_recovery(
@@ -1412,7 +1473,7 @@ def test_unsupported_auto_merge_settings_fail_before_push(world: World, setting:
         data[f"allow_{'auto_merge' if setting == 'auto' else 'squash_merge'}"] = False
         world.overrides[f"repos/{_CONSUMER}"] = data
     args = world.args(publish=True, auto_merge=True)
-    with pytest.raises(ValueError, match="allow|Merge queues"):
+    with pytest.raises(ValueError, match="allow|SQUASH merge queue"):
         m._publish(args, world, m._make_plan(args, world))
     assert not any(args[0] == "push" for args in world.git_calls)
 

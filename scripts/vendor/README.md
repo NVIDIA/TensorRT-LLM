@@ -253,8 +253,10 @@ fork as the publishing destination merely because it appears in a lock or PR.
 
 Omit `--once` to run continuously in the foreground. Add **both** `--daemon` and
 `--publish` to detach and enable remote writes. `--daemon` alone remains dry-run.
-The bot always enables squash auto-merge when publishing. It retains the
-complete signed-off provenance message and verifies the final merge later.
+The bot requests a squash merge when publishing. On a base branch with a
+squash merge queue, it enqueues the reviewed head if eligible or enables
+auto-merge while checks and owner reviews are pending. GitHub chooses the
+queued squash message. The follow-up head retains the signed-off provenance.
 
 ```bash
 python scripts/vendor/bot.py status --workdir /path/to/private/vendor-bot-state
@@ -469,7 +471,12 @@ Recovery checks the deterministic promotion PR/branch and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
 the recorded operation. Completed promotions are verified against their squash
-commit without requiring the old source fork or mutable PR metadata. Existing
+commit without requiring the old source fork or mutable PR metadata. For a
+queued squash that omits the record, the tool verifies GitHub's completed
+queue event for that PR and landed SHA, the exact lock-only change on the
+consumer base, and the signed-off record and lock change on the PR head.
+For refresh audits, fetch the follow-up PR's head commit (for example,
+`git fetch origin refs/pull/NUMBER/head`) to read the record. Existing
 feedback, reviews, CI-skip comments, and auto-merge settings are discovered from
 GitHub rather than duplicated from missing local IDs.
 
