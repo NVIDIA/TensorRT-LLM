@@ -3,6 +3,7 @@
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
 import asyncio
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from types import SimpleNamespace
@@ -1064,8 +1065,11 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
         return extra["multimodal_input"].multimodal_hashes
 
     # Settings without a canonical encoding get a random scope and share no entries.
-    custom = {"custom": object()}
-    assert identity(custom) != identity(custom)
+    nested = []
+    for _ in range(sys.getrecursionlimit()):
+        nested = [nested]
+    for custom in ({"custom": object()}, {"custom": 10**700}, {"custom": nested}):
+        assert identity(custom) != identity(custom)
     assert identity({"a": torch.tensor([1]), "b": [2, 3]}) == identity(
         {"b": [2, 3], "a": torch.tensor([1])}
     )
