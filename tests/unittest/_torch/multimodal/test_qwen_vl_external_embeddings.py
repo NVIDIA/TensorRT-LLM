@@ -268,7 +268,7 @@ _INVALID_QWEN3 = [
     (
         {"image": [torch.zeros(1, _HIDDEN).expand(64, _HIDDEN)]},
         "<|image_pad|>",
-        "self-overlapping view",
+        "logical size larger than its backing storage",
     ),
     ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "cpu or cuda"),
     (

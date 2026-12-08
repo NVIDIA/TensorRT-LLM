@@ -394,7 +394,8 @@ def test_llava_next_rejects_an_expanded_view() -> None:
     processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
     # 1024 embedding vectors that all share one vector's storage.
     expanded = torch.ones(1, 4).expand(1024, 4)
-    with pytest.raises(ValueError, match="self-overlapping view"):
+    with pytest.raises(ValueError,
+                       match="logical size larger than its backing storage"):
         _attach(processor, {"prompt_token_ids": [1, 9]}, [expanded])
 
 
