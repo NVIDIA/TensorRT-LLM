@@ -130,6 +130,19 @@ def _host_max(t: torch.Tensor, start: int, end: int) -> int:
     return int(t[start:end].max())
 
 
+def _generation_kv_bound(host_max: int, max_seq_len: Optional[int]) -> int:
+    """The bound a generation call passes as ``max_past_kv_length``.
+
+    A CUDA graph bakes this bound at capture. The single-token decode kernel sizes its shared
+    memory from it and indexes that memory with the device lengths of every replay, but the dummy
+    requests of a capture are shorter than the longest sequence the KV cache can hold. During a
+    capture, bound it by that length.
+    """
+    if max_seq_len is not None and torch.cuda.is_current_stream_capturing():
+        return max(host_max, int(max_seq_len))
+    return host_max
+
+
 def _host_sum(t: torch.Tensor, start: int, end: int) -> int:
     """``int(t[start:end].sum())``, read through NumPy for a CPU tensor."""
     if t.is_cpu:
@@ -414,7 +427,10 @@ class PhasedFmha(Fmha):
         token_offset = 0 if is_gen_only else metadata.num_ctx_tokens
         num_seqs = metadata.num_generations
 
-        max_past_kv_len = _host_max(metadata.kv_lens_runtime, seq_offset, seq_offset + num_seqs)
+        max_past_kv_len = _generation_kv_bound(
+            _host_max(metadata.kv_lens_runtime, seq_offset, seq_offset + num_seqs),
+            metadata.max_seq_len,
+        )
         input_seq_length = num_gen_tokens // num_seqs if num_seqs > 0 else 1
 
         params.use_spec_decoding = metadata.is_spec_decoding_enabled and metadata.use_spec_decoding
