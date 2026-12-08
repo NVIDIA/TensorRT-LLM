@@ -51,7 +51,11 @@ from tensorrt_llm._torch.distributed.membership import (
     SignedStore,
     records,
 )
-from tensorrt_llm._torch.distributed.membership.liveness import Lines, hello_token
+from tensorrt_llm._torch.distributed.membership.liveness import (
+    Lines,
+    LivenessConnection,
+    hello_token,
+)
 from tensorrt_llm.llmapi import _llmapi_process_guard as process_guard
 from tensorrt_llm.llmapi import _mpirun_job as mpirun_job
 from tensorrt_llm.logger import logger
@@ -706,6 +710,40 @@ def test_unwatched_replacement_ended_when_start_fails(monkeypatch, failing):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGKILL)
             child.wait()
+
+
+def test_give_up_closing_connection_before_its_event(monkeypatch):
+    """Keep supervising when one select returns a replacement's end and the authority connection.
+
+    Ending the replacement gives its rank up, and the failed report of it closes the connection
+    whose event the same select returned after it.
+    """
+    monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
+    supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], {})
+    cannot_start = supervisor._membership.REPLACEMENT_CANNOT_START
+    supervisor._exec_rank = [sys.executable, "-c", f"raise SystemExit({cannot_start})"]
+    supervisor._replace(3, 0.0)
+    process = supervisor._processes[3]
+    # Wait for the end without reaping it, so that its event is still to be taken.
+    assert select.select([process.pidfd], [], [], 30.0)[0]
+    sock, peer = socket.socketpair()
+    peer.close()
+    sock.setblocking(False)
+    supervisor._selector.register(sock, selectors.EVENT_READ, supervisor_module._AUTHORITY)
+    supervisor._connection = LivenessConnection(sock, Lines())
+    select_events = supervisor._selector.select
+    monkeypatch.setattr(
+        supervisor._selector,
+        "select",
+        lambda timeout=None: sorted(
+            select_events(timeout), key=lambda event: event[0].data == supervisor_module._AUTHORITY
+        ),
+    )
+    supervisor._wait()
+    assert process.status == cannot_start
+    assert supervisor._given_up == {3}
+    assert supervisor._connection is None
+    assert sock.fileno() == -1
 
 
 _INSTALL = "a replacement could not install the change that adds it"

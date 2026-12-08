@@ -895,6 +895,9 @@ class NodeSupervisor:
 
     def _receive_view(self) -> None:
         connection = self._connection_awaiting_view or self._connection
+        # An earlier event of the same select may have closed it: a give-up whose report failed.
+        if connection is None:
+            return
         try:
             data = connection.sock.recv(1 << 16)
         except BlockingIOError:
