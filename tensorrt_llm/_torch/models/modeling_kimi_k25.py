@@ -1241,6 +1241,11 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             )
         ):
             raise ValueError("Kimi media order and placeholders must match the supplied items")
+        if images and videos and not (manifest or typed):
+            raise ValueError(
+                "Kimi needs the order of images and videos in one request; "
+                f"pass mm_item_order or mark each video with {video_marker}"
+            )
         if videos:
             pending = (
                 video_prompt_parts[index] if modality == "video" else marker
@@ -1322,14 +1327,13 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 )
             input_ids = torch.tensor(new_ids, dtype=torch.int32)
 
-            if manifest or typed or not (images and videos):
-                chunk_counts = iter(tokens_per_media)
-                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-                    refs,
-                    output_embedding_lengths=[
-                        sum(next(chunk_counts) for _ in item_media[ref]) for ref in refs
-                    ],
-                )
+            chunk_counts = iter(tokens_per_media)
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                refs,
+                output_embedding_lengths=[
+                    sum(next(chunk_counts) for _ in item_media[ref]) for ref in refs
+                ],
+            )
         # Build multimodal_data dict with pixel values and grid_thws.
         # MoonViT3d requires image_grid_thw for 3D patch embedding.
         #
