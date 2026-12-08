@@ -130,45 +130,78 @@ class _ReservationLog:
         self.events.append("commit")
 
 
+# H.264 NAL units: an SEI, an IDR slice and a P slice.
+_SEI, _IDR_SLICE, _P_SLICE = b"\x06\x05\x00\x80", b"\x65\x88\x80", b"\x41\x9a\x80"
+
+
 def _sparse_mp4_index(
     frame_count: int,
     *,
     with_sync_table: bool = True,
     composition: tuple[int, list[tuple[int, int]]] | None = None,
+    sync_units: tuple[bytes, ...] = (_SEI, _IDR_SLICE),
+    keyframe_box: bytes | None = None,
+    leading_handler: bytes = b"soun",
 ) -> bytes:
-    """Build the MP4 boxes the seek planner reads.
+    """Build an H.264 MP4 with the boxes and sample bytes the seek planner reads.
 
-    The video track has a sync sample every 8 frames. `composition` is a `ctts`
-    version and its (sample count, offset in frames) runs.
+    The video track has a sync sample every 8 frames, made of `sync_units`, and
+    chunks of 100 samples. `composition` is a `ctts` version and its (sample
+    count, offset in frames) runs. `keyframe_box` adds an `stps` or `sbgp`.
+    A track with handler `leading_handler` comes before the video track.
     """
 
     def box(tag: bytes, payload: bytes) -> bytes:
         return (len(payload) + 8).to_bytes(4, "big") + tag + payload
 
+    def table(tag: bytes, entries: list[tuple[int, ...]]) -> bytes:
+        values = [0, len(entries), *(value for entry in entries for value in entry)]
+        return box(tag, np.array(values, dtype=">u4").tobytes())
+
     delta = 512
-    table = box(b"stts", np.array([0, 1, frame_count, delta], dtype=">u4").tobytes())
+    samples = [
+        b"".join(
+            len(unit).to_bytes(4, "big") + unit for unit in ((_P_SLICE,) if i % 8 else sync_units)
+        )
+        for i in range(frame_count)
+    ]
+    ftyp = box(b"ftyp", b"isom" + bytes(4))
+    # Separate the chunks with other bytes, as interleaved audio would.
+    chunks = [samples[i : i + 100] for i in range(0, frame_count, 100)]
+    chunk_bytes = [b"\xff" * 7 + b"".join(chunk) for chunk in chunks]
+    mdat = box(b"mdat", b"".join(chunk_bytes))
+    chunk_offsets = len(ftyp) + 8 + 7 + np.cumsum([0] + list(map(len, chunk_bytes[:-1])))
+    sample_entry = box(b"avc1", bytes(78) + box(b"avcC", bytes([1, 100, 0, 31, 0xFF, 0xE0, 0])))
+    stbl = box(b"stsd", np.array([0, 1], dtype=">u4").tobytes() + sample_entry)
+    stbl += box(b"stts", np.array([0, 1, frame_count, delta], dtype=">u4").tobytes())
+    stbl += box(b"stsz", np.array([0, 0, frame_count, *map(len, samples)], dtype=">u4").tobytes())
+    stbl += table(b"stsc", [(1, 100, 1), (len(chunks), len(chunks[-1]), 1)])
+    stbl += table(b"stco", [(offset,) for offset in chunk_offsets.tolist()])
     if composition is not None:
         version, runs = composition
         entries = (np.array(runs) * [1, delta]).astype(">i4")
         header = bytes([version, 0, 0, 0]) + len(runs).to_bytes(4, "big")
-        table += box(b"ctts", header + entries.tobytes())
+        stbl += box(b"ctts", header + entries.tobytes())
     if with_sync_table:
-        sync_samples = list(range(1, frame_count + 1, 8))
-        table += box(
-            b"stss", np.array([0, len(sync_samples), *sync_samples], dtype=">u4").tobytes()
-        )
+        stbl += table(b"stss", [(sample,) for sample in range(1, frame_count + 1, 8)])
+    if keyframe_box == b"stps":
+        stbl += table(b"stps", [(sample,) for sample in range(5, frame_count + 1, 8)])
+    elif keyframe_box == b"sbgp":
+        groups = np.array([1, frame_count, 1], dtype=">u4").tobytes()
+        stbl += box(b"sbgp", bytes(4) + b"rap " + groups)
+    leading = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8) + leading_handler)))
     handler = box(b"hdlr", bytes(8) + b"vide")
-    media = box(b"mdia", handler + box(b"minf", box(b"stbl", table)))
-    return box(b"ftyp", b"isom" + bytes(4)) + box(b"moov", box(b"trak", media))
+    media = box(b"mdia", handler + box(b"minf", box(b"stbl", stbl)))
+    return ftyp + mdat + box(b"moov", leading + box(b"trak", media))
 
 
 def _sample_sparse_video(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    with_sync_table: bool = True,
     mismatch: str | None = None,
     decoded_memory_reserver: _ReservationLog | None = None,
     captures: list[_SparseVideoCapture] | None = None,
+    **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
     captures = [] if captures is None else captures
@@ -182,7 +215,7 @@ def _sample_sparse_video(
     monkeypatch.setattr(cv2, "CAP_PROP_PTS", getattr(cv2, "CAP_PROP_PTS", -1), raising=False)
     monkeypatch.setattr(cv2, "VideoCapture", open_capture)
     video = _load_video_by_cv2(
-        _sparse_mp4_index(frame_count, with_sync_table=with_sync_table),
+        _sparse_mp4_index(frame_count, **index),
         num_frames=3,
         fps=-1,
         cv2_backend=cv2.CAP_FFMPEG,
@@ -221,17 +254,33 @@ def test_seek_anchors_use_presentation_order(
     assert media_io._iso_video_seek_anchors(index, 1024, [0, 511, 1023]) == anchors
 
 
-@pytest.mark.parametrize("options", [{"with_sync_table": False}, {"mismatch": "grid"}])
-def test_sparse_video_without_sync_table_or_frame_grid_stays_sequential(
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"with_sync_table": False},
+        {"mismatch": "grid"},
+        # A rewritten sync table that lists P slices.
+        {"sync_units": (_P_SLICE,)},
+        # x264 intra refresh lists recovery points: an SEI, then a P slice.
+        {"sync_units": (b"\x06\x06\x01\xc4\x80", _P_SLICE)},
+        # FFmpeg also seeks to partial sync samples and random access groups.
+        {"keyframe_box": b"stps"},
+        {"keyframe_box": b"sbgp"},
+        # FFmpeg can open a track that is not audio as the first video stream.
+        {"leading_handler": b"vidx"},
+    ],
+)
+def test_sparse_video_without_safe_seek_stays_sequential(
     monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
 ) -> None:
-    _, [capture] = _sample_sparse_video(monkeypatch)
+    expected, [capture] = _sample_sparse_video(monkeypatch)
     assert capture.seeks
 
     actual, [capture] = _sample_sparse_video(monkeypatch, **options)
     assert capture.seeks == []
     assert capture.grabbed == list(range(capture.frame_count))
     assert actual.metadata["frames_indices"] == [0, 511, 1023]
+    np.testing.assert_array_equal(actual.frames, expected.frames)
 
 
 @pytest.mark.parametrize("mismatch", ["position", "pts", "msec"])
