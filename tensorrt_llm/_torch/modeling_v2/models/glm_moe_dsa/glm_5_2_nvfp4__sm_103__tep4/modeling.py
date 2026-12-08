@@ -60,9 +60,7 @@ from tensorrt_llm._torch.speculative import (
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
-from .. import cache_levels as _cache_levels
 from . import weights as _weights
-from .cache_manager import Glm52Sm103Tep4CacheManager
 from .kernels.common import cuda_stream as _cuda_stream
 from .kernels.moe import moe_fc1_kblock as _fc1_kblock
 from .ops.activation import cute_dsl_swiglu_mxf8 as _swiglu8_op
@@ -255,23 +253,6 @@ class _UnionSlots(NamedTuple):
 
     positions: torch.Tensor
     req_idx: torch.Tensor
-
-
-#: `slots_of`'s index kind while the step has a two-level read state (cache-levels: the KV cache
-#: manager has a low-precision GPU cache level, `_cache_levels.cache_levels_state`): the slots are the
-#: request-local selection (`_CacheLevelsSlots`), and the attention turns them into rows of the
-#: reader's scratch after its rope/KV append (`GlmMoeDsaTep4ModelingV2._cache_levels_rows`).
-_CACHE_LEVELS_POSITIONS = "cache_levels_positions"
-
-
-class _CacheLevelsSlots(NamedTuple):
-    """One phase's selection of a step that reads two GPU cache levels: the request-local top-k
-    positions `[rows, 2048]` of the generation rows or of the context rows, the step's metadata
-    and the model layer whose rows they select."""
-
-    md: object
-    positions: torch.Tensor
-    layer: int
 
 
 # The fp8 context attention's dequantization scales are powers of two from strict bounds on
@@ -3260,23 +3241,16 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
         seqs: int,
         gen_p: int,
         split_memo: dict | None = None,
-        layer: int | None = None,
     ):
         """Score the generation rows against the paged K cache and select `index_topk`.
         `ctx` is the number of context sequences ahead of them in the batch. `split_memo`
         holds the MTP5 atom split's metadata across one step's indexer layers (per call
-        without it). `layer` is the indexer's model layer (read only on a step with a
-        two-level read state: its keys in the low GPU cache level are scored where they are)."""
+        without it)."""
         # Cached plus all `gen_p` of this step's tokens; both consumers take the same vector,
         # which keeps the selector's causal bound inside the columns the scorer wrote.
         kv_lens = md.kv_lens_cuda_runtime[ctx : ctx + seqs]
         atom = _MQA_ATOM_SPLIT.get(gen_p)
-        cache_levels = _cache_levels.cache_levels_state(md)
-        if cache_levels is not None:
-            logits = self._cache_levels_logits(
-                cache_levels, md, layer, k_pool, q_fp8, weights, kv_lens, ctx, seqs, gen_p
-            )
-        elif atom is None:
+        if atom is None:
             logits = cute_dsl_fp8_paged_mqa_logits(
                 torch.reshape(q_fp8, [seqs, gen_p, self.idx_heads, self.idx_dim]),
                 k_pool,
@@ -3363,54 +3337,6 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
             return False
         self._count("ix_topk_dec_gvr", True)
         return True
-
-    def _cache_levels_rows(self, slots: _CacheLevelsSlots, generation: bool):
-        """Cache levels: `(pool, rows)` of one phase's selection on a step that reads two GPU cache
-        levels. Every selected row is copied (level 0) or dequantized (the low level) into the
-        reader's FP8 scratch, which the sparse MLA kernel takes as its KV pool with `rows` as
-        global row indices (-1 past each row's valid prefix, as the selection has it). Called
-        after the layer's rope/KV append: the step's new rows are copied from level 0."""
-        md = slots.md
-        pool, rows = _cache_levels.selected_rows(
-            _cache_levels.cache_levels_state(md), md, slots.layer, slots.positions, generation
-        )
-        self._count("cache_levels_gather_gen" if generation else "cache_levels_gather_ctx", True)
-        return pool, rows
-
-    def _cache_levels_logits(
-        self, state, md, layer: int, k_pool, q_fp8, weights, kv_lens, ctx: int, seqs: int, gen_p
-    ):
-        """Cache levels: the generation rows' scores against the keys of both GPU cache levels.
-        The scorer runs once per level, each pass through that level's key view and page table
-        (MTP5's atom split is rebuilt for the table of the pass), and the reader merges the
-        two by the level each block is in. Same rows, columns and buffer as the one-level call."""
-        atom = _MQA_ATOM_SPLIT.get(gen_p)
-
-        def run_logits(key_view, page_table):
-            if atom is None:
-                return cute_dsl_fp8_paged_mqa_logits(
-                    torch.reshape(q_fp8, [seqs, gen_p, self.idx_heads, self.idx_dim]),
-                    key_view,
-                    weights,
-                    kv_lens,
-                    page_table,
-                    md.scheduler_metadata_buffer,
-                    self._max_ctx_len,
-                )
-            factor = gen_p // atom
-            meta = cute_dsl_fp8_paged_mqa_logits.split_metadata(kv_lens, page_table, factor)
-            return cute_dsl_fp8_paged_mqa_logits(
-                torch.reshape(q_fp8, [seqs * factor, atom, self.idx_heads, self.idx_dim]),
-                key_view,
-                weights,
-                *meta,
-                self._max_ctx_len,
-            )
-
-        self._count("cache_levels_keys_gen", True)
-        return _cache_levels.decode_logits(
-            state, md, layer, run_logits, k_pool, md.indexer_k_cache_block_offsets[ctx : ctx + seqs]
-        )
 
     def _fmha_dec_handle(self, gen_p: int) -> "_fmha_dec_op.CompiledSparseMlaDecode":
         """The decode attention's handle for `gen_p` rows per sequence: the width-2 grid up to
@@ -3560,18 +3486,12 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
                 compiled=self._fmha_union,
             )
         else:
-            pool = md.kv_cache_manager.get_unique_primary_pool()
-            if slot_kind == _CACHE_LEVELS_POSITIONS:
-                # Cache levels: the rows of both GPU cache levels, gathered now that the rope kernel
-                # above appended this step's rows to level 0; the kernel reads the scratch.
-                pool, slots = self._cache_levels_rows(slots, True)
-                slot_kind, slot_layer = INDEX_KIND_GLOBAL, None
             fmha = self._fmha_dec_handle(gen_p)
             if fmha is self._fmha_dec_wide:
                 self._count("fmha_dec_wide", True)
             cute_dsl_sparse_mla_decode(
                 quant_q,
-                pool,
+                md.kv_cache_manager.get_unique_primary_pool(),
                 slots,
                 lat_out,
                 cu_q[: seqs + 1],
@@ -4591,12 +4511,7 @@ class PrefillTarget:
         if not tc:
             return None
         reason = (
-            # Cache levels: the dense-causal kernels form pool rows from the block table, which
-            # names level 0 only; the context rows take the index path, whose rows are gathered
-            # from the GPU cache level each block is in.
-            "cache_levels"
-            if _cache_levels.cache_levels_state(md) is not None
-            else "selection"
+            "selection"
             if not skip_ctx
             else "block"
             if int(step["tokens_per_block"]) != _fmha_pre_op.DENSE_CAUSAL_BLOCK
@@ -5065,15 +4980,9 @@ class PrefillTarget:
                 dense_causal_groups=dc.groups,
             )  # fmt: skip
         else:
-            kv_rows = pool
-            if isinstance(slots, _CacheLevelsSlots):
-                # Cache levels: the context rows' selection, each row from the GPU cache level its
-                # block is in, gathered now that the append above wrote this step's rows to
-                # level 0; the kernel reads the scratch through global row indices.
-                kv_rows, slots = core._cache_levels_rows(slots, False)
             cute_dsl_sparse_mla_prefill(
                 quant_q,
-                kv_rows,
+                pool,
                 slots,
                 lat_out,
                 step["cu_seqlen_ks"],
@@ -5180,8 +5089,6 @@ class PrefillTarget:
             x, a, q_b=not mha8, x8=x8, q8_rows=q8_rows, q_store_from=store_from
         )
         ix = core._idx[i]
-        # Cache levels: the step's two-level read state (None: one GPU cache level, as ever).
-        cache_levels = _cache_levels.cache_levels_state(md)
         if ix is not None:
             q_fp8, weights, k_pre = core._indexer_project(x, q_a, pos, ix, rows, need_q)
             k_pool = md.kv_cache_manager.get_indexer_k_cache_buffers(i)
@@ -5206,24 +5113,14 @@ class PrefillTarget:
                         core._ix_topk_pre_compiled = build_ix_topk_prefill(
                             torch.cuda.current_device(), top_k=core.idx_topk, max_columns=n_k
                         )
-                    if cache_levels is None:
-                        ck, cs = indexer_k_cache_gather_op(
-                            k_pool,
-                            md.slot_mapping_fp8_fullkv,
-                            md.slot_mapping_scale_fullkv,
-                            chunk.k_token_start,
-                            n_k,
-                            core.idx_dim,
-                        )
-                    else:
-                        # The cached prefix's keys, each from the GPU cache level its block is
-                        # in: the gather skips the tokens of the low level, the reader fills
-                        # them in from that level's key view.
-                        ck, cs = _cache_levels.context_keys(
-                            cache_levels, md, i, indexer_k_cache_gather_op, k_pool,
-                            chunk.k_token_start, n_k, core.idx_dim,
-                        )  # fmt: skip
-                        core._count("cache_levels_keys_ctx", True)
+                    ck, cs = indexer_k_cache_gather_op(
+                        k_pool,
+                        md.slot_mapping_fp8_fullkv,
+                        md.slot_mapping_scale_fullkv,
+                        chunk.k_token_start,
+                        n_k,
+                        core.idx_dim,
+                    )
                     cs = torch.reshape(cs, [-1])
                     # The window vectors hold one entry per query of this chunk: they are
                     # indexed by position within the chunk, not by context token.
@@ -5245,7 +5142,7 @@ class PrefillTarget:
             if gen and not skip_gen:
                 core._indexer_decode(
                     md, k_pool, q_fp8[tc:], weights[tc:], topk_buf[tc:], ctx, gen // gen_p, gen_p,
-                    split_memo, layer=i,
+                    split_memo,
                 )  # fmt: skip
             # Draft step 0 of a context or mixed step (the later steps have no context rows
             # and take `DecodeTarget`): the MTP layer stashes its selection for them.
@@ -5381,8 +5278,6 @@ class PrefillTarget:
         base = None
         # The generation rows' MTP5 atom split metadata, built by the first indexer layer.
         split_memo: dict = {}
-        # Cache levels: the step's two-level read state (`dc` is None then: `_dense_causal_step`).
-        cache_levels = _cache_levels.cache_levels_state(md)
 
         x = core._rmsnorm(h, core._attn[0].norm1)
         x8 = None
@@ -5390,17 +5285,8 @@ class PrefillTarget:
         for i in range(core.num_layers):
             layer_id = core._pool_layer_id[i]
 
-            def slots_of(buf, fresh, layer_id=layer_id, layer=i):
+            def slots_of(buf, fresh, layer_id=layer_id):
                 nonlocal base
-                if cache_levels is not None:
-                    # The request-local selection of each phase: its attention gathers the rows
-                    # of both GPU cache levels after its rope/KV append (`_cache_levels_rows`).
-                    return (
-                        _CacheLevelsSlots(md, buf[:tc], layer) if tc else None,
-                        _CacheLevelsSlots(md, buf[tc:], layer) if gen else None,
-                        _CACHE_LEVELS_POSITIONS,
-                        None,
-                    )
                 if slot_lo == rows:
                     return None, None, INDEX_KIND_GLOBAL, None
                 if mixed_base:
@@ -5560,22 +5446,11 @@ class PrefillTarget:
         # layer (`_attn_ctx` falls back to the stock op on any other pool layout), and the
         # index path.
         ctx_rope = self._ctx_rope_step(step, tc) if tc else None
-        # Cache levels: a two-level read state only when the MTP layer's KV is in the trunk's manager
-        # (a separate draft KV cache manager has one GPU cache level: None). The selected-rows
-        # plan reads the block table, so it is not taken then.
-        cache_levels = _cache_levels.cache_levels_state(md)
         last = None
-        if cache_levels is None and ctx_rope is not None and core._rows_sel is not None:
+        if ctx_rope is not None and core._rows_sel is not None:
             last = self._mtp_last_plan(md, step, ctx, tc, gen, local, stride)
 
         def slots_of(buf, fresh):
-            if cache_levels is not None:
-                return (
-                    _CacheLevelsSlots(md, buf[:tc], j) if tc else None,
-                    _CacheLevelsSlots(md, buf[tc:], j) if gen else None,
-                    _CACHE_LEVELS_POSITIONS,
-                    None,
-                )
             if last is not None:
                 # The context queries read the block table: only the generation rows convert.
                 if not gen:
@@ -5697,9 +5572,8 @@ class DecodeTarget:
                 core._indexer_write_k(md, k_pool, k_pre, rows)
             if select:
                 core._indexer_decode(
-                    md, k_pool, q_fp8, weights, topk_buf, 0, rows // gen_p, gen_p, split_memo,
-                    layer=i,
-                )  # fmt: skip
+                    md, k_pool, q_fp8, weights, topk_buf, 0, rows // gen_p, gen_p, split_memo
+                )
             elif share_reuse and not skip_gen:
                 core._count("mtp_ix_share", True)
                 _mtp_share_load(md, topk_buf, rows)
@@ -5754,21 +5628,14 @@ class DecodeTarget:
         )
         # The MTP5 atom split's indexer metadata, built by the first indexer layer for all.
         split_memo: dict = {}
-        # Cache levels: the step's two-level read state. The union kernel and the base rows form
-        # pool rows from the block table, which names level 0 only: neither is taken then.
-        cache_levels = _cache_levels.cache_levels_state(md)
 
         x = core._rmsnorm(h, core._attn[0].norm1)
         residual = h
         for i in range(core.num_layers):
             layer_id = core._pool_layer_id[i]
 
-            def slots_of(buf, fresh, layer_id=layer_id, layer=i):
+            def slots_of(buf, fresh, layer_id=layer_id):
                 nonlocal base
-                if cache_levels is not None:
-                    # The request-local selection: the attention gathers the rows of both GPU
-                    # cache levels after its rope/KV append (`_cache_levels_rows`).
-                    return _CacheLevelsSlots(md, buf, layer), _CACHE_LEVELS_POSITIONS, None
                 if union:
                     return _UnionSlots(buf, req_idx), _UNION_POSITIONS, layer_id
                 if not base_rows:
@@ -5832,9 +5699,6 @@ class DecodeTarget:
         req_idx = md.req_idx_per_token[:rows]
 
         def slots_of(buf, fresh):
-            if _cache_levels.cache_levels_state(md) is not None:
-                # Cache levels, the MTP layer's KV in the trunk's manager (see `mtp_forward` above).
-                return _CacheLevelsSlots(md, buf, j), _CACHE_LEVELS_POSITIONS, None
             rows_ = convert_req_index_to_global(
                 req_idx, md.block_table, buf, md.tokens_per_block, core.idx_topk, stride, pool_layer
             )
@@ -5911,14 +5775,6 @@ class DraftModel:
 class ModelingV2Glm52Nvfp4Sm103Tep4(
     DecoderModelForCausalLM[GlmMoeDsaTep4ModelingV2, PretrainedConfig]
 ):
-    # Cache levels: the subclass of the DSA family's KV cache manager the engine builds for this
-    # model's own KV cache when, and only when, the cache levels are on for the executor (a level
-    # method is configured; `levels.plan.modeling_v2_manager_cls`). It is that manager,
-    # unchanged; it carries the target's cache-levels declaration (`cache_manager.py`). With nothing
-    # configured the engine builds the class it resolved, as on main: this class declares no
-    # manager class to the engine.
-    cache_levels_kv_cache_manager_cls = Glm52Sm103Tep4CacheManager
-
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         super().__init__(

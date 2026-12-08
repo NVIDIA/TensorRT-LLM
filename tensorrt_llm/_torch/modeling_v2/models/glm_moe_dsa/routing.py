@@ -226,37 +226,6 @@ def _tep4_checkpoint(model_config: ModelConfig) -> tuple[bool, str]:
     return _unquantized_mlps(model_config)
 
 
-def _is_mixed_dtype(kv_cache_quant_algo: Any) -> bool:
-    """Whether ``engine_kv_cache_quant_algo`` answered main's mixed-precision KV dtype
-    (``kv_cache_config.dtype: mixed_<low>_<high>``, returned as that string): the type the
-    model holds its KV in is then decided with the target (``_mixed_dtype_kv``)."""
-    return isinstance(kv_cache_quant_algo, str) and kv_cache_quant_algo.startswith("mixed_")
-
-
-def _mixed_dtype_kv(
-    target: type, model_config: ModelConfig, llm_args: TorchLlmArgs
-) -> Tuple[Any, str]:
-    """The KV-cache algorithm ``target`` runs with under main's mixed-precision KV dtype, and
-    why it is not the dtype's high type ("" when it is).
-
-    The dtype runs as the cache levels' first N / last N method when the KV cache manager class
-    ``target`` names for the cache levels reads a low-precision GPU level
-    (``levels.plan.modeling_v2_manager_cls``); the loader then builds the model with the
-    dtype's high type (``levels.plan.loader_kv_dtype``, the rule it applies after routing), so the
-    latent cache of this family is FP8. Where main's own code keeps the dtype, the latent cache
-    is NVFP4, which the target does not read.
-    """
-    from dataclasses import replace
-
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import choose_before_load
-
-    choice = choose_before_load(llm_args, replace(model_config, modeling_v2_target=target))
-    if choice.runs:
-        high = str(llm_args.kv_cache_config.mixed_precision_kv.high)
-        return {"fp8": QuantAlgo.FP8, "nvfp4": QuantAlgo.NVFP4}.get(high, high), ""
-    return llm_args.kv_cache_config.dtype, choice.describe()
-
-
 def _mtp_eagle_linear(spec_config: Optional[Any], draft_len: int) -> bool:
     """The checkpoint's MTP layer driven by the one-model MTP-Eagle loop, as a
     linear chain of exactly ``draft_len`` draft tokens.
@@ -405,31 +374,22 @@ def route(
         and draft_tokens == draft_len
     )
     tep4_checkpoint = "not read"
-    tep4_mixed_dtype = ""
     # GLM-5.2-NVFP4 on 4 B300s (sm103), tep4, MTP-Eagle with 1, 3 or 5 draft
     # tokens or no speculation. index_n_heads is checked because a
-    # DeepSeek-V3.2-shaped DSA checkpoint would otherwise match the shape. Main's
-    # mixed-precision KV dtype is served where the latent cache is FP8 with it
-    # (``_mixed_dtype_kv``).
+    # DeepSeek-V3.2-shaped DSA checkpoint would otherwise match the shape.
     if (
         compute_capability == (10, 3)
         and shape == _SHAPE
         and index_n_heads == 32
         and tep4
         and mtp_linear_or_none
-        and (kv_cache_quant_algo == QuantAlgo.FP8 or _is_mixed_dtype(kv_cache_quant_algo))
+        and kv_cache_quant_algo == QuantAlgo.FP8
     ):
         served, tep4_checkpoint = _tep4_checkpoint(model_config)
         if served:
             from .glm_5_2_nvfp4__sm_103__tep4.modeling import ModelingV2Glm52Nvfp4Sm103Tep4
 
-            if kv_cache_quant_algo == QuantAlgo.FP8:
-                return ModelingV2Glm52Nvfp4Sm103Tep4
-            tep4_kv, tep4_mixed_dtype = _mixed_dtype_kv(
-                ModelingV2Glm52Nvfp4Sm103Tep4, model_config, llm_args
-            )
-            if tep4_kv == QuantAlgo.FP8:
-                return ModelingV2Glm52Nvfp4Sm103Tep4
+            return ModelingV2Glm52Nvfp4Sm103Tep4
 
     # tp8: the attention heads and the experts both tensor-parallel over eight ranks,
     # every expert on every rank, no attention DP. The low-latency decode fast paths
@@ -482,8 +442,7 @@ def route(
         f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp} "
         f"moe_backend={getattr(model_config, 'moe_backend', None)} "
         f"pp={mapping.pp_size} cp={mapping.cp_size}, speculative decoding {spec}; "
-        f"KV cache {kv_cache_quant_algo or 'bf16'}"
-        f"{f' ({tep4_mixed_dtype})' if tep4_mixed_dtype else ''}; "
+        f"KV cache {kv_cache_quant_algo or 'bf16'}; "
         "the glm_moe_dsa targets are GLM-5.2-NVFP4 on sm107, TP4/TP8/TP16 (4/8/16 ranks, "
         "tensor-parallel attention and experts, no attention DP), with one-model "
         "MTP-Eagle as a linear chain or no speculative decoding; GLM-5.2-NVFP4 "
@@ -491,9 +450,7 @@ def route(
         "owning indexer schedule and unquantized dense/shared MLP projections), "
         "with one-model MTP-Eagle as a linear chain at max_draft_len 1, 3 or 5 (no dynamic "
         "tree) or no speculative decoding, both "
-        "with an fp8 latent KV cache (not the packed fp8_ds_mla layout; at tep4 also main's "
-        "mixed-precision KV dtype where it runs as the cache levels' first N / last N method, "
-        "with an fp8 latent cache); and the "
+        "with an fp8 latent KV cache (not the packed fp8_ds_mla layout); and the "
         "GLM-5.2 modelopt NVFP4 checkpoint (bf16 MTP layer) or GLM-5.3-NVFP4 (MIXED_PRECISION, "
         "same MoE layers) on sm103, tp8 (8 ranks, "
         "tensor-parallel attention and experts, no attention DP), with one-model "
