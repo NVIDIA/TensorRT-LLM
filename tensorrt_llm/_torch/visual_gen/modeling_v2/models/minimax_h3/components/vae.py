@@ -19,6 +19,7 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+from ..ops.vae_fp8_conversion import prepare_fp8_decoder
 from ..packing import (
     MINIMAX_H3_PIXEL_MEAN,
     MINIMAX_H3_PIXEL_STD,
@@ -63,11 +64,8 @@ def configure_u4_video_vae_post_load(
     """Convert Video VAE decoder transformer Linears to tiled FP8 on SM103/SM107 after weights load."""
     if not enable_fp8 or vae is None or not _is_supported_fp8_vae_cuda(device):
         return False
-    from ..kernels.vae_decoder_fp8 import convert_decoder_linears_fp8, set_tiles
-
     qtile = _VAE_FP8_QTILE_U4 if int(ulysses_size) >= 4 else _VAE_FP8_QTILE_U1
-    set_tiles(mlp=_VAE_FP8_TILE, q=qtile)
-    convert_decoder_linears_fp8(vae.decoder)
+    prepare_fp8_decoder(vae.decoder, mlp_tile=_VAE_FP8_TILE, q_tile=qtile)
     logger.info(f"MiniMax-H3 FP8 U4 Video VAE decoder converted to FP8 (ulysses={ulysses_size})")
     return True
 

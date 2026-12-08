@@ -5,9 +5,13 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -16,6 +20,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
     _decoder_graph_max_shapes,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vae_fp8_conversion import (
+    prepare_fp8_decoder,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -68,8 +75,9 @@ def _load_vae_opt(capability: tuple[int, int]):
             cuda=SimpleNamespace(get_device_capability=lambda dev: capability),
         ),
         "logger": SimpleNamespace(info=lambda msg: events.append(("log", msg))),
-        "set_tiles": lambda mlp, q: events.append(("set_tiles", mlp, q)),
-        "convert_decoder_linears_fp8": lambda dec: events.append(("convert", dec)),
+        "prepare_fp8_decoder": lambda dec, *, mlp_tile, q_tile: events.append(
+            ("convert", dec, mlp_tile, q_tile)
+        ),
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(VAE_PATH), "exec"), ns)
     ns["_events"] = events
@@ -77,10 +85,52 @@ def _load_vae_opt(capability: tuple[int, int]):
 
 
 class TestFp8U4VaeOptContracts(unittest.TestCase):
-    def test_module_does_not_eagerly_import_fp8_kernels_at_top_level(self):
+    def test_cpu_component_import_does_not_register_fp8_kernels(self):
+        code = (
+            "import sys\n"
+            "from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components "
+            "import vae\n"
+            "assert 'tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels."
+            "vae_decoder_fp8' not in sys.modules\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_load_helper_sets_tiles_before_installing_decoder_modules(self):
+        decoder = object()
+        events = []
+
+        def convert(dec):
+            events.append(("convert", dec))
+            return 37
+
+        kernel = SimpleNamespace(
+            set_tiles=lambda **tiles: events.append(("tiles", tiles)),
+            convert_decoder_linears_fp8=convert,
+        )
+        module = (
+            "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.vae_decoder_fp8"
+        )
+        with patch.dict(sys.modules, {module: kernel}):
+            count = prepare_fp8_decoder(decoder, mlp_tile=(16, 1024, 8), q_tile=(64, 4, 8))
+        self.assertEqual(count, 37)
+        self.assertEqual(
+            events,
+            [("tiles", {"mlp": (16, 1024, 8), "q": (64, 4, 8)}), ("convert", decoder)],
+        )
+
+    def test_component_has_no_direct_fp8_kernel_import(self):
         tree = ast.parse(VAE_PATH.read_text())
-        top_imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
-        for imp in top_imports:
+        imports = [
+            node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+        ]
+        for imp in imports:
             mod = getattr(imp, "module", "") or ""
             self.assertNotIn("vae_decoder_fp8", mod)
 
@@ -102,8 +152,7 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
             self.assertTrue(ns["configure_u4_video_vae_pre_load"](vae, dev))
             self.assertEqual(vae.decoder_graph_max_shapes, 2)
             self.assertTrue(ns["configure_u4_video_vae_post_load"](vae, dev, ulysses_size=4))
-            self.assertIn(("set_tiles", (16, 1024, 8), (64, 4, 8)), ns["_events"])
-            self.assertIn(("convert", "DEC"), ns["_events"])
+            self.assertIn(("convert", "DEC", (16, 1024, 8), (64, 4, 8)), ns["_events"])
 
     def test_audio_decode_graph_guards_default_stream_nested_capture_and_max_shapes(self):
         tree = ast.parse(VAE_PATH.read_text())
