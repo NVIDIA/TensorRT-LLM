@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The batches an E2E breakdown measures, and the engine settings they imply."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import yaml
+
+_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+_REQUIRED = ("name", "batch_size", "input_len")
+_FIELDS = _REQUIRED + ("kv_len", "iterations")
+
+
+@dataclass(frozen=True)
+class BreakdownCase:
+    """One measured forward: ``batch_size`` requests of ``input_len`` new tokens each.
+
+    Each request has ``kv_len`` tokens already in the KV cache. ``input_len == 1`` is a decode
+    step: a CUDA graph replay, with the speculative decoding draft tokens the engine verifies per
+    step riding along. ``input_len > 1`` is a prefill chunk, run eagerly; with ``kv_len > 0`` it
+    continues a ``kv_len``-token prefix. Every cached token is synthesized: the cache pools hold
+    seeded random bytes, not the KV of an earlier forward. ``iterations`` overrides the tool's
+    timed iterations for this case.
+    """
+
+    name: str
+    batch_size: int
+    input_len: int
+    kv_len: int = 0
+    iterations: Optional[int] = None
+
+    @property
+    def is_decode(self) -> bool:
+        return self.input_len == 1
+
+    @property
+    def phase(self) -> str:
+        return "decode" if self.is_decode else "prefill"
+
+    def num_tokens(self, tokens_per_decode_step: int) -> int:
+        """The tokens the forward runs.
+
+        They are ``tokens_per_decode_step`` per request in decode and ``input_len`` per request in
+        prefill.
+        """
+        per_request = tokens_per_decode_step if self.is_decode else self.input_len
+        return self.batch_size * per_request
+
+    def seq_len(self, tokens_per_decode_step: int) -> int:
+        """A bound on the sequence length a request reaches.
+
+        It counts the cached tokens, this step's tokens and the draft tokens of the step after.
+        """
+        return self.kv_len + self.input_len + tokens_per_decode_step
+
+
+def parse_cases(entries: Any) -> List[BreakdownCase]:
+    """The cases of ``entries``, a list of mappings with the :class:`BreakdownCase` fields."""
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)) or not entries:
+        raise ValueError("breakdown cases: a non-empty list of mappings")
+    cases: List[BreakdownCase] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"breakdown case {index}: a mapping, not {type(entry).__name__}")
+        unknown = sorted(set(entry) - set(_FIELDS))
+        if unknown:
+            raise ValueError(f"breakdown case {index}: unknown fields {unknown}; known: {_FIELDS}")
+        missing = [key for key in _REQUIRED if key not in entry]
+        if missing:
+            raise ValueError(f"breakdown case {index}: missing {missing}")
+        name = entry["name"]
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise ValueError(f"breakdown case {index}: name {name!r} must match {_NAME.pattern}")
+
+        def integer(key: str, minimum: int, default: Optional[int] = None) -> Optional[int]:
+            value = entry.get(key, default)
+            if value is None:
+                return None
+            if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+                raise ValueError(f"breakdown case {name}: {key} must be an integer >= {minimum}")
+            return value
+
+        cases.append(
+            BreakdownCase(
+                name=name,
+                batch_size=integer("batch_size", 1),
+                input_len=integer("input_len", 1),
+                kv_len=integer("kv_len", 0, 0),
+                iterations=integer("iterations", 1),
+            )
+        )
+    names = [case.name for case in cases]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"breakdown cases: duplicate names {duplicates}")
+    return cases
+
+
+def load_cases(path: str) -> List[BreakdownCase]:
+    """The cases in the YAML (or JSON) file ``path``: a list of :class:`BreakdownCase` mappings."""
+    with open(path) as f:
+        return parse_cases(yaml.safe_load(f))
+
+
+def engine_llm_args(
+    llm_args: Mapping[str, Any],
+    cases: Sequence[BreakdownCase],
+    *,
+    tokens_per_decode_step: int,
+    load_format: str,
+) -> Dict[str, Any]:
+    """``llm_args``, a serving configuration, as the breakdown builds its engine from it.
+
+    The weights come in ``load_format``; the batch and token bounds just fit the cases, so that
+    the startup warmup autotunes and captures no more than the cases run; the decode CUDA graphs
+    are those of the decode cases' batch sizes (none without a decode case) and prefill runs
+    eagerly. ``max_seq_len`` keeps the serving value, which sizes the attention workspaces of the
+    decode graphs, unless a case needs more.
+    """
+    args = dict(llm_args)
+    args["load_format"] = load_format
+    args["max_batch_size"] = max(case.batch_size for case in cases)
+    args["max_num_tokens"] = max(case.num_tokens(tokens_per_decode_step) for case in cases)
+    longest = max(case.seq_len(tokens_per_decode_step) for case in cases)
+    if args.get("max_seq_len") is None or args["max_seq_len"] < longest:
+        args["max_seq_len"] = longest
+    decode_batch_sizes = sorted({case.batch_size for case in cases if case.is_decode})
+    if decode_batch_sizes:
+        if "cuda_graph_config" in args and args["cuda_graph_config"] is None:
+            raise ValueError(
+                "decode cases replay CUDA graphs, and this configuration disables them "
+                "(cuda_graph_config: null)"
+            )
+        graphs = dict(args.get("cuda_graph_config") or {})
+        graphs.pop("max_batch_size", None)
+        graphs["batch_sizes"] = decode_batch_sizes
+        args["cuda_graph_config"] = graphs
+    else:
+        args["cuda_graph_config"] = None
+    args["prefill_cuda_graph_backend"] = "disabled"
+    return args

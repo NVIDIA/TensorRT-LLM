@@ -7158,6 +7158,10 @@ def buildMultiNodeSBSAConfigs() {
         16,
         4
     )
+    multiNodesSBSAConfigs += [
+        // 2 Nodes: Kimi K3.1 Pro MXFP4 TEP8 E2E breakdown (dummy weights, no server or clients)
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-E2EBreakdown-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node2_gpu8_e2e_breakdown", 1, 1, 8, 2],
+    ]
     // GB300 PerfSanity post-merge disaggregated
     multiNodesSBSAConfigs += [
         // MiniMax-M3 150k1k con1 (gen modeling_v2 tp4): ctx1 (1 node, 2 GPUs) + gen1 tp4 (1 node, 4 GPUs) = 8 GPUs

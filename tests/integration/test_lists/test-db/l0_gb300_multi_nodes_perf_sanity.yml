@@ -338,6 +338,23 @@ l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32:
   tests:
   # deepseek-v4-pro-fp4 8k1k con180
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_deepseek-v4-pro-fp4_8k1k_con180_ctx3_dep4_gen1_dep32_eplb384_mtp3_ccb-NIXL] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_node2_gpu8_e2e_breakdown:
+- condition:
+    ranges:
+      # 2 nodes with 4 GPUs each (aggregated TEP8)
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 TEP8 E2E breakdown: dummy weights, no server; decode b1/b8 on 8k cached
+  # tokens, prefill 8k and 4k on 4k
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_breakdown] TIMEOUT (45)
 l0_gb300_multi_nodes_perf_sanity_node2_gpu8_mistral_large4_agentx:
 - condition:
     ranges:

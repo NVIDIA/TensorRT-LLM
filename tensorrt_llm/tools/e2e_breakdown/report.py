@@ -1,0 +1,206 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The breakdown of each case from every rank's measurements, and its summary metrics.
+
+A case's times are means: over its timed iterations on each rank, then over the ranks. Means
+keep the segments adding up to the probed forward. A rank's segment holds what that rank's main
+stream waited for, a collective's wait included, so the ranks' segments differ even where their
+forwards agree.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+from tensorrt_llm._torch.modeling_v2.breakdown import FORWARD_END
+
+from .cases import BreakdownCase
+
+#: The kind of the layers a ModelCore names no kind for (``breakdown_layer_kinds``).
+DEFAULT_LAYER_KIND = "layer"
+
+#: A summary metric line: ``E2E Breakdown <case> <metric> (ms): <value>``.
+METRIC_LINE = re.compile(
+    r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
+    r"(?P<value>[-+0-9.eE]+)$"
+)
+
+
+def _mean(values: Sequence[float]) -> float:
+    return sum(values) / len(values)
+
+
+def aggregate(
+    cases: Sequence[BreakdownCase], rank_results: Sequence[Mapping[str, Any]]
+) -> Dict[str, Any]:
+    """The breakdown of every case from the ranks' results (``runner.run_rank``)."""
+    ranks = sorted(rank_results, key=lambda result: result["rank"])
+    if not ranks:
+        raise ValueError("no rank results")
+    kinds = {int(layer): kind for layer, kind in ranks[0]["layer_kinds"].items()}
+    tokens_per_decode_step = ranks[0]["tokens_per_decode_step"]
+    return {
+        "world_size": len(ranks),
+        "tokens_per_decode_step": tokens_per_decode_step,
+        "cases": {
+            case.name: _aggregate_case(
+                case,
+                [result["rank"] for result in ranks],
+                [result["cases"][case.name] for result in ranks],
+                kinds,
+                tokens_per_decode_step,
+            )
+            for case in cases
+        },
+    }
+
+
+def _aggregate_case(
+    case: BreakdownCase,
+    rank_ids: Sequence[int],
+    measured: Sequence[Mapping[str, Any]],
+    kinds: Mapping[int, str],
+    tokens_per_decode_step: int,
+) -> Dict[str, Any]:
+    layout = [(segment["name"], segment["layer"]) for segment in measured[0]["segments"]]
+    for result in measured[1:]:
+        if [(segment["name"], segment["layer"]) for segment in result["segments"]] != layout:
+            raise RuntimeError(f"case {case.name}: the ranks fired different probes")
+    forward = _mean([_mean(result["forward_ms"]) for result in measured])
+    probed = _mean([_mean(result["probed_forward_ms"]) for result in measured])
+    segment_ms = [
+        _mean([_mean(result["segments"][i]["ms"]) for result in measured])
+        for i in range(len(layout))
+    ]
+
+    model_segments: Dict[str, float] = defaultdict(float)
+    layers: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for (name, layer), ms in zip(layout, segment_ms):
+        if layer is None:
+            model_segments[name] += ms
+        else:
+            layers[layer][name] += ms
+    by_kind: Dict[str, Dict[str, Any]] = {}
+    for layer, segments in layers.items():
+        kind = by_kind.setdefault(
+            kinds.get(layer, DEFAULT_LAYER_KIND), {"layers": 0, "total": 0.0, "segments_ms": {}}
+        )
+        kind["layers"] += 1
+        for name, ms in segments.items():
+            kind["segments_ms"][name] = kind["segments_ms"].get(name, 0.0) + ms
+            kind["total"] += ms
+    return {
+        "phase": case.phase,
+        "batch_size": case.batch_size,
+        "input_len": case.input_len,
+        "kv_len": case.kv_len,
+        "num_tokens": case.num_tokens(tokens_per_decode_step),
+        "iterations": len(measured[0]["probed_forward_ms"]),
+        "forward_ms": forward,
+        "probed_forward_ms": probed,
+        "probe_overhead_ms": probed - forward,
+        "model_segments_ms": dict(model_segments),
+        "layer_kinds": by_kind,
+        "layers": [
+            {
+                "layer": layer,
+                "kind": kinds.get(layer, DEFAULT_LAYER_KIND),
+                "segments_ms": dict(layers[layer]),
+            }
+            for layer in sorted(layers)
+        ],
+        "ranks": [
+            {
+                "rank": rank,
+                "forward_ms": _mean(result["forward_ms"]),
+                "probed_forward_ms": _mean(result["probed_forward_ms"]),
+            }
+            for rank, result in zip(rank_ids, measured)
+        ],
+    }
+
+
+def summary_metrics(case_result: Mapping[str, Any]) -> Dict[str, float]:
+    """A case's summary metrics in milliseconds, in report order.
+
+    They are ``forward`` (the unprobed reference), ``probed_forward``, ``probe_overhead``, the model
+    segments by name (the one before the forward's end as ``end``), and per layer kind its total
+    (``<kind>``) and its segments (``<kind>_<segment>``).
+    """
+    metrics = {
+        "forward": case_result["forward_ms"],
+        "probed_forward": case_result["probed_forward_ms"],
+        "probe_overhead": case_result["probe_overhead_ms"],
+    }
+
+    def add(name: str, ms: float) -> None:
+        metric = _metric_name(name)
+        if metric in metrics:
+            raise ValueError(
+                f"two summary metrics are named {metric!r}; rename a probe or a layer kind"
+            )
+        metrics[metric] = ms
+
+    for name, ms in case_result["model_segments_ms"].items():
+        add(name, ms)
+    for kind, summary in case_result["layer_kinds"].items():
+        add(kind, summary["total"])
+        for name, ms in summary["segments_ms"].items():
+            add(f"{kind}_{name}", ms)
+    return metrics
+
+
+def _metric_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+def metric_lines(result: Mapping[str, Any]) -> List[str]:
+    """Every case's summary metrics as :data:`METRIC_LINE` lines."""
+    return [
+        f"E2E Breakdown {case} {metric} (ms): {value:.4f}"
+        for case, case_result in result["cases"].items()
+        for metric, value in summary_metrics(case_result).items()
+    ]
+
+
+def parse_metric_lines(text: str) -> Dict[str, Dict[str, float]]:
+    """``{case: {metric: ms}}`` from the :data:`METRIC_LINE` lines of ``text``."""
+    parsed: Dict[str, Dict[str, float]] = defaultdict(dict)
+    for line in text.splitlines():
+        match = METRIC_LINE.match(line.strip())
+        if match is not None:
+            parsed[match["case"]][match["metric"]] = float(match["value"])
+    return dict(parsed)
+
+
+def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
+    """A readable table of the breakdown of ``case`` (every case when None)."""
+    lines = []
+    for name, case_result in result["cases"].items():
+        if case is not None and name != case:
+            continue
+        forward = case_result["forward_ms"]
+        lines.append(
+            f"{name}: {case_result['phase']}, {case_result['batch_size']} requests x "
+            f"{case_result['input_len']} new tokens on {case_result['kv_len']} cached, "
+            f"{case_result['iterations']} iterations x {result['world_size']} ranks"
+        )
+        lines.append(f"  {'forward (unprobed)':<28}{forward:>10.3f} ms")
+        lines.append(
+            f"  {'forward (probed)':<28}{case_result['probed_forward_ms']:>10.3f} ms"
+            f"  (+{case_result['probe_overhead_ms']:.3f})"
+        )
+        probed = case_result["probed_forward_ms"] or 1.0
+        for segment, ms in case_result["model_segments_ms"].items():
+            label = "after the last probe" if segment == FORWARD_END else segment
+            lines.append(f"  {label:<28}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+        for kind, summary in case_result["layer_kinds"].items():
+            lines.append(
+                f"  {kind + ' x' + str(summary['layers']):<28}{summary['total']:>10.3f} ms "
+                f"{100 * summary['total'] / probed:>6.1f}%"
+            )
+            for segment, ms in summary["segments_ms"].items():
+                lines.append(f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+    return "\n".join(lines)
