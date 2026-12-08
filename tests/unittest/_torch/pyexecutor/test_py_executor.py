@@ -1145,6 +1145,32 @@ def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     )
 
 
+def test_nonfinite_logits_context_is_not_handed_off_before_it_fails() -> None:
+    requests = [_sequence(i) for i in range(2)]
+    state = SampleState(requests=requests)
+
+    def update_requests(sample_state: SampleState, resource_manager: object) -> None:
+        sample_state.nonfinite_requests.append(requests[1])
+
+    executor = _nonfinite_logits_executor(requests)
+    executor.sampler = Mock(update_requests=Mock(side_effect=update_requests))
+    executor._accumulate_spec_dec_stats = Mock()
+    disagg = Mock()
+    executor._disagg_coordinator = disagg
+    executor._save_kv_to_connector_async = Mock()
+
+    executor._update_requests(state)
+    executor._send_kv_async(requests)
+    assert disagg.send_completed_context.call_args.args[0] == [requests[0]]
+
+    executor._handle_nonfinite_logits(state)
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(1, NONFINITE_LOGITS_ERROR)]
+    # Failed and gone from the next batch; nothing stays blocked.
+    executor._send_kv_async(list(executor.active_requests))
+    assert disagg.send_completed_context.call_args.args[0] == [requests[0]]
+    assert executor._nonfinite_request_ids == frozenset()
+
+
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:
     order = []
     model = types.SimpleNamespace(validate_request=lambda request: order.append("model"))

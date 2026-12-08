@@ -907,6 +907,10 @@ _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
 
 
 class PyExecutor:
+    # Requests whose logits held NaN or +inf, by py_request_id, from their
+    # batch's update until _handle_nonfinite_logits fails them. Rebound, never
+    # mutated, so the class default stays empty.
+    _nonfinite_request_ids: frozenset[int] = frozenset()
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
     # True while the overlap loop runs with the execution stream current
@@ -13374,7 +13378,14 @@ class PyExecutor:
     def _send_kv_async(self, scheduled_requests: List[LlmRequest]):
         # Order matters: reaping before the connector registers its transfer
         # can release a request the connector still needs.
-        self.disagg.send_completed_context(scheduled_requests)
+        # A context with non-finite logits has no first token to hand off;
+        # _handle_nonfinite_logits fails it.
+        blocked = self._nonfinite_request_ids
+        self.disagg.send_completed_context(
+            scheduled_requests if not blocked else [
+                request for request in scheduled_requests
+                if request.py_request_id not in blocked
+            ])
         self._save_kv_to_connector_async(scheduled_requests)
         self.disagg.reap_context_sends(0)
 
@@ -13829,6 +13840,11 @@ class PyExecutor:
         """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
+            if sample_state.nonfinite_requests:
+                self._nonfinite_request_ids |= {
+                    request.py_request_id
+                    for request in sample_state.nonfinite_requests
+                }
             self._accumulate_spec_dec_stats(sample_state)
         except Exception as e:
             traceback.print_exc()
@@ -13846,6 +13862,10 @@ class PyExecutor:
         """
         if not sample_state.nonfinite_requests:
             return
+        self._nonfinite_request_ids -= {
+            request.py_request_id
+            for request in sample_state.nonfinite_requests
+        }
         # Caused by one request's inputs, not by server health: fail only
         # those requests and leave the error budget alone. The sequences of an
         # n>1 request share one client result, so the ones sampled in this
