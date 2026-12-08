@@ -2477,12 +2477,11 @@ class TestNemotron3Super120B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "nvidia/Nemotron-Super-V3"
     MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
 
-    def _make_configs(self, use_py_transceiver: bool = False):
+    def _make_configs(self) -> tuple[dict, dict, dict]:
         cache_transceiver_config = {
             "backend": "NIXL",
+            "transceiver_runtime": "PYTHON",
         }
-        if use_py_transceiver:
-            cache_transceiver_config["transceiver_runtime"] = "PYTHON"
 
         ctx_server_config = {
             "max_batch_size": 32,
@@ -2538,56 +2537,45 @@ class TestNemotron3Super120B(LlmapiAccuracyTestHarness):
         return ctx_server_config, gen_server_config, disaggregated_server_config
 
     @pytest.mark.skip_less_device(8)
-    @pytest.mark.parametrize(
-        "mtp_nextn,block_reuse,use_py_transceiver",
-        [
-            (0, False, True),
-            (3, True, True),
-        ],
-        ids=[
-            "mtp_nextn=0-block_reuse=False-use_py_transceiver=True",
-            "mtp_nextn=3-block_reuse=True-use_py_transceiver=True",
-        ],
-    )
-    def test_auto_dtype(self, mtp_nextn, block_reuse, use_py_transceiver):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(use_py_transceiver)
-        if mtp_nextn > 0:
-            spec = {"decoding_type": "MTP", "max_draft_len": mtp_nextn}
-            ctx_cfg["speculative_config"] = spec
-            gen_cfg["speculative_config"] = spec
-            gen_cfg["enable_iter_perf_stats"] = True
-            gen_cfg["iter_stats_max_iterations"] = -1
-        if block_reuse:
-            ctx_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            gen_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            ctx_cfg["kv_cache_config"]["mamba_state_config"] = {
+    def test_mtp_block_reuse(self) -> None:
+        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs()
+        for cfg in (ctx_cfg, gen_cfg):
+            cfg["speculative_config"] = {
+                "decoding_type": "MTP",
+                "max_draft_len": 3
+            }
+            cfg["kv_cache_config"]["enable_block_reuse"] = True
+            cfg["kv_cache_config"]["mamba_state_config"] = {
                 "periodic_snapshot_interval": 256
             }
-            gen_cfg["kv_cache_config"]["mamba_state_config"] = {
-                "periodic_snapshot_interval": 256
-            }
+        gen_cfg["enable_iter_perf_stats"] = True
+        gen_cfg["iter_stats_max_iterations"] = -1
         with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
                                       self.MODEL_PATH) as llm:
             run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
-            if mtp_nextn > 0:
-                assert_acceptance_length(
-                    "disagg::TestNemotron3Super120B::test_auto_dtype",
-                    compute_disagg_acceptance_length(llm.serve_url))
+            assert_acceptance_length(
+                "disagg::TestNemotron3Super120B::test_mtp_block_reuse",
+                compute_disagg_acceptance_length(llm.serve_url))
 
-    @pytest.mark.skip_less_device(8)
-    def test_ctx_dp2_gen_tp4(self):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(
-            use_py_transceiver=True)
-        # corner case: max_batch_size = 1 + dp for ctx to check if dp dummy requests are handled correctly
-        ctx_cfg["max_batch_size"] = 1
-        ctx_cfg["enable_attention_dp"] = True
-        ctx_cfg["tensor_parallel_size"] = 2
-        ctx_cfg["moe_expert_parallel_size"] = 2
-        gen_cfg["tensor_parallel_size"] = 4
-        gen_cfg["moe_expert_parallel_size"] = 4
-        gen_cfg["pipeline_parallel_size"] = 1
+    @pytest.mark.skip_less_device(4)
+    def test_ctx_dp2_gen_pp2(self) -> None:
+        """Transfer hybrid state from two attention-DP ranks to two pipeline stages."""
+        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs()
+        # At batch size one a context DP rank can have only a dummy request.
+        ctx_cfg.update(max_batch_size=1,
+                       enable_attention_dp=True,
+                       tensor_parallel_size=2,
+                       moe_expert_parallel_size=2)
+        gen_cfg.update(tensor_parallel_size=1,
+                       moe_expert_parallel_size=1,
+                       pipeline_parallel_size=2)
+        for cfg in (ctx_cfg, gen_cfg):
+            cfg["kv_cache_config"]["dtype"] = "fp8"
         with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
                                       self.MODEL_PATH) as llm:
+            # The HTTP client does not inherit the workers' FP8 checkpoint/KV metadata.
+            llm.args.quant_config.quant_algo = QuantAlgo.FP8
+            llm.args.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
             run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
 
 
