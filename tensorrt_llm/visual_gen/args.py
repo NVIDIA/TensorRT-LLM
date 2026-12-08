@@ -263,7 +263,7 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
 
 _DECO_MAX_COMPENSATION_CHANNELS = 128
 DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
-DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, strict=True, allow_inf_nan=False)]
+DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 
 
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
@@ -346,6 +346,13 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "valid visual rows. Untagged draws may repeat rows from a short valid prefix."
         ),
     )
+
+    @field_validator("q_sample_rate", "k_sample_rate", mode="before")
+    @classmethod
+    def _reject_boolean_fraction(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("must be a number, not a boolean")
+        return value
 
     @model_validator(mode="after")
     def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":

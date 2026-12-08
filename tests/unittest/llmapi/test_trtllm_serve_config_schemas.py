@@ -756,7 +756,6 @@ _DECO_FIELD_CASES = [
     ({"min_sample_rows": 0}, False),
     ({"min_sample_rows": True}, False),
     ({"q_sample_rate": True}, False),
-    ({"k_sample_rate": "0.5"}, False),
     ({"k_channels": "16"}, False),
     ({"q_channels": 16, "k_channels": 112}, True),
     ({"q_channels": 40}, False),
@@ -765,7 +764,7 @@ _DECO_FIELD_CASES = [
 
 
 @pytest.mark.parametrize(
-    ("attention_config", "valid"),
+    ("attention_config", "valid", "yaml_text"),
     [
         (
             {
@@ -773,22 +772,50 @@ _DECO_FIELD_CASES = [
                 "quant_attention_config": {"algorithm": "deco_attention", **fields},
             },
             valid,
+            None,
         )
         for fields, valid in _DECO_FIELD_CASES
     ]
     + [
         pytest.param(
-            {"quant_attention_config": {"q_channels": 32}}, False, id="channels_without_algorithm"
+            {"quant_attention_config": {"q_channels": 32}},
+            False,
+            None,
+            id="channels_without_algorithm",
         ),
         pytest.param(
             {"quant_attention_config": {"deco_attention": True}},
             False,
+            None,
             id="deco_flag_without_algorithm",
+        ),
+        # PyYAML reads an exponent without a dot as a string. safe_dump never writes such a literal.
+        pytest.param(
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {
+                    "algorithm": "deco_attention",
+                    "q_sample_rate": 5e-3,
+                    "k_sample_rate": 1e-2,
+                },
+            },
+            True,
+            "attention_config:\n"
+            "  backend: CUTEDSL\n"
+            "  quant_attention_config:\n"
+            "    algorithm: deco_attention\n"
+            "    q_sample_rate: 5e-3\n"
+            "    k_sample_rate: 1e-2\n",
+            id="exponent_literals",
         ),
     ],
 )
 def test_visual_gen_deco_schema_matches_runtime(
-    schemas: dict[str, dict], attention_config: dict, valid: bool, tmp_path: Path
+    schemas: dict[str, dict],
+    attention_config: dict,
+    valid: bool,
+    yaml_text: str | None,
+    tmp_path: Path,
 ) -> None:
     from pydantic import ValidationError
 
@@ -796,7 +823,7 @@ def test_visual_gen_deco_schema_matches_runtime(
 
     config = {"attention_config": attention_config}
     yaml_file = tmp_path / "config.yml"
-    yaml_file.write_text(yaml.safe_dump(config))
+    yaml_file.write_text(yaml_text or yaml.safe_dump(config))
     assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
     if valid:
         assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)
