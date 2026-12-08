@@ -49,6 +49,11 @@ _ClientStreamHandler = Callable[
 ]
 _StreamEntryT = TypeVar("_StreamEntryT")
 
+# Non-blocking return codes from C++ NativeEngineGrpcServer.send_server_stream().
+_SERVER_STREAM_SEND_CLOSED = 0
+_SERVER_STREAM_SEND_QUEUED = 1
+_SERVER_STREAM_SEND_FULL = 2
+
 
 class _NativeCppServer(Protocol):
     """Typed boundary for the nanobind C++ ``NativeEngineGrpcServer`` object."""
@@ -102,7 +107,7 @@ class _NativeCppServer(Protocol):
 
     def fail_call(self, call_id: int, grpc_code: int, message: str) -> None: ...
 
-    def send_server_stream(self, call_id: int, data: bytes) -> bool: ...
+    def send_server_stream(self, call_id: int, data: bytes) -> int | bool: ...
 
     def finish_server_stream(
         self, call_id: int, grpc_code: int = ..., message: str = ...
@@ -132,6 +137,7 @@ class _NativeModule(Protocol):
     EVT_CLIENT_STREAM_EOF: int
     EVT_CALL_CANCELLED: int
     EVT_SESSION_UNSENT_FRAME: int
+    EVT_SERVER_STREAM_WRITABLE: int
 
     def NativeEngineGrpcServer(
         self,
@@ -307,6 +313,7 @@ class _NativeServicerContext:
     def __init__(self, metadata: _EventMetadata) -> None:
         self._metadata = tuple(metadata)
         self._cancelled = False
+        self._cancel_waiters: list[asyncio.Event] = []
         self._code = grpc.StatusCode.OK
         self._details = ""
         self._reply_committed: bool | None = None
@@ -321,6 +328,20 @@ class _NativeServicerContext:
 
     def mark_cancelled(self) -> None:
         self._cancelled = True
+        for waiter in self._cancel_waiters:
+            waiter.set()
+
+    def _register_cancel_waiter(self, event: asyncio.Event) -> None:
+        if self._cancelled:
+            event.set()
+            return
+        self._cancel_waiters.append(event)
+
+    def _unregister_cancel_waiter(self, event: asyncio.Event) -> None:
+        try:
+            self._cancel_waiters.remove(event)
+        except ValueError:
+            pass
 
     @property
     def reply_committed(self) -> bool | None:
@@ -660,6 +681,7 @@ class NativeEngineTransport:
             int, tuple[_QueueAsyncIterator, _NativeServicerContext, asyncio.Task[object]]
         ] = {}
         self._server_streams: dict[int, tuple[_NativeServicerContext, asyncio.Task[object]]] = {}
+        self._server_stream_writable_events: dict[int, asyncio.Event] = {}
         self._client_streams: dict[
             int, tuple[_QueueAsyncIterator, _NativeServicerContext, asyncio.Task[object]]
         ] = {}
@@ -851,11 +873,11 @@ class NativeEngineTransport:
         fn: Callable[..., object],
         *args: object,
     ) -> object:
-        """Run a blocking shutdown/join call on a dedicated daemon thread outside the default pool.
+        """Run a blocking shutdown/join call on a dedicated non-daemon thread outside the default pool.
 
-        Avoids head-of-line deadlock when default ThreadPoolExecutor workers are blocked on
-        C++ backpressure waits (e.g. ``send_server_stream`` waiting on ``serverStreamWriteCv``)
-        that only ``cpp.stop()`` can wake.
+        Avoids head-of-line deadlock if default ThreadPoolExecutor workers are busy with
+        other blocking calls (including legacy blocking ``send_server_stream`` modules) while
+        ``cpp.stop()`` or pump thread joins need to run.
         """
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[object] = loop.create_future()
@@ -884,7 +906,7 @@ class NativeEngineTransport:
                     except RuntimeError:
                         pass
 
-        t = threading.Thread(target=_worker, name=name, daemon=True)
+        t = threading.Thread(target=_worker, name=name, daemon=False)
         t.start()
         return await asyncio.shield(fut)
 
@@ -1340,6 +1362,7 @@ class NativeEngineTransport:
         if cpp is None or self._stopped:
             return 0, 0
         mod = self._mod
+        writable_evt_kind = getattr(mod, "EVT_SERVER_STREAM_WRITABLE", None)
         transferred_items = 0
         transferred_bytes = 0
         for kind, call_id, raw_method, payload, metadata in batch:
@@ -1432,8 +1455,15 @@ class NativeEngineTransport:
                         self._run_client_stream(call_id, method, q_iter, ctx)
                     )
                     self._register_client_stream(call_id, q_iter, ctx, task)
+            elif writable_evt_kind is not None and kind == writable_evt_kind:
+                writable_ev = self._server_stream_writable_events.get(call_id)
+                if writable_ev is not None:
+                    writable_ev.set()
             elif kind == mod.EVT_CALL_CANCELLED:
                 self._aborted_client_streams.discard(call_id)
+                writable_ev = self._server_stream_writable_events.get(call_id)
+                if writable_ev is not None:
+                    writable_ev.set()
                 s_entry = self._server_streams.get(call_id)
                 if s_entry is not None:
                     s_entry[0].mark_cancelled()
@@ -1642,6 +1672,10 @@ class NativeEngineTransport:
         payload: bytes,
         ctx: _NativeServicerContext,
     ) -> None:
+        supports_nonblocking_send = (
+            getattr(self._mod, "EVT_SERVER_STREAM_WRITABLE", None) is not None
+        )
+        writable_ev: asyncio.Event | None = None
         try:
             spec = self._server_stream_handlers.get(method)
             if spec is None:
@@ -1663,26 +1697,66 @@ class NativeEngineTransport:
             )
             if req is None:
                 return
+            if supports_nonblocking_send:
+                writable_ev = asyncio.Event()
+                self._server_stream_writable_events[call_id] = writable_ev
+                ctx._register_cancel_waiter(writable_ev)
             server_gen = handler(req, ctx)
             server_aclose = getattr(server_gen, "aclose", None)
             try:
                 async for item in server_gen:
                     cpp = self._cpp
-                    if cpp is None:
+                    if cpp is None or self._stopped:
                         ctx.mark_cancelled()
                         break
                     raw_item = item.SerializeToString()
-                    try:
-                        sent = await asyncio.to_thread(cpp.send_server_stream, call_id, raw_item)
-                    except asyncio.CancelledError:
-                        # Wake any C++ serverStreamWriteCv waiter promptly before awaiting server_aclose().
-                        self._finish_call_status(
-                            call_id, grpc.StatusCode.CANCELLED, "cancelled", is_server_stream=True
-                        )
-                        raise
-                    if not sent:
-                        ctx.mark_cancelled()
-                        break
+                    if writable_ev is not None:
+                        stream_closed = False
+                        while True:
+                            cpp = self._cpp
+                            if cpp is None or self._stopped or ctx.cancelled():
+                                ctx.mark_cancelled()
+                                stream_closed = True
+                                break
+                            writable_ev.clear()
+                            res = cpp.send_server_stream(call_id, raw_item)
+                            if isinstance(res, bool):
+                                if res:
+                                    break
+                                ctx.mark_cancelled()
+                                stream_closed = True
+                                break
+                            status_code = int(res)
+                            if status_code == _SERVER_STREAM_SEND_QUEUED:
+                                break
+                            if status_code == _SERVER_STREAM_SEND_FULL:
+                                await writable_ev.wait()
+                                if self._stopped or ctx.cancelled():
+                                    ctx.mark_cancelled()
+                                    stream_closed = True
+                                    break
+                                continue
+                            ctx.mark_cancelled()
+                            stream_closed = True
+                            break
+                        if stream_closed:
+                            break
+                    else:
+                        try:
+                            sent = await asyncio.to_thread(
+                                cpp.send_server_stream, call_id, raw_item
+                            )
+                        except asyncio.CancelledError:
+                            self._finish_call_status(
+                                call_id,
+                                grpc.StatusCode.CANCELLED,
+                                "cancelled",
+                                is_server_stream=True,
+                            )
+                            raise
+                        if not sent:
+                            ctx.mark_cancelled()
+                            break
             finally:
                 if callable(server_aclose):
                     await cast(Callable[[], Awaitable[object]], server_aclose)()
@@ -1708,6 +1782,10 @@ class NativeEngineTransport:
                 call_id, grpc.StatusCode.INTERNAL, str(exc), is_server_stream=True
             )
         finally:
+            if writable_ev is not None:
+                ctx._unregister_cancel_waiter(writable_ev)
+                writable_ev.set()
+            self._server_stream_writable_events.pop(call_id, None)
             self._server_streams.pop(call_id, None)
 
     async def _run_client_stream(
@@ -1836,6 +1914,8 @@ class NativeEngineTransport:
             q_iter.clear_and_close()
         for ctx, _task in list(self._server_streams.values()):
             ctx.mark_cancelled()
+        for writable_ev in list(self._server_stream_writable_events.values()):
+            writable_ev.set()
         for ctx, _task in list(self._unary_calls.values()):
             ctx.mark_cancelled()
 
@@ -1925,6 +2005,7 @@ class NativeEngineTransport:
             self._cleanup_tasks.clear()
         self._session_streams.clear()
         self._server_streams.clear()
+        self._server_stream_writable_events.clear()
         self._client_streams.clear()
         self._aborted_client_streams.clear()
         self._client_stream_upload_sessions.clear()

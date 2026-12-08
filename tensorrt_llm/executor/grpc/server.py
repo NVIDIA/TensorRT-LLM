@@ -9,6 +9,7 @@ import inspect
 import ipaddress
 import logging
 import os
+import stat
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -158,6 +159,61 @@ _MESSAGE_LENGTH_KEYS: frozenset[str] = frozenset(
 def _is_unix_socket_host(host: str) -> bool:
     """Return True for ``unix:`` or ``unix-abstract:`` bindings."""
     return host.strip().startswith(("unix:", "unix-abstract:"))
+
+
+def _is_private_unix_socket_bind(host: str) -> tuple[bool, str]:
+    """Check whether ``host`` is a ``unix:`` path inside a private (0700) directory.
+
+    Abstract Unix sockets (``unix-abstract:``) have no filesystem permissions and are
+    rejected outright. For ``unix:`` paths, strips the ``unix:`` scheme and optional empty
+    ``//`` authority, then ``lstat``s the parent directory and requires that it is an
+    existing directory (not a symlink), owned by ``os.geteuid()``, with no group/other
+    permission bits set (``(st.st_mode & 0o077) == 0``).
+    """
+    raw = host.strip()
+    if raw.startswith("unix-abstract:"):
+        return False, "unix-abstract: sockets have no filesystem permissions"
+    if not raw.startswith("unix:"):
+        return False, "binding is not a unix: domain socket"
+
+    sock_path = raw[len("unix:") :]
+    if sock_path.startswith("///"):
+        # Standard URI with empty authority and absolute path: unix:///path -> /path
+        sock_path = sock_path[2:]
+    elif sock_path.startswith("//"):
+        rest = sock_path[2:]
+        if not rest or rest.startswith("/"):
+            sock_path = rest
+        else:
+            return False, f"unix: socket URI {host!r} has a non-empty authority"
+
+    if not sock_path or sock_path.endswith("/") or "\x00" in sock_path:
+        return False, f"invalid unix: socket path {host!r}"
+
+    parent_dir = os.path.dirname(sock_path) or "."
+    try:
+        st = os.lstat(parent_dir)
+    except OSError as exc:
+        return False, f"parent directory {parent_dir!r} cannot be lstat'd: {exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return False, f"parent directory {parent_dir!r} must not be a symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return False, f"parent path {parent_dir!r} is not a directory"
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        return (
+            False,
+            f"parent directory {parent_dir!r} is owned by uid {st.st_uid}, expected server uid {euid}",
+        )
+    if (st.st_mode & 0o077) != 0:
+        mode = stat.S_IMODE(st.st_mode)
+        return (
+            False,
+            f"parent directory {parent_dir!r} has mode {mode:04o}; expected private directory "
+            "with no group/other permissions (0700)",
+        )
+    return True, ""
 
 
 def _validate_message_length_option(key: str, val: object) -> int:
@@ -342,6 +398,12 @@ class EngineGrpcServer:
         extension_namespaces: Sequence[ProtoMessage] = (),
         kv_event_sources: Sequence[ProtoMessage] = (),
         admin_capabilities: Mapping[str, bool] | None = None,
+        # Trust model: when any admin capability is enabled, callers must present
+        # ``admin_api_key`` (via ``x-trtllm-admin-api-key`` or ``Authorization: Bearer``)
+        # unless bound to a ``unix:`` socket in a private (0700, non-symlink, same-UID)
+        # parent directory. ``unix-abstract:`` and non-private ``unix:`` binds fail
+        # construction when admin commands are enabled without a key; TCP binds without
+        # a key fail closed with PERMISSION_DENIED on every Admin RPC.
         admin_api_key: str | None = None,
         startup_metrics_ms: dict[str, float] | None = None,
         diag_info: dict[str, object] | None = None,
@@ -411,6 +473,15 @@ class EngineGrpcServer:
             raw_admin_key if (raw_admin_key is not None and raw_admin_key != "") else None
         )
         is_unix_bind = _is_unix_socket_host(host)
+        allow_unauth_unix, unix_private_reason = _is_private_unix_socket_bind(host)
+        admin_enabled = any(bool(v) for v in effective_admin_caps.values())
+        if admin_enabled and effective_admin_key is None and is_unix_bind and not allow_unauth_unix:
+            raise ValueError(
+                f"Refusing to enable Admin commands on {host!r} without admin_api_key: "
+                f"{unix_private_reason}. Configure admin_api_key (or {_ADMIN_API_KEY_ENV}) "
+                "or bind a unix: socket inside a private (0700, non-symlink, server-UID-owned) "
+                "parent directory."
+            )
 
         impl = (
             (
@@ -481,6 +552,7 @@ class EngineGrpcServer:
             tracing_enabled=tracing_enabled,
         )
         self._capabilities = caps_builder.build()
+        self._unservable_generation_defaults = caps_builder.unservable_generation_defaults
         self._max_seq_len_counts_whole_sequence = bool(
             caps_builder.max_seq_len_counts_whole_sequence
         )
@@ -518,6 +590,7 @@ class EngineGrpcServer:
             preprocessed_inputs_factory=preprocessed_inputs_factory,
             runtime_adapter=runtime_adapter,
             max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+            unservable_generation_defaults=self._unservable_generation_defaults,
         )
         self._control = ControlServiceServicer(
             llm,
@@ -532,7 +605,7 @@ class EngineGrpcServer:
             allowed_lora_dir=self._allowed_lora_dir,
             max_send_message_bytes=max_send_bytes,
             admin_api_key=effective_admin_key,
-            allow_unauthenticated_unix_admin=is_unix_bind,
+            allow_unauthenticated_unix_admin=allow_unauth_unix,
             check_engine_health=self._check_engine_health,
         )
         self._blob_servicer = BlobServiceServicer(

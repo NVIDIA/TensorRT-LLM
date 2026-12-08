@@ -3063,7 +3063,9 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     assert lp_7 == pytest.approx(-0.10) and rk_7 == 1
     assert lp_9 == pytest.approx(-0.80) and rk_9 == 3
 
-    # 3) logprobs=2 + logprob_rank=False -> keeps rank=None on sampled and top-k entries.
+    # 3) logprobs=2 + logprob_rank=False -> still preserves handoff ranks & positions internally
+    # so tie ordering and narrower generation-leg top-k slicing remain exact (extract_token_logprobs
+    # omits the rank column on output when want_rank=False).
     req_unranked_topk = _make_gen_only_request(
         ho_bytes,
         request_id=950,
@@ -3077,9 +3079,9 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     beam0_unranked = fgl_unranked[0]
     assert isinstance(beam0_unranked, dict)
     assert list(beam0_unranked.keys()) == [42, 7, 9]
-    assert _lp_rank(beam0_unranked[42]) == (pytest.approx(-0.25), None)
-    assert _lp_rank(beam0_unranked[7]) == (pytest.approx(-0.10), None)
-    assert _lp_rank(beam0_unranked[9]) == (pytest.approx(-0.80), None)
+    assert _lp_rank(beam0_unranked[42]) == (pytest.approx(-0.25), 2)
+    assert _lp_rank(beam0_unranked[7]) == (pytest.approx(-0.10), 1)
+    assert _lp_rank(beam0_unranked[9]) == (pytest.approx(-0.80), 3)
 
 
 def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roundtrip() -> None:
@@ -3141,14 +3143,16 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
     decoded_single = _decode_first_gen_logprobs(
         ho_synthetic_single.first_gen_logprobs,
         simple_format=False,
-        want_logprob_rank=True,
     )
     assert isinstance(decoded_single[0], dict)
     assert decoded_single[0][42]["logprob"] == pytest.approx(-0.35)
     assert decoded_single[0][42]["rank"] is None
 
-    # (b) Genuine top-k with logprob_rank=True roundtrips ranks via build_signed_handoff -> decode,
-    # while logprob_rank=False strips ranks to None on token 0.
+    # (b) Genuine top-k roundtrips ranks via build_signed_handoff -> decode regardless of
+    # output.logprob_rank, and extract_token_logprobs omits the rank column when want_rank=False
+    # while preserving exact-tie order and narrower generation-leg k slicing.
+    from tensorrt_llm.executor.grpc._output_builder import extract_token_logprobs
+
     out_disagg_ranked = types.SimpleNamespace(
         disagg_request_id=953,
         ctx_info_endpoint="127.0.0.1:9000",
@@ -3174,7 +3178,6 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
     decoded_ranked = _decode_first_gen_logprobs(
         ho_ranked.first_gen_logprobs,
         simple_format=False,
-        want_logprob_rank=True,
     )
     assert isinstance(decoded_ranked[0], dict)
     assert list(decoded_ranked[0].keys()) == [42, 7, 9]
@@ -3182,16 +3185,71 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
     assert decoded_ranked[0][7] == {"logprob": pytest.approx(-0.10), "rank": 1}
     assert decoded_ranked[0][9] == {"logprob": pytest.approx(-0.80), "rank": 3}
 
-    decoded_no_rank = _decode_first_gen_logprobs(
-        ho_ranked.first_gen_logprobs,
-        simple_format=False,
-        want_logprob_rank=False,
+    # (c) Exact-tie ordering: context ordered [A=10 (rank 1), T=20 (rank 2)] with equal logprobs.
+    # Decoding preserves ranks even when logprob_rank=False, so extract_token_logprobs emits
+    # [A, T] (matching context) while omitting the rank column.
+    ho_tie = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=954,
+        ctx_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[20],
+        first_gen_logprobs=[
+            pb.disagg_pb2.FirstTokenLogprob(
+                token_id=20,
+                logprob=-0.5,
+                rank=2,
+                topk=[
+                    pb.disagg_pb2.TopLogprob(token_id=10, logprob=-0.5),
+                    pb.disagg_pb2.TopLogprob(token_id=20, logprob=-0.5),
+                ],
+            )
+        ],
     )
-    assert isinstance(decoded_no_rank[0], dict)
-    assert list(decoded_no_rank[0].keys()) == [42, 7, 9]
-    assert decoded_no_rank[0][42] == {"logprob": pytest.approx(-0.25), "rank": None}
-    assert decoded_no_rank[0][7] == {"logprob": pytest.approx(-0.10), "rank": None}
-    assert decoded_no_rank[0][9] == {"logprob": pytest.approx(-0.80), "rank": None}
+    decoded_tie = _decode_first_gen_logprobs(ho_tie.first_gen_logprobs, simple_format=False)
+    assert isinstance(decoded_tie[0], dict)
+    assert decoded_tie[0][10]["rank"] == 1
+    assert decoded_tie[0][20]["rank"] == 2
+    _lp_s, lp_r_false, lp_topk_false = extract_token_logprobs(
+        [20], decoded_tie, want_top_k=2, want_rank=False
+    )
+    _lp_s2, lp_r_true, lp_topk_true = extract_token_logprobs(
+        [20], decoded_tie, want_top_k=2, want_rank=True
+    )
+    assert lp_r_false is None
+    assert lp_r_true == [2]
+    assert lp_topk_false is not None and lp_topk_true is not None
+    assert [tid for tid, _ in lp_topk_false[0]] == [10, 20]
+    assert [tid for tid, _ in lp_topk_true[0]] == [10, 20]
+
+    # (d) Context k=2 ([T=20 rank 1, A=10 rank 2]) with generation k=1 and logprob_rank=False:
+    # keeping rank=1 on T ensures lp_topk slices to [T] instead of dropping T in favor of A.
+    ho_k2 = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=955,
+        ctx_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[20],
+        first_gen_logprobs=[
+            pb.disagg_pb2.FirstTokenLogprob(
+                token_id=20,
+                logprob=-0.2,
+                rank=1,
+                topk=[
+                    pb.disagg_pb2.TopLogprob(token_id=20, logprob=-0.2),
+                    pb.disagg_pb2.TopLogprob(token_id=10, logprob=-0.6),
+                ],
+            )
+        ],
+    )
+    decoded_k2 = _decode_first_gen_logprobs(ho_k2.first_gen_logprobs, simple_format=False)
+    _, lp_r_k1_false, lp_topk_k1_false = extract_token_logprobs(
+        [20], decoded_k2, want_top_k=1, want_rank=False
+    )
+    _, lp_r_k1_true, lp_topk_k1_true = extract_token_logprobs(
+        [20], decoded_k2, want_top_k=1, want_rank=True
+    )
+    assert lp_r_k1_false is None
+    assert lp_r_k1_true == [1]
+    assert lp_topk_k1_false is not None and lp_topk_k1_true is not None
+    assert [tid for tid, _ in lp_topk_k1_false[0]] == [20]
+    assert [tid for tid, _ in lp_topk_k1_true[0]] == [20]
 
 
 def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
@@ -4185,7 +4243,9 @@ def test_cap15_disagg_timeout_null_clamp_and_gen_max_wait() -> None:
     assert caps_off.disagg.gen_max_wait_ms == 0
 
 
-def test_cap03_generation_config_auto_populates_default_values() -> None:
+def test_cap03_generation_config_auto_populates_default_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """When generation_config=='auto', advertised sampling/beam default_value reflects model defaults."""
     explicit_vals: dict[str, object] = {
         "temperature": 0.6,
@@ -4222,7 +4282,9 @@ def test_cap03_generation_config_auto_populates_default_values() -> None:
     assert caps_off.sampling.top_k.default_value == 0
     assert caps_off.sampling.repetition_penalty.default_value == pytest.approx(1.0)
 
-    # 3) One-model spec + null/unsupported entries do not fail startup and preserve neutral domains.
+    # 3) One-model spec + null/unsupported entries do not fail startup, preserve NO_EFFECT_ONLY
+    # neutral domains (so explicit overrides succeed), log a single startup warning, and record
+    # unservable defaults for pre-admission validate_request enforcement.
     llm_one = FakeLLM(enable_one_model_spec=True)
     llm_one.args.speculative_config.advanced_sampling_mode.skips_top_k = True
     llm_one.args.speculative_config.advanced_sampling_mode.skips_top_p = True
@@ -4237,15 +4299,157 @@ def test_cap03_generation_config_auto_populates_default_values() -> None:
         "early_stopping": "never",
         "length_penalty": None,
     }
-    caps_one = build_capabilities(llm_one)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="tensorrt_llm.executor.grpc.capabilities"):
+        builder_one = CapabilitiesBuilder(llm_one)
+        caps_one = builder_one.build()
     assert caps_one.sampling.temperature.default_value == pytest.approx(0.7)
     assert caps_one.sampling.top_k.default_value == 0
     assert caps_one.sampling.top_p.default_value == pytest.approx(1.0)
     assert caps_one.sampling.min_p.default_value == pytest.approx(0.0)
     assert caps_one.sampling.repetition_penalty.default_value == pytest.approx(1.0)
-    assert not caps_one.sampling.no_repeat_ngram_size.HasField("default_value")
+    assert (
+        caps_one.sampling.no_repeat_ngram_size.kind
+        == pb.capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY
+    )
+    assert list(caps_one.sampling.no_repeat_ngram_size.values) == [0]
+    assert caps_one.sampling.no_repeat_ngram_size.default_value == 0
     assert not caps_one.beam.early_stopping.HasField("default_value")
-    assert not caps_one.beam.length_penalty.HasField("default_value")
+    assert caps_one.beam.length_penalty.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY
+    assert list(caps_one.beam.length_penalty.values) == [pytest.approx(0.0)]
+    assert caps_one.beam.length_penalty.default_value == pytest.approx(0.0)
+
+    unservable_fields = {d.field_name for d in builder_one.unservable_generation_defaults}
+    assert unservable_fields == {"repetition_penalty", "min_p", "no_repeat_ngram_size"}
+    warning_records = [r for r in caplog.records if "generation_config.json" in r.getMessage()]
+    assert len(warning_records) == 1
+
+    # Requests omitting sampling altogether or omitting any unservable default are rejected
+    # before admission naming the field, generation_config.json, and neutral override value.
+    err_no_sampling = validate_request(make_basic_request(), caps_one)
+    assert err_no_sampling is not None
+    assert err_no_sampling.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_no_sampling.field == "sampling.repetition_penalty"
+    assert "generation_config.json" in err_no_sampling.message
+    assert "1.0" in err_no_sampling.message
+
+    # Cloned/filtered capabilities (e.g. SessionService.Stream) still enforce the defaults.
+    caps_one_filtered = filter_capabilities_for_minor(caps_one, pb.PROTOCOL_MINOR)
+    err_filtered = validate_request(
+        make_basic_request(
+            sampling=pb.request_pb2.SamplingParams(repetition_penalty=1.0, min_p=0.0)
+        ),
+        caps_one_filtered,
+    )
+    assert err_filtered is not None
+    assert err_filtered.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_filtered.field == "sampling.no_repeat_ngram_size"
+    assert "generation_config.json" in err_filtered.message
+    assert "0" in err_filtered.message
+
+    # Explicitly overriding all unservable defaults with their neutral values is admitted.
+    req_override_ok = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(
+            repetition_penalty=1.0,
+            min_p=0.0,
+            no_repeat_ngram_size=0,
+        )
+    )
+    assert validate_request(req_override_ok, caps_one) is None
+    assert validate_request(req_override_ok, caps_one_filtered) is None
+
+
+def test_tr2_14_unservable_generation_config_defaults_validation_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TR2-14: validate_request rejects omitted unservable top_p/length_penalty/greedy defaults."""
+    # 1) top_p == 0.0 and length_penalty < 0.0 on a standard non-beam deploy.
+    llm_bad_vals = FakeLLM(max_beam_width=1)
+    llm_bad_vals.args.generation_config = "auto"
+    llm_bad_vals._generation_config_explicit_values = {
+        "top_p": 0.0,
+        "length_penalty": -0.5,
+    }
+    caps_bad = build_capabilities(llm_bad_vals)
+
+    err_top_p = validate_request(make_basic_request(), caps_bad)
+    assert err_top_p is not None
+    assert err_top_p.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_top_p.field == "sampling.top_p"
+    assert "generation_config.json" in err_top_p.message
+    assert "1.0" in err_top_p.message
+
+    err_lp = validate_request(
+        make_basic_request(sampling=pb.request_pb2.SamplingParams(top_p=1.0)),
+        caps_bad,
+    )
+    assert err_lp is not None
+    assert err_lp.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_lp.field == "sampling.length_penalty"
+    assert "generation_config.json" in err_lp.message
+    assert "0.0" in err_lp.message
+
+    # Explicit neutral overrides pass validation (length_penalty=0.0 accepted via NO_EFFECT_ONLY).
+    assert (
+        validate_request(
+            make_basic_request(
+                sampling=pb.request_pb2.SamplingParams(top_p=1.0, length_penalty=0.0)
+            ),
+            caps_bad,
+        )
+        is None
+    )
+
+    # 2) Explicit greedy default (temperature=0.0 or top_k=1) with num_sequences > 1.
+    monkeypatch.delenv("TLLM_ALLOW_N_GREEDY_DECODING", raising=False)
+    llm_greedy = FakeLLM(disagg_backend="nixl")
+    llm_greedy.args.generation_config = "auto"
+    llm_greedy._generation_config_explicit_values = {"temperature": 0.0, "top_k": 1}
+    caps_greedy = build_capabilities(llm_greedy)
+
+    # Single sequence (n=1) is allowed without overriding.
+    assert validate_request(make_basic_request(), caps_greedy) is None
+
+    # Aggregated n > 1 omitting temperature/top_k is rejected before admission.
+    err_greedy_n = validate_request(
+        make_basic_request(sampling=pb.request_pb2.SamplingParams(num_sequences=2)),
+        caps_greedy,
+    )
+    assert err_greedy_n is not None
+    assert err_greedy_n.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_greedy_n.field == "sampling.temperature"
+    assert "generation_config.json" in err_greedy_n.message
+    assert "1.0" in err_greedy_n.message
+
+    # Overriding both greedy defaults with neutral values allows aggregated n > 1.
+    assert (
+        validate_request(
+            make_basic_request(
+                sampling=pb.request_pb2.SamplingParams(num_sequences=2, temperature=1.0, top_k=0)
+            ),
+            caps_greedy,
+        )
+        is None
+    )
+
+    # Disaggregated phase (CONTEXT_ONLY with n=1) is unaffected by the n>1 greedy rule.
+    req_ctx = make_basic_request(
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+        ),
+    )
+    assert validate_request(req_ctx, caps_greedy) is None
+
+    # Setting TLLM_ALLOW_N_GREEDY_DECODING=1 permits aggregated n > 1 with greedy defaults.
+    monkeypatch.setenv("TLLM_ALLOW_N_GREEDY_DECODING", "1")
+    assert (
+        validate_request(
+            make_basic_request(sampling=pb.request_pb2.SamplingParams(num_sequences=2)),
+            caps_greedy,
+        )
+        is None
+    )
 
 
 def test_num_return_beams_rejected_without_beam_search() -> None:

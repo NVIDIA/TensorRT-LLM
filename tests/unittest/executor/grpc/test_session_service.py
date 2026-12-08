@@ -5180,8 +5180,10 @@ def test_single_oversized_row_respects_max_frame_bytes_both_serializers() -> Non
         servicer = server.session_servicer
         limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=1024)
 
-        # 1) Non-streaming final row with 300 tokens (1,200 bytes of token data alone > 1,024):
+        # 1) Streaming row with 300 tokens (1,200 bytes of token data alone > 1,024):
         #    both protobuf and raw-bytes serializers split tokens across frames <= 1,024 bytes.
+        #    For non-streaming handles (in sess._non_streaming_handles), protocol v1.1 forbids
+        #    splitting tokens into non-SEQ_FINAL rows -> falls back to terminal ERROR <= 1,024 B.
         big_tokens = list(range(100, 400))
         final_extra = pb.output_pb2.RowExtra(
             final_info=pb.output_pb2.FinalInfo(
@@ -5249,6 +5251,58 @@ def test_single_oversized_row_respects_max_frame_bytes_both_serializers() -> Non
                 )
                 for r in decoded_rows[:-1]
             )
+
+        # 1b) Non-streaming oversized row must NEVER emit non-SEQ_FINAL partial token rows (TR2-03).
+        for use_raw in (False, True):
+            sess_ns = ss._SessionState(
+                servicer,
+                session_id=150 + int(use_raw),
+                frontend_label="oversized-nonstream",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            sess_ns._non_streaming_handles.add(8)
+            ns_big_row = wire_codec.FrameRow(
+                handle=8,
+                seq=0,
+                tokens=list(big_tokens),
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=final_extra,
+            )
+            sess_ns.enqueue_rows([ns_big_row], iter_no=1)
+            ns_rows: list[wire_codec.FrameRow] = []
+            while True:
+                if use_raw:
+                    popped = sess_ns.pop_next_server_message_bytes()
+                    if popped is None:
+                        break
+                    raw, is_frame, _, _ = popped
+                    assert is_frame is True and len(raw) <= 1024
+                    kind, parsed = wire_codec.parse_server_message(raw)
+                    assert kind == "frame" and isinstance(parsed, wire_codec.DecodedFrame)
+                    ns_rows.extend(parsed.rows)
+                else:
+                    msg = sess_ns.pop_next_server_message()
+                    if msg is None:
+                        break
+                    assert msg.WhichOneof("payload") == "frame"
+                    assert msg.frame.ByteSize() <= 1024
+                    ns_rows.extend(wire_codec.decode_frame(msg.frame))
+            assert len(ns_rows) == 1
+            assert ns_rows[0].tokens == []
+            assert ns_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert ns_rows[0].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert ns_rows[0].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert 8 not in sess_ns._non_streaming_handles
 
         # 2) Unsplittable oversized row (0 tokens, huge RowExtra) -> bounded terminal ERROR <= 1024 B.
         for use_raw in (False, True):
@@ -6316,7 +6370,7 @@ def test_t18_and_t20_input_blob_pinning_and_cuda_ipc_offload(
         )
         servicer._sessions[501] = sess
         pixel_bytes = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
-        blob_loc = server.blob_store.put_blob(501, pixel_bytes)
+        blob_loc = server.blob_store.put_blob(501, pixel_bytes, is_input=True)
         bid = int(blob_loc.blob_id)
 
         req_blob = make_basic_request(
@@ -6340,7 +6394,8 @@ def test_t18_and_t20_input_blob_pinning_and_cuda_ipc_offload(
         await asyncio.wait_for(entered.wait(), timeout=3.0)
         assert ("pin", bid) in pin_events
         assert ("unpin", bid) not in pin_events
-        assert bid in sess.input_blob_ids
+        assert bid in sess.inflight[1].pinned_input_blob_ids
+        assert not hasattr(sess, "input_blob_ids")
 
         gate.set()
         task = sess.inflight[1].task
@@ -6656,19 +6711,17 @@ def test_b17_and_b18_real_engine_ids_zero_iter_and_synthesized_first_row_prompt_
         req_entered = asyncio.Event()
 
         def _handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
-            # Handle 1: no result.request_id, no result.iter -> engine_request_id=0, iter_first/last=0.
-            # Handle 2: explicit result.request_id=98765, iter=7 -> propagated directly.
+            # Handle 1: client request_id=4242 only (no engine_request_id) -> engine_request_id=0.
+            # Handle 2: distinct client request_id=77 vs engine_request_id=98765, iter=7 -> 98765.
             if inputs["prompt_token_ids"] == [1, 2]:
-                return FakeRequestHandle(
-                    [
-                        FakeResult(
-                            prompt_token_ids=[1, 2],
-                            iter=0,
-                            finished=True,
-                            outputs=[FakeOutput(index=0, token_ids=[10], finish_reason="length")],
-                        )
-                    ]
+                res1 = FakeResult(
+                    prompt_token_ids=[1, 2],
+                    iter=0,
+                    finished=True,
+                    outputs=[FakeOutput(index=0, token_ids=[10], finish_reason="length")],
                 )
+                setattr(res1, "request_id", 4242)
+                return FakeRequestHandle([res1])
             if inputs["prompt_token_ids"] == [3, 4]:
                 res = FakeResult(
                     prompt_token_ids=[3, 4],
@@ -6676,7 +6729,8 @@ def test_b17_and_b18_real_engine_ids_zero_iter_and_synthesized_first_row_prompt_
                     finished=True,
                     outputs=[FakeOutput(index=0, token_ids=[20], finish_reason="length")],
                 )
-                setattr(res, "request_id", 98765)
+                setattr(res, "request_id", 77)
+                setattr(res, "engine_request_id", 98765)
                 return FakeRequestHandle([res])
             # Handle 3: gated so we can cancel before first token -> synthesized FIRST_ROW + PromptInfo.
             req_entered.set()
@@ -6816,7 +6870,11 @@ def test_b20_clean_half_close_retains_output_blobs_and_releases_input_blobs() ->
                 max_inline_tensor_bytes=64,
             )
             sid = acc.accepted.session_id
-            in_loc = server.blob_store.put_blob(sid, struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+            in_loc = server.blob_store.put_blob(
+                sid,
+                struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
+                is_input=True,
+            )
             in_bid = int(in_loc.blob_id)
 
             req = make_basic_request(
@@ -6870,6 +6928,7 @@ def test_b24_post_acceptance_error_classification_and_transient_media_fetch(
     """Post-acceptance errors classify KV timeout/failure, context-too-long, LoRA load, and MediaFetchError."""
 
     async def _run() -> None:
+        from tensorrt_llm.executor.utils import context_length_exceeded_message
         from tensorrt_llm.inputs import media_io
 
         class _ErrStream:
@@ -6894,7 +6953,48 @@ def test_b24_post_acceptance_error_classification_and_transient_media_fetch(
                     RuntimeError("Error in kv cache transfer for generation requests")
                 )
             if kind == "ctx_len":
-                return _ErrStream(ValueError("prompt length 9000 exceeds max_seq_len 4096"))
+                return _ErrStream(ValueError(context_length_exceeded_message(4096, 9000)))
+            if kind == "ctx_len_max_num":
+                return _ErrStream(
+                    RuntimeError(
+                        "The prompt length (9000.0) should not exceed max_num_tokens (4096)"
+                    )
+                )
+            if kind == "ctx_len_encoder":
+                return _ErrStream(
+                    ValueError(
+                        "The number of encoder tokens (5000) exceeds the limit value (4096) "
+                        "of one encoder iteration (max_num_tokens=4096)."
+                    )
+                )
+            if kind == "ctx_len_mm_item":
+                return _ErrStream(
+                    ValueError(
+                        "Multimodal item requires 5000 encoder tokens, exceeding "
+                        "the effective startup maximum 4096"
+                    )
+                )
+            if kind == "ctx_len_mm_budget":
+                return _ErrStream(
+                    ValueError(
+                        "Multimodal request 7 needs 999999 bytes of resident encoder output "
+                        "but the encoder output budget is only 65536 bytes; effective "
+                        "encoder_max_num_tokens is 4096"
+                    )
+                )
+            if kind == "ctx_len_enc_fwd":
+                return _ErrStream(
+                    ValueError(
+                        "The request runs 2 sequences of 3000 tokens in one forward, "
+                        "which exceeds max_batch_size (1) or max_num_tokens (4096)."
+                    )
+                )
+            if kind == "unrelated_max_num_assert":
+                return _ErrStream(
+                    AssertionError(
+                        "num_tokens (8192) exceeds max_num_tokens (4096) in decoder batch forward"
+                    )
+                )
             if kind == "lora_load":
                 return _ErrStream(RuntimeError("Failed to load LoRA adapter 55"))
             return FakeRequestHandle(
@@ -6949,17 +7049,36 @@ def test_b24_post_acceptance_error_classification_and_transient_media_fetch(
             assert rows2[0].extra.error.code == pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED
             assert rows2[0].extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
 
-            # 3) Context length exceeded -> ERROR_CODE_CONTEXT_TOO_LONG + RETRY_SCOPE_NONE.
-            case_mode["kind"] = "ctx_len"
-            await _submit_requests(call, [make_basic_request(handle=3)])
-            rows3, _ = await _collect_rows_until_done(call, expected_handles=1)
-            assert rows3[0].extra is not None
-            assert rows3[0].extra.error.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-            assert rows3[0].extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+            # 3) Real engine per-request context/encoder length errors -> CONTEXT_TOO_LONG + NONE.
+            for h_idx, kind_name in enumerate(
+                (
+                    "ctx_len",
+                    "ctx_len_max_num",
+                    "ctx_len_encoder",
+                    "ctx_len_mm_item",
+                    "ctx_len_mm_budget",
+                    "ctx_len_enc_fwd",
+                ),
+                start=3,
+            ):
+                case_mode["kind"] = kind_name
+                await _submit_requests(call, [make_basic_request(handle=h_idx)])
+                rows_c, _ = await _collect_rows_until_done(call, expected_handles=1)
+                assert rows_c[0].extra is not None
+                assert rows_c[0].extra.error.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+                assert rows_c[0].extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+
+            # 3b) Unrelated assertion merely naming max_num_tokens -> INTERNAL + SAME_REQUEST.
+            case_mode["kind"] = "unrelated_max_num_assert"
+            await _submit_requests(call, [make_basic_request(handle=20)])
+            rows_u, _ = await _collect_rows_until_done(call, expected_handles=1)
+            assert rows_u[0].extra is not None
+            assert rows_u[0].extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+            assert rows_u[0].extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
 
             # 4) LoRA load failure -> ERROR_CODE_LORA_LOAD_FAILED + RETRY_SCOPE_NONE.
             case_mode["kind"] = "lora_load"
-            await _submit_requests(call, [make_basic_request(handle=4)])
+            await _submit_requests(call, [make_basic_request(handle=21)])
             rows4, _ = await _collect_rows_until_done(call, expected_handles=1)
             assert rows4[0].extra is not None
             assert rows4[0].extra.error.code == pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED
@@ -8046,3 +8165,822 @@ def test_additional_context_outputs_suffix_token_range_and_cancel_during_offloop
             store.release_all()
 
     run_async(_run_cancel())
+
+
+def test_tr2_01_many_oob_requests_do_not_grow_per_session_blob_tracking() -> None:
+    """200+ out-of-band BLOB_FETCH requests do not grow per-session tracking state (TR2-01)."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=32)
+
+        def _handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
+            big_logits = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [2, 32], [1.0] * (2 * 32))
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=list(inputs["prompt_token_ids"]),
+                        iter=1,
+                        decoding_iter=2,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11],
+                                finish_reason="length",
+                                generation_logits=big_logits,
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(
+            llm,
+            "m-tr2-01-oob",
+            server_impl="python",
+            limits_overrides={"max_inline_tensor_bytes": 64},
+        ) as (server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            blob_stub = grpc_stubs.BlobServiceStub(ch)
+            call, acc = await _open_session(
+                stub,
+                deliveries=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+                max_inline_tensor_bytes=64,
+            )
+            sid = int(acc.accepted.session_id)
+            sess = server.session_servicer._sessions[sid]
+            assert not hasattr(sess, "input_blob_ids")
+            assert not hasattr(sess, "output_blob_ids")
+            assert not hasattr(sess, "output_shm_names")
+
+            for h in range(1, 211):
+                req = make_basic_request(
+                    handle=h,
+                    prompt_tokens=[1, 2],
+                    streaming=False,
+                    max_tokens=2,
+                    output=pb.request_pb2.OutputOptions(
+                        tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+                    ),
+                )
+                await _submit_requests(call, [req])
+                rows, rej = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+                assert rej == []
+                assert rows[0].extra is not None
+                assert rows[0].extra.final_info.tensors[0].ref.WhichOneof("location") == "blob"
+                await blob_stub.ReleaseBlobs(
+                    pb.control_pb2.ReleaseBlobsRequest(session_id=sid, handles=[h])
+                )
+
+            assert sess.produced_out_of_band_outputs is True
+            assert server.blob_store.session_used_bytes(sid) == 0
+            assert len(sess._non_streaming_handles) == 0
+            assert len(sess._handle_terminal_ctx) == 0
+            assert len(sess._delivered_first_row_seqs) == 0
+            assert len(sess._delivered_finished_seqs) == 0
+            assert len(sess._delivered_prompt_info_handles) == 0
+
+            await _close_session_and_expect_eof(call, timeout=3.0)
+            # Zero bytes remain in store -> immediate release (no deferred timer).
+            assert sid not in server.session_servicer._deferred_blob_cleanup_handles
+
+    run_async(_run())
+
+
+def test_tr2_03_and_tr2_04_nonstreaming_time_breakdown_split_and_oversized_beam_cleanup() -> None:
+    """Oversized non-streaming TimeBreakdown splits via continuations; unsplittable beam ends all seqs."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+
+    async def _run() -> None:
+        # 1) Non-streaming oversized TimeBreakdown splits into has_more=True continuation rows
+        #    followed by a single SEQ_FINAL row (never splits tokens).
+        llm = FakeLLM(vocab_size=64)
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-tr2-03-tb",
+            health_check_interval_s=0,
+            server_impl="python",
+            limits_overrides={"max_frame_bytes": 1024},
+        )
+        try:
+            limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=1024)
+            sess = ss._SessionState(
+                server.session_servicer,
+                session_id=301,
+                frontend_label="tr2-03-tb",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            sess._non_streaming_handles.add(5)
+            many_steps = [
+                pb.output_pb2.StepTiming(
+                    iter=i + 1,
+                    forward_start_us=100000 * i + 100000,
+                    forward_end_us=100000 * i + 100020,
+                    sample_start_us=100000 * i + 100020,
+                    sample_end_us=100000 * i + 100030,
+                    token_us=100000 * i + 100030,
+                )
+                for i in range(80)
+            ]
+            row_with_tb = wire_codec.FrameRow(
+                handle=5,
+                seq=0,
+                tokens=[11, 12, 13],
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(
+                        usage=pb.output_pb2.Usage(prompt_tokens=2, completion_tokens=3),
+                        decoding=pb.output_pb2.DecodingStats(decoding_iter=3),
+                        time_breakdown=pb.output_pb2.TimeBreakdown(steps=many_steps),
+                    )
+                ),
+            )
+            sess.enqueue_rows([row_with_tb], iter_no=1)
+            tb_decoded: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                assert msg.WhichOneof("payload") == "frame"
+                assert msg.frame.ByteSize() <= 1024
+                tb_decoded.extend(wire_codec.decode_frame(msg.frame))
+            assert len(tb_decoded) >= 2
+            # Every continuation row carries 0 tokens, has_more=True, and no SEQ_FINAL.
+            for cont_r in tb_decoded[:-1]:
+                assert cont_r.tokens == []
+                assert not (cont_r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
+                assert cont_r.extra is not None
+                assert cont_r.extra.final_info.time_breakdown.has_more is True
+            # Final row keeps all 3 tokens intact and has_more=False.
+            final_r = tb_decoded[-1]
+            assert final_r.tokens == [11, 12, 13]
+            assert final_r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert final_r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert final_r.extra is not None
+            assert final_r.extra.final_info.time_breakdown.has_more is False
+            reconstructed = [
+                int(s.iter)
+                for r in tb_decoded
+                if r.extra is not None
+                for s in r.extra.final_info.time_breakdown.steps
+            ]
+            assert reconstructed == list(range(1, 81))
+        finally:
+            await server.stop(grace=0.1)
+
+        # 2) TR2-04: Beam width=2 with small max_frame_bytes -> unsplittable oversized beam rows
+        #    emit SEQ_FINAL ERROR rows with FinalInfo for BOTH seq 0 and seq 1, REQUEST_DONE on
+        #    the last row, and release output blobs referenced by dropped sibling rows.
+        llm_beam = FakeLLM(vocab_size=64, max_beam_width=2)
+
+        def _beam_handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
+            big_tokens = [10 + (i % 50) for i in range(600)]
+            big_logits = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [2, 32], [1.0] * (2 * 32))
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=list(inputs["prompt_token_ids"]),
+                        iter=1,
+                        decoding_iter=600,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=list(big_tokens),
+                                finish_reason="length",
+                                generation_logits=big_logits,
+                            ),
+                            FakeOutput(
+                                index=1,
+                                token_ids=list(big_tokens),
+                                finish_reason="length",
+                                generation_logits=big_logits,
+                            ),
+                        ],
+                    )
+                ]
+            )
+
+        llm_beam.custom_handler = _beam_handler
+        async with running_server_channel(
+            llm_beam,
+            "m-tr2-04-beam",
+            server_impl="python",
+            limits_overrides={"max_frame_bytes": 1536, "max_inline_tensor_bytes": 64},
+        ) as (server_b, ch_b):
+            stub_b = grpc_stubs.SessionServiceStub(ch_b)
+            call_b, acc_b = await _open_session(
+                stub_b,
+                deliveries=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+                max_inline_tensor_bytes=64,
+            )
+            sid_b = int(acc_b.accepted.session_id)
+            req_b = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2, 3],
+                streaming=False,
+                max_tokens=600,
+                sampling=pb.request_pb2.SamplingParams(use_beam_search=True, beam_width=2),
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+                ),
+            )
+            await _submit_requests(call_b, [req_b])
+            rows_b, rej_b = await _collect_rows_until_done(call_b, expected_handles=1, timeout=3.0)
+            assert rej_b == []
+            final_rows = [r for r in rows_b if r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL]
+            assert sorted(r.seq for r in final_rows) == [0, 1]
+            for fr in final_rows:
+                assert fr.finish == pb.common_pb2.FINISH_REASON_ERROR
+                assert fr.extra is not None
+                assert fr.extra.HasField("final_info")
+                assert fr.extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+                assert fr.extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+            done_rows = [r for r in rows_b if r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE]
+            assert len(done_rows) == 1
+            assert done_rows[0] is final_rows[-1]
+            # Output blobs from dropped oversized rows must have been released.
+            assert server_b.blob_store.session_used_bytes(sid_b) == 0
+            await _close_session_and_expect_eof(call_b, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_tr2_05_nonstreaming_gen_only_token_ranges_and_beam_additional_outputs() -> None:
+    """TR2-05: GENERATION_ONLY generation_logits & additional_generation token_range and beam slicing."""
+
+    async def _run() -> None:
+        add_specs = [
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="hidden",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION,
+                dtype=pb.common_pb2.DTYPE_F32,
+            )
+        ]
+        llm = FakeLLM(disagg_backend="nixl", vocab_size=4, max_beam_width=1)
+        case = {"mode": "gen_only_no_fgl"}
+
+        def _handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
+            mode = case["mode"]
+            prompt = list(inputs["prompt_token_ids"])
+            if mode == "gen_only_no_fgl":
+                # 3 completion tokens (token 0 from context leg), 2 rows of generation_logits
+                # and 2 rows of additional_generation -> both must be labelled [1, 3).
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=prompt,
+                            iter=1,
+                            decoding_iter=2,
+                            finished=True,
+                            outputs=[
+                                FakeOutput(
+                                    index=0,
+                                    token_ids=[1, 2, 3],
+                                    finish_reason="length",
+                                    generation_logits=make_raw_tensor_dict(
+                                        pb.common_pb2.DTYPE_F32, [2, 4], [1.0] * 8
+                                    ),
+                                    additional_generation_outputs={
+                                        "hidden": make_raw_tensor_dict(
+                                            pb.common_pb2.DTYPE_F32, [2, 2], [2.0] * 4
+                                        )
+                                    },
+                                )
+                            ],
+                        )
+                    ]
+                )
+            if mode == "gen_only_with_fgl":
+                # 3 completion tokens, 3 rows of generation_logits (first_gen_logits prepended) -> [0, 3),
+                # 2 rows of additional_generation (never prepended) -> [1, 3).
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=prompt,
+                            iter=1,
+                            decoding_iter=2,
+                            finished=True,
+                            outputs=[
+                                FakeOutput(
+                                    index=0,
+                                    token_ids=[1, 2, 3],
+                                    finish_reason="length",
+                                    generation_logits=make_raw_tensor_dict(
+                                        pb.common_pb2.DTYPE_F32, [3, 4], [1.0] * 12
+                                    ),
+                                    additional_generation_outputs={
+                                        "hidden": make_raw_tensor_dict(
+                                            pb.common_pb2.DTYPE_F32, [2, 2], [2.0] * 4
+                                        )
+                                    },
+                                )
+                            ],
+                        )
+                    ]
+                )
+            if mode == "gen_only_beam_unequal":
+                # Beam width=2 on GENERATION_ONLY: beam 0 finished at 2 tokens ([1, 2) -> 1 row),
+                # beam 1 finished at 4 tokens ([1, 4) -> 3 rows). Both outputs share full [3, 2, 2]
+                # additional_generation block from HandleAdditionalOutputs.
+                shared_add = make_raw_tensor_dict(
+                    pb.common_pb2.DTYPE_F32,
+                    [3, 2, 2],
+                    [
+                        10.0,
+                        11.0,
+                        20.0,
+                        21.0,  # step 0: beam0=[10,11], beam1=[20,21]
+                        12.0,
+                        13.0,
+                        22.0,
+                        23.0,  # step 1: beam0=[12,13], beam1=[22,23]
+                        14.0,
+                        15.0,
+                        24.0,
+                        25.0,  # step 2: beam0=[14,15], beam1=[24,25]
+                    ],
+                )
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=prompt,
+                            iter=1,
+                            decoding_iter=3,
+                            finished=True,
+                            outputs=[
+                                FakeOutput(
+                                    index=0,
+                                    token_ids=[1, 2],
+                                    finish_reason="stop",
+                                    generation_logits=make_raw_tensor_dict(
+                                        pb.common_pb2.DTYPE_F32, [1, 4], [3.0] * 4
+                                    ),
+                                    additional_generation_outputs={"hidden": shared_add},
+                                ),
+                                FakeOutput(
+                                    index=1,
+                                    token_ids=[1, 2, 3, 4],
+                                    finish_reason="length",
+                                    generation_logits=make_raw_tensor_dict(
+                                        pb.common_pb2.DTYPE_F32, [3, 4], [4.0] * 12
+                                    ),
+                                    additional_generation_outputs={"hidden": shared_add},
+                                ),
+                            ],
+                        )
+                    ]
+                )
+            # Aggregated beam with unequal lengths (beam 0: 2 tokens, beam 1: 3 tokens) and
+            # shared [3, 2, 2] additional_generation block.
+            agg_add = make_raw_tensor_dict(
+                pb.common_pb2.DTYPE_F32,
+                [3, 2, 2],
+                [
+                    1.0,
+                    2.0,
+                    101.0,
+                    102.0,
+                    3.0,
+                    4.0,
+                    103.0,
+                    104.0,
+                    5.0,
+                    6.0,
+                    105.0,
+                    106.0,
+                ],
+            )
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=prompt,
+                        iter=1,
+                        decoding_iter=3,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[1, 2],
+                                finish_reason="stop",
+                                additional_generation_outputs={"hidden": agg_add},
+                            ),
+                            FakeOutput(
+                                index=1,
+                                token_ids=[1, 2, 3],
+                                finish_reason="length",
+                                additional_generation_outputs={"hidden": agg_add},
+                            ),
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        ho = wire_codec.sign_handoff(
+            pb.disagg_pb2.KvHandoff(
+                disagg_request_id=(1 << 41) + 91,
+                ctx_instance_id="ctx-0",
+                ctx_endpoint="tcp://127.0.0.1:9500",
+                transfer_backend="nixl",
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            ),
+            key=None,
+        )
+        async with running_server_channel(
+            llm,
+            "m-tr2-05",
+            server_impl="python",
+            additional_outputs=add_specs,
+        ) as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _ = await _open_session(stub)
+
+            # Case 1: GENERATION_ONLY without first_gen_logits -> [1, 3) for both tensors.
+            case["mode"] = "gen_only_no_fgl"
+            req1 = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2, 3],
+                streaming=False,
+                max_tokens=3,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                disagg=pb.request_pb2.DisaggParams(handoff=ho),
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(
+                        generation_logits=True, additional_generation=["hidden"]
+                    )
+                ),
+            )
+            await _submit_requests(call, [req1])
+            rows1, rej1 = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rej1 == [] and rows1[0].extra is not None
+            by_kind1 = {t.kind: t for t in rows1[0].extra.final_info.tensors}
+            t_gl1 = by_kind1[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS]
+            t_ag1 = by_kind1[pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION]
+            assert (t_gl1.token_range.begin, t_gl1.token_range.end) == (1, 3)
+            assert (t_ag1.token_range.begin, t_ag1.token_range.end) == (1, 3)
+
+            # Case 2: GENERATION_ONLY with first_gen_logits -> [0, 3) for logits, [1, 3) for add_gen.
+            case["mode"] = "gen_only_with_fgl"
+            req2 = make_basic_request(
+                handle=2,
+                prompt_tokens=[1, 2, 3],
+                streaming=False,
+                max_tokens=3,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                disagg=pb.request_pb2.DisaggParams(handoff=ho),
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(
+                        generation_logits=True, additional_generation=["hidden"]
+                    )
+                ),
+            )
+            await _submit_requests(call, [req2])
+            rows2, rej2 = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rej2 == [] and rows2[0].extra is not None
+            by_kind2 = {t.kind: t for t in rows2[0].extra.final_info.tensors}
+            t_gl2 = by_kind2[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS]
+            t_ag2 = by_kind2[pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION]
+            assert (t_gl2.token_range.begin, t_gl2.token_range.end) == (0, 3)
+            assert (t_ag2.token_range.begin, t_ag2.token_range.end) == (1, 3)
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+        # Cases 3 & 4 run on a beam_width=2 engine (CAP-04 enforces beam_width == max_beam_width).
+        llm_beam2 = FakeLLM(disagg_backend="nixl", vocab_size=4, max_beam_width=2)
+        llm_beam2.custom_handler = _handler
+        async with running_server_channel(
+            llm_beam2,
+            "m-tr2-05-beam",
+            server_impl="python",
+            additional_outputs=add_specs,
+        ) as (_server_b2, ch_b2):
+            stub_b2 = grpc_stubs.SessionServiceStub(ch_b2)
+            call, _ = await _open_session(stub_b2)
+
+            # Case 3: GENERATION_ONLY unequal-length beams -> per-beam slicing + [1, len) ranges.
+            case["mode"] = "gen_only_beam_unequal"
+            req3 = make_basic_request(
+                handle=3,
+                prompt_tokens=[1, 2, 3],
+                streaming=False,
+                max_tokens=4,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                disagg=pb.request_pb2.DisaggParams(handoff=ho),
+                sampling=pb.request_pb2.SamplingParams(use_beam_search=True, beam_width=2),
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(
+                        generation_logits=True, additional_generation=["hidden"]
+                    )
+                ),
+            )
+            await _submit_requests(call, [req3])
+            rows3, rej3 = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rej3 == []
+            by_seq3 = {r.seq: r for r in rows3}
+            assert by_seq3[0].extra is not None and by_seq3[1].extra is not None
+            b0_t = {t.kind: t for t in by_seq3[0].extra.final_info.tensors}
+            b1_t = {t.kind: t for t in by_seq3[1].extra.final_info.tensors}
+            assert (
+                b0_t[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS].token_range.begin,
+                b0_t[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS].token_range.end,
+            ) == (1, 2)
+            assert (
+                b1_t[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS].token_range.begin,
+                b1_t[pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS].token_range.end,
+            ) == (1, 4)
+            b0_ag = b0_t[pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION]
+            b1_ag = b1_t[pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION]
+            assert (b0_ag.token_range.begin, b0_ag.token_range.end) == (1, 2)
+            assert list(b0_ag.ref.shape) == [1, 2]
+            assert list(struct.unpack("<2f", b0_ag.ref.inline_bytes)) == [10.0, 11.0]
+            assert (b1_ag.token_range.begin, b1_ag.token_range.end) == (1, 4)
+            assert list(b1_ag.ref.shape) == [3, 2]
+            assert list(struct.unpack("<6f", b1_ag.ref.inline_bytes)) == [
+                20.0,
+                21.0,
+                22.0,
+                23.0,
+                24.0,
+                25.0,
+            ]
+
+            # Case 4: Aggregated beam with unequal lengths -> beam 0 trimmed to [2, 2], beam 1 [3, 2].
+            case["mode"] = "agg_beam"
+            req4 = make_basic_request(
+                handle=4,
+                prompt_tokens=[1, 2, 3],
+                streaming=False,
+                max_tokens=3,
+                sampling=pb.request_pb2.SamplingParams(use_beam_search=True, beam_width=2),
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(additional_generation=["hidden"])
+                ),
+            )
+            await _submit_requests(call, [req4])
+            rows4, rej4 = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rej4 == []
+            by_seq4 = {r.seq: r for r in rows4}
+            assert by_seq4[0].extra is not None and by_seq4[1].extra is not None
+            agg_b0 = by_seq4[0].extra.final_info.tensors[0]
+            agg_b1 = by_seq4[1].extra.final_info.tensors[0]
+            assert (agg_b0.token_range.begin, agg_b0.token_range.end) == (0, 2)
+            assert list(agg_b0.ref.shape) == [2, 2]
+            assert list(struct.unpack("<4f", agg_b0.ref.inline_bytes)) == [1.0, 2.0, 3.0, 4.0]
+            assert (agg_b1.token_range.begin, agg_b1.token_range.end) == (0, 3)
+            assert list(agg_b1.ref.shape) == [3, 2]
+            assert list(struct.unpack("<6f", agg_b1.ref.inline_bytes)) == [
+                101.0,
+                102.0,
+                103.0,
+                104.0,
+                105.0,
+                106.0,
+            ]
+
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_tr2_08_rendezvous_single_flight_across_timeouts_and_late_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TR2-08: Timeout keeps one worker Future alive, avoids duplicate threads, and applies late results."""
+    import threading
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+
+    monkeypatch.setattr(ss, "_RENDEZVOUS_REFRESH_TIMEOUT_S", 0.05)
+
+    async def _run() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def _stuck_getter() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"ctx_info_endpoint": "tcp://127.0.0.1:9999"}
+
+        llm = FakeLLM(disagg_backend="nixl")
+        setattr(llm._executor, "get_disaggregated_params", _stuck_getter)
+        server = EngineGrpcServer(
+            "127.0.0.1", 0, llm, "m-tr2-08", health_check_interval_s=0, server_impl="python"
+        )
+        try:
+            servicer = server.session_servicer
+            del servicer._capabilities.disagg.rendezvous[:]
+            servicer._rendezvous_resolved = False
+            calls = 0
+
+            # First call spawns one worker thread; wrapper times out after 50ms without cancelling worker.
+            _ = servicer.current_capabilities()
+            assert servicer._rendezvous_refresh_task is not None
+            await servicer._rendezvous_refresh_task
+            assert entered.is_set()
+            assert calls == 1
+            assert servicer._rendezvous_worker_future is not None
+            assert not servicer._rendezvous_worker_future.done()
+
+            # Repeated SessionOpen / GetInfo calls while worker is still parked spawn ZERO new threads.
+            for _ in range(10):
+                _ = servicer.current_capabilities()
+            assert calls == 1
+
+            # Late completion applies rendezvous tickets and marks resolved.
+            worker_fut = servicer._rendezvous_worker_future
+            release.set()
+            await asyncio.wait_for(worker_fut, timeout=3.0)
+            await asyncio.sleep(0)
+            assert servicer._rendezvous_resolved is True
+            assert servicer._rendezvous_worker_future is None
+            caps = servicer.current_capabilities()
+            assert len(caps.disagg.rendezvous) >= 1
+            assert calls == 1
+        finally:
+            release.set()
+            await server.stop(grace=0.1)
+
+    run_async(_run())
+
+
+def test_re_01_whisper_processor_max_tokens_cap_reflected_in_prompt_info() -> None:
+    """RE-01: In-place sampling_params.max_tokens cap is reported on completion, cancel, and engine death."""
+
+    async def _run() -> None:
+        llm = FakeLLM(max_seq_len=1500, modalities=("audio",))
+        mode = {"kind": "complete"}
+        entered_cancel = asyncio.Event()
+        gate_cancel = asyncio.Event()
+        entered_dead = asyncio.Event()
+        gate_dead = asyncio.Event()
+
+        def _handler(
+            inputs: dict[str, object],
+            *,
+            sampling_params: object = None,
+            **_kw: object,
+        ) -> FakeRequestHandle:
+            # Simulate WhisperInputProcessor capping sampling_params.max_tokens in place to 444.
+            assert sampling_params is not None
+            setattr(sampling_params, "max_tokens", 444)
+            prompt = list(inputs.get("prompt_token_ids") or [1, 2, 3, 4])
+            kind = mode["kind"]
+            if kind == "complete":
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=prompt,
+                            iter=1,
+                            decoding_iter=2,
+                            finished=True,
+                            outputs=[FakeOutput(index=0, token_ids=[10, 11], finish_reason="stop")],
+                        )
+                    ]
+                )
+            if kind == "cancel":
+                entered_cancel.set()
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=prompt,
+                            iter=1,
+                            finished=True,
+                            outputs=[FakeOutput(index=0, token_ids=[10], finish_reason="stop")],
+                        )
+                    ],
+                    gate=gate_cancel,
+                )
+            entered_dead.set()
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=prompt,
+                        iter=1,
+                        finished=True,
+                        outputs=[FakeOutput(index=0, token_ids=[10], finish_reason="stop")],
+                    )
+                ],
+                gate=gate_dead,
+            )
+
+        llm.custom_handler = _handler
+        audio_mm = pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            media=[
+                pb.request_pb2.MediaItem(
+                    modality=pb.common_pb2.MODALITY_AUDIO,
+                    data=b"RIFF-fake-audio",
+                )
+            ],
+        )
+
+        # 1) Normal completion (omitted max_tokens -> cap 444, clamped=False; requested 1000 -> cap 444, clamped=True)
+        #    and cancel before first token -> synthesized FIRST_ROW carries cap 444.
+        async with running_server_channel(llm, "m-re01-whisper", server_impl="python") as (
+            _server,
+            ch,
+        ):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _ = await _open_session(stub)
+
+            mode["kind"] = "complete"
+            req_omit = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2, 3, 4],
+                max_tokens=None,
+                mm=audio_mm,
+            )
+            req_req = make_basic_request(
+                handle=2,
+                prompt_tokens=[1, 2, 3, 4],
+                max_tokens=1000,
+                mm=audio_mm,
+            )
+            await _submit_requests(call, [req_omit, req_req])
+            rows12, rej12 = await _collect_rows_until_done(call, expected_handles=2, timeout=3.0)
+            assert rej12 == []
+            by_h = {r.handle: r for r in rows12}
+            assert by_h[1].extra is not None
+            assert by_h[1].extra.prompt_info.max_tokens == 444
+            assert by_h[1].extra.prompt_info.max_tokens_clamped is False
+            assert by_h[2].extra is not None
+            assert by_h[2].extra.prompt_info.max_tokens == 444
+            assert by_h[2].extra.prompt_info.max_tokens_clamped is True
+
+            # Cancel before first token -> synthesized FIRST_ROW reports cap 444 & clamped=True.
+            mode["kind"] = "cancel"
+            req_cancel = make_basic_request(
+                handle=3,
+                prompt_tokens=[1, 2, 3, 4],
+                max_tokens=1000,
+                mm=audio_mm,
+            )
+            await _submit_requests(call, [req_cancel])
+            await asyncio.wait_for(entered_cancel.wait(), timeout=3.0)
+            await call.write(
+                pb.session_pb2.ClientMessage(
+                    cancel_batch=pb.session_pb2.CancelBatch(
+                        cancels=[
+                            pb.session_pb2.CancelItem(
+                                handle=3, reason=pb.common_pb2.CANCEL_REASON_DEADLINE
+                            )
+                        ]
+                    )
+                )
+            )
+            rows3, _ = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            r3 = [r for r in rows3 if r.handle == 3][0]
+            assert r3.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+            assert r3.extra is not None and r3.extra.HasField("prompt_info")
+            assert r3.extra.prompt_info.max_tokens == 444
+            assert r3.extra.prompt_info.max_tokens_clamped is True
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+        # 2) Engine death before first token -> synthesized ENGINE_DEAD FIRST_ROW reports cap 444.
+        async with running_server_channel(llm, "m-re01-dead", server_impl="python") as (
+            server_d,
+            ch_d,
+        ):
+            stub_d = grpc_stubs.SessionServiceStub(ch_d)
+            call_d, _ = await _open_session(stub_d)
+            mode["kind"] = "dead"
+            req_dead = make_basic_request(
+                handle=4,
+                prompt_tokens=[1, 2, 3, 4],
+                max_tokens=1000,
+                mm=audio_mm,
+            )
+            await _submit_requests(call_d, [req_dead])
+            await asyncio.wait_for(entered_dead.wait(), timeout=3.0)
+            server_d.session_servicer.mark_engine_dead("simulated whisper crash")
+            rows_d, _ = await _collect_rows_until_done(call_d, expected_handles=1, timeout=3.0)
+            r4 = [r for r in rows_d if r.handle == 4][0]
+            assert r4.finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert r4.extra is not None and r4.extra.HasField("prompt_info")
+            assert r4.extra.prompt_info.max_tokens == 444
+            assert r4.extra.prompt_info.max_tokens_clamped is True
+            gate_dead.set()
+
+    run_async(_run())

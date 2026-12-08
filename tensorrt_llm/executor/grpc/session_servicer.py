@@ -59,6 +59,7 @@ from ._output_builder import (
 )
 from .blob_store import BlobQuotaExceededError, BlobStore, TensorDeliveryError
 from .capabilities import (
+    UnservableGenerationDefault,
     _build_rendezvous_tickets,
     _normalize_optional_dir,
     _resolve_lora_path,
@@ -66,6 +67,7 @@ from .capabilities import (
     _validate_media_io_kwargs,
     build_session_limits,
     filter_capabilities_for_minor,
+    get_unservable_generation_defaults,
     validate_request,
 )
 from .request_mapper import MappedRequest, RequestMapper, _release_shared_handle_if_needed
@@ -103,8 +105,10 @@ _COMPAT_OMITTABLE_GENERATE_ARGS: frozenset[str] = frozenset({"arrival_time"})
 
 _FRAME_HEADER_OVERHEAD_BYTES = 64
 
-# Rendezvous discovery timeout when refreshing off-loop via asyncio.to_thread.
+# Rendezvous discovery timeout and retry backoff when refreshing off-loop.
 _RENDEZVOUS_REFRESH_TIMEOUT_S = 2.0
+_RENDEZVOUS_RETRY_BASE_BACKOFF_S = 1.0
+_RENDEZVOUS_RETRY_MAX_BACKOFF_S = 30.0
 
 # Bounded grace window for retaining output blobs/SHM after a clean client half-close.
 _MAX_CLEAN_HALF_CLOSE_BLOB_GRACE_S = 30.0
@@ -118,10 +122,36 @@ _KV_TRANSFER_FAILED_RE = re.compile(
     r"(?:error\s+in\s+kv\s+cache\s+transfer|disagg\s+kv\s+cache\s+transfer\s+error|kv\s+cache\s+transfer\s+failed)",
     re.IGNORECASE,
 )
-_CONTEXT_TOO_LONG_RE = re.compile(
-    r"(?:max_seq_len|max_num_tokens|maximum\s+sequence\s+length|exceeds?\s+(?:the\s+)?(?:max|maximum)\s+(?:input|prompt|context|encoder|sequence)\s+(?:length|tokens)|prompt\s+(?:length|tokens)\s+.*\bexceed|encoder\s+input\s+.*\bexceed)",
-    re.IGNORECASE,
+# Explicit allowlist of engine per-request context/encoder length error patterns.
+# Keep narrow so unrelated assertions mentioning max_num_tokens / max_seq_len (e.g. batch-wide
+# forward assertions in decoder/inputs.py) still map to ERROR_CODE_INTERNAL.
+_ENGINE_CONTEXT_TOO_LONG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # tensorrt_llm/llmapi/llm.py (_check_arguments when chunked prefill is disabled)
+    re.compile(r"The prompt length \([^)]+\) should not exceed max_num_tokens \([^)]+\)"),
+    # tensorrt_llm/_torch/pyexecutor/py_executor.py (encoder token budget exceeded)
+    re.compile(r"The number of encoder tokens \(\d+\) exceeds the limit value \(\d+\)"),
+    # tensorrt_llm/_torch/pyexecutor/llm_request.py (initialize_multimodal_encoder_request)
+    re.compile(r"Multimodal item requires \d+ encoder tokens, exceeding"),
+    # tensorrt_llm/_torch/pyexecutor/llm_request.py (format_multimodal_encoder_output_budget_error)
+    re.compile(
+        r"Multimodal request(?: \d+)? needs \d+ bytes of resident encoder output "
+        r"but the encoder output budget is only \d+ bytes"
+    ),
+    # tensorrt_llm/_torch/pyexecutor/scheduled_encoder_executor.py (_check_admissible)
+    re.compile(r"The request runs \d+ sequences of \d+ tokens in one forward, which exceeds"),
 )
+
+
+def _is_engine_context_too_long_message(message: str) -> bool:
+    """Return True only for canonical per-request context/encoder length errors."""
+    try:
+        from tensorrt_llm.executor.utils import is_context_length_exceeded_message
+
+        if is_context_length_exceeded_message(message):
+            return True
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return any(pat.search(message) is not None for pat in _ENGINE_CONTEXT_TOO_LONG_PATTERNS)
 
 
 def _extract_input_blob_ids(req: ProtoMessage) -> list[int]:
@@ -233,7 +263,11 @@ def _resolve_engine_request_id(
     output: object | None,
     req_state: _InflightRequest,
 ) -> int:
-    """Resolve ``PromptInfo.engine_request_id`` from real engine identifiers (0 when unknown)."""
+    """Resolve ``PromptInfo.engine_request_id`` from real engine identifiers (0 when unknown).
+
+    Never falls back to ``result.request_id``, which on ``GenerationResult`` is the
+    proxy-assigned client id rather than the engine's internal request id.
+    """
     if output is not None:
         out_disagg = getattr(output, "disaggregated_params", None)
         if out_disagg is not None:
@@ -253,12 +287,13 @@ def _resolve_engine_request_id(
         if did is not None and did > 0:
             return int(did)
 
-    if result is not None:
-        raw_rid = getattr(result, "request_id", None)
-        if isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid > 0:
-            client_rid = getattr(result, "client_id", None)
-            if client_rid is None or raw_rid != client_rid:
-                return int(raw_rid)
+    for obj in (output, result):
+        if obj is None:
+            continue
+        for attr in ("engine_request_id", "_engine_request_id"):
+            raw_eid = getattr(obj, attr, None)
+            if isinstance(raw_eid, int) and not isinstance(raw_eid, bool) and raw_eid > 0:
+                return int(raw_eid)
 
     if req_state.engine_request_id > 0:
         return int(req_state.engine_request_id)
@@ -270,10 +305,12 @@ def _recompute_effective_max_tokens_for_prompt(
     prompt_len: int,
     *,
     max_seq_len_counts_whole_sequence: bool = False,
+    processor_max_tokens_cap: int | None = None,
 ) -> tuple[int, bool]:
-    """Recompute ``(effective_max_tokens, max_tokens_clamped)`` after MEDIA prompt expansion."""
+    """Recompute ``(effective_max_tokens, max_tokens_clamped)`` after MEDIA expansion/processor cap."""
     eff_max = int(mapped.effective_max_tokens)
     clamped = bool(mapped.max_tokens_clamped)
+    req_max = getattr(mapped, "requested_max_tokens", None)
     if getattr(mapped, "recompute_effective_max_tokens", False) and prompt_len != len(
         mapped.prompt_tokens
     ):
@@ -281,7 +318,6 @@ def _recompute_effective_max_tokens_for_prompt(
         cp_size = int(getattr(mapped, "cp_size_for_max_seq_len", 1) or 1)
         eff_cp = 1 if max_seq_len_counts_whole_sequence else max(1, cp_size)
         max_seq_len = int(getattr(mapped, "max_seq_len", 0) or 0)
-        req_max = getattr(mapped, "requested_max_tokens", None)
         if callable(derive_fn):
             try:
                 derived = derive_fn(
@@ -315,6 +351,16 @@ def _recompute_effective_max_tokens_for_prompt(
             clamped = clamped or new_clamped or (req_max is not None and eff_max < int(req_max))
         elif new_eff == eff_max:
             clamped = clamped or new_clamped
+    if (
+        processor_max_tokens_cap is not None
+        and not isinstance(processor_max_tokens_cap, bool)
+        and processor_max_tokens_cap >= 0
+    ):
+        cap_i = int(processor_max_tokens_cap)
+        if cap_i < eff_max:
+            eff_max = cap_i
+        if req_max is not None and eff_max < int(req_max):
+            clamped = True
     return eff_max, clamped
 
 
@@ -339,7 +385,7 @@ def _classify_post_acceptance_error(
                 pb.common_pb2.RETRY_SCOPE_FROM_PREFILL,
                 msg,
             )
-    if _CONTEXT_TOO_LONG_RE.search(msg):
+    if _is_engine_context_too_long_message(msg):
         scope = (
             pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
             if phase == pb.common_pb2.PHASE_GENERATION_ONLY
@@ -648,6 +694,26 @@ class _InflightRequest:
     last_cached_tokens: int = 0
     last_decoding_iter: int = 0
     last_avg_decoded_tokens_per_iter: float = 0.0
+    processor_max_tokens_cap: int | None = None
+
+
+@dataclasses.dataclass(slots=True)
+class _HandleTerminalContext:
+    """Compact per-handle terminal snapshot retained while rows remain queued in outbox."""
+
+    phase: int
+    expected_seqs: int
+    engine_request_id: int
+    effective_max_tokens: int
+    max_tokens_clamped: bool
+    prompt_tokens: int
+    completion_counts: dict[int, int]
+    cached_tokens: int
+    decoding_iter: int
+    avg_decoded_tokens_per_iter: float
+    first_row_sent: set[int]
+    prompt_info_sent: bool
+    finished_seqs: set[int]
 
 
 def _split_time_breakdown_pieces(
@@ -1036,11 +1102,259 @@ def _extract_first_row_from_batch(
     return None
 
 
+def _split_time_breakdown_from_row(
+    row: wire_codec.FrameRow,
+    *,
+    max_bytes: int,
+    blob_store: BlobStore,
+    session_id: int,
+    preferred_deliveries: tuple[int, ...],
+) -> tuple[list[wire_codec.FrameRow], wire_codec.FrameRow] | None:
+    """Split an oversized ``FinalInfo.time_breakdown`` off ``row`` into continuation rows.
+
+    Follows ``output.proto:359-366``: earlier pieces carry ``has_more=True`` on non-SEQ_FINAL
+    rows (with ``steps_offset`` / ``ctx_chunks_offset``) and the last piece stays on ``row``
+    with ``has_more=False`` (or is spilled to SHM / Blob when negotiated).
+    """
+    if row.extra is None:
+        return None
+    if isinstance(row.extra, (bytes, bytearray, memoryview)):
+        orig_extra = pb.output_pb2.RowExtra()
+        try:
+            orig_extra.ParseFromString(bytes(row.extra))
+        except (DecodeError, TypeError, ValueError):
+            return None
+    else:
+        orig_extra = pb.output_pb2.RowExtra()
+        orig_extra.CopyFrom(row.extra)
+    if not orig_extra.HasField("final_info") or not orig_extra.final_info.HasField(
+        "time_breakdown"
+    ):
+        return None
+    tb = orig_extra.final_info.time_breakdown
+    if tb.WhichOneof("payload_ref") is not None:
+        return None
+    total_entries = len(tb.steps) + len(tb.ctx_chunks)
+    if total_entries == 0:
+        return None
+
+    # Compute the row size without time_breakdown so we know how much room remains for the final piece.
+    tb_copy = pb.output_pb2.TimeBreakdown()
+    tb_copy.CopyFrom(tb)
+    orig_extra.final_info.ClearField("time_breakdown")
+    base_row_bytes = (
+        _FRAME_HEADER_OVERHEAD_BYTES
+        + 64
+        + 4 * len(row.tokens)
+        + (4 * len(row.lp_sampled) if row.lp_sampled is not None else 0)
+        + (4 * len(row.lp_rank) if row.lp_rank is not None else 0)
+        + (
+            4 * (len(row.lp_topk) + 1) + sum(8 * len(c) for c in row.lp_topk)
+            if row.lp_topk is not None
+            else 0
+        )
+        + orig_extra.ByteSize()
+    )
+    if tb_copy.ByteSize() <= 16:
+        return None
+
+    # First try out-of-band spill if negotiated and it genuinely shrinks the row.
+    raw = tb_copy.SerializeToString()
+    for delivery in preferred_deliveries:
+        if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
+            try:
+                shm_loc = blob_store.put_shm_bytes(
+                    session_id,
+                    raw,
+                    handle=row.handle,
+                    quota_error_label="TimeBreakdown SHM",
+                )
+            except (BlobQuotaExceededError, TensorDeliveryError, OSError):
+                continue
+            spilled_tb = pb.output_pb2.TimeBreakdown(shm=shm_loc)
+            if spilled_tb.ByteSize() < tb_copy.ByteSize():
+                orig_extra.final_info.time_breakdown.CopyFrom(spilled_tb)
+                new_tail = dataclasses.replace(row, extra=orig_extra)
+                return [], new_tail
+            blob_store.release_shm_names(session_id, [str(shm_loc.name)])
+        elif delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+            try:
+                blob_loc = blob_store.put_blob(session_id, raw, handle=row.handle)
+            except (BlobQuotaExceededError, TensorDeliveryError):
+                continue
+            spilled_tb = pb.output_pb2.TimeBreakdown(blob=blob_loc)
+            if spilled_tb.ByteSize() < tb_copy.ByteSize():
+                orig_extra.final_info.time_breakdown.CopyFrom(spilled_tb)
+                new_tail = dataclasses.replace(row, extra=orig_extra)
+                return [], new_tail
+            blob_store.release_blob_ids(session_id, [int(blob_loc.blob_id)])
+
+    # Continuation splitting: keep each continuation piece comfortably below max_bytes and move
+    # entries ahead of the final row so the final row carries at most what fits in its remaining budget.
+    cont_budget = max(128, int(max_bytes * 0.75) - _FRAME_HEADER_OVERHEAD_BYTES - 96)
+    final_budget = max(0, max_bytes - base_row_bytes - 48)
+    base_steps_offset = int(tb_copy.steps_offset)
+    base_chunks_offset = int(tb_copy.ctx_chunks_offset)
+    all_steps = list(tb_copy.steps)
+    all_chunks = list(tb_copy.ctx_chunks)
+    has_cgf = tb_copy.HasField("ctx_gpu_forward_ms")
+    has_cgs = tb_copy.HasField("ctx_gpu_sample_ms")
+
+    # Decide how many entries remain on the final piece (0 if base row alone leaves no room).
+    tail_steps: list[ProtoMessage] = []
+    tail_chunks: list[ProtoMessage] = []
+    if final_budget > 0:
+        acc_final = 16
+        for ch in reversed(all_chunks):
+            sz = ch.ByteSize() + 4
+            if acc_final + sz > final_budget:
+                break
+            tail_chunks.append(ch)
+            acc_final += sz
+        tail_chunks.reverse()
+        if len(tail_chunks) == len(all_chunks):
+            for st in reversed(all_steps):
+                sz = st.ByteSize() + 4
+                if acc_final + sz > final_budget:
+                    break
+                tail_steps.append(st)
+                acc_final += sz
+            tail_steps.reverse()
+
+    prefix_steps = all_steps[: len(all_steps) - len(tail_steps)]
+    prefix_chunks = all_chunks[: len(all_chunks) - len(tail_chunks)]
+    if not prefix_steps and not prefix_chunks:
+        # Force at least half the entries into a prefix continuation piece if > 1 entry exists,
+        # or move the single entry into a prefix piece so the final row shrinks.
+        if all_steps:
+            move_n = max(1, len(all_steps) // 2)
+            prefix_steps = all_steps[:move_n]
+            tail_steps = all_steps[move_n:]
+            prefix_chunks = []
+            tail_chunks = all_chunks
+        else:
+            move_n = max(1, len(all_chunks) // 2)
+            prefix_chunks = all_chunks[:move_n]
+            tail_chunks = all_chunks[move_n:]
+
+    cont_rows: list[wire_codec.FrameRow] = []
+    s_idx = 0
+    c_idx = 0
+    while s_idx < len(prefix_steps) or c_idx < len(prefix_chunks):
+        piece = pb.output_pb2.TimeBreakdown(
+            steps_offset=base_steps_offset + s_idx,
+            ctx_chunks_offset=base_chunks_offset + c_idx,
+            has_more=True,
+        )
+        added = 0
+        while s_idx < len(prefix_steps):
+            st = prefix_steps[s_idx]
+            if added > 0 and piece.ByteSize() + st.ByteSize() + 4 > cont_budget:
+                break
+            piece.steps.append(st)
+            s_idx += 1
+            added += 1
+        while c_idx < len(prefix_chunks):
+            ch = prefix_chunks[c_idx]
+            if added > 0 and piece.ByteSize() + ch.ByteSize() + 4 > cont_budget:
+                break
+            piece.ctx_chunks.append(ch)
+            c_idx += 1
+            added += 1
+        cont_rows.append(
+            wire_codec.FrameRow(
+                handle=row.handle,
+                seq=row.seq,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(time_breakdown=piece)
+                ),
+            )
+        )
+
+    final_tb = pb.output_pb2.TimeBreakdown(
+        steps=tail_steps,
+        ctx_chunks=tail_chunks,
+        steps_offset=base_steps_offset + len(prefix_steps),
+        ctx_chunks_offset=base_chunks_offset + len(prefix_chunks),
+        has_more=False,
+    )
+    if has_cgf:
+        final_tb.ctx_gpu_forward_ms = tb_copy.ctx_gpu_forward_ms
+    if has_cgs:
+        final_tb.ctx_gpu_sample_ms = tb_copy.ctx_gpu_sample_ms
+    orig_extra.final_info.time_breakdown.CopyFrom(final_tb)
+    tail_flags = row.row_flags
+    if cont_rows and (tail_flags & wire_codec.ROW_FLAG_FIRST_ROW):
+        cont_rows[0] = dataclasses.replace(
+            cont_rows[0],
+            row_flags=cont_rows[0].row_flags | wire_codec.ROW_FLAG_FIRST_ROW,
+        )
+        tail_flags &= ~wire_codec.ROW_FLAG_FIRST_ROW
+    tail_row = dataclasses.replace(row, row_flags=tail_flags, extra=orig_extra)
+    return cont_rows, tail_row
+
+
+def _extract_row_output_allocs(
+    row: wire_codec.FrameRow,
+) -> tuple[list[int], list[str], list[tuple[bytes, bytes, int, int]]]:
+    """Extract all output blob IDs, SHM names, and CUDA IPC keys referenced by ``row.extra``."""
+    blob_ids: list[int] = []
+    shm_names: list[str] = []
+    ipc_keys: list[tuple[bytes, bytes, int, int]] = []
+    if row.extra is None:
+        return blob_ids, shm_names, ipc_keys
+    if isinstance(row.extra, (bytes, bytearray, memoryview)):
+        extra_msg = pb.output_pb2.RowExtra()
+        try:
+            extra_msg.ParseFromString(bytes(row.extra))
+        except (DecodeError, TypeError, ValueError):
+            return blob_ids, shm_names, ipc_keys
+    else:
+        extra_msg = row.extra
+
+    def _collect_tensor(out_t: ProtoMessage) -> None:
+        bid = _extract_blob_id_from_output_tensor(out_t)
+        if bid is not None:
+            blob_ids.append(bid)
+        shm_name = _extract_shm_name_from_output_tensor(out_t)
+        if shm_name is not None:
+            shm_names.append(shm_name)
+        ipc_key = _extract_cuda_ipc_key_from_output_tensor(out_t)
+        if ipc_key is not None:
+            ipc_keys.append(ipc_key)
+
+    def _collect_payload_ref(msg: ProtoMessage) -> None:
+        bid = _extract_blob_id_from_payload_ref(msg)
+        if bid is not None:
+            blob_ids.append(bid)
+        shm_name = _extract_shm_name_from_payload_ref(msg)
+        if shm_name is not None:
+            shm_names.append(shm_name)
+
+    for out_t in extra_msg.tensors:
+        _collect_tensor(out_t)
+    if extra_msg.HasField("prompt_info"):
+        for out_t in extra_msg.prompt_info.tensors:
+            _collect_tensor(out_t)
+        if extra_msg.prompt_info.HasField("prompt_logprobs"):
+            _collect_payload_ref(extra_msg.prompt_info.prompt_logprobs)
+    if extra_msg.HasField("final_info"):
+        for out_t in extra_msg.final_info.tensors:
+            _collect_tensor(out_t)
+        if extra_msg.final_info.HasField("time_breakdown"):
+            _collect_payload_ref(extra_msg.final_info.time_breakdown)
+    return blob_ids, shm_names, ipc_keys
+
+
 def _make_oversized_row_error_row(
     row: wire_codec.FrameRow,
     *,
     actual_bytes: int,
     max_frame_bytes: int,
+    retry_scope: int = pb.common_pb2.RETRY_SCOPE_NONE,
 ) -> wire_codec.FrameRow:
     """Replace an unsplittable oversized row with a bounded terminal ERROR row."""
     err_msg = f"frame row exceeds max_frame_bytes ({actual_bytes} > {max_frame_bytes})"
@@ -1052,7 +1366,7 @@ def _make_oversized_row_error_row(
     extra = pb.output_pb2.RowExtra(
         error=pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INTERNAL,
-            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+            retry_scope=retry_scope,
             message=err_msg,
         )
     )
@@ -1064,6 +1378,152 @@ def _make_oversized_row_error_row(
         row_flags=flags,
         extra=extra,
     )
+
+
+def _tensor_shape_dims(tensor: object) -> list[int] | None:
+    """Return integer shape dimensions for a tensor or raw-tensor dict, else None."""
+    if isinstance(tensor, dict) and "shape" in tensor:
+        shape = tensor["shape"]
+        if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
+            return [int(d) for d in shape]
+        return None
+    shape_attr = getattr(tensor, "shape", None)
+    if shape_attr is not None:
+        return [int(d) for d in shape_attr]
+    return None
+
+
+def _slice_tensor_axis0(tensor: object, limit: int) -> object:
+    """Return ``tensor[:limit]`` along axis 0 for tensors or raw-tensor dicts."""
+    if limit < 0:
+        return tensor
+    dims = _tensor_shape_dims(tensor)
+    if dims is None or len(dims) < 2 or dims[0] <= limit:
+        return tensor
+    if isinstance(tensor, dict) and "raw_bytes" in tensor:
+        rows = dims[0]
+        raw = bytes(tensor["raw_bytes"])
+        if rows > 0 and len(raw) % rows == 0:
+            row_bytes = len(raw) // rows
+            return {
+                "dtype": int(tensor["dtype"]),
+                "shape": [limit, *dims[1:]],
+                "raw_bytes": raw[: limit * row_bytes],
+            }
+        return tensor
+    dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor)
+    if len(shape) >= 2 and shape[0] > limit and len(raw) % shape[0] == 0:
+        row_bytes = len(raw) // shape[0]
+        return {
+            "dtype": dt,
+            "shape": [limit, *shape[1:]],
+            "raw_bytes": raw[: limit * row_bytes],
+        }
+    return tensor
+
+
+def _slice_additional_gen_for_beam(
+    tensor: object,
+    *,
+    seq_idx: int,
+    beam_width: int,
+    max_rows: int | None,
+) -> object:
+    """Slice beam axis (axis 1) for a beam request's additional generation output and trim axis 0.
+
+    ``HandleAdditionalOutputs`` packs per-token additional generation outputs with shape
+    ``[steps, beam_width, ...]`` and ``GenerationResult`` attaches that full block to every
+    beam's ``CompletionOutput``. For beam requests, select ``[:, seq_idx, ...]`` when axis 1
+    matches ``beam_width`` (leaving 2D ``[steps, hidden]`` tensors untouched), and trim axis 0
+    to ``max_rows`` so early-finished beams do not ship rows beyond their ``token_range``.
+    """
+    if tensor is None:
+        return None
+    dims = _tensor_shape_dims(tensor)
+    if dims is None:
+        return tensor
+    result = tensor
+    if beam_width > 1 and len(dims) >= 3 and dims[1] == beam_width and 0 <= seq_idx < beam_width:
+        steps = dims[0]
+        if isinstance(result, dict) and "raw_bytes" in result:
+            raw = bytes(result["raw_bytes"])
+            total_slots = steps * beam_width
+            if total_slots > 0 and len(raw) % total_slots == 0:
+                slot_bytes = len(raw) // total_slots
+                beam_stride = beam_width * slot_bytes
+                parts = [
+                    raw[
+                        step * beam_stride + seq_idx * slot_bytes : step * beam_stride
+                        + (seq_idx + 1) * slot_bytes
+                    ]
+                    for step in range(steps)
+                ]
+                result = {
+                    "dtype": int(result["dtype"]),
+                    "shape": [steps, *dims[2:]],
+                    "raw_bytes": b"".join(parts),
+                }
+        else:
+            dt, shape, raw = wire_codec.tensor_to_raw_bytes(result)
+            total_slots = shape[0] * beam_width
+            if (
+                len(shape) >= 3
+                and shape[1] == beam_width
+                and total_slots > 0
+                and len(raw) % total_slots == 0
+            ):
+                slot_bytes = len(raw) // total_slots
+                beam_stride = beam_width * slot_bytes
+                parts = [
+                    raw[
+                        step * beam_stride + seq_idx * slot_bytes : step * beam_stride
+                        + (seq_idx + 1) * slot_bytes
+                    ]
+                    for step in range(shape[0])
+                ]
+                result = {
+                    "dtype": dt,
+                    "shape": [shape[0], *shape[2:]],
+                    "raw_bytes": b"".join(parts),
+                }
+    if max_rows is not None and max_rows >= 0:
+        result = _slice_tensor_axis0(result, max_rows)
+    return result
+
+
+def _resolve_non_streaming_gen_token_range(
+    *,
+    phase: int,
+    is_beam: bool,
+    comp_tokens: int,
+    tensor_rows: int | None,
+    is_additional_generation: bool = False,
+) -> tuple[int, int]:
+    """Compute ``(token_begin, token_end)`` for non-streaming generation tensors (TR2-05).
+
+    On ``PHASE_GENERATION_ONLY``, token 0 is produced by the context leg:
+      - ``PyExecutor`` prepends ``first_gen_logits`` only when ``beam_width == 1`` and the
+        handoff carried ``first_gen_logits`` (giving ``rows == comp_tokens`` -> ``[0, comp_tokens)``);
+        otherwise ``rows == comp_tokens - 1`` -> ``[1, comp_tokens)``.
+      - For ``beam_width > 1`` on ``PHASE_GENERATION_ONLY``, ``PyExecutor`` never prepends
+        first-token logits or additional outputs, so token_range starts at 1 (``[1, comp_tokens)``).
+      - ``PyExecutor`` never prepends ``additional_generation_outputs`` from prefill, while a
+        generation-first leg sampling its own first token yields ``rows == comp_tokens``.
+    """
+    if phase != pb.common_pb2.PHASE_GENERATION_ONLY:
+        return 0, comp_tokens
+    if comp_tokens <= 0:
+        return 0, 0
+    if is_beam:
+        return 1, max(1, comp_tokens)
+    if tensor_rows is not None:
+        if tensor_rows == comp_tokens:
+            return 0, comp_tokens
+        if tensor_rows == comp_tokens - 1:
+            return 1, comp_tokens
+    if is_additional_generation and comp_tokens > 1:
+        return 1, comp_tokens
+    return 0, comp_tokens
 
 
 def _concat_non_streaming_tensor_chunks(chunks: Sequence[object]) -> object:
@@ -1906,6 +2366,17 @@ class _SessionState:
         self.outbox_event = asyncio.Event()
 
         self.inflight: dict[int, _InflightRequest] = {}
+        # Non-streaming handles currently alive until their REQUEST_DONE row is committed/dropped
+        # (TR2-03: protocol v1.1 forbids splitting non-streaming rows across multiple token rows).
+        self._non_streaming_handles: set[int] = set()
+        # Compact terminal context for handles that still have rows in the outbox (TR2-04: allows
+        # per-sequence ERROR SEQ_FINAL synthesis even after _run_request has left sess.inflight).
+        self._handle_terminal_ctx: dict[int, _HandleTerminalContext] = {}
+        # Committed wire-delivery state per handle (updated only when a Frame is actually committed
+        # by pop_next_server_message* so dropped outbox rows never count as delivered).
+        self._delivered_first_row_seqs: dict[int, set[int]] = {}
+        self._delivered_finished_seqs: dict[int, set[int]] = {}
+        self._delivered_prompt_info_handles: set[int] = set()
         # Handles terminated by the frame serializer (e.g. unsplittable oversized row);
         # any subsequent queued rows for these handles are dropped so REQUEST_DONE is never duplicated.
         self._aborted_oversized_handles: set[int] = set()
@@ -1926,10 +2397,9 @@ class _SessionState:
         self.slow_consumer_event = asyncio.Event()
         self.watchdog_closed = False
         self._stall_since: float | None = None
-        self.input_blob_ids: set[int] = set()
-        self.output_blob_ids: set[int] = set()
-        self.output_shm_names: set[str] = set()
-        self.output_cuda_ipc_count: int = 0
+        # Sticky flag set whenever an out-of-band output (blob / SHM / CUDA IPC) is committed
+        # on this session; replaces unbounded per-session id sets (TR2-01).
+        self.produced_out_of_band_outputs: bool = False
 
     @property
     def _contiguous_used_max(self) -> int:
@@ -2111,6 +2581,105 @@ class _SessionState:
             _OutboxItem(kind="rows", payload=rows, iter_no=iter_no, approx_bytes=approx),
             bypass_backpressure=bypass_backpressure,
         )
+
+    def _record_handle_terminal_context(
+        self,
+        req_state: _InflightRequest,
+        *,
+        expected_seqs: int,
+        prompt_tokens: int,
+        completion_counts: Mapping[int, int],
+        cached_tokens: int,
+        decoding_iter: int,
+        avg_decoded_tokens_per_iter: float,
+        engine_request_id: int,
+        effective_max_tokens: int,
+        max_tokens_clamped: bool,
+    ) -> None:
+        """Record/update compact per-handle terminal metadata for outbox oversized-row recovery."""
+        handle = req_state.handle
+        delivered_first = set(self._delivered_first_row_seqs.get(handle, ()))
+        delivered_finished = set(self._delivered_finished_seqs.get(handle, ()))
+        self._handle_terminal_ctx[handle] = _HandleTerminalContext(
+            phase=int(req_state.mapped.phase),
+            expected_seqs=max(1, int(expected_seqs)),
+            engine_request_id=int(engine_request_id),
+            effective_max_tokens=int(effective_max_tokens),
+            max_tokens_clamped=bool(max_tokens_clamped),
+            prompt_tokens=int(prompt_tokens),
+            completion_counts=dict(completion_counts),
+            cached_tokens=int(cached_tokens),
+            decoding_iter=int(decoding_iter),
+            avg_decoded_tokens_per_iter=float(avg_decoded_tokens_per_iter),
+            first_row_sent=delivered_first,
+            prompt_info_sent=(handle in self._delivered_prompt_info_handles),
+            finished_seqs=delivered_finished,
+        )
+
+    def _prune_handle_delivery_state(self, handle: int) -> None:
+        """Clear per-handle serializer tracking once REQUEST_DONE is committed or handle dropped."""
+        self._non_streaming_handles.discard(handle)
+        self._handle_terminal_ctx.pop(handle, None)
+        self._delivered_first_row_seqs.pop(handle, None)
+        self._delivered_finished_seqs.pop(handle, None)
+        self._delivered_prompt_info_handles.discard(handle)
+
+    def _commit_emitted_rows(self, rows: Sequence[wire_codec.FrameRow]) -> None:
+        """Advance committed per-handle delivery state after a Frame is finalized for transmission."""
+        for row in rows:
+            h = row.handle
+            if row.row_flags & wire_codec.ROW_FLAG_FIRST_ROW:
+                self._delivered_first_row_seqs.setdefault(h, set()).add(row.seq)
+                ctx = self._handle_terminal_ctx.get(h)
+                if ctx is not None:
+                    ctx.first_row_sent.add(row.seq)
+                if row.seq == 0 and row.extra is not None:
+                    has_pi = False
+                    if isinstance(row.extra, (bytes, bytearray, memoryview)):
+                        extra_msg = pb.output_pb2.RowExtra()
+                        try:
+                            extra_msg.ParseFromString(bytes(row.extra))
+                            has_pi = extra_msg.HasField("prompt_info")
+                        except (DecodeError, TypeError, ValueError):
+                            has_pi = False
+                    else:
+                        has_pi = row.extra.HasField("prompt_info")
+                    if has_pi:
+                        self._delivered_prompt_info_handles.add(h)
+                        if ctx is not None:
+                            ctx.prompt_info_sent = True
+            if row.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL:
+                self._delivered_finished_seqs.setdefault(h, set()).add(row.seq)
+                ctx = self._handle_terminal_ctx.get(h)
+                if ctx is not None:
+                    ctx.finished_seqs.add(row.seq)
+            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                self._prune_handle_delivery_state(h)
+
+    def _release_dropped_row_output_allocs(
+        self, dropped_rows: Sequence[wire_codec.FrameRow]
+    ) -> None:
+        """Release output blobs / SHM segments / CUDA IPC records referenced by dropped rows."""
+        blob_ids: list[int] = []
+        shm_names: list[str] = []
+        ipc_keys: list[tuple[bytes, bytes, int, int]] = []
+        for row in dropped_rows:
+            r_blobs, r_shms, r_ipcs = _extract_row_output_allocs(row)
+            blob_ids.extend(r_blobs)
+            shm_names.extend(r_shms)
+            ipc_keys.extend(r_ipcs)
+        if blob_ids:
+            self.servicer._blob_store.release_blob_ids(
+                self.session_id, list(dict.fromkeys(blob_ids))
+            )
+        if shm_names:
+            release_shm_fn = getattr(self.servicer._blob_store, "release_shm_names", None)
+            if callable(release_shm_fn):
+                release_shm_fn(self.session_id, list(dict.fromkeys(shm_names)))
+        if ipc_keys:
+            release_ipc_fn = getattr(self.servicer._blob_store, "release_cuda_ipc_keys", None)
+            if callable(release_ipc_fn):
+                release_ipc_fn(self.session_id, list(dict.fromkeys(ipc_keys)))
 
     def _drop_queued_rows_for_handle(self, handle: int) -> list[wire_codec.FrameRow]:
         """Remove queued rows belonging to ``handle`` from ``self.outbox`` and return them."""
@@ -2350,14 +2919,17 @@ class _SessionState:
                         break
                     if not rows and not acks and not iter_stats and not lora_deltas:
                         if acc_bytes + rb > max_bytes:
-                            split = _split_oversized_row_once(r, max_bytes=max_bytes)
-                            if split is not None:
-                                head_r, tail_r = split
-                                rows.append(head_r)
-                                acc_bytes += _estimate_row_bytes(head_r)
-                                split_tail = tail_r
-                                taken_idx += 1
-                                break
+                            # TR2-03: never token-split rows of a non-streaming handle (protocol v1.1
+                            # guarantees a single token row on SEQ_FINAL for non-streaming requests).
+                            if r.handle not in self._non_streaming_handles:
+                                split = _split_oversized_row_once(r, max_bytes=max_bytes)
+                                if split is not None:
+                                    head_r, tail_r = split
+                                    rows.append(head_r)
+                                    acc_bytes += _estimate_row_bytes(head_r)
+                                    split_tail = tail_r
+                                    taken_idx += 1
+                                    break
                     rows.append(r)
                     acc_bytes += rb
                     taken_idx += 1
@@ -2492,9 +3064,11 @@ class _SessionState:
                 lora_deltas=[],
             )
 
-        # 3. Single row exceeds max_bytes: first try splitting PromptInfo off into a dedicated
-        #    FIRST_ROW (preserves streaming tensors/logprobs on the data row), then try token
-        #    splitting, else terminate the request cleanly with a bounded ERROR + REQUEST_DONE row.
+        # 3. Single row exceeds max_bytes:
+        #    (a) split PromptInfo off into a dedicated FIRST_ROW (preserves streaming tensors/logprobs),
+        #    (b) split oversized FinalInfo.time_breakdown into continuation rows (output.proto:359-366),
+        #    (c) for streaming handles only, split tokens across rows (TR2-03 keeps non-streaming one-row),
+        #    (d) else abort the handle and emit per-unfinished-sequence ERROR SEQ_FINAL rows (TR2-04).
         if len(payload.rows) == 1:
             single = payload.rows[0]
             prompt_split = _split_prompt_info_from_row(single)
@@ -2509,48 +3083,171 @@ class _SessionState:
                     iter_stats=[],
                     lora_deltas=[],
                 )
-            split = _split_oversized_row_once(single, max_bytes=max_bytes, force_split=True)
-            if split is not None:
-                head_r, tail_r = split
-                self._requeue_frame_payload_remainder(rows=[tail_r], iter_last=payload.iter_last)
+            tb_split = _split_time_breakdown_from_row(
+                single,
+                max_bytes=max_bytes,
+                blob_store=self.servicer._blob_store,
+                session_id=self.session_id,
+                preferred_deliveries=self.preferred_deliveries,
+            )
+            if tb_split is not None:
+                cont_tb_rows, tail_r = tb_split
+                if cont_tb_rows:
+                    self._requeue_frame_payload_remainder(
+                        rows=[*cont_tb_rows[1:], tail_r],
+                        iter_last=payload.iter_last,
+                    )
+                    return _FramePayloadParts(
+                        rows=[cont_tb_rows[0]],
+                        iter_first=payload.iter_first,
+                        iter_last=payload.iter_last,
+                        acks=[],
+                        iter_stats=[],
+                        lora_deltas=[],
+                    )
+                # TimeBreakdown was spilled out-of-band (SHM / Blob); mark sticky flag & re-encode.
+                self.produced_out_of_band_outputs = True
                 return _FramePayloadParts(
-                    rows=[head_r],
+                    rows=[tail_r],
                     iter_first=payload.iter_first,
                     iter_last=payload.iter_last,
                     acks=[],
                     iter_stats=[],
                     lora_deltas=[],
                 )
-            # Last resort: emit terminal ERROR + REQUEST_DONE and cancel/drop any subsequent
-            # rows for this handle so REQUEST_DONE is emitted at most once. Collect handoff keys
-            # from BOTH this oversized row and any queued sibling rows dropped for the same handle
-            # (e.g. a requeued CONTEXT_DONE tail after PromptInfo splitting) so no KV handoff leaks.
+            if single.handle not in self._non_streaming_handles:
+                split = _split_oversized_row_once(single, max_bytes=max_bytes, force_split=True)
+                if split is not None:
+                    head_r, tail_r = split
+                    self._requeue_frame_payload_remainder(
+                        rows=[tail_r], iter_last=payload.iter_last
+                    )
+                    return _FramePayloadParts(
+                        rows=[head_r],
+                        iter_first=payload.iter_first,
+                        iter_last=payload.iter_last,
+                        acks=[],
+                        iter_stats=[],
+                        lora_deltas=[],
+                    )
+            # Last resort (TR2-04): drop all remaining queued sibling rows of this handle, release
+            # their KV handoffs and out-of-band output allocations, abort any still-live engine
+            # request, and synthesize per-sequence ERROR SEQ_FINAL rows with FinalInfo (plus
+            # FIRST_ROW + minimal PromptInfo where needed) for every unfinished sequence.
             default_inst = (
                 self.capabilities.disagg.instance_id if self.capabilities.HasField("disagg") else ""
             )
             self._aborted_oversized_handles.add(single.handle)
             dropped_siblings = self._drop_queued_rows_for_handle(single.handle)
+            all_dropped = (single, *dropped_siblings)
+            self._release_dropped_row_output_allocs(all_dropped)
             collected_discarded = False
-            for dropped_row in (single, *dropped_siblings):
+            for dropped_row in all_dropped:
                 discarded_key = self.servicer._extract_row_handoff_key(dropped_row, default_inst)
                 if discarded_key is not None and discarded_key not in self._discarded_handoff_keys:
                     self._discarded_handoff_keys.append(discarded_key)
                     collected_discarded = True
             if collected_discarded:
                 self.servicer._schedule_discarded_handoff_release(self)
+
             req_state = self.inflight.get(single.handle)
+            term_ctx = self._handle_terminal_ctx.get(single.handle)
             if req_state is not None:
                 req_state.terminal_emitted = True
                 _abort_engine_handle(req_state.engine_handle, req_state.handle)
                 if req_state.task is not None and not req_state.task.done() and req_state.started:
                     req_state.task.cancel()
-            err_row = _make_oversized_row_error_row(
-                single,
-                actual_bytes=actual_bytes,
-                max_frame_bytes=max_bytes,
-            )
+
+            err_msg = f"frame row exceeds max_frame_bytes ({actual_bytes} > {max_bytes})"
+            err_rows: list[wire_codec.FrameRow] = []
+            if req_state is not None or term_ctx is not None:
+                if req_state is not None:
+                    req_mapped = req_state.mapped
+                    phase = int(req_mapped.phase)
+                    is_beam_req = req_mapped.use_beam_search or req_mapped.beam_width > 1
+                    exp_seqs = (
+                        req_mapped.num_return_beams if is_beam_req else req_mapped.num_sequences
+                    )
+                    prompt_toks = req_state.last_prompt_len or len(req_mapped.prompt_tokens)
+                    eff_max, eff_clamped = _recompute_effective_max_tokens_for_prompt(
+                        req_mapped,
+                        prompt_toks,
+                        max_seq_len_counts_whole_sequence=(
+                            self.servicer._max_seq_len_counts_whole_sequence
+                        ),
+                        processor_max_tokens_cap=req_state.processor_max_tokens_cap,
+                    )
+                    eng_req_id = _resolve_engine_request_id(
+                        req_state.engine_handle, None, req_state
+                    )
+                    comp_counts: Mapping[int, int] = req_state.last_completion_counts
+                    cached_toks = req_state.last_cached_tokens
+                    dec_iter = req_state.last_decoding_iter
+                    avg_tpi = req_state.last_avg_decoded_tokens_per_iter
+                else:
+                    assert term_ctx is not None
+                    phase = term_ctx.phase
+                    exp_seqs = term_ctx.expected_seqs
+                    prompt_toks = term_ctx.prompt_tokens
+                    eff_max = term_ctx.effective_max_tokens
+                    eff_clamped = term_ctx.max_tokens_clamped
+                    eng_req_id = term_ctx.engine_request_id
+                    comp_counts = term_ctx.completion_counts
+                    cached_toks = term_ctx.cached_tokens
+                    dec_iter = term_ctx.decoding_iter
+                    avg_tpi = term_ctx.avg_decoded_tokens_per_iter
+
+                retry_scope = (
+                    pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+                    if phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                    else pb.common_pb2.RETRY_SCOPE_NONE
+                )
+                err_info = pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                    retry_scope=retry_scope,
+                    message=err_msg,
+                )
+                delivered_finished = set(self._delivered_finished_seqs.get(single.handle, ()))
+                delivered_first = set(self._delivered_first_row_seqs.get(single.handle, ()))
+                prompt_info_delivered = single.handle in self._delivered_prompt_info_handles
+                err_rows = _build_synthesized_terminal_rows(
+                    single.handle,
+                    expected_seqs=exp_seqs,
+                    finished_seqs=delivered_finished,
+                    prompt_tokens=prompt_toks,
+                    completion_counts=comp_counts,
+                    cached_tokens=cached_toks,
+                    decoding_iter=dec_iter,
+                    avg_decoded_tokens_per_iter=avg_tpi,
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=err_info,
+                    first_row_sent=delivered_first,
+                    prompt_info_sent=prompt_info_delivered,
+                    engine_request_id=eng_req_id,
+                    effective_max_tokens=eff_max,
+                    max_tokens_clamped=eff_clamped,
+                    expanded_prompt_tokens=None,
+                )
+
+            if not err_rows:
+                err_rows = [
+                    _make_oversized_row_error_row(
+                        single,
+                        actual_bytes=actual_bytes,
+                        max_frame_bytes=max_bytes,
+                    )
+                ]
+
+            # Chunk synthesized terminal rows to <= max_rows_per_frame, requeueing the remainder.
+            max_rows = max(1, int(self.limits.max_rows_per_frame))
+            if len(err_rows) > max_rows:
+                self._requeue_frame_payload_remainder(
+                    rows=err_rows[max_rows:],
+                    iter_last=payload.iter_last,
+                )
+                err_rows = err_rows[:max_rows]
             return _FramePayloadParts(
-                rows=[err_row],
+                rows=err_rows,
                 iter_first=payload.iter_first,
                 iter_last=payload.iter_last,
                 acks=[],
@@ -2618,6 +3315,7 @@ class _SessionState:
             )
             wire_bytes = frame.ByteSize()
 
+        self._commit_emitted_rows(payload.rows)
         self.emitted_frame_seq = next_seq
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
@@ -2690,6 +3388,7 @@ class _SessionState:
             )
             wire_bytes = len(raw)
 
+        self._commit_emitted_rows(payload.rows)
         self.emitted_frame_seq = next_seq
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
@@ -2717,9 +3416,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         preprocessed_inputs_factory: Callable[..., object] | None = None,
         runtime_adapter: EngineRuntimeAdapter | None = None,
         max_seq_len_counts_whole_sequence: bool = False,
+        unservable_generation_defaults: Sequence[UnservableGenerationDefault] | None = None,
     ) -> None:
         self._llm = llm
         self._capabilities = capabilities
+        self._unservable_generation_defaults: tuple[UnservableGenerationDefault, ...] = (
+            tuple(unservable_generation_defaults)
+            if unservable_generation_defaults is not None
+            else get_unservable_generation_defaults(capabilities)
+        )
         self._blob_store = blob_store
         self._lora_registry = lora_registry
         self._limits_overrides = dict(limits_overrides or {})
@@ -2754,7 +3459,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._rendezvous_resolved: bool = has_initial_rendezvous or not (
             capabilities.HasField("disagg") and bool(capabilities.disagg.transfer_backend)
         )
+        # Single-flight worker Future kept alive across timeouts so a stuck RPC never spawns
+        # duplicate default-executor threads (TR2-08).
+        self._rendezvous_worker_future: asyncio.Future[object] | None = None
         self._rendezvous_refresh_task: asyncio.Task[None] | None = None
+        self._rendezvous_error_count: int = 0
+        self._rendezvous_retry_after: float = 0.0
+        self._shutting_down: bool = False
         self.disagg_counters = DisaggCounters()
         self.dropped_rows = 0
 
@@ -2902,44 +3613,67 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             del self._capabilities.disagg.rendezvous[:]
             self._capabilities.disagg.rendezvous.extend(tickets)
 
-    async def _refresh_rendezvous_bg(self) -> None:
-        """Single-flight off-loop fetch of ``executor.get_disaggregated_params()`` (B09)."""
+    def _on_rendezvous_worker_done(self, fut: asyncio.Future[object]) -> None:
+        """Apply late rendezvous results, clear single-flight token, and schedule error backoff."""
+        if self._rendezvous_worker_future is fut:
+            self._rendezvous_worker_future = None
+        if fut.cancelled():
+            return
         try:
-            executor = getattr(self._llm, "_executor", None)
-            getter = getattr(executor, "get_disaggregated_params", None)
-            if not callable(getter):
-                self._rendezvous_resolved = True
-                return
-            dparams = await asyncio.wait_for(
-                asyncio.to_thread(getter),
-                timeout=_RENDEZVOUS_REFRESH_TIMEOUT_S,
-            )
-            if inspect.iscoroutine(dparams):
-                dparams.close()
-                dparams = {}
-            self._apply_rendezvous_dparams(dparams)
-            # Treat any clean return (including {}) as final so transceivers that do not
-            # issue rendezvous tickets (e.g. C++ transceiver / UCX / MPI) never re-poll.
-            self._rendezvous_resolved = True
-        except asyncio.TimeoutError:
-            logger.debug(
-                "Timed out refreshing disagg rendezvous tickets after %.1fs",
-                _RENDEZVOUS_REFRESH_TIMEOUT_S,
-            )
-        except asyncio.CancelledError:
-            raise
+            dparams = fut.result()
         except Exception as exc:
+            self._rendezvous_error_count += 1
+            # First retry is immediate (as expected by transient startup failure tests);
+            # subsequent errors apply exponential backoff capped at _RENDEZVOUS_RETRY_MAX_BACKOFF_S.
+            if self._rendezvous_error_count >= 2:
+                backoff = min(
+                    _RENDEZVOUS_RETRY_MAX_BACKOFF_S,
+                    _RENDEZVOUS_RETRY_BASE_BACKOFF_S * (2 ** (self._rendezvous_error_count - 2)),
+                )
+                self._rendezvous_retry_after = time.monotonic() + backoff
+            else:
+                self._rendezvous_retry_after = 0.0
             logger.debug(
-                "Failed to lazily populate disagg rendezvous tickets off-loop: %s",
+                "Failed to lazily populate disagg rendezvous tickets off-loop (attempt %d): %s",
+                self._rendezvous_error_count,
                 exc,
                 exc_info=True,
             )
+            return
+        if inspect.iscoroutine(dparams):
+            dparams.close()
+            dparams = {}
+        self._apply_rendezvous_dparams(dparams)
+        self._rendezvous_error_count = 0
+        self._rendezvous_retry_after = 0.0
+        # Treat any clean return (including {}) as final so transceivers that do not
+        # issue rendezvous tickets (e.g. C++ transceiver / UCX / MPI) never re-poll.
+        self._rendezvous_resolved = True
+
+    async def _refresh_rendezvous_bg(self, worker_fut: asyncio.Future[object]) -> None:
+        """Bounded wrapper awaiting ``worker_fut`` without cancelling the underlying thread call."""
+        try:
+            done, _ = await asyncio.wait(
+                {worker_fut},
+                timeout=_RENDEZVOUS_REFRESH_TIMEOUT_S,
+            )
+            if not done:
+                logger.debug(
+                    "Timed out refreshing disagg rendezvous tickets after %.1fs "
+                    "(keeping single-flight worker alive)",
+                    _RENDEZVOUS_REFRESH_TIMEOUT_S,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Rendezvous refresh wrapper failed: %s", exc, exc_info=True)
         finally:
-            self._rendezvous_refresh_task = None
+            if self._rendezvous_refresh_task is asyncio.current_task():
+                self._rendezvous_refresh_task = None
 
     def _maybe_start_rendezvous_refresh(self) -> None:
         """Schedule at most one off-loop rendezvous refresh without blocking the event loop."""
-        if self._rendezvous_resolved:
+        if self._rendezvous_resolved or self._engine_dead or self._draining or self._shutting_down:
             return
         if not (
             self._capabilities.HasField("disagg")
@@ -2948,21 +3682,29 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         ):
             self._rendezvous_resolved = True
             return
+        # Single-flight token across timeouts: if a worker Future is already in flight, never
+        # spawn a second thread even after an earlier wrapper timed out.
+        if self._rendezvous_worker_future is not None and not self._rendezvous_worker_future.done():
+            return
         if self._rendezvous_refresh_task is not None and not self._rendezvous_refresh_task.done():
+            return
+        if self._rendezvous_retry_after > 0.0 and time.monotonic() < self._rendezvous_retry_after:
+            return
+        executor = getattr(self._llm, "_executor", None)
+        getter = getattr(executor, "get_disaggregated_params", None)
+        if not callable(getter):
+            self._rendezvous_resolved = True
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             # No running event loop (synchronous startup/unit call): resolve once directly.
             try:
-                executor = getattr(self._llm, "_executor", None)
-                getter = getattr(executor, "get_disaggregated_params", None)
-                if callable(getter):
-                    dparams = getter()
-                    if inspect.iscoroutine(dparams):
-                        dparams.close()
-                        dparams = {}
-                    self._apply_rendezvous_dparams(dparams)
+                dparams = getter()
+                if inspect.iscoroutine(dparams):
+                    dparams.close()
+                    dparams = {}
+                self._apply_rendezvous_dparams(dparams)
                 self._rendezvous_resolved = True
             except Exception as exc:
                 logger.debug(
@@ -2971,7 +3713,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     exc_info=True,
                 )
             return
-        self._rendezvous_refresh_task = loop.create_task(self._refresh_rendezvous_bg())
+        worker_fut: asyncio.Future[object] = asyncio.ensure_future(
+            asyncio.to_thread(getter),
+            loop=loop,
+        )
+        self._rendezvous_worker_future = worker_fut
+        worker_fut.add_done_callback(self._on_rendezvous_worker_done)
+        self._rendezvous_refresh_task = loop.create_task(self._refresh_rendezvous_bg(worker_fut))
 
     def current_capabilities(self, *, effective_minor: int | None = None) -> ProtoMessage:
         """Return a cloned Capabilities snapshot with live LoRAs and cached rendezvous overlaid.
@@ -3097,6 +3845,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         writers get a bounded flush window to push those frames into the transport. Also cancels
         any deferred half-close blob timers and background rendezvous refresh task.
         """
+        self._shutting_down = True
         self._cancel_deferred_blob_cleanup()
         if self._rendezvous_refresh_task is not None and not self._rendezvous_refresh_task.done():
             self._rendezvous_refresh_task.cancel()
@@ -3177,6 +3926,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     req_mapped,
                     prompt_toks,
                     max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                    processor_max_tokens_cap=req_state.processor_max_tokens_cap,
                 )
                 exp_prompt = (
                     list(prompt_toks_seq)
@@ -3190,6 +3940,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     else None
                 )
                 eng_req_id = _resolve_engine_request_id(req_state.engine_handle, None, req_state)
+                sess._record_handle_terminal_context(
+                    req_state,
+                    expected_seqs=exp_seqs,
+                    prompt_tokens=prompt_toks,
+                    completion_counts=req_state.last_completion_counts,
+                    cached_tokens=req_state.last_cached_tokens,
+                    decoding_iter=req_state.last_decoding_iter,
+                    avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
+                    engine_request_id=eng_req_id,
+                    effective_max_tokens=eff_max,
+                    max_tokens_clamped=eff_clamped,
+                )
                 rows.extend(
                     _build_synthesized_terminal_rows(
                         req_state.handle,
@@ -3412,15 +4174,11 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 pending_update_new_seg_keys.clear()
 
         def _commit_pending_update_allocs() -> None:
-            if pending_update_blob_ids:
-                sess.output_blob_ids.update(pending_update_blob_ids)
-                pending_update_blob_ids.clear()
-            if pending_update_shm_names:
-                sess.output_shm_names.update(pending_update_shm_names)
-                pending_update_shm_names.clear()
-            if pending_update_cuda_ipc_keys:
-                sess.output_cuda_ipc_count += len(pending_update_cuda_ipc_keys)
-                pending_update_cuda_ipc_keys.clear()
+            if pending_update_blob_ids or pending_update_shm_names or pending_update_cuda_ipc_keys:
+                sess.produced_out_of_band_outputs = True
+            pending_update_blob_ids.clear()
+            pending_update_shm_names.clear()
+            pending_update_cuda_ipc_keys.clear()
             pending_update_new_seg_keys.clear()
 
         def _make_synthesized_terminal_rows(
@@ -3444,6 +4202,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 mapped,
                 eff_prompt_len,
                 max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                processor_max_tokens_cap=req_state.processor_max_tokens_cap,
             )
             exp_prompt = (
                 list(eff_prompt_seq)
@@ -3454,6 +4213,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 else None
             )
             eng_req_id = _resolve_engine_request_id(req_state.engine_handle, None, req_state)
+            sess._record_handle_terminal_context(
+                req_state,
+                expected_seqs=expected_seqs,
+                prompt_tokens=eff_prompt_len,
+                completion_counts=last_completion_counts,
+                cached_tokens=last_cached_tokens,
+                decoding_iter=last_decoding_iter,
+                avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
+                engine_request_id=eng_req_id,
+                effective_max_tokens=eff_max,
+                max_tokens_clamped=eff_clamped,
+            )
             rows_built = _build_synthesized_terminal_rows(
                 handle,
                 expected_seqs=expected_seqs,
@@ -3516,6 +4287,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 mapped,
                 len(prompt_toks),
                 max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                processor_max_tokens_cap=req_state.processor_max_tokens_cap,
             )
             eng_req_id = _resolve_engine_request_id(result, output, req_state)
             if eng_req_id > 0:
@@ -3770,19 +4542,35 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         # final step may carry stale rows for an already-finished sibling seq)
                         # or has fewer rows than comp_tokens.
                         has_full_cumulative = getattr(output, "generation_logits", None) is not None
+                        expected_min_rows = (
+                            max(0, comp_tokens - 1)
+                            if mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                            else comp_tokens
+                        )
                         if (
                             gen_logits is None
                             or not has_full_cumulative
                             or final_rows is None
-                            or (comp_tokens > 0 and final_rows < comp_tokens)
+                            or (expected_min_rows > 0 and final_rows < expected_min_rows)
                         ):
                             gen_logits = _concat_non_streaming_tensor_chunks(acc_chunks)
                 if mapped.want_generation_logits and gen_logits is not None:
+                    gl_rows = _tensor_axis0_len(gen_logits)
+                    gl_begin, gl_end = _resolve_non_streaming_gen_token_range(
+                        phase=mapped.phase,
+                        is_beam=is_beam,
+                        comp_tokens=comp_tokens,
+                        tensor_rows=gl_rows,
+                        is_additional_generation=False,
+                    )
+                    expected_gl_rows = max(0, gl_end - gl_begin)
+                    if is_beam and gl_rows is not None and gl_rows > expected_gl_rows:
+                        gen_logits = _slice_tensor_axis0(gen_logits, expected_gl_rows)
                     gen_t = encode_output_tensor(
                         gen_logits,
                         kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-                        token_begin=0,
-                        token_end=comp_tokens,
+                        token_begin=gl_begin,
+                        token_end=gl_end,
                         blob_store=self._blob_store,
                         session_id=sess.session_id,
                         handle=handle,
@@ -3792,24 +4580,46 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     _track_output_tensor_alloc(gen_t)
                     fi.tensors.append(gen_t)
                 add_gen = getattr(output, "additional_generation_outputs", None) or {}
+                eff_beam_width = max(1, int(mapped.beam_width)) if is_beam else 1
                 for name in mapped.want_additional_generation:
                     add_val = add_gen.get(name)
                     acc_add = nonstream_add_gen_chunks.get((seq_idx, name))
                     if acc_add:
                         final_rows = _tensor_axis0_len(add_val) if add_val is not None else 0
+                        expected_min_rows = (
+                            max(0, comp_tokens - 1)
+                            if mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                            else comp_tokens
+                        )
                         if (
                             add_val is None
                             or final_rows is None
-                            or (comp_tokens > 0 and final_rows < comp_tokens)
+                            or (expected_min_rows > 0 and final_rows < expected_min_rows)
                         ):
                             add_val = _concat_non_streaming_tensor_chunks(acc_add)
                     if add_val is not None:
+                        ag_rows = _tensor_axis0_len(add_val)
+                        ag_begin, ag_end = _resolve_non_streaming_gen_token_range(
+                            phase=mapped.phase,
+                            is_beam=is_beam,
+                            comp_tokens=comp_tokens,
+                            tensor_rows=ag_rows,
+                            is_additional_generation=True,
+                        )
+                        expected_ag_rows = max(0, ag_end - ag_begin)
+                        if is_beam:
+                            add_val = _slice_additional_gen_for_beam(
+                                add_val,
+                                seq_idx=seq_idx,
+                                beam_width=eff_beam_width,
+                                max_rows=expected_ag_rows,
+                            )
                         add_gen_t = encode_output_tensor(
                             add_val,
                             kind=pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION,
                             name=name,
-                            token_begin=0,
-                            token_end=comp_tokens,
+                            token_begin=ag_begin,
+                            token_end=ag_end,
                             blob_store=self._blob_store,
                             session_id=sess.session_id,
                             handle=handle,
@@ -3890,6 +4700,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 ):
                     raise asyncio.CancelledError()
                 req_state.engine_handle = await self._submit_to_engine_async(mapped)
+                # RE-01: Capture in-place max_tokens mutations made by input processors (e.g.
+                # Whisper capping sampling_params.max_tokens to its decoder position table).
+                # Skip PHASE_CONTEXT_ONLY because BaseLLM.generate_async forces max_tokens=1 there.
+                if mapped.phase != pb.common_pb2.PHASE_CONTEXT_ONLY:
+                    post_mt = getattr(mapped.sampling_params, "max_tokens", None)
+                    if isinstance(post_mt, int) and not isinstance(post_mt, bool) and post_mt >= 0:
+                        req_state.processor_max_tokens_cap = int(post_mt)
                 if (
                     sess.closed
                     or self._engine_dead
@@ -4239,6 +5056,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 mapped,
                                 len(prompt_toks_out),
                                 max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                                processor_max_tokens_cap=req_state.processor_max_tokens_cap,
                             )
                             signed_ho = build_signed_handoff(
                                 out_disagg or mapped.disaggregated_params,
@@ -4382,8 +5200,17 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             extra.tensors.append(out_tensor)
                             has_extra = True
                         add_gen = getattr(output, "additional_generation_outputs", None) or {}
+                        eff_stream_beam_w = max(1, int(mapped.beam_width)) if is_beam else 1
                         for name in mapped.want_additional_generation:
                             if name in add_gen and add_gen[name] is not None:
+                                ag_val = add_gen[name]
+                                if is_beam:
+                                    ag_val = _slice_additional_gen_for_beam(
+                                        ag_val,
+                                        seq_idx=seq_idx,
+                                        beam_width=eff_stream_beam_w,
+                                        max_rows=None,
+                                    )
                                 ag_seg_key = (
                                     handle,
                                     seq_idx,
@@ -4392,7 +5219,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 )
                                 was_new_ag = ag_seg_key not in sess.streaming_segments
                                 out_tensor = append_streaming_tensor_slice(
-                                    add_gen[name],
+                                    ag_val,
                                     segments=sess.streaming_segments,
                                     handle=handle,
                                     seq=seq_idx,
@@ -4549,6 +5376,30 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             br.row_flags &= ~wire_codec.ROW_FLAG_REQUEST_DONE
                         batch_rows[-1].row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
                     req_state.terminal_emitted = True
+
+                # Record compact terminal context whenever final rows are enqueued so the frame
+                # serializer can synthesize per-sequence ERROR rows if any queued row turns out to
+                # be unsplittably oversized even after _run_request exits sess.inflight (TR2-04).
+                if req_state.terminal_emitted and batch_rows:
+                    term_eff_max, term_clamped = _recompute_effective_max_tokens_for_prompt(
+                        mapped,
+                        last_prompt_len,
+                        max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                        processor_max_tokens_cap=req_state.processor_max_tokens_cap,
+                    )
+                    term_eng_id = _resolve_engine_request_id(result, None, req_state)
+                    sess._record_handle_terminal_context(
+                        req_state,
+                        expected_seqs=expected_seqs,
+                        prompt_tokens=last_prompt_len,
+                        completion_counts=last_completion_counts,
+                        cached_tokens=last_cached_tokens,
+                        decoding_iter=last_decoding_iter,
+                        avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
+                        engine_request_id=term_eng_id,
+                        effective_max_tokens=term_eff_max,
+                        max_tokens_clamped=term_clamped,
+                    )
 
                 # Enqueue rows respecting chunk-0-before-continuations and continuation-before-SEQ_FINAL:
                 #   1. If cont_plp_rows exist and any batch row is terminal (SEQ_FINAL / REQUEST_DONE),
@@ -4760,6 +5611,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if sess.inflight.get(handle) is req_state:
                 del sess.inflight[handle]
                 removed = True
+            if sess.closed:
+                sess._prune_handle_delivery_state(handle)
             self._release_disagg_claim(req_state)
             self._release_lora_ref(req_state)
             self._unpin_input_blobs(sess.session_id, req_state)
@@ -5136,6 +5989,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     allowed_kv_offload_dir=self._allowed_kv_offload_dir,
                     allowed_lora_dir=self._allowed_lora_dir,
                     max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                    unservable_generation_defaults=self._unservable_generation_defaults,
                 )
                 if err is not None:
                     rejected.append(
@@ -5398,8 +6252,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 for _req_idx, _req, mapped, _req_lora_id, _input_blob_ids in accepted_pairs:
                     _release_mapped_mrope_handles(mapped)
         for _req_idx, _req, mapped, req_lora_id, input_blob_ids in accepted_pairs:
-            if input_blob_ids:
-                sess.input_blob_ids.update(input_blob_ids)
+            if not mapped.streaming:
+                sess._non_streaming_handles.add(mapped.handle)
             pinned_ids = self._pin_input_blobs(sess.session_id, input_blob_ids)
             req_state = _InflightRequest(
                 handle=mapped.handle,
@@ -5454,6 +6308,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if _sess.inflight.get(_req.handle) is _req:
                     del _sess.inflight[_req.handle]
                     removed = True
+                _sess._prune_handle_delivery_state(_req.handle)
                 self._release_disagg_claim(_req)
                 self._release_lora_ref(_req)
                 self._unpin_input_blobs(_sess.session_id, _req)
@@ -6003,15 +6858,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             # were produced by this session, release everything immediately. Disconnects, cancels,
             # and aborts also reclaim everything immediately.
             if clean_half_close_exit:
-                if sess.input_blob_ids:
-                    self._blob_store.release_blob_ids(
-                        session_id,
-                        list(sess.input_blob_ids),
-                    )
-                has_output_blobs = bool(
-                    sess.output_blob_ids or sess.output_shm_names or sess.output_cuda_ipc_count > 0
-                )
-                if has_output_blobs and self._blob_store.session_used_bytes(session_id) > 0:
+                release_inputs_fn = getattr(self._blob_store, "release_session_inputs", None)
+                if callable(release_inputs_fn):
+                    release_inputs_fn(session_id)
+                if (
+                    sess.produced_out_of_band_outputs
+                    and self._blob_store.session_used_bytes(session_id) > 0
+                ):
                     self._schedule_deferred_session_blob_release(session_id)
                 else:
                     self._blob_store.release_session(session_id)

@@ -23,7 +23,9 @@
 #include "engine/v1/session.pb.h"
 #include "grpc/health/v1/health.pb.h"
 
+#include <grpc/grpc.h>
 #include <grpc/slice.h>
+#include <grpc/status.h>
 #include <grpcpp/generic/callback_generic_service.h>
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server.h>
@@ -132,6 +134,11 @@ bool isAllowedControlUnaryRpc(std::string_view rpc) noexcept
     return false;
 }
 
+// Non-blocking return codes for NativeEngineGrpcServer::sendServerStream().
+constexpr int kServerStreamSendClosed = 0;
+constexpr int kServerStreamSendQueued = 1;
+constexpr int kServerStreamSendFull = 2;
+
 // Event kinds delivered to Python intake threads.
 enum class EventKind : int
 {
@@ -145,6 +152,7 @@ enum class EventKind : int
     kClientStreamEof = 8,
     kCallCancelled = 9,
     kSessionUnsentFrame = 10,
+    kServerStreamWritable = 11,
 };
 
 struct EventKindExport
@@ -153,7 +161,7 @@ struct EventKindExport
     EventKind kind;
 };
 
-constexpr std::array<EventKindExport, 10> kEventKindExports = {{
+constexpr std::array<EventKindExport, 11> kEventKindExports = {{
     {"EVT_SESSION_OPENED", EventKind::kSessionOpened},
     {"EVT_SESSION_MESSAGE", EventKind::kSessionMessage},
     {"EVT_SESSION_CLIENT_EOF", EventKind::kSessionClientEof},
@@ -164,11 +172,105 @@ constexpr std::array<EventKindExport, 10> kEventKindExports = {{
     {"EVT_CLIENT_STREAM_EOF", EventKind::kClientStreamEof},
     {"EVT_CALL_CANCELLED", EventKind::kCallCancelled},
     {"EVT_SESSION_UNSENT_FRAME", EventKind::kSessionUnsentFrame},
+    {"EVT_SERVER_STREAM_WRITABLE", EventKind::kServerStreamWritable},
 }};
 
 // ---------------------------------------------------------------------------
 // Utility helpers (no GIL, pure C++)
 // ---------------------------------------------------------------------------
+
+constexpr size_t kMaxCancelStatusDescBytes = 1024;
+
+// Sanitize a gRPC status description before passing to grpc_call_cancel_with_status().
+// chttp2 close_from_api() writes the cancel message raw into a single HTTP/2 HEADERS frame,
+// so bound the output to <= kMaxCancelStatusDescBytes, avoid splitting multi-byte UTF-8 code
+// points at the truncation boundary, and percent-encode '%' and bytes outside 0x20..0x7E.
+std::string sanitizeCancelStatusDescription(std::string_view raw)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(std::min(raw.size(), kMaxCancelStatusDescBytes));
+
+    size_t i = 0;
+    while (i < raw.size())
+    {
+        unsigned char const lead = static_cast<unsigned char>(raw[i]);
+        size_t seqLen = 1;
+        if (lead < 0x80)
+        {
+            seqLen = 1;
+        }
+        else if ((lead & 0xE0) == 0xC0 && i + 1 < raw.size() && (static_cast<unsigned char>(raw[i + 1]) & 0xC0) == 0x80)
+        {
+            seqLen = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0 && i + 2 < raw.size() && (static_cast<unsigned char>(raw[i + 1]) & 0xC0) == 0x80
+            && (static_cast<unsigned char>(raw[i + 2]) & 0xC0) == 0x80)
+        {
+            seqLen = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0 && i + 3 < raw.size() && (static_cast<unsigned char>(raw[i + 1]) & 0xC0) == 0x80
+            && (static_cast<unsigned char>(raw[i + 2]) & 0xC0) == 0x80
+            && (static_cast<unsigned char>(raw[i + 3]) & 0xC0) == 0x80)
+        {
+            seqLen = 4;
+        }
+
+        size_t encodedLen = 0;
+        for (size_t k = 0; k < seqLen; ++k)
+        {
+            unsigned char const b = static_cast<unsigned char>(raw[i + k]);
+            bool const needsEncode = (b < 0x20 || b > 0x7E || b == '%');
+            encodedLen += needsEncode ? 3 : 1;
+        }
+        if (out.size() + encodedLen > kMaxCancelStatusDescBytes)
+        {
+            break;
+        }
+
+        for (size_t k = 0; k < seqLen; ++k)
+        {
+            unsigned char const b = static_cast<unsigned char>(raw[i + k]);
+            if (b < 0x20 || b > 0x7E || b == '%')
+            {
+                out.push_back('%');
+                out.push_back(kHex[(b >> 4) & 0x0F]);
+                out.push_back(kHex[b & 0x0F]);
+            }
+            else
+            {
+                out.push_back(static_cast<char>(b));
+            }
+        }
+        i += seqLen;
+    }
+    return out;
+}
+
+// Cancel a server-side call while preserving its non-OK status code and sanitized description.
+// Falls back to ctx->TryCancel() for OK statuses or when c_call() is null.
+void cancelServerContextWithStatus(grpc::CallbackServerContext* ctx, Status const& status)
+{
+    if (ctx == nullptr)
+    {
+        return;
+    }
+    if (!status.ok())
+    {
+        grpc_call* rawCall = ctx->c_call();
+        if (rawCall != nullptr)
+        {
+            int const rawCode = static_cast<int>(status.error_code());
+            // Strictly clamp into gRPC non-OK status range [1, 16]; chttp2 aborts on codes >= 100.
+            grpc_status_code const code
+                = (rawCode >= 1 && rawCode <= 16) ? static_cast<grpc_status_code>(rawCode) : GRPC_STATUS_UNKNOWN;
+            std::string const desc = sanitizeCancelStatusDescription(status.error_message());
+            grpc_call_cancel_with_status(rawCall, code, desc.c_str(), nullptr);
+            return;
+        }
+    }
+    ctx->TryCancel();
+}
 
 std::string toString(ByteBuffer const& buffer)
 {
@@ -1868,7 +1970,6 @@ struct SharedState
     std::mutex mutex;
     std::condition_variable eventCv;
     std::condition_variable controlCv;
-    std::condition_variable serverStreamWriteCv;
 
     std::deque<EventItem> sessionEvents;
     size_t sessionEventsBytes = 0;
@@ -2463,19 +2564,29 @@ public:
         return true;
     }
 
-    // Safely invoke TryCancel() on the gRPC ServerContext to unwind a flow-control-stalled
-    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds).
-    // Holds mCancellingCount > 0 across ctx->TryCancel() so tryClaimDeferredFinishLocked()
+    // Safely cancel the gRPC ServerContext to unwind a flow-control-stalled StartWrite()
+    // (must only be called while holding a ReactorHoldGuard / mHolds).
+    // Holds mCancellingCount > 0 across cancellation so tryClaimDeferredFinishLocked()
     // cannot invoke Finish() (and therefore gRPC cannot invoke OnDone() and destroy the
-    // CallbackServerContext) while TryCancel() is still in flight.
+    // CallbackServerContext) while cancellation is still in flight.
+    // When finishing non-OK, preserves the latched finish status via grpc_call_cancel_with_status().
     void tryCancelContext()
     {
         grpc::CallbackServerContext* ctx = nullptr;
+        Status cancelStatus = Status::OK;
         {
             std::lock_guard slotLock(mSlot->mu);
             if (!mFinished && mCtxAlive && mCtx != nullptr)
             {
                 ctx = mCtx;
+                if (mPendingFinish)
+                {
+                    cancelStatus = mPendingFinishStatus;
+                }
+                else if (mSlot && mSlot->finishWithStatus)
+                {
+                    cancelStatus = mSlot->finishStatus;
+                }
                 ++mCancellingCount;
             }
         }
@@ -2514,7 +2625,7 @@ public:
             }
         } cancelGuard{this};
 
-        ctx->TryCancel();
+        cancelServerContextWithStatus(ctx, cancelStatus);
     }
 
     void OnReadDone(bool ok) override
@@ -3132,7 +3243,8 @@ public:
             // Intentionally keep maxSeq (not contiguous renumbering): Python's _SessionState tracks
             // unacked_frames using its assigned frame_seq, so preserving maxSeq ensures client
             // consumed_frame_seq drains every absorbed frame cleanly in both C++ and Python.
-            uint64_t maxSeq = baseMsg.frame().frame_seq();
+            uint64_t const origBaseSeq = baseMsg.frame().frame_seq();
+            uint64_t maxSeq = origBaseSeq;
             size_t idx = 1;
             for (; idx < batch.items.size(); ++idx)
             {
@@ -3172,7 +3284,7 @@ public:
                     idx = 1;
                 }
             }
-            else if (baseMsg.frame().frame_seq() != seq)
+            else if (origBaseSeq != seq)
             {
                 baseMsg.mutable_frame()->set_frame_seq(seq);
                 std::string serialized;
@@ -3193,8 +3305,7 @@ public:
             }
             if (!serializeOk && item.frameSeq == 0)
             {
-                uint64_t const origSeq = baseMsg.frame().frame_seq();
-                item.frameSeq = (origSeq > 0) ? origSeq : (batch.emittedFrameSeqSnapshot + 1);
+                item.frameSeq = (origBaseSeq > 0) ? origBaseSeq : (batch.emittedFrameSeqSnapshot + 1);
             }
             for (; idx < batch.items.size(); ++idx)
             {
@@ -3842,19 +3953,25 @@ public:
         StartRead(&mReqBuf);
     }
 
-    // Safely invoke TryCancel() on the gRPC ServerContext to unwind a flow-control-stalled
-    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds).
-    // Holds mCancellingCount > 0 across ctx->TryCancel() so deferred Finish() cannot run
+    // Safely cancel the gRPC ServerContext to unwind a flow-control-stalled StartWrite()
+    // (must only be called while holding a ReactorHoldGuard / mHolds).
+    // Holds mCancellingCount > 0 across cancellation so deferred Finish() cannot run
     // (and gRPC cannot invoke OnDone() and destroy the CallbackServerContext) while
-    // TryCancel() is still in flight.
+    // cancellation is still in flight.
+    // When finishing non-OK, preserves the latched finish status via grpc_call_cancel_with_status().
     void tryCancelContext()
     {
         grpc::CallbackServerContext* ctx = nullptr;
+        Status cancelStatus = Status::OK;
         {
             std::lock_guard lock(mState->mutex);
             if (!mFinished && mCtxAlive && mCtx != nullptr)
             {
                 ctx = mCtx;
+                if (mFinishPending)
+                {
+                    cancelStatus = mFinishStatus;
+                }
                 ++mCancellingCount;
             }
         }
@@ -3893,7 +4010,7 @@ public:
             }
         } cancelGuard{this};
 
-        ctx->TryCancel();
+        cancelServerContextWithStatus(ctx, cancelStatus);
     }
 
     void OnReadDone(bool ok) override
@@ -3968,6 +4085,46 @@ public:
         return (!mWriting && mOutbox.empty()) || pendingWriteBytesLocked() < maxOutboxBytes;
     }
 
+    // Must be called WITH mState->mutex held. Records that the Python writer observed FULL (2)
+    // and expects a single EVT_SERVER_STREAM_WRITABLE notification once outbox drops below the
+    // low-water mark or the stream terminates.
+    void markWriterWaitingLocked() noexcept
+    {
+        mWriterWaiting = true;
+    }
+
+    // Must be called WITH mState->mutex held. If a writer is waiting and either force==true
+    // (terminal / cancel / stop path) or pending bytes dropped below the low-water mark (idle
+    // included), clears mWriterWaiting and pushes one EVT_SERVER_STREAM_WRITABLE control event.
+    // Returns true if an event was pushed so the caller should notify mState->controlCv outside lock.
+    bool maybeEmitWritableLocked(bool force)
+    {
+        if (!mWriterWaiting)
+        {
+            return false;
+        }
+        if (!force)
+        {
+            bool const idle = (!mWriting && mOutbox.empty());
+            size_t const lowWaterBytes = mState->serverStreamMaxOutboxBytes / 2;
+            if (!idle && pendingWriteBytesLocked() >= lowWaterBytes)
+            {
+                return false;
+            }
+        }
+        mWriterWaiting = false;
+        if (mRegistered)
+        {
+            EventItem ev;
+            ev.kind = EventKind::kServerStreamWritable;
+            ev.id = mCallId;
+            ev.method = mMethod;
+            pushControlEventLocked(*mState, std::move(ev));
+            return true;
+        }
+        return false;
+    }
+
     bool enqueueWriteLocked(std::string data, bool* shouldWrite)
     {
         *shouldWrite = false;
@@ -3975,6 +4132,7 @@ public:
         {
             return false;
         }
+        mWriterWaiting = false;
         size_t const dataBytes = data.size();
         if (!mWriting && mOutbox.empty())
         {
@@ -3991,13 +4149,17 @@ public:
         return true;
     }
 
-    void requestFinishLocked(
-        Status status, bool* shouldFinish, bool* shouldCancelCtx = nullptr, bool forceImmediateCancel = false)
+    void requestFinishLocked(Status status, bool* shouldFinish, bool* shouldCancelCtx = nullptr,
+        bool forceImmediateCancel = false, bool* notifyControl = nullptr)
     {
         *shouldFinish = false;
         if (shouldCancelCtx != nullptr)
         {
             *shouldCancelCtx = false;
+        }
+        if (maybeEmitWritableLocked(/*force=*/true) && notifyControl != nullptr)
+        {
+            *notifyControl = true;
         }
         if (mFinished)
         {
@@ -4084,7 +4246,7 @@ public:
         ReactorHoldGuard guard(this);
         bool writeAgain = false;
         bool doFinish = false;
-        bool notifyWriteWaiters = false;
+        bool notifyControl = false;
         Status finishSt = Status::OK;
         {
             std::lock_guard lock(mState->mutex);
@@ -4095,7 +4257,7 @@ public:
             {
                 mOutbox.clear();
                 mOutboxBytes = 0;
-                notifyWriteWaiters = true;
+                notifyControl = maybeEmitWritableLocked(/*force=*/true);
                 if (!mFinished)
                 {
                     if (!mFinishPending || mFinishStatus.ok())
@@ -4110,7 +4272,7 @@ public:
             {
                 mOutbox.clear();
                 mOutboxBytes = 0;
-                notifyWriteWaiters = true;
+                notifyControl = maybeEmitWritableLocked(/*force=*/true);
                 tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
             else if (!mOutbox.empty())
@@ -4123,21 +4285,21 @@ public:
                 mWriteStartNs = steadyNowNs();
                 mWriting = true;
                 writeAgain = true;
-                notifyWriteWaiters = true;
+                notifyControl = maybeEmitWritableLocked(/*force=*/false);
             }
             else if (mFinishPending && !mFinished)
             {
-                notifyWriteWaiters = true;
+                notifyControl = maybeEmitWritableLocked(/*force=*/true);
                 tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
             else
             {
-                notifyWriteWaiters = true;
+                notifyControl = maybeEmitWritableLocked(/*force=*/false);
             }
         }
-        if (notifyWriteWaiters)
+        if (notifyControl)
         {
-            mState->serverStreamWriteCv.notify_all();
+            mState->controlCv.notify_one();
         }
         if (writeAgain)
         {
@@ -4159,6 +4321,7 @@ public:
             mCancelled = true;
             mOutbox.clear();
             mOutboxBytes = 0;
+            maybeEmitWritableLocked(/*force=*/true);
             if (mRegistered)
             {
                 EventItem ev;
@@ -4177,7 +4340,6 @@ public:
                 tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
         }
-        mState->serverStreamWriteCv.notify_all();
         mState->controlCv.notify_one();
         if (doFinish)
         {
@@ -4187,6 +4349,7 @@ public:
 
     void OnDone() override
     {
+        bool notifyControl = false;
         {
             std::lock_guard lock(mState->mutex);
             mCtxAlive = false;
@@ -4194,12 +4357,16 @@ public:
             mOutbox.clear();
             mOutboxBytes = 0;
             mInflightWriteBytes = 0;
+            notifyControl = maybeEmitWritableLocked(/*force=*/true);
             if (mRegistered)
             {
                 mState->serverStreams.erase(mCallId);
             }
         }
-        mState->serverStreamWriteCv.notify_all();
+        if (notifyControl)
+        {
+            mState->controlCv.notify_one();
+        }
         removeHold();
     }
 
@@ -4232,6 +4399,7 @@ private:
     uint64_t mWriteStartNs = 0;
     uint64_t mNonOkPendingSinceNs = 0;
     bool mWriting = false;
+    bool mWriterWaiting = false;
     bool mFinishPending = false;
     Status mFinishStatus = Status::OK;
     bool mCancelled = false;
@@ -5015,11 +5183,22 @@ public:
     void setServerStreamMaxOutboxBytesForTest(size_t maxBytes)
     {
         nb::gil_scoped_release release;
+        bool notifyControl = false;
         {
             std::lock_guard lock(mState->mutex);
             mState->serverStreamMaxOutboxBytes = (maxBytes > 0) ? maxBytes : kServerStreamMaxOutboxBytes;
+            for (auto& [id, r] : mState->serverStreams)
+            {
+                if (r->maybeEmitWritableLocked(/*force=*/false))
+                {
+                    notifyControl = true;
+                }
+            }
         }
-        mState->serverStreamWriteCv.notify_all();
+        if (notifyControl)
+        {
+            mState->controlCv.notify_one();
+        }
     }
 
     // Configure per-session C++ coalescing & backpressure limits after SessionOpen.
@@ -5485,6 +5664,7 @@ public:
         bool finishCstreamNow = false;
         bool finishSstream = false;
         bool cancelSstreamCtx = false;
+        bool notifyControl = false;
         Status st(static_cast<StatusCode>(grpcCode), message);
         {
             std::lock_guard lock(mState->mutex);
@@ -5509,12 +5689,13 @@ public:
             else if (auto sit = mState->serverStreams.find(callId); sit != mState->serverStreams.end())
             {
                 sstream = sit->second;
-                sstream->requestFinishLocked(st, &finishSstream, &cancelSstreamCtx);
+                sstream->requestFinishLocked(
+                    st, &finishSstream, &cancelSstreamCtx, /*forceImmediateCancel=*/false, &notifyControl);
             }
         }
-        if (sstream != nullptr)
+        if (notifyControl)
         {
-            mState->serverStreamWriteCv.notify_all();
+            mState->controlCv.notify_one();
         }
         if (unary != nullptr)
         {
@@ -5538,45 +5719,43 @@ public:
         }
     }
 
-    bool sendServerStream(uint64_t callId, nb::bytes const& data)
+    int sendServerStream(uint64_t callId, nb::bytes const& data)
     {
         std::string copy(data.c_str(), data.size());
         nb::gil_scoped_release release;
         ServerStreamReactor* reactor = nullptr;
         bool shouldWrite = false;
-        bool accepted = false;
+        int result = kServerStreamSendClosed;
         {
-            std::unique_lock lock(mState->mutex);
-            while (true)
+            std::lock_guard lock(mState->mutex);
+            if (mState->stopped.load(std::memory_order_acquire))
             {
-                if (mState->stopped.load(std::memory_order_acquire))
-                {
-                    return false;
-                }
-                auto it = mState->serverStreams.find(callId);
-                if (it == mState->serverStreams.end())
-                {
-                    return false;
-                }
-                reactor = it->second;
-                if (!reactor->isAcceptingWritesLocked())
-                {
-                    return false;
-                }
-                if (reactor->canAcceptWriteLocked(mState->serverStreamMaxOutboxBytes))
-                {
-                    break;
-                }
-                mState->serverStreamWriteCv.wait(lock);
+                return kServerStreamSendClosed;
             }
-            accepted = reactor->enqueueWriteLocked(std::move(copy), &shouldWrite);
+            auto it = mState->serverStreams.find(callId);
+            if (it == mState->serverStreams.end())
+            {
+                return kServerStreamSendClosed;
+            }
+            reactor = it->second;
+            if (!reactor->isAcceptingWritesLocked())
+            {
+                return kServerStreamSendClosed;
+            }
+            if (!reactor->canAcceptWriteLocked(mState->serverStreamMaxOutboxBytes))
+            {
+                reactor->markWriterWaitingLocked();
+                return kServerStreamSendFull;
+            }
+            result = reactor->enqueueWriteLocked(std::move(copy), &shouldWrite) ? kServerStreamSendQueued
+                                                                                : kServerStreamSendClosed;
         }
         if (shouldWrite && reactor != nullptr)
         {
             reactor->startPreparedWrite();
             reactor->removeHold();
         }
-        return accepted;
+        return result;
     }
 
     void finishServerStream(uint64_t callId, int grpcCode, std::string const& message)
@@ -5585,6 +5764,7 @@ public:
         ServerStreamReactor* reactor = nullptr;
         bool shouldFinish = false;
         bool shouldCancelCtx = false;
+        bool notifyControl = false;
         Status st = (grpcCode == 0) ? Status::OK : Status(static_cast<StatusCode>(grpcCode), message);
         {
             std::lock_guard lock(mState->mutex);
@@ -5594,9 +5774,13 @@ public:
                 return;
             }
             reactor = it->second;
-            reactor->requestFinishLocked(st, &shouldFinish, &shouldCancelCtx);
+            reactor->requestFinishLocked(
+                st, &shouldFinish, &shouldCancelCtx, /*forceImmediateCancel=*/false, &notifyControl);
         }
-        mState->serverStreamWriteCv.notify_all();
+        if (notifyControl)
+        {
+            mState->controlCv.notify_one();
+        }
         if (shouldFinish && reactor != nullptr)
         {
             reactor->finishNow(st);
@@ -5722,7 +5906,6 @@ public:
             }
             mState->eventCv.notify_all();
             mState->controlCv.notify_all();
-            mState->serverStreamWriteCv.notify_all();
         }
         for (auto* r : pausedSessionsToRelease)
         {

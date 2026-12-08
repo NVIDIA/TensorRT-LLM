@@ -16,12 +16,15 @@ Implements:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
 import math
 import os
 import sys
+import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence, Sized
 from pathlib import Path
 from typing import SupportsIndex, SupportsInt
@@ -539,12 +542,354 @@ def _query_engine_config(llm: object) -> dict[str, object] | None:
     return None
 
 
+# Neutral override values for generation_config.json sampling defaults (mirrors
+# tensorrt_llm.sampling_params._GENERATION_CONFIG_SAMPLING_FIELDS).
+_GENERATION_CONFIG_SAMPLING_FIELDS: frozenset[str] = frozenset(
+    {
+        "early_stopping",
+        "length_penalty",
+        "min_p",
+        "no_repeat_ngram_size",
+        "repetition_penalty",
+        "temperature",
+        "top_k",
+        "top_p",
+    }
+)
+
+_NEUTRAL_SAMPLING_OVERRIDE: dict[str, int | float] = {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "no_repeat_ngram_size": 0,
+    "length_penalty": 0.0,
+    "early_stopping": 1,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class UnservableGenerationDefault:
+    """Describes a ``generation_config.json`` default that this deploy cannot serve when omitted.
+
+    When ``only_for_multi_sequence`` is True, the default is only unservable for aggregated
+    requests with ``num_sequences > 1`` unless ``TLLM_ALLOW_N_GREEDY_DECODING`` is set.
+    """
+
+    field_name: str
+    configured_value: object
+    neutral_value: int | float
+    reason: str
+    only_for_multi_sequence: bool = False
+
+
+_UNSERVABLE_GEN_DEFAULTS_LOCK = threading.Lock()
+_UNSERVABLE_GEN_DEFAULTS_BY_ID: dict[int, tuple[UnservableGenerationDefault, ...]] = {}
+_UNSERVABLE_GEN_DEFAULTS_BY_SIG: dict[bytes, tuple[UnservableGenerationDefault, ...]] = {}
+_UNSERVABLE_GEN_DEFAULTS_REFS: dict[int, weakref.ReferenceType[object]] = {}
+_UNSERVABLE_GEN_DEFAULTS_SIG_MAX = 256
+
+
+def _capabilities_default_signature(capabilities: ProtoMessage) -> bytes | None:
+    """Build a compact content signature matching cloned/filtered Capabilities snapshots."""
+    if not (capabilities.HasField("model") or capabilities.HasField("sampling")):
+        return None
+    parts = [
+        capabilities.model.SerializeToString(deterministic=True)
+        if capabilities.HasField("model")
+        else b"",
+        capabilities.sampling.SerializeToString(deterministic=True)
+        if capabilities.HasField("sampling")
+        else b"",
+        capabilities.beam.SerializeToString(deterministic=True)
+        if capabilities.HasField("beam")
+        else b"",
+        capabilities.spec.SerializeToString(deterministic=True)
+        if capabilities.HasField("spec")
+        else b"",
+        capabilities.disagg.instance_id.encode("utf-8") if capabilities.HasField("disagg") else b"",
+    ]
+    return hashlib.sha256(b"\x00".join(parts)).digest()
+
+
+def _attach_unservable_generation_defaults(
+    capabilities: ProtoMessage,
+    defaults: Sequence[UnservableGenerationDefault],
+) -> None:
+    """Associate unservable ``generation_config.json`` defaults with ``capabilities`` without mutating protos."""
+    items = tuple(defaults)
+    cap_id = id(capabilities)
+    sig = _capabilities_default_signature(capabilities)
+    with _UNSERVABLE_GEN_DEFAULTS_LOCK:
+        if not items:
+            _UNSERVABLE_GEN_DEFAULTS_BY_ID.pop(cap_id, None)
+            _UNSERVABLE_GEN_DEFAULTS_REFS.pop(cap_id, None)
+            if sig is not None:
+                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.pop(sig, None)
+            return
+        _UNSERVABLE_GEN_DEFAULTS_BY_ID[cap_id] = items
+        try:
+            ref = weakref.ref(
+                capabilities,
+                lambda _r, cid=cap_id: _discard_unservable_generation_defaults(cid),
+            )
+            _UNSERVABLE_GEN_DEFAULTS_REFS[cap_id] = ref
+        except TypeError:
+            pass
+        if sig is not None:
+            if len(_UNSERVABLE_GEN_DEFAULTS_BY_SIG) >= _UNSERVABLE_GEN_DEFAULTS_SIG_MAX:
+                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.pop(next(iter(_UNSERVABLE_GEN_DEFAULTS_BY_SIG)))
+            _UNSERVABLE_GEN_DEFAULTS_BY_SIG[sig] = items
+
+
+def _discard_unservable_generation_defaults(cap_id: int) -> None:
+    with _UNSERVABLE_GEN_DEFAULTS_LOCK:
+        _UNSERVABLE_GEN_DEFAULTS_BY_ID.pop(cap_id, None)
+        _UNSERVABLE_GEN_DEFAULTS_REFS.pop(cap_id, None)
+
+
+def get_unservable_generation_defaults(
+    capabilities: ProtoMessage,
+) -> tuple[UnservableGenerationDefault, ...]:
+    """Return unservable ``generation_config.json`` defaults registered for ``capabilities``."""
+    cap_id = id(capabilities)
+    with _UNSERVABLE_GEN_DEFAULTS_LOCK:
+        found = _UNSERVABLE_GEN_DEFAULTS_BY_ID.get(cap_id)
+        if found is not None:
+            return found
+    sig = _capabilities_default_signature(capabilities)
+    if sig is None:
+        return ()
+    with _UNSERVABLE_GEN_DEFAULTS_LOCK:
+        return _UNSERVABLE_GEN_DEFAULTS_BY_SIG.get(sig, ())
+
+
+def _params_imply_explicit_greedy(
+    *,
+    temperature: float | None,
+    top_p: float | None,
+    top_k: int | None,
+    min_p: float | None,
+) -> bool:
+    """Mirror ``SamplingParams.params_imply_explicit_greedy`` without requiring native bindings."""
+    try:
+        from tensorrt_llm.sampling_params import SamplingParams
+
+        return bool(
+            SamplingParams.params_imply_explicit_greedy(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+            )
+        )
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        return top_k == 1 or top_p == 0.0 or min_p == 1.0 or temperature == 0
+
+
+def _collect_unservable_generation_config_defaults(
+    gen_cfg_values: Mapping[str, object],
+    cap_sampling: ProtoMessage,
+    cap_beam: ProtoMessage,
+    *,
+    is_one_model_spec: bool,
+    penalties_supported: bool,
+    min_p_unsupported: bool,
+) -> list[UnservableGenerationDefault]:
+    """Identify applied ``generation_config.json`` defaults that this deploy cannot serve.
+
+    Checks all fields in ``_GENERATION_CONFIG_SAMPLING_FIELDS`` that ``SamplingParams`` applies
+    when omitted by a request.
+    """
+    unservable: list[UnservableGenerationDefault] = []
+    seen_always: set[str] = set()
+
+    def _add(
+        field_name: str,
+        configured_value: object,
+        reason: str,
+        *,
+        only_for_multi_sequence: bool = False,
+    ) -> None:
+        if not only_for_multi_sequence:
+            if field_name in seen_always:
+                return
+            seen_always.add(field_name)
+        unservable.append(
+            UnservableGenerationDefault(
+                field_name=field_name,
+                configured_value=configured_value,
+                neutral_value=_NEUTRAL_SAMPLING_OVERRIDE[field_name],
+                reason=reason,
+                only_for_multi_sequence=only_for_multi_sequence,
+            )
+        )
+
+    # 1. repetition_penalty != 1.0 without penalty support (or invalid <= 0 / non-finite).
+    raw_rp = gen_cfg_values.get("repetition_penalty")
+    if raw_rp is not None and not isinstance(raw_rp, bool) and isinstance(raw_rp, (int, float)):
+        rp_val = float(raw_rp)
+        if not math.isfinite(rp_val) or rp_val <= 0.0:
+            _add(
+                "repetition_penalty",
+                raw_rp,
+                f"invalid repetition_penalty={raw_rp!r} (must be finite and > 0)",
+            )
+        elif not penalties_supported and not math.isclose(rp_val, 1.0, rel_tol=1e-6, abs_tol=1e-9):
+            _add(
+                "repetition_penalty",
+                raw_rp,
+                "repetition_penalty != 1.0 is unsupported on this deploy (penalties disabled)",
+            )
+
+    # 2. min_p > 0 where min_p is unsupported (or outside [0, 1] / non-finite).
+    raw_mp = gen_cfg_values.get("min_p")
+    eff_mp: float | None = None
+    if raw_mp is not None and not isinstance(raw_mp, bool) and isinstance(raw_mp, (int, float)):
+        mp_val = float(raw_mp)
+        eff_mp = mp_val
+        if not math.isfinite(mp_val) or not (0.0 <= mp_val <= 1.0):
+            _add(
+                "min_p",
+                raw_mp,
+                f"invalid min_p={raw_mp!r} (must be finite in [0.0, 1.0])",
+            )
+        elif min_p_unsupported and mp_val > 0.0:
+            _add(
+                "min_p",
+                raw_mp,
+                "min_p > 0 is unsupported under non-fused one-model speculative decoding",
+            )
+
+    # 3. no_repeat_ngram_size > 0 under one-model speculative decoding (or negative).
+    raw_nr = gen_cfg_values.get("no_repeat_ngram_size")
+    if raw_nr is not None and not isinstance(raw_nr, bool) and isinstance(raw_nr, int):
+        if raw_nr < 0 or raw_nr > _UINT32_MAX:
+            _add(
+                "no_repeat_ngram_size",
+                raw_nr,
+                f"invalid no_repeat_ngram_size={raw_nr!r}",
+            )
+        elif is_one_model_spec and raw_nr > 0:
+            _add(
+                "no_repeat_ngram_size",
+                raw_nr,
+                "no_repeat_ngram_size > 0 is unsupported under one-model speculative decoding",
+            )
+
+    # 4. top_p == 0 or outside (0, 1].
+    raw_tp = gen_cfg_values.get("top_p")
+    eff_tp: float | None = None
+    if raw_tp is not None and not isinstance(raw_tp, bool) and isinstance(raw_tp, (int, float)):
+        tp_val = float(raw_tp)
+        eff_tp = tp_val
+        if not math.isfinite(tp_val) or tp_val == 0.0 or not (0.0 < tp_val <= 1.0):
+            _add(
+                "top_p",
+                raw_tp,
+                f"top_p={raw_tp!r} is outside the servable domain (0.0, 1.0]",
+            )
+
+    # 5. temperature < 0 or non-finite.
+    raw_temp = gen_cfg_values.get("temperature")
+    eff_temp: float | None = None
+    if (
+        raw_temp is not None
+        and not isinstance(raw_temp, bool)
+        and isinstance(raw_temp, (int, float))
+    ):
+        temp_val = float(raw_temp)
+        eff_temp = temp_val
+        if not math.isfinite(temp_val) or temp_val < 0.0:
+            _add(
+                "temperature",
+                raw_temp,
+                f"temperature={raw_temp!r} must be finite and >= 0.0",
+            )
+
+    # 6. top_k < 0 or > uint32 max.
+    raw_tk = gen_cfg_values.get("top_k")
+    eff_tk: int | None = None
+    if raw_tk is not None and not isinstance(raw_tk, bool) and isinstance(raw_tk, int):
+        eff_tk = raw_tk
+        if raw_tk < 0 or raw_tk > _UINT32_MAX:
+            _add(
+                "top_k",
+                raw_tk,
+                f"top_k={raw_tk!r} must be in [0, {_UINT32_MAX}]",
+            )
+
+    # 7. length_penalty < 0 or non-finite.
+    raw_lp = gen_cfg_values.get("length_penalty")
+    if raw_lp is not None and not isinstance(raw_lp, bool) and isinstance(raw_lp, (int, float)):
+        lp_val = float(raw_lp)
+        if not math.isfinite(lp_val) or lp_val < 0.0:
+            _add(
+                "length_penalty",
+                raw_lp,
+                f"length_penalty={raw_lp!r} must be finite and >= 0.0",
+            )
+
+    # 8. Explicit greedy defaults (params_imply_explicit_greedy) reject num_sequences > 1
+    # on AGGREGATED requests unless TLLM_ALLOW_N_GREEDY_DECODING is set.
+    if _params_imply_explicit_greedy(
+        temperature=eff_temp,
+        top_p=eff_tp,
+        top_k=eff_tk,
+        min_p=eff_mp,
+    ):
+        if eff_temp == 0 and "temperature" not in seen_always:
+            _add(
+                "temperature",
+                raw_temp,
+                "temperature=0 implies greedy decoding which is unsupported with num_sequences > 1",
+                only_for_multi_sequence=True,
+            )
+        if eff_tp == 0.0 and "top_p" not in seen_always:
+            _add(
+                "top_p",
+                raw_tp,
+                "top_p=0.0 implies greedy decoding which is unsupported with num_sequences > 1",
+                only_for_multi_sequence=True,
+            )
+        if eff_tk == 1 and "top_k" not in seen_always:
+            _add(
+                "top_k",
+                raw_tk,
+                "top_k=1 implies greedy decoding which is unsupported with num_sequences > 1",
+                only_for_multi_sequence=True,
+            )
+        if eff_mp == 1.0 and "min_p" not in seen_always:
+            _add(
+                "min_p",
+                raw_mp,
+                "min_p=1.0 implies greedy decoding which is unsupported with num_sequences > 1",
+                only_for_multi_sequence=True,
+            )
+
+    # Keep domain arguments referenced for future domain-coupled checks.
+    del cap_sampling, cap_beam
+    return unservable
+
+
 def _apply_generation_config_domain_defaults(
     gen_cfg_values: Mapping[str, object],
     cap_sampling: ProtoMessage,
     cap_beam: ProtoMessage,
-) -> None:
-    """Populate advertised sampling/beam domain ``default_value`` fields from ``generation_config``."""
+    *,
+    is_one_model_spec: bool = False,
+    penalties_supported: bool = True,
+    min_p_unsupported: bool = False,
+) -> list[UnservableGenerationDefault]:
+    """Populate advertised sampling/beam domain ``default_value`` fields from ``generation_config``.
+
+    Returns a list of applied ``generation_config.json`` defaults that this deploy cannot serve
+    when omitted by a request.
+    """
+    filtered_values = {
+        k: v for k, v in gen_cfg_values.items() if k in _GENERATION_CONFIG_SAMPLING_FIELDS
+    }
     float_domains: tuple[tuple[str, ProtoMessage], ...] = (
         ("temperature", cap_sampling.temperature),
         ("top_p", cap_sampling.top_p),
@@ -553,7 +898,7 @@ def _apply_generation_config_domain_defaults(
         ("length_penalty", cap_beam.length_penalty),
     )
     for key, dom in float_domains:
-        raw = gen_cfg_values.get(key)
+        raw = filtered_values.get(key)
         if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
             continue
         fval = float(raw)
@@ -565,7 +910,7 @@ def _apply_generation_config_domain_defaults(
         ("no_repeat_ngram_size", cap_sampling.no_repeat_ngram_size),
     )
     for key, dom in uint32_domains:
-        raw = gen_cfg_values.get(key)
+        raw = filtered_values.get(key)
         if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
             continue
         if not (0 <= raw <= _UINT32_MAX):
@@ -573,7 +918,7 @@ def _apply_generation_config_domain_defaults(
         if _check_int_domain(raw, dom, f"sampling.{key}") is None:
             dom.default_value = raw
 
-    raw_es = gen_cfg_values.get("early_stopping")
+    raw_es = filtered_values.get("early_stopping")
     if isinstance(raw_es, bool):
         es_val: int | None = int(raw_es)
     elif isinstance(raw_es, int) and raw_es >= 0:
@@ -584,6 +929,15 @@ def _apply_generation_config_domain_defaults(
         _check_int_domain(es_val, cap_beam.early_stopping, "sampling.early_stopping") is None
     ):
         cap_beam.early_stopping.default_value = es_val
+
+    return _collect_unservable_generation_config_defaults(
+        filtered_values,
+        cap_sampling,
+        cap_beam,
+        is_one_model_spec=is_one_model_spec,
+        penalties_supported=penalties_supported,
+        min_p_unsupported=min_p_unsupported,
+    )
 
 
 def _is_engine_tracing_active(args: object, *, tracing_enabled: bool | None = None) -> bool:
@@ -1032,11 +1386,17 @@ class CapabilitiesBuilder:
         self._server_role = server_role
         self._tracing_enabled = tracing_enabled
         self._max_seq_len_counts_whole_sequence: bool = False
+        self._unservable_generation_defaults: tuple[UnservableGenerationDefault, ...] = ()
 
     @property
     def max_seq_len_counts_whole_sequence(self) -> bool:
         """Whether the worker-resolved ``max_seq_len`` bounds the whole sequence rather than a CP share."""
         return self._max_seq_len_counts_whole_sequence
+
+    @property
+    def unservable_generation_defaults(self) -> tuple[UnservableGenerationDefault, ...]:
+        """Applied ``generation_config.json`` defaults that this deploy cannot serve when omitted."""
+        return self._unservable_generation_defaults
 
     def build(self) -> ProtoMessage:
         llm = self._llm
@@ -1307,7 +1667,12 @@ class CapabilitiesBuilder:
             else _make_int_domain(PK.Uint32ParamDomain, PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
         )
         dom_no_repeat = (
-            _make_int_domain(PK.Uint32ParamDomain, PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            _make_int_domain(
+                PK.Uint32ParamDomain,
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY,
+                values=(0,),
+                default_value=0,
+            )
             if is_one_model_spec
             else _make_int_domain(PK.Uint32ParamDomain, PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
         )
@@ -1348,7 +1713,9 @@ class CapabilitiesBuilder:
             length_penalty=(
                 _make_float_domain(PK.PARAM_DOMAIN_KIND_RANGE, min_value=0.0, default_value=0.0)
                 if beam_enabled
-                else _make_float_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+                else _make_float_domain(
+                    PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(0.0,), default_value=0.0
+                )
             ),
             early_stopping=(
                 _make_int_domain(
@@ -1367,10 +1734,32 @@ class CapabilitiesBuilder:
             ),
         )
 
+        unservable_gen_defaults: list[UnservableGenerationDefault] = []
         if getattr(args, "generation_config", None) == "auto":
             gen_cfg_explicit = getattr(llm, "_generation_config_explicit_values", None)
             if isinstance(gen_cfg_explicit, Mapping) and gen_cfg_explicit:
-                _apply_generation_config_domain_defaults(gen_cfg_explicit, cap_sampling, cap_beam)
+                unservable_gen_defaults = _apply_generation_config_domain_defaults(
+                    gen_cfg_explicit,
+                    cap_sampling,
+                    cap_beam,
+                    is_one_model_spec=is_one_model_spec,
+                    penalties_supported=penalties_supported,
+                    min_p_unsupported=min_p_unsupported,
+                )
+        self._unservable_generation_defaults = tuple(unservable_gen_defaults)
+        if self._unservable_generation_defaults:
+            summary = ", ".join(
+                f"{item.field_name}={item.configured_value!r} "
+                f"(override with {item.neutral_value!r}"
+                f"{'; n>1 only' if item.only_for_multi_sequence else ''})"
+                for item in self._unservable_generation_defaults
+            )
+            logger.warning(
+                "generation_config.json defines sampling default(s) that this deploy cannot "
+                "serve when omitted: %s. Requests omitting those fields will be rejected "
+                "before admission unless explicitly overridden.",
+                summary,
+            )
 
         # CAP-05 StopCapabilities
         bad_seq_supported = penalties_supported
@@ -1951,7 +2340,7 @@ class CapabilitiesBuilder:
             max_draft_len=max_draft_len,
         )
 
-        return pb.capabilities_pb2.Capabilities(
+        caps = pb.capabilities_pb2.Capabilities(
             model=cap_model,
             tokenizer=tok_fp,
             sampling=cap_sampling,
@@ -1974,6 +2363,8 @@ class CapabilitiesBuilder:
             ext=cap_ext,
             spec=cap_spec,
         )
+        _attach_unservable_generation_defaults(caps, self._unservable_generation_defaults)
+        return caps
 
 
 def build_capabilities(
@@ -2028,6 +2419,9 @@ def filter_capabilities_for_minor(capabilities: ProtoMessage, effective_minor: i
             out.mm.image_routing_version = 0
         if out.HasField("kv") and out.kv.HasField("events"):
             del out.kv.events.sources[:]
+    inherited_defaults = get_unservable_generation_defaults(capabilities)
+    if inherited_defaults:
+        _attach_unservable_generation_defaults(out, inherited_defaults)
     return out
 
 
@@ -2924,6 +3318,7 @@ def validate_request(
     allowed_kv_offload_dir: str | None = None,
     allowed_lora_dir: str | None = None,
     max_seq_len_counts_whole_sequence: bool = False,
+    unservable_generation_defaults: Sequence[UnservableGenerationDefault] | None = None,
 ) -> ProtoMessage | None:
     """Validate a ``request_pb2.Request`` against CAP-01..CAP-21 and ``SessionLimits``.
 
@@ -3444,6 +3839,31 @@ def validate_request(
         e = _check_int_domain(1, cap_beam_outer.beam_width, "sampling.beam_width")
         if e is not None:
             return e
+
+    # 7b. Unservable generation_config.json defaults (TR2-14): checked outside
+    # ``if req.HasField("sampling")`` so requests omitting ``sampling`` altogether are still
+    # rejected before SubmitAck instead of failing post-admission in generate_async.
+    eff_unservable_defaults = (
+        tuple(unservable_generation_defaults)
+        if unservable_generation_defaults is not None
+        else get_unservable_generation_defaults(capabilities)
+    )
+    if eff_unservable_defaults:
+        req_sampling = req.sampling if req.HasField("sampling") else None
+        allow_n_greedy = bool(os.environ.get("TLLM_ALLOW_N_GREEDY_DECODING", None))
+        for item in eff_unservable_defaults:
+            if item.only_for_multi_sequence:
+                if phase != EC.PHASE_AGGREGATED or num_sequences <= 1 or allow_n_greedy:
+                    continue
+            if req_sampling is not None and req_sampling.HasField(item.field_name):
+                continue
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"sampling.{item.field_name} default from generation_config.json "
+                f"({item.configured_value!r}) cannot be served by this deploy ({item.reason}); "
+                f"explicitly pass sampling.{item.field_name}={item.neutral_value!r} to override",
+                field=f"sampling.{item.field_name}",
+            )
 
     # 8. OutputOptions (REQ-47..REQ-51, REQ-56, CAP-06/07/08).
     if req.HasField("output"):
@@ -4524,9 +4944,11 @@ def validate_request(
 __all__ = [
     "CapabilitiesBuilder",
     "DEFAULT_SESSION_LIMITS",
+    "UnservableGenerationDefault",
     "build_capabilities",
     "build_session_limits",
     "compute_tokenizer_fingerprint_pb",
     "filter_capabilities_for_minor",
+    "get_unservable_generation_defaults",
     "validate_request",
 ]

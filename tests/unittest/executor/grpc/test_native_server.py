@@ -456,6 +456,7 @@ class _FakeNativeMod:
     EVT_CLIENT_STREAM_EOF = 8
     EVT_CALL_CANCELLED = 9
     EVT_SESSION_UNSENT_FRAME = 10
+    EVT_SERVER_STREAM_WRITABLE = 11
 
     def __init__(self) -> None:
         self.configured_sessions: list[tuple[int, int, int, int, int, int, int]] = []
@@ -475,9 +476,9 @@ class _FakeNativeMod:
         self.stop_calls: list[float] = []
         self.lifecycle_log: list[str] = []
         self.send_session_message_result: bool = True
-        self.send_server_stream_result: bool = True
+        self.send_server_stream_result: int | bool = 1
         self.reply_unary_result: bool | None = True
-        self.send_server_stream_handler: Callable[[int, bytes], bool] | None = None
+        self.send_server_stream_handler: Callable[[int, bytes], int | bool] | None = None
         self.drain_unsent_handler: Callable[[int], list[bytes]] | None = None
         self.on_stop_hook: Callable[[float], None] | None = None
 
@@ -589,7 +590,7 @@ class _FakeNativeMod:
         self.replied_unaries.append((call_id, data))
         return self.reply_unary_result
 
-    def send_server_stream(self, call_id: int, data: bytes) -> bool:
+    def send_server_stream(self, call_id: int, data: bytes) -> int | bool:
         if self.send_server_stream_handler is not None:
             return self.send_server_stream_handler(call_id, bytes(data))
         return self.send_server_stream_result
@@ -2381,7 +2382,7 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
             if st["found"]:
                 assert st["encoding_bytes"] == 0
 
-            # Client stream should observe UNAVAILABLE (or CANCELLED when write unwound via TryCancel).
+            # Client stream should observe UNAVAILABLE (never overwritten with CANCELLED).
             err_code: grpc.StatusCode | None = None
             try:
                 while True:
@@ -2390,7 +2391,7 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
                         break
             except grpc.aio.AioRpcError as exc:
                 err_code = exc.code()
-            assert err_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED)
+            assert err_code == grpc.StatusCode.UNAVAILABLE
 
             await out_q.put(None)
 
@@ -3978,7 +3979,7 @@ def test_native_bridge_pump_intake_backpressure_pauses_until_loop_drains(
 def test_native_bridge_server_stream_send_runs_off_event_loop_for_backpressure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_run_server_stream offloads blocking cpp.send_server_stream to a worker thread and unblocks on cancel."""
+    """Legacy native modules without EVT_SERVER_STREAM_WRITABLE still offload blocking sends."""
 
     async def _run() -> None:
         send_started = threading.Event()
@@ -3997,6 +3998,8 @@ def test_native_bridge_server_stream_send_runs_off_event_loop_for_backpressure(
                     yield pb.control_pb2.BlobChunk(data=bytes([idx]) * 16)
 
         transport, fake_mod = _make_stub_transport(monkeypatch, blob_servicer=_MultiChunkBlob())
+        # Simulate an older compiled module that does not expose EVT_SERVER_STREAM_WRITABLE.
+        monkeypatch.setattr(fake_mod, "EVT_SERVER_STREAM_WRITABLE", None)
 
         def _blocking_send(_call_id: int, _data: bytes) -> bool:
             send_threads.append(threading.get_ident())
@@ -4033,6 +4036,114 @@ def test_native_bridge_server_stream_send_runs_off_event_loop_for_backpressure(
             grpc.StatusCode.CANCELLED.value[0],
             "cancelled",
         )
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_server_stream_nonblocking_full_resumes_without_executor_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-blocking FULL (2) parks on per-call asyncio.Event and resumes on EVT_SERVER_STREAM_WRITABLE."""
+    import concurrent.futures
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        loop_thread_id = threading.get_ident()
+        send_threads: list[int] = []
+        sent_chunks: list[bytes] = []
+        full_count = 0
+
+        class _MultiChunkBlob(_DummyBlob):
+            async def FetchBlob(
+                self, _req: ProtoMessage, _ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
+                for idx in range(3):
+                    yield pb.control_pb2.BlobChunk(data=bytes([idx + 1]) * 16)
+
+        transport, fake_mod = _make_stub_transport(monkeypatch, blob_servicer=_MultiChunkBlob())
+        transport._loop = loop
+
+        def _nonblocking_send(_call_id: int, data: bytes) -> int:
+            nonlocal full_count
+            send_threads.append(threading.get_ident())
+            if len(sent_chunks) == 1 and full_count < 2:
+                full_count += 1
+                return 2  # FULL
+            sent_chunks.append(data)
+            return 1  # QUEUED
+
+        fake_mod.send_server_stream_handler = _nonblocking_send
+
+        # Saturate a 1-worker default executor to prove non-blocking server-stream backpressure
+        # never uses or waits on default ThreadPoolExecutor workers.
+        tiny_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        prev_pool = getattr(loop, "_default_executor", None)
+        loop.set_default_executor(tiny_pool)
+        release_blocker = threading.Event()
+        blocker_entered = threading.Event()
+
+        def _saturate_pool() -> None:
+            blocker_entered.set()
+            release_blocker.wait(timeout=5.0)
+
+        blocker_fut = loop.run_in_executor(None, _saturate_pool)
+        try:
+            while not blocker_entered.is_set():
+                await asyncio.sleep(0.01)
+
+            ctx = _NativeServicerContext([])
+            task = asyncio.create_task(
+                transport._run_server_stream(
+                    502,
+                    "/trtllm.engine.v1.BlobService/FetchBlob",
+                    pb.control_pb2.FetchBlobRequest(session_id=1, blob_id=1).SerializeToString(),
+                    ctx,
+                )
+            )
+            transport._register_server_stream(502, ctx, task)
+
+            # Yield until first chunk is queued and second chunk hits FULL.
+            for _ in range(20):
+                if full_count == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert full_count == 1
+            assert len(sent_chunks) == 1
+            assert not task.done()
+            assert 502 in transport._server_stream_writable_events
+
+            # First writable signal retries the exact same chunk and hits FULL once more.
+            transport._dispatch_control_events(
+                [(fake_mod.EVT_SERVER_STREAM_WRITABLE, 502, "", b"", [])]
+            )
+            for _ in range(20):
+                if full_count == 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert full_count == 2
+            assert len(sent_chunks) == 1
+            assert not task.done()
+
+            # Second writable signal succeeds and drains the remaining chunks on the loop thread.
+            transport._dispatch_control_events(
+                [(fake_mod.EVT_SERVER_STREAM_WRITABLE, 502, "", b"", [])]
+            )
+            await asyncio.wait_for(task, timeout=2.0)
+
+            assert len(sent_chunks) == 3
+            decoded = [pb.control_pb2.BlobChunk.FromString(raw).data for raw in sent_chunks]
+            assert decoded == [b"\x01" * 16, b"\x02" * 16, b"\x03" * 16]
+            assert all(tid == loop_thread_id for tid in send_threads)
+            assert 502 not in transport._server_stream_writable_events
+            assert fake_mod.finished_server_streams[-1] == (502, 0, "")
+        finally:
+            release_blocker.set()
+            await blocker_fut
+            if prev_pool is not None:
+                loop.set_default_executor(prev_pool)
+            else:
+                setattr(loop, "_default_executor", None)
+            tiny_pool.shutdown(wait=True)
 
     asyncio.run(_run())
 
@@ -5540,5 +5651,73 @@ def test_native_cpp_server_stream_abort_preserves_application_status_after_yield
                 await asyncio.wait_for(call.read(), timeout=3.0)
             assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert "explicit stream application error" in (exc_info.value.details() or "")
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_stalled_slow_consumer_preserves_unavailable_after_server_ends_call() -> None:
+    """Unread slow consumer sees UNAVAILABLE (not CANCELLED) even after server cancels stalled write."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="stalled-slow-consumer-status-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+            limits_overrides={
+                "merge_unconsumed_frames": 0,
+                "merge_unconsumed_bytes": 0,
+                "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
+                "session_stall_timeout_ms": 100,
+            },
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(
+                ch, frontend_label="stalled-slow-consumer", timeout=5.0, rpc_timeout=30.0
+            )
+            cpp = _require_cpp(srv)
+            assert srv.native_transport is not None
+            stream_id = next(iter(srv.native_transport._session_streams))
+
+            # Flood outbound frames without reading so StartWrite() stalls in HTTP/2 flow control
+            # and slow-consumer stall timeout triggers non-OK context cancellation.
+            big_tokens = [7] * 32768
+            for seq in range(1, 32):
+                raw = _serialize_frame_message(
+                    [wire_codec.FrameRow(handle=1, seq=0, tokens=big_tokens)],
+                    frame_seq=seq,
+                    iter_first=seq,
+                )
+                if not cpp.send_session_message(stream_id, raw, True, False, False):
+                    break
+
+            # Keep the client completely unread until the server has ended and evicted the call.
+            await _wait_for(
+                lambda: not cpp._session_stats_for_test(stream_id)["found"],
+                attempts=200,
+                delay_s=0.02,
+            )
+            assert cpp._session_stats_for_test(stream_id)["found"] is False
+
+            # Reading now must observe UNAVAILABLE with the slow-consumer detail, never CANCELLED.
+            err_code: grpc.StatusCode | None = None
+            err_details = ""
+            try:
+                while True:
+                    msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                    if msg == grpc.aio.EOF:
+                        break
+            except grpc.aio.AioRpcError as exc:
+                err_code = exc.code()
+                err_details = exc.details() or ""
+            assert err_code == grpc.StatusCode.UNAVAILABLE, (
+                f"Expected UNAVAILABLE, got {err_code} ({err_details!r})"
+            )
+            assert "slow consumer" in err_details.lower()
+
+            await out_q.put(None)
 
     asyncio.run(_run())

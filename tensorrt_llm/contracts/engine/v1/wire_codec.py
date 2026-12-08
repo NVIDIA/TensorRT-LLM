@@ -24,6 +24,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -50,6 +51,10 @@ _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
 _CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 _CUDA_EVENT_DISABLE_TIMING = 0x2
 _CUDA_EVENT_INTERPROCESS = 0x4
+_CUDA_ERROR_NOT_READY = 600
+_CUDA_IPC_DEFAULT_EVENT_TIMEOUT_S = 5.0
+_CUDA_IPC_EVENT_POLL_INITIAL_S = 0.0005
+_CUDA_IPC_EVENT_POLL_MAX_S = 0.005
 
 # RowFlag bit constants matching common.proto RowFlag
 ROW_FLAG_NONE = 0
@@ -1284,10 +1289,25 @@ def _validate_cuda_ipc_handle_len(data: bytes, label: str, *, allow_empty: bool 
     raise ValueError(f"CUDA IPC {label} must be {expected} bytes, got {len(data)}")
 
 
+class CudaIpcTimeoutError(TimeoutError):
+    """Raised when waiting for a peer CUDA IPC producer event exceeds its deadline."""
+
+
 class _CudaIpcHandleStruct(ctypes.Structure):
     """By-value 64-byte ABI wrapper matching ``cudaIpcMemHandle_t`` / ``cudaIpcEventHandle_t``."""
 
     _fields_ = [("reserved", ctypes.c_char * _CUDA_IPC_HANDLE_BYTES)]
+
+
+class _CudaPointerAttributesStruct(ctypes.Structure):
+    """ABI wrapper matching CUDA 10+ ``struct cudaPointerAttributes``."""
+
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("device", ctypes.c_int),
+        ("devicePointer", ctypes.c_void_p),
+        ("hostPointer", ctypes.c_void_p),
+    ]
 
 
 class _CudaBindingsHandle(Protocol):
@@ -1475,6 +1495,18 @@ class _CudaIpcBackend:
             [ctypes.POINTER(ctypes.c_void_p), _CudaIpcHandleStruct],
         )
         _bind_rt("cudaStreamWaitEvent", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint])
+        event_query_fn = getattr(libcudart, "cudaEventQuery", None)
+        if event_query_fn is not None:
+            setattr(event_query_fn, "argtypes", [ctypes.c_void_p])
+            setattr(event_query_fn, "restype", ctypes.c_int)
+        ptr_attrs_fn = getattr(libcudart, "cudaPointerGetAttributes", None)
+        if ptr_attrs_fn is not None:
+            setattr(
+                ptr_attrs_fn,
+                "argtypes",
+                [ctypes.POINTER(_CudaPointerAttributesStruct), ctypes.c_void_p],
+            )
+            setattr(ptr_attrs_fn, "restype", ctypes.c_int)
         _bind_rt(
             "cudaMemcpyAsync",
             [
@@ -1653,12 +1685,65 @@ class _CudaIpcBackend:
             raise
         return handle_bytes, _CudaIpcEventKeepalive(destroy_fn, ev, device_index=device_index)
 
-    def wait_ipc_event(self, event_handle_bytes: bytes, stream_ptr: int) -> None:
+    def get_pointer_device(self, ptr: int) -> int | None:
+        """Return the CUDA device ordinal owning ``ptr`` via ``cudaPointerGetAttributes``.
+
+        Returns ``None`` if ``cudaPointerGetAttributes`` is unavailable on the loaded backend.
+        """
+        self._ensure_loaded()
+        fn = getattr(self._cudart, "cudaPointerGetAttributes", None)
+        if fn is None:
+            return None
+        if self._mode == "cuda_bindings":
+            err, attrs = fn(int(ptr))
+            self._check_cuda_err(err, "cudaPointerGetAttributes")
+            dev = getattr(attrs, "device", None)
+            if dev is None:
+                return None
+            return int(dev)
+        attrs = _CudaPointerAttributesStruct()
+        err = fn(ctypes.byref(attrs), ctypes.c_void_p(int(ptr)))
+        self._check_cuda_err(err, "cudaPointerGetAttributes")
+        return int(attrs.device)
+
+    def _is_event_ready(self, err: object) -> bool:
+        """Interpret a ``cudaEventQuery`` return code.
+
+        Returns ``True`` on ``cudaSuccess``, ``False`` on ``cudaErrorNotReady``, and raises
+        ``RuntimeError`` on any other CUDA error.
+        """
+        if self._mode == "cuda_bindings":
+            enum_cls = getattr(self._cudart, "cudaError_t")
+            ok_val = getattr(enum_cls, "cudaSuccess")
+            if err == ok_val:
+                return True
+            not_ready_val = getattr(enum_cls, "cudaErrorNotReady", _CUDA_ERROR_NOT_READY)
+            if err == not_ready_val:
+                return False
+            self._check_cuda_err(err, "cudaEventQuery")
+            return True
+        code = int(err)
+        if code == 0:
+            return True
+        if code == _CUDA_ERROR_NOT_READY:
+            return False
+        self._check_cuda_err(err, "cudaEventQuery")
+        return True
+
+    def wait_ipc_event(
+        self,
+        event_handle_bytes: bytes,
+        stream_ptr: int,
+        *,
+        timeout_s: float | None = _CUDA_IPC_DEFAULT_EVENT_TIMEOUT_S,
+        deadline: float | None = None,
+    ) -> None:
         if not event_handle_bytes:
             return
         self._ensure_loaded()
         _validate_cuda_ipc_handle_len(event_handle_bytes, "event_handle")
         open_ev_fn = getattr(self._cudart, "cudaIpcOpenEventHandle")
+        query_ev_fn = getattr(self._cudart, "cudaEventQuery", None)
         wait_fn = getattr(self._cudart, "cudaStreamWaitEvent")
         destroy_fn = getattr(self._cudart, "cudaEventDestroy")
         is_bindings = self._mode == "cuda_bindings"
@@ -1673,11 +1758,34 @@ class _CudaIpcBackend:
             err = open_ev_fn(ctypes.byref(ev), raw_handle)
         self._check_cuda_err(err, "cudaIpcOpenEventHandle")
         try:
-            if is_bindings:
-                (err,) = wait_fn(int(stream_ptr), ev, 0)
+            if query_ev_fn is not None:
+                eff_deadline: float | None = deadline
+                if eff_deadline is None and timeout_s is not None:
+                    eff_deadline = time.monotonic() + max(0.0, float(timeout_s))
+                poll_s = _CUDA_IPC_EVENT_POLL_INITIAL_S
+                while True:
+                    if is_bindings:
+                        (q_err,) = query_ev_fn(ev)
+                    else:
+                        q_err = query_ev_fn(ev)
+                    if self._is_event_ready(q_err):
+                        break
+                    if eff_deadline is not None:
+                        remaining = eff_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            raise CudaIpcTimeoutError(
+                                "Timed out waiting for peer CUDA IPC event to complete"
+                            )
+                        time.sleep(min(poll_s, remaining))
+                    else:
+                        time.sleep(poll_s)
+                    poll_s = min(poll_s * 2.0, _CUDA_IPC_EVENT_POLL_MAX_S)
             else:
-                err = wait_fn(ctypes.c_void_p(int(stream_ptr)), ev, ctypes.c_uint(0))
-            self._check_cuda_err(err, "cudaStreamWaitEvent")
+                if is_bindings:
+                    (err,) = wait_fn(int(stream_ptr), ev, 0)
+                else:
+                    err = wait_fn(ctypes.c_void_p(int(stream_ptr)), ev, ctypes.c_uint(0))
+                self._check_cuda_err(err, "cudaStreamWaitEvent")
         finally:
             self._destroy_event_best_effort(destroy_fn, ev, "opened CUDA IPC event")
 
@@ -1837,10 +1945,14 @@ def open_cuda_ipc_ref(
     byte_length: int = 0,
     shape_override: Sequence[int] | None = None,
     max_bytes: int | None = None,
+    timeout_s: float | None = _CUDA_IPC_DEFAULT_EVENT_TIMEOUT_S,
+    deadline: float | None = None,
 ) -> object:
     """Reconstruct a CUDA torch.Tensor from ``TensorRef.cuda_ipc`` via raw CUDA Runtime IPC.
 
-    Opens the raw ``cudaIpcMemHandle_t``, waits on ``event_handle`` when present, copies the
+    Opens the raw ``cudaIpcMemHandle_t``, validates the opened allocation's device via
+    ``cudaPointerGetAttributes`` (when supported) and address range bounds, polls
+    ``event_handle`` with a bounded deadline via ``cudaEventQuery`` when present, copies the
     requested byte range into a newly allocated owning CUDA tensor (avoiding unaligned-offset
     ``view()`` failures and decoupling consumer lifetime from the producer), synchronizes the
     copy stream, and immediately closes the IPC handle in a ``finally`` block.
@@ -1862,6 +1974,12 @@ def open_cuda_ipc_ref(
     dev_count = int(torch.cuda.device_count())
     if dev_idx >= dev_count:
         raise ValueError(f"CUDA IPC device {dev_idx} out of range [0, {dev_count})")
+    if ref.HasField("device"):
+        ref_dev = int(ref.device)
+        if ref_dev != dev_idx:
+            raise ValueError(
+                f"CUDA IPC device mismatch: TensorRef.device={ref_dev} != cuda_ipc.device={dev_idx}"
+            )
     _validate_cuda_ipc_handle_len(bytes(loc.mem_handle), "mem_handle")
     _validate_cuda_ipc_handle_len(bytes(loc.event_handle), "event_handle", allow_empty=True)
 
@@ -1899,12 +2017,36 @@ def open_cuda_ipc_ref(
     if tdtype is None:
         raise ValueError(f"Installed PyTorch does not support dtype {torch_name!r}")
     if eff_len == 0:
+        if loc.event_handle:
+            with torch.cuda.device(dev_idx):
+                stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+                _wait_ipc_event_bounded(
+                    bytes(loc.event_handle),
+                    stream_ptr,
+                    timeout_s=timeout_s,
+                    deadline=deadline,
+                )
         return torch.empty(tuple(dims), dtype=tdtype, device=f"cuda:{dev_idx}")
 
     with torch.cuda.device(dev_idx):
         opened_ptr = _CUDA_IPC.open_mem_handle(bytes(loc.mem_handle))
         primary_exc: BaseException | None = None
         try:
+            get_ptr_dev = getattr(_CUDA_IPC, "get_pointer_device", None)
+            if callable(get_ptr_dev):
+                actual_dev = get_ptr_dev(opened_ptr)
+                if actual_dev is not None:
+                    actual_dev_int = int(actual_dev)
+                    if actual_dev_int < 0 or actual_dev_int >= dev_count:
+                        raise ValueError(
+                            f"CUDA IPC opened pointer device {actual_dev_int} out of range "
+                            f"[0, {dev_count})"
+                        )
+                    if actual_dev_int != dev_idx:
+                        raise ValueError(
+                            f"CUDA IPC device mismatch: opened allocation resides on device "
+                            f"{actual_dev_int}, expected device {dev_idx}"
+                        )
             mapped_base, mapped_size = _CUDA_IPC.get_address_range(opened_ptr)
             opened_delta = opened_ptr - mapped_base
             if (
@@ -1916,10 +2058,15 @@ def open_cuda_ipc_ref(
                     f"CUDA IPC range [offset={base_offset + req_offset}, len={eff_len}) "
                     f"exceeds mapped allocation size {mapped_size}"
                 )
-            dst = torch.empty(tuple(dims), dtype=tdtype, device=f"cuda:{dev_idx}")
             stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
             if loc.event_handle:
-                _CUDA_IPC.wait_ipc_event(bytes(loc.event_handle), stream_ptr)
+                _wait_ipc_event_bounded(
+                    bytes(loc.event_handle),
+                    stream_ptr,
+                    timeout_s=timeout_s,
+                    deadline=deadline,
+                )
+            dst = torch.empty(tuple(dims), dtype=tdtype, device=f"cuda:{dev_idx}")
             src_ptr = opened_ptr + base_offset + req_offset
             _CUDA_IPC.memcpy_d2d_and_sync(int(dst.data_ptr()), src_ptr, eff_len, stream_ptr)
         except BaseException as exc:
@@ -1935,6 +2082,25 @@ def open_cuda_ipc_ref(
                     "Failed to close CUDA IPC handle during exception cleanup: %s", close_exc
                 )
     return dst
+
+
+def _wait_ipc_event_bounded(
+    event_handle_bytes: bytes,
+    stream_ptr: int,
+    *,
+    timeout_s: float | None,
+    deadline: float | None,
+) -> None:
+    """Invoke ``_CUDA_IPC.wait_ipc_event`` forwarding bounded deadline kwargs when supported."""
+    if isinstance(_CUDA_IPC, _CudaIpcBackend):
+        _CUDA_IPC.wait_ipc_event(
+            event_handle_bytes,
+            stream_ptr,
+            timeout_s=timeout_s,
+            deadline=deadline,
+        )
+        return
+    _CUDA_IPC.wait_ipc_event(event_handle_bytes, stream_ptr)
 
 
 # ============================================================================

@@ -2974,3 +2974,40 @@ def test_blob_fetch_reader_defers_close_until_inflight_pread_finishes(
             assert store._records[bid].active_readers == 0
     finally:
         store.release_all()
+
+
+def test_blob_store_release_session_inputs_respects_is_input_and_active_readers() -> None:
+    """release_session_inputs drops only is_input=True records for the session and defers active reader charge."""
+    from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError, BlobStore
+
+    store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096, enable_shm=False)
+    try:
+        in_a = int(store.put_blob(1, b"input-aaa", is_input=True).blob_id)
+        in_b = int(store.put_blob(1, b"input-bbb", is_input=True).blob_id)
+        out_a = int(store.put_blob(1, b"output-111", is_input=False).blob_id)
+        other_in = int(store.put_blob(2, b"other-sess", is_input=True).blob_id)
+
+        # Open an active FetchBlob reader on in_b so its quota refund is deferred until close().
+        reader = store.open_fetch_reader(in_b, session_id=1, offset=0, length=0)
+        try:
+            released = store.release_session_inputs(1)
+            assert released == 2
+            with pytest.raises(BlobNotFoundError):
+                store.get_bytes(in_a, session_id=1)
+            with pytest.raises(BlobNotFoundError):
+                store.get_bytes(in_b, session_id=1)
+            # Output blob on session 1 and input blob on session 2 remain intact.
+            assert store.get_bytes(out_a, session_id=1) == b"output-111"
+            assert store.get_bytes(other_in, session_id=2) == b"other-sess"
+            # in_b charge remains accounted while reader is open; in_a was refunded immediately.
+            assert store.session_used_bytes(1) == len(b"output-111") + len(b"input-bbb")
+            data, _off, eof, _dig = reader.read_chunk(64)
+            assert data == b"input-bbb" and eof is True
+        finally:
+            reader.close()
+
+        assert store.session_used_bytes(1) == len(b"output-111")
+        # Idempotent repeat call releases 0.
+        assert store.release_session_inputs(1) == 0
+    finally:
+        store.release_all()

@@ -88,10 +88,7 @@ def _close_cuda_ipc_keepalive(keepalive: object) -> None:
 
 
 def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int | None) -> object:
-    try:
-        return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
-    except TypeError:
-        return wire_codec.open_cuda_ipc_ref(ref)
+    return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
 
 
 class BlobError(RuntimeError):
@@ -1255,6 +1252,19 @@ class BlobStore:
                 for bid in bids:
                     if self._drop_record_locked(bid):
                         released += 1
+        return released
+
+    def release_session_inputs(self, session_id: int) -> int:
+        """Release all input-tagged records (``is_input=True``) owned by ``session_id``."""
+        released = 0
+        with self._lock:
+            bids = list(self._by_session.get(session_id, ()))
+            for bid in bids:
+                rec = self._records.get(bid)
+                if rec is None or not rec.is_input:
+                    continue
+                if self._drop_record_locked(bid):
+                    released += 1
         return released
 
     def release_session(self, session_id: int, *, mark_closed: bool = True) -> int:

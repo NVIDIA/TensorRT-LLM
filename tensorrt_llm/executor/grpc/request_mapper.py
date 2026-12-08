@@ -256,10 +256,7 @@ def _release_shared_handle_if_needed(handle: object) -> None:
 
 
 def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int | None) -> object:
-    try:
-        return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
-    except TypeError:
-        return wire_codec.open_cuda_ipc_ref(ref)
+    return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
 
 
 @dataclasses.dataclass
@@ -1021,9 +1018,14 @@ def _decode_first_gen_logprobs(
     entries: Sequence[ProtoMessage],
     *,
     simple_format: bool,
-    want_logprob_rank: bool = True,
 ) -> list[float | dict[int, dict[str, object]]]:
-    """Decode ``KvHandoff.first_gen_logprobs`` into scalar floats or token logprob dicts."""
+    """Decode ``KvHandoff.first_gen_logprobs`` into scalar floats or token logprob dicts.
+
+    Always preserves handoff ranks and top-k candidate positions regardless of
+    ``output.logprob_rank`` so tie ordering and narrower generation-leg ``logprobs``
+    slicing remain exact; ``extract_token_logprobs`` omits the rank column on output
+    whenever ``logprob_rank`` is False.
+    """
     lps: list[float | dict[int, dict[str, object]]] = []
     for flp in entries:
         tok_id = int(flp.token_id)
@@ -1032,8 +1034,8 @@ def _decode_first_gen_logprobs(
             lps.append(float(flp.logprob))
             continue
         sampled_lp = float(flp.logprob)
-        sampled_rank: int | None = (rk if rk > 0 else None) if want_logprob_rank else None
-        can_infer_sampled_rank = want_logprob_rank and len(flp.topk) > 1
+        sampled_rank: int | None = rk if rk > 0 else None
+        can_infer_sampled_rank = len(flp.topk) > 1
         for position, cand in enumerate(flp.topk, 1):
             if int(cand.token_id) == tok_id:
                 sampled_lp = float(cand.logprob)
@@ -1055,7 +1057,7 @@ def _decode_first_gen_logprobs(
                 cid,
                 {
                     "logprob": float(cand.logprob),
-                    "rank": position if want_logprob_rank else None,
+                    "rank": position,
                 },
             )
         lps.append(entry)
@@ -1067,7 +1069,6 @@ def _map_disagg_params(
     *,
     phase: int,
     logprobs_simple_format: bool = False,
-    want_logprob_rank: bool | None = None,
 ) -> tuple[object | None, ProtoMessage | None]:
     """Map Request.disagg into (DisaggregatedParams, parsed KvHandoff | None)."""
     EC = pb.common_pb2
@@ -1116,13 +1117,9 @@ def _map_disagg_params(
         if handoff.HasField("remote_tail_start"):
             kw["remote_tail_start"] = int(handoff.remote_tail_start)
         if handoff.first_gen_logprobs:
-            effective_want_rank = (
-                _extract_want_logprob_rank(req) if want_logprob_rank is None else want_logprob_rank
-            )
             kw["first_gen_log_probs"] = _decode_first_gen_logprobs(
                 handoff.first_gen_logprobs,
                 simple_format=logprobs_simple_format,
-                want_logprob_rank=effective_want_rank,
             )
         if handoff.first_gen_logits:
             kw["first_gen_logits"] = [_decode_inline_tensor(t) for t in handoff.first_gen_logits]
@@ -1254,13 +1251,11 @@ class RequestMapper:
         )
         phase = int(req.phase)
 
-        want_logprob_rank = _extract_want_logprob_rank(req)
         logprobs_simple_format = _compute_logprobs_simple_format(req)
         disagg_params, parsed_handoff = _map_disagg_params(
             req,
             phase=phase,
             logprobs_simple_format=logprobs_simple_format,
-            want_logprob_rank=want_logprob_rank,
         )
         try:
             is_gen_only = phase == pb.common_pb2.PHASE_GENERATION_ONLY

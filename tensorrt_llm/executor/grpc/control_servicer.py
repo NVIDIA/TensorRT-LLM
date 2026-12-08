@@ -35,7 +35,6 @@ from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 
 from .blob_store import BlobQuotaExceededError
 from .capabilities import (
-    _build_rendezvous_tickets,
     _normalize_optional_dir,
     _resolve_lora_path,
     _sleep_config_enabled,
@@ -48,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 _PROBE_TIMEOUT_SECONDS = 30.0
 _HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
+_STARTUP_METRICS_TIMEOUT_SECONDS = 2.0
 _KV_POLL_TIMEOUT_SECONDS = 5.0
 _DEFAULT_ITER_STATS_BUFFER = 1000
 _DEFAULT_KV_EVENTS_BUFFER = 4096
@@ -360,7 +360,9 @@ def _convert_iteration_stat(raw: object) -> ProtoMessage:
         return pb.stats_pb2.IterationStats(iter=int(getattr(raw, "iter", 0) or 0))
 
     raw_ts_ns = raw.get("timestamp_ns")
-    timestamp_ns = int(raw_ts_ns) if raw_ts_ns is not None else time.monotonic_ns()
+    # 0 means the producer did not report a monotonic timestamp; do not synthesize
+    # conversion time (which collapses distinct iterations drained in the same batch).
+    timestamp_ns = int(raw_ts_ns) if raw_ts_ns is not None else 0
 
     raw_wall_ms = raw.get("wall_time_unix_ms")
     if raw_wall_ms is not None:
@@ -826,7 +828,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         max_inline_memory_report_bytes: int = _MAX_INLINE_MEMORY_REPORT_BYTES,
         max_send_message_bytes: int | None = None,
         admin_api_key: str | None = None,
-        allow_unauthenticated_unix_admin: bool = True,
+        allow_unauthenticated_unix_admin: bool = False,
         check_engine_health: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._llm = llm
@@ -854,6 +856,10 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         self._check_engine_health_fn = check_engine_health
         self._local_health_task: asyncio.Task[bool] | None = None
         self._local_health_deadline: float | None = None
+        self._startup_metrics_task: asyncio.Task[object] | None = None
+        self._startup_metrics_deadline: float | None = None
+        self._startup_metrics_resolved: bool = False
+        self._cached_llm_startup_metrics: dict[str, float] | None = None
 
         caps = session_servicer.capabilities
         iter_max = (
@@ -950,6 +956,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             tasks.append(self._local_health_task)
             self._local_health_task = None
             self._local_health_deadline = None
+        if self._startup_metrics_task is not None:
+            if not self._startup_metrics_task.done():
+                self._startup_metrics_task.cancel()
+            tasks.append(self._startup_metrics_task)
+            self._startup_metrics_task = None
+            self._startup_metrics_deadline = None
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1038,34 +1050,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     async def _current_capabilities_with_loras(self) -> ProtoMessage:
         cur_fn = getattr(self._session, "current_capabilities", None)
         if callable(cur_fn):
-            caps = cur_fn()
-        else:
-            caps = pb.capabilities_pb2.Capabilities()
-            caps.CopyFrom(self._session.capabilities)
-            if self._lora_registry is not None and caps.HasField("lora"):
-                del caps.lora.loaded[:]
-                caps.lora.loaded.extend(self._lora_registry.list_adapters())
-        # Refresh CAP-15 rendezvous dynamically if transceiver became ready after startup.
-        if (
-            caps.HasField("disagg")
-            and bool(caps.disagg.transfer_backend)
-            and not caps.disagg.rendezvous
-        ):
-            try:
-                executor = getattr(self._llm, "_executor", None)
-                getter = getattr(executor, "get_disaggregated_params", None)
-                dparams = await _maybe_call(getter) if callable(getter) else {}
-                tickets = _build_rendezvous_tickets(
-                    dparams,
-                    caps.disagg.instance_id,
-                    caps.disagg.transfer_backend,
-                )
-                if tickets:
-                    caps.disagg.rendezvous.extend(tickets)
-                    del self._session.capabilities.disagg.rendezvous[:]
-                    self._session.capabilities.disagg.rendezvous.extend(tickets)
-            except Exception as exc:
-                logger.debug("dynamic disagg rendezvous refresh failed: %s", exc)
+            return cur_fn()
+        caps = pb.capabilities_pb2.Capabilities()
+        caps.CopyFrom(self._session.capabilities)
+        if self._lora_registry is not None and caps.HasField("lora"):
+            del caps.lora.loaded[:]
+            caps.lora.loaded.extend(self._lora_registry.list_adapters())
         return caps
 
     def _engine_is_healthy(self) -> bool:
@@ -1145,18 +1135,77 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     # ---- CTL-01 GetInfo ----
 
+    def _on_startup_metrics_done(self, task: asyncio.Task[object]) -> None:
+        if self._startup_metrics_task is not task:
+            return
+        self._startup_metrics_task = None
+        self._startup_metrics_deadline = None
+        if task.cancelled():
+            return
+        try:
+            raw = task.result()
+        except Exception as exc:
+            logger.warning("Reading LLM.startup_metrics failed: %s", exc)
+            return
+        flattened: dict[str, float] = {}
+        if isinstance(raw, Mapping):
+            _flatten_startup_metrics(raw, flattened)
+        self._cached_llm_startup_metrics = flattened
+        self._startup_metrics_resolved = True
+
+    async def _get_llm_startup_metrics_bounded(self) -> dict[str, float]:
+        """Read ``self._llm.startup_metrics`` single-flight with a bounded shared deadline.
+
+        Never spawns a second worker thread while an earlier read is still in flight; if a
+        slow read completes after its deadline, its done callback caches the result for
+        subsequent ``GetInfo`` calls.
+        """
+        if self._startup_metrics_resolved:
+            return dict(self._cached_llm_startup_metrics or {})
+
+        now = time.monotonic()
+        task = self._startup_metrics_task
+        deadline = self._startup_metrics_deadline
+        if task is not None and task.done():
+            self._on_startup_metrics_done(task)
+            if self._startup_metrics_resolved:
+                return dict(self._cached_llm_startup_metrics or {})
+            task = None
+            deadline = None
+
+        if task is None:
+            task = asyncio.create_task(
+                asyncio.to_thread(getattr, self._llm, "startup_metrics", None)
+            )
+            deadline = now + _STARTUP_METRICS_TIMEOUT_SECONDS
+            self._startup_metrics_task = task
+            self._startup_metrics_deadline = deadline
+            task.add_done_callback(self._on_startup_metrics_done)
+        else:
+            remaining = (deadline - now) if deadline is not None else 0.0
+            if remaining <= 0.0:
+                return {}
+
+        remaining = max(0.0, (deadline - time.monotonic()) if deadline is not None else 0.0)
+        done, _ = await asyncio.wait((task,), timeout=remaining)
+        if not done:
+            logger.warning(
+                "Reading LLM.startup_metrics timed out after %.1fs",
+                _STARTUP_METRICS_TIMEOUT_SECONDS,
+            )
+            return {}
+        # Ensure callback state is applied immediately before returning.
+        self._on_startup_metrics_done(task)
+        return dict(self._cached_llm_startup_metrics or {})
+
     async def GetInfo(
         self, request: ProtoMessage, context: grpc.aio.ServicerContext
     ) -> ProtoMessage:
         del request, context
         startup = dict(self._startup_metrics_ms)
-        try:
-            llm_startup = await asyncio.to_thread(getattr, self._llm, "startup_metrics", None)
-        except Exception as exc:
-            logger.warning("Reading LLM.startup_metrics failed: %s", exc)
-            llm_startup = None
-        if isinstance(llm_startup, Mapping):
-            _flatten_startup_metrics(llm_startup, startup)
+        llm_startup = await self._get_llm_startup_metrics_bounded()
+        if llm_startup:
+            startup.update(llm_startup)
 
         caps = await self._current_capabilities_with_loras()
         resp = pb.control_pb2.GetInfoResponse(
@@ -1204,6 +1253,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             pb.control_pb2.RUNTIME_MEMORY_STATE_PARKED,
             pb.control_pb2.RUNTIME_MEMORY_STATE_WAKING,
         ) or bool(info.parked_tags)
+        self._runtime_parked_tags = set(str(t) for t in info.parked_tags)
         self._runtime_parked = parked
         return parked
 
@@ -1352,6 +1402,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     def _probe_requires_two_tokens(self) -> bool:
         """Return True when the model forces a leading BOS token (e.g. BART/mBART)."""
+        gen_cfg = getattr(self._llm, "_generation_config", None)
+        if getattr(gen_cfg, "forced_bos_token_id", None) is not None:
+            return True
         hf_cfg = getattr(self._llm, "_hf_model_config", None)
         if hf_cfg is None:
             hf_cfg = getattr(getattr(self._llm, "args", None), "hf_model_config", None)
@@ -2383,6 +2436,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         is_sleep: bool,
         tags_list: Sequence[str] = (),
         rollback: bool = False,
+        prev_parked: bool = False,
+        prev_tags: set[str] | None = None,
     ) -> None:
         """Keep readiness health synchronized with runtime sleep/wakeup transitions."""
         if is_sleep:
@@ -2397,7 +2452,14 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         if rollback:
             backend_parked = await self._query_backend_runtime_parked()
-            still_parked = False if backend_parked is None else backend_parked
+            if backend_parked is None:
+                if prev_tags is not None:
+                    self._runtime_parked_tags = set(prev_tags)
+                still_parked = bool(prev_parked or self._runtime_parked_tags)
+            else:
+                still_parked = backend_parked
+                if not still_parked:
+                    self._runtime_parked_tags.clear()
         elif tags_list:
             self._runtime_parked_tags.difference_update(str(t) for t in tags_list)
             still_parked = bool(self._runtime_parked_tags)
@@ -2431,6 +2493,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         is_sleep = llm_method == "sleep"
         primary_fn = self._find_backend_method(primary_method, executor)
         if primary_fn is not None:
+            prev_parked = self._runtime_parked
+            prev_tags = set(self._runtime_parked_tags)
             if is_sleep:
                 # Publish NOT_SERVING readiness before parking weights/KV cache.
                 await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=tags_list)
@@ -2438,20 +2502,32 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 await _maybe_call(primary_fn, tags_list or None)
             except BaseException:
                 if is_sleep:
-                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                    await self._sync_health_after_sleep_wakeup(
+                        is_sleep=False,
+                        rollback=True,
+                        prev_parked=prev_parked,
+                        prev_tags=prev_tags,
+                    )
                 raise
             await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=tags_list)
             return pb.control_pb2.AdminResponse(message="ok")
 
         llm_fn = getattr(self._llm, llm_method, None)
         if callable(llm_fn):
+            prev_parked = self._runtime_parked
+            prev_tags = set(self._runtime_parked_tags)
             if is_sleep:
                 await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=tags_list)
             try:
                 await _maybe_call(llm_fn, tags_list or None)
             except BaseException:
                 if is_sleep:
-                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                    await self._sync_health_after_sleep_wakeup(
+                        is_sleep=False,
+                        rollback=True,
+                        prev_parked=prev_parked,
+                        prev_tags=prev_tags,
+                    )
                 raise
             await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=tags_list)
             return pb.control_pb2.AdminResponse(message="ok")
@@ -2468,13 +2544,20 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 else await self._default_wakeup_tags(executor)
             )
             eff_tags = tags_list or default_tags
+            prev_parked = self._runtime_parked
+            prev_tags = set(self._runtime_parked_tags)
             if is_sleep:
                 await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=eff_tags)
             try:
                 await _maybe_call(exec_fn, eff_tags)
             except BaseException:
                 if is_sleep:
-                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                    await self._sync_health_after_sleep_wakeup(
+                        is_sleep=False,
+                        rollback=True,
+                        prev_parked=prev_parked,
+                        prev_tags=prev_tags,
+                    )
                 raise
             await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=eff_tags)
             return pb.control_pb2.AdminResponse(message="ok")
@@ -2499,8 +2582,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         if self._allow_unauthenticated_unix_admin:
             return None
         return (
-            "Admin RPC requires authentication on non-unix bindings: configure "
-            "admin_api_key or TLLM_ENGINE_GRPC_ADMIN_API_KEY"
+            "Admin RPC requires authentication on this binding: configure "
+            "admin_api_key or TLLM_ENGINE_GRPC_ADMIN_API_KEY (or bind a unix: socket "
+            "inside a private 0700 directory)"
         )
 
     def _memory_report_fits_outbound(self, report_info: ProtoMessage) -> bool:

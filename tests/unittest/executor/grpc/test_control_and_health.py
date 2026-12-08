@@ -1181,15 +1181,18 @@ def test_admin_release_resume_collective_rpc_resource_governor_and_executor_slee
 def test_dynamic_rendezvous_ticket_populates_ctx_instance_id_and_transfer_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GetInfo dynamically refreshes disagg RendezvousTicket with ctx_instance_id and transfer_backend."""
+    """GetInfo serves SessionServiceServicer.current_capabilities() rendezvous without duplicate polling."""
 
     async def _run() -> None:
         llm = FakeLLM(disagg_backend="nixl")
         ready = False
+        calls = 0
 
         def _get_disagg_params() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
             if not ready:
-                return {}
+                raise RuntimeError("transceiver not ready yet")
             return {
                 "ctx_info_endpoint": ["tcp://10.0.0.1:9500", "tcp://10.0.0.1:9501"],
                 "ctx_dp_rank": 3,
@@ -1198,19 +1201,38 @@ def test_dynamic_rendezvous_ticket_populates_ctx_instance_id_and_transfer_backen
         monkeypatch.setattr(
             llm._executor, "get_disaggregated_params", _get_disagg_params, raising=False
         )
-        async with _control_client(llm, "m-rdv", instance_id="ctx-late-01") as (_server, ctl, _ch):
+        async with _control_client(llm, "m-rdv", instance_id="ctx-late-01") as (server, ctl, _ch):
             info_before = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
             assert len(info_before.capabilities.disagg.rendezvous) == 0
 
+            # Let the first background refresh finish its transient failure, then turn ready=True
+            # and trigger another GetInfo which schedules SessionServiceServicer's single-flight
+            # refresh without ControlServiceServicer making a separate get_disaggregated_params call.
+            for _ in range(20):
+                if server.session_servicer._rendezvous_refresh_task is None:
+                    break
+                await asyncio.sleep(0.01)
+
             ready = True
-            info_after = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
-            rdv = list(info_after.capabilities.disagg.rendezvous)
+            rdv: list[object] = []
+            for _ in range(40):
+                info_after = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                rdv = list(info_after.capabilities.disagg.rendezvous)
+                if rdv:
+                    break
+                await asyncio.sleep(0.02)
+
             assert len(rdv) == 2
             for idx, ep in enumerate(("tcp://10.0.0.1:9500", "tcp://10.0.0.1:9501")):
                 assert rdv[idx].ctx_instance_id == "ctx-late-01"
                 assert rdv[idx].transfer_backend == "nixl"
                 assert rdv[idx].endpoint == ep
                 assert rdv[idx].attention_dp_rank == 3
+
+            # Subsequent GetInfo calls must not re-poll get_disaggregated_params once resolved.
+            calls_after_resolve = calls
+            await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+            assert calls == calls_after_resolve
 
     run_async(_run())
 
@@ -1488,6 +1510,7 @@ def test_convert_iteration_stat_full_fields_and_none_optional_timing_keys() -> N
     }
     msg = _convert_iteration_stat(raw_full)
     assert msg.iter == 42
+    assert msg.timestamp_ns == 0
     assert msg.wall_time_unix_ms > 0
     assert msg.iter_latency_ms == pytest.approx(5.25)
     assert msg.new_active_requests_queue_latency_ms == pytest.approx(1.75)
@@ -1548,6 +1571,11 @@ def test_convert_iteration_stat_full_fields_and_none_optional_timing_keys() -> N
     assert not msg_nones.HasField("gpu_forward_ms")
     assert not msg_nones.HasField("rank")
     assert msg_nones.iter_latency_ms == 0.0
+    assert msg_nones.timestamp_ns == 0
+
+    # Explicit producer timestamp_ns is preserved verbatim.
+    msg_explicit_ts = _convert_iteration_stat({"iter": 44, "timestamp_ns": 1234567890})
+    assert msg_explicit_ts.timestamp_ns == 1234567890
 
 
 def test_get_load_unset_timestamp_per_dp_rank_adp_gating_and_rank_running_sum(
@@ -2669,7 +2697,7 @@ def test_admin_get_memory_report_blob_quota_exceeded_returns_resource_exhausted(
 def test_admin_authentication_tcp_fail_closed_api_key_and_unix_allowlist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Admin RPC fails closed on unauthenticated TCP, accepts valid API keys, and allows unix: sockets."""
+    """Admin RPC fails closed on unauthenticated TCP, enforces private 0700 unix: dir, and accepts API keys."""
 
     async def _run() -> None:
         # 1) Non-unix TCP binding without admin_api_key rejects Admin with PERMISSION_DENIED.
@@ -2714,8 +2742,55 @@ def test_admin_authentication_tcp_fail_closed_api_key_and_unix_allowlist(
             r2 = await ctl.Admin(req, metadata=(("authorization", "Bearer super-secret-token"),))
             assert r2.message == "ok"
 
-        # 3) Unix domain socket binding allows unauthenticated Admin when no admin_api_key is configured.
-        sock_path = tmp_path / "admin.sock"
+        # 3) unix-abstract: without admin_api_key fails construction when admin is enabled.
+        with pytest.raises(ValueError, match="admin_api_key"):
+            EngineGrpcServer(
+                "unix-abstract:trtllm_admin_test_unauth",
+                0,
+                FakeLLM(enable_admin=True),
+                "m-admin-abstract",
+                admin_capabilities={"reset_prefix_cache": True},
+                health_check_interval_s=0,
+                server_impl="python",
+            )
+
+        # 4) unix: socket inside a non-private (0755) directory without admin_api_key fails construction.
+        public_dir = tmp_path / "public_sock_dir"
+        public_dir.mkdir(mode=0o755)
+        public_dir.chmod(0o755)
+        with pytest.raises(ValueError, match="0700"):
+            EngineGrpcServer(
+                f"unix://{public_dir / 'admin.sock'}",
+                0,
+                FakeLLM(enable_admin=True),
+                "m-admin-unix-public",
+                admin_capabilities={"reset_prefix_cache": True},
+                health_check_interval_s=0,
+                server_impl="python",
+            )
+
+        # 5) unix: socket inside a symlinked parent directory without admin_api_key fails construction.
+        private_target = tmp_path / "private_target"
+        private_target.mkdir(mode=0o700)
+        private_target.chmod(0o700)
+        symlink_dir = tmp_path / "symlink_sock_dir"
+        symlink_dir.symlink_to(private_target)
+        with pytest.raises(ValueError, match="symlink"):
+            EngineGrpcServer(
+                f"unix://{symlink_dir / 'admin.sock'}",
+                0,
+                FakeLLM(enable_admin=True),
+                "m-admin-unix-symlink",
+                admin_capabilities={"reset_prefix_cache": True},
+                health_check_interval_s=0,
+                server_impl="python",
+            )
+
+        # 6) unix: socket inside a private (0700) directory allows unauthenticated Admin.
+        private_dir = tmp_path / "private_sock_dir"
+        private_dir.mkdir(mode=0o700)
+        private_dir.chmod(0o700)
+        sock_path = private_dir / "admin.sock"
         unix_addr = f"unix://{sock_path}"
         llm_unix = FakeLLM(enable_admin=True)
         srv_unix = EngineGrpcServer(
@@ -2739,6 +2814,35 @@ def test_admin_authentication_tcp_fail_closed_api_key_and_unix_allowlist(
                 assert r_unix.message == "ok"
         finally:
             await srv_unix.stop()
+
+        # 7) Non-private unix: socket with explicit admin_api_key is permitted and enforces the key.
+        keyed_unix_addr = f"unix://{public_dir / 'admin_keyed.sock'}"
+        srv_unix_keyed = EngineGrpcServer(
+            keyed_unix_addr,
+            0,
+            FakeLLM(enable_admin=True),
+            "m-admin-unix-keyed",
+            admin_capabilities={"reset_prefix_cache": True},
+            admin_api_key="unix-secret",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        await srv_unix_keyed.start()
+        try:
+            async with grpc.aio.insecure_channel(keyed_unix_addr) as ch_unix_keyed:
+                ctl_unix_keyed = grpc_stubs.ControlServiceStub(ch_unix_keyed)
+                req = pb.control_pb2.AdminRequest(
+                    reset_prefix_cache=pb.control_pb2.ResetPrefixCacheCommand()
+                )
+                await _assert_rpc_error(
+                    ctl_unix_keyed.Admin(req), grpc.StatusCode.PERMISSION_DENIED
+                )
+                r_ok = await ctl_unix_keyed.Admin(
+                    req, metadata=((_ADMIN_API_KEY_HEADER, "unix-secret"),)
+                )
+                assert r_ok.message == "ok"
+        finally:
+            await srv_unix_keyed.stop()
 
     run_async(_run())
 
@@ -2869,6 +2973,19 @@ def test_health_probe_end_id_forced_bos_and_non_token_input_models() -> None:
             assert h.state == pb.control_pb2.HEALTH_STATE_SERVING
             assert len(llm_bart.submitted_calls) == 1
             sp = llm_bart.submitted_calls[0]["sampling_params"]
+            assert getattr(sp, "end_id", None) == -1
+            assert getattr(sp, "max_tokens", None) == 2
+
+        # 2b) BART/mBART under transformers 5.5+: forced_bos_token_id lives only on
+        #     _generation_config (not _hf_model_config).
+        llm_bart_gen_cfg = FakeLLM()
+        llm_bart_gen_cfg._hf_model_config = types.SimpleNamespace()
+        llm_bart_gen_cfg._generation_config = types.SimpleNamespace(forced_bos_token_id=0)
+        async with _control_client(llm_bart_gen_cfg, "m-probe-bart-gencfg") as (_s2b, ctl, _ch):
+            h = await ctl.Health(pb.control_pb2.HealthRequest(probe=True))
+            assert h.state == pb.control_pb2.HEALTH_STATE_SERVING
+            assert len(llm_bart_gen_cfg.submitted_calls) == 1
+            sp = llm_bart_gen_cfg.submitted_calls[0]["sampling_params"]
             assert getattr(sp, "end_id", None) == -1
             assert getattr(sp, "max_tokens", None) == 2
 
@@ -3638,5 +3755,142 @@ def test_control_live_active_handoffs_sleep_readiness_and_oversized_kv_event() -
             batch = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
             assert batch.truncated is True
             assert [int(ev.event_id) for ev in batch.events] == [11]
+
+    run_async(_run())
+
+
+def test_get_info_startup_metrics_single_flight_bounded_and_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GetInfo reads startup_metrics single-flight with shared deadline, no thread leak, and late cache."""
+    monkeypatch.setattr(
+        "tensorrt_llm.executor.grpc.control_servicer._STARTUP_METRICS_TIMEOUT_SECONDS",
+        0.08,
+    )
+
+    class _SlowStartupLLM(FakeLLM):
+        def __init__(self) -> None:
+            self._startup_metrics_val: dict[str, object] = {}
+            super().__init__()
+            self.calls = 0
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        @property
+        def startup_metrics(self) -> dict[str, object]:
+            self.calls += 1
+            self.entered.set()
+            self.release.wait(timeout=5.0)
+            return {"init": {"load_seconds": 0.25}}
+
+        @startup_metrics.setter
+        def startup_metrics(self, value: dict[str, object]) -> None:
+            self._startup_metrics_val = value
+
+    async def _run() -> None:
+        llm = _SlowStartupLLM()
+        async with _control_client(
+            llm,
+            "m-startup-sf",
+            startup_metrics_ms={"host_init_ms": 5.0},
+        ) as (_srv, ctl, _ch):
+            try:
+                # Two concurrent GetInfo calls share the single in-flight read and both time out
+                # cleanly without spawning a second thread.
+                info1, info2 = await asyncio.gather(
+                    ctl.GetInfo(pb.control_pb2.GetInfoRequest()),
+                    ctl.GetInfo(pb.control_pb2.GetInfoRequest()),
+                )
+                assert llm.calls == 1
+                assert dict(info1.server.startup_metrics_ms) == {"host_init_ms": 5.0}
+                assert dict(info2.server.startup_metrics_ms) == {"host_init_ms": 5.0}
+
+                # Another GetInfo while still in-flight also must not spawn a second thread.
+                info3 = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert llm.calls == 1
+                assert dict(info3.server.startup_metrics_ms) == {"host_init_ms": 5.0}
+
+                # Release the slow property -> done callback caches the late result for future calls.
+                llm.release.set()
+                cached_ms: dict[str, float] = {}
+                for _ in range(40):
+                    info4 = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                    cached_ms = dict(info4.server.startup_metrics_ms)
+                    if "init.load_ms" in cached_ms:
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert llm.calls == 1
+                assert cached_ms["host_init_ms"] == pytest.approx(5.0)
+                assert cached_ms["init.load_ms"] == pytest.approx(250.0)
+
+                # Once resolved and cached, further GetInfo calls never re-invoke the property.
+                info5 = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert llm.calls == 1
+                assert info5.server.startup_metrics_ms["init.load_ms"] == pytest.approx(250.0)
+            finally:
+                llm.release.set()
+
+    run_async(_run())
+
+
+def test_admin_sleep_second_tag_failure_rolls_back_parked_tags_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a second Admin.sleep call fails, rollback restores prior parked state and parked tags."""
+
+    async def _run() -> None:
+        llm = FakeLLM(enable_admin=True)
+        # Simulate a backend without get_memory_status so rollback relies on the pre-sleep snapshot.
+        del llm.get_memory_status
+        orig_release = llm.release
+
+        def _flaky_release(tags: list[str] | None = None) -> None:
+            if tags and "model_weights" in tags:
+                raise RuntimeError("simulated second sleep failure")
+            orig_release(tags)
+
+        monkeypatch.setattr(llm, "release", _flaky_release)
+
+        async with _control_client(
+            llm,
+            "m-sleep-rollback",
+            admin_capabilities={"sleep_wakeup": True},
+            admin_api_key=_TEST_ADMIN_API_KEY,
+        ) as (srv, ctl, _ch):
+            # 1) Sleep tag "kv_cache" succeeds -> parked=True, parked_tags={"kv_cache"}.
+            r1 = await ctl.Admin(
+                pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand(tags=["kv_cache"])),
+                metadata=_TEST_ADMIN_METADATA,
+            )
+            assert r1.message == "ok"
+            assert srv.control_servicer.is_runtime_parked is True
+            assert srv.control_servicer._runtime_parked_tags == {"kv_cache"}
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+
+            # 2) Second sleep on "model_weights" raises -> rollback restores prior snapshot
+            #    (still parked on {"kv_cache"}, NOT {"kv_cache", "model_weights"} and NOT unparked).
+            await _assert_rpc_error(
+                ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        sleep=pb.control_pb2.SleepCommand(tags=["model_weights"])
+                    ),
+                    metadata=_TEST_ADMIN_METADATA,
+                ),
+                grpc.StatusCode.INTERNAL,
+            )
+            assert srv.control_servicer.is_runtime_parked is True
+            assert srv.control_servicer._runtime_parked_tags == {"kv_cache"}
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+
+            # 3) Waking only "kv_cache" now clears all parked tags and restores SERVING.
+            r3 = await ctl.Admin(
+                pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand(tags=["kv_cache"])),
+                metadata=_TEST_ADMIN_METADATA,
+            )
+            assert r3.message == "ok"
+            assert srv.control_servicer.is_runtime_parked is False
+            assert srv.control_servicer._runtime_parked_tags == set()
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
 
     run_async(_run())
