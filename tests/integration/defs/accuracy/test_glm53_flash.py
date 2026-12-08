@@ -496,6 +496,9 @@ class TestGLM53FlashNVFP4(LlmapiAccuracyTestHarness):
     MODEL_NAME = "zai-org/GLM-5.3-Flash"
     MODEL_PATH = f"{llm_models_root()}/GLM-5.3-Flash-NVFP4"
 
+    # NOTE: This case measures GSM8K accuracy with TP4/EP4 and FP8 KV cache.
+    # The RTX PRO 6000 post-merge stages in jenkins/L0_Test.groovy have one GPU.
+    # Restore the registration when a compatible four-rank lane is available.
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
     @parametrize_with_ids("tp_size,ep_size", [(4, 4)])

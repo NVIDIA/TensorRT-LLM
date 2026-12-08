@@ -4036,6 +4036,10 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         ple_host_offload=False,
                         enable_nvmmh=True)
 
+    # NOTE: This case runs NVFP4 accuracy with attention DP4, CUTLASS EP4,
+    # and PLE host offload. The live RTX PRO 6000 stages have one GPU.
+    # Restore the registration when jenkins/L0_Test.groovy has a compatible
+    # four-GPU lane with enough device and host memory for the test below.
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(70000)
