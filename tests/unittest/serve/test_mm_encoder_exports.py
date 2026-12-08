@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
-from test_common.serve.app_factory import AggConfig
+from test_common.serve.app_factory import AggConfig, ServeTestEnv
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -92,7 +92,9 @@ async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_e
 
 
 @pytest.mark.asyncio
-async def test_the_route_rejects_embeddings_before_loading_any_media(serve_env):
+async def test_the_route_rejects_embeddings_before_loading_any_media(
+    serve_env: ServeTestEnv,
+) -> None:
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.MM_ENCODER))
     server.model = "test-model"
     server.allow_request_chat_template = False

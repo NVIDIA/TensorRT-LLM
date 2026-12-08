@@ -127,9 +127,11 @@ def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     assert mm_input.multimodal_run_positions == [3, 8]
     assert mm_input.multimodal_run_lengths == [2, 2]
     assert params.get_item_layout() == ((("video", 0),), (4,))
-    torch.testing.assert_close(
-        params.multimodal_data["multimodal_embedding"][0], video["mm_embeddings"]
-    )
+    sent = video["mm_embeddings"]
+    (accepted,) = params.multimodal_data["multimodal_embedding"]
+    torch.testing.assert_close(accepted, sent)
+    # A compact tensor is passed on without a copy.
+    assert accepted.untyped_storage().data_ptr() == sent.untyped_storage().data_ptr()
     # Qwen3 MRoPE: each frame is a (1, h=2, w=1) block placed after its timestamp
     # and vision-start text tokens; text resumes at the block maximum + 1.
     expected = [
