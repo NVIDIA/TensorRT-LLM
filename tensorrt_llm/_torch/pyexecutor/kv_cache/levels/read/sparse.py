@@ -621,13 +621,19 @@ class CacheLevelsBatch:
         lengths = starts[1:] - starts[:-1]
         valid = (position >= 0) & (position < lengths[request].unsqueeze(1))
         valid &= ((requests >= 0) & (requests < num_requests)).unsqueeze(1)
-        # Number the selected rows in (request, row) order; entry `total` collects the rest.
-        packed = torch.where(valid, starts[request].unsqueeze(1) + position, total).view(-1)
-        flags = torch.zeros(total + 1, dtype=torch.int32, device=device)
-        flags.scatter_(0, packed, 1)
-        flags[total] = 0
-        offsets = torch.cumsum(flags, 0, dtype=torch.int32) - flags
-        compact = torch.where(valid, offsets[packed].view_as(valid), -1)
+        # Number the selected rows in (request, row) order; when scratch already fits every logical row, skip
+        # the flag scatter, prefix-sum scan, and offset gather completely.
+        if total <= indices.numel():
+            compact = torch.where(
+                valid, (starts[request].unsqueeze(1) + position).to(torch.int32), -1
+            )
+        else:
+            packed = torch.where(valid, starts[request].unsqueeze(1) + position, total).view(-1)
+            flags = torch.zeros(total + 1, dtype=torch.int32, device=device)
+            flags.scatter_(0, packed, 1)
+            flags[total] = 0
+            offsets = torch.cumsum(flags, 0, dtype=torch.int32) - flags
+            compact = torch.where(valid, offsets[packed].view_as(valid), -1)
         # Source row of each scratch row; pairs that share a row carry the same source.
         scratch_row = torch.where(valid, compact, capacity).view(-1).long()
         src0 = torch.full((capacity + 1,), -1, dtype=torch.int32, device=device)

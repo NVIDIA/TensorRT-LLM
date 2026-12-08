@@ -73,6 +73,7 @@ class ColdPage(KVCacheCompressionManager):
         self._tail: Dict[
             int, Tuple[range, range]
         ] = {}  # request id -> (window at the last commit point, tail)
+        self._synced: Dict[int, Tuple[range, range, range, int]] = {}
         self._tail_marked: Dict[int, int] = {}
         self.marks_set = self.marks_cleared = self.marks_restored = self.tail_marks = 0
 
@@ -239,6 +240,7 @@ class ColdPage(KVCacheCompressionManager):
     # ---- the manager's notes ----
 
     def on_request_resumed(self, request_id: int) -> None:
+        self._synced.pop(int(request_id), None)
         if self._marks() and self.levels.is_running(request_id):
             self._sync(request_id)
 
@@ -251,6 +253,7 @@ class ColdPage(KVCacheCompressionManager):
 
     def forget_request(self, request_id: int) -> None:
         self._tail.pop(int(request_id), None)
+        self._synced.pop(int(request_id), None)
         self._tail_marked.pop(int(request_id), None)
 
     def stats(self) -> Dict[str, Any]:
@@ -306,6 +309,10 @@ class ColdPage(KVCacheCompressionManager):
         history = max(levels.history_tokens(request_id), int(computed_tokens))
         head, tail = self._kept_blocks(history, num_blocks)
         commit = self._commit_window(history, int(kv_cache.num_committed_tokens), head, tail)
+        ver = int(getattr(kv_cache, "page_storage_version", -1))
+        sig = (head, commit, tail, ver)
+        if ver >= 0 and self._synced.get(request_id) == sig:
+            return
         first = commit.start if len(commit) else tail.start
         seen = self._tail.get(request_id)
         if seen is None:
@@ -328,6 +335,8 @@ class ColdPage(KVCacheCompressionManager):
                 request_id, kept, HOST_HI, self._marked_groups
             )
         self._tail[request_id] = (commit, tail)
+        if ver >= 0:
+            self._synced[request_id] = sig
         if stale:
             cleared = set(stale)
             for other, (other_commit, other_tail) in self._tail.items():
