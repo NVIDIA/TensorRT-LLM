@@ -47,6 +47,10 @@ Python and C++ codebase with a PyTorch execution path.
   description, not in code comments. Code comments should explain the code as it stands for a future reader,
   not narrate how it got there.
 - Set `LLM_MODELS_ROOT` env var when running tests that need model weights
+- **Minimize the runtime and hardware of every new test**: smallest model, inputs, and parameter
+  matrix; fewest and cheapest GPUs (none if possible); pre-merge CI only if it must block merges.
+  Report its measured runtime and GPUs in the PR. Details in
+  [test guidance](tests/AGENTS.md#minimize-runtime-and-hardware-use).
 
 ## Common Commands
 
