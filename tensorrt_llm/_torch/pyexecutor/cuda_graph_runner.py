@@ -1461,6 +1461,14 @@ class CUDAGraphRunner:
             if self.is_warmup_only:
                 return output
 
+            if not _capture_warmup_steps(self):
+                # A PrimTS layer makes its decode plans again on a grown workspace in its next
+                # forward, which without the eager forwards above is this capture.
+                from ..attention.backends.fmha.prims_ts import \
+                    follow_workspace_allocations
+
+                follow_workspace_allocations()
+
             graph = torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.

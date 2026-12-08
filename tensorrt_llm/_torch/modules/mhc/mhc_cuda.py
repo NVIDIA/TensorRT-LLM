@@ -1386,11 +1386,11 @@ def mhc_fused_hc(
     instead: one launch with the same math. Its split-K count follows the token count (DeepGEMM fits
     the split tasks to whole waves of SMs), so a token's result can change in the last bits with its
     batch size; a given size repeats bitwise. It allocates per-stream split barriers on its first
-    launch, which graph capture forbids, so once ``torch.cuda.graph`` has created its default
-    capture stream, the next eager launch also runs once there. A capture on another stream takes it
-    once an eager launch ran on that stream (as a pass graph's warm runs do), else keeps the
-    backends above. The barriers carry the launch's grid id, so a captured launch re-initializes
-    them on every replay.
+    launch, which graph capture forbids, so the first eager launch also runs once on
+    ``torch.cuda.graph``'s default capture stream, creating that stream when no graph has yet. A
+    capture on another stream takes it once an eager launch ran on that stream (as a pass graph's
+    warm runs do), else keeps the backends above. The barriers carry the launch's grid id, so a
+    captured launch re-initializes them on every replay.
 
     With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` every boundary runs one
     fixed FMA tactic instead, whose result for a token does not depend on its batch.

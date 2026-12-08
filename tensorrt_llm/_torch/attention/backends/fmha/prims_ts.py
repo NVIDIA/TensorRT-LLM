@@ -64,6 +64,21 @@ if TYPE_CHECKING:
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 _WORKSPACE_ALIGNMENT = 32
 
+# The PrimTS layers whose cached decode plans follow their shared workspace (_update_workspace_allocation).
+_WORKSPACE_FOLLOWERS: weakref.WeakSet[PrimsTSFmha] = weakref.WeakSet()
+
+
+def follow_workspace_allocations() -> None:
+    """Make each PrimTS layer's cached decode plans again on its workspace's current allocation.
+
+    A layer does so in its own next forward. Call this outside capture before a CUDA graph capture that has no
+    eager forward of its shape first: there the layer's next forward is the capture, which must not plan.
+    """
+    for layer in list(_WORKSPACE_FOLLOWERS):
+        workspace = layer._workspace_ref() if layer._workspace_ref is not None else None
+        if workspace is not None:
+            layer._update_workspace_allocation(workspace)
+
 
 @cache
 def _get_cached_workspace_size_functions() -> tuple[Callable[..., int], Callable[..., int]]:
@@ -926,6 +941,8 @@ class PrimsTSFmha(PhasedFmha):
 
         When the workspace grew in place (a later shape's preparation resized the same tensor), the cached plans
         are made again on the new allocation, so every shape planned so far stays planned for CUDA graph capture.
+        Inside a capture this raises instead, as planning launches kernels the graph would record:
+        follow_workspace_allocations makes them again before a capture with no eager forward first.
         The plans of another workspace, or of a workspace too small for a plan's scratch, are dropped, as are all
         of them when planning again fails.
         """
@@ -943,6 +960,7 @@ class PrimsTSFmha(PhasedFmha):
             return
         same_workspace = self._workspace_ref is not None and self._workspace_ref() is workspace
         self._workspace_ref = weakref.ref(workspace)
+        _WORKSPACE_FOLLOWERS.add(self)
         root_bytes = workspace.reshape(-1).view(torch.uint8)
         if not same_workspace or any(
             scratch_bytes > root_bytes.numel()
@@ -952,6 +970,13 @@ class PrimsTSFmha(PhasedFmha):
             self._clear_decode_plans()
             self._workspace_allocation = allocation
             return
+        if torch.cuda.is_current_stream_capturing() and (
+            self._decode_plan_args or self._mla_decode_plan_args
+        ):
+            raise RuntimeError(
+                "PrimTS decode plans must be made again on the grown workspace before CUDA graph "
+                "capture (follow_workspace_allocations)."
+            )
         # The allocation is current only once every plan is made again on it.
         self._workspace_allocation = None
         try:

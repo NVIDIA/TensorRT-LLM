@@ -2215,6 +2215,35 @@ def test_workspace_grown_in_place_replans_the_cached_decode_plans() -> None:
     assert fmha._mla_decode_wrappers == {(4, 1): mla}
 
 
+def test_grown_workspace_is_followed_before_a_capture_not_inside_it(monkeypatch) -> None:
+    """follow_workspace_allocations makes the cached decode plans again on a workspace grown in
+    place, so a capture right after it plans nothing; a capture that would plan raises instead
+    of recording the planning into the graph."""
+    attn = _Attention()
+    fmha = PrimsTSFmha(attn)
+    workspace = torch.empty(256, dtype=torch.uint8)
+    fmha._update_workspace_allocation(workspace)
+    decode = Mock()
+    fmha._decode_wrappers[4] = decode
+    fmha._decode_plan_args[4] = (("cuda", 4), {"max_q_len": 1}, 64)
+
+    workspace.resize_(1000)
+    prims_ts_module.follow_workspace_allocations()
+    decode.plan.assert_called_once()
+    scratch = decode.plan.call_args.kwargs["workspace_buffer"]
+    assert scratch.data_ptr() == workspace.data_ptr() + (1000 - 64) // 32 * 32
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    fmha._update_workspace_allocation(workspace)
+    decode.plan.assert_called_once()
+
+    workspace.resize_(2000)
+    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
+        fmha._update_workspace_allocation(workspace)
+    decode.plan.assert_called_once()
+    assert fmha._decode_wrappers == {4: decode}
+
+
 def _get_test_mla_wrapper(
     fmha: PrimsTSFmha,
     block_tables: torch.Tensor,

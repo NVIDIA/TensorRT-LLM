@@ -3393,6 +3393,7 @@ class DeepseekV4Model(DecoderModel):
             request_ids=attn_metadata.request_ids,
             seq_lens_host=attn_metadata.seq_lens,
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+            graph_shape=getattr(attn_metadata, "is_cuda_graph", False),
             **({"token_mask": token_mask} if token_mask is not None else {}),
         )
 

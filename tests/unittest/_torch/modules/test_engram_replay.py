@@ -155,13 +155,19 @@ def test_padded_graph_refresh_preserves_history_and_request_order():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
-def test_capture_reads_the_buffers_of_its_own_shape():
+@pytest.mark.parametrize("graph_shape", [False, True])
+def test_capture_reads_the_buffers_of_its_own_shape(graph_shape):
     """Graphs captured largest first, after eager forwards of every size that ended with the
-    smallest, read buffers of their own shapes, which the refresh fills before each replay."""
+    smallest, read buffers of their own shapes, which the refresh fills before each replay.
+    When those forwards hashed graph shapes, every capture reads the buffers they kept."""
     p = provider((0, 1))
     sizes = (4, 2)
+    eager = {}
     for rows in sizes:
-        p.compute_hashes(torch.zeros(rows, dtype=torch.long, device="cuda"))
+        hashes_of_rows = p.compute_hashes(
+            torch.zeros(rows, dtype=torch.long, device="cuda"), graph_shape=graph_shape
+        )
+        eager[rows] = {layer: value.data_ptr() for layer, value in hashes_of_rows.items()}
     torch.cuda.synchronize()
     graphs, outputs = {}, {}
     for rows in sizes:
@@ -171,6 +177,9 @@ def test_capture_reads_the_buffers_of_its_own_shape():
             outputs[rows] = {layer: value.clone() for layer, value in hashes_of_rows.items()}
         graphs[rows] = graph
         assert {tuple(value.shape) for value in outputs[rows].values()} == {(rows, 3)}
+        if graph_shape:
+            captured = {layer: value.data_ptr() for layer, value in hashes_of_rows.items()}
+            assert captured == eager[rows]
     for rows in sizes:
         tokens = torch.arange(1, rows + 1, device="cuda")
         p.refresh_captured_hashes(tokens, padded_num_tokens=rows)

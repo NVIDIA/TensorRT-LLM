@@ -481,10 +481,10 @@ class EngramHashProvider:
 
         self._device: Optional[torch.device] = None
 
-        # Per-shape output buffers: a CUDA graph reads its captured shape's buffers by address, so
-        # captured shapes keep theirs for good; of the other shapes only the latest is retained, as
-        # eager passes (context steps) come in arbitrary token counts. _cached_hashes selects the
-        # most recently computed shape.
+        # Per-shape output buffers: a CUDA graph reads its shape's buffers by address, so the shapes
+        # of CUDA graphs (captured, or hashed by a graph shape's eager forward) keep theirs for good;
+        # of the other shapes only the latest is retained, as eager passes (context steps) come in
+        # arbitrary token counts. _cached_hashes selects the most recently computed shape.
         self._cached_hashes: Optional[Dict[int, torch.Tensor]] = None
         self._cached_hashes_store: Dict[tuple, Dict[int, torch.Tensor]] = {}
         self._captured_shapes: set = set()
@@ -1133,6 +1133,7 @@ class EngramHashProvider:
         max_seq_len: Optional[int] = None,
         token_mask: torch.Tensor | None = None,
         padded_num_tokens: Optional[int] = None,
+        graph_shape: bool = False,
     ) -> Dict[int, torch.Tensor]:
         """Compute hash indices on GPU.
 
@@ -1163,6 +1164,9 @@ class EngramHashProvider:
                 positions hash padding and block subsequent n-gram look-back.
             padded_num_tokens: Optional output row count for graph or collective
                 padding. Only real input tokens update the request history.
+            graph_shape: Whether this eager forward has a CUDA graph's shape (the
+                graph's warmup). That shape keeps its buffers for good, so the
+                graph's capture reads them even after other shapes' forwards.
 
         Returns:
             Dictionary mapping layer_id to hash indices as torch.Tensor
@@ -1184,6 +1188,11 @@ class EngramHashProvider:
             raise ValueError(
                 "Engram padded_num_tokens must be an integer >= the input token count."
             )
+        if graph_shape:
+            # The capture may run with no eager forward of its shape right before it.
+            num_heads = (self.config.max_ngram_size - 1) * self.config.n_head_per_ngram
+            num_rows = padded_num_tokens if padded_num_tokens is not None else T
+            self._captured_shapes.add(((num_rows, num_heads),) * len(self.config.layer_ids))
 
         decoded = self._compute_decode_hashes(
             input_ids,
@@ -1293,8 +1302,9 @@ class EngramHashProvider:
         """The hash buffers of ``num_rows`` rows that a graph being captured reads.
 
         Retains them for as long as the provider lives. A shape no eager forward
-        hashed since another shape took its place gets new buffers, allocated
-        without a kernel the graph would record.
+        hashed as a graph shape (``graph_shape``), and none since another shape
+        took its place, gets new buffers here, in the graph's memory pool,
+        allocated without a kernel the graph would record.
         """
         num_heads = (self.config.max_ngram_size - 1) * self.config.n_head_per_ngram
         shape_key = ((num_rows, num_heads),) * len(self.config.layer_ids)
