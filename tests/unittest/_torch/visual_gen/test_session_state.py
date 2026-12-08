@@ -47,18 +47,19 @@ def _positive(value):
 
 def lockstep_caps(initial=True, length=None):
     return SessionCapabilities(
-        inputs=(SessionInputSpec(name="controls", type="int", validator=_positive, queue_depth=2),),
+        inputs=(SessionInputSpec(name="controls", type="int", validator=_positive),),
         streams=(_video_stream(),),
         initial_result=initial,
         length=length,
         lockstep=True,
+        queue_depth=2,
     )
 
 
 def steered_caps():
     return SessionCapabilities(
         inputs=(
-            SessionInputSpec(name="controls", type="str", queue_depth=3),
+            SessionInputSpec(name="controls", type="str"),
             SessionInputSpec(name="camera", type="list", policy="live", default=[0.0, 0.0]),
         ),
         streams=(
@@ -67,6 +68,7 @@ def steered_caps():
                 name="audio", kind="audio", dtype=torch.float32, max_shape=(1, 2, 1024), axis=2
             ),
         ),
+        queue_depth=3,
     )
 
 
@@ -77,7 +79,13 @@ def test_capabilities_reject_bad_declarations():
     with pytest.raises(ValueError):
         SessionInputSpec(name="x", type="int", policy="sometimes")
     with pytest.raises(ValueError):
-        SessionInputSpec(name="x", type="int", queue_depth=0)
+        SessionCapabilities(inputs=(), streams=(_video_stream(),), queue_depth=0)
+    with pytest.raises(ValueError, match="needs a dtype and a shape"):
+        SessionInputSpec(name="x", type="tensor", dtype=torch.float32)
+    with pytest.raises(ValueError, match="only a tensor input"):
+        SessionInputSpec(name="x", type="int", dtype=torch.float32, shape=(2,))
+    with pytest.raises(ValueError, match="shape must be positive"):
+        SessionInputSpec(name="x", type="tensor", dtype=torch.float32, shape=(2, 0))
     with pytest.raises(ValueError):
         SessionStreamSpec(
             name="v", kind="video", dtype=torch.uint8, max_shape=(1, 2), placement="pinned"
@@ -97,37 +105,45 @@ def test_capabilities_reject_bad_declarations():
         SessionCapabilities(inputs=(), streams=(_video_stream(),), lockstep=True)
 
 
-def test_public_form_is_picklable_and_callable_free():
+def test_public_form_is_picklable_and_has_no_validators():
     import pickle
 
     # A lambda cannot be pickled, so a validator that leaked into the public form
     # would also fail the dump below.
     caps = SessionCapabilities(
-        inputs=(
-            SessionInputSpec(name="controls", type="int", validator=lambda v: None, queue_depth=2),
-        ),
+        inputs=(SessionInputSpec(name="controls", type="int", validator=lambda v: None),),
         streams=(_video_stream(),),
         lockstep=True,
+        queue_depth=2,
     )
-    public = caps.public()
-    pickle.dumps(public)
-    assert set(public["inputs"][0]) == {"name", "type", "policy", "default", "queue_depth"}
+    public = pickle.loads(pickle.dumps(caps.public()))
+    assert isinstance(public, SessionCapabilities)
+    assert [s.validator for s in public.inputs] == [None]
+    assert public.input("controls").type == "int"
+    assert public.input("controls").policy == "queued"
+    assert public.queue_depth == 2
+    assert public.stream("video").dtype == torch.uint8
+    assert public.lockstep is True
+    assert public.stream("video").placement == "host"
+    assert caps.inputs[0].validator is not None  # the declaration itself is untouched
 
-    def values(node):
-        if isinstance(node, dict):
-            for v in node.values():
-                yield from values(v)
-        elif isinstance(node, (list, tuple)):
-            for v in node:
-                yield from values(v)
-        else:
-            yield node
 
-    assert not any(callable(v) for v in values(public))
-    assert public["inputs"][0]["policy"] == "queued"
-    assert public["streams"][0]["dtype"] == "torch.uint8"
-    assert public["lockstep"] is True
-    assert public["streams"][0]["placement"] == "host"
+def test_tensor_input_takes_a_host_tensor_of_exactly_its_dtype_and_shape():
+    spec = SessionInputSpec(name="pose", type="tensor", dtype=torch.float32, shape=(4, 4))
+    assert spec.mismatch(torch.zeros(4, 4)) is None
+    assert spec.mismatch(None) is None
+    assert "expected a tensor" in spec.mismatch([[0.0] * 4] * 4)
+    assert "expected dtype" in spec.mismatch(torch.zeros(4, 4, dtype=torch.float64))
+    assert "expected shape" in spec.mismatch(torch.zeros(4, 3))
+    with pytest.raises(ValueError, match="the default is refused: expected shape"):
+        SessionInputSpec(
+            name="pose",
+            type="tensor",
+            dtype=torch.float32,
+            shape=(4, 4),
+            policy="live",
+            default=torch.zeros(3),
+        )
 
 
 def test_negative_length_is_refused():
@@ -141,36 +157,74 @@ def test_negative_length_is_refused():
 
 def test_queued_admission_returns_consumption_index_and_bounds_the_queue():
     state = SessionState(7, lockstep_caps())
-    assert state.admit("controls", 1) == 0
-    assert state.admit("controls", 2) == 1
+    assert state.admit({"controls": 1}) == 0
+    assert state.admit({"controls": 2}) == 1
     with pytest.raises(SessionQueueFull):
-        state.admit("controls", 3)
+        state.admit({"controls": 3})
     with pytest.raises(ValueError):
-        state.admit("controls", -1)
+        state.admit({"controls": -1})
     with pytest.raises(ValueError):
-        state.admit("nope", 1)
+        state.admit({"nope": 1})
 
 
 def test_live_admission_returns_next_dispatch_and_newest_wins():
     state = SessionState(1, steered_caps())
-    assert state.admit("camera", [1.0, 0.0]) == 0
-    assert state.admit("camera", [2.0, 0.0]) == 0
-    state.admit("controls", "a")
+    assert state.admit({"camera": [1.0, 0.0]}) == 0
+    assert state.admit({"camera": [2.0, 0.0]}) == 0
+    state.admit({"controls": "a"})
     assert state.can_advance(free_slots=1)
     _, inputs = state.dispatch()
     assert inputs == {"controls": "a", "camera": [2.0, 0.0]}
     # Submitted while advance 0 is in flight: observed from advance 1 on.
-    assert state.admit("camera", [3.0, 0.0]) == 1
+    assert state.admit({"camera": [3.0, 0.0]}) == 1
+
+
+def robot_caps():
+    return SessionCapabilities(
+        inputs=(
+            SessionInputSpec(name="action", type="tensor", dtype=torch.float32, shape=(7,)),
+            SessionInputSpec(name="camera", type="tensor", dtype=torch.float32, shape=(4, 4)),
+            SessionInputSpec(name="gain", type="float", policy="live", default=1.0),
+        ),
+        streams=(_video_stream(),),
+        lockstep=True,
+    )
+
+
+def test_values_submitted_together_reach_the_same_advance():
+    state = SessionState(1, robot_caps())
+    action, camera = torch.ones(7), torch.eye(4)
+    assert state.admit({"action": action, "camera": camera, "gain": 2.0}) == 0
+    assert state.admit({"action": action + 1, "camera": camera}) == 1
+    assert state.can_advance(free_slots=1)
+    index, inputs = state.dispatch()
+    assert index == 0 and set(inputs) == {"action", "camera", "gain"}
+    assert inputs["action"] is action and inputs["camera"] is camera and inputs["gain"] == 2.0
+
+
+def test_queued_values_are_admitted_as_one_set_or_not_at_all():
+    state = SessionState(1, robot_caps())
+    with pytest.raises(ValueError, match=r"missing: \['camera'\]"):
+        state.admit({"action": torch.ones(7)})
+    with pytest.raises(ValueError, match="expected shape"):
+        state.admit({"action": torch.ones(7), "camera": torch.eye(3), "gain": 2.0})
+    with pytest.raises(ValueError, match="unknown input"):
+        state.admit({"action": torch.ones(7), "camera": torch.eye(4), "nope": 1})
+    with pytest.raises(ValueError, match="at least one value"):
+        state.admit({})
+    assert not state.queue and state.live == {"gain": 1.0}
+    assert not state.can_advance(free_slots=1)
+    assert state.admit({"gain": 3.0}) == 0 and state.live == {"gain": 3.0}
 
 
 def test_advance_condition():
     state = SessionState(1, steered_caps())
     assert not state.can_advance(free_slots=1)  # queue empty
-    state.admit("controls", "a")
+    state.admit({"controls": "a"})
     assert not state.can_advance(free_slots=0)  # no slot
     assert state.can_advance(free_slots=1)
     state.dispatch()
-    state.admit("controls", "b")
+    state.admit({"controls": "b"})
     assert state.can_advance(free_slots=1)
     state.terminal_result()
     assert not state.can_advance(free_slots=1)  # ended
@@ -185,10 +239,10 @@ def test_finite_session_stops_at_its_length_with_a_slot_free():
 
 def test_finite_session_exhausts_and_refuses_extra_values():
     state = SessionState(1, lockstep_caps(initial=False, length=2))
-    assert state.admit("controls", 1) == 0
-    assert state.admit("controls", 2) == 1
+    assert state.admit({"controls": 1}) == 0
+    assert state.admit({"controls": 2}) == 1
     with pytest.raises(SessionEnded):
-        state.admit("controls", 3)
+        state.admit({"controls": 3})
     for _ in range(2):
         assert state.can_advance(1)
         state.dispatch()
@@ -200,7 +254,7 @@ def test_admission_refused_after_the_terminal():
     state = SessionState(1, lockstep_caps())
     state.terminal_result()
     with pytest.raises(SessionEnded):
-        state.admit("controls", 1)
+        state.admit({"controls": 1})
 
 
 # --------------------------------------------------------------------------- results
@@ -321,20 +375,20 @@ def test_valid_live_default_reaches_the_first_advance():
         streams=(_video_stream(),),
     )
     state = SessionState(1, caps)
-    state.admit("controls", 1)
+    state.admit({"controls": 1})
     assert state.can_advance(1)
     assert state.dispatch() == (0, {"controls": 1, "camera": 3})
 
 
 def test_queue_full_rejection_leaves_the_next_index_unchanged():
     state = SessionState(1, lockstep_caps(initial=False))
-    assert state.admit("controls", 1) == 0
-    assert state.admit("controls", 2) == 1
+    assert state.admit({"controls": 1}) == 0
+    assert state.admit({"controls": 2}) == 1
     with pytest.raises(SessionQueueFull):
-        state.admit("controls", 3)
-    assert state.admitted_count("controls") == 2 and list(state.inputs["controls"]) == [1, 2]
+        state.admit({"controls": 3})
+    assert state.admitted_count() == 2 and list(state.queue) == [{"controls": 1}, {"controls": 2}]
     state.dispatch()
-    assert state.admit("controls", 3) == 2  # the next index is the one after the admitted two
+    assert state.admit({"controls": 3}) == 2  # the next index is the one after the admitted two
 
 
 def test_supported_input_forms_survive_the_wire_serialization():
@@ -360,7 +414,7 @@ def test_supported_input_forms_survive_the_wire_serialization():
         np.arange(6, dtype=np.float32).reshape(2, 3)[:, 1:],
     ]
     for value in forms:
-        back = pickle.loads(pickle.dumps(SessionSubmit.pack(1, "x", value))).value()
+        back = pickle.loads(pickle.dumps(SessionSubmit.pack(1, {"x": value}))).values()["x"]
         if isinstance(value, torch.Tensor):
             assert torch.equal(back, value)
         elif isinstance(value, np.ndarray):
@@ -471,8 +525,8 @@ def test_registered_pointer_is_the_exported_storage_pointer(monkeypatch):
 def test_input_declares_a_known_type_and_its_default_matches_it():
     with pytest.raises(ValueError):
         SessionInputSpec(name="controls")  # the type is required
-    with pytest.raises(ValueError, match="unknown type 'tensor'"):
-        SessionInputSpec(name="controls", type="tensor")
+    with pytest.raises(ValueError, match="unknown type 'ndarray'"):
+        SessionInputSpec(name="controls", type="ndarray")
     with pytest.raises(ValueError, match="default is refused: expected type 'int'"):
         SessionInputSpec(name="camera", type="int", policy="live", default="left")
     spec = SessionInputSpec(
@@ -492,8 +546,8 @@ def test_value_of_another_type_is_refused_before_the_validator_and_none_is_not_c
     state = SessionState(1, caps)
     for value in ("1", [1], torch.zeros(1)):
         with pytest.raises(ValueError, match="input 'controls' expected type 'int'"):
-            state.admit("controls", value)
+            state.admit({"controls": value})
     assert seen == []
-    state.admit("controls", None)
-    state.admit("controls", 2)
+    state.admit({"controls": None})
+    state.admit({"controls": 2})
     assert seen == [None, 2]

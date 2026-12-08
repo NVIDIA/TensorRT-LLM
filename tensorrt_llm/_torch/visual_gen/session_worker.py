@@ -571,11 +571,12 @@ class SessionWorker:
                 if session.ended:
                     # Whatever the value, the answer is the terminal, not its check.
                     raise SessionEnded(f"session {session.session_id}: a terminal result exists")
-                value = message.value()
+                values = message.values()
                 # The pipeline's schema check first; ``admit`` mutates nothing
                 # until its own checks have passed.
-                self.executor.pipeline.validate_input(pipeline_state, message.name, value)
-                reply.advance_index = session.admit(message.name, value)
+                for name, value in values.items():
+                    self.executor.pipeline.validate_input(pipeline_state, name, value)
+                reply.advance_index = session.admit(values)
             except SessionQueueFull as e:
                 reply.error, reply.failure = str(e), AdmissionFailure.QUEUE_FULL
             except SessionEnded as e:
@@ -583,9 +584,9 @@ class SessionWorker:
             except (ValueError, TypeError) as e:
                 reply.error, reply.failure = str(e), AdmissionFailure.INVALID
             except Exception as e:
-                # Loading the value and validating it run on rank 0 before
-                # anything is broadcast: whatever they raise refuses this one input.
-                logger.error(f"session input {message.name!r} was refused: {e}")
+                # Loading the values and validating them run on rank 0 before
+                # anything is broadcast: whatever they raise refuses this one submit.
+                logger.error(f"session inputs {list(message.names)} were refused: {e}")
                 logger.error(traceback.format_exc())
                 reply.error = f"{type(e).__name__}: {e}"
                 reply.failure = AdmissionFailure.INVALID

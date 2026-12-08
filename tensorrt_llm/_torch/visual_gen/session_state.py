@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Session state owned by the executor's worker loop on rank 0: the input queues
+"""Session state owned by the executor's worker loop on rank 0: the input queue
 and live values, the advance condition, the stream positions and the terminal
 result. Built from the pipeline's ``SessionCapabilities``; speaks to the client
 only through the messages of ``session_protocol.py``.
@@ -25,7 +25,6 @@ from typing import Deque, Dict, Optional, Tuple
 
 import torch
 
-from tensorrt_llm.visual_gen.params import declared_type_mismatch
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionQueueFull
 
 from .pipeline import SessionCapabilities
@@ -45,15 +44,14 @@ class SessionState:
     def __init__(self, session_id: int, capabilities: SessionCapabilities) -> None:
         self.session_id = session_id
         self.capabilities = capabilities
-        # Per input, the values waiting for an advance, oldest first. A queue input
-        # holds up to its queue depth and each advance consumes one; a live input
-        # always holds exactly one value, the default until the first submit, which
-        # later submits replace and every advance reads. A value is whatever the
-        # pipeline's validator accepted: opaque here, only carried to advance().
-        self.inputs: Dict[str, Deque[object]] = {
-            s.name: deque([s.default]) if s.policy == "live" else deque()
-            for s in capabilities.inputs
-        }
+        # The inputs of the advances not yet dispatched, oldest first: per
+        # advance, one value of every queued input. Holds up to the declared queue
+        # depth. A value is whatever the pipeline's validator accepted: opaque
+        # here, only carried to advance().
+        self.queue: Deque[Dict[str, object]] = deque()
+        # The current value of every live input: the default until the first
+        # submit, which later submits replace and every advance reads.
+        self.live: Dict[str, object] = {s.name: s.default for s in capabilities.live_inputs}
         # Advances dispatched so far; the next one gets this index.
         self.next_advance = 0
         # Results published so far, the terminal included; the next one gets this number.
@@ -66,46 +64,63 @@ class SessionState:
 
     # ---- admission
 
-    def admit(self, name: str, value: object) -> int:
-        """Validate and admit one value. Returns the advance index: for a queued input
-        the advance that will consume the value; for a live input the next advance to
-        be dispatched. Raises ``ValueError`` (the declared type, the validator),
-        ``SessionQueueFull`` or ``SessionEnded``; a rejection changes nothing."""
+    def admit(self, values: Dict[str, object]) -> int:
+        """Validate and admit the values of one submit, all of them or none.
+        Queued values come as one set, a value for every queued input, and wait
+        for the advance that consumes them; live values replace the current ones.
+        Returns the advance index: of the advance that will consume the queued
+        values, or with live values only, of the next advance to be dispatched.
+        Raises ``ValueError`` (an unknown input, the declared type, the validator,
+        an incomplete set), ``SessionQueueFull`` or ``SessionEnded``; a rejection
+        changes nothing."""
         if self.ended:
             raise SessionEnded(f"session {self.session_id}: a terminal result exists")
-        spec = self.capabilities.input(name)
-        mismatch = declared_type_mismatch(spec.type, value)
-        if mismatch is not None:
-            raise ValueError(f"input {name!r} {mismatch}")
-        if spec.validator is not None:
-            spec.validator(value)
-        buffer = self.inputs[name]
-        if spec.policy == "live":
-            buffer[0] = value
+        if not values:
+            raise ValueError("a submit carries at least one value")
+        queued: Dict[str, object] = {}
+        for name, value in values.items():
+            spec = self.capabilities.input(name)
+            mismatch = spec.mismatch(value)
+            if mismatch is not None:
+                raise ValueError(f"input {name!r} {mismatch}")
+            if spec.validator is not None:
+                spec.validator(value)
+            if spec.policy == "queued":
+                queued[name] = value
+        if not queued:
+            self.live.update(values)
             return self.next_advance
+        missing = [s.name for s in self.capabilities.queue_inputs if s.name not in queued]
+        if missing:
+            raise ValueError(
+                f"queued inputs are submitted together, one value of each; missing: {missing}"
+            )
         length = self.capabilities.length
-        index = self.admitted_count(name)
+        index = self.admitted_count()
         if length is not None and index >= length:
             raise SessionEnded(
-                f"input {name!r}: all {length} values of a finite session are already queued"
+                f"all {length} advances of a finite session already have their inputs queued"
             )
-        if len(buffer) >= spec.queue_depth:
+        depth = self.capabilities.queue_depth
+        if len(self.queue) >= depth:
             raise SessionQueueFull(
-                f"input {name!r}: queue holds {spec.queue_depth} values; retry after the next advance"
+                f"the queue holds the inputs of {depth} advances; retry after the next advance"
             )
-        buffer.append(value)
+        self.live.update((name, value) for name, value in values.items() if name not in queued)
+        self.queue.append(queued)
         return index
 
-    def admitted_count(self, name: str) -> int:
-        """Values of a queued input admitted so far: every advance consumed one, the
-        rest are waiting. Also the advance index the next value gets."""
-        return self.next_advance + len(self.inputs[name])
+    def admitted_count(self) -> int:
+        """Advances whose queued inputs were admitted so far: the dispatched ones
+        and those waiting. Also the advance index the next set gets."""
+        return self.next_advance + len(self.queue)
 
     # ---- advance
 
     def can_advance(self, free_slots: int) -> bool:
         """The advance condition: the session has not ended and is not past a
-        declared length, a delivery slot is free, and every queue input has a value."""
+        declared length, a delivery slot is free, and the queued inputs of the next
+        advance are in."""
         if self.ended:
             return False
         if free_slots <= 0:
@@ -113,7 +128,7 @@ class SessionState:
         length = self.capabilities.length
         if length is not None and self.next_advance >= length:
             return False
-        return all(self.inputs[s.name] for s in self.capabilities.queue_inputs)
+        return not self.capabilities.queue_inputs or bool(self.queue)
 
     def complete(self) -> bool:
         """A finite session has dispatched every advance it declared; the terminal
@@ -122,14 +137,13 @@ class SessionState:
         return length is not None and self.next_advance >= length
 
     def dispatch(self) -> Tuple[int, Dict[str, object]]:
-        """Start the next advance: its index, and its inputs, one value consumed from
-        every queue input and the current value of every live input."""
+        """Start the next advance: its index, and its inputs, the oldest waiting
+        value of every queued input and the current value of every live input."""
         index = self.next_advance
         self.next_advance = index + 1
-        inputs = {
-            s.name: self.inputs[s.name][0] if s.policy == "live" else self.inputs[s.name].popleft()
-            for s in self.capabilities.inputs
-        }
+        inputs = dict(self.live)
+        if self.capabilities.queue_inputs:
+            inputs.update(self.queue.popleft())
         return index, inputs
 
     # ---- results
@@ -189,5 +203,4 @@ class SessionState:
 
     def discard_inputs(self) -> None:
         """Drop every queued value; the close path, nothing will consume them."""
-        for spec in self.capabilities.queue_inputs:
-            self.inputs[spec.name].clear()
+        self.queue.clear()

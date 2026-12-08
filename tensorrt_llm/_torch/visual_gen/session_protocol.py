@@ -35,6 +35,7 @@ from tensorrt_llm.visual_gen.session_errors import EngineBusy, SessionEnded, Ses
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
+    from tensorrt_llm._torch.visual_gen.pipeline import SessionCapabilities
 
 # --------------------------------------------------------------------------- wire messages
 #
@@ -74,22 +75,23 @@ class SessionOpen(SessionCommand):
 
 @dataclass
 class SessionSubmit(SessionCommand):
-    """One value for the named input. A session has at most one unanswered submit.
+    """Values for the named inputs, admitted together or not at all. A session
+    has at most one unanswered submit.
 
-    The value travels serialized on its own: the command always decodes on the
-    worker, and a value the worker cannot load refuses that one input."""
+    The values travel serialized on their own: the command always decodes on the
+    worker, and values the worker cannot load refuse that one submit."""
 
     session_id: int
-    name: str
-    payload: bytes  # the pickled value: whatever the pipeline's validator accepts
+    names: Tuple[str, ...]
+    payload: bytes  # the pickled values, by input name
 
     @classmethod
-    def pack(cls, session_id: int, name: str, value: object) -> SessionSubmit:
-        """Raises what pickling ``value`` raises."""
-        return cls(session_id, name, pickle.dumps(value))  # nosec B301
+    def pack(cls, session_id: int, values: Dict[str, object]) -> SessionSubmit:
+        """Raises what pickling the values raises."""
+        return cls(session_id, tuple(values), pickle.dumps(values))  # nosec B301
 
-    def value(self) -> object:
-        """Raises what unpickling the value raises."""
+    def values(self) -> Dict[str, object]:
+        """Raises what unpickling the values raises."""
         return pickle.loads(self.payload)  # nosec B301
 
 
@@ -127,7 +129,7 @@ class SessionOpened(SessionReply):
     handle per slot per stream, or ``error`` with the executor-wide failure class
     (``"client"``, ``"capacity"``, ``"busy"`` or ``None``, as on ``DiffusionResponse``)."""
 
-    capabilities: Optional[Dict[str, Any]] = None
+    capabilities: Optional[SessionCapabilities] = None
     slots: Optional[List[SlotHandles]] = None  # indexed by slot id
     # None when no stream lives in device memory.
     return_events: Optional[ReturnEventHandles] = None

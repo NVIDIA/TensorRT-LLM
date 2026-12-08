@@ -56,7 +56,6 @@ from tensorrt_llm._torch.visual_gen.slot_pool import (
 from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
-from tensorrt_llm.visual_gen.params import declared_type_mismatch
 from tensorrt_llm.visual_gen.session_errors import EngineBusy, SessionEnded
 from tensorrt_llm.visual_gen.streaming_args import SessionConfig
 
@@ -572,7 +571,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         if isinstance(req, SessionSubmit):
             if channel is not None:
                 channel.admitted(
-                    None, ValueError(f"input {req.name!r} cannot be serialized: {exc}")
+                    None, ValueError(f"inputs {list(req.names)} cannot be serialized: {exc}")
                 )
             return
         with self._sessions_lock:
@@ -679,27 +678,32 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         return channel
 
     def session_submit(
-        self, channel: SessionChannel, name: str, value: Any, for_advance: bool = False
+        self, channel: SessionChannel, values: Dict[str, Any], for_advance: bool = False
     ) -> Future:
-        """Send one value; the future resolves to the advance index or raises
-        ``ValueError`` / ``SessionQueueFull`` / ``SessionEnded``. The caller must
-        hand the future to ``channel.release_submit`` when done with it. A value
-        that is not of the input's declared type, or cannot be pickled, raises
-        ``ValueError`` here and reserves nothing."""
+        """Send the values of one submit, by input name; the future resolves to
+        the advance index or raises ``ValueError`` / ``SessionQueueFull`` /
+        ``SessionEnded``. The caller must hand the future to
+        ``channel.release_submit`` when done with it. An unknown input, a value
+        that is not of its input's declared type, queued values that do not
+        cover every queued input, or values that cannot be pickled raise
+        ``ValueError`` here and reserve nothing."""
         if self._worker_failure is not None:
             raise RuntimeError(self._worker_failure)
-        inputs = (channel.capabilities or {}).get("inputs", [])
-        spec = next((s for s in inputs if s["name"] == name), None)
-        if spec is None:
-            raise ValueError(f"unknown input {name!r}; declared: {[s['name'] for s in inputs]}")
+        capabilities = channel.capabilities
+        if capabilities is None:
+            raise RuntimeError(f"session {channel.session_id} is not open")
+        if not values:
+            raise ValueError("a submit carries at least one value")
+        specs = {name: capabilities.input(name) for name in values}
+        queued = any(spec.policy == "queued" for spec in specs.values())
         if for_advance:
             # The stream decides first: a terminal at the head means nothing is
-            # submitted, so the unused value is not even looked at.
-            fut = channel.plan_advance(name)
+            # submitted, so the unused values are not even looked at.
+            fut = channel.plan_advance()
             if fut is None:
                 return None
         else:
-            fut = channel.reserve_submit(name)
+            fut = channel.reserve_submit(queued)
         # Reserved, not yet sent: until the command is in the queue any exit,
         # an interrupt included, withdraws the reservation.
         try:
@@ -707,13 +711,19 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
             # happens under the lock that retirement (close, abort) takes, so a
             # command is either seen by the retirement that follows or never
             # queued behind a close that came first.
-            mismatch = declared_type_mismatch(spec["type"], value)
-            if mismatch is not None:
-                raise ValueError(f"input {name!r} {mismatch}")
+            for name, value in values.items():
+                mismatch = specs[name].mismatch(value)
+                if mismatch is not None:
+                    raise ValueError(f"input {name!r} {mismatch}")
+            missing = [s.name for s in capabilities.queue_inputs if s.name not in values]
+            if missing and (queued or for_advance):
+                raise ValueError(
+                    f"queued inputs are submitted together, one value of each; missing: {missing}"
+                )
             try:
-                command = SessionSubmit.pack(channel.session_id, name, value)
+                command = SessionSubmit.pack(channel.session_id, values)
             except Exception as exc:
-                raise ValueError(f"input {name!r} cannot be serialized: {exc}") from exc
+                raise ValueError(f"inputs {list(values)} cannot be serialized: {exc}") from exc
             with self._sessions_lock:
                 if self._worker_failure is not None:
                     raise RuntimeError(self._worker_failure)
@@ -779,6 +789,8 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
 
     def _session_opened(self, channel: SessionChannel, reply: SessionOpened) -> None:
         error, slots, return_events = reply.exception(), None, None
+        if error is None and reply.capabilities is None:
+            error = RuntimeError("Session open failed: the reply carries no capabilities")
         if error is None:
             try:
                 slots = map_slots(reply.slots or [])
@@ -794,7 +806,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
             self._forget_session(reply.session_id)
             channel.open_failed(error)
         else:
-            channel.open_succeeded(reply.capabilities or {}, slots, return_events)
+            channel.open_succeeded(reply.capabilities, slots, return_events)
 
     def _forget_session(self, session_id: int) -> None:
         with self._sessions_lock:

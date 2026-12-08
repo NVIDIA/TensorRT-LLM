@@ -75,7 +75,7 @@ from tensorrt_llm._torch.visual_gen.streaming_executor import (
 )
 from tensorrt_llm.visual_gen import StreamingVisualGenArgs, VisualGenArgs, VisualGenParams
 from tensorrt_llm.visual_gen import session as session_module
-from tensorrt_llm.visual_gen.session import VisualGenSession
+from tensorrt_llm.visual_gen.session import SessionInput, VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
     EngineBusy,
     SessionEnded,
@@ -127,11 +127,7 @@ class CountingPipeline:
     def session_capabilities(self, req):
         inputs = []
         if self.queued:
-            inputs.append(
-                SessionInputSpec(
-                    name="controls", type="int", validator=_non_negative, queue_depth=2
-                )
-            )
+            inputs.append(SessionInputSpec(name="controls", type="int", validator=_non_negative))
         inputs.append(SessionInputSpec(name="camera", type="int", policy="live", default=0))
         return SessionCapabilities(
             inputs=tuple(inputs),
@@ -143,6 +139,7 @@ class CountingPipeline:
             initial_result=self.initial,
             length=self.length,
             lockstep=self.queued,
+            queue_depth=2,
         )
 
     def open_session(self, req, initial_slot):
@@ -427,6 +424,11 @@ def harness():
     return Harness
 
 
+def _in(session, name, value) -> SessionInput:
+    """``value`` for the session's input ``name``."""
+    return SessionInput(session.capabilities.input(name), value)
+
+
 def _pixels(result) -> Tuple[int, int, int]:
     video = result.outputs["video"]
     return tuple(int(x) for x in video[0, 0, 0, 0])
@@ -440,7 +442,9 @@ def test_lockstep_session_delivers_one_result_per_advance(harness):
     with harness(pipe) as h:
         with h.open() as s:
             caps = s.capabilities
-            assert caps["lockstep"] and caps["initial_result"] and caps["length"] is None
+            assert caps.lockstep and caps.initial_result and caps.length is None
+            assert isinstance(caps, SessionCapabilities)
+            assert caps.input("controls").policy == "queued"
             with s.results() as results:
                 first = next(results)  # the declared initial result
                 assert first.advance_index is None and first.sequence == 0
@@ -448,7 +452,7 @@ def test_lockstep_session_delivers_one_result_per_advance(harness):
                 assert int(first.outputs["video"][0, 0, 0, 0, 0]) == 255
                 assert first.position == {"video": (0, 1)}
             for value in (5, 6, 7):
-                r = s.advance(value)
+                r = s.advance(_in(s, "controls", value))
                 assert r.advance_index == value - 5
                 assert r.position["video"] == (1 + FRAMES * (value - 5), FRAMES)
                 assert _pixels(r) == (value - 5, value, 0)
@@ -460,8 +464,8 @@ def test_submit_returns_indices_and_results_carry_them(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s, s.results() as results:
-            assert s.submit("controls", 1) == 0
-            assert s.submit("controls", 2) == 1
+            assert s.submit(_in(s, "controls", 1)) == 0
+            assert s.submit(_in(s, "controls", 2)) == 1
             r0 = next(results)
             assert r0.advance_index == 0 and _pixels(r0) == (0, 1, 0)
             r1 = next(results)
@@ -472,15 +476,15 @@ def test_live_input_index_is_the_next_dispatch_and_newest_wins(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         with h.open() as s, s.results() as results:
-            first_boundary = s.submit("camera", 3)
-            second_boundary = s.submit("camera", 4)  # overwrites 3 before any dispatch
+            first_boundary = s.submit(_in(s, "camera", 3))
+            second_boundary = s.submit(_in(s, "camera", 4))  # overwrites 3 before any dispatch
             assert first_boundary == second_boundary == 0
-            s.submit("controls", 1)
+            s.submit(_in(s, "controls", 1))
             r = next(results)
             assert r.advance_index == 0 and _pixels(r) == (0, 1, 4)
-            later = s.submit("camera", 9)
+            later = s.submit(_in(s, "camera", 9))
             assert later >= 1
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 2))
             r = next(results)
             assert _pixels(r) == (1, 2, 9)
 
@@ -492,22 +496,77 @@ def test_queue_full_and_invalid_input_errors(harness):
             # The consumer never asks for a result, so after the first advance fills the
             # only free slot (K=2 with one taken by nothing: two advances run), the
             # queue of depth 2 fills up.
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             # Both slots hold an unread result, so nothing more is dispatched.
             channel = s._channel
             _wait_until(
                 lambda: sum(m.type is ResultType.MEDIA for m in channel._results) == 2,
                 what="both slots filled",
             )
-            s.submit("controls", 3)
-            s.submit("controls", 4)
+            s.submit(_in(s, "controls", 3))
+            s.submit(_in(s, "controls", 4))
             with pytest.raises(SessionQueueFull):
-                s.submit("controls", 5)
+                s.submit(_in(s, "controls", 5))
             with pytest.raises(ValueError):
-                s.submit("controls", -1)
+                s.submit(_in(s, "controls", -1))
             with pytest.raises(ValueError):
-                s.submit("unknown", 1)
+                s.submit(_in(s, "unknown", 1))
+
+
+class RobotPipeline(CountingPipeline):
+    """Interactive, with two queued tensor inputs and one live input per advance."""
+
+    def __init__(self):
+        super().__init__(initial=False)
+        self.robot_inputs = []
+
+    def session_capabilities(self, req):
+        caps = super().session_capabilities(req)
+        inputs = (
+            SessionInputSpec(name="action", type="tensor", dtype=torch.float32, shape=(7,)),
+            SessionInputSpec(name="camera", type="tensor", dtype=torch.float32, shape=(4, 4)),
+            SessionInputSpec(name="gain", type="float", policy="live", default=1.0),
+        )
+        return caps.model_copy(update={"inputs": inputs})
+
+    def advance(self, state, inputs, slot):
+        self.robot_inputs.append(dict(inputs))
+        return super().advance(state, {}, slot)
+
+
+def test_values_given_together_are_applied_by_one_advance(harness):
+    """An action and a camera pose change in the same step: one call carries
+    both, with a live value, and the pipeline sees them in one advance."""
+    pipe = RobotPipeline()
+    with harness(pipe) as h:
+        with h.open() as s:
+            action, camera, gain = (s.capabilities.input(n) for n in ("action", "camera", "gain"))
+            assert (action.dtype, action.shape) == (torch.float32, (7,))
+            move, pose = torch.arange(7, dtype=torch.float32), torch.eye(4)
+            first = s.advance(
+                SessionInput(action, move), SessionInput(camera, pose), SessionInput(gain, 2.0)
+            )
+            assert first.advance_index == 0
+            (seen,) = pipe.robot_inputs
+            assert torch.equal(seen["action"], move) and torch.equal(seen["camera"], pose)
+            assert seen["gain"] == 2.0
+            with pytest.raises(ValueError, match=r"missing: \['camera'\]"):
+                s.advance(SessionInput(action, move))
+            with pytest.raises(ValueError, match="given twice"):
+                s.advance(
+                    SessionInput(action, move),
+                    SessionInput(action, move),
+                    SessionInput(camera, pose),
+                )
+            with pytest.raises(ValueError, match="expected dtype"):
+                SessionInput(camera, pose.double())
+            with pytest.raises(ValueError, match="expected shape"):
+                SessionInput(action, torch.zeros(6))
+            assert len(pipe.robot_inputs) == 1  # a refused call reached no advance
+            second = s.advance(SessionInput(action, move + 1), SessionInput(camera, pose))
+            assert second.advance_index == 1
+            assert pipe.robot_inputs[1]["gain"] == 2.0  # the live value stays until replaced
 
 
 class CrashingValidationPipeline(CountingPipeline):
@@ -523,8 +582,8 @@ def test_input_check_that_crashes_refuses_that_input_only(harness):
     with harness(pipe) as h:
         with h.open() as s:
             with pytest.raises(ValueError, match="AttributeError.*strip"):
-                s.submit("controls", 13)
-            s.submit("controls", 1)
+                s.submit(_in(s, "controls", 13))
+            s.submit(_in(s, "controls", 1))
             with s.results() as results:
                 assert not next(results).done
     assert len(pipe.advances) == 1 and pipe.closed == 1
@@ -547,8 +606,8 @@ def test_value_the_worker_cannot_load_refuses_that_input_only(harness):
     with harness(pipe) as h:
         with h.open() as s:
             with pytest.raises(ValueError, match="AttributeError.*Can't get attribute"):
-                s.submit("controls", _LoadsNowhere())
-            s.submit("controls", 1)
+                s.submit(_in(s, "controls", _LoadsNowhere()))
+            s.submit(_in(s, "controls", 1))
             with s.results() as results:
                 assert not next(results).done
     assert len(pipe.advances) == 1 and pipe.closed == 1
@@ -570,12 +629,12 @@ def test_value_of_another_type_is_refused_at_the_call_and_reserves_nothing(harne
             h.client.pending_requests.put = lambda item: (sent.append(item), original(item))[1]
             for value in ("1", [1], torch.zeros(1)):
                 with pytest.raises(ValueError, match="input 'controls' expected type 'int'"):
-                    s.submit("controls", value)
+                    s.submit(_in(s, "controls", value))
             with pytest.raises(ValueError, match="input 'camera' expected type 'int'"):
-                s.submit("camera", 1.5)
+                s.submit(_in(s, "camera", 1.5))
             h.client.pending_requests.put = original
             assert sent == [] and s._channel._submit is None  # nothing left the client
-            assert s.submit("controls", 1) == 0
+            assert s.submit(_in(s, "controls", 1)) == 0
     assert pipe.closed == 1
 
 
@@ -584,9 +643,9 @@ def test_value_that_cannot_be_pickled_is_refused_before_anything_is_reserved(har
     with harness(pipe) as h:
         with h.open() as s:
             with pytest.raises(ValueError, match="cannot be serialized"):
-                s.submit("controls", _Unpicklable(1))
+                s.submit(_in(s, "controls", _Unpicklable(1)))
             assert s._channel._submit is None
-            assert s.submit("controls", 1) == 0  # the refused value consumed no index
+            assert s.submit(_in(s, "controls", 1)) == 0  # the refused value consumed no index
     assert pipe.closed == 1
 
 
@@ -594,8 +653,8 @@ def test_backpressure_pauses_the_worker_until_a_slot_returns(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h:
         with h.open() as s, s.results() as results:
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             time.sleep(0.2)
             assert len(pipe.advances) == 1  # the single slot is published and unread
             r0 = next(results)
@@ -611,8 +670,8 @@ def test_backpressure_pauses_the_worker_until_a_slot_returns(harness):
 def test_copy_survives_the_next_request(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s, s.results() as results:
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             r0 = next(results)
             keep = r0.copy()
             next(results)
@@ -628,9 +687,9 @@ def test_autonomous_session_runs_to_its_terminal(harness):
     pipe = CountingPipeline(queued=False, initial=False, length=3)
     with harness(pipe) as h:
         with h.open() as s:
-            assert not s.capabilities["lockstep"]
+            assert not s.capabilities.lockstep
             with pytest.raises(SessionError):
-                s.advance(1)
+                s.advance(_in(s, "camera", 1))
             seen = []
             with s.results() as results:
                 for r in results:
@@ -641,7 +700,7 @@ def test_autonomous_session_runs_to_its_terminal(harness):
                     seen.append(r.advance_index)
             assert seen == [0, 1, 2, "done"]
             with pytest.raises(SessionEnded):
-                s.submit("camera", 1)
+                s.submit(_in(s, "camera", 1))
 
 
 def test_finished_session_releases_the_instance_without_a_close(harness):
@@ -680,12 +739,14 @@ def test_iterator_ends_after_the_terminal_result(harness):
 def test_advance_returns_the_terminal_once_then_raises(harness):
     with harness(CountingPipeline(initial=False, length=1)) as h:
         with h.open() as s:
-            r = s.advance(1)
+            r = s.advance(_in(s, "controls", 1))
             assert r.advance_index == 0
-            terminal = s.advance(2)  # session already ended: terminal, nothing submitted
+            terminal = s.advance(
+                _in(s, "controls", 2)
+            )  # session already ended: terminal, nothing submitted
             assert terminal.done and terminal.error is None
             with pytest.raises(SessionEnded):
-                s.advance(3)
+                s.advance(_in(s, "controls", 3))
 
 
 # --------------------------------------------------------------------------- errors
@@ -758,7 +819,7 @@ def test_session_hooks_run_within_the_request_scopes(harness, monkeypatch):
 
     with harness(Scoped(initial=False)) as h:
         with h.open() as s, s.results() as results:
-            s.submit("controls", 1)
+            s.submit(_in(s, "controls", 1))
             next(results)
 
     hooks = [i for i, entry in enumerate(log) if entry in ("open", "advance", "close")]
@@ -806,8 +867,8 @@ def test_graphs_are_captured_at_open_only(harness):
     pipe = Graphed()
     with harness(pipe) as h:
         with h.open() as s:
-            s.advance(1)
-            s.advance(2)
+            s.advance(_in(s, "controls", 1))
+            s.advance(_in(s, "controls", 2))
         _wait_until(lambda: pipe.closed == 1, what="the close")
     assert seen == [
         ("open", [True, True]),
@@ -822,14 +883,14 @@ def test_execution_error_ends_the_session_with_a_terminal_error(harness):
     pipe = CountingPipeline(initial=False, fail_at=1)
     with harness(pipe) as h:
         with h.open() as s, s.results() as results:
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             r0 = next(results)
             terminal = next(results)
             assert r0.advance_index == 0
             assert terminal.done and "kernel exploded" in terminal.error
             with pytest.raises(SessionEnded):
-                s.submit("controls", 3)
+                s.submit(_in(s, "controls", 3))
         assert pipe.closed == 1
 
 
@@ -855,7 +916,7 @@ def test_client_send_loop_forwards_session_commands():
     client.requests_ipc = FakeRequestSocket()
     req = DiffusionRequest(request_id=7, prompt=["p"], params=SimpleNamespace())
     client.pending_requests.put(SessionOpen(req))
-    client.pending_requests.put(SessionSubmit.pack(7, "controls", 1))
+    client.pending_requests.put(SessionSubmit.pack(7, {"controls": 1}))
     client._process_requests()
     client._process_requests()
     sent = client.requests_ipc.drain()
@@ -884,12 +945,12 @@ def test_one_result_request_and_one_submit_at_a_time(harness):
             with pytest.raises(SessionError, match="already in progress"):
                 next(results)
             with pytest.raises(SessionError, match="already in progress"):
-                s.advance(1)
-            s.submit("controls", 1)
+                s.advance(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 1))
             t.join(timeout=10)
             assert not errors
             # advance() and the iterator share the one held result.
-            r = s.advance(2)
+            r = s.advance(_in(s, "controls", 2))
             assert int(r.video[0, 0, 0, 0, 1]) == 2
             results.close()
             with pytest.raises(SessionLeaseExpired):
@@ -901,7 +962,7 @@ def test_advance_refuses_while_the_initial_result_is_unread(harness):
         with h.open() as s:
             time.sleep(0.1)
             with pytest.raises(SessionError, match="unread"):
-                s.advance(1)
+                s.advance(_in(s, "controls", 1))
 
 
 class NoInitialResultPipeline(CountingPipeline):
@@ -931,7 +992,7 @@ class RankOneViewPipeline(CountingPipeline):
 def test_view_without_the_stream_axis_ends_the_session_and_frees_its_slot(harness):
     with harness(RankOneViewPipeline(initial=False), SimpleNamespace(delivery_slots=1)) as h:
         with h.open() as s:
-            s.submit("controls", 1)
+            s.submit(_in(s, "controls", 1))
             with s.results() as results:
                 terminal = next(results)
             assert terminal.done and "has no axis 1" in terminal.error
@@ -949,7 +1010,7 @@ class StridedViewPipeline(CountingPipeline):
 def test_view_the_client_cannot_rebuild_ends_the_session_with_an_error(harness):
     with harness(StridedViewPipeline(initial=False), SimpleNamespace(delivery_slots=1)) as h:
         with h.open() as s:
-            s.submit("controls", 1)
+            s.submit(_in(s, "controls", 1))
             with s.results() as results:
                 terminal = next(results)
             assert terminal.done and "not a contiguous view" in terminal.error
@@ -1075,9 +1136,9 @@ def test_expired_result_does_not_keep_the_slot_storage(harness):
     the slot's storage goes with the session."""
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
-            first = s.advance(1)
+            first = s.advance(_in(s, "controls", 1))
             storage = StorageWeakRef(first.outputs["video"].untyped_storage())
-            assert s.advance(2).advance_index == 1
+            assert s.advance(_in(s, "controls", 2)).advance_index == 1
     del h
     gc.collect()
     assert storage.expired()
@@ -1091,8 +1152,8 @@ def test_a_result_offers_no_public_way_to_drop_its_slot(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h:
         with h.open() as s, s.results() as results:
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             r0 = next(results)
             assert not hasattr(r0, "release")
             assert next(results).advance_index == 1  # the request returned r0's slot
@@ -1152,7 +1213,7 @@ def test_async_open_prepares_the_request_off_the_event_loop(harness, monkeypatch
                     await asyncio.sleep(0.001)  # only runs if the loop is not blocked
                 release.set()
                 session = await opening
-                assert (await session.advance_async(1)).advance_index == 0
+                assert (await session.advance_async(_in(session, "controls", 1))).advance_index == 0
                 await session.close_async()
 
             asyncio.run(run())
@@ -1437,17 +1498,17 @@ def test_closed_session_drops_its_unsent_submits_and_keeps_the_rest_in_order():
     channel = SessionChannel(7)
     client._sessions[7] = channel
     channel.open_succeeded(CountingPipeline().session_capabilities(None).public(), [])
-    first, other, last = _request(1), SessionSubmit.pack(8, "controls", 1), _request(2)
+    first, other, last = _request(1), SessionSubmit.pack(8, {"controls": 1}), _request(2)
     for item in (
         first,
-        SessionSubmit.pack(7, "controls", 1),
+        SessionSubmit.pack(7, {"controls": 1}),
         other,
-        SessionSubmit.pack(7, "controls", 2),
+        SessionSubmit.pack(7, {"controls": 2}),
         last,
         None,
     ):
         client.pending_requests.put(item)
-    client._request_to_send = SessionSubmit.pack(7, "controls", 0)
+    client._request_to_send = SessionSubmit.pack(7, {"controls": 0})
     client._enqueue_control(SessionControl(7, ControlType.KEEP_ALIVE))
     client._enqueue_control(SessionControl(8, ControlType.KEEP_ALIVE))
     client._dispatch_session_reply(SessionClosed(7))
@@ -1468,7 +1529,7 @@ def test_session_commands_are_never_merged_and_keep_fifo_order():
 
     first, third = generate(1), generate(3)
     session_open = SessionOpen(generate(2))
-    submit = SessionSubmit.pack(2, "controls", 1)
+    submit = SessionSubmit.pack(2, {"controls": 1})
     arrivals = [first, session_open, submit, third, None]
     scheduler = DynamicBatchScheduler(4, 5)
     assert request_batch_key(first) is not None
@@ -1552,11 +1613,11 @@ def test_close_discards_queued_inputs_and_second_session_opens(harness):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
         s = h.open()
-        s.submit("controls", 1)
+        s.submit(_in(s, "controls", 1))
         s.close()
         s.close()  # idempotent
         with pytest.raises(SessionError):
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 2))
         deadline = time.monotonic() + 5
         while pipe.closed == 0 and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1582,8 +1643,8 @@ def test_async_forms(harness):
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             async with s, s.results() as results:
-                assert await s.submit_async("controls", 1) == 0
-                assert await s.submit_async("controls", 2) == 1
+                assert await s.submit_async(_in(s, "controls", 1)) == 0
+                assert await s.submit_async(_in(s, "controls", 2)) == 1
                 seen = []
                 async for r in results:
                     if r.done:
@@ -1609,7 +1670,7 @@ def test_worker_failure_raises_to_the_client_instead_of_a_terminal_result(harnes
         time.sleep(0.1)
         held = next(results)  # the initial result, a view over the worker's slot
         assert held.video is not None
-        s.submit("controls", 1)  # produces a result nobody asks for
+        s.submit(_in(s, "controls", 1))  # produces a result nobody asks for
         channel = s._channel
         _wait_until(channel.unread_media, what="the unread media")
         caught = []
@@ -1633,9 +1694,9 @@ def test_worker_failure_raises_to_the_client_instead_of_a_terminal_result(harnes
         assert not isinstance(caught[0], SessionError)
         assert "exited" in str(caught[0])
         with pytest.raises(RuntimeError, match="exited"):
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 2))
         with pytest.raises(RuntimeError, match="exited"):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
         s.close()  # the close future carries the failure; close() swallows it
         assert s.closed
 
@@ -1860,7 +1921,7 @@ def _run_rank(
         # first advance or close raising), then a session that runs one advance
         # and is closed by its client.
         if rank == 0 and fail_phase in ("advance_all", "close_all"):
-            ex.requests_ipc.put_nowait(SessionSubmit.pack(1, "controls", 1))
+            ex.requests_ipc.put_nowait(SessionSubmit.pack(1, {"controls": 1}))
         if rank == 0 and fail_phase == "close_all":
             pipe.after_advance = lambda: ex.controls_ipc.put_nowait(
                 SessionControl(1, ControlType.CLOSE)
@@ -1874,12 +1935,12 @@ def _run_rank(
             pipe.after_advance = lambda: ex.controls_ipc.put_nowait(
                 SessionControl(2, ControlType.CLOSE)
             )
-            ex.requests_ipc.put_nowait(SessionSubmit.pack(2, "controls", 1))
+            ex.requests_ipc.put_nowait(SessionSubmit.pack(2, {"controls": 1}))
         ex.session_worker.serve(req)
         return
     req = _session_request()
     if rank == 0:
-        ex.requests_ipc.put_nowait(SessionSubmit.pack(1, "controls", 1))
+        ex.requests_ipc.put_nowait(SessionSubmit.pack(1, {"controls": 1}))
         if fail_phase == "close":
             pipe.after_advance = lambda: ex.controls_ipc.put_nowait(
                 SessionControl(1, ControlType.CLOSE)
@@ -2338,7 +2399,7 @@ def test_coordinator_contains_the_group_when_a_rank_dies(start_rank):
     assert isinstance(waiter.get("error"), RuntimeError) and "exited" in str(waiter["error"])
     assert waiter["ended"] - raise_ts < timeout_s * 0.5
     with pytest.raises(RuntimeError, match="exited"):
-        session.submit("controls", 2)
+        session.submit(_in(session, "controls", 2))
 
 
 # --------------------------------------------------------------------------- close and idle timeout
@@ -2411,7 +2472,7 @@ def test_idle_timeout_expires_held_and_unread_media_and_keeps_its_terminal_once(
         results = s.results()
         held = next(results)  # initial result, a view over slot storage
         assert held.video is not None
-        s.submit("controls", 1)  # one media result nobody reads
+        s.submit(_in(s, "controls", 1))  # one media result nobody reads
         channel = s._channel
         _wait_until(channel.unread_media, what="the unread result")
         _wait_until(lambda: _closed(channel), what="the idle close")
@@ -2424,9 +2485,9 @@ def test_idle_timeout_expires_held_and_unread_media_and_keeps_its_terminal_once(
         with pytest.raises(StopIteration):
             next(results)
         with pytest.raises(SessionEnded):
-            s.submit("controls", 2)  # prompt, no round trip to a closed session
+            s.submit(_in(s, "controls", 2))  # prompt, no round trip to a closed session
         with pytest.raises(SessionEnded):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
         s.close()  # idempotent after the worker's own close
         _wait_until(lambda: pipe.closed == 1, what="pipeline close")
 
@@ -2437,7 +2498,7 @@ def test_idle_timeout_after_the_terminal_reports_the_results_it_discarded(harnes
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
-        s.submit("controls", 1)  # the one advance: media, then the normal terminal
+        s.submit(_in(s, "controls", 1))  # the one advance: media, then the normal terminal
         channel = s._channel
         _wait_until(lambda: _closed(channel), timeout=10, what="the idle close")
         results = s.results()
@@ -2453,7 +2514,7 @@ def test_idle_timeout_with_nothing_unread_keeps_the_normal_terminal(harness):
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
-        s.submit("controls", 1)
+        s.submit(_in(s, "controls", 1))
         channel = s._channel
         results = s.results()
         assert next(results).advance_index == 0  # held; only the terminal is unread
@@ -2466,8 +2527,8 @@ def test_idle_timeout_before_the_terminal_counts_the_results_it_discarded(harnes
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
-        s.submit("controls", 1)
-        s.submit("controls", 2)
+        s.submit(_in(s, "controls", 1))
+        s.submit(_in(s, "controls", 2))
         channel = s._channel
         _wait_until(lambda: _closed(channel), timeout=10, what="the idle close")
         terminal = next(s.results())
@@ -2567,7 +2628,7 @@ def test_terminals_keep_empty_outputs_after_the_close(harness):
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
-        s.submit("controls", 1)  # media, then the normal terminal
+        s.submit(_in(s, "controls", 1))  # media, then the normal terminal
         channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = next(s.results())
@@ -2594,7 +2655,7 @@ def test_worker_initiated_close_still_keeps_its_terminal(harness):
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=2.0)) as h:
         s = h.open()
-        s.submit("controls", 1)
+        s.submit(_in(s, "controls", 1))
         channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         terminal = next(s.results())
@@ -2644,12 +2705,12 @@ def test_advance_refuses_while_the_initial_result_is_in_transit(harness):
         _wait_until(lambda: h.held(SessionResultMessage), what="the held initial result")
         assert not s._channel.unread_media()  # nothing arrived yet
         with pytest.raises(SessionError, match="unread"):
-            s.advance(1)
+            s.advance(_in(s, "controls", 1))
         assert h.pipeline.advances == []  # nothing was submitted
         h.release()
         first = next(s.results())
         assert first.advance_index is None
-        r = s.advance(1)
+        r = s.advance(_in(s, "controls", 1))
         assert r.advance_index == 0 and _pixels(r) == (0, 1, 0)
 
 
@@ -2658,15 +2719,17 @@ def test_advance_refuses_while_an_earlier_input_is_still_computing(harness):
     pipe.advance_gate = threading.Event()
     with harness(pipe) as h:
         s = h.open()
-        assert s.submit("controls", 1) == 0
+        assert s.submit(_in(s, "controls", 1)) == 0
         _wait_until(lambda: h.executor.pipeline is pipe and pipe.advance_gate is not None)
         with pytest.raises(SessionError, match="unread"):
-            s.advance(2)  # advance 0 is computing: nothing in the deque, still refused
+            s.advance(
+                _in(s, "controls", 2)
+            )  # advance 0 is computing: nothing in the deque, still refused
         pipe.advance_gate.set()
         with s.results() as results:
             r0 = next(results)
             assert r0.advance_index == 0 and _pixels(r0) == (0, 1, 0)
-        r1 = s.advance(2)
+        r1 = s.advance(_in(s, "controls", 2))
         assert r1.advance_index == 1 and _pixels(r1) == (1, 2, 0)
         assert [a["controls"] for a in pipe.advances] == [1, 2]
 
@@ -2676,13 +2739,13 @@ def test_advance_refuses_while_an_earlier_result_is_in_transit(harness):
     with harness(pipe) as h:
         s = h.open()
         h.hold(SessionResultMessage)
-        s.submit("controls", 1)
+        s.submit(_in(s, "controls", 1))
         _wait_until(lambda: h.held(SessionResultMessage), what="the held media")
         with pytest.raises(SessionError, match="unread"):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
         h.release()
         assert next(s.results()).advance_index == 0
-        assert s.advance(2).advance_index == 1
+        assert s.advance(_in(s, "controls", 2)).advance_index == 1
 
 
 def test_iterator_request_is_refused_while_advance_awaits_admission(harness):
@@ -2695,7 +2758,7 @@ def test_iterator_request_is_refused_while_advance_awaits_admission(harness):
 
         def run_advance():
             try:
-                outcome["result"] = s.advance(1)
+                outcome["result"] = s.advance(_in(s, "controls", 1))
             except BaseException as exc:  # noqa: BLE001
                 outcome["error"] = exc
 
@@ -2705,13 +2768,13 @@ def test_iterator_request_is_refused_while_advance_awaits_admission(harness):
         with pytest.raises(SessionError, match="already in progress"):
             next(results)  # the reservation covers the admission wait
         with pytest.raises(SessionError, match="already in progress"):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
         h.release()
         t.join(timeout=10)
         assert "error" not in outcome, outcome
         assert outcome["result"].advance_index == 0 and _pixels(outcome["result"]) == (0, 1, 0)
         assert s._channel._reader is None
-        assert s.advance(2).advance_index == 1
+        assert s.advance(_in(s, "controls", 2)).advance_index == 1
 
 
 def test_iterator_request_is_refused_while_advance_async_awaits_admission(harness):
@@ -2725,7 +2788,7 @@ def test_iterator_request_is_refused_while_advance_async_awaits_admission(harnes
             s = VisualGenSession(h.client, channel)
             results = s.results()
             h.hold(SessionAdmitted)
-            task = asyncio.ensure_future(s.advance_async(1))
+            task = asyncio.ensure_future(s.advance_async(_in(s, "controls", 1)))
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None, lambda: _wait_until(lambda: h.held(SessionAdmitted), what="admission")
@@ -2735,7 +2798,7 @@ def test_iterator_request_is_refused_while_advance_async_awaits_admission(harnes
             h.release()
             r = await asyncio.wait_for(task, 10)
             assert r.advance_index == 0
-            assert (await s.advance_async(2)).advance_index == 1
+            assert (await s.advance_async(_in(s, "controls", 2))).advance_index == 1
             await s.close_async()
 
         asyncio.run(run())
@@ -2745,7 +2808,7 @@ def test_advance_returns_its_admitted_index_in_sequence(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
             for value in (5, 6, 7):
-                r = s.advance(value)
+                r = s.advance(_in(s, "controls", value))
                 assert r.advance_index == value - 5 and _pixels(r) == (value - 5, value, 0)
 
 
@@ -2753,7 +2816,7 @@ def test_advance_after_the_session_ended_returns_the_terminal_once_without_submi
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe) as h:
         with h.open() as s:
-            r = s.advance(1)
+            r = s.advance(_in(s, "controls", 1))
             assert r.advance_index == 0
             channel = s._channel
             _wait_until(
@@ -2763,44 +2826,48 @@ def test_advance_after_the_session_ended_returns_the_terminal_once_without_submi
             sent = []
             original = h.client.pending_requests.put
             h.client.pending_requests.put = lambda m: (sent.append(m), original(m))[1]
-            terminal = s.advance(2)  # the terminal is already here: nothing is submitted
+            terminal = s.advance(
+                _in(s, "controls", 2)
+            )  # the terminal is already here: nothing is submitted
             h.client.pending_requests.put = original
             assert terminal.done and terminal.error is None
             assert sent == [] and [a["controls"] for a in pipe.advances] == [1]
             with pytest.raises(SessionEnded):
-                s.advance(3)
+                s.advance(_in(s, "controls", 3))
 
 
 def test_advance_whose_input_fails_returns_the_error_terminal(harness):
     pipe = CountingPipeline(initial=False, fail_at=1)
     with harness(pipe) as h:
         with h.open() as s:
-            assert s.advance(1).advance_index == 0
-            terminal = s.advance(2)  # admitted as 1, the advance raised: terminal instead
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0
+            terminal = s.advance(
+                _in(s, "controls", 2)
+            )  # admitted as 1, the advance raised: terminal instead
             assert terminal.done and "kernel exploded" in terminal.error
             with pytest.raises(SessionEnded):
-                s.advance(3)
+                s.advance(_in(s, "controls", 3))
 
 
 def test_rejected_input_leaves_advance_and_results_usable(harness):
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
             with pytest.raises(ValueError):
-                s.advance(-1)  # the validator rejects it
+                s.advance(_in(s, "controls", -1))  # the validator rejects it
             assert s._channel._reader is None and s._channel._submit is None
-            assert s.advance(1).advance_index == 0  # holds one of the two slots
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0  # holds one of the two slots
             h.hold(SessionResultMessage)  # results stay in transit: no slot comes back
             for value in (2, 3, 4):  # 2 takes the last free slot, 3 and 4 fill the queue
-                s.submit("controls", value)
+                s.submit(_in(s, "controls", value))
             with pytest.raises(SessionQueueFull):
-                s.submit("controls", 5)
+                s.submit(_in(s, "controls", 5))
             assert s._channel._submit is None
             with pytest.raises(SessionError, match="unread"):
-                s.advance(6)  # three results owed
+                s.advance(_in(s, "controls", 6))  # three results owed
             h.release()
             with s.results() as results:
                 assert [next(results).advance_index for _ in range(3)] == [1, 2, 3]
-            assert s.advance(6).advance_index == 4
+            assert s.advance(_in(s, "controls", 6)).advance_index == 4
 
 
 @pytest.mark.parametrize("slots", [1, 2])
@@ -2813,7 +2880,7 @@ def test_advance_releases_its_lease_before_waiting(harness, slots):
         with h.open() as s:
             previous = None
             for value in (1, 2, 3):
-                r = s.advance(value)
+                r = s.advance(_in(s, "controls", value))
                 assert r.advance_index == value - 1
                 if previous is not None:
                     with pytest.raises(SessionLeaseExpired):
@@ -2837,7 +2904,7 @@ def test_advance_async_does_not_submit_when_the_terminal_is_known(harness):
             channel = h.client.open_session(req)
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
-            assert (await s.advance_async(1)).advance_index == 0
+            assert (await s.advance_async(_in(s, "controls", 1))).advance_index == 0
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None, lambda: _wait_until(lambda: _terminal_next(channel), what="terminal")
@@ -2845,11 +2912,11 @@ def test_advance_async_does_not_submit_when_the_terminal_is_known(harness):
             sent = []
             original = h.client.pending_requests.put
             h.client.pending_requests.put = lambda m: (sent.append(m), original(m))[1]
-            terminal = await s.advance_async(2)
+            terminal = await s.advance_async(_in(s, "controls", 2))
             h.client.pending_requests.put = original
             assert terminal.done and sent == []
             with pytest.raises(SessionEnded):
-                await s.advance_async(3)
+                await s.advance_async(_in(s, "controls", 3))
             await s.close_async()
 
         asyncio.run(run())
@@ -2860,15 +2927,15 @@ def test_advance_takes_the_terminal_when_the_earlier_input_died_without_media(ha
     with harness(pipe) as h:
         with h.open() as s:
             channel = s._channel
-            assert s.submit("controls", 1) == 0  # admitted, then the advance raises
+            assert s.submit(_in(s, "controls", 1)) == 0  # admitted, then the advance raises
             _wait_until(lambda: _terminal_next(channel), what="the error terminal")
             # No slot is out, so the worker ends the session behind the terminal;
             # the terminal is delivered either side of that, and nothing is submitted.
-            terminal = s.advance(2)
+            terminal = s.advance(_in(s, "controls", 2))
             assert terminal.done and "kernel exploded" in terminal.error
             assert [a["controls"] for a in pipe.advances] == []
             with pytest.raises(SessionEnded):
-                s.advance(3)
+                s.advance(_in(s, "controls", 3))
 
 
 def test_input_that_reaches_an_ended_session_is_refused_as_ended_not_checked(harness):
@@ -2884,14 +2951,14 @@ def test_input_that_reaches_an_ended_session_is_refused_as_ended_not_checked(har
     with harness(pipe) as h:
         with h.open() as s:
             h.hold(SessionResultMessage)  # advance 0's media and advance 1's error terminal
-            s.submit("controls", 1)
-            s.submit("controls", 2)
+            s.submit(_in(s, "controls", 1))
+            s.submit(_in(s, "controls", 2))
             _wait_until(
                 lambda: sum(isinstance(m, SessionResultMessage) for m in h._held_replies) == 2,
                 what="the media and the terminal",
             )
             with pytest.raises(SessionEnded):
-                s.submit("controls", 99)
+                s.submit(_in(s, "controls", 99))
             h.release()
             with s.results() as results:
                 assert next(results).advance_index == 0
@@ -2919,7 +2986,7 @@ def test_capabilities_the_client_cannot_receive_refuse_the_open(harness):
             h.open("unsendable")
         assert pipe.opened == 0
         with h.open() as s:  # the model instance was not kept
-            assert s.advance(1).advance_index == 0
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0
 
 
 def test_advance_takes_a_retained_timeout_terminal_after_the_worker_closed(harness):
@@ -2928,17 +2995,19 @@ def test_advance_takes_a_retained_timeout_terminal_after_the_worker_closed(harne
         s = h.open()
         channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
-        terminal = s.advance(1)  # closed by the worker, terminal retained: delivered, not refused
+        terminal = s.advance(
+            _in(s, "controls", 1)
+        )  # closed by the worker, terminal retained: delivered, not refused
         assert terminal.done and "idle timeout" in terminal.error
         with pytest.raises(SessionEnded):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
 
 
 def test_advance_still_refuses_while_real_media_precedes_the_terminal(harness):
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe) as h:
         with h.open() as s:
-            s.submit("controls", 1)  # media 0, then the normal terminal
+            s.submit(_in(s, "controls", 1))  # media 0, then the normal terminal
             channel = s._channel
             _wait_until(
                 lambda: any(m.type is ResultType.TERMINAL for m in channel._results),
@@ -2946,10 +3015,10 @@ def test_advance_still_refuses_while_real_media_precedes_the_terminal(harness):
             )
             assert channel.unread_media()
             with pytest.raises(SessionError, match="unread"):
-                s.advance(2)
+                s.advance(_in(s, "controls", 2))
             with s.results() as results:
                 assert next(results).advance_index == 0
-            assert s.advance(2).done
+            assert s.advance(_in(s, "controls", 2)).done
 
 
 def test_cancelled_submit_keeps_its_admission_and_its_media(harness):
@@ -2962,7 +3031,7 @@ def test_cancelled_submit_keeps_its_admission_and_its_media(harness):
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             h.hold(SessionAdmitted, SessionResultMessage)  # released later in wire order
-            task = asyncio.ensure_future(s.submit_async("controls", 1))
+            task = asyncio.ensure_future(s.submit_async(_in(s, "controls", 1)))
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None, lambda: _wait_until(lambda: h.held(SessionAdmitted), what="admission")
@@ -2978,13 +3047,15 @@ def test_cancelled_submit_keeps_its_admission_and_its_media(harness):
             )
             assert channel.lockstep_due() > 0 and channel._submit is None  # owed; record retired
             with pytest.raises(SessionError, match="unread"):
-                await s.advance_async(2)  # refused: nothing admitted, result 0 not consumed
+                await s.advance_async(
+                    _in(s, "controls", 2)
+                )  # refused: nothing admitted, result 0 not consumed
             assert [a["controls"] for a in pipe.advances] == [1]
             results = s.results()
             r0 = await results.__anext__()  # the old media is still obtainable
             assert r0.advance_index == 0 and _pixels(r0) == (0, 1, 0)
             assert channel.lockstep_due() == 0
-            assert (await s.advance_async(2)).advance_index == 1
+            assert (await s.advance_async(_in(s, "controls", 2))).advance_index == 1
             await s.close_async()
 
         asyncio.run(run())
@@ -3000,7 +3071,7 @@ def test_cancelled_advance_async_keeps_its_admission(harness):
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             h.hold(SessionAdmitted, SessionResultMessage)
-            task = asyncio.ensure_future(s.advance_async(1))
+            task = asyncio.ensure_future(s.advance_async(_in(s, "controls", 1)))
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None, lambda: _wait_until(lambda: h.held(SessionAdmitted), what="admission")
@@ -3014,7 +3085,7 @@ def test_cancelled_advance_async_keeps_its_admission(harness):
                 None, lambda: _wait_until(channel.unread_media, what="media")
             )
             with pytest.raises(SessionError, match="unread"):
-                await s.advance_async(2)
+                await s.advance_async(_in(s, "controls", 2))
             r0 = await s.results().__anext__()
             assert r0.advance_index == 0
             await s.close_async()  # closing after a cancellation works
@@ -3045,20 +3116,20 @@ def _drive_cancelled_submit_then_advance(h, start_call):
         assert s._channel._reader is None  # the submit record waits for its reply
         original = channel.plan_advance
 
-        def replies_arrive_then_plan(name):
+        def replies_arrive_then_plan():
             # The old admission and media 0 land right before the reservation.
             h.release()
             _wait_until(channel.unread_media, what="media 0")
-            return original(name)
+            return original()
 
         channel.plan_advance = replies_arrive_then_plan
         with pytest.raises(SessionError, match="unread|in progress"):
-            await s.advance_async(2)
+            await s.advance_async(_in(s, "controls", 2))
         channel.plan_advance = original
         assert [a["controls"] for a in h.pipeline.advances] == [1]  # no second input admitted
         r0 = await s.results().__anext__()
         assert r0.advance_index == 0 and _pixels(r0) == (0, 1, 0)  # media 0 still obtainable
-        assert (await s.advance_async(2)).advance_index == 1
+        assert (await s.advance_async(_in(s, "controls", 2))).advance_index == 1
         await s.close_async()
 
     asyncio.run(run())
@@ -3066,12 +3137,12 @@ def _drive_cancelled_submit_then_advance(h, start_call):
 
 def test_advance_cannot_slip_between_the_owed_check_and_a_late_admission(harness):
     with harness(CountingPipeline(initial=False)) as h:
-        _drive_cancelled_submit_then_advance(h, lambda s: s.submit_async("controls", 1))
+        _drive_cancelled_submit_then_advance(h, lambda s: s.submit_async(_in(s, "controls", 1)))
 
 
 def test_advance_cannot_slip_after_a_cancelled_advance_async(harness):
     with harness(CountingPipeline(initial=False)) as h:
-        _drive_cancelled_submit_then_advance(h, lambda s: s.advance_async(1))
+        _drive_cancelled_submit_then_advance(h, lambda s: s.advance_async(_in(s, "controls", 1)))
 
 
 # --------------------------------------------------------------------------- advance(): the session ends mid-call
@@ -3098,12 +3169,12 @@ def test_advance_returns_the_terminal_when_the_idle_close_lands_before_its_submi
         s = h.open()
         channel = s._channel
         restore = _idle_closes_before_the_submit(s, channel)
-        terminal = s.advance(1)
+        terminal = s.advance(_in(s, "controls", 1))
         restore()
         assert terminal.done and "idle timeout" in terminal.error
         assert s._channel._reader is None and s._channel._submit is None
         with pytest.raises(SessionEnded):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
 
 
 def test_advance_async_returns_the_terminal_when_the_idle_close_lands_before_its_submit(harness):
@@ -3117,12 +3188,12 @@ def test_advance_async_returns_the_terminal_when_the_idle_close_lands_before_its
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             restore = _idle_closes_before_the_submit(s, channel)
-            terminal = await s.advance_async(1)
+            terminal = await s.advance_async(_in(s, "controls", 1))
             restore()
             assert terminal.done and "idle timeout" in terminal.error
             assert s._channel._reader is None and s._channel._submit is None
             with pytest.raises(SessionEnded):
-                await s.advance_async(2)
+                await s.advance_async(_in(s, "controls", 2))
 
         asyncio.run(run())
 
@@ -3139,7 +3210,7 @@ def test_advance_ends_when_an_explicit_close_lands_before_its_submit(harness):
 
         h.client.session_submit = close_then_submit
         with pytest.raises(SessionEnded):
-            s.advance(1)  # cancelled close: nothing retained, the call ends
+            s.advance(_in(s, "controls", 1))  # cancelled close: nothing retained, the call ends
         h.client.session_submit = original
         assert s._channel._reader is None and s._channel._submit is None
         s.close()
@@ -3157,7 +3228,7 @@ def test_advance_raises_the_worker_failure_when_it_lands_before_its_submit(harne
 
         h.client.session_submit = fail_then_submit
         with pytest.raises(RuntimeError, match="exited"):
-            s.advance(1)
+            s.advance(_in(s, "controls", 1))
         h.client.session_submit = original
         assert s._channel._reader is None and s._channel._submit is None
         s.close()
@@ -3178,7 +3249,7 @@ def test_second_open_is_refused_at_once_and_the_first_session_stays_usable(harne
                 h.client.open_session(_request(2))
             assert time.monotonic() - t0 < 1.0
             assert list(h.client._sessions) == [1]
-            assert s.advance(1).advance_index == 0
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0
 
 
 def test_generate_is_refused_at_once_while_a_session_is_open_and_served_after_it(harness):
@@ -3195,7 +3266,7 @@ def test_generate_is_refused_at_once_while_a_session_is_open_and_served_after_it
             h.client._discard_unsent_request = original
             assert released == [req] and req.ref_handles is None
             assert h.client.pending_requests.empty()  # nothing was sent to the worker
-            assert s.advance(1).advance_index == 0
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0
         h.client._iter_stats = SimpleNamespace(record_enqueue=lambda queued: None)
         assert h.client.enqueue_requests([_request(3)]) == [3]
 
@@ -3209,7 +3280,7 @@ def test_second_open_async_is_refused_at_once(harness):
             s = VisualGenSession(h.client, channel)
             with pytest.raises(EngineBusy):
                 await h.client.open_session_async(_request(2))
-            assert (await s.advance_async(1)).advance_index == 0
+            assert (await s.advance_async(_in(s, "controls", 1))).advance_index == 0
             await s.close_async()
 
         asyncio.run(run())
@@ -3220,7 +3291,7 @@ def test_second_open_is_refused_while_the_worker_is_inside_an_advance(harness):
     pipe.advance_gate = threading.Event()
     with harness(pipe) as h:
         s = h.open()
-        s.submit("controls", 1)  # the worker is now parked inside advance 0
+        s.submit(_in(s, "controls", 1))  # the worker is now parked inside advance 0
         t0 = time.monotonic()
         with pytest.raises(EngineBusy):
             h.client.open_session(_request(2))
@@ -3238,7 +3309,7 @@ def _close_with_a_message_behind_it(h, pipe, behind):
     serve = h.executor.session_worker.serve
     h.executor.session_worker.serve = lambda req: (endings.append(serve(req)), endings[-1])[1]
     s = h.open()
-    s.submit("controls", 1)  # the worker is now parked inside advance 0
+    s.submit(_in(s, "controls", 1))  # the worker is now parked inside advance 0
     h.executor.controls_ipc.put_nowait(SessionControl(s.request_id, ControlType.CLOSE))
     h.executor.requests_ipc.put_nowait(behind)
     pipe.advance_gate.set()
@@ -3304,7 +3375,7 @@ def test_open_succeeds_again_after_close_idle_close_and_open_failure(harness):
         assert h.client._sessions == {}
         h.executor.session_config = SimpleNamespace(delivery_slots=2, idle_timeout=None)
         s = h.open()
-        assert s.advance(1).advance_index == 0
+        assert s.advance(_in(s, "controls", 1)).advance_index == 0
         s.close()
 
 
@@ -3331,7 +3402,7 @@ def test_worker_refuses_an_open_and_a_generate_while_a_session_is_open(harness):
             h.executor.requests_ipc.put_nowait(SessionOpen(_request(7)))
             generate = _request(8)
             h.executor.requests_ipc.put_nowait(generate)
-            s.submit("controls", 1)  # makes the worker service its socket
+            s.submit(_in(s, "controls", 1))  # makes the worker service its socket
             _wait_until(
                 lambda: any(isinstance(r, SessionOpened) and r.session_id == 7 for r in replies),
                 what="the busy reply",
@@ -3461,7 +3532,7 @@ def test_cancelled_open_relinquishes_the_session_when_the_open_succeeds_later(ha
             await loop.run_in_executor(None, lambda: _wait_until(lambda: pipe.closed == 1))
             assert pipe.opened == 1
             s = VisualGenSession(h.client, await h.client.open_session_async(_request(2)))
-            assert (await s.advance_async(1)).advance_index == 0
+            assert (await s.advance_async(_in(s, "controls", 1))).advance_index == 0
             await s.close_async()
 
         _run_async(run)
@@ -3549,7 +3620,7 @@ def test_open_reply_dispatch_tolerates_a_cancelled_lifecycle_future():
     channel = client.open_session(_request(9))
     channel._opened.cancel()  # a caller that bypassed the shield
     client._dispatch_session_reply(
-        SessionOpened(9, capabilities={"inputs": [], "streams": []}, slots=[])
+        SessionOpened(9, capabilities=_declared_capabilities(), slots=[])
     )
     assert list(client._sessions) == [9]  # success recorded, nothing raised
     client._dispatch_session_reply(SessionClosed(9))
@@ -3572,9 +3643,9 @@ def test_repeated_rejected_submits_do_not_grow_staging(harness):
             channel = s._channel
             for _ in range(50):
                 with pytest.raises(ValueError):
-                    s.submit("controls", -1)  # the worker's validator refuses it
+                    s.submit(_in(s, "controls", -1))  # the worker's validator refuses it
             assert h.client.pending_requests.empty() and channel._submit is None
-            assert s.submit("controls", 1) == 0
+            assert s.submit(_in(s, "controls", 1)) == 0
 
 
 # --------------------------------------------------------------------------- a command that cannot be sent
@@ -3600,10 +3671,20 @@ def _sending_client(exc):
     return client
 
 
+def _declared_capabilities(inputs=(), *, lockstep=False, initial_result=False):
+    """What a pipeline declares, with one small host stream."""
+    stream = SessionStreamSpec(
+        name="video", kind="video", dtype=torch.uint8, max_shape=(1, 1, 2, 3, 3)
+    )
+    return SessionCapabilities(
+        inputs=tuple(inputs), streams=(stream,), lockstep=lockstep, initial_result=initial_result
+    )
+
+
 def _declared(client, session_id):
     channel = client.open_session(_request(session_id))
     channel.open_succeeded(
-        {"inputs": [{"name": "x", "type": "list", "policy": "queued"}], "initial_result": False}, []
+        _declared_capabilities([SessionInputSpec(name="x", type="list", policy="queued")]), []
     )
     return channel
 
@@ -3623,7 +3704,7 @@ def test_unserializable_submit_fails_that_call_only(error):
     channel = _declared(client, 1)
     client._process_requests()  # the open goes out
     client.requests_ipc.exc = error
-    fut = client.session_submit(channel, "x", [1.0])
+    fut = client.session_submit(channel, {"x": [1.0]})
     client._process_requests()
     with pytest.raises(ValueError, match="cannot be serialized"):
         fut.result(timeout=1)
@@ -3631,7 +3712,7 @@ def test_unserializable_submit_fails_that_call_only(error):
     assert channel._submit is None and client._worker_failure is None
     assert client.pending_requests.empty() and client._request_to_send is None
     client.requests_ipc.exc = None
-    fut = client.session_submit(channel, "x", [1.0])  # the next submit goes out
+    fut = client.session_submit(channel, {"x": [1.0]})  # the next submit goes out
     client._process_requests()
     sent = client.requests_ipc.sent[-1]
     assert isinstance(sent, SessionSubmit)
@@ -3663,7 +3744,7 @@ def test_transport_failure_on_a_session_command_aborts_the_group(command):
     client.controls_ipc = _FailingSocket(OSError("probe: send failed"))
     waiters = []
     if command == "submit":
-        waiters.append(client.session_submit(channel, "x", [1.0]))
+        waiters.append(client.session_submit(channel, {"x": [1.0]}))
     elif command == "close":
         waiters.append(client.session_close(channel))
     elif command == "slot_return":
@@ -3696,7 +3777,7 @@ def test_zmq_again_still_retries_without_failing_the_call():
     channel = _declared(client, 1)
     client._process_requests()
     client.requests_ipc.exc = zmq.Again()
-    fut = client.session_submit(channel, "x", [1.0])
+    fut = client.session_submit(channel, {"x": [1.0]})
     client._process_requests()  # not writable: kept at the head, nothing failed
     assert not fut.done() and client._request_to_send is not None
     client.requests_ipc.exc = None
@@ -3760,7 +3841,7 @@ def test_close_and_slot_returns_pass_while_the_request_path_is_blocked(harness):
 
         def submit():
             try:
-                s.submit("controls", 1)
+                s.submit(_in(s, "controls", 1))
             except BaseException as exc:  # noqa: BLE001
                 outcome["submit"] = exc
 
@@ -3778,7 +3859,9 @@ def test_close_and_slot_returns_pass_while_the_request_path_is_blocked(harness):
         # The next session opens and runs although the old submit is still held.
         s2 = h.open()
         h.payload_gate.set()
-        assert s2.advance(5).advance_index == 0 and _pixels(s2.advance(6)) == (1, 6, 0)
+        assert s2.advance(_in(s2, "controls", 5)).advance_index == 0 and _pixels(
+            s2.advance(_in(s2, "controls", 6))
+        ) == (1, 6, 0)
         s2.close()
         assert len(h.held_payloads) == 1  # the old submit was never resent
 
@@ -3812,7 +3895,7 @@ def test_closed_session_retires_its_unsent_submits_in_the_dispatcher():
     channel = _declared(client, 1)
     client._process_requests()  # the open goes out
     client.requests_ipc.exc = zmq.Again()
-    parked = client.session_submit(channel, "x", [1.0])
+    parked = client.session_submit(channel, {"x": [1.0]})
     client._process_requests()  # parked in the send slot
     assert isinstance(client._request_to_send, SessionSubmit)
     waiting = client.session_close(channel)  # control path: goes out at once
@@ -3859,7 +3942,7 @@ def test_close_before_the_open_is_acknowledged_waits_for_the_acknowledgement():
     client._process_controls()
     assert client.controls_ipc.sent == []  # nothing crossed early
     client._dispatch_session_reply(
-        SessionOpened(1, capabilities={"inputs": [], "streams": []}, slots=[])
+        SessionOpened(1, capabilities=_declared_capabilities(), slots=[])
     )
     client._process_controls()
     assert client.controls_ipc.sent[-1].type is ControlType.CLOSE  # now, after the ack
@@ -3873,7 +3956,9 @@ def test_stray_close_on_the_control_socket_does_not_touch_a_later_session(harnes
             SessionControl(41, ControlType.CLOSE)
         )  # a close for no session
         with h.open() as s:
-            assert s.advance(1).advance_index == 0  # the stray did not close this one
+            assert (
+                s.advance(_in(s, "controls", 1)).advance_index == 0
+            )  # the stray did not close this one
         assert h.pipeline.closed == 1
 
 
@@ -3925,7 +4010,7 @@ def test_control_socket_real_zmq_carries_close_while_the_request_path_is_blocked
 
             def submit():
                 try:
-                    s.submit("controls", 1)
+                    s.submit(_in(s, "controls", 1))
                 except BaseException as exc:  # noqa: BLE001
                     outcome["submit"] = exc
 
@@ -3984,8 +4069,8 @@ def test_a_cancelled_reader_loses_no_media_and_order_holds(harness):
             with pytest.raises(asyncio.CancelledError):
                 await first
             assert channel._reader is None  # the reservation went with the caller
-            await s.submit_async("controls", 1)
-            await s.submit_async("controls", 2)
+            await s.submit_async(_in(s, "controls", 1))
+            await s.submit_async(_in(s, "controls", 2))
             r0 = await results.__anext__()  # nothing was lost, order holds
             assert r0.advance_index == 0 and _pixels(r0) == (0, 1, 0)
             r1 = await results.__anext__()
@@ -3999,7 +4084,7 @@ def test_channel_failure_before_any_call_raises_everywhere():
     channel = SessionChannel(7)
     channel.fail(RuntimeError("gone"))
     with pytest.raises(RuntimeError, match="gone"):
-        channel.reserve_submit("x")
+        channel.reserve_submit(True)
     channel.reserve_read()
     with pytest.raises(RuntimeError, match="gone"):
         channel.take(lambda m: m)
@@ -4014,7 +4099,7 @@ def test_explicit_close_discards_a_queued_terminal(harness):
     with harness(pipe) as h:
         s = h.open()
         channel = s._channel
-        s.submit("controls", 1)  # media 0, then the normal terminal, both unread
+        s.submit(_in(s, "controls", 1))  # media 0, then the normal terminal, both unread
         _wait_until(lambda: any(m.type is ResultType.TERMINAL for m in channel._results))
         s.close()
         with pytest.raises(SessionEnded):
@@ -4054,11 +4139,9 @@ def _media(session_id, sequence, index):
 
 def _open_channel(session_id=1, lockstep=True):
     channel = SessionChannel(session_id)
-    caps = {
-        "inputs": [{"name": "controls", "type": "int", "policy": "queued"}],
-        "initial_result": False,
-        "lockstep": lockstep,
-    }
+    caps = _declared_capabilities(
+        [SessionInputSpec(name="controls", type="int", policy="queued")], lockstep=lockstep
+    )
     channel.open_succeeded(caps, [])
     return channel
 
@@ -4100,7 +4183,7 @@ def test_public_read_sees_a_delivery_injected_between_observation_and_wait(harne
             original = channel.notification
 
             def deliver_then_wait():
-                s.submit("controls", 1)  # the worker delivers while we are about to wait
+                s.submit(_in(s, "controls", 1))  # the worker delivers while we are about to wait
                 _wait_until(channel.unread_media, what="media")
                 return original()
 
@@ -4113,19 +4196,19 @@ def test_public_read_sees_a_delivery_injected_between_observation_and_wait(harne
 def test_cancelled_admission_never_retains_the_submit_record():
     channel = _open_channel()
     # cancellation before the reply: the reply retires the record
-    fut = channel.reserve_submit("controls")
+    fut = channel.reserve_submit(True)
     channel.release_submit(fut)  # the caller left: marks it cancelled, keeps it
     assert channel._submit is not None and fut.cancelled()
     channel.admitted(0, None)
     assert channel._submit is None and channel.lockstep_due() == 1
     # reply first, then the caller's release: the record retires on release
-    fut = channel.reserve_submit("controls")
+    fut = channel.reserve_submit(True)
     channel.admitted(1, None)
     assert channel._submit is not None and fut.result(timeout=1) == 1
     channel.release_submit(fut)
     assert channel._submit is None and channel.lockstep_due() == 2
     # and a new submit is possible after both
-    fut = channel.reserve_submit("controls")
+    fut = channel.reserve_submit(True)
     channel.admitted(2, None)
     channel.release_submit(fut)
     assert channel.lockstep_due() == 3
@@ -4179,19 +4262,20 @@ def test_known_terminal_is_returned_without_looking_at_the_advance_value(harness
     pipe = CountingPipeline(initial=False, length=1)
     with harness(pipe) as h:
         with h.open() as s:
-            assert s.advance(1).advance_index == 0
+            assert s.advance(_in(s, "controls", 1)).advance_index == 0
             channel = s._channel
             _wait_until(lambda: _terminal_next(channel), what="the terminal")
-            terminal = s.advance(object())  # unsupported, oversized: irrelevant, unused
+            terminal = s.advance(_in(s, "controls", 2))  # nothing is submitted
             assert terminal.done and terminal.error is None
+            assert pipe.advances == [{"controls": 1, "camera": 0}]
             with pytest.raises(SessionEnded):
-                s.advance([1] * 100)
+                s.advance(_in(s, "controls", 3))
     pipe = CountingPipeline(initial=False)
     with harness(pipe, SimpleNamespace(delivery_slots=2, idle_timeout=0.15)) as h:
         s = h.open()
         channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
-        terminal = s.advance(object())  # retained timeout terminal, value unused
+        terminal = s.advance(_in(s, "controls", 1))  # retained timeout terminal, value unused
         assert terminal.done and "idle timeout" in terminal.error
 
 
@@ -4201,13 +4285,13 @@ def test_rejected_advance_value_withdraws_its_reservation(harness):
         with h.open() as s:
             channel = s._channel
             with pytest.raises(ValueError):
-                s.advance(-1)  # the worker's validator refuses it
+                s.advance(_in(s, "controls", -1))  # the worker's validator refuses it
             with pytest.raises(ValueError):
-                s.advance(object())
+                s.advance(_in(s, "controls", object()))
             assert (
                 channel._submit is None and channel._reader is None and channel.lockstep_due() == 0
             )
-            r = s.advance(1)
+            r = s.advance(_in(s, "controls", 1))
             assert r.advance_index == 0 and pipe.advances == [{"controls": 1, "camera": 0}]
 
 
@@ -4244,7 +4328,7 @@ def test_close_between_reservation_and_enqueue_leaves_no_stale_submit():
 
     channel.reserve_submit = reserve_then_close
     with pytest.raises(SessionEnded):
-        client.session_submit(channel, "x", [1.0])
+        client.session_submit(channel, {"x": [1.0]})
     assert client.pending_requests.empty() and client._sessions == {}
     second = client.open_session(_request(2))
     client.requests_ipc.exc = zmq.Again()
@@ -4264,14 +4348,14 @@ def test_close_between_advance_reservation_and_enqueue_leaves_no_stale_submit():
     client._process_requests()
     original = channel.plan_advance
 
-    def plan_then_close(name):
-        fut = original(name)
+    def plan_then_close():
+        fut = original()
         client._dispatch_session_reply(SessionClosed(1))
         return fut
 
     channel.plan_advance = plan_then_close
     with pytest.raises(SessionEnded):
-        client.session_submit(channel, "x", [1.0], for_advance=True)
+        client.session_submit(channel, {"x": [1.0]}, for_advance=True)
     assert client.pending_requests.empty() and channel._submit is None
 
 
@@ -4288,7 +4372,7 @@ def test_abort_between_reservation_and_enqueue_leaves_no_stale_submit():
 
     channel.reserve_submit = reserve_then_abort
     with pytest.raises(RuntimeError, match="exited"):
-        client.session_submit(channel, "x", [1.0])
+        client.session_submit(channel, {"x": [1.0]})
     assert client.pending_requests.empty() and client._sessions == {}
     with pytest.raises(RuntimeError, match="exited"):
         client.open_session(_request(2))
@@ -4309,11 +4393,11 @@ def test_interrupted_advance_validation_releases_both_reservations(harness):
             streaming_module.SessionSubmit = Interrupted
             try:
                 with pytest.raises(KeyboardInterrupt):
-                    s.advance(1)
+                    s.advance(_in(s, "controls", 1))
             finally:
                 streaming_module.SessionSubmit = original
             assert channel._submit is None and channel._reader is None  # nothing leaked
-            r = s.advance(1)
+            r = s.advance(_in(s, "controls", 1))
             assert r.advance_index == 0 and pipe.advances == [{"controls": 1, "camera": 0}]
 
 
@@ -4323,8 +4407,8 @@ def _worker_closes_after_the_reservation(h, s):
     channel = s._channel
     original = channel.plan_advance
 
-    def reserve_then_wait_for_close(name):
-        fut = original(name)
+    def reserve_then_wait_for_close():
+        fut = original()
         _wait_until(lambda: _closed(channel), what="the idle close")
         return fut
 
@@ -4340,12 +4424,12 @@ def test_advance_returns_the_terminal_when_the_close_lands_between_reservation_a
     ) as h:
         s = h.open()
         channel = _worker_closes_after_the_reservation(h, s)
-        terminal = s.advance(1)
+        terminal = s.advance(_in(s, "controls", 1))
         assert terminal.done and "idle timeout" in terminal.error
         assert channel._submit is None and channel._reader is None
         assert h.pipeline.advances == []  # nothing was sent
         with pytest.raises(SessionEnded):
-            s.advance(2)
+            s.advance(_in(s, "controls", 2))
 
 
 def test_advance_async_returns_the_terminal_when_the_close_lands_between_reservation_and_publication(
@@ -4360,11 +4444,11 @@ def test_advance_async_returns_the_terminal_when_the_close_lands_between_reserva
             await channel.wait_open_async()
             s = VisualGenSession(h.client, channel)
             _worker_closes_after_the_reservation(h, s)
-            terminal = await s.advance_async(1)
+            terminal = await s.advance_async(_in(s, "controls", 1))
             assert terminal.done and "idle timeout" in terminal.error
             assert channel._submit is None and channel._reader is None
             assert h.pipeline.advances == []
             with pytest.raises(SessionEnded):
-                await s.advance_async(2)
+                await s.advance_async(_in(s, "controls", 2))
 
         asyncio.run(run())

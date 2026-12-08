@@ -38,6 +38,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    SessionCapabilities,
+    SessionInputSpec,
+    SessionStreamSpec,
+)
 from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionResultMessage
 from tensorrt_llm._torch.visual_gen.slot_pool import make_view
 from tensorrt_llm.llmapi.utils import set_api_status
@@ -48,8 +53,12 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.streaming_executor import StreamingDiffusionRemoteClient
 
 __all__ = [
+    "SessionCapabilities",
+    "SessionInput",
+    "SessionInputSpec",
     "SessionResult",
     "SessionResultsIterator",
+    "SessionStreamSpec",
     "VisualGenSession",
 ]
 
@@ -70,6 +79,30 @@ class _SlotHold:
     device: Optional[torch.device] = None
     # The streams copy() queued its clones on.
     copy_streams: List[torch.cuda.Stream] = field(default_factory=list)
+
+
+@set_api_status("prototype")
+class SessionInput:
+    """One value for one input of a session.
+
+    ``spec`` is one of the inputs the session declares
+    (``session.capabilities.inputs``, or ``session.capabilities.input(name)``).
+    Raises ``ValueError`` when ``value`` is not of the type ``spec`` declares; a
+    tensor input takes a host tensor of exactly the declared dtype and shape and
+    is never converted.
+    """
+
+    __slots__ = ("spec", "value")
+
+    def __init__(self, spec: SessionInputSpec, value: Any):
+        mismatch = spec.mismatch(value)
+        if mismatch is not None:
+            raise ValueError(f"input {spec.name!r} {mismatch}")
+        self.spec: SessionInputSpec = spec
+        self.value: Any = value
+
+    def __repr__(self) -> str:
+        return f"SessionInput({self.spec.name!r}, {self.value!r})"
 
 
 @set_api_status("prototype")
@@ -289,14 +322,19 @@ class VisualGenSession:
         return self._channel.session_id
 
     @property
-    def capabilities(self) -> Dict[str, Any]:
+    def capabilities(self) -> SessionCapabilities:
         """What the pipeline declared for this session.
 
-        ``inputs`` (name, policy, default, queue_depth), ``streams``
-        (name, kind, dtype, max_shape, axis, rate, placement), ``initial_result``,
-        ``length``, ``lockstep``.
+        ``inputs`` (:class:`SessionInputSpec`: name, type, dtype, shape, policy,
+        default), ``streams`` (:class:`SessionStreamSpec`: name, kind, dtype,
+        max shape, axis, rate, placement), ``initial_result``, ``length``,
+        ``lockstep`` and ``queue_depth``. ``capabilities.input(name)`` returns
+        one input's spec. The inputs' validators are not part of it.
         """
-        return self._channel.capabilities or {}
+        capabilities = self._channel.capabilities
+        if capabilities is None:
+            raise RuntimeError(f"session {self.request_id} did not open")
+        return capabilities
 
     @property
     def closed(self) -> bool:
@@ -309,33 +347,41 @@ class VisualGenSession:
 
     # ---- inputs
 
-    def submit(self, name: str, value: Any) -> int:
-        """Admit one value and return an advance index.
+    def submit(self, *inputs: SessionInput) -> int:
+        """Admit the values of one or more inputs together and return an advance index.
 
-        For a queued input the index is the advance that will consume the value;
-        for a live input it is the next advance not yet dispatched when the value
-        was admitted, so every advance from that index on reads this value or a
-        later one for the same input.
-
-        ``name`` is one of the inputs the pipeline declares in ``capabilities``.
-        ``value`` must have the type that input declares: ``float``, ``int``,
-        ``bool``, ``str``, ``list``, ``bytes`` or one of a set of allowed values;
-        the pipeline's validator may bound it further. Raises ``ValueError``
-        (invalid input), ``SessionQueueFull`` (retry after the next advance) or
-        ``SessionEnded``. From async code use ``submit_async()``.
+        The values are admitted together or not at all, and one advance applies
+        them at once. Each input appears at most once. Values of queued inputs
+        come as one set, a value for every queued input; the index is the advance
+        that will consume the set. With live inputs only, the index is the next
+        advance not yet dispatched when the values were admitted, so every
+        advance from that index on reads these values or later ones for the same
+        inputs. Raises ``ValueError`` (invalid input), ``SessionQueueFull``
+        (retry after the next advance) or ``SessionEnded``. From async code use
+        ``submit_async()``.
         """
-        fut = self._client.session_submit(self._channel, name, value)
+        fut = self._client.session_submit(self._channel, self._values(inputs))
         try:
             return fut.result()
         finally:
             self._channel.release_submit(fut)
 
-    async def submit_async(self, name: str, value: Any) -> int:
-        fut = self._client.session_submit(self._channel, name, value)
+    async def submit_async(self, *inputs: SessionInput) -> int:
+        fut = self._client.session_submit(self._channel, self._values(inputs))
         try:
             return await asyncio.wrap_future(fut)
         finally:
             self._channel.release_submit(fut)
+
+    @staticmethod
+    def _values(inputs: Tuple[SessionInput, ...]) -> Dict[str, Any]:
+        """The values of one submit by input name."""
+        values: Dict[str, Any] = {}
+        for item in inputs:
+            if item.spec.name in values:
+                raise ValueError(f"input {item.spec.name!r} is given twice")
+            values[item.spec.name] = item.value
+        return values
 
     # ---- results
 
@@ -343,24 +389,26 @@ class VisualGenSession:
         """An iterator over the results not yet requested, in order."""
         return SessionResultsIterator(self)
 
-    def advance(self, value: Any) -> SessionResult:
-        """Submit ``value`` to the queued input and return that advance's result.
+    def advance(self, *inputs: SessionInput) -> SessionResult:
+        """Submit the inputs of one advance and return that advance's result.
 
-        Interactive sessions only: the pipeline declared one queued input and one
-        result per advance. The result request is reserved for the whole call,
-        admission included, so no other result request runs meanwhile. Refuses
-        while a declared initial result or the media of an earlier queued value
-        has not been taken, even if it has not arrived yet. If the session has
-        already ended, returns the terminal result once without submitting; if
-        it ends before the submitted advance produces media, returns the
-        terminal result instead. Later calls raise ``SessionEnded``. From async
-        code use ``advance_async()``.
+        Interactive sessions only: the pipeline declared one result per advance.
+        ``inputs`` holds a value for every queued input and, optionally, values
+        for live inputs; the advance applies them together. The result request is
+        reserved for the whole call, admission included, so no other result
+        request runs meanwhile. Refuses while a declared initial result or the
+        media of an earlier advance has not been taken, even if it has not
+        arrived yet. If the session has already ended, returns the terminal
+        result once without submitting; if it ends before the submitted advance
+        produces media, returns the terminal result instead. Later calls raise
+        ``SessionEnded``. From async code use ``advance_async()``.
         """
-        name = self._advance_input()
+        self._check_interactive()
+        values = self._values(inputs)
         self._channel.reserve_read()
         try:
             self._keep_alive()
-            fut = self._submit_for_advance(name, value)
+            fut = self._submit_for_advance(values)
             index = None
             if fut is not None:
                 try:
@@ -373,12 +421,13 @@ class VisualGenSession:
         finally:
             self._channel.release_read()
 
-    async def advance_async(self, value: Any) -> SessionResult:
-        name = self._advance_input()
+    async def advance_async(self, *inputs: SessionInput) -> SessionResult:
+        self._check_interactive()
+        values = self._values(inputs)
         self._channel.reserve_read()
         try:
             self._keep_alive()
-            fut = self._submit_for_advance(name, value)
+            fut = self._submit_for_advance(values)
             index = None
             if fut is not None:
                 try:
@@ -391,7 +440,7 @@ class VisualGenSession:
         finally:
             self._channel.release_read()
 
-    def _submit_for_advance(self, name: str, value: Any) -> Optional[Future]:
+    def _submit_for_advance(self, values: Dict[str, Any]) -> Optional[Future]:
         """Submit for an advance.
 
         Returns the admission future, or ``None`` when nothing was submitted: a
@@ -401,20 +450,15 @@ class VisualGenSession:
         ``SessionEnded`` after an explicit close.
         """
         try:
-            return self._client.session_submit(self._channel, name, value, for_advance=True)
+            return self._client.session_submit(self._channel, values, for_advance=True)
         except SessionEnded:
             return None
 
-    def _advance_input(self) -> str:
-        caps = self.capabilities
-        if not caps.get("lockstep"):
+    def _check_interactive(self) -> None:
+        if not self.capabilities.lockstep:
             raise SessionError(
                 "advance() needs an interactive pipeline; use submit() and results()"
             )
-        for spec in caps["inputs"]:
-            if spec["policy"] == "queued":
-                return spec["name"]
-        raise SessionError("interactive session without a queued input")
 
     def _advance_result(self, index: Optional[int]) -> SessionResult:
         result = self._take_result(expected_index=index)

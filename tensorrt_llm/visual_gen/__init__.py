@@ -65,7 +65,15 @@ if TYPE_CHECKING:
     )
     from .output import VisualGenMetrics, VisualGenOutput
     from .params import MediaRef, VisualGenParams
-    from .session import SessionResult, SessionResultsIterator, VisualGenSession
+    from .session import (
+        SessionCapabilities,
+        SessionInput,
+        SessionInputSpec,
+        SessionResult,
+        SessionResultsIterator,
+        SessionStreamSpec,
+        VisualGenSession,
+    )
     from .session_errors import (
         EngineBusy,
         SessionEnded,
@@ -108,6 +116,10 @@ _LAZY_ATTRS = {
     "StreamingVisualGenArgs": "tensorrt_llm.visual_gen.streaming_args",
     "StreamingVisualGen": "tensorrt_llm.visual_gen.streaming",
     "VisualGenSession": "tensorrt_llm.visual_gen.session",
+    "SessionInput": "tensorrt_llm.visual_gen.session",
+    "SessionCapabilities": "tensorrt_llm.visual_gen.session",
+    "SessionInputSpec": "tensorrt_llm.visual_gen.session",
+    "SessionStreamSpec": "tensorrt_llm.visual_gen.session",
     "SessionResultsIterator": "tensorrt_llm.visual_gen.session",
     "SessionResult": "tensorrt_llm.visual_gen.session",
     "EngineBusy": "tensorrt_llm.visual_gen.session_errors",
@@ -179,6 +191,10 @@ __all__ = [
     "StreamingVisualGenArgs",
     "SessionConfig",
     "VisualGenSession",
+    "SessionInput",
+    "SessionCapabilities",
+    "SessionInputSpec",
+    "SessionStreamSpec",
     "SessionResultsIterator",
     "SessionResult",
     "EngineBusy",

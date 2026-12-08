@@ -134,29 +134,54 @@ class SessionInputSpec(StrictBaseModel):
 
     A ``queued`` input supplies one value per advance and the worker waits for it;
     a ``live`` input is a state value the worker reads at each advance and never
-    waits for. A queued input holds at most ``queue_depth`` values; a live one the
-    current value plus the snapshot of the advance in flight. ``type`` is one of
-    the type names ``ExtraParamSchema.type`` takes; a value of another type is
-    refused when it is submitted, and ``None`` is not checked. ``validator`` runs
-    on rank 0 before admission and raises ``ValueError`` for a bad value; it is
-    what bounds a value's shape and size. ``default`` is the value a live input
-    holds until its first submit; a live input must declare one, and a declared
+    waits for. ``type`` is ``"tensor"`` or one of the type names
+    ``ExtraParamSchema.type`` takes. A tensor input declares its ``dtype`` and
+    ``shape``, and its value is a host tensor of exactly that dtype and shape. A
+    value of another type is refused when it is submitted, and ``None`` is not
+    checked. ``validator`` runs on rank 0 before admission and raises
+    ``ValueError`` for a bad value. ``default`` is the value a live input holds
+    until its first submit; a live input must declare one, and a declared
     default, ``None`` included, passes the type check and the validator like a
     submitted value.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     name: str
     type: str
+    dtype: Optional[torch.dtype] = None
+    shape: Optional[Tuple[int, ...]] = None
     policy: Literal["queued", "live"] = "queued"
     validator: Optional[Callable[[Any], None]] = None
     default: Any = None
-    queue_depth: int = Field(default=8, ge=1)
+
+    def mismatch(self, value: Any) -> Optional[str]:
+        """Why ``value`` is not of the declared type, or ``None`` when it is.
+        ``None`` is never a mismatch: it stands for a value left unset."""
+        if self.type != "tensor":
+            return declared_type_mismatch(self.type, value)
+        if value is None:
+            return None
+        if not isinstance(value, torch.Tensor):
+            return f"expected a tensor, got {type(value).__name__}"
+        if value.dtype != self.dtype:
+            return f"expected dtype {self.dtype}, got {value.dtype}"
+        if tuple(value.shape) != self.shape:
+            return f"expected shape {self.shape}, got {tuple(value.shape)}"
+        if value.device.type != "cpu":
+            return f"expected a host tensor, got one on {value.device}"
+        return None
 
     @model_validator(mode="after")
     def _check_default(self) -> "SessionInputSpec":
-        if not is_declared_type(self.type):
+        if self.type == "tensor":
+            if self.dtype is None or self.shape is None:
+                raise ValueError(f"tensor input {self.name!r} needs a dtype and a shape")
+            if any(d <= 0 for d in self.shape):
+                raise ValueError(f"tensor input {self.name!r}: shape must be positive")
+        elif self.dtype is not None or self.shape is not None:
+            raise ValueError(f"input {self.name!r}: only a tensor input has a dtype and a shape")
+        elif not is_declared_type(self.type):
             raise ValueError(f"input {self.name!r}: unknown type {self.type!r}")
         declared = "default" in self.model_fields_set
         if self.policy == "live" and not declared:
@@ -166,7 +191,7 @@ class SessionInputSpec(StrictBaseModel):
             )
         if not declared:
             return self
-        mismatch = declared_type_mismatch(self.type, self.default)
+        mismatch = self.mismatch(self.default)
         if mismatch is not None:
             raise ValueError(f"input {self.name!r}: the default is refused: {mismatch}")
         if self.validator is not None:
@@ -213,9 +238,10 @@ class SessionCapabilities(StrictBaseModel):
     """What a pipeline declares for one session request.
 
     ``length`` is the number of advances of a finite session (0: it ends at open),
-    ``None`` when the session is open-ended. ``lockstep`` marks an interactive session: exactly one
-    queued input and one media result per advance, which enables ``advance(value)``
-    on the client.
+    ``None`` when the session is open-ended. ``lockstep`` marks an interactive session: one media
+    result per advance, which enables ``advance()`` on the client. One advance
+    consumes one value of every queued input, submitted together; at most
+    ``queue_depth`` such sets wait at a time.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -225,6 +251,7 @@ class SessionCapabilities(StrictBaseModel):
     initial_result: bool = False
     length: Optional[int] = Field(default=None, ge=0)
     lockstep: bool = False
+    queue_depth: int = Field(default=8, ge=1)
 
     @model_validator(mode="after")
     def _check_declarations(self) -> "SessionCapabilities":
@@ -236,8 +263,8 @@ class SessionCapabilities(StrictBaseModel):
             raise ValueError(f"duplicate stream names: {stream_names}")
         if not self.streams:
             raise ValueError("a session must declare at least one stream")
-        if self.lockstep and len(self.queue_inputs) != 1:
-            raise ValueError("a lockstep session has exactly one queued input")
+        if self.lockstep and not self.queue_inputs:
+            raise ValueError("a lockstep session has at least one queued input")
         return self
 
     @property
@@ -264,35 +291,12 @@ class SessionCapabilities(StrictBaseModel):
                 return spec
         raise ValueError(f"unknown stream {name!r}; declared: {[s.name for s in self.streams]}")
 
-    def public(self) -> Dict[str, Any]:
-        """The picklable, callable-free form sent to the client."""
-        return {
-            "inputs": [
-                {
-                    "name": s.name,
-                    "type": s.type,
-                    "policy": s.policy,
-                    "default": s.default,
-                    "queue_depth": s.queue_depth,
-                }
-                for s in self.inputs
-            ],
-            "streams": [
-                {
-                    "name": s.name,
-                    "kind": s.kind,
-                    "dtype": str(s.dtype),
-                    "max_shape": tuple(s.max_shape),
-                    "axis": s.axis,
-                    "rate": s.rate,
-                    "placement": s.placement,
-                }
-                for s in self.streams
-            ],
-            "initial_result": self.initial_result,
-            "length": self.length,
-            "lockstep": self.lockstep,
-        }
+    def public(self) -> "SessionCapabilities":
+        """This declaration without the input validators: the picklable form sent
+        to the client."""
+        return self.model_copy(
+            update={"inputs": tuple(s.model_copy(update={"validator": None}) for s in self.inputs)}
+        )
 
 
 @dataclass

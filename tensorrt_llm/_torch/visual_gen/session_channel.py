@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """The client's state of one open session."""
 
+from __future__ import annotations
+
 import asyncio
 import threading
 from collections import deque
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import replace
-from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -15,13 +17,16 @@ from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionR
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionError
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.pipeline import SessionCapabilities
+
 
 class PendingSubmit(NamedTuple):
-    """The one submit operation in progress: its input and the admission future
-    the caller waits on (result: advance index; exception: rejection;
-    cancelled: the caller gave up before the reply)."""
+    """The one submit operation in progress: whether it carries queued values,
+    and the admission future the caller waits on (result: advance index;
+    exception: rejection; cancelled: the caller gave up before the reply)."""
 
-    name: str
+    queued: bool
     admission: Future
 
 
@@ -41,7 +46,7 @@ def _lost_results_error(error: Optional[str], reason: str, dropped: int) -> str:
 class SessionChannel:
     """Coordinator side of one session: the hand-off point between the main
     thread (the public ``VisualGenSession`` calls) and the client's background
-    thread (which dispatches the worker's replies here). Ten members, one per
+    thread (which dispatches the worker's replies here). Eleven members, one per
     fact, each described at its field below.
     """
 
@@ -49,7 +54,7 @@ class SessionChannel:
         self.session_id = session_id
         # The open reply: the capabilities on success, the open error otherwise. Set
         # once, never replaced, so it is read without the lock; its own state is atomic.
-        self._opened: Future[Dict[str, Any]] = Future()
+        self._opened: Future[SessionCapabilities] = Future()
         # Guards every member below: which operations exist and that they agree.
         self._lock = threading.Lock()
         # The client's mapping of the delivery slots, slots[slot_id][stream], from a
@@ -82,7 +87,7 @@ class SessionChannel:
     # ---- derived views
 
     @property
-    def capabilities(self) -> Optional[Dict[str, Any]]:
+    def capabilities(self) -> Optional[SessionCapabilities]:
         fut = self._opened
         if fut.done() and not fut.cancelled() and fut.exception() is None:
             return fut.result()
@@ -175,27 +180,22 @@ class SessionChannel:
         with self._lock:
             return self._lockstep_due
 
-    def _queued_input(self) -> Optional[str]:
-        caps = self.capabilities or {}
-        if not caps.get("lockstep"):
-            return None
-        for spec in caps.get("inputs", []):
-            if spec["policy"] == "queued":
-                return spec["name"]
-        return None
+    def _lockstep(self) -> bool:
+        caps = self.capabilities
+        return caps is not None and caps.lockstep
 
     # ---- opening (background thread)
 
     def open_succeeded(
         self,
-        capabilities: Dict[str, Any],
+        capabilities: SessionCapabilities,
         slots: List[Dict[str, torch.Tensor]],
         return_events: Optional[List[torch.cuda.Event]] = None,
     ) -> None:
         with self._lock:
             self._slots = slots
             self._return_events = return_events
-            if capabilities.get("lockstep") and capabilities.get("initial_result"):
+            if capabilities.lockstep and capabilities.initial_result:
                 self._lockstep_due = 1
         self._complete(self._opened, capabilities)
 
@@ -293,8 +293,9 @@ class SessionChannel:
 
     # ---- admission
 
-    def reserve_submit(self, name: str, for_advance: bool = False) -> Future:
-        """Register the one submit in progress; returns its admission future. For
+    def reserve_submit(self, queued: bool, for_advance: bool = False) -> Future:
+        """Register the one submit in progress, which carries queued values or
+        live ones only; returns its admission future. For
         an advance, also refuse while an earlier result is still owed; the check
         and the reservation are one step."""
         with self._lock:
@@ -311,10 +312,10 @@ class SessionChannel:
                     "before calling advance()"
                 )
             fut: Future = Future()
-            self._submit = PendingSubmit(name, fut)
+            self._submit = PendingSubmit(queued, fut)
             return fut
 
-    def plan_advance(self, name: str) -> Optional[Future]:
+    def plan_advance(self) -> Optional[Future]:
         """Start an advance under a reserved read: ``None`` when the head of the
         stream is already a terminal (take it, submit nothing), else the
         admission future of the reserved submit. Sticky failure first; an ended
@@ -340,7 +341,7 @@ class SessionChannel:
                     "before calling advance()"
                 )
             fut: Future = Future()
-            self._submit = PendingSubmit(name, fut)
+            self._submit = PendingSubmit(True, fut)
             return fut
 
     def admitted(self, index: Optional[int], error: Optional[Exception]) -> None:
@@ -352,7 +353,7 @@ class SessionChannel:
                     f"DiffusionClient: admission for session {self.session_id} with no submit pending"
                 )
                 return
-            if error is None and pending.name == self._queued_input():
+            if error is None and pending.queued and self._lockstep():
                 self._lockstep_due += 1  # owed from now on, whether or not the caller still waits
             # Completed under the lock: either the caller still owns the future
             # and retires the record when done, or it had cancelled and the
