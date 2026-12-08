@@ -664,6 +664,12 @@ because it never leaves the instance that computed it.
 The Python bindings it needs come from `mooncake-transfer-engine-cuda13`, pinned in
 `requirements.txt` and installed with TensorRT-LLM.
 
+```{warning}
+Reset the Mooncake pool when upgrading from a version that could publish uncomputed pages, after
+stopping or draining its old writers. Stored keys keep their format, so this version cannot tell
+an invalid page an older server wrote from a valid one, and serves it as KV without an error.
+```
+
 ### Starting the pool
 
 The pool's own settings — its master's address, the transport, the key namespace — are properties of
@@ -702,7 +708,10 @@ kv_connector_config:
 `trtllm-serve --extra_llm_api_options`. `KvCacheConnectorConfig.mooncake_store` documents every
 field; two are worth calling out. `model_key` has no default, because two engines that disagree
 about it read each other's pages as their own and a model path is a poor identity — `org-a/model`
-and `org-b/model` share a directory name while meaning different weights. `segment_size` is per
+and `org-b/model` share a directory name while meaning different weights. A one-model MTP or EAGLE3
+server stores its draft layers' KV in the same pages, so its `model_key` must name the draft
+weights too: keys separate speculative servers by lookahead only, and two draft heads under one
+`model_key` read each other's draft KV. `segment_size` is per
 rank against a per-node memory limit, so a node's demand is `ranks_on_node × segment_size` and is
 checked against available memory at startup.
 
@@ -788,7 +797,9 @@ adapter and a worker on every owner, each deciding and moving pages for its own 
   and a prefix is a hit only once every shard of it is in the pool. Every attention-DP owner holds
   all heads, so all owners key their pages as shard 0 of 1 (`w1r0` in the key): a prefix one owner
   saved is a hit for every other owner, and for a single-rank server with the same `model_key`,
-  `tokens_per_block` and page size. Tensor-parallel keys are unchanged.
+  `tokens_per_block`, page size, and resolved KV cache dtype and byte layout. Matching page sizes
+  do not establish compatibility, since BF16 and FP16 pages are the same size, so deployments that
+  differ in any of these must use distinct namespaces. Tensor-parallel keys are unchanged.
 * Under attention DP a save in flight counts against `kv_connector_config.transfer_timeout_sec`
   (see [Attention data parallelism](#attention-data-parallelism)); size it for the save backlog a
   congested fabric can build up.
@@ -804,8 +815,9 @@ without attention DP.
 * A block's key also covers the prompt tokens the draft reads past the block: one for MTP-Eagle and
   EAGLE3, `max_draft_len` for vanilla MTP. Pages a speculative server writes are therefore never
   shared with a server without a draft or with a different lookahead, and the keys of a server
-  without a draft are unchanged. A block whose lookahead runs past the prompt is neither offered
-  nor saved.
+  without a draft are unchanged. Nothing in the key names the draft weights, so `model_key` must;
+  see [Configuring a server](#configuring-a-server). A block whose lookahead runs past the prompt
+  is neither offered nor saved.
 * Only the blocks a pass has computed are saved, although one-model speculation allocates pages
   past every context chunk. A prefix matched in the local KV cache is never written back, whether
   or not the pool offered anything.
@@ -836,6 +848,11 @@ block boundary the pool serves from.
 * `align` keeps the backoff, and `KVCacheManagerV2` aligns the match down to a block instead
   (`requires_block_aligned_reuse`, which a role that reads the pool always declares). The pool then
   serves the trimmed block along with the rest of the prefix, at the cost of that block's transfer.
+
+`off` is the default because it keeps the whole local hit without an extra transfer, and under
+strict acceptance, the default, it can change only draft acceptance, never the output. Choose
+`align` when a deployment uses relaxed acceptance or seeded sampling and needs output that does not
+depend on which server's KV it reused.
 
 It is an engine setting read from the `mooncake_store` block on every rank rather than part of the
 rendered client config, so a deployment that inherits `MOONCAKE_CONFIG_PATH` without the block gets
@@ -891,16 +908,17 @@ an attention-DP owner only the affected request restarts, without the offered pr
 of its batch runs. Under tensor parallelism every rank holds a shard of the same page and cannot
 restart the request alone, so a missing page fails the executor there.
 
+Only a miss Mooncake reports before it submits a transfer (`OBJECT_NOT_FOUND` or
+`INVALID_REPLICA`) restarts a request. Any other failed read, or an answer that does not cover
+every page, fails the executor in every layout: Mooncake can report such a failure before the
+transfer stops writing, and a restart would recompute into pages that write may still reach.
+
 Aggregated serving under attention data parallelism rejects saving roles (`producer`, `both`)
 at startup. When the attention-DP gate skips a forward pass after the batch was prepared, the
 executor shrinks each generation request's KV capacity again, and a page the connector was already
 told about can go to another request without the connector hearing of it; a later save could then
 publish that request's bytes under this one's key. A disaggregated context server never runs
 generation requests and is unaffected, as is a role that saves nothing (`consumer`, `capacity`).
-
-When upgrading from a version that could publish uncomputed pages, stop or drain the old writers
-and reset the affected Mooncake pool before reusing its entries. Stored keys retain their format,
-so the new publication checks cannot distinguish invalid pages already written by an older server.
 
 ### GPUDirect RDMA
 
@@ -983,8 +1001,10 @@ disable_overlap_scheduler: true
 A load thread first waits for the KV cache manager's allocation fence for the request's pages,
 so the executor never blocks on it. A page that is gone by load time restarts only that request,
 without the offered prefix, on a single-rank server or an attention-DP owner, and fails the
-server under tensor parallelism, as for synchronous loads. An exception raised by Mooncake on a
+server under tensor parallelism, as for synchronous loads; any other failed read fails the
+server (see [Restrictions](#restrictions)). An exception raised by Mooncake on a
 load thread always fails the server, at the next executor call. Under attention DP a parked load
 counts toward `kv_connector_config.transfer_timeout_sec` (see
-[Attention data parallelism](#attention-data-parallelism)). Asynchronous loads are validated with
-`disable_overlap_scheduler: true`.
+[Attention data parallelism](#attention-data-parallelism)). Asynchronous loads are tested only
+with `disable_overlap_scheduler: true`. Running them under the overlap scheduler, the default, is
+untested, and the worker logs a warning at startup when it does.

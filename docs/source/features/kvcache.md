@@ -850,14 +850,6 @@ receives each retained batch as `[delimiter, topic, seq, payload]`, terminated b
 with an empty payload. Only the last ```buffer_steps``` batches are retained, so a replay
 can legitimately start above the requested sequence — that too is a gap.
 
-### Deprecated Properties
-
-Property ```use_uvm``` has been deprecated and will be removed in a future release.
-
-Property ```sink_token_length``` is deprecated and silently ignored on the PyTorch backend.
-The PyTorch attention kernels do not support StreamingLLM, so any non-``None`` value is
-dropped before reaching the executor.
-
 ### Disaggregated completion reservation
 
 `kv_cache_config.enable_disagg_completion_reservation: true` reserves logical
@@ -866,5 +858,13 @@ It requires KV cache manager V2, `host_cache_size: 0`, no disk tier, beam width 
 one pipeline stage, and full attention on every layer. Context-only requests
 reserve prompt completion; full and generation-only requests also reserve decode
 growth. Later admissions wait behind a request deferred for capacity. See
-[KV connector completion reservation](kv-cache-connector.md) for connector
-declarations, eligibility diagnostics, and failure recovery restrictions.
+[Completion headroom on disaggregated servers](kv-cache-connector.md#completion-headroom-on-disaggregated-servers)
+for connector declarations and eligibility diagnostics.
+
+### Deprecated Properties
+
+Property ```use_uvm``` has been deprecated and will be removed in a future release.
+
+Property ```sink_token_length``` is deprecated and silently ignored on the PyTorch backend.
+The PyTorch attention kernels do not support StreamingLLM, so any non-``None`` value is
+dropped before reaching the executor.
