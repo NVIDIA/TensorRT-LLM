@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
     H3SkipSoftmax,
     resolve_skip_softmax_threshold_scale_factor,
 )
@@ -103,7 +103,7 @@ def test_unconfigured_and_ignored_layers_skip_calibration():
 
 
 def test_trtllm_native_skip_threshold_tracks_timestep(monkeypatch):
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
         H3TrtllmContextAttention,
     )
     from tensorrt_llm.bindings.internal import thop

@@ -7,18 +7,15 @@ from torch.nn import functional as F
 
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    H3PrimsDenseAttention,
+    H3PrimsRoutedAttention,
+    H3TrtllmContextAttention,
+    H3TrtllmSolAttention,
     create_h3_attention,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_dense_attention import (
-    H3PrimsDenseAttention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_routed_attention import (
-    H3PrimsRoutedAttention,
-    H3TrtllmSolAttention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
-    H3TrtllmContextAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
+    H3SkipSoftmax,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -218,9 +215,6 @@ def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
 
 @pytest.mark.parametrize("skip_first", [False, True])
 def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
-        H3SkipSoftmax,
-    )
     from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse,fallback")
@@ -263,7 +257,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_predictor import (
         sol_predictor,
     )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
         H3CuteFMHAAttention,
         H3SolAttention,
         create_h3_attention,

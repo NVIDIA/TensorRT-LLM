@@ -24,12 +24,12 @@ from torch import nn
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
-from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
-from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
+from ...ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
+from ...ops.vsa import H3VSAMetadata, h3_vsa_attention
+from ..linear import Linear, shard_bounds
+from ..norm import PerHeadRMSNorm
+from ..ulysses_attention import wrap_parallel_attention
 from .dense_attention import create_h3_attention
-from .linear import Linear, shard_bounds
-from .norm import PerHeadRMSNorm
-from .ulysses_attention import wrap_parallel_attention
 
 
 class QKVMode(str, Enum):

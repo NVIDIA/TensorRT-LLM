@@ -24,7 +24,7 @@ The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fast
 
 ## Attention and parallelism
 
-The [H3 attention component](components/attention.py) owns the projections and normalization weights. Its [Q/K norm and RoPE op](ops/rope.py) takes projected Q/K, weights and rotation tables. The [op test](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_rope.py) compares Q and K with a PyTorch reference. Changing which channels rotate changes that reference. Tuning the [Triton kernel](kernels/fused_rope.py) for the same rotation uses the existing reference.
+The [H3 attention component](components/attention/layer.py) owns the projections and normalization weights. Its [Q/K norm and RoPE op](ops/rope.py) takes projected Q/K, weights and rotation tables. The [op test](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_rope.py) compares Q and K with a PyTorch reference. Changing which channels rotate changes that reference. Tuning the [Triton kernel](kernels/fused_rope.py) for the same rotation uses the existing reference.
 
 ```text
 TP       project local heads -> attention on those heads -> output projection and sum

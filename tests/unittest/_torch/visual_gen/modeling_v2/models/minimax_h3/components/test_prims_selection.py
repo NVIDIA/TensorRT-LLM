@@ -5,14 +5,17 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     prims_dense_attention as prims_dense,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     prims_routed_attention as prims_routed,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.fmha_registry import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.fmha_registry import (
     H3FmhaRegistry,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
+    H3SkipSoftmax,
 )
 from tensorrt_llm.visual_gen.args import (
     QuantAttentionConfig,
@@ -81,10 +84,6 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
 
 
 def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
-        H3SkipSoftmax,
-    )
-
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     for recipe, expected in (
         (QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"), "Per-tensor FP8"),

@@ -24,8 +24,8 @@ from tensorrt_llm.visual_gen.sparse_attention import (
     VideoSparseAttentionConfig,
 )
 
-from ....catalog.attention import KeyPadding
-from ....catalog.attention.prims_routed_attention import (
+from .....catalog.attention import KeyPadding
+from .....catalog.attention.prims_routed_attention import (
     PrimsRoutes,
     PrimsSageQuantization,
     prims_routed_attention,
@@ -325,7 +325,7 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
     def _sol_routes(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, timestep: object
     ) -> PrimsRoutes | None:
-        from ....catalog.attention.sol_predictor import SOL_BLOCK_SIZE, sol_predictor
+        from .....catalog.attention.sol_predictor import SOL_BLOCK_SIZE, sol_predictor
 
         if self.layer_idx in (self.sparse.dense_layers or ()):
             return None

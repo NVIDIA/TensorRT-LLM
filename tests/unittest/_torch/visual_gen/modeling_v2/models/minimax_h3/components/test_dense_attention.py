@@ -8,16 +8,17 @@ from torch.nn import functional as F
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    dense_attention as dense_module,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     H3CudnnAttention,
     H3CuteFMHAAttention,
     H3DeCoAttention,
     H3FA4Attention,
     H3FlashInferAttention,
+    H3PrimsDenseAttention,
+    H3PrimsRoutedAttention,
     H3SolAttention,
+    H3TrtllmContextAttention,
+    H3TrtllmSolAttention,
     H3VanillaAttention,
     create_h3_attention,
     h3_attention_classes,
@@ -25,18 +26,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.den
     resolve_h3_attention_cls,
     takes_token_tags,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_dense_attention import (
-    H3PrimsDenseAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    dense_attention as dense_module,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_routed_attention import (
-    H3PrimsRoutedAttention,
-    H3TrtllmSolAttention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
     H3SkipSoftmax,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
-    H3TrtllmContextAttention,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,

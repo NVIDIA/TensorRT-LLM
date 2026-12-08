@@ -27,7 +27,7 @@ from tensorrt_llm.visual_gen.sparse_attention import (
     VideoSparseAttentionConfig,
 )
 
-from ....catalog.attention import KeyPadding
+from .....catalog.attention import KeyPadding
 from .prims_dense_attention import H3PrimsDenseAttention
 from .prims_routed_attention import H3PrimsRoutedAttention, H3TrtllmSolAttention
 from .skip_softmax_threshold import (
@@ -105,7 +105,7 @@ def _cute_output(
     recipe: QuantAttentionConfig | None = None,
     threshold: float | None = None,
 ) -> torch.Tensor:
-    from ....catalog.attention.cute_fmha import cute_fmha
+    from .....catalog.attention.cute_fmha import cute_fmha
 
     dtype = q.dtype
     if dtype not in (torch.float16, torch.bfloat16):
@@ -132,7 +132,7 @@ def _run_sol(
     thresh_type: str,
     dense_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    from ....catalog.attention.sol_attention import sol_attention, sol_attention_ineligible_reason
+    from .....catalog.attention.sol_attention import sol_attention, sol_attention_ineligible_reason
 
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     reason = sol_attention_ineligible_reason(q, k, v)
@@ -228,7 +228,7 @@ class H3FA4Attention(_H3DenseBase):
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
-        from ....catalog.attention.flash_attention_4 import flash_attention_4
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
 
         return flash_attention_4.key_padding()
 
@@ -258,7 +258,7 @@ class H3FA4Attention(_H3DenseBase):
     ) -> torch.Tensor:
         del kwargs
         _reject_routes(routes)
-        from ....catalog.attention.flash_attention_4 import flash_attention_4
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
 
         lengths = (
             key_padding_mask.sum(dim=1).to(torch.int32) if key_padding_mask is not None else None
@@ -284,7 +284,7 @@ class H3FlashInferAttention(_H3DenseBase):
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
-        from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
+        from .....catalog.attention.flashinfer_prefill import flashinfer_prefill
 
         recipe = getattr(attention_config, "quant_attention_config", None)
         return flashinfer_prefill.key_padding(
@@ -308,7 +308,7 @@ class H3FlashInferAttention(_H3DenseBase):
 
     def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
         """Initialize FlashInfer prefill attention and its shared plan cache."""
-        from ....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
+        from .....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         if config.attention_metadata_state is None:
@@ -332,7 +332,7 @@ class H3FlashInferAttention(_H3DenseBase):
     ) -> torch.Tensor:
         del kwargs
         _reject_routes(routes)
-        from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
+        from .....catalog.attention.flashinfer_prefill import flashinfer_prefill
 
         output, _ = flashinfer_prefill(
             q,
@@ -361,7 +361,7 @@ class H3CudnnAttention(_H3DenseBase):
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
-        from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
+        from .....catalog.attention.cudnn_sdpa import cudnn_sdpa
 
         return cudnn_sdpa.key_padding()
 
@@ -381,7 +381,7 @@ class H3CudnnAttention(_H3DenseBase):
 
     def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
         """Initialize cuDNN dense SDPA attention and its model-scoped graph cache."""
-        from ....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
+        from .....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         self.recipe = config.attention.quant_attention_config
@@ -416,7 +416,7 @@ class H3CudnnAttention(_H3DenseBase):
         _reject_routes(routes)
         if key_padding_mask is not None:
             raise NotImplementedError("CUDNN requires an unpadded H3 sequence")
-        from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
+        from .....catalog.attention.cudnn_sdpa import cudnn_sdpa
 
         return cudnn_sdpa(q, k, v, runner=self.runner)
 
@@ -436,7 +436,7 @@ class H3DeCoAttention(_H3DenseBase):
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
-        from ....catalog.attention.deco_attention import deco_attention
+        from .....catalog.attention.deco_attention import deco_attention
 
         return deco_attention.key_padding()
 
@@ -458,7 +458,7 @@ class H3DeCoAttention(_H3DenseBase):
 
     def __init__(self, recipe: DeCoQuantAttentionConfig, *, num_heads: int, head_dim: int) -> None:
         """Initialize DeCo-Attention after validating hardware kernel availability."""
-        from ....catalog.attention.deco_attention import deco_unavailable_reason
+        from .....catalog.attention.deco_attention import deco_unavailable_reason
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         reason = deco_unavailable_reason(recipe.qk_dtype, recipe.v_dtype)
@@ -479,7 +479,7 @@ class H3DeCoAttention(_H3DenseBase):
     ) -> torch.Tensor:
         del kwargs
         _reject_routes(routes)
-        from ....catalog.attention.deco_attention import deco_attention
+        from .....catalog.attention.deco_attention import deco_attention
 
         return deco_attention(
             q,
@@ -507,7 +507,7 @@ class H3SolAttention(_H3DenseBase):
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
-        from ....catalog.attention.sol_attention import sol_attention
+        from .....catalog.attention.sol_attention import sol_attention
 
         return sol_attention.key_padding()
 
@@ -541,7 +541,7 @@ class H3SolAttention(_H3DenseBase):
         layer_idx: int,
     ) -> None:
         """Initialize CuTe DSL SOL sparse attention with dense fallback selection."""
-        from ....catalog.attention.cute_fmha import is_cute_fmha_supported
+        from .....catalog.attention.cute_fmha import is_cute_fmha_supported
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         self.sol = _run_sol
@@ -611,7 +611,7 @@ class H3CuteFMHAAttention(_H3DenseBase):
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
-        from ....catalog.attention.cute_fmha import cute_fmha
+        from .....catalog.attention.cute_fmha import cute_fmha
 
         return cute_fmha.key_padding()
 

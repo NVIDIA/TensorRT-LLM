@@ -42,8 +42,9 @@ from .attention import (
     MiniMaxH3RotaryPosEmbed,
     MiniMaxH3VSAAttention,
     _dense_attention_model_config,
+    key_padding,
+    takes_token_tags,
 )
-from .dense_attention import key_padding, takes_token_tags
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm

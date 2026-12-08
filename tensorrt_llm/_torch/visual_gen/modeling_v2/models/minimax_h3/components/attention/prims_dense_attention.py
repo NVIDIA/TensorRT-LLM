@@ -17,8 +17,8 @@ from tensorrt_llm.visual_gen.args import (
 )
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
-from ....catalog.attention import KeyPadding
-from ....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
+from .....catalog.attention import KeyPadding
+from .....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
 from .skip_softmax_threshold import H3SkipSoftmax, resolve_skip_softmax_params
 from .trtllm_common import (
     H3TrtllmAttentionBase,

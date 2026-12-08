@@ -14,8 +14,8 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, SageQuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
-from ....catalog.attention import KeyPadding
-from ....catalog.attention.trtllm_context_attention import (
+from .....catalog.attention import KeyPadding
+from .....catalog.attention.trtllm_context_attention import (
     TrtllmContextWorkspace,
     trtllm_context_attention,
 )
