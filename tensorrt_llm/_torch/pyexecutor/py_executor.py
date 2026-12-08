@@ -968,6 +968,8 @@ class PyExecutor:
     # (request id, response, result queue) entries.
     _staged_responses: Sequence[Tuple[int, LlmResponse,
                                       Optional["ActorHandle"]]] = ()
+    # Ended-group keys retired once the staged responses ahead of them are out.
+    _staged_retirements: Sequence[int] = ()
     _loop_iteration = 0
     _staged_at = 0
     _fetch_may_block = False
@@ -1249,6 +1251,7 @@ class PyExecutor:
         # Responses held for the next GPU wait.
         self._staged_responses: List[Tuple[int, LlmResponse,
                                            Optional["ActorHandle"]]] = []
+        self._staged_retirements: List[int] = []
         # Set while the overlap loop waits on the GPU, and for good at shutdown:
         # the request-intake thread parses then (wait_for_intake_window).
         self._intake_window = threading.Event()
@@ -14196,9 +14199,14 @@ class PyExecutor:
         if self.gather_all_responses or self.dist.rank == 0:
             self._response_channel.release(request.py_request_id)
             if group_ended_and_retired:
-                self._response_channel.retire(
-                    request.parent_request_id if getattr(
-                        request, "is_child", False) else request.py_request_id)
+                key = (request.parent_request_id if getattr(
+                    request, "is_child", False) else request.py_request_id)
+                if self._staged_responses:
+                    # A staged response of the group must still meet the
+                    # closed key.
+                    self._staged_retirements.append(key)
+                else:
+                    self._response_channel.retire(key)
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
@@ -14866,6 +14874,10 @@ class PyExecutor:
         if self._staged_responses:
             staged, self._staged_responses = self._staged_responses, []
             self._response_channel.deliver(staged)
+            if self._staged_retirements:
+                retired, self._staged_retirements = self._staged_retirements, []
+                for key in retired:
+                    self._response_channel.retire(key)
 
     def _start_response_staging_iteration(self):
         """Top of an overlap-loop pass: whether this pass stages its responses, and

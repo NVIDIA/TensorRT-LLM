@@ -1217,6 +1217,40 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
     assert executor._ended_groups == {}
 
 
+def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
+    """A sibling response staged before its group retired is dropped when the stage flushes afterwards."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    channel = ResponseChannel()
+    channel.publish([(1, LlmResponse(request_id=1, error_msg="bad grammar"))])
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor = _make_stream_executor([])
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+    executor._staged_responses = channel.route(
+        [(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))]
+    )
+    executor._staged_retirements = []
+
+    for request_id, is_child in [(10, True), (1, False)]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=True,
+                py_sequence_group=group,
+            ),
+        )
+    PyExecutor._flush_staged_responses(executor)
+
+    assert not channel.await_any(0, **_NO_SHUTDOWN)
+    channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+    assert channel.await_any(0, **_NO_SHUTDOWN)
+
+
 @pytest.mark.parametrize("cancel_releases", [False, True])
 def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) -> None:
     """A surviving sequence whose pipelined send reads its blocks unpinned is cancelled, and parked until it lets go."""
