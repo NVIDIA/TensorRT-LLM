@@ -201,9 +201,12 @@ example that uses no Modeling V1 model code.
    until it is validated, decorate its class with `@disable_v2_by_default`
    (from `tensorrt_llm._torch.modeling_v2`). Deployments then use
    it only when they set `modeling_v2` to `auto` or `require` explicitly.
-   A ModelCore with MoE layers also declares the MoE tactics it honors, and a
-   ModelCore that implements expert load balancing lists its modes in
-   `EPLB_MODES`. See [Routing](#routing).
+   A ModelCore with MoE layers also declares the MoE tactics it honors, a
+   ModelCore that implements expert load balancing declares its modes with
+   `@MoeLoadBalancer.supported`, and a ModelCore whose core dispatches steps to
+   separate prefill and decode step targets lists `(PrefillTarget, DecodeTarget)`
+   in `step_targets` and declares engine features such as `@PrefillCudaGraph.supported`
+   on each step target. See [Routing](#routing) and [Engine features](FEATURES.md).
 4. Use catalog operations where they fit. Add new operations as `OpWrapper`s
    with tests. See [Writing operations](#writing-operations).
 5. For C++/CUDA code, follow the [native code guide](../../../cpp/tensorrt_llm/modeling_v2/README.md).
@@ -263,11 +266,12 @@ runs EPLB (`moe_config.load_balancer` is set, the architecture is in
 `moe_model_arch_list` and the experts are split over more than one EP rank),
 the loader creates the load balancer whichever class it builds, but only a
 ModelCore that registers its MoE layers with it balances anything. After `route`
-returns a ModelCore, the resolver compares the deployment's EPLB mode (`static`,
-`online` or `per_layer_dynamic`) with the ModelCore class's `EPLB_MODES` and
-treats a ModelCore that does not list it as `NoTarget`: `auto` keeps Modeling V1
-for that deployment and `require` raises with the reason. `EPLB_MODES` is empty
-unless the ModelCore sets it.
+returns a ModelCore, the resolver checks the deployment's EPLB mode (`static`,
+`online` or `per_layer_dynamic`) via the `MoeLoadBalancer` `AdvancedFeature`
+(see [Engine features](FEATURES.md)): an innermost step target that does not
+declare the mode with `@MoeLoadBalancer.supported(when=...)` is declined with
+`NoTarget` (falling back to a built-in implementation under `auto` if one
+exists, or raising under `require` and for V2-only architectures).
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
@@ -277,8 +281,20 @@ ModelCore's experts, and `draft_moe_impls_honored` those a
 `ANY_MOE_IMPL` from `_router_index.py` when `create_moe` builds the experts and
 only that module runs them, and only the id whose buffers they read when the
 ModelCore's own kernels run the experts. A ModelCore that declares neither honors no
-tactic: under one, `modeling_v2="auto"` builds the built-in model instead and
+tactic: under one, `modeling_v2="auto"` falls back when a built-in model exists and
 `"require"` fails. The [Kimi K3 ModelCores](models/kimi_k3_vl/) declare both.
+
+Innermost step targets also declare the engine features they serve, such as
+`PrefillCudaGraph` (`@PrefillCudaGraph.supported(when=...)`), `MoeLoadBalancer`,
+and any unsupported basic feature (`@KvCacheBlockReuse.unsupported(when=...)`).
+A ModelCore whose core dispatches steps to separate prefill and decode classes
+lists them in `step_targets = (PrefillTarget, DecodeTarget)` and places all
+feature decorators on those innermost step targets (never on the outer ModelCore
+class itself, which raises `TypeError`), so each step target declares only the
+conditions that hold for its own steps; a class without `step_targets` is its own
+single step target. See [Engine features](FEATURES.md) for the two feature kinds
+(`BasicFeature` and `AdvancedFeature`), `warning_if_not_support`, how each is
+checked once `route` returns, and what every target declares today.
 
 How the model loader resolves a ModelCore:
 
@@ -438,7 +454,7 @@ MoE layers into it:
 |---|---|
 | Model loader | Creates the balancer around the model when the deployment runs EPLB (`moe_load_balancer_mode`), and registers weight slots and finalizes it after the weights load. |
 | Executor | Wraps every forward in a balancer iteration, turns statistics and updates off during warmup, and shuts the balancer down. |
-| Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class lists the deployment's mode in `EPLB_MODES` (see [Routing](#routing)). |
+| Resolver | Builds a ModelCore for an EPLB deployment only if its innermost step target(s) declare the deployment's mode with `@MoeLoadBalancer.supported` (see [Routing](#routing)). |
 | Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. |
 
 A ModelCore reaches the balancer only through
@@ -479,8 +495,11 @@ the example.
    EPLB's plan is None; the routing is a context so that a mode that places
    replicas per call can keep its plan until the kernels are enqueued.
 
-Then list the mode in the ModelCore class, `EPLB_MODES = frozenset({"static"})`,
-and gate the layouts in `route` on `moe_eplb_mode(model_config)`.
+Then declare the mode on the innermost step target(s) (`PrefillTarget` and
+`DecodeTarget` when `step_targets` is set, or the ModelCore class itself when
+`step_targets` is unset),
+`@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")`, and
+gate the layouts in `route` on `moe_eplb_mode(model_config)`.
 
 ### Testing EPLB
 
