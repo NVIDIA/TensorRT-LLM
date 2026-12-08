@@ -22,7 +22,7 @@ import os
 import re
 import warnings
 from enum import Enum, auto
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as _np
 import torch
@@ -255,7 +255,8 @@ def process_images(images: Union[List[Image.Image], List[torch.Tensor]],
         block_sizes = list(block_sizes)
 
     # Tiles of each image; an untiled image or a video frame counts as one.
-    counts = [x.shape[0] if x.dim() == 4 else 1 for x in images]
+    tensors = cast(Sequence[torch.Tensor], images)
+    counts = [x.shape[0] if x.dim() == 4 else 1 for x in tensors]
     if all(x.shape[1:] == images[0].shape[1:] for x in images):
         if len(images[0].shape) == 4:  # [num_tiles, C, H, W]
             images = torch.cat(images, dim=0)
