@@ -363,3 +363,39 @@ def test_rejects_positions_without_a_compress_ratio() -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         with validating(op):
             op(**args)
+
+
+@pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
+def test_leading_padded_tile_matches_reference(batch_invariant: bool, launches) -> None:
+    """A full leading -1 tile before valid keys in the same split must not NaN-poison softmax."""
+    args = _build(CKPT, seed=9200)
+    args["batch_invariant"] = batch_invariant
+    selected = args["selected_tokens"].clone()
+    selected[:4].fill_(-1)
+    # CKPT has rows=16, kv_heads=2, width=2051 -> block_n=32; splitk uses 8 splits of 8 tiles
+    # (256 columns per split), while batch_invariant uses 1 split across all 65 tiles.
+    # Row 0: split 0 tile 0 (0..31) all padded, followed by valid keys in split 0 tile 1 (32..47).
+    selected[0, 32:48] = torch.arange(16, dtype=torch.int32, device=DEV)
+    # Row 1: split 0 has valid keys (0..15), while split 1 starts with an all-padded tile
+    # (256..287) followed by valid keys in split 1 tile 9 (288..303).
+    selected[1, 0:16] = torch.arange(16, dtype=torch.int32, device=DEV)
+    selected[1, 288:304] = torch.arange(100, 116, dtype=torch.int32, device=DEV)
+    # Row 2 remains all-padded (-1) and must return exact zeros.
+    # Row 3 is the control with valid keys starting in tile 0.
+    selected[3, 0:16] = torch.arange(16, dtype=torch.int32, device=DEV)
+    args["selected_tokens"] = selected
+
+    out = op(**args)
+    expected_launches = (
+        [("splitk", (16, 2, 1))]
+        if batch_invariant
+        else [("splitk", (16, 2, 8)), ("merge", (16, 24))]
+    )
+    assert launches == expected_launches
+    assert not bool(out.isnan().any())
+    ref = op.reference(**args)
+    assert float(ref[0].abs().max()) > 0.0 and float(out[0].abs().max()) > 0.0
+    assert float(ref[1].abs().max()) > 0.0 and float(out[1].abs().max()) > 0.0
+    assert torch.equal(out[2], torch.zeros_like(out[2]))
+    _compare(out, ref)
+    _compare(out, _bf16_twin(args))

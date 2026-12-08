@@ -305,7 +305,12 @@ def _attend_tile(
     scores = tl.dot(q_odd, tl.trans(k_odd), scores)
     scores = tl.where(valid[None, :], scores * score_scale, -float("inf"))
     next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-    correction = tl.math.exp2(running_max - next_max)
+    # A fully padded tile keeps running_max == next_max == -inf; guard against exp2(-inf - -inf) = NaN.
+    correction = tl.where(
+        next_max > -float("inf"),
+        tl.math.exp2(running_max - next_max),
+        0.0,
+    )
     probabilities = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
 
     v_even, v_odd = _load_halves(

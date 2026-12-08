@@ -549,3 +549,137 @@ def test_read_streams_batch_invariant_matches_across_batch_sizes():
                 stub, streams[idx : idx + 1], factors, weight
             )
             assert torch.equal(mixed[idx : idx + 1], single)
+
+
+@pytest.mark.cpu_only
+def test_pp_zero_local_attention_binds_cache_once(monkeypatch: pytest.MonkeyPatch):
+    """A PP stage with no local attention blocks must bind cache layout and index only once."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _make_decoder(block_types: list[str], pp_rank: int, *, mtp: bool):
+        cfg = NemotronShortcutTextConfig(
+            dtype=torch.bfloat16,
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            index_topk=16,
+            index_head_dim=64,
+            gdp_num_heads=4,
+            gdp_num_groups=4,
+            gdp_head_dim=32,
+            gdp_key_head_dim=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            moe_shared_expert_intermediate_size=64,
+            moe_latent_size=32,
+            block_types=block_types,
+            residual_in_fp32=True,
+            moe_router_bias_space="logit",
+            gdp_g_clamp_value=20.0,
+            mtp_use_repeated_layer=True,
+            moe_shortcut_disable_mtp=True,
+            num_nextn_predict_layers=1,
+        )
+        spec_cfg = MTPDecodingConfig(max_draft_len=2) if mtp else None
+        mapping = Mapping(world_size=2, rank=pp_rank, tp_size=1, pp_size=2)
+        mc = ModelConfig(pretrained_config=cfg, mapping=mapping, spec_config=spec_cfg)
+        dec = dec_mod.Sm90ShortcutDecoder(mc)
+        dec.decode_target = SimpleNamespace(
+            prepare=lambda md, rows: None,
+            forward=lambda ids, emb, prep, lora: torch.zeros((1, 64), dtype=torch.bfloat16),
+        )
+        return dec
+
+    x = torch.zeros((1, 64), dtype=torch.bfloat16)
+
+    # 1. Control (last stage with local attention + MTP) and non-last stage with 0 local attention.
+    for block_types, pp_rank, expect_index, expect_kv in (
+        (["shortcut_moe_attn", "shortcut_moe_attn"], 1, True, {1: 0}),
+        (["shortcut_moe_gdp", "shortcut_moe_attn"], 0, False, {}),
+    ):
+        dec = _make_decoder(block_types, pp_rank, mtp=True)
+        assert (dec.index is not None) is expect_index
+        bind_calls = 0
+        index_bind_calls = 0
+        orig_bind = dec._bind_cache_layout
+
+        def _spy_bind(md, _orig=orig_bind):
+            nonlocal bind_calls
+            bind_calls += 1
+            return _orig(md)
+
+        dec._bind_cache_layout = _spy_bind
+        if dec.index is not None:
+
+            def _fake_index_bind(md, device):
+                nonlocal index_bind_calls
+                index_bind_calls += 1
+
+            dec.index.bind = _fake_index_bind
+
+        layer_offsets = {1: 0, 2: 1} if expect_kv else {}
+        md = SimpleNamespace(
+            kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets=layer_offsets),
+            host_kv_cache_pool_mapping=torch.zeros((2, 2), dtype=torch.int32),
+            num_contexts=0,
+        )
+        for _ in range(3):
+            dec.forward(md, inputs_embeds=x)
+        assert dec._cache_bound is True
+        assert dec._kv_layer == expect_kv
+        assert bind_calls == 1
+        assert index_bind_calls == (1 if expect_index else 0)
+
+    # 2. Last PP stage with 0 local attention + MTP: _cache_bound flips True only after
+    #    both cache layout and index.bind succeed, and stays True across later forwards.
+    dec = _make_decoder(["shortcut_moe_attn", "shortcut_moe_gdp"], pp_rank=1, mtp=True)
+    assert dec.index is not None and dec.index.layers == [2]
+    bind_calls = 0
+    index_bind_calls = 0
+    fail_once = True
+    orig_bind = dec._bind_cache_layout
+
+    def _spy_bind_last(md):
+        nonlocal bind_calls
+        bind_calls += 1
+        return orig_bind(md)
+
+    def _flaky_index_bind(md, device):
+        nonlocal index_bind_calls, fail_once
+        index_bind_calls += 1
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("injected index bind failure")
+
+    dec._bind_cache_layout = _spy_bind_last
+    dec.index.bind = _flaky_index_bind
+    md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={2: 0}),
+        host_kv_cache_pool_mapping=torch.zeros((1, 2), dtype=torch.int32),
+        num_contexts=0,
+    )
+    with pytest.raises(RuntimeError, match="injected index bind failure"):
+        dec.forward(md, inputs_embeds=x)
+    assert dec._cache_bound is False
+    for _ in range(3):
+        dec.forward(md, inputs_embeds=x)
+    assert dec._cache_bound is True
+    assert dec._kv_layer == {}
+    assert bind_calls == 2
+    assert index_bind_calls == 2

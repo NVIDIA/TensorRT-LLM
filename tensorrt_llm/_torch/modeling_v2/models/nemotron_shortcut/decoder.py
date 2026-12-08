@@ -373,6 +373,7 @@ class ShortcutDecoder(DecoderModel):
         self.w = w
         self._layers = None
         self._kv_layer = {}
+        self._cache_bound = False
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
 
@@ -515,6 +516,7 @@ class ShortcutDecoder(DecoderModel):
         self._kv_layer = kv_layer
         if self.index is not None:
             self.index.bind(md, next(iter(self.w.values())).device)
+        self._cache_bound = True
 
     @staticmethod
     def _project(
@@ -772,7 +774,7 @@ class ShortcutDecoder(DecoderModel):
         if spec_metadata is not None:
             raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
         rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
-        if rows and not self._kv_layer:
+        if rows and not self._cache_bound:
             # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
             # their fixed layer offsets become available only at the first nonempty step.
             self._bind_cache_layout(attn_metadata)
