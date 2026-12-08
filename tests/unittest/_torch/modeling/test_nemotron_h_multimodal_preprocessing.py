@@ -196,6 +196,14 @@ def _make_processor(**overrides):
     return _make_nano_processor(sound_config=None, **overrides)
 
 
+def test_video_pruning_rate_changes_the_cache_fingerprint():
+    proc = _make_processor()
+    proc.video_pruning_rate = 0.0
+    without_evs = proc.get_cache_fingerprint()
+    proc.video_pruning_rate = 0.5
+    assert proc.get_cache_fingerprint() != without_evs
+
+
 def _make_nano_processor(*, sound_config, **overrides):
     """Shared factory for NemotronHMultimodalInputProcessor with mocked heavy deps.
 

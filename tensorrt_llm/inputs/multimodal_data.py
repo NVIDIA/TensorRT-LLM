@@ -9,7 +9,7 @@ import struct
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
@@ -91,7 +91,6 @@ class MMHashResult(NamedTuple):
 @dataclass
 class _ProcessorSettings:
     media: dict[str, Any]
-    rescale: dict[str, bool | list[bool]] = field(default_factory=dict)
 
 
 class MultimodalHasher:
@@ -401,7 +400,7 @@ class MultimodalHasher:
     @classmethod
     @contextmanager
     def capture_settings(cls, media: dict[str, Any]) -> Iterator[_ProcessorSettings]:
-        """Capture the decoded media and data-dependent settings used for this request."""
+        """Capture the decoded media used for this request."""
         settings = _ProcessorSettings(media)
         token = cls._settings.set(settings)
         try:
@@ -419,11 +418,6 @@ class MultimodalHasher:
         return True
 
     @classmethod
-    def record_rescale(cls, modality: str, do_rescale: bool | list[bool]) -> None:
-        if (settings := cls._settings.get()) is not None:
-            settings.rescale[modality] = do_rescale
-
-    @classmethod
     def item_scopes(
         cls,
         input_processor: BaseMultimodalInputProcessor,
@@ -434,9 +428,9 @@ class MultimodalHasher:
     ) -> dict[tuple[str, int], bytes]:
         """Return the processing-settings digest for each (modality, index) in refs.
 
-        input_processor and inputs supply processor configuration and request kwargs.
-        processed holds output geometry. settings records decoder results and rescaling
-        choices made during this call.
+        input_processor supplies the fixed and per-item settings through its cache
+        hooks, and inputs the request kwargs. processed holds the processed media.
+        settings records the media decoded during this call.
         """
         kwargs = inputs.get("mm_processor_kwargs") or {}
         settings_digest = cls._settings_digest(input_processor, kwargs)
@@ -447,15 +441,12 @@ class MultimodalHasher:
             if items is None:
                 continue
             items = items if isinstance(items, list) else [items]
+            if not items:
+                continue
             data = processed.get(modality)
-            data = data if isinstance(data, dict) else {}
-            # Geometry belongs to the processed item: a dynamic tiler can
-            # choose a different target size for the same source image.
-            geometry = {}
-            for name in input_processor.get_cache_geometry_keys(modality):
-                sizes = data.get(name)
-                if sizes is not None and len(sizes) == len(items):
-                    geometry[name] = sizes
+            item_settings = input_processor.get_cache_item_settings(
+                modality, items, data if isinstance(data, dict) else {}, kwargs
+            )
             scope = settings_digest
             records = None
             if modality == "video" and kwargs:
@@ -495,16 +486,10 @@ class MultimodalHasher:
                         else:
                             leading_dim = None
                         conventions[fmt[0], leading_dim in (1, 3)] = None
-                options = [
+                options: list[object] = [
                     formats[0] if len(set(formats)) == 1 else formats,
-                    data.get("vision_normalization") is not None,
-                    {k: sizes[i] for k, sizes in geometry.items()},
+                    item_settings[i],
                 ]
-                if settings is not None and modality in settings.rescale:
-                    scale = settings.rescale[modality]
-                    options.append({"do_rescale": scale[i] if isinstance(scale, list) else scale})
-                if modality == "video" and getattr(input_processor, "video_pruning_rate", 0):
-                    options.append(input_processor.video_pruning_rate)
                 if records is not None:
                     record = records[i]
                     # Each clip has its own source clock. NumPy scalars can change its precision.
