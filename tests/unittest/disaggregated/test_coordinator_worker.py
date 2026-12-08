@@ -2450,7 +2450,12 @@ async def test_delegated_select_rejects_unverified_grant(
             server, _ = await edge.get_next_server(request, req_id=42)
             assert server == selected
             assert paths == ["/select", "/finish", "/select"]
-            await owner.finish("context", 42)
+            await owner.renew("context", 42)
+            await owner.finish("context", 42, False, context_admission="stale-grant")
+            assert router._server_state[selected]._num_active_requests == 1
+            await owner.finish(
+                "context", 42, False, context_admission=router.context_admissions()[selected]
+            )
             assert (
                 not owner._reservation_tasks
                 and router._server_state[selected]._num_active_requests == 0
