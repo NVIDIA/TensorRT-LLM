@@ -452,6 +452,17 @@ class RequestMapper:
         *,
         logit_bias: Mapping[object, object] | None,
     ) -> None:
+        """Populate ``req.sampling`` from ``SamplingParams`` and capability domains.
+
+        Defaulting policy when ``_request_provided_fields`` is recorded (HTTP routes):
+        - Parameters explicitly provided by the caller are always forwarded and strictly
+          validated against the engine capability domain.
+        - HTTP-materialized defaults for omitted ``temperature`` / ``top_p`` are forwarded
+          only when the engine declares a supported capability domain accepting that value;
+          if the capability field is absent, ``PARAM_DOMAIN_KIND_UNSUPPORTED``, or excludes
+          the default value, the wire field is left unset so the engine uses its own default.
+        - Other omitted parameters are left unset on the wire.
+        """
         proto = req.sampling
         if sp is None:
             proto.num_sequences = 1

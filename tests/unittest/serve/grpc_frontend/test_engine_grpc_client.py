@@ -378,8 +378,36 @@ def test_request_mapper_and_capability_validation() -> None:
 def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> None:
     tok = _DummyTokenizer()
 
-    # Omitted OpenAI defaults (temperature=1.0, top_p=1.0) stay unset when engine domain
-    # is UNSUPPORTED or VALUES{0.0}, while an explicitly supplied temperature=1.0 still fails.
+    # Omitted OpenAI defaults (temperature=1.0, top_p=1.0):
+    # - forwarded when engine declares a supported domain accepting 1.0,
+    # - left unset when capability is absent, UNSUPPORTED, or VALUES{0.0},
+    # - explicitly supplied values still fail fast when unsupported/out of domain.
+    sp_omitted = SimpleNamespace(
+        temperature=1.0,
+        top_p=1.0,
+        max_tokens=4,
+        _request_provided_fields=frozenset(),
+    )
+    caps_supported = _make_caps()
+    mapper_supported = RequestMapper(CapabilityCache(caps_supported), tokenizer=tok)
+    req_supported = mapper_supported.prepare_request(
+        handle=100, prompt_token_ids=[1, 2], sampling_params=sp_omitted, validate=True
+    ).request
+    assert req_supported.sampling.HasField("temperature")
+    assert req_supported.sampling.temperature == pytest.approx(1.0)
+    assert req_supported.sampling.HasField("top_p")
+    assert req_supported.sampling.top_p == pytest.approx(1.0)
+
+    caps_absent = _make_caps()
+    caps_absent.sampling.ClearField("temperature")
+    caps_absent.sampling.ClearField("top_p")
+    mapper_absent = RequestMapper(CapabilityCache(caps_absent), tokenizer=tok)
+    req_absent = mapper_absent.prepare_request(
+        handle=101, prompt_token_ids=[1, 2], sampling_params=sp_omitted, validate=True
+    ).request
+    assert not req_absent.sampling.HasField("temperature")
+    assert not req_absent.sampling.HasField("top_p")
+
     caps_unsup = _make_caps()
     caps_unsup.sampling.temperature.CopyFrom(
         pb.capabilities_pb2.FloatParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED)
@@ -388,12 +416,6 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
         pb.capabilities_pb2.FloatParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED)
     )
     mapper_unsup = RequestMapper(CapabilityCache(caps_unsup), tokenizer=tok)
-    sp_omitted = SimpleNamespace(
-        temperature=1.0,
-        top_p=1.0,
-        max_tokens=4,
-        _request_provided_fields=frozenset(),
-    )
     req_unsup = mapper_unsup.prepare_request(
         handle=1, prompt_token_ids=[1, 2], sampling_params=sp_omitted, validate=True
     ).request
@@ -423,10 +445,18 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
         max_tokens=4,
         _request_provided_fields=frozenset({"temperature"}),
     )
-    with pytest.raises(ValueError, match="sampling.temperature"):
-        mapper_zero.prepare_request(
-            handle=3, prompt_token_ids=[1, 2], sampling_params=sp_explicit, validate=True
-        )
+    for reject_handle, reject_mapper in (
+        (102, mapper_absent),
+        (103, mapper_unsup),
+        (3, mapper_zero),
+    ):
+        with pytest.raises(ValueError, match="sampling.temperature"):
+            reject_mapper.prepare_request(
+                handle=reject_handle,
+                prompt_token_ids=[1, 2],
+                sampling_params=sp_explicit,
+                validate=True,
+            )
 
     # _fill_stop injects extra_eos_token_ids even when sampling_params is None, and raises
     # ValueError (no silent truncation) when user stops + extra EOS exceed max_sequences.
