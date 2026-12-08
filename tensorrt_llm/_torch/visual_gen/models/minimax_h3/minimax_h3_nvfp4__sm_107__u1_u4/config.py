@@ -40,8 +40,8 @@ class ScenarioConfig:
     # Fp16Softmax SM107a cubin with the softmax scale folded into the Q / K scales.
     attention_fmha: str = "trtllm-gen-fp16sm"
     # Deferred output rescale threshold t (the kernel skips the O rescale while the running row max
-    # has grown by at most 2^t; E4M3 BMM2 then uses a P scale of 1.75). Bit-identical to 0 at t = 1
-    # on the stack's reference clip; 0 = rescale every step.
+    # has grown by at most 2^t; E4M3 BMM2 then uses a P scale of 1.75). t = 1 changes the output
+    # against 0 and was accepted on a quality judgement; 0 = rescale every step.
     skip_corr_threshold: float = 1.0
     # Ulysses > 1: the op reads Q / K / V in place from the [S, 3, H / U, D] receive buffer.
     strided_receive: bool = True
