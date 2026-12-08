@@ -13,25 +13,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-# run_tests.py and the ci_test_runner package import each other and test_rerun
-# from jenkins/scripts, as they do when run_tests.py is the entry point.
-sys.path.insert(0, str(REPO_ROOT / "jenkins" / "scripts"))
+import pytest
 
-import run_tests  # noqa: E402
-from ci_test_runner import execution, render, results  # noqa: E402
-from ci_test_runner.execution import RunOutcome  # noqa: E402
+pytestmark = pytest.mark.cpu_only
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+# Scope jenkins/scripts on sys.path to the runner imports and restore the
+# original sys.path afterward (run_tests.py also inserts jenkins/scripts) so
+# subsequent tests in the same pytest process do not resolve `cbts` to the
+# outer jenkins/scripts/cbts directory.
+_SCRIPTS_DIR = str(REPO_ROOT / "jenkins" / "scripts")
+
+
+def _import_runner_modules():
+    orig_sys_path = list(sys.path)
+    sys.path.insert(0, _SCRIPTS_DIR)
+    try:
+        return (
+            importlib.import_module("run_tests"),
+            importlib.import_module("ci_test_runner.commands"),
+            importlib.import_module("ci_test_runner.execution"),
+            importlib.import_module("ci_test_runner.render"),
+            importlib.import_module("ci_test_runner.results"),
+        )
+    finally:
+        sys.path[:] = orig_sys_path
+
+
+_orig_sys_path = list(sys.path)
+run_tests, commands, execution, render, results = _import_runner_modules()
+_sys_path_after_import = list(sys.path)
+RunOutcome = execution.RunOutcome
 
 ATTENTION_DIR = (
     "unittest/_torch/attention"
@@ -367,6 +393,601 @@ class RunPytestTest(unittest.TestCase):
             _, log = self._run("import sys; [print(i) for i in range(1000)]; sys.exit(1)")
 
         self.assertEqual(log.read_text(), "995\n996\n997\n998\n999\n")
+
+    def test_collection_timeout_raises_setup_error_before_first_test(self) -> None:
+        with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+            self._run(
+                "import time; print('timeout func_only: False', flush=True); time.sleep(30)",
+                collection_timeout=0.3,
+            )
+
+    def test_collection_timeout_sends_sigterm_before_sigkill(self) -> None:
+        import threading
+
+        output_dir = _tmp_dir(self)
+        log = output_dir / "first_run_output.log"
+        timer_fn: list = []
+        fired = False
+
+        class _SignalTriggerTimer:
+            def __init__(self, interval, fn):
+                del interval
+                timer_fn.append(fn)
+                self.daemon = False
+                self._thread = None
+
+            def start(self):
+                pass
+
+            def trigger(self):
+                self._thread = threading.Thread(target=timer_fn[0], daemon=True)
+                self._thread.start()
+
+            def cancel(self):
+                pass
+
+            def join(self, timeout=None):
+                if self._thread is not None:
+                    self._thread.join(timeout=timeout)
+
+        timers: list[_SignalTriggerTimer] = []
+
+        def _make_timer(interval, fn):
+            t = _SignalTriggerTimer(interval, fn)
+            timers.append(t)
+            return t
+
+        class _TriggerOnReady(io.StringIO):
+            def write(self, s):
+                nonlocal fired
+                n = super().write(s)
+                if not fired and "ready_for_signal" in self.getvalue() and timers:
+                    fired = True
+                    timers[0].trigger()
+                return n
+
+        script = (
+            "import signal, time\n"
+            "def _on_term(_signum, _frame):\n"
+            "    print('GOT_SIGTERM_STACK_DUMP', flush=True)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            "print('ready_for_signal', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        # Use a compound shell command so /bin/sh stays as the session leader
+        # above python3, verifying descendants still get the SIGTERM grace window.
+        cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
+        with (
+            mock.patch.object(execution.sys, "stdout", _TriggerOnReady()),
+            mock.patch.object(execution.threading, "Timer", side_effect=_make_timer),
+        ):
+            with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+                execution.run_pytest(
+                    cmd, str(output_dir), log_path=str(log), collection_timeout=10.0
+                )
+        self.assertIn("GOT_SIGTERM_STACK_DUMP", log.read_text())
+
+    def test_collection_timeout_cancelled_after_collection_completes(self) -> None:
+        release = _tmp_dir(self) / "cancelled"
+        cancelled = []
+
+        class _ControlledTimer:
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                cancelled.append(True)
+                release.write_text("ok")
+
+            def join(self, timeout=None):
+                pass
+
+        # Child emits the collection-complete line and waits (with a protective 5s
+        # bound) for timer.cancel() to create `release`, proving cancellation runs
+        # on collection completion rather than only in finally:.
+        script = (
+            "import pathlib, sys, time\n"
+            f"flag = pathlib.Path({str(release)!r})\n"
+            "print('collected 1 item', flush=True)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not flag.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(0 if flag.exists() else 1)\n"
+        )
+        with mock.patch.object(execution.threading, "Timer", _ControlledTimer):
+            (rc, _, _), _ = self._run(script, collection_timeout=10.0)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(cancelled), 1)
+
+    def test_collection_timeout_cancelled_on_real_pytest_piped_output(self) -> None:
+        work = _tmp_dir(self)
+        release = work / "cancelled"
+        cancelled = []
+
+        class _ControlledTimer:
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                cancelled.append(True)
+                release.write_text("ok")
+
+            def join(self, timeout=None):
+                pass
+
+        (work / "pytest.ini").write_text("[pytest]\n")
+        sample = work / "test_piped_collection.py"
+        sample.write_text(
+            "import pathlib, time\n"
+            "def test_body_sees_watchdog_disarmed():\n"
+            f"    flag = pathlib.Path({str(release)!r})\n"
+            "    deadline = time.monotonic() + 5.0\n"
+            "    while not flag.exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.01)\n"
+            "    assert flag.exists(), 'watchdog was not cancelled before test body ran'\n"
+        )
+        cmd = shlex.join(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-vv",
+                "-c",
+                str(work / "pytest.ini"),
+                f"--rootdir={work}",
+                str(sample),
+            ]
+        )
+        captured = io.StringIO()
+        with (
+            mock.patch.object(execution.sys, "stdout", captured),
+            mock.patch.object(execution.threading, "Timer", _ControlledTimer),
+        ):
+            rc, _, _ = execution.run_pytest(cmd, str(work), collection_timeout=10.0)
+        self.assertEqual(rc, 0, captured.getvalue())
+        self.assertRegex(captured.getvalue(), r"collecting \.\.\. collected 1 item\b")
+        self.assertGreaterEqual(len(cancelled), 1)
+
+    def _assert_pid_not_live(self, pid: int) -> None:
+        """Assert ``pid`` has exited (absent or zombie under a non-reaping PID 1)."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            try:
+                state = stat_path.read_text().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                return
+            if state == "Z":
+                return
+            self.fail(f"process {pid} is still alive (state={state})")
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+        if psutil is not None:
+            try:
+                status = psutil.Process(pid).status()
+            except psutil.NoSuchProcess:
+                return
+            if status == psutil.STATUS_ZOMBIE:
+                return
+            self.fail(f"process {pid} is still alive (status={status})")
+        self.fail(f"process {pid} is still alive")
+
+    def test_interrupt_during_stream_cleans_up_detached_process_group(self) -> None:
+        # Cover both a live leader and a leader that already exited while a
+        # descendant in its process group still holds stdout open.
+        for mode in ("leader_alive", "leader_exited_worker_holds_stdout"):
+            with self.subTest(mode=mode):
+                output_dir = _tmp_dir(self)
+                pid_file = output_dir / "child.pid"
+                interrupted = False
+
+                class _InterruptOnReady(io.StringIO):
+                    def write(self, s):
+                        nonlocal interrupted
+                        n = super().write(s)
+                        if not interrupted and s.strip() == "CHILD_STARTED":
+                            interrupted = True
+                            raise KeyboardInterrupt()
+                        return n
+
+                if mode == "leader_alive":
+                    script = (
+                        "import os, pathlib, time\n"
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                        "print('CHILD_' + 'STARTED', flush=True)\n"
+                        "time.sleep(30)\n"
+                    )
+                    cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
+                else:
+                    worker_script = (
+                        "import os, pathlib, sys, time\n"
+                        "parent_pid = int(sys.argv[1])\n"
+                        "deadline = time.monotonic() + 5.0\n"
+                        "while os.getppid() == parent_pid and time.monotonic() < deadline:\n"
+                        "    time.sleep(0.01)\n"
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                        "print('CHILD_' + 'STARTED', flush=True)\n"
+                        "time.sleep(30)\n"
+                    )
+                    leader_script = (
+                        "import os, subprocess, sys\n"
+                        f"subprocess.Popen([sys.executable, '-c', {worker_script!r}, str(os.getpid())])\n"
+                    )
+                    cmd = f"{sys.executable} -c {shlex.quote(leader_script)}"
+
+                with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                self._assert_pid_not_live(int(pid_file.read_text()))
+
+    def test_sigterm_to_runner_process_group_terminates_detached_pytest(self) -> None:
+        work = _tmp_dir(self)
+        pid_file = work / "inner.pid"
+        heartbeat = work / "heartbeat.log"
+        inner_script = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            f"hb = pathlib.Path({str(heartbeat)!r})\n"
+            "for i in range(500):\n"
+            "    with hb.open('a') as f:\n"
+            "        f.write(f'tick-{i}\\n')\n"
+            "        f.flush()\n"
+            "    time.sleep(0.02)\n"
+        )
+        inner_cmd = f"true && {sys.executable} -c {shlex.quote(inner_script)}"
+        runner_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {_SCRIPTS_DIR!r})\n"
+            "from ci_test_runner import execution\n"
+            f"execution.run_pytest({inner_cmd!r}, {str(work)!r}, collection_timeout=30.0)\n"
+        )
+        runner = subprocess.Popen(
+            [sys.executable, "-c", runner_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if pid_file.is_file() and heartbeat.is_file() and heartbeat.stat().st_size > 0:
+                    break
+                if runner.poll() is not None:
+                    self.fail(f"runner exited prematurely ({runner.returncode})")
+                time.sleep(0.02)
+            self.assertTrue(pid_file.is_file(), "inner process did not start in time")
+            inner_pid = int(pid_file.read_text())
+
+            os.killpg(runner.pid, signal.SIGTERM)
+            rc = runner.wait(timeout=15)
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self._assert_pid_not_live(inner_pid)
+
+            size_after_exit = heartbeat.stat().st_size
+            time.sleep(0.25)
+            self.assertEqual(heartbeat.stat().st_size, size_after_exit)
+        finally:
+            if runner.poll() is None:
+                try:
+                    os.killpg(runner.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                runner.wait(timeout=5)
+            if runner.stdout is not None:
+                runner.stdout.close()
+
+    def test_sigterm_during_watchdog_cleanup_exits_143_not_setup_error(self) -> None:
+        import threading
+
+        for send_sigterm in (True, False):
+            with self.subTest(send_sigterm=send_sigterm):
+                output_dir = _tmp_dir(self)
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                timers: list = []
+
+                class _JoinSignalTimer:
+                    def __init__(self, interval, fn):
+                        del interval
+                        self.fn = fn
+                        self.daemon = False
+                        self._thread = None
+
+                    def start(self):
+                        pass
+
+                    def trigger(self):
+                        self._thread = threading.Thread(target=self.fn, daemon=True)
+                        self._thread.start()
+
+                    def cancel(self):
+                        pass
+
+                    def join(self, timeout=None):
+                        if send_sigterm:
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        if self._thread is not None:
+                            self._thread.join(timeout=timeout)
+
+                def _make_timer(interval, fn):
+                    t = _JoinSignalTimer(interval, fn)
+                    timers.append(t)
+                    return t
+
+                fired = False
+
+                class _TriggerOnReady(io.StringIO):
+                    def write(self, s):
+                        nonlocal fired
+                        n = super().write(s)
+                        if not fired and s.strip() == "READY_FOR_TIMEOUT" and timers:
+                            fired = True
+                            timers[0].trigger()
+                        return n
+
+                script = "import time; print('READY_' + 'FOR_TIMEOUT', flush=True); time.sleep(30)"
+                cmd = f"{sys.executable} -c {shlex.quote(script)}"
+                with (
+                    mock.patch.object(execution.sys, "stdout", _TriggerOnReady()),
+                    mock.patch.object(execution.threading, "Timer", side_effect=_make_timer),
+                ):
+                    if send_sigterm:
+                        with self.assertRaises(SystemExit) as ctx:
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+                    else:
+                        with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def test_sigterm_during_startup_terminates_spawned_process_and_restores_handler(self) -> None:
+        import threading
+
+        cmd = f"{sys.executable} -c 'import time; time.sleep(30)'"
+        for mode in ("in_timer_init", "in_timer_start_unstarted", "timer_start_raises"):
+            with self.subTest(mode=mode):
+                output_dir = _tmp_dir(self)
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                real_popen = execution.subprocess.Popen
+                spawned: list[subprocess.Popen] = []
+
+                def _track_popen(*args, **kwargs):
+                    proc = real_popen(*args, **kwargs)
+                    spawned.append(proc)
+                    return proc
+
+                class _TimerStartSigterm(threading.Timer):
+                    def start(self) -> None:
+                        # Deliver SIGTERM before super().start() launches the OS thread,
+                        # so `timer` is assigned but unstarted when finally: runs.
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                class _TimerStartError(threading.Timer):
+                    def start(self) -> None:
+                        raise RuntimeError("cannot start timer thread")
+
+                real_timer = threading.Timer
+
+                if mode == "in_timer_init":
+                    timer_patch = mock.patch.object(
+                        execution.threading,
+                        "Timer",
+                        side_effect=lambda *a, **kw: (
+                            os.kill(os.getpid(), signal.SIGTERM),
+                            real_timer(*a, **kw),
+                        )[1],
+                    )
+                elif mode == "in_timer_start_unstarted":
+                    timer_patch = mock.patch.object(
+                        execution.threading, "Timer", _TimerStartSigterm
+                    )
+                else:
+                    timer_patch = mock.patch.object(execution.threading, "Timer", _TimerStartError)
+
+                with (
+                    mock.patch.object(execution.sys, "stdout", io.StringIO()),
+                    mock.patch.object(execution.subprocess, "Popen", side_effect=_track_popen),
+                    timer_patch,
+                ):
+                    if mode == "timer_start_raises":
+                        with self.assertRaisesRegex(RuntimeError, "cannot start timer thread"):
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                    else:
+                        with self.assertRaises(SystemExit) as ctx:
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+                self.assertEqual(len(spawned), 1)
+                self._assert_pid_not_live(spawned[0].pid)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+
+class AppendTargetFilesTest(unittest.TestCase):
+    def test_module_import_restores_sys_path_whether_initially_present_or_absent(self) -> None:
+        # Compare immediately around module import so later pytest collection
+        # changes to sys.path cannot cause false failures.
+        self.assertEqual(_sys_path_after_import, _orig_sys_path)
+        for initially_present in (False, True):
+            with self.subTest(initially_present=initially_present):
+                baseline = [p for p in sys.path if p != _SCRIPTS_DIR]
+                if initially_present:
+                    baseline.append(_SCRIPTS_DIR)
+                with mock.patch.object(sys, "path", list(baseline)):
+                    _import_runner_modules()
+                    self.assertEqual(sys.path, baseline)
+
+    def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
+        work = _tmp_dir(self)
+        (work / "test_unittests.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_server_start_timeout.py").write_text("")
+
+        mixed_list = work / "regular.txt"
+        mixed_list.write_text(
+            "unittest/_torch/sampler/test_beam_search.py\n"
+            "test_unittests.py::test_unittests_v2[b]\n"
+            "disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout\n"
+        )
+        self.assertEqual(
+            commands.extract_target_files(str(mixed_list), str(work)),
+            ["test_unittests.py", "disaggregated/test_server_start_timeout.py"],
+        )
+
+        missing_list = work / "missing.txt"
+        missing_list.write_text("test_unittests.py::test_a\ndoes_not_exist.py::test_b\n")
+        self.assertEqual(commands.extract_target_files(str(missing_list), str(work)), [])
+
+    def test_append_target_files_handles_prefixes_options_and_existing_targets(self) -> None:
+        work = _tmp_dir(self)
+        outside = _tmp_dir(self)
+        present_outside = outside / "present.xml"
+        present_outside.write_text("<testsuites/>")
+        absent_outside = outside / "absent.xml"
+
+        (work / "test_unittests.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_a.py").write_text("")
+        (work / "cpp").mkdir()
+        (work / "cpp" / "test_cpp.py").write_text("")
+
+        mixed_list = work / "mixed.txt"
+        mixed_list.write_text("unittest/_torch/test_x.py\ndisaggregated/test_a.py::test_one\n")
+        cpp_list = work / "cpp.txt"
+        cpp_list.write_text("cpp/test_cpp.py::test_one\n")
+
+        cases = [
+            (
+                "env_and_shell_prefix_and_space_options",
+                (
+                    f"unset FOO && PYTHONPATH=/x:${{PYTHONPATH:-}} pytest -vv "
+                    f"-o junit_logging=all -p no:xdist --rootdir {work} -k disaggregated "
+                    f"--periodic-junit-xmlpath={present_outside} "
+                    f"--durations-path={absent_outside} --test-list={mixed_list}"
+                ),
+                mixed_list,
+                ["test_unittests.py", "disaggregated/test_a.py"],
+            ),
+            (
+                "covered_by_relative_file",
+                f"pytest -vv test_unittests.py --test-list={mixed_list}",
+                mixed_list,
+                ["disaggregated/test_a.py"],
+            ),
+            (
+                "covered_by_nodeid",
+                f"pytest -vv disaggregated/test_a.py::test_one --test-list={mixed_list}",
+                mixed_list,
+                ["test_unittests.py"],
+            ),
+            (
+                "covered_by_relative_dir",
+                f"pytest -vv cpp --test-list={cpp_list}",
+                cpp_list,
+                [],
+            ),
+            (
+                "covered_by_absolute_dir",
+                f"pytest -vv {work / 'cpp'} --test-list={cpp_list}",
+                cpp_list,
+                [],
+            ),
+            (
+                "outside_rootdir_does_not_suppress_targets",
+                f"pytest -vv --rootdir {outside} --test-list={mixed_list}",
+                mixed_list,
+                ["test_unittests.py", "disaggregated/test_a.py"],
+            ),
+            (
+                "double_dash_positional_file",
+                f"pytest -vv --test-list={mixed_list} -- test_unittests.py",
+                mixed_list,
+                ["disaggregated/test_a.py"],
+            ),
+        ]
+        for label, cmd, list_file, expected_appended in cases:
+            with self.subTest(case=label):
+                got = commands.append_target_files(cmd, list_file, work)
+                expected = f"{cmd} {shlex.join(expected_appended)}" if expected_appended else cmd
+                self.assertEqual(got, expected)
+
+    def test_run_and_isolated_wiring_narrow_targets_and_respect_pytest_target(self) -> None:
+        work = _tmp_dir(self)
+        out = _tmp_dir(self)
+        (work / "test_unittests.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_iso.py").write_text("")
+
+        regular_list = out / "regular.txt"
+        regular_list.write_text("unittest/_torch/test_a.py\n")
+        isolate_list = out / "isolate.txt"
+        isolate_list.write_text("disaggregated/test_iso.py::test_case\n")
+
+        base_argv = [
+            "--test-db-list",
+            str(out / "db.txt"),
+            "--pytest-base-cmd",
+            "pytest -vv",
+            "--stage-name",
+            "CPU-Generic-x86-1",
+            "--output-dir",
+            str(out),
+            "--working-dir",
+            str(work),
+        ]
+        rendered = (str(regular_list), str(isolate_list), 1, 1, False)
+
+        # Without --pytest-target: both regular and isolated runs narrow targets.
+        with (
+            mock.patch.object(run_tests, "render_test_list", return_value=rendered),
+            mock.patch.object(
+                run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+            ) as regular_mock,
+            mock.patch.object(
+                execution, "run_pytest", return_value=(0, 1.0, [])
+            ) as isolated_pytest_mock,
+            mock.patch.object(run_tests, "merge_results"),
+        ):
+            self.assertEqual(run_tests.main(base_argv), 0)
+        self.assertTrue(regular_mock.call_args.args[0].endswith(" test_unittests.py"))
+        self.assertTrue(
+            isolated_pytest_mock.call_args.args[0].endswith(" disaggregated/test_iso.py")
+        )
+
+        # With --pytest-target: regular keeps explicit target without appending extra files.
+        with (
+            mock.patch.object(run_tests, "render_test_list", return_value=rendered),
+            mock.patch.object(
+                run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+            ) as regular_mock,
+            mock.patch.object(
+                execution, "run_pytest", return_value=(0, 1.0, [])
+            ) as isolated_pytest_mock,
+            mock.patch.object(run_tests, "merge_results"),
+        ):
+            self.assertEqual(
+                run_tests.main(
+                    [*base_argv, "--pytest-target", "disaggregated/test_iso.py::test_case"]
+                ),
+                0,
+            )
+        self.assertNotIn("test_unittests.py", regular_mock.call_args.args[0])
+        self.assertEqual(
+            isolated_pytest_mock.call_args.args[0].count("disaggregated/test_iso.py"), 1
+        )
 
 
 class CheckAndRerunTest(unittest.TestCase):
