@@ -5884,18 +5884,26 @@ def test_megamoe_genphase_defaults_build_the_genphase_kernel(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("world_size", "max_tokens_per_rank", "hidden_size", "expected_sf_plain"),
+    ("opt_in", "world_size", "max_tokens_per_rank", "hidden_size", "expected_sf_plain"),
     [
-        (32, 342, 6144, True),
-        (32, 1024, 4608, True),
-        (32, 1024, 8192, True),
-        (32, 341, 6144, False),
-        (4, 1024, 6144, False),
-        (32, 1024, 8448, False),
+        # Default OFF (env unset or "0"), including large EP32 workloads.
+        (None, 32, 1024, 6144, False),
+        ("0", 32, 1024, 4608, False),
+        # Explicit opt-in ("1"): enabled on measured EP32 shapes >= 4 MiB and row <= 512 B.
+        ("1", 32, 342, 6144, True),
+        ("1", 32, 1024, 4608, True),
+        ("1", 32, 1024, 8192, True),
+        # Explicit opt-in boundaries that stay on LL: < 4 MiB, non-EP32, hidden > 8192.
+        ("1", 32, 341, 6144, False),
+        ("1", 4, 1024, 6144, False),
+        ("1", 16, 1024, 6144, False),
+        ("1", 64, 256, 6144, False),
+        ("1", 32, 1024, 8448, False),
     ],
 )
 def test_megamoe_genphase_sf_plain_transport_selection(
     monkeypatch: pytest.MonkeyPatch,
+    opt_in: Optional[str],
     world_size: int,
     max_tokens_per_rank: int,
     hidden_size: int,
@@ -5906,6 +5914,11 @@ def test_megamoe_genphase_sf_plain_transport_selection(
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
         pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
     from tensorrt_llm._torch.moe.kernels import megamoe_kernels
+
+    if opt_in is None:
+        monkeypatch.delenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", raising=False)
+    else:
+        monkeypatch.setenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", opt_in)
 
     built = []
 
@@ -5932,6 +5945,36 @@ def test_megamoe_genphase_sf_plain_transport_selection(
     )
     assert properties.supports_direct_inputs
     assert built and built[-1].token_comm.sf_plain_transport is expected_sf_plain
+
+
+@pytest.mark.cpu_only
+def test_megamoe_genphase_sf_plain_transport_unique_id_separates_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(megamoe_op, "get_sm_version", lambda: 107)
+    kwargs = dict(
+        world_size=32,
+        local_rank=0,
+        num_topk=4,
+        num_experts_per_rank=4,
+        hidden_size=6144,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=1024,
+        output_dtype=torch.bfloat16,
+        apply_topk_in_fc1=True,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+    )
+    monkeypatch.delenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", raising=False)
+    default_runner = megamoe_op.Sm100MegaMoENvfp4Runner(**kwargs)
+    monkeypatch.setenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", "1")
+    opt_in_runner = megamoe_op.Sm100MegaMoENvfp4Runner(**kwargs)
+    assert default_runner.unique_id() != opt_in_runner.unique_id()
 
 
 # A small launch, and the per-rank prefill bucket of DeepSeek-V4-Pro under per-layer dynamic EPLB.

@@ -922,9 +922,14 @@ _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
 
 # Plain TMA bulk scale-factor transport (sf_plain_transport=True) avoids the 2x LL wire bloat and
 # word-by-word LL polling once the received plain SF plane reaches 4 MiB (16 MiB double-buffered LL
-# inbox), while keeping tagged LL words for smaller and EP4 launches where LL's lower fence latency
-# wins. Capping row width at 512 B (hidden <= 8192) bounds plain refine staging SMEM at 132 KiB
-# (~148 KiB refine lifetime, safely within GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+# inbox), while keeping tagged LL words for smaller and non-EP32 launches where LL's lower fence
+# latency wins (plain's per-call flag fan-in grows as 8 * world_size). Kept behind an explicit,
+# rank-uniform opt-in env var (default OFF, including on EP32) for controlled testing until the
+# upstream GenphaseTokenComm zero-tile/no-rows epoch ordering fix is re-synced. Capping row width
+# at 512 B (hidden <= 8192) bounds plain refine staging SMEM at 132 KiB (~148 KiB refine lifetime,
+# safely within GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+_SM107_GENPHASE_SF_PLAIN_ENV_VAR = "MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT"
+_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES: frozenset[int] = frozenset({32})
 _SM107_GENPHASE_SF_PLAIN_MIN_BYTES = 4 << 20
 _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES = 512
 
@@ -932,6 +937,12 @@ _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES = 512
 def _sm107_genphase_sf_plain_transport(
     world_size: int, max_tokens_per_rank: int, hidden_size: int
 ) -> bool:
+    import os
+
+    if os.environ.get(_SM107_GENPHASE_SF_PLAIN_ENV_VAR, "0") != "1":
+        return False
+    if int(world_size) not in _SM107_GENPHASE_SF_PLAIN_WORLD_SIZES:
+        return False
     sf_row_bytes = megamoe_activation_sf_bytes_per_row(int(hidden_size))
     if sf_row_bytes > _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES:
         return False
@@ -1481,7 +1492,7 @@ def _construct_megamoe_kernel(
             ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
-    def construct(kernel_cls, desc=impl_desc):
+    def construct(kernel_cls: type, desc: ImplDesc = impl_desc) -> Any:
         # ProblemDesc.validate ignores undeclared keys, so a kernel without the SwiGLU
         # constants would silently run plain SwiGLU.
         if (
@@ -3077,6 +3088,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.weight_evict_first = _megamoe_weight_evict_first(
                 self.sm_version, self.max_tokens_per_rank, self.num_topk, self.num_experts_per_rank
             )
+            self.sf_plain_transport = self.sm_version == 107 and _sm107_genphase_sf_plain_transport(
+                self.world_size, self.max_tokens_per_rank, self.hidden_size
+            )
             # The fused FP8 shared expert changes the generated kernel and its local workspace.
             if shared_intermediate_size is not None and self.sm_version not in (100, 103):
                 raise ValueError("The fused shared expert requires SM100 or SM103.")
@@ -3123,6 +3137,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
             if self.ugpu_weight_layout != "none":
                 key = (*key, self.ugpu_weight_layout)
+            if self.sf_plain_transport:
+                key = (*key, "sf_plain_transport")
             return key
 
         def _tactic_lookup_key(self):
