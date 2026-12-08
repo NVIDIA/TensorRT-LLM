@@ -60,14 +60,27 @@ while True:
     connection.close()
 """
 
-# `enroot info` names a data directory of this user; every `enroot import` fails.
+# `enroot info` names a data directory of this user; `enroot import -o <file>` fails, or writes
+# the file when FAKE_ENROOT_IMPORT_SUCCEEDS is set.
 _ENROOT_STUB = """#!/bin/bash
 if [ "$1" = info ]; then
     echo "ENROOT_DATA_PATH=$FAKE_ENROOT_DATA"
     exit 0
 fi
 echo import >> "$FAKE_ENROOT_LOG"
+if [ -n "${FAKE_ENROOT_IMPORT_SUCCEEDS:-}" ]; then
+    echo squashfs > "$3"
+    exit 0
+fi
 exit 1
+"""
+
+# `mv` fails when FAKE_MV_FAILS is set, and is the real `mv` otherwise.
+_MV_STUB = """#!/bin/bash
+if [ -n "${FAKE_MV_FAILS:-}" ]; then
+    exit 1
+fi
+exec /bin/mv "$@"
 """
 
 # The shell options and ERR trap of the sbatch launch script, the ModelExpress prelude, and a
@@ -117,6 +130,7 @@ def launch(tmp_path: Path):
     bin_dir.mkdir()
     _write_executable(bin_dir / "srun", _SRUN_STUB)
     _write_executable(bin_dir / "enroot", _ENROOT_STUB)
+    _write_executable(bin_dir / "mv", _MV_STUB)
 
     def run(script: str = _LAUNCH, **environment: str) -> subprocess.CompletedProcess:
         env = {
@@ -224,4 +238,35 @@ def test_failed_image_imports_fail_the_job_and_remove_the_credentials(
     assert (tmp_path / "enroot.log").read_text().splitlines() == ["import"] * 3
     assert not credentials.exists()
     assert not list(enroot_data.glob(".enroot-import.*"))
+    assert not _started_services(tmp_path)
+
+
+@pytest.mark.parametrize("script", [_LAUNCH, _PLAIN_CALLER], ids=["launch-script", "plain-caller"])
+def test_an_imported_image_that_cannot_be_cached_fails_the_job(
+    launch, tmp_path: Path, script: str
+) -> None:
+    credentials = tmp_path / "mx-enroot-config"
+    credentials.mkdir()
+    enroot_data = tmp_path / "enroot-data"
+    enroot_data.mkdir()
+    containers = tmp_path / "containers"
+
+    result = launch(
+        script,
+        MX_SERVICES_ENROOT="1",
+        MX_CONTAINER_DIR=str(containers),
+        MX_ENROOT_CONFIG_PATH=str(credentials),
+        FAKE_ENROOT_DATA=str(enroot_data),
+        FAKE_ENROOT_LOG=str(tmp_path / "enroot.log"),
+        FAKE_ENROOT_IMPORT_SUCCEEDS="1",
+        FAKE_MV_FAILS="1",
+    )
+
+    assert result.returncode != 0
+    assert "TEST_STEP" not in result.stdout
+    assert "could not move the imported image" in result.stdout + result.stderr
+    assert (tmp_path / "enroot.log").read_text().splitlines() == ["import"]
+    assert not credentials.exists()
+    # Neither the image nor its temporary file is left in the cache; only the import lock is.
+    assert [path.suffix for path in containers.iterdir()] == [".lock"]
     assert not _started_services(tmp_path)
