@@ -47,7 +47,14 @@ from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, LlmArgs
 from tensorrt_llm.llmapi.tokenizer import DeepseekV4Tokenizer
 
-from ..conftest import get_device_memory, llm_models_root, skip_pre_blackwell
+from ..conftest import (
+    get_device_memory,
+    get_sm_version,
+    llm_models_root,
+    skip_no_hopper,
+    skip_pre_blackwell,
+    skip_pre_hopper,
+)
 from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from .test_disaggregated_serving import DuckLLM, MyThreadPoolExecutor, Result, run_accuracy_test
 
@@ -404,23 +411,82 @@ class TestDeepSeekV4ProDSparkMultinode(LlmapiAccuracyTestHarness):
             raise AssertionError(f"Unexpected Slurm node rank {NODE_RANK}")
 
 
+_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB = 100_000
+_SHORTCUT_SM103_BF16_TP4_MEMORY_MB = 200_000
+
+
 @pytest.mark.timeout(5400)
+@skip_pre_hopper
 @pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB)
 @pytest.mark.parametrize("precision", ["nvfp4"])
 def test_nemotron_shortcut_tp4_handoff(precision, record_property) -> None:
     """The GDP state and sparse index pages must follow the main KV to generation."""
-    _check_shortcut_handoff(record_property, precision, use_mtp=False)
+    _check_shortcut_handoff(record_property, precision, use_mtp=False, tp=4)
 
 
 @pytest.mark.timeout(5400)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param(
+            "bf16",
+            marks=[
+                skip_pre_blackwell,
+                pytest.mark.skipif(get_sm_version() != 103, reason="BF16 TP4 targets SM 103 only"),
+                pytest.mark.skip_less_device(4),
+                pytest.mark.skip_less_device_memory(_SHORTCUT_SM103_BF16_TP4_MEMORY_MB),
+            ],
+        ),
+        pytest.param(
+            "nvfp4",
+            marks=[
+                skip_pre_hopper,
+                pytest.mark.skip_less_device(4),
+                pytest.mark.skip_less_device_memory(_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB),
+            ],
+        ),
+    ],
+)
 def test_nemotron_shortcut_tp4_prefix_mtp_handoff(precision, record_property) -> None:
     """A warm P-side prefix resumes on an overlapping D-side MTP worker."""
-    _check_shortcut_handoff(record_property, precision, use_mtp=True)
+    _check_shortcut_handoff(record_property, precision, use_mtp=True, tp=4)
 
 
-def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -> None:
+@pytest.mark.timeout(5400)
+@skip_no_hopper
+@pytest.mark.skip_device_not_contain(["H100"])
+@pytest.mark.skip_less_device(8)
+@pytest.mark.parametrize("precision", ["nvfp4"])
+def test_nemotron_shortcut_tp8_handoff(precision, record_property) -> None:
+    """Eight-GPU Hopper H100 variant: GDP state and sparse index pages follow KV to generation."""
+    _check_shortcut_handoff(record_property, precision, use_mtp=False, tp=8)
+
+
+@pytest.mark.timeout(5400)
+@skip_no_hopper
+@pytest.mark.skip_less_device(8)
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param(
+            "bf16",
+            marks=pytest.mark.skip_less_device_memory(_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB),
+        ),
+        pytest.param(
+            "nvfp4",
+            marks=pytest.mark.skip_device_not_contain(["H100"]),
+        ),
+    ],
+)
+def test_nemotron_shortcut_tp8_prefix_mtp_handoff(precision, record_property) -> None:
+    """Eight-GPU Hopper variant: warm P-side prefix resumes on an overlapping D-side MTP worker."""
+    _check_shortcut_handoff(record_property, precision, use_mtp=True, tp=8)
+
+
+def _check_shortcut_handoff(
+    record_property, precision: str, *, use_mtp: bool, tp: int | None = None
+) -> None:
     from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
     from tensorrt_llm.serve.perf_metrics import build_metrics_record_from_headers
@@ -432,8 +498,8 @@ def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -
 
     _require_two_node_allocation()
     # Each role holds a complete copy of the checkpoint.
-    require_four_rank_platform(precision)
-    tp, moe_tp, moe_ep = default_parallel_layout(precision)
+    require_four_rank_platform(precision, tp=tp)
+    tp_size, moe_tp, moe_ep = default_parallel_layout(precision, tp=tp)
     model = str(Path(llm_models_root()) / "nemotron_shortcut" / precision)
     index_topk = json.loads((Path(model) / "config.json").read_text())["text_config"]["index_topk"]
     env = {**_worker_env(), MODELING_V2_VALIDATE_ENV: "1"}
@@ -441,7 +507,7 @@ def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -
         "modeling_v2": "require",
         "disable_mm_encoder": True,
         "trust_remote_code": True,
-        "tensor_parallel_size": tp,
+        "tensor_parallel_size": tp_size,
         "moe_tensor_parallel_size": moe_tp,
         "moe_expert_parallel_size": moe_ep,
         "enable_attention_dp": False,

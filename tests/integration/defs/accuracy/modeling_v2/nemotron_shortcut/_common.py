@@ -3,8 +3,6 @@
 from collections.abc import Callable
 from pathlib import Path
 
-import pytest
-
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MTPDecodingConfig
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
@@ -19,11 +17,11 @@ from ...accuracy_core import (
 from ._engine import shortcut_text_engine
 
 
-@pytest.mark.skip_less_device(4)
 class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
-    def evaluate_gsm8k(self):
+    def evaluate_gsm8k(self, *, tp: int | None = None):
         with shortcut_text_engine(
             Path(llm_models_root()) / self.MODEL_NAME,
+            tp=tp,
             enable_chunked_prefill=False,
             max_seq_len=4352,
             max_num_tokens=8192,
@@ -41,7 +39,10 @@ class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
 
 
 def assert_mtp_greedy_matches_ordinary_decode(
-    model_root: Path, record_property: Callable[[str, object], None]
+    model_root: Path,
+    record_property: Callable[[str, object], None],
+    *,
+    tp: int | None = None,
 ) -> None:
     # With two draft tokens, each step verifies three rows.
     prompt = "Answer with the name of the city. The capital of France is"
@@ -50,6 +51,7 @@ def assert_mtp_greedy_matches_ordinary_decode(
     def generate(speculative_config: MTPDecodingConfig | None = None) -> CompletionOutput:
         with shortcut_text_engine(
             model_root / "nvfp4",
+            tp=tp,
             max_batch_size=1,
             max_seq_len=window,
             max_num_tokens=window,
