@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <nanobind/nanobind.h>
@@ -322,19 +323,27 @@ static bool gilFastPathEnabled()
     return enabled;
 }
 
-template <class Fn>
-static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn)
+// canRunFast is checked while the lock is held, so it may read state that other API calls write
+// with the GIL released; when it says no, the lock is dropped before the GIL is released.
+template <class Fn, class CanRunFast>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn, CanRunFast&& canRunFast)
 {
     if (manager.gilFastPath() && gilFastPathEnabled())
     {
         auto const fast = manager.tryLockExclusive();
-        if (fast.acquired())
+        if (fast.acquired() && canRunFast())
         {
             return fn();
         }
     }
     nb::gil_scoped_release release;
     return fn();
+}
+
+template <class Fn>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn)
+{
+    return callWithGilFastPath(manager, std::forward<Fn>(fn), [] { return true; });
 }
 
 static kv::TypedVec<kv::PoolIndex, size_t> typedPoolSizeList(std::vector<size_t> const& slotSizeList)
@@ -2245,17 +2254,21 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             {
                 // Only a resize that needs no new block stays on the GIL fast path: a new block may evict
                 // pages to a lower (or remote) tier, and a history change (or an optional recovery) may
-                // allocate, which must not run with the GIL held.
-                int const tpb = self.tokensPerBlock();
-                bool const noNewBlock
-                    = !capacity.has_value() || (*capacity + tpb - 1) / tpb <= (self.capacity() + tpb - 1) / tpb;
-                if (noNewBlock && !historyLength.has_value() && !completeOptionalRecovery)
+                // allocate, which must not run with the GIL held. The block check reads the current
+                // capacity, so it runs under the API lock that every resize takes.
+                auto const doResize = [&] { return self.resize(capacity, historyLength, completeOptionalRecovery); };
+                if (historyLength.has_value() || completeOptionalRecovery)
                 {
-                    return callWithGilFastPath(
-                        self.manager(), [&] { return self.resize(capacity, historyLength, completeOptionalRecovery); });
+                    nb::gil_scoped_release release;
+                    return doResize();
                 }
-                nb::gil_scoped_release release;
-                return self.resize(capacity, historyLength, completeOptionalRecovery);
+                return callWithGilFastPath(self.manager(), doResize,
+                    [&]
+                    {
+                        std::int64_t const tpb = self.tokensPerBlock();
+                        return !capacity.has_value()
+                            || (*capacity + tpb - 1) / tpb <= (self.capacity() + tpb - 1) / tpb;
+                    });
             },
             nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt, nb::kw_only(),
             nb::arg("complete_optional_recovery") = false)
