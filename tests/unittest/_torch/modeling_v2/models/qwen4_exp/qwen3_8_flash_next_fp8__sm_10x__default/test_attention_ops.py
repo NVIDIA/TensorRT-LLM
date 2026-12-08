@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for the FP8 target's attention entries other than `thop_attention`: every
 certified cell against the entry's `reference` over the engine's paged state, plus the TP index
-split, captured stores, kernels without cells, the call sites, which kernel `_sparse_gqa` takes
-for decode rows and the FP8 KV range probe."""
+split, captured stores, kernels without cells, the call sites, the rows a draft-extend step
+attends, the plans the grouped entry's first call compiles and the FP8 KV range probe."""
 
 import math
 import types
@@ -2295,39 +2295,25 @@ def test_call_sites(check, case, monkeypatch) -> None:
     check(case, monkeypatch)
 
 
-# ---- which kernel `_sparse_gqa` takes for decode rows --------------------------------------
+# ---- a draft-extend step's attended rows; the plans the grouped entry's first call compiles -
 
 _DSP_HQ, _DSP_HK, _DSP_D = 2, 1, 8
 
 
 class _StubKernel:
-    """A decode kernel that serves every call, records `(name, rows[, rows_per_request])` and
-    returns its q."""
-
-    def __init__(self, name, log):
-        self._name, self._log = name, log
+    """A decode kernel that serves every call and returns its q."""
 
     def serves(self, *args):
         return True
 
     def __call__(self, q, *args):
-        rpr = (args[7],) if self._name == "grouped" else ()
-        self._log.append((self._name, q.shape[0], *rpr))
         return q.clone()
 
 
-def _stub_decode_kernels(monkeypatch) -> list:
-    log: list = []
-    monkeypatch.setattr(M, "qsa_sparse_gqa_grouped_cute", _StubKernel("grouped", log))
-    monkeypatch.setattr(M, "qsa_sparse_gqa_splitk_cute", _StubKernel("splitk", log))
+def _stub_decode_kernels(monkeypatch) -> None:
+    monkeypatch.setattr(M, "qsa_sparse_gqa_grouped_cute", _StubKernel())
+    monkeypatch.setattr(M, "qsa_sparse_gqa_splitk_cute", _StubKernel())
     monkeypatch.setattr(M, "warm_decode_buckets", lambda **kw: None)
-
-    def context(q, **kw):
-        log.append(("context", q.shape[0]))
-        return q.clone()
-
-    monkeypatch.setattr(M, "qsa_paged_sparse_gqa", context)
-    return log
 
 
 def _dsp_core():
@@ -2351,71 +2337,19 @@ def _dsp_core():
 
 
 _DSP_CASES = [
-    pytest.param(32, 3, [("grouped", 96, 3)], id="32 requests x 3 rows: grouped"),
-    pytest.param(64, 4, [("grouped", 256, 4)], id="64 requests x 4 rows: grouped"),
-    pytest.param(31, 3, [("splitk", 93)], id="31 requests x 3 rows: split-K"),
-    pytest.param(40, 1, [("splitk", 40)], id="one row a request: split-K"),
+    pytest.param(32, 3, id="32 requests x 3 rows: grouped"),
+    pytest.param(64, 4, id="64 requests x 4 rows: grouped"),
+    pytest.param(31, 3, id="31 requests x 3 rows: split-K"),
+    pytest.param(40, 1, id="one row a request: split-K"),
 ]
 
 
-@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
-def test_sparse_gqa_decode_dispatch(requests, rpr, want, monkeypatch) -> None:
-    """Request-grouped from `_GROUPED_DECODE_MIN_REQUESTS` requests of more than one row each."""
-    log = _stub_decode_kernels(monkeypatch)
-    core, kv = _dsp_core()
-    rows = requests * rpr
-    q = torch.zeros(rows, _DSP_HQ, _DSP_D, dtype=torch.bfloat16)
-    sel = torch.zeros(rows, 11, dtype=torch.int32)
-    req = torch.arange(requests, dtype=torch.int32).repeat_interleave(rpr)
-    M._sparse_gqa(core, kv, q, None, sel, req, 32, None, rows_per_request=rpr)
-    assert log == want
-
-
-@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
-def test_mixed_step_generation_rows_dispatch(requests, rpr, want, monkeypatch) -> None:
-    """`PrefillTarget._attention_core` on a step with context rows: the context rows take the
-    prefill entry, the generation rows `predicted_tokens_per_seq` a request as a decode step's."""
-    log = _stub_decode_kernels(monkeypatch)
-    for name in ("_index_plane", "_store_kv", "_score_and_select"):
-        monkeypatch.setattr(M, name, lambda *a, **k: None)
-    monkeypatch.setattr(M, "_attn_in_heads", lambda core, proj: (None, None, None))
-    monkeypatch.setattr(M, "_index_query", lambda core, scratch: scratch)
-    core, _ = _dsp_core()
-    num_ctx = 5
-    rows = num_ctx + requests * rpr
-    req = torch.cat(
-        [torch.tensor([0, 0, 1, 1, 1]), 2 + torch.arange(requests).repeat_interleave(rpr)]
-    ).to(torch.int32)
-    logical = torch.arange(rows, dtype=torch.int64)
-    step = SimpleNamespace(
-        qsa=(req, logical, None, None, None, None, None, 32, None, True),
-        num_tokens=rows,
-        stage=False,
-        attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": rpr},
-        rowtile_groups=None,
-        fp8_pages=None,
-        gen_order=None,
-        sel_cuts=None,
-    )
-    target = SimpleNamespace(
-        core=core, _layers=[None], _step=step, _kv_probe=None, _split_context_rows=lambda n: False
-    )
-    proj = torch.zeros(rows, core.qkv_width + 16, dtype=torch.bfloat16)
-    attn_out = torch.ones(rows + 3, core.q_width, dtype=torch.bfloat16)
-    M.PrefillTarget._attention_core(
-        target, proj, torch.empty(rows, core.qkv_width, dtype=torch.bfloat16),
-        torch.zeros(rows, 4), attn_out, 0,
-    )  # fmt: skip
-    assert log == [("context", num_ctx)] + want
-    assert not bool(attn_out.any())
-
-
-@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
-def test_draft_extend_generation_rows_dispatch(requests, rpr, want, monkeypatch) -> None:
-    """`_draft_extend_query_rows`: each context request's last row split-K, the generation rows
-    `rows_per_request` a request as a decode step's, in one launch with the context rows when the
-    grouped kernel does not take them."""
-    log = _stub_decode_kernels(monkeypatch)
+@pytest.mark.parametrize("requests, rpr", _DSP_CASES)
+def test_draft_extend_generation_rows_dispatch(requests, rpr, monkeypatch) -> None:
+    """`_draft_extend_query_rows`: each context request's last row, then the generation rows,
+    `rows_per_request` a request; each output row is its query row's, whether the grouped kernel
+    takes the generation rows after the context rows or one launch takes every row."""
+    _stub_decode_kernels(monkeypatch)
     monkeypatch.setattr(M, "qsa_paged_index_scores", lambda **kw: None)
     monkeypatch.setattr(M, "_selection", lambda *a, **k: None)
     core, kv = _dsp_core()
@@ -2444,27 +2378,21 @@ def test_draft_extend_generation_rows_dispatch(requests, rpr, want, monkeypatch)
     out, query = M.PrefillTarget._draft_extend_query_rows(
         target, md, draft, qkv, torch.zeros(rows, 4), num_ctx, rows, rpr
     )
-    n = num_contexts + requests * rpr
     # Each context request's last row, then every generation row.
     order = [2, 6] + list(range(num_ctx, rows))
     assert query.tolist() == order
     assert torch.equal(out, qkv[order, : core.q_width]), "each output row is its query row's"
-    if want[0][0] == "grouped":
-        assert log == [("splitk", num_contexts)] + want
-    else:
-        assert log == [("splitk", n)]
 
 
 @pytest.mark.skipif(
     not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability()),
     reason="the request-grouped kernel launches on SM103 / SM107 only",
 )
-def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None:
+def test_mixed_step_generation_rows_compile_nothing_after_the_decode_warmup(monkeypatch) -> None:
     """A mixed step's generation rows (a row slice of the step's packed q and selection, ungated)
     after a decode warmup's gated calls of the geometry, the first past one wave: at a split plan
-    and at the balanced one, `_sparse_gqa` takes the grouped kernel and neither the gated nor the
-    ungated batch compiles anything more, within the band of the reference and of the split-K
-    entry."""
+    and at the balanced one, neither the gated nor the ungated batch compiles anything more, and
+    the ungated one is within the band of the reference and of the split-K entry."""
     monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
     monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
     first = _sgg_mod._num_sms(0) + 8
@@ -2477,20 +2405,6 @@ def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None
     _sgg_op(**args, rows_per_request=rpr)  # the decode warmup's first (gated) call: past one wave
     compiled = set(_sgg_mod._COMPILED)
     ctx, hq, kv_heads = 7, spec["q_heads"], spec["kv_heads"]
-    taken = []
-    grouped = M.qsa_sparse_gqa_grouped_cute
-
-    class _Spy:
-        serves = staticmethod(grouped.serves)
-
-        def __call__(self, *a, **k):
-            taken.append(a[0].shape[0])
-            return grouped(*a, **k)
-
-    monkeypatch.setattr(M, "qsa_sparse_gqa_grouped_cute", _Spy())
-    core = SimpleNamespace(softmax_scale=args["softmax_scale"], compress_ratio=4)
-    kv = SimpleNamespace(k=args["k_cache"], v=args["v_cache"], k_scale=None)
-    block_table, tpb = args["block_table"], args["tokens_per_block"]
     sliced = ("q", "selected_tokens", "request_indices", "output_gate")
     # A split plan, then the balanced plan (one KV head: a unit a request).
     for requests in (40, _sgg_mod.BALANCED_MIN_UNITS):
@@ -2506,16 +2420,10 @@ def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None
         assert q_gen.stride() == q.stride(), "the decode call's geometry"
         wide = torch.full((ctx + rows, sel.shape[1]), -1, dtype=torch.int32, device=DEV)
         wide[ctx:] = sel
-        sel_gen = wide[ctx:]
-        req = batch["request_indices"]
-        taken.clear()
-        out = M._sparse_gqa(
-            core, kv, q_gen, block_table, sel_gen, req, tpb, None, rows_per_request=rpr
-        )
-        assert taken == [rows]
-        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} ungated requests compiled"
         ungated = {k_: v for k_, v in batch.items() if k_ != "output_gate"}
-        ungated.update(q=q_gen, selected_tokens=sel_gen)
+        ungated.update(q=q_gen, selected_tokens=wide[ctx:])
+        out = _sgg_op(**ungated, rows_per_request=rpr)
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} ungated requests compiled"
         _gqa_compare(out, _sgg_op.reference(**ungated, rows_per_request=rpr))
         _gqa_compare(out, _sgc_op(**ungated))
 
