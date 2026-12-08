@@ -140,8 +140,20 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
     }
     auto const& precisions = config.levelPrecisions;
     bool const hasList = !precisions.empty();
-    bool const inPlace = hasList && readInPlaceLevelOf(tiers, precisions).has_value();
+    auto const inPlaceLevel = hasList ? readInPlaceLevelOf(tiers, precisions) : std::nullopt;
+    bool const inPlace = inPlaceLevel.has_value();
     auto const readKinds = StorageManager::readInPlaceKinds(lifeCycles, storage.slotDescList, grouping);
+    std::vector<bool> skippedAtInPlace(toSizeT(lifeCycles.size()), false);
+    if (inPlaceLevel.has_value() && static_cast<size_t>(inPlaceLevel->value()) < config.levelSkippedLayerGroups.size())
+    {
+        for (int const lg : config.levelSkippedLayerGroups[static_cast<size_t>(inPlaceLevel->value())])
+        {
+            if (lg >= 0 && static_cast<size_t>(lg) < skippedAtInPlace.size())
+            {
+                skippedAtInPlace[static_cast<size_t>(lg)] = true;
+            }
+        }
+    }
 
     VirtualLevelLayout layout;
     // The pool groups of a HIGH level below level 0, keyed as StorageManager::groupColdLayout keys them; the default
@@ -149,11 +161,12 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
     std::map<std::tuple<ReusePolicy, size_t, bool>, int> highGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
     {
-        bool const read = inPlace && readKinds[lifeCycle];
+        bool const readKind = inPlace && readKinds[lifeCycle];
+        bool const read = readKind && !skippedAtInPlace[toSizeT(lifeCycle)];
         auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
         auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
         size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-        auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, read);
+        auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, readKind);
         layout.readInPlace.push_back(read);
         layout.fullHistory.push_back(!lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value());
         layout.hotPageBytes.push_back(pageBytes);
@@ -1990,8 +2003,9 @@ void KvCacheManager::_adjustLevel(CacheLevel level, size_t quota)
     auto const& ratioList = _getTargetRatioList(level);
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistent = nullptr;
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> persistentPages;
-    // The end of an eviction chain keeps its held pages. Without a level table that is the last level.
-    if (mStorage->isEvictionChainTail(level))
+    // The end of an eviction chain keeps its held pages; with virtual levels a non-tail level can also hold
+    // unscheduled writable pages whose target has no return route.
+    if (mStorage->isEvictionChainTail(level) || mStorage->hasVirtualLevels())
     {
         persistentPages = _gatherPersistentPages(level);
         persistent = &persistentPages;
@@ -2033,8 +2047,8 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                     // Mirrors Python assertions for invariant checking.
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
-                    TLLM_CHECK_DEBUG_WITH_INFO(
-                        (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
+                    TLLM_CHECK_DEBUG_WITH_INFO(mStorage->hasVirtualLevels()
+                            || (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
                         "Eviction scheduling invariant violated");
                     if (pg->scheduledForEviction())
                     {
