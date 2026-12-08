@@ -26,9 +26,9 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from operator import itemgetter
 from pathlib import Path
-from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
-                    NamedTuple, Optional, Protocol, Sequence, Tuple, Type,
-                    TypeVar, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
+                    List, Mapping, NamedTuple, Optional, Protocol, Sequence,
+                    Tuple, Type, TypeVar, Union)
 
 import numpy as np
 import torch
@@ -53,8 +53,8 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          MultimodalItemMetadata, _as_cpu_tensor,
                          _compute_mm_masks, get_multimodal_item_metadata)
 # yapf: enable
-from .multimodal_data import (MEDIA_MODALITIES, MultimodalHasher, VideoData,
-                              _mm_data_to_counts)
+from .multimodal_data import (MEDIA_MODALITIES, ContentHasher, MultimodalHasher,
+                              VideoData, _mm_data_to_counts)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
@@ -1797,7 +1797,7 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
 
 def create_input_processor_with_hash(
     input_processor: Union[BaseMultimodalInputProcessor, InputProcessor],
-    hash_lib=blake3,
+    hash_lib: Callable[[], ContentHasher] = blake3,
     *,
     encoder_cache_enabled: bool = False,
 ) -> _InputProcessorCallable:
