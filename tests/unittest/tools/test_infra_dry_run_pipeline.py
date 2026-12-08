@@ -92,10 +92,9 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             sbatch,
         )
         self.assertRegex(sbatch, r"rm -f [^\n]*'\$\{mxCredsPathLocal\}'")
-        # The test step shares the job with the service steps.
-        self.assertRegex(
-            sbatch, r'if \(modelExpress\) \{\n(?:\s*//[^\n]*\n)*\s*srunArgs\.add\("--overlap"\)'
-        )
+        # Only the service steps overlap: the test step stays a normal step, so it gets every
+        # GPU of the job.
+        self.assertNotIn('srunArgs.add("--overlap")', sbatch)
         launch_definition = 'mxServicesLaunch = """'
         launch_start = sbatch.index(launch_definition) + len(launch_definition)
         launch = sbatch[launch_start : sbatch.index('"""', launch_start)]
