@@ -244,7 +244,7 @@ Compared with the recommended settings above:
 * **Iteration statistics.** `enable_iter_perf_stats: true` with `iter_perf_stats_interval: 40` records batch, KV-cache and prefix-reuse counters every 40th step and serves them as JSON at `/metrics`. The measured runs had them on; remove both lines if nothing reads `/metrics`.
 * **Text only.** `disable_mm_encoder: true` skips loading the vision and audio towers, which leaves more GPU memory for the KV cache; image, video and audio requests are rejected. Remove the line to serve multimodal requests.
 * **No guided decoding.** The recipes leave out `guided_decoding_backend`, so JSON-schema constrained output is not available; tool calls work without it. Adding `guided_decoding_backend: xgrammar` enables it, but slows decoding even for requests that do not use it: in 20-minute runs, the p90 output speed per session fell from 152.5 to 128.8 tokens/s at 16 sessions and from 100.7 to 97.4 tokens/s at 24 sessions, with the same total throughput.
-* **No speculative decoding.** Currently the DFlash2 drafter does not start with these recipes. It reserves a context buffer sized for `max_seq_len` in every slot of the executor's request-slot pool: about 5 GiB per GPU per slot at 1M tokens, and proportionally less for a shorter `max_seq_len`. With these recipes the pool has twice `max_batch_size` plus one slots, so the max-throughput recipe would need 97 slots, 485 GiB per GPU, and the balanced one 49 slots, 245 GiB per GPU, more than the GPU has left after the model weights.
+* **No speculative decoding.** The recipes leave out a `speculative_config`. [Adding DFlash2 Speculative Decoding](#adding-dflash2-speculative-decoding) shows how to add the DFlash2 drafter and what it changes.
 
 With the same engine settings, minus the serving-side ones that `trtllm-eval` does not take, GSM8K scores 94.92 with the max-throughput recipe and 94.96 with the balanced one.
 
@@ -263,6 +263,33 @@ The two recipes are points of a sweep from 16 to 64 concurrent sessions, in 20-m
 | TTFT p90 (s) | 1.4 | 3.0 | 6.4 | 3.5 | 3.0 | 8.5 | 9.7 |
 
 Each concurrency replays a different subset of the traces, so tail latency need not rise steadily with concurrency, as the 32-session point shows. The hour-long runs below cover more of the traces (at 24 sessions, 2,250 requests with a median input of about 101,000 tokens, against 842 requests and 79,000 tokens in the sweep), which is why their results differ from the sweep's.
+
+### Adding DFlash2 Speculative Decoding
+
+The DFlash2 drafter (see [Speculative Decoding](#speculative-decoding)) runs with the agentic recipes when its context attention uses the `TRTLLM` backend, which keeps the drafter's context in the shared KV-cache pool. The default backend, `VANILLA`, reserves a context buffer sized for `max_seq_len` in every slot of the executor's request-slot pool: about 5 GiB per GPU per slot at 1M tokens. With these recipes the pool has twice `max_batch_size` plus one slots, so that buffer would take 485 GiB per GPU with the max-throughput recipe and 245 GiB with the balanced one, more than the GPU has left after the model weights.
+
+To add the drafter to a recipe, append
+
+```yaml
+speculative_config:
+  decoding_type: DFlash
+  max_draft_len: 7
+  speculative_model: nvidia/Muse-Spark-Open-816B-A42B-DFlash2
+  attention_backend: TRTLLM
+```
+
+and set `kv_cache_config.pool_ratio` to `[0.29, 0.71]`: the drafter's layers join the sliding-window group, and this ratio keeps the two groups' share of tokens as in the recipes. Draft acceptance is strict; rejection sampling (`use_rejection_sampling: true`) does not start with these recipes yet.
+
+The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-07), with a mean acceptance length of about 2.6 tokens per step:
+
+| Sessions | Speculation | Total throughput (tokens/s/GPU) | Output speed per session (tokens/s, p50 / p90) | TTFT (s, p50 / p90) |
+|---|---|---|---|---|
+| 24 | none | 16,227 | 34.1 / 99.6 | 1.0 / 3.5 |
+| 24 | DFlash2 | 22,717 | 61.9 / 171.3 | 1.4 / 2.9 |
+| 48 | none | 27,589 | 24.8 / 70.8 | 1.3 / 3.2 |
+| 48 | DFlash2 | 28,431 | 40.2 / 106.3 | 6.2 / 20.6 |
+
+At 24 sessions the drafter raises throughput by 40 % and nearly doubles the median output speed, for 0.4 s more median time to first token. At 48 sessions it adds 3 % throughput while the time to first token grows five- to six-fold, so add it to the balanced recipe rather than the max-throughput one.
 
 ### Measuring with AgentX
 

@@ -1340,39 +1340,54 @@ def test_the_merge_hooks_are_the_raw_embedding_and_the_embed_carrying_ids():
     assert wrapper.embedding_dtype == llm.model.embed_tokens.weight.dtype
 
 
-def test_spec_metadata_and_lora_params_reach_the_decoder():
+def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
     """The mixin's default `get_language_model_extra_forward_kwargs` returns `{}`.
 
-    The decoder's `forward` defaults both arguments to None rather than
-    complaining, so dropping them would be silent.
+    The decoder's `forward` defaults these arguments to None rather than
+    complaining, so dropping them would be silent. A one-engine drafter needs
+    `resource_manager` to find the KV cache manager it shares with the target,
+    and `orig_input_ids` for the prompt's tokens when media replaced
+    `input_ids` with `inputs_embeds`.
     """
     llm = _RecordingLLM()
     wrapper = _wrapper_with(llm)
 
     spec = object()
     lora = {"whatever": 1}
+    resource_manager = object()
+    raw_input_ids = torch.arange(3, dtype=torch.int32)
     extra = wrapper.get_language_model_extra_forward_kwargs(
-        raw_input_ids=None,
+        raw_input_ids=raw_input_ids,
         position_ids=None,
         mm_inputs=None,
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
         text_token_indices=None,
     )
 
-    assert extra == {"spec_metadata": spec, "lora_params": lora}
+    assert extra == {
+        "spec_metadata": spec,
+        "lora_params": lora,
+        "resource_manager": resource_manager,
+        "orig_input_ids": raw_input_ids,
+    }
 
     # And end to end through the mixin's forward: the decoder stub records them.
+    input_ids = torch.arange(3, dtype=torch.int32)
     wrapper.forward(
         attn_metadata=_attn(num_contexts=0, num_generations=1),
-        input_ids=torch.arange(3, dtype=torch.int32),
+        input_ids=input_ids,
         position_ids=torch.arange(3, dtype=torch.int32),
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
     )
     call = llm.calls[0]
     assert call["spec_metadata"] is spec
     assert call["lora_params"] is lora
+    assert call["resource_manager"] is resource_manager
+    assert call["orig_input_ids"] is input_ids
 
 
 def test_the_mixins_opt_in_features_stay_off():
@@ -1389,6 +1404,27 @@ def test_the_mixins_opt_in_features_stay_off():
 
     assert Omni.supports_encoder_cache is False
     assert Omni.supports_mm_encoder_item_scheduling is False
+
+
+def test_the_wrapper_opts_into_breakable_prefill_graphs():
+    """The engine refuses breakable prefill for a mixin model without the flag.
+
+    The flag is declared on the wrapper itself, and the mixin's default input
+    staging is kept: the decoder reads no per-step body input other than
+    `inputs_embeds`.
+    """
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (  # noqa: PLC0415
+        MultimodalModelMixin,
+    )
+    from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
+        MuseSparkForConditionalGeneration as Omni,
+    )
+
+    assert vars(Omni)["supports_multimodal_breakable_cuda_graph"] is True
+    assert (
+        Omni.prepare_breakable_cuda_graph_inputs
+        is MultimodalModelMixin.prepare_breakable_cuda_graph_inputs
+    )
 
 
 # -- encoder row order ------------------------------------------------------
