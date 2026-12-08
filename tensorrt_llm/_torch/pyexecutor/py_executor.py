@@ -144,8 +144,9 @@ from .kv_cache_stats import (ConversationActivityStats,
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
-                          get_draft_token_length, get_mm_context_chunk_start,
-                          get_mm_items_for_chunk, get_mm_pending_items,
+                          SequenceGroupState, get_draft_token_length,
+                          get_mm_context_chunk_start, get_mm_items_for_chunk,
+                          get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -14010,6 +14011,9 @@ class PyExecutor:
                 if group.error_sent:
                     continue
                 group.error_sent = True
+                if group.size > 1:
+                    # Its surviving sequences retire in _handle_responses.
+                    self._ended_sequence_groups()[id(group)] = group
             group_id = (request.parent_request_id if getattr(
                 request, "is_child", False) else req_id)
             # The group answers under its parent's id, which callers await.
@@ -14182,12 +14186,16 @@ class PyExecutor:
         if getattr(request, "py_encoder_output", None) is not None:
             request.py_encoder_output = None
             request.py_encoder_output_ready_event = None
+        group = getattr(request, "py_sequence_group", None)
+        group_ended_and_retired = (group is not None
+                                   and (group.size == 1
+                                        or group.retire(request.py_request_id))
+                                   and group.error_sent is True)
+        if group_ended_and_retired:
+            self._ended_sequence_groups().pop(id(group), None)
         if self.gather_all_responses or self.dist.rank == 0:
             self._response_channel.release(request.py_request_id)
-            group = getattr(request, "py_sequence_group", None)
-            if (group is not None
-                    and (group.size == 1 or group.retire(request.py_request_id))
-                    and group.error_sent is True):
+            if group_ended_and_retired:
                 self._response_channel.retire(
                     request.parent_request_id if getattr(
                         request, "is_child", False) else request.py_request_id)
@@ -14250,6 +14258,17 @@ class PyExecutor:
         transfers = getattr(self, "async_transfer_manager", None)
         return not (transfers is not None and getattr(
             request, "py_request_id", None) in transfers.requests_in_transfer())
+
+    def _ended_sequence_groups(self) -> Dict[int, SequenceGroupState]:
+        """Sequence groups whose error was sent and not every sequence retired, by id.
+
+        Holding the group keeps its id from being reused while listed. Lazy,
+        like ``_held_transfer_failures``.
+        """
+        ended = getattr(self, "_ended_groups", None)
+        if ended is None:
+            ended = self._ended_groups = {}
+        return ended
 
     def _held_transfer_failures(self) -> Dict[int, Tuple[LlmRequest, str]]:
         """Parked transfer-held failures, created on first touch.
@@ -14997,6 +15016,9 @@ class PyExecutor:
                 f'------before _handle_responses, rank = {self.dist.rank}, output = {self.active_requests}'
             )
 
+        # Usually empty: healthy steps skip the group lookup below.
+        ended_groups = self._ended_sequence_groups()
+        any_ended_group = bool(ended_groups)
         batch_token_time = self.perf_manager.get_timestamp()
         gpu_times_cache = {}
         check_preemption = self._has_pending_preemption()
@@ -15072,10 +15094,11 @@ class PyExecutor:
                     continue
 
             # The group's error ended its client result: a surviving sequence
-            # retires through the finish path below without another response,
+            # emits nothing more and retires through the finish path below,
             # once no context transfer reads its blocks.
-            group = getattr(request, "py_sequence_group", None)
-            group_ended = (group is not None and group.error_sent is True
+            in_ended_group = any_ended_group and id(
+                getattr(request, "py_sequence_group", None)) in ended_groups
+            group_ended = (in_ended_group
                            and not request.is_disagg_context_transmission_state)
             if group_ended and self._transfer_owns_request_blocks(request):
                 # A pipelined send still reads the blocks unpinned: cancel it
@@ -15128,7 +15151,7 @@ class PyExecutor:
             if (should_emit and not is_finished and not request.streaming
                     and not request.return_perf_metrics):
                 should_emit = False
-            if should_emit:
+            if should_emit and not in_ended_group:
                 response = self._create_request_response(
                     request, gpu_times_cache)
                 if response:

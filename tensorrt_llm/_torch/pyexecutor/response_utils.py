@@ -31,10 +31,6 @@ def prepare_response(
     completion keeps its native state until after this call; early-token paths
     can expose the latest logits before overlap exclusion would hide them.
     """
-    group = getattr(request, "py_sequence_group", None)
-    if group is not None and group.error_sent is True:
-        # The group's error ended its client result.
-        return None
     if publish_metadata:
         publish_execution_metadata(request)
     logits = request.py_result.get_latest_logits_unexcluded() if include_latest_logits else None

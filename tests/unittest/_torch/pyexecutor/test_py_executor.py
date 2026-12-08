@@ -1039,7 +1039,7 @@ def test_failed_parent_fails_its_child_sequences() -> None:
 def test_failed_sequence_group_gets_one_error_response(
     child_first: bool, separate_calls: bool
 ) -> None:
-    group = SequenceGroupState()
+    group = SequenceGroupState(size=2)
 
     def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
         return types.SimpleNamespace(
@@ -1062,6 +1062,8 @@ def test_failed_sequence_group_gets_one_error_response(
     )
     executor._transfer_owns_request_blocks.return_value = False
     executor._held_transfer_failures.return_value = {}
+    ended_groups: dict = {}
+    executor._ended_sequence_groups.return_value = ended_groups
 
     failed = [child, parent] if child_first else [parent, child]
     for requests in [failed[:1], failed[1:]] if separate_calls else [failed]:
@@ -1073,6 +1075,7 @@ def test_failed_sequence_group_gets_one_error_response(
         for req_id, response in call.args[0]
     ]
     assert responses == [(1, 1, True, "over budget")]
+    assert ended_groups == {id(group): group}
     assert executor.active_requests == []
     assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
 
@@ -1177,6 +1180,7 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
     executor.should_exclude_last_generation_logits = False
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = MagicMock()
+    executor._ended_groups = {id(group): group}
 
     PyExecutor._handle_responses(executor)
 
@@ -1210,6 +1214,7 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
             ),
         )
         assert bool(late_token()) is reopened
+    assert executor._ended_groups == {}
 
 
 @pytest.mark.parametrize("cancel_releases", [False, True])
@@ -1221,8 +1226,10 @@ def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) 
     request.is_disagg_context_transmission_state = False
     request.is_disagg_context_complete_state = False
     request.state = LlmRequestState.CONTEXT_INIT
-    request.py_sequence_group = SequenceGroupState(error_sent=True, size=2)
+    group = SequenceGroupState(error_sent=True, size=2)
+    request.py_sequence_group = group
     executor = _make_stream_executor([request])
+    executor._ended_groups = {id(group): group}
     executor.should_exclude_last_generation_logits = False
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = MagicMock()
