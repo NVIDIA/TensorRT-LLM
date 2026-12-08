@@ -172,23 +172,32 @@ FP16 activations and a KV cache in the model's dtype or in FP8, or an NVFP4 KV
 cache with DSA sparse attention (`fp8rope` records or the `residual` layout).
 Layers without a RoPE part have nothing to mix and are left alone.
 
-While it is set, the Modeling V2 router declines every ModelCore of a model
-whose MLA latent has a RoPE part, since a ModelCore applies the RoPE with
-kernels of its own: `modeling_v2: auto` builds the built-in implementation
-instead, which can be slower where a ModelCore is the default (for example
-GLM-5.2/5.3-NVFP4 on some B300 and Rubin configurations, or Kimi K3), and
-`require` fails, as does a model without a built-in implementation (Kimi K3.1).
+Modeling V2 ModelCores are outside its scope: each ModelCore decides for itself
+whether it follows the setting. A ModelCore that applies the MLA RoPE partly
+with the kernels above and partly with kernels of its own would store the keys
+and read the queries in different bases, so set `modeling_v2: off` together
+with the switch to run the built-in implementation. That can be slower where a ModelCore is the default (for
+example GLM-5.2/5.3-NVFP4 on some B300 and Rubin configurations, or Kimi K3),
+and a model without a built-in implementation (Kimi K3.1) has no implementation
+the switch covers.
 
-Every other path that applies the MLA RoPE fails with an error instead of
-running without the mixing: when the layer is built, the other attention
-backends (such as `VANILLA` and `FLASHINFER`), the `fp8_ds_mla` KV cache, the
-DeepSeek-V4 latent and dense FP4 MLA (an NVFP4 KV cache without sparse
-attention); when the model loads, a mixed-precision KV cache with DSA or
-DeepSeek-V4 sparse attention; and at their first call, the fused kv-norm and
-in-place MLA RoPE kernels and FP32 activations. The setting changes the values
-stored in the KV cache, so servers that exchange KV caches, such as the context
-and generation servers of a disaggregated deployment, must use the same one;
-nothing checks this across servers.
+In the built-in implementations, every other path that applies the RoPE of the
+target model's MLA layers fails with an error instead of running without the
+mixing: when the layer is built, the other attention backends (such as
+`VANILLA` and `FLASHINFER`), the `fp8_ds_mla` KV cache, the DeepSeek-V4 latent
+and dense FP4 MLA (an NVFP4 KV cache without sparse attention); when the model
+loads, a mixed-precision KV cache with DSA or DeepSeek-V4 sparse attention; and
+at their first call, the fused kv-norm and in-place MLA RoPE kernels and FP32
+activations. A draft model that applies the RoPE of its own queries and keys
+and keeps a KV cache of its own, such as the standalone MLA DSpark drafter of
+Kimi K3, is not affected: its cache stays unmixed.
+
+The setting changes the values stored in the KV cache, so servers that exchange
+KV caches, such as the context and generation servers of a disaggregated
+deployment, must use the same one; nothing checks this across servers. When
+changing this setting, use a fresh namespace for externally cached prefixes: a
+Mooncake pool, for example, can retain keys written before a restart, even when
+all live workers now use the same setting.
 
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 

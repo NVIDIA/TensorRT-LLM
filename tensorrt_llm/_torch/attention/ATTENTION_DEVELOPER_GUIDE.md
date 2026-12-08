@@ -1011,8 +1011,9 @@ latent apply the mixing, and the other MLA RoPE kernels there reject the switch.
 `supports_mla_rope_mixing()` (only `TrtllmAttention` does, for that latent), for
 the `fp8_ds_mla` cache and for dense FP4 MLA. The switch is read once per
 process, in C++; Python asks for that value (`mla_rope_hadamard_enabled()`). A
-new path that applies the MLA RoPE with its own kernels must apply the same
-mixing or call `reject_mla_rope_hadamard()`.
+new path of the built-in implementations that applies the MLA RoPE with its own
+kernels must apply the same mixing or call `reject_mla_rope_hadamard()`; a
+Modeling V2 ModelCore decides for itself whether it follows the switch.
 
 fp8 context-MLA also stages a K/V dequant workspace sized by summed attended KV
 length; it is declared through the workspace memory-accounting contract (§2.3).

@@ -10,8 +10,9 @@ the attention scores do not change, and the rounding error of an FP8 or NVFP4 KV
 the head instead of falling on the few low-frequency coordinates that carry most of a score.
 
 The kernels read the switch once per process, and ``mla_rope_hadamard_enabled`` asks them for that
-value. Code that applies the RoPE of the MLA keys or queries without those kernels refuses to run
-with the switch (``reject_mla_rope_hadamard``).
+value. Code of the built-in model implementations that applies the RoPE of the MLA keys or queries
+without those kernels refuses to run with the switch (``reject_mla_rope_hadamard``); a Modeling V2
+ModelCore decides for itself whether it follows the switch.
 """
 
 import functools

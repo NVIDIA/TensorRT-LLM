@@ -22,8 +22,6 @@ The things worth proving:
   implement the requested mode does not claim the deployment.
 * so is a MoE tactic: a target claims a deployment under one only when it
   declares every implementation the tactic can resolve to.
-* so is ``TRTLLM_MLA_ROPE_HADAMARD=1`` for a model whose MLA latent has a RoPE
-  part: no target claims it, since targets apply the RoPE with kernels of their own.
 * ``AutoModelForCausalLM._resolve_class`` reads the decision off the
   ``ModelConfig`` rather than deciding again.
 """
@@ -40,7 +38,6 @@ import torch
 from pydantic import ValidationError
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.attention import mla_rope_hadamard
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
@@ -528,59 +525,6 @@ def test_eplb_config_without_a_balancer_changes_nothing(
     config = _claimed_by(monkeypatch, _TargetUsedByDefault, **mapping_kwargs)
     if eplb_mode is not None:
         config = _balanced(config, eplb_mode)
-    assert modeling_v2_resolve(config, _llm_args("require")) is _TargetUsedByDefault
-
-
-# --- TRTLLM_MLA_ROPE_HADAMARD: no target runs a model whose MLA latent has a RoPE part under it ---
-
-
-def _mla_claimed_by(
-    monkeypatch: pytest.MonkeyPatch,
-    target: type,
-    latent: dict | None = None,
-    in_text_config: bool = False,
-    switch: bool = True,
-) -> ModelConfig:
-    """A config whose architecture's ``route`` claims every deployment for ``target``, resolved
-    with the switch on or off. ``latent`` holds the MLA fields (a 512 + 64 latent by default),
-    at the top level or in a ``text_config``. The switch is read once per process, so it is set
-    through ``mla_rope_hadamard_enabled`` rather than the environment."""
-    monkeypatch.setattr(mla_rope_hadamard, "mla_rope_hadamard_enabled", lambda: switch)
-    monkeypatch.setitem(_ROUTES, _CLAIMED_ARCH, lambda *_: target)
-    if latent is None:
-        latent = {"kv_lora_rank": 512, "qk_rope_head_dim": 64}
-    if in_text_config:
-        fields = {"text_config": PretrainedConfig(**latent)}
-    else:
-        fields = latent
-    return _model_config(PretrainedConfig(architectures=[_CLAIMED_ARCH], **fields))
-
-
-@pytest.mark.parametrize("in_text_config", [False, True], ids=["top-level", "text-config"])
-def test_mla_rope_hadamard_declines_a_target_of_an_mla_model(
-    monkeypatch: pytest.MonkeyPatch, in_text_config: bool
-) -> None:
-    """The switch changes what the built-in MLA kernels store for the RoPE part of K and Q, so a
-    target with RoPE kernels of its own would read and write two bases: ``auto`` keeps the built-in
-    model and ``require`` says why."""
-    config = _mla_claimed_by(monkeypatch, _TargetUsedByDefault, in_text_config=in_text_config)
-    assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="TRTLLM_MLA_ROPE_HADAMARD=1 .* _TargetUsedByDefault"):
-        modeling_v2_resolve(config, _llm_args("require"))
-
-
-@pytest.mark.parametrize(
-    "switch, latent",
-    [
-        pytest.param(False, None, id="switch-off"),
-        pytest.param(True, {}, id="no-mla-latent"),
-        pytest.param(True, {"kv_lora_rank": 512, "qk_rope_head_dim": 0}, id="nope-latent"),
-    ],
-)
-def test_mla_rope_hadamard_keeps_every_other_target(
-    monkeypatch: pytest.MonkeyPatch, switch: bool, latent: dict | None
-) -> None:
-    config = _mla_claimed_by(monkeypatch, _TargetUsedByDefault, latent, switch=switch)
     assert modeling_v2_resolve(config, _llm_args("require")) is _TargetUsedByDefault
 
 
