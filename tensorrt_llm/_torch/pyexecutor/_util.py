@@ -5051,6 +5051,8 @@ def _create_kv_cache_manager(
             draft_config_for_kv)
     manager_extra_kwargs = {}
     if issubclass(kv_cache_manager_cls, KVCacheManagerV2):
+        # Every V2 manager gets it once, in each branch; V1 managers do not read it.
+        manager_extra_kwargs["is_disagg"] = is_disagg
         manager_extra_kwargs[
             "enable_locality_domains"] = enable_locality_domains
         manager_extra_kwargs["max_cuda_graph_batch_size"] = (
@@ -5093,8 +5095,6 @@ def _create_kv_cache_manager(
             "kv_cache_config.kv_events_config is set but streaming KV event "
             "publishing requires KV cache manager V2; events will not be "
             f"published for {kv_cache_manager_cls.__name__}.")
-    if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-        manager_extra_kwargs["is_disagg"] = is_disagg
 
     recurrent_state_spec = resolve_recurrent_state_spec(
         config, quant_config=quant_config)
@@ -5232,7 +5232,6 @@ def _create_kv_cache_manager(
             is_estimating_kv_cache=estimating_kv_cache,
             execution_stream=execution_stream,
             layer_mask=layer_mask,
-            is_disagg=is_disagg,
             **manager_extra_kwargs,
         )
     else:
@@ -5275,7 +5274,6 @@ def _create_kv_cache_manager(
             is_estimating_kv_cache=estimating_kv_cache,
             execution_stream=execution_stream,
             layer_mask=layer_mask,
-            is_disagg=is_disagg,
             **manager_extra_kwargs,
         )
     # Propagate the finalized chunked-prefill flag so KVCacheManager.fit_token_budget
@@ -6323,7 +6321,8 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
 
 
-def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
+def _adjust_torch_mem_fraction(
+        safety_margin: Optional[int] = None) -> Optional[float]:
     """Cap PyTorch at the memory free at setup plus its reserve, minus a safety margin.
 
     ``safety_margin`` is the model's declared margin in bytes
@@ -6364,7 +6363,7 @@ def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
     #       still mitigates OOM, although at a higher performance impact, because it
     #       effectively resets the allocator cache.
     if not _limit_torch_cuda_mem_fraction:
-        return
+        return None
     mem_reserved = torch.cuda.memory_reserved()
     mem_free, mem_total = torch.cuda.mem_get_info()
     # Keep room outside the PyTorch cap for driver allocations made after setup
@@ -6379,3 +6378,4 @@ def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
         f"Setting PyTorch memory fraction to {mem_torch_fraction} ({mem_torch_max / 1024**3} GiB)"
     )
     torch.cuda.set_per_process_memory_fraction(mem_torch_fraction)
+    return mem_torch_fraction

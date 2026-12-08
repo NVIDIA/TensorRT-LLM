@@ -14,6 +14,10 @@ models. For example, the DeepSeek R1 ModelCore loads its own weights and calls i
 MLA projections, normalization, RoPE and attention operations directly in its
 forward pass, so it can be optimized without affecting any other model.
 
+The [code rules](CODE_RULES.md) say what Modeling V2 code has to satisfy when it
+merges. They apply when a pull request is cleaned up for merging, not while the
+code is being written and its performance explored.
+
 ## Using it
 
 The `modeling_v2` LLM API option selects the implementation:
@@ -155,8 +159,9 @@ Put code at the narrowest scope that uses it:
 | Catalog | Operations used by more than one family | `catalog/<category>/` |
 
 If two ModelCores need the same code, move it to the family instead of importing
-it from a sibling ModelCore. Duplicating code between ModelCores is fine. Whether to
-merge it is the family owners' decision.
+it from a sibling ModelCore. Duplicating code between ModelCores is fine. At merge,
+identical kernel and op files follow the [code rules](CODE_RULES.md#kernel).
+Whether to merge other code is the family owners' decision.
 
 ## Modeling V1 code
 
@@ -166,10 +171,17 @@ it uses only runtime interfaces, for example:
 
 * `DecoderModel`, `DecoderModelForCausalLM`, `ModelConfig` and `Mapping`.
 * Attention and speculative metadata, and the KV cache managers.
+* Types, sampling and logits processing.
+* The multimodal base and utilities in `_torch/models/`: `MultimodalModelMixin`
+  and `modeling_multimodal_utils`.
+* Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs is
+  called through an operation.
 
 A ModelCore does not import, subclass or call Modeling V1 model code: the model
 classes in `_torch/models/`, the layers in `_torch/modules/`, MLA and the
-attention backends in `_torch/attention/`, and fused MoE in `_torch/moe/`.
+attention backends in `_torch/attention/`, and the fused MoE modules in
+`_torch/moe/fused_moe/`: `ConfigurableMoE`, `create_moe`, `MoEScheduler` and the
+`MoEImplBase` subclasses.
 This applies to every part of the ModelCore: each of its Targets, the shapes a
 fast path does not cover, and weight loading. The
 [DeepSeek R1 ModelCore](models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/) is an
@@ -486,8 +498,8 @@ A ModelCore that implements EPLB adds:
 
 ## Writing operations
 
-Wrap each kernel call in a thin, stateless operation class that makes its
-contract explicit. Put the operation in the narrowest
+Wrap each kernel call that `forward` runs in a thin, stateless operation class
+that makes its contract explicit. Put the operation in the narrowest
 [scope](#code-layout) that uses it: the ModelCore's `ops/`, the family's `ops/`,
 or `catalog/` when more than one family uses it. The
 [`OpWrapper` base class](catalog/_op.py) defines:
