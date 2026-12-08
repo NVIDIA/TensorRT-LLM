@@ -135,6 +135,16 @@ resolved `do_rescale`, and Qwen3-VL and Gemma 4 add whether the device
 normalized the pixels. Item digests read processor settings only through these
 two hooks and `mm_processor_kwargs`.
 
+`get_mm_framing_token_ids()` returns the token ID sequences that open and that
+close one item of each modality, as `{modality: (openings, closings)}`. The
+item search reads them only where two items touch in a request with more than
+one modality and it cannot tell the modalities' tokens apart, as for
+Nemotron-H. It cuts the two items there only when the tokens between them are
+exactly one closing of the first and one opening of the second. Nemotron-H
+declares `<img>` and `</img>` for images and videos and `<so_start>` and
+`<so_end>` for audio; a video whose audio the processor includes ends with
+`<so_end>`. The default declares none.
+
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available
 markers and output lengths cannot identify every item. An item is placeable
@@ -145,7 +155,10 @@ reads a modality's token only from `config.<modality>_token_id` or
 config does not name this way, so its processor declares the order and the
 lengths of its items instead. Items that share one token
 group are cut in item order by those lengths. One item owns every placeholder
-of the prompt and needs no length. A request is rejected with a `ValueError`
+of the prompt and needs no length. Two items of such a group that touch in a
+request with more than one modality are cut where the framing declaration
+above matches and are not placed otherwise.
+A request is rejected with a `ValueError`
 that names the processor and the items when its items cannot be placed: several
 items that share a token group without declared lengths, mixed modalities that
 share a token group without an item order, an order or lengths that disagree
