@@ -102,7 +102,7 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         real_empty = torch.empty
         alloc_observations: list[tuple[bool, bool]] = []
 
-        def checked_empty(*args, **kwargs):
+        def checked_empty(*args: object, **kwargs: object) -> torch.Tensor:
             alloc_observations.append((self.metadata.context_plan is None, previous() is None))
             return real_empty(*args, **kwargs)
 
