@@ -3521,6 +3521,44 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
                 effectiveMatch.blocks.resize(fullReusedEnd);
                 effectiveMatch.numTokens = fullReusedEnd.value() * mTokensPerBlock;
                 hasPartialMatch = false;
+                // Revalidate required non-stale attention pages and required SSM checkpoint at the shortened endpoint;
+                // fall back to full recomputation if truncation exposed a missing required page.
+                bool valid = true;
+                for (LifeCycleId checkLc{0}; checkLc < numLc && valid; ++checkLc)
+                {
+                    if (lifeCycles.isSsm(checkLc))
+                    {
+                        if (reusePolicy(allLc[checkLc]) == ReusePolicy::REQUIRED && fullReusedEnd > BlockOrdinal{0}
+                            && effectiveMatch.blocks.at(fullReusedEnd - 1)->storage.at(checkLc) == nullptr)
+                        {
+                            valid = false;
+                        }
+                        continue;
+                    }
+                    if (!requiresPrefixCoverage(allLc[checkLc])
+                        && reusePolicy(allLc[checkLc]) != ReusePolicy::SINK_REQUIRED_ONLY)
+                    {
+                        continue;
+                    }
+                    auto const sr = getStaleRange(allLc[checkLc], effectiveMatch.numTokens, mTokensPerBlock);
+                    for (BlockOrdinal ord{0}; ord < sr.beg && valid; ++ord)
+                    {
+                        valid = effectiveMatch.blocks.at(ord)->storage.at(checkLc) != nullptr;
+                    }
+                    if (reusePolicy(allLc[checkLc]) != ReusePolicy::SINK_REQUIRED_ONLY)
+                    {
+                        for (BlockOrdinal ord = sr.end; ord < fullReusedEnd && valid; ++ord)
+                        {
+                            valid = effectiveMatch.blocks.at(ord)->storage.at(checkLc) != nullptr;
+                        }
+                    }
+                }
+                if (!valid)
+                {
+                    effectiveMatch.blocks.clear();
+                    effectiveMatch.numTokens = 0;
+                    fullReusedEnd = BlockOrdinal{0};
+                }
                 break;
             }
         }

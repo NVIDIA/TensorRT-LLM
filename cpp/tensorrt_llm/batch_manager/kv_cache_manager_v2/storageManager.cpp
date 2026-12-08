@@ -2586,9 +2586,10 @@ bool StorageManager::transferAllowed(Page const& page, CacheLevel dstLevel, bool
     // level the page's life cycle is locked at. A page of a life cycle that is not read at the read-in-place
     // level is locked at level 0, so it may be put there only when a cell of the method leads back from there to
     // level 0 (a request's kReturn entry, or an algorithm's entry); the base default has no such cell.
+    CacheLevel const back = returnLevel(dstLevel, page.lifeCycle);
     bool const stuckThere = mHasVirtualLevels && dstLevel != kHotLevel && !canLockAt(dstLevel, page.lifeCycle)
-        && !mTransitions.algorithmMay(dstLevel, kHotLevel)
-        && mTransitions.at(dstLevel, kHotLevel).kind != TransitionKind::kReturn;
+        && !mTransitions.algorithmMay(dstLevel, back)
+        && mTransitions.at(dstLevel, back).kind != TransitionKind::kReturn;
     return page.isCommitted() && static_cast<CommittedPage const&>(page).numTokensInBlock == mTokensPerBlock
         && mTransitions.algorithmMay(page.cacheLevel, dstLevel) && holdsLayerGroup(dstLevel, page.lifeCycle)
         && !stuckThere && (!lockedByCaller || canLockAt(dstLevel, page.lifeCycle));
@@ -4736,7 +4737,7 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
         }
     }
 
-    TLLM_CHECK_DEBUG(isEvictionChainTail(level) || persistentPages == nullptr);
+    TLLM_CHECK_DEBUG(isEvictionChainTail(level) || mHasVirtualLevels || persistentPages == nullptr);
 
     // Domains are resized one at a time and a failure leaves the already resized ones at the new
     // capacity, so each (pool group, domain) pair is compared against its own current capacity:
