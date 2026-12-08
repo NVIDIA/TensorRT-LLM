@@ -537,11 +537,6 @@ public:
         uint64_t promotedPages{0}; //!< to a shallower device level (GPU low -> GPU high)
     };
 
-    [[nodiscard]] bool hasVirtualLevels() const noexcept
-    {
-        return mHasVirtualLevels;
-    }
-
     [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const noexcept
     {
         return DeviceLevelMoves{
