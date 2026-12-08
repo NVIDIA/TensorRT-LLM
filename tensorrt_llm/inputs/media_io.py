@@ -858,10 +858,13 @@ _VIDEO_TEMPFILE_DIR: Optional[str] = (  # nosec B108
 _VIDEO_SEEK_MIN_SKIP_FRAMES = 64
 # Require the estimated decode work to fit within this fraction of a sequential scan.
 _VIDEO_SEEK_MAX_DECODE_RATIO = 0.5
-# Only box headers and bounded index tables are read. An 8 MiB `ctts` table
-# with one entry per frame can describe over 9 hours at 30 fps.
+# Only box headers, bounded index tables and the leading NAL unit headers of
+# the sync samples a seek can start from are read. An 8 MiB `ctts` table with
+# one entry per frame can describe over 9 hours at 30 fps.
 _ISO_MAX_BOXES = 4096
 _ISO_MAX_TABLE_BYTES = 8 * 1024 * 1024
+# Parameter sets, SEI and delimiters precede the first slice of a sample.
+_ISO_MAX_LEADING_NAL_UNITS = 16
 
 
 def _iso_video_seek_anchors(
@@ -871,7 +874,10 @@ def _iso_video_seek_anchors(
 
     Map decode ordinals onto a contiguous presentation grid, then find the
     last sync frame at or before each target's initial seek estimate. Return
-    None if the index cannot describe that grid. The reader has its own cursor.
+    None if the index cannot describe that grid, if FFmpeg could decode
+    another track or seek to samples `stss` does not list, or if that sync
+    sample or the next one does not start with an H.264 or HEVC IDR picture.
+    The reader has its own cursor.
     """
     try:
         reader.seek(0, os.SEEK_END)
@@ -892,6 +898,16 @@ def _iso_video_seek_anchors(
             if end - start > _ISO_MAX_TABLE_BYTES:
                 raise ValueError("MP4 table too large")
             return read_at(start, end - start, end)
+
+        def read_entries(extent: Tuple[int, int], dtype: str, width: int = 1) -> np.ndarray:
+            # A version 0 full box: an entry count, then fixed-size entries.
+            payload = read_table(extent)
+            values = np.frombuffer(payload, dtype=dtype, offset=8).astype(np.int64)
+            if payload[:4] != bytes(4) or not 0 < len(values) == width * int.from_bytes(
+                payload[4:8], "big"
+            ):
+                raise ValueError("invalid MP4 table")
+            return values.reshape(-1, width) if width > 1 else values
 
         def boxes(start: int, end: int) -> list[tuple[bytes, int, int]]:
             nonlocal headers
@@ -931,12 +947,19 @@ def _iso_video_seek_anchors(
             handler = read_at(hdlr_start, 12, hdlr_end)
             if handler[:4] != b"\0\0\0\0":
                 return None
-            if handler[8:12] != b"vide":
-                continue
-            video_tables.append(boxes(*one(boxes(*one(media, b"minf")), b"stbl")))
+            if handler[8:12] == b"vide":
+                video_tables.append(boxes(*one(boxes(*one(media, b"minf")), b"stbl")))
+            # FFmpeg makes a track that is not audio a video stream when its
+            # sample entry names a video codec, and OpenCV decodes the first one.
+            elif handler[8:12] != b"soun" and not video_tables:
+                return None
         if len(video_tables) != 1:
             return None
         table = video_tables[0]
+        # FFmpeg also seeks to partial sync samples and to random access sample
+        # groups, which the IDR check below does not read.
+        if any(tag in (b"stps", b"sbgp") for tag, _, _ in table):
+            return None
         sync = one(table, b"stss")
 
         timing = read_table(one(table, b"stts"))
@@ -981,21 +1004,88 @@ def _iso_video_seek_anchors(
         # OpenCV's FFmpeg backend first tries a seek 16 frames before the
         # target. It can back off further, so the plan estimates decode work.
         latest = np.asarray(targets, dtype=np.int64) - 16
-        payload = read_table(sync)
-        if len(payload) < 8 or payload[:4] != b"\0\0\0\0":
-            return None
-        entries = int.from_bytes(payload[4:8], "big")
-        if not 0 < entries <= count or len(payload) != 8 + 4 * entries:
-            return None
-        samples = np.frombuffer(payload, dtype=">u4", offset=8).astype(np.int64) - 1
+        samples = read_entries(sync, ">u4") - 1
         if samples[0] < 0 or samples[-1] >= count or np.any(np.diff(samples) <= 0):
             return None
-        sync_frames = np.sort(
-            samples + run_shifts[np.searchsorted(run_ends, samples, side="right")]
-        )
+        sync_frames = samples + run_shifts[np.searchsorted(run_ends, samples, side="right")]
+        order = np.argsort(sync_frames, kind="stable")
+        sync_frames = sync_frames[order]
         position = np.searchsorted(sync_frames, latest, side="right") - 1
+
+        # A listed sync sample can be a recovery point or a mislabeled P-frame.
+        # Seeking to one returns stale pixels, or no frame at all, and OpenCV
+        # then backs off and decodes to the end of the file again. FFmpeg picks
+        # the start on the decode timeline, so the anchor and the next sync
+        # sample must each start an IDR picture.
+        checked = np.concatenate([position, position[position >= 0] + 1])
+        checked = samples[order[np.unique(checked[(checked >= 0) & (checked < len(order))])]]
+        stsd = one(table, b"stsd")
+        ((entry, entry_start, entry_end),) = boxes(stsd[0] + 8, stsd[1])
+        hevc = entry in (b"hev1", b"hvc1")
+        if read_at(stsd[0], 8, stsd[1]) != bytes(7) + b"\1" or not (
+            hevc or entry in (b"avc1", b"avc3")
+        ):
+            return None
+        # The visual sample entry's fixed fields take 78 bytes.
+        config = one(boxes(entry_start + 78, entry_end), b"hvcC" if hevc else b"avcC")
+        length_size = (read_at(config[0] + (21 if hevc else 4), 1, config[1])[0] & 3) + 1
+        stsz = one(table, b"stsz")
+        # After version and flags, `stsz` has a zero default size and one size per sample.
+        sizes = read_entries((stsz[0] + 4, stsz[1]), ">u4")
+        chunk_tables = [
+            (tag, (start, end)) for tag, start, end in table if tag in (b"stco", b"co64")
+        ]
+        if len(chunk_tables) != 1:
+            return None
+        chunk_tag, chunk_table = chunk_tables[0]
+        offsets = read_entries(chunk_table, ">u8" if chunk_tag == b"co64" else ">u4")
+        first_chunk, per_chunk, _ = read_entries(one(table, b"stsc"), ">u4", 3).T
+        run_chunks = np.diff(first_chunk, append=len(offsets) + 1)
+        run_samples = run_chunks * per_chunk
+        if (
+            length_size == 3
+            or len(sizes) != count
+            or sizes.sum() > source_end
+            or first_chunk[0] != 1
+            or np.any(run_chunks <= 0)
+            or np.any(per_chunk == 0)
+            or run_samples.sum() != count
+        ):
+            return None
+        run_first = np.cumsum(run_samples) - run_samples
+        run = np.searchsorted(run_first, checked, side="right") - 1
+        within = checked - run_first[run]
+        sample_starts = np.cumsum(sizes) - sizes
+        starts = (
+            offsets[first_chunk[run] - 1 + within // per_chunk[run]]
+            + sample_starts[checked]
+            - sample_starts[checked - within % per_chunk[run]]
+        )
+        for start, end in zip(starts.tolist(), (starts + sizes[checked]).tolist()):
+            if start < 0 or end > source_end:
+                return None
+            # Skip parameter sets, SEI and delimiters to the first slice.
+            for _ in range(_ISO_MAX_LEADING_NAL_UNITS):
+                unit = read_at(start, length_size + 2, end)
+                size = int.from_bytes(unit[:length_size], "big")
+                start += length_size + size
+                head = unit[length_size:]
+                if size < 2 or start > end:
+                    return None
+                if not (((head[0] >> 1) & 63) >= 32 if hevc else 6 <= (head[0] & 31) <= 18):
+                    break
+            else:
+                return None
+            # H.264 IDR (5) with nal_ref_idc set, or HEVC IDR (19, 20) in layer
+            # 0. HEVC CRA and BLA can drop leading pictures, so they do not count.
+            if hevc:
+                idr = (head[0] >> 1) in (19, 20) and (head[0] & 1) == (head[1] >> 3) == 0
+            else:
+                idr = (head[0] & 0x9F) == 5 and (head[0] & 0x60) != 0
+            if not idr:
+                return None
         return np.where(position >= 0, sync_frames[np.maximum(position, 0)], -1).tolist()
-    except (OSError, ValueError, OverflowError):
+    except (OSError, ValueError, IndexError, OverflowError):
         return None
 
 
@@ -1075,8 +1165,10 @@ def _load_video_by_cv2(
     tempfile required. Callers that have no stream-buffered backend
     available should spill to a tempfile themselves and pass a path.
 
-    Sparse, indexed MP4s can seek with FFmpeg. A failed position check
-    restarts decoding sequentially.
+    Sparse, indexed H.264 and HEVC MP4s can seek with FFmpeg when each seek
+    starts at an IDR picture. A seek does not see parameter sets that only
+    skipped samples carry. A failed position check restarts decoding
+    sequentially.
 
     `format` controls the return type:
       `"pt"`  - list[torch.Tensor], dtype=float32, shape=(C, H, W), range
