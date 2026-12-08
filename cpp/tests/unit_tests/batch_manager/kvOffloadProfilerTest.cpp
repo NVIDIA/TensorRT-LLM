@@ -114,7 +114,6 @@ void expectField(Observation const& value, std::string const& field)
     EXPECT_TRUE(hasField(value.metadata, field)) << value.metadata;
 }
 
-#if !defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
 TEST(KvOffloadProfilerMetadataTest, RequiresCompleteNumericValues)
 {
     std::string const metadata{R"({"kv.copy_count":20,"kv.bytes_per_copy":40960,"kv.payload_bytes":81920})"};
@@ -125,7 +124,6 @@ TEST(KvOffloadProfilerMetadataTest, RequiresCompleteNumericValues)
     EXPECT_TRUE(hasField(metadata, R"("kv.payload_bytes":81920)"));
     EXPECT_TRUE(hasField(R"({"kv.copy_count":2 })", R"("kv.copy_count":2)"));
 }
-#endif
 
 class StreamObservingColdPageCodec : public v2::IKvCacheColdPageCodec
 {
@@ -383,7 +381,6 @@ void expectV2RoundTrip(v2::CacheTier coldTier, bool inputs, bool selected, bool 
     manager->shutdown();
 }
 
-#if !defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
 //! Check V2 host offload and restore metadata with both callback-input modes and a real round trip.
 TEST_P(V2KvOffloadProfilerTest, ProductionEvictionAndOnboardingPreservePayload)
 {
@@ -410,37 +407,43 @@ TEST_P(V2OtherTierProfilerTest, ProductionMigrationDoesNotMislabelOtherTiersOrEm
 
 INSTANTIATE_TEST_SUITE_P(
     ColdTier, V2OtherTierProfilerTest, ::testing::Values(v2::CacheTier::GPU_MEM, v2::CacheTier::DISK));
-#endif
 
-#if defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
-class KvOffloadDisabledTest : public ::testing::Test
+//! Select the disabled region before the child process first consults the profiler.
+void runDisabledRoundTrip(void (*roundTrip)())
 {
-protected:
-    //! Require CUDA and initialize an explicit none selection before the transfer under test.
-    void SetUp() override
-    {
-        int count = 0;
-        if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
-        {
-            GTEST_SKIP() << "CUDA device required";
-        }
-        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
 #if defined(_WIN32)
-        ASSERT_EQ(_putenv_s("TLLM_PROFILE_CUSTOM_REGIONS", "none"), 0);
+    ASSERT_EQ(_putenv_s("TLLM_PROFILE_CUSTOM_REGIONS", "none"), 0);
 #else
-        ASSERT_EQ(setenv("TLLM_PROFILE_CUSTOM_REGIONS", "none", 1), 0);
+    ASSERT_EQ(setenv("TLLM_PROFILE_CUSTOM_REGIONS", "none", 1), 0);
 #endif
-        ASSERT_FALSE(tc::initializeProfilerRegions().has_value());
-        ASSERT_FALSE(tc::customRegionEnabled(tc::ProfilerRegion::kKv));
+    ASSERT_FALSE(tc::initializeProfilerRegions().has_value());
+    ASSERT_FALSE(tc::customRegionEnabled(tc::ProfilerRegion::kKv));
+    roundTrip();
+}
+
+void expectDisabledRoundTrip(void (*roundTrip)())
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+    {
+        GTEST_SKIP() << "CUDA device required";
     }
-};
+    // Re-exec so neither the CUDA context nor the cached profiler selection is inherited.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            runDisabledRoundTrip(roundTrip);
+            std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
 
 //! Verify disabling probes preserves the production V2 host round trip without emitting events.
-TEST_F(KvOffloadDisabledTest, V2ProductionRoundTripPreservesPayload)
+TEST(KvOffloadDisabledTest, V2ProductionRoundTripPreservesPayload)
 {
-    expectV2RoundTrip(v2::CacheTier::HOST_MEM, true, false);
+    expectDisabledRoundTrip([] { expectV2RoundTrip(v2::CacheTier::HOST_MEM, true, false); });
 }
-#endif
 
 class LegacyKvOffloadProfilerTest
     : public KvOffloadProfilerTest,
@@ -528,24 +531,19 @@ void expectLegacyRoundTrip(
     }
 }
 
-#if !defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
 //! Compare V1 payload bytes to the actual full or partial copy for each tested layout and dtype.
 TEST_P(LegacyKvOffloadProfilerTest, ReportsActualPoolPayloadAndPreservesRoundTrip)
 {
     auto const [layerFirst, scales, tokens, expectedBytes, dtype] = GetParam();
     expectLegacyRoundTrip(layerFirst, scales, tokens, expectedBytes, dtype, true);
 }
-#endif
 
-#if defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
 //! Verify disabling probes preserves a V1 partial-copy round trip without emitting events.
-TEST_F(KvOffloadDisabledTest, LegacyProductionRoundTripPreservesPayload)
+TEST(KvOffloadDisabledTest, LegacyProductionRoundTripPreservesPayload)
 {
-    expectLegacyRoundTrip(false, false, 3, 192, tensorrt_llm::DataType::kFLOAT, false);
+    expectDisabledRoundTrip([] { expectLegacyRoundTrip(false, false, 3, 192, tensorrt_llm::DataType::kFLOAT, false); });
 }
-#endif
 
-#if !defined(TRTLLM_KV_OFFLOAD_DISABLED_TEST)
 //! Verify an intra-device V1 reuse copy does not emit host offload or restore events.
 TEST_F(KvOffloadProfilerTest, LegacyDeviceReuseIsNotOffload)
 {
@@ -572,5 +570,4 @@ INSTANTIATE_TEST_SUITE_P(PayloadPaths, LegacyKvOffloadProfilerTest,
         std::tuple{true, false, 3, 512, tensorrt_llm::DataType::kFLOAT},
         std::tuple{false, false, 3, 64, tensorrt_llm::DataType::kINT4},
         std::tuple{false, false, 3, 64, tensorrt_llm::DataType::kFP4}));
-#endif
 } // namespace
