@@ -940,6 +940,7 @@ def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkey
     pixels = pixels.to(tower.dtype)
     grid_thw = torch.tensor(grid, dtype=torch.int64)
     outs = [tower(pixels, grid_thw), tower(pixels, grid_thw)]
+    # MV2-EXCEPTION(unit-test): one build per grid and stream is the feature under test.
     info = kept_tables.cache_info()
     assert (info.hits, info.misses, info.currsize) == (1, 1, 1)
     side = torch.cuda.Stream()
