@@ -83,9 +83,10 @@ l0_h100:
   - unittest/_torch/moe/test_kimi_k3_moe_gate.py
   - unittest/_torch/moe/test_kimi_k3_situ_and_mul.py
   - unittest/_torch/multimodal -k "not nemotron_nano_v2_vl_fp8"
-  # Beam search stays on Hopper and Qwen3.5 watermarking needs SM90+ GDN kernels
-  # and >24 GB memory for the 35B MoE model. HW-agnostic sampler unit tests run
-  # on A10 (l0_a10) and CPU (l0_cpu).
+  # Beam search stays on Hopper here (moved to A10 in #23201) and
+  # test_watermark_qwen35.py loads Qwen3.5-35B-A3B (~70 GB in BF16), which does
+  # not fit on a 24 GB A10. HW-agnostic sampler unit tests run on A10 (l0_a10)
+  # and CPU (l0_cpu).
   - unittest/_torch/sampler/test_beam_search.py
   - unittest/_torch/sampler/test_watermark_qwen35.py
   - unittest/_torch/speculative/test_eagle3.py
