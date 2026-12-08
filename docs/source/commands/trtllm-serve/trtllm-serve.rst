@@ -350,7 +350,7 @@ the video's grid and timing.
    and ``video_embeds`` alike, and counts every embeddings part the request
    carries, resent conversation history included. Both take float16, bfloat16 or float32
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
-   Inf or values outside +-65504 (float16's range) are rejected.
+   Inf or values outside +-1024 are rejected.
 
 **Audio**
 

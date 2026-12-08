@@ -100,9 +100,11 @@ VALID_MESSAGE_CONTENT_MM_PART_TYPES = frozenset([
 
 MM_EMBEDS_MAX_BYTES_ENV = "TRTLLM_MM_EMBEDS_MAX_BYTES"
 DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
-# float16's largest finite value. Larger values, NaN and Inf would reach the
-# logits as NaN, which fails the sampler's device-side assert.
-_MM_EMBEDS_MAX_ABS = 65504.0
+# Room for real projector outputs, deepstack levels included, while a client
+# row stays far inside float16's range through the residual and deepstack
+# additions it feeds; an overflow there reaches the logits as NaN, which fails
+# the sampler's device-side assert.
+_MM_EMBEDS_MAX_ABS = 1024.0
 
 # Metadata a client may send next to "data", per embeddings part type.
 _EMBEDS_METADATA_KEYS = {

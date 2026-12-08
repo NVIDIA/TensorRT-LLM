@@ -1294,9 +1294,9 @@ class TestEmbedsParts:
     @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
     @pytest.mark.parametrize(
         ("dtype", "value"),
-        # 3.4e38 is finite in float32; bfloat16 rounds 65504 to 65536 (65280 is below).
-        [(torch.float32, v) for v in (float("nan"), float("inf"), 3.4e38, 65536.0, -65536.0)]
-        + [(torch.bfloat16, 65536.0), (torch.bfloat16, -65536.0)],
+        # 1032 is the next bfloat16 value above 1024.
+        [(torch.float32, v) for v in (float("nan"), float("inf"), 3.4e38, 1025.0, -1025.0)]
+        + [(torch.bfloat16, 1032.0), (torch.bfloat16, -1032.0)],
     )
     async def test_non_finite_or_out_of_range_values_are_rejected(
         self, mm_tracker, part_type, dtype, value
@@ -1313,11 +1313,9 @@ class TestEmbedsParts:
     @pytest.mark.parametrize("sign", [1.0, -1.0])
     @pytest.mark.parametrize(
         ("dtype", "value"),
-        [(torch.float32, 65504.0), (torch.float16, 65504.0), (torch.bfloat16, 65280.0)],
+        [(dtype, 1024.0) for dtype in (torch.float32, torch.float16, torch.bfloat16)],
     )
-    async def test_values_at_the_float16_bound_load(
-        self, mm_tracker, part_type, sign, dtype, value
-    ):
+    async def test_values_at_the_bound_load(self, mm_tracker, part_type, sign, dtype, value):
         embedding = torch.zeros(4, 8, dtype=dtype)
         embedding[1, 2] = sign * value
         part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
