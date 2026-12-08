@@ -319,6 +319,21 @@ def test_context_result_preserves_multimodal_spans() -> None:
         assert restored is not None and restored.multimodal_input is not None
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
+
+    # A built-in list of ints skips the checked copy, which would cost
+    # milliseconds on a long prompt.
+    with patch.object(BaseLLM, "_normalize_token_ids") as checked_copy:
+        _, _, restored, _ = llm._preprocess(ids, sampling_params, handoff)
+    assert restored is not None and not checked_copy.called
+
+    class Agreeable(list):
+
+        def __ne__(self, other):
+            return False
+
+    # A list subclass is compared by its token ids, not by its own rules.
+    with pytest.raises(ValueError, match="processed prompt"):
+        llm._preprocess(Agreeable([9] * len(ids)), sampling_params, handoff)
     # A context identity without runs is bound too; the KV key reads each
     # item as one span.
     span_ids = [7, 20, 20, 7, 24]
