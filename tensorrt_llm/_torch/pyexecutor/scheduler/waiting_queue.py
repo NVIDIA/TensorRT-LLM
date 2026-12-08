@@ -176,6 +176,14 @@ class WaitingQueue(ABC):
     def mark_admitted(self, requests: Iterable[RequestQueueItem]) -> None:
         """Called with the popped requests that were admitted, not put back."""
 
+    def seconds_until_reorder(self) -> Optional[float]:
+        """Seconds until the pop order can next change by the clock alone, or None.
+
+        Counted on the clock of the queue's last ``set_now``. A queue whose order
+        changes only with its entries never reorders by the clock (the default).
+        """
+        return None
+
     @abstractmethod
     def remove_by_ids(self, request_ids: set[int]) -> None:
         """Remove requests with the given IDs."""
@@ -493,6 +501,23 @@ class AgingPriorityWaitingQueue(WaitingQueue):
             if self._waiting((arrival, seq)):
                 self._aged.add(seq)
                 heapq.heappush(self._aged_heap, (arrival, seq))
+
+    def seconds_until_reorder(self) -> Optional[float]:
+        """Until the oldest waiting request that has not aged reaches ``max_wait_s``.
+
+        That request then goes ahead of every request that has not aged. None
+        before the first ``set_now``, or when no waiting request has an arrival
+        stamp.
+        """
+        if self._now is None:
+            return None
+        oldest = min(
+            (arrival for arrival, seq in self._arrival_heap if self._waiting((arrival, seq))),
+            default=None,
+        )
+        if oldest is None:
+            return None
+        return max(0.0, oldest + self.max_wait_s - self._now)
 
     @staticmethod
     def _arrival_of(item: RequestQueueItem) -> Optional[float]:

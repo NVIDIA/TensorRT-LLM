@@ -455,6 +455,97 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
             sender.close()
 
 
+def _clock_paced_executor():
+    """A single-rank executor's state that paces on progress, for its clock events
+    (py_executor._wake_on_clock_due)."""
+    return SimpleNamespace(_paces_on_transfer_progress=True)
+
+
+@pytest.mark.parametrize("source", ["reorder", "resume"])
+def test_a_clock_event_ends_the_single_rank_pace(doorbell, monkeypatch, source):
+    """Timed generation admission and the wait cap reorder the waiting queue as time passes, and GEN
+    slot preemption resumes a paused request when its pause runs out; nothing rings then. The pass
+    takes the next such event as a deadline of the pace's wait, so a single rank parks until it,
+    not for the wait's whole bound. Fail-before: these features kept the fixed sleep, and nothing
+    ended a park at their events."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    executor = _clock_paced_executor()
+    if source == "reorder":
+        queue = SimpleNamespace(seconds_until_reorder=lambda: 0.05)
+        py_executor._wake_on_clock_due(executor, queue.seconds_until_reorder())
+    else:
+        preemption = SimpleNamespace(seconds_until_resume=lambda: 0.05)
+        py_executor._wake_on_clock_due(executor, preemption.seconds_until_resume())
+    c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
+    start = time.monotonic()
+    c.pace_idle()
+    elapsed = time.monotonic() - start
+    assert 0.04 <= elapsed < 1.0, f"the pace ended after {elapsed:.3f} s, not at the clock event"
+
+
+def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypatch):
+    """A deadline registered for an instant no later than the next event, and not yet passed,
+    stands: an unchanged event registers nothing more each pass, an earlier one registers at once,
+    and the pass that the standing deadline ends registers the next. No event, no deadline."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    registered = []
+    monkeypatch.setattr(
+        py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=registered.append)
+    )
+    executor = _clock_paced_executor()
+    wake = py_executor._wake_on_clock_due
+    start = time.monotonic()
+    wake(executor, None)
+    assert registered == []
+    wake(executor, 5.0)
+    wake(executor, 5.0)
+    wake(executor, 9.0)
+    assert len(registered) == 1
+    assert registered[0] - start == pytest.approx(5.0 + py_executor._CLOCK_WAKE_MARGIN_S, abs=0.5)
+    wake(executor, 2.0)  # earlier: at once
+    assert len(registered) == 2 and registered[1] < registered[0]
+    executor._clock_wake = time.monotonic() - 1.0  # the standing deadline passed
+    wake(executor, 9.0)
+    assert len(registered) == 3 and registered[2] > registered[0]
+
+
+def test_the_fetch_and_the_preemption_step_register_their_clock_events():
+    """Each pass's fetch registers the waiting queue's next reordering once the new requests are in,
+    and the GEN preemption step its next forced resume, wherever the pacing may wait."""
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[4] / "tensorrt_llm/_torch/pyexecutor/py_executor.py"
+    tree = ast.parse(source.read_text())
+    (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PyExecutor"]
+    wanted = {
+        "_wake_on_clock_due(self, waiting_queue.seconds_until_reorder())": (
+            "waiting_queue.add_requests(new_requests)"
+        ),
+        "_wake_on_clock_due(self, preemption.seconds_until_resume())": (
+            "self.scheduler.set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)"
+        ),
+    }
+    found = {}
+    for node in ast.walk(cls):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for before, statement in zip(body, body[1:]):
+            if (
+                isinstance(statement, ast.If)
+                and ast.unparse(statement.test) == "_pacing_waits_on_clock(self)"
+                and len(statement.body) == 1
+            ):
+                found[ast.unparse(statement.body[0])] = ast.unparse(before)
+    assert found == wanted
+
+
 def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell, monkeypatch):
     """Rank 0 swaps to the multi-process governor queue after construction
     (set_resource_governor_queue). The next drain moves the wake: the old in-process queue's puts

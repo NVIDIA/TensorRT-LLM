@@ -260,6 +260,18 @@ class GenPreemption:
         t = r.paused_t + self.max_pause_s
         return t if r.laxity_resume_t is None else min(t, r.laxity_resume_t)
 
+    def seconds_until_resume(self) -> Optional[float]:
+        """Until the first paused request is due to resume without a free slot, or None.
+
+        Counted on the clock of the last ``step``. ``step`` resumes a request
+        whose pause has run out even when no slot is free, so a loop that waits
+        for other events wakes for it.
+        """
+        if not self._paused or self._now is None:
+            return None
+        due = min(self._resume_at(self._reqs[rid]) for rid in self._paused)
+        return max(0.0, due - self._now)
+
     def _resume(self, free_slots: int) -> int:
         """Resume into the free slots, earliest due first (sacrificed requests
         last), and every request that is due regardless; returns the number

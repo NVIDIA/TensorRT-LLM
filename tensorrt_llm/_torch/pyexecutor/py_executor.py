@@ -357,6 +357,39 @@ def _dspark_exact_secondary_padding_ready(
 # forever.
 _CONTROL_DRAIN_TRANSFER_TIMEOUT_S = 30.0
 
+# How long after a clock event (_wake_on_clock_due) the idle pacing's wait ends:
+# the fixed pacing's sleep, so the pass after the wake already sees the event.
+_CLOCK_WAKE_MARGIN_S = 0.001
+
+
+def _pacing_waits_on_clock(executor) -> bool:
+    """Whether an idle pacing of ``executor`` may wait for transfer progress, alone or as a group."""
+    return (getattr(executor, "_paces_on_transfer_progress", False)
+            or getattr(executor, "_pace_group_eligible", False))
+
+
+def _wake_on_clock_due(executor, delay: Optional[float]) -> None:
+    """End ``executor``'s idle pacing waits ``delay`` seconds from now; None: no clock event.
+
+    Timed generation admission and the wait cap reorder the waiting queue as
+    time passes (``seconds_until_reorder``), and GEN slot preemption resumes a
+    paused request when its pause runs out (``seconds_until_resume``). Nothing
+    rings then, so the next such event is a deadline for the pacing's wait
+    (``TRANSFER_PROGRESS.wake_by``), as the control drain's is, and the pass
+    after the wake acts on it. A deadline registered earlier for an instant no
+    later than this one, and not yet passed, stands; the pass it ends
+    registers the next. The doorbell takes no deadline until it starts.
+    """
+    if delay is None:
+        return
+    now = time.monotonic()
+    due = now + delay + _CLOCK_WAKE_MARGIN_S
+    registered = getattr(executor, "_clock_wake", None)
+    if registered is not None and now < registered <= due:
+        return
+    TRANSFER_PROGRESS.wake_by(due)
+    executor._clock_wake = due
+
 
 class _ADPForwardIntent(IntEnum):
     # MAX reduction gives context precedence when ADP ranks have mixed work.
@@ -1015,6 +1048,9 @@ class PyExecutor:
     # (_wake_on_resource_governor_queue).
     _resource_governor_woken: object = None
     _resource_governor_watched_fd: Optional[int] = None
+    # When the idle pacing's wait last registered for a clock event ends
+    # (_wake_on_clock_due).
+    _clock_wake: Optional[float] = None
     # Whether the ADP rank-state allgather carries rank 0's pending-request
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
@@ -1902,14 +1938,14 @@ class PyExecutor:
         # The idle pacing waits for transfer progress instead of sleeping 1 ms
         # where every change it waits for rings TRANSFER_PROGRESS or has a
         # deadline (paces_on_transfer_progress). Timed generation admission and
-        # the waiting queue's wait cap act on the clock alone, so they keep the
-        # sleep. The resource governor's requests end the wait too
+        # the waiting queue's wait cap reorder the waiting queue as time passes,
+        # and GEN slot preemption resumes paused requests on the clock: each
+        # pass takes the next such event as a deadline (_wake_on_clock_due). The
+        # resource governor's requests end the wait too
         # (_wake_on_resource_governor_queue).
-        announced = (not self._gen_admission.enabled
-                     and not self._waiting_queue_needs_clock)
         self._paces_on_transfer_progress = (paces_on_transfer_progress(
             self.kv_cache_transceiver, self.dist, self.kv_connector_manager
-            is not None) and announced and TRANSFER_PROGRESS.start())
+            is not None) and TRANSFER_PROGRESS.start())
         # On more ranks, the group pace does the same once MPI idle
         # notification is active (pace_group.group_pace starts the doorbell).
         # A rank that opts out of idle notification never paces as a group,
@@ -1919,7 +1955,7 @@ class PyExecutor:
             self.dist,
             self.kv_connector_manager is not None,
             group=True,
-            attention_dp=self.enable_attention_dp) and announced
+            attention_dp=self.enable_attention_dp)
                                      and not idle_notification_opted_out())
 
         # request fetcher initialization
@@ -11249,6 +11285,8 @@ class PyExecutor:
         new_requests = self._handle_special_queue_items(new_requests)
 
         waiting_queue.add_requests(new_requests)
+        if _pacing_waits_on_clock(self):
+            _wake_on_clock_due(self, waiting_queue.seconds_until_reorder())
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
             pending_stats_work = (self._stats_has_pending_work
@@ -12016,6 +12054,8 @@ class PyExecutor:
                 total_num_active_requests, waiting_queue)
             self.scheduler.set_gen_paused_ids(preemption.paused_ids,
                                               preemption.resumed_ids)
+            if _pacing_waits_on_clock(self):
+                _wake_on_clock_due(self, preemption.seconds_until_resume())
             if self.dist.rank == 0:
                 preemption.maybe_log()
 

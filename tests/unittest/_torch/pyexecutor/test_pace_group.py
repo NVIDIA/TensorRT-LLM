@@ -1563,7 +1563,6 @@ def _request_queue_statements():
         )
     ]
     wanted = (
-        "announced",
         "self._paces_on_transfer_progress",
         "self._pace_group_eligible",
         "self.executor_request_queue",
@@ -1625,6 +1624,54 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
     assert ringing is owner._pace_group_eligible
     owner.executor_request_queue.request_queue.put(object())
     assert rings == [] and not doorbell.started
+
+
+@pytest.mark.parametrize(
+    "gen_admission, wait_cap",
+    [(True, False), (False, True), (True, True)],
+    ids=["timed_admission", "wait_cap", "both"],
+)
+def test_one_rank_paces_on_progress_with_timed_admission_and_the_wait_cap(
+    monkeypatch, gen_admission, wait_cap
+):
+    """Timed generation admission and the waiting queue's wait cap reorder the queue as time
+    passes, which rings nothing. Each pass registers the next reordering as a deadline of the
+    pace's wait, so these features no longer keep the 1 ms sleep: the executor's exact statements
+    pace a single rank on transfer progress whatever its waiting queue. Fail-before: the statements
+    gated the pace on these features (`announced`), so the rank kept the sleep."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        paces_on_transfer_progress,
+    )
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
+
+    doorbell = TransferProgress()
+    owner = SimpleNamespace(
+        dist=SimpleNamespace(rank=0, world_size=1),
+        kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
+        kv_connector_manager=None,
+        enable_attention_dp=False,
+        _gen_admission=SimpleNamespace(enabled=gen_admission, needs_clock=gen_admission),
+        _waiting_queue_needs_clock=wait_cap,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    namespace = dict(
+        self=owner,
+        max_batch_size=8,
+        resource_governor_queue=None,
+        paces_on_transfer_progress=paces_on_transfer_progress,
+        idle_notification_opted_out=idle_notification_opted_out,
+        TRANSFER_PROGRESS=doorbell,
+        # The pace is the subject: the request queue's own construction is not.
+        ExecutorRequestQueue=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    try:
+        exec(compile(_request_queue_statements(), "PyExecutor", "exec"), namespace)
+        assert owner._paces_on_transfer_progress is TransferProgress.supported()
+        assert owner._pace_group_eligible is False  # the group pace needs more ranks
+    finally:
+        if doorbell.started:
+            doorbell.stop(5)
 
 
 @pytest.mark.parametrize("formed", [True, False], ids=["group_up", "group_inactive"])
