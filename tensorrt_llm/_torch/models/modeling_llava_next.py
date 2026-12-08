@@ -255,11 +255,11 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         else:
             raise ValueError(
                 f"Invalid multimodal features type: {type(mm_features)}")
-        for item in items:
+        for index, item in enumerate(items):
             if item.shape[-1] != model_hidden_size:
                 raise ValueError(
-                    f"Multimodal embedding width {item.shape[-1]} must match "
-                    f"model hidden size {model_hidden_size}")
+                    f"Multimodal embedding {index} width {item.shape[-1]} must "
+                    f"match model hidden size {model_hidden_size}")
         if isinstance(mm_features, list):
             mm_features = torch.cat(mm_features, dim=0)
         mm_total_length = sum(mm_lengths_per_split)
@@ -401,9 +401,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             - token_ids: List of processed token IDs with image placeholders
             - extra_processed_inputs: Optional dictionary containing multimodal embeddings
         """
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
-
         if 'image' not in multimodal_embedding:
             raise ValueError(
                 "Only image modality is supported for external multimodal embedding"

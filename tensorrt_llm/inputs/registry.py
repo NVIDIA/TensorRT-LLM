@@ -75,25 +75,38 @@ _HASHING_PROBE_LOCK = threading.Lock()
 # peaked at 38. This allows over 26x that value while leaving headroom for
 # FP16 residual additions (max 65504) and FP32 RMSNorm squares.
 _MAX_EMBEDDING_MAGNITUDE = 1024
+# A processor may concatenate items before casting them to the model dtype,
+# and float8 does not promote with other dtypes.
+_ATTACHED_EMBEDDING_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _validate_embedding_items(items: Any) -> Any:
+def _validate_embedding_items(
+    modality: str, items: object
+) -> Union[torch.Tensor, List[Union[torch.Tensor, Dict[str, Any]]]]:
     """Validate each tensor while preserving metadata and packed inputs."""
+    name = f"multi_modal_embeddings[{modality!r}]"
     # A string, such as an undecoded payload, would be split per character.
     is_text = isinstance(items, (str, bytes, bytearray))
     if is_text or not isinstance(items, Iterable):
         raise ValueError(
-            "Expected a multimodal embedding tensor or a sequence of items")
+            f"{name} must be an embedding tensor or a sequence of items")
     tensors, metadata = split_multimodal_embedding_items(items)
     validated = []
-    for tensor, extra in zip(tensors, metadata):
-        if (not isinstance(tensor, torch.Tensor)
-                or tensor.layout != torch.strided or tensor.is_nested
-                or tensor.is_meta):
-            raise ValueError("Multimodal embedding must be a dense tensor")
-        if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError("Multimodal embedding must have dtype float16, "
-                             "bfloat16 or float32")
+    for index, (tensor, extra) in enumerate(zip(tensors, metadata)):
+        item = f"{name} item {index}"
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(
+                f"{item} must be a dense tensor, got {type(tensor).__name__}")
+        if tensor.layout != torch.strided or tensor.is_nested:
+            got = ("a nested tensor"
+                   if tensor.is_nested else f"layout {tensor.layout}")
+            raise ValueError(f"{item} must be a dense tensor, got {got}")
+        if tensor.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"{item} must be on cpu or cuda, got {tensor.device.type}")
+        if tensor.dtype not in _ATTACHED_EMBEDDING_DTYPES:
+            raise ValueError(f"{item} must have dtype float16, bfloat16 or "
+                             f"float32, got {tensor.dtype}")
         tensor = tensor.detach()
         # A value within the bound stays within it when the model later
         # casts it to FP16, BF16 or FP32.
@@ -101,9 +114,10 @@ def _validate_embedding_items(items: Any) -> Any:
             minimum, maximum = torch.aminmax(tensor)
             if not ((minimum >= -_MAX_EMBEDDING_MAGNITUDE)
                     & (maximum <= _MAX_EMBEDDING_MAGNITUDE)):
-                raise ValueError("Multimodal embedding values must be finite "
-                                 "and have magnitude at most "
-                                 f"{_MAX_EMBEDDING_MAGNITUDE}")
+                raise ValueError(
+                    f"{item} values must be finite and have magnitude at most "
+                    f"{_MAX_EMBEDDING_MAGNITUDE}, got minimum "
+                    f"{minimum.item()} and maximum {maximum.item()}")
         # A request retaining a slice needs only the slice's storage.
         tensor = own_storage(tensor)
         validated.append({
@@ -419,7 +433,7 @@ class BaseMultimodalInputProcessor(ABC):
         if not isinstance(multimodal_embedding, dict):
             raise ValueError("multimodal_embedding must be a dictionary")
         multimodal_embedding = {
-            modality: _validate_embedding_items(items)
+            modality: _validate_embedding_items(modality, items)
             for modality, items in multimodal_embedding.items()
         }
         if (inputs.get("prompt_token_ids") is not None
@@ -540,7 +554,10 @@ class BaseMultimodalInputProcessor(ABC):
         rather than the wrapper `attach_multimodal_embeddings` itself. The
         returned `multimodal_data` holds `multimodal_embedding` and a
         `MultimodalItemMetadata` record whose `output_embedding_lengths` give
-        each item's embedding rows in prompt order.
+        each item's embedding rows in prompt order. The wrapper has already
+        validated each modality's items: each tensor is dense, on CPU or CUDA,
+        FP16, BF16 or FP32 with bounded finite values, detached, and holds
+        only its own storage.
         Default raises NotImplementedError.
         """
         raise NotImplementedError(

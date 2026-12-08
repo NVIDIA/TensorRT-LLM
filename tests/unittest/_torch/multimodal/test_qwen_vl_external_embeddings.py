@@ -270,7 +270,7 @@ _INVALID_QWEN3 = [
         "<|image_pad|>",
         "self-overlapping view",
     ),
-    ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "dense tensor"),
+    ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "cpu or cuda"),
     (
         {
             "image": [
