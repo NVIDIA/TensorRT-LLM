@@ -196,9 +196,22 @@ speculative_config:
   decoding_type: DFlash
   max_draft_len: 7
   speculative_model: nvidia/Muse-Spark-Open-816B-A42B-DFlash2
+  attention_backend: TRTLLM
 ```
 
-The drafter keeps a context buffer, sized for `max_seq_len`, for every request slot of the executor, and the executor keeps twice `max_batch_size` plus one request slots. At `max_seq_len: 49152` each slot takes about 0.23 GiB per GPU, so every unit of `max_batch_size` adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At the recommended `max_batch_size: 256` the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300, so lower `max_batch_size` (or `max_seq_len`) when you add the drafter, and set `cuda_graph_config.max_batch_size` to the same value. On B200 the buffer fits up to `max_batch_size: 48` at `max_seq_len: 49152`, which leaves about 6 GiB per GPU for the KV cache; `max_batch_size: 32` leaves about 12 GiB. To keep `max_batch_size: 64`, halve `max_seq_len` to 24576, which also leaves about 12 GiB. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0.
+With `attention_backend: TRTLLM`, the drafter keeps the context it attends to in the shared KV-cache pool, so the recommended `max_batch_size: 256` stays. On GB300 the KV cache shrinks from about 108 GiB to about 98 GiB per GPU.
+
+The default backend, `VANILLA`, instead keeps a context buffer, sized for `max_seq_len`, for every request slot of the executor, and the executor keeps twice `max_batch_size` plus one request slots. At `max_seq_len: 49152` each slot takes about 0.23 GiB per GPU, so every unit of `max_batch_size` adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At `max_batch_size: 256` the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300. With `VANILLA`, lower `max_batch_size` (or `max_seq_len`) and set `cuda_graph_config.max_batch_size` to the same value. On B200 the `VANILLA` buffer fits up to `max_batch_size: 48` at `max_seq_len: 49152`, which leaves about 6 GiB per GPU for the KV cache; `max_batch_size: 32` leaves about 12 GiB. To keep `max_batch_size: 64`, halve `max_seq_len` to 24576, which also leaves about 12 GiB.
+
+The drafter pays off up to moderate concurrency. With the benchmark in [Benchmarking Performance](#benchmarking-performance) on GB300, the recommended configuration measured as follows, without and with the overlay above (with the overlay, `guided_decoding_backend` removed as described below):
+
+| Concurrency | Output throughput (tokens/s), without / with DFlash2 | TTFT p50 (s) | TPOT p50 (ms) |
+|---|---|---|---|
+| 1 | 120 / 223 | 0.23 / 0.25 | 8.2 / 4.1 |
+| 32 | 1,267 / 1,615 | 0.89 / 0.73 | 23.6 / 15.2 |
+| 256 | 2,973 / 2,774 | 0.92 / 19.5 | 83.9 / 57.0 |
+
+At 256 concurrent requests the server is at capacity: requests wait about 19 s for their first token, and throughput drops slightly. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0, and 3.3 on SPEED-Bench coding prompts at temperature 1.0.
 
 DFlash requires the `TRTLLM` attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.
 
