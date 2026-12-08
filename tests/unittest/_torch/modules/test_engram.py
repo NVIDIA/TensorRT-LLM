@@ -1304,23 +1304,27 @@ def test_sm103_engram_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled receive test requires CUDA")
+@pytest.mark.parametrize("max_num_streams", [1, 2])
 @torch.no_grad()
-def test_sm103_engram_adp_receive_wait_survives_compile_dce() -> None:
-    """Verify engram_adp_receive_wait is marked effectful so Backend.optimize()'s
-    graph.eliminate_dead_code() keeps it in compiled SM103 EngramAdpExchange.receive graphs."""
+def test_sm103_engram_adp_receive_wait_survives_compile_dce(max_num_streams: int) -> None:
+    """Verify engram_adp_receive_wait produces a data-dependent rows view so Backend.optimize()
+    preserves it through DCE and MultiStreamDAG (max_num_streams=2) orders downstream WKV reads
+    strictly after the wait."""
     if not engram_functional.engram_sm103_supported():
         pytest.skip("SM103 Engram kernels require SM103")
 
     from tensorrt_llm._torch.compilation.backend import Backend
+    from tensorrt_llm._torch.compilation.multi_stream.auto_multi_stream import MultiStreamDAG
     from tensorrt_llm._torch.modules.engram.adp_exchange import EngramAdpExchange, ExchangeRound
 
     device = torch.device("cuda")
     heads, dim, cap, local_count = 4, 128, 8, 3
-    row_bytes = heads * dim * 2
+    hidden_k = heads * dim
+    row_bytes = hidden_k * 2
     flags_byte_base = ((cap * row_bytes + 255) // 256) * 256
     buf = torch.zeros(flags_byte_base + 256, dtype=torch.uint8, device=device)
-    payload = torch.randn((local_count, heads * dim), dtype=torch.bfloat16, device=device)
-    local_raw = buf[: cap * row_bytes].view(torch.bfloat16).view(cap, heads * dim)
+    payload = torch.randn((local_count, hidden_k), dtype=torch.bfloat16, device=device)
+    local_raw = buf[: cap * row_bytes].view(torch.bfloat16).view(cap, hidden_k)
     local_raw[:local_count].copy_(payload)
 
     # state[0] = 2 -> adpReceiveWaitKernel waits for epoch = state[0] - 1 = 1 at flags_byte_base.
@@ -1330,7 +1334,7 @@ def test_sm103_engram_adp_receive_wait_survives_compile_dce() -> None:
 
     ex = EngramAdpExchange.__new__(EngramAdpExchange)
     ex._use_sm103_cuda = True
-    ex._local_raw_bf16 = [local_raw]
+    ex._local_raw_ptrs = [int(buf.data_ptr())]
     ex._fast_row_flags_byte_base = flags_byte_base
     ex._state = state
     ex._peers = peers
@@ -1346,31 +1350,74 @@ def test_sm103_engram_adp_receive_wait_survives_compile_dce() -> None:
         max_count=local_count,
     )
 
-    backend = Backend(enable_inductor=False)
-    captured_ops: list[object] = []
+    backend = Backend(enable_inductor=False, max_num_streams=max_num_streams)
+    captured_gms: list[torch.fx.GraphModule] = []
+    pre_ms_dags: list[MultiStreamDAG] = []
     orig_optimize = backend.optimize
 
     def _capture_optimize(gm, example_inputs):
+        # Capture the pre-multi-stream DAG right before scheduling to assert the direct edge.
+        if max_num_streams > 1:
+            import copy
+
+            pre_gm = copy.deepcopy(gm)
+            pre_gm.graph.eliminate_dead_code()
+            pre_ms_dags.append(MultiStreamDAG(pre_gm))
         out_gm = orig_optimize(gm, example_inputs)
-        for node in out_gm.graph.nodes:
-            if node.op != "call_function":
-                continue
-            if node.target is torch.ops.higher_order.with_effects and len(node.args) >= 2:
-                captured_ops.append(node.args[1])
-            else:
-                captured_ops.append(node.target)
+        captured_gms.append(out_gm)
         return out_gm
 
     backend.optimize = _capture_optimize  # type: ignore[method-assign]
 
-    @torch.compile(backend=backend, fullgraph=True)
-    def _compiled_receive(scale: torch.Tensor) -> torch.Tensor:
-        return ex.receive(round_, 0, zero_copy=True) * scale
+    w_kv = torch.randn((hidden_k, hidden_k), dtype=torch.bfloat16, device=device)
+    other_x = torch.randn((local_count, hidden_k), dtype=torch.bfloat16, device=device)
+    other_w = torch.randn((hidden_k, hidden_k), dtype=torch.bfloat16, device=device)
 
-    scale = torch.ones((1,), dtype=torch.bfloat16, device=device)
-    out = _compiled_receive(scale)
+    @torch.compile(backend=backend, fullgraph=True)
+    def _compiled_receive_wkv(
+        w_proj: torch.Tensor, aux_x: torch.Tensor, aux_w: torch.Tensor
+    ) -> torch.Tensor:
+        # Parallel independent GEMM encourages MultiStreamDAG to use stream 1 alongside WKV.
+        aux = torch.mm(aux_x, aux_w)
+        rows = ex.receive(round_, 0, zero_copy=True)
+        wkv = torch.mm(rows, w_proj)
+        return wkv + aux
+
+    out = _compiled_receive_wkv(w_kv, other_x, other_w)
     torch.cuda.synchronize()
-    assert torch.ops.trtllm.engram_adp_receive_wait.default in captured_ops, (
-        f"engram_adp_receive_wait was eliminated by Backend.optimize() DCE: {captured_ops}"
+
+    assert len(captured_gms) == 1
+    nodes = list(captured_gms[0].graph.nodes)
+    wait_op = torch.ops.trtllm.engram_adp_receive_wait.default
+    wait_indices = [
+        i for i, n in enumerate(nodes) if n.op == "call_function" and n.target is wait_op
+    ]
+    assert len(wait_indices) == 1, (
+        f"engram_adp_receive_wait missing after Backend.optimize(): {nodes}"
     )
-    assert torch.equal(out, payload)
+    wait_node = nodes[wait_indices[0]]
+    wkv_indices = [
+        i
+        for i, n in enumerate(nodes)
+        if n.op == "call_function" and n.target is torch.ops.aten.mm.default and wait_node in n.args
+    ]
+    assert len(wkv_indices) == 1, "WKV aten.mm must directly consume engram_adp_receive_wait output"
+    assert wait_indices[0] < wkv_indices[0]
+
+    if max_num_streams > 1:
+        assert len(pre_ms_dags) == 1
+        dag = pre_ms_dags[0]
+        dag_wait = next(n for n in dag.nodes if n.op == "call_function" and n.target is wait_op)
+        dag_wkv = next(
+            n
+            for n in dag.nodes
+            if n.op == "call_function"
+            and n.target is torch.ops.aten.mm.default
+            and dag_wait in n.args
+        )
+        assert dag.nodes[dag_wait] in dag.nodes[dag_wkv].in_edges.values(), (
+            "MultiStreamDAG missing dependency edge from engram_adp_receive_wait to WKV consumer"
+        )
+
+    expected = torch.mm(payload, w_kv) + torch.mm(other_x, other_w)
+    assert torch.equal(out, expected)

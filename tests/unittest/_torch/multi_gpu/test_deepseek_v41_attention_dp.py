@@ -2360,10 +2360,19 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         assert bounds_ch is not None
         bounds_checks = [
             (
+                "short_aligned_stride",
+                2 * wrap_t,
+                wrap_t,
+                wrap_ids_list[0],
+                wrap_row_bytes - 16,
+                "packed_row_bytes must be >=",
+            ),
+            (
                 "r0_gt_total",
                 2 * wrap_t,
                 2 * wrap_t + 1,
                 wrap_ids_list[0],
+                wrap_row_bytes,
                 "0 <= r0_tokens <= total_tokens",
             ),
             (
@@ -2371,6 +2380,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 2 * (wrap_t + 1),
                 wrap_t + 1,
                 torch.zeros((2 * (wrap_t + 1), num_heads), dtype=torch.int64, device=device),
+                wrap_row_bytes,
                 "exceeds channel slot capacity",
             ),
             (
@@ -2378,11 +2388,12 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 2 * wrap_t,
                 wrap_t,
                 wrap_ids_list[0][:1],
+                wrap_row_bytes,
                 "ids must be 2D",
             ),
         ]
         bounds_err: str | None = None
-        for b_name, b_total, b_r0, b_ids, b_msg in bounds_checks:
+        for b_name, b_total, b_r0, b_ids, b_stride, b_msg in bounds_checks:
             try:
                 torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
                     wrap_w.view(torch.uint8),
@@ -2399,7 +2410,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                     num_heads,
                     int(wrap_tbl.head_start),
                     int(wrap_tbl.num_local_heads),
-                    wrap_row_bytes,
+                    b_stride,
                     32,
                     bounds_ch.spin_ns,
                     True,

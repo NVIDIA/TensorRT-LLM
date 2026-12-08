@@ -18,6 +18,7 @@
 #include "tensorrt_llm/kernels/engramKernels/engramKernels.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/from_blob.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
@@ -131,13 +132,19 @@ void engramAdpOwnerPush(at::Tensor const& weight, at::Tensor const& scale, at::T
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void engramAdpReceiveWait(at::Tensor const& state, at::Tensor const& peers, int64_t flagsByteBase, int64_t rank,
-    int64_t nranks, int64_t sleepNs)
+at::Tensor engramAdpReceiveWait(at::Tensor const& state, at::Tensor const& peers, int64_t localRowsPtr,
+    int64_t flagsByteBase, int64_t localCount, int64_t cols, int64_t rank, int64_t nranks, int64_t sleepNs)
 {
     TORCH_CHECK(state.is_cuda() && peers.is_cuda(), "engram_adp_receive_wait: tensors must be on CUDA");
     TORCH_CHECK(state.scalar_type() == at::kInt && peers.scalar_type() == at::kLong,
         "engram_adp_receive_wait: invalid tensor dtypes");
     TORCH_CHECK(state.is_contiguous() && peers.is_contiguous(), "engram_adp_receive_wait: tensors must be contiguous");
+    TORCH_CHECK(
+        state.numel() >= 1 && nranks > 0 && nranks <= 32 && rank >= 0 && rank < nranks && peers.numel() >= nranks,
+        "engram_adp_receive_wait: invalid rank/nranks geometry");
+    TORCH_CHECK(localRowsPtr != 0 && (localRowsPtr & 31) == 0,
+        "engram_adp_receive_wait: local_rows_ptr must be non-null and 32-byte aligned");
+    TORCH_CHECK(localCount >= 0 && cols > 0, "engram_adp_receive_wait: invalid output shape");
 
     c10::cuda::CUDAGuard const deviceGuard(state.device());
     ek::AdpReceiveWaitParams params{};
@@ -150,6 +157,8 @@ void engramAdpReceiveWait(at::Tensor const& state, at::Tensor const& peers, int6
 
     ek::runAdpReceiveWait(params, at::cuda::getCurrentCUDAStream(state.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto const options = at::TensorOptions().dtype(at::kBFloat16).device(state.device());
+    return at::from_blob(reinterpret_cast<void*>(localRowsPtr), {localCount, cols}, options);
 }
 
 void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Tensor const& hiddenIn,
@@ -323,15 +332,18 @@ void ep2EngramLookupDirectP2p(at::Tensor const& weight, at::Tensor const& scale,
     TORCH_CHECK(localBasePtr != 0 && peerBasePtr != 0 && slotBytes > 0 && (slotBytes & 255) == 0,
         "ep2_engram_lookup_direct_p2p: invalid symmetric peer buffer pointers or alignment");
     TORCH_CHECK(myRank == 0 || myRank == 1, "ep2_engram_lookup_direct_p2p: my_rank must be 0 or 1");
-    TORCH_CHECK(packedRowBytes > 0 && (packedRowBytes & 15) == 0,
-        "ep2_engram_lookup_direct_p2p: packed_row_bytes must be >0 and 16-byte aligned");
+    TORCH_CHECK(numHeads > 0 && headStart >= 0 && localHeads > 0 && headStart + localHeads <= numHeads,
+        "ep2_engram_lookup_direct_p2p: invalid head shard range");
+    // Kernel stores 256 E4M3 value bytes + 8 UE8M0 scale bytes per local head in each packed row.
+    constexpr int64_t kDirectLookupMinBytesPerHead = 256 + 8;
+    int64_t const minPackedRowBytes = localHeads * kDirectLookupMinBytesPerHead;
+    TORCH_CHECK(packedRowBytes >= minPackedRowBytes && (packedRowBytes & 15) == 0,
+        "ep2_engram_lookup_direct_p2p: packed_row_bytes must be >= local_heads * 264 and 16-byte aligned");
     TORCH_CHECK(totalTokens >= 0 && r0Tokens >= 0 && r0Tokens <= totalTokens,
         "ep2_engram_lookup_direct_p2p: r0_tokens must satisfy 0 <= r0_tokens <= total_tokens");
     int64_t const maxRankTokens = std::max(r0Tokens, totalTokens - r0Tokens);
     TORCH_CHECK(maxRankTokens <= slotBytes / (2 * packedRowBytes),
         "ep2_engram_lookup_direct_p2p: remote write exceeds channel slot capacity");
-    TORCH_CHECK(numHeads > 0 && headStart >= 0 && localHeads > 0 && headStart + localHeads <= numHeads,
-        "ep2_engram_lookup_direct_p2p: invalid head shard range");
     TORCH_CHECK(ids.dim() == 2 && ids.size(0) >= totalTokens && ids.size(1) == numHeads,
         "ep2_engram_lookup_direct_p2p: ids must be 2D [>=total_tokens, num_heads]");
     TORCH_CHECK(offsets.numel() >= localHeads, "ep2_engram_lookup_direct_p2p: offsets length must be >= local_heads");
@@ -454,7 +466,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int dim, int rpt, bool mxfp4) -> ()");
     m.def(
         "engram_adp_receive_wait("
-        "Tensor state, Tensor peers, int flags_byte_base, int rank, int nranks, int sleep_ns=64) -> ()");
+        "Tensor state, Tensor peers, int local_rows_ptr, int flags_byte_base, "
+        "int local_count, int cols, int rank, int nranks, int sleep_ns=64) -> Tensor");
     m.def(
         "engram_fused_gate_collapse_norm("
         "Tensor? x_prev, Tensor hidden_in, Tensor? post_mix, Tensor? comb_mix, "

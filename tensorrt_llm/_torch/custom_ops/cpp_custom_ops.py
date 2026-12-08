@@ -595,11 +595,14 @@ def _register_fake():
     @torch.library.register_fake("trtllm::engram_adp_receive_wait")
     def _(state: torch.Tensor,
           peers: torch.Tensor,
+          local_rows_ptr: int,
           flags_byte_base: int,
+          local_count: int,
+          cols: int,
           rank: int,
           nranks: int,
-          sleep_ns: int = 64) -> None:
-        return None
+          sleep_ns: int = 64) -> torch.Tensor:
+        return state.new_empty((local_count, cols), dtype=torch.bfloat16)
 
     @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
     def _(x_prev: Optional[torch.Tensor],
@@ -670,7 +673,6 @@ def _register_fake():
         return None
 
     for op_name in (
-            "engram_adp_receive_wait",
             "ep2_p2p_wait",
             "ep2_p2p_release",
     ):
