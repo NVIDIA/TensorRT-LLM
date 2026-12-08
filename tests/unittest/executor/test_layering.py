@@ -22,11 +22,13 @@ imports of the frontend. A contract forbids imports by module prefix; the legacy
 predate full separation are tracked explicitly so the baseline only shrinks.
 """
 
+import ast
 import importlib
 import os
 import subprocess
 import sys
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,7 @@ from test_common.serve.layering import (
     check_contracts,
     stale_allowances,
 )
+from test_common.serve.shims import SCAN_ROOTS, ShimRow, check_identity, find_old_path_imports
 
 pytestmark = pytest.mark.cpu_only
 
@@ -264,6 +267,24 @@ _ENGINE_USES_FRONTEND = frozenset(
     }
 )
 
+# Compatibility shims forward from an old path to the new one and therefore cross the layer
+# boundary by design; only their exact forwarding imports are allowed here, and
+# test_no_old_path_imports below guards against in-repo imports of those shim paths.
+_SHIM_ALLOWANCES = frozenset(
+    {
+        (
+            "tensorrt_llm.executor.proxy",
+            f"{_CLIENT}.proxy",
+            "GenerationExecutorFrontendProxy",
+        ),
+        (
+            "tensorrt_llm.executor.proxy",
+            f"{_CLIENT}.proxy",
+            "GenerationExecutorProxy",
+        ),
+    }
+)
+
 CONTRACTS = (
     Contract(
         name="the engine does not import the frontend",
@@ -274,7 +295,7 @@ CONTRACTS = (
             "tensorrt_llm.llmapi",
             "tensorrt_llm.serve",
         ),
-        allowed=_ENGINE_USES_FRONTEND,
+        allowed=_ENGINE_USES_FRONTEND | _SHIM_ALLOWANCES,
         fix=(
             "The frontend (serve, llmapi, grpc, commands) imports the engine, not the other way "
             "round. Put what both use in the engine (tensorrt_llm.executor) or in a module outside "
@@ -354,9 +375,13 @@ def test_executor_lazy_exports_and_submodules(monkeypatch: pytest.MonkeyPatch) -
     """Every lazy export and submodule on tensorrt_llm.executor resolves via __getattr__."""
     import tensorrt_llm.executor as executor_pkg
 
-    assert set(executor_pkg._LAZY_EXPORTS) == set(executor_pkg.__all__)
+    assert set(executor_pkg.__all__) == set(executor_pkg._LAZY_EXPORTS) | {
+        "GenerationExecutorProxy"
+    }
     assert set(executor_pkg._LAZY_EXPORTS).issubset(set(dir(executor_pkg)))
     assert set(executor_pkg._LAZY_SUBMODULES).issubset(set(dir(executor_pkg)))
+    assert set(executor_pkg._LAZY_NAMES).issubset(set(dir(executor_pkg)))
+    assert set(executor_pkg._FORWARDING_SUBMODULES).issubset(set(dir(executor_pkg)))
 
     tracked_names = set(executor_pkg._LAZY_EXPORTS) | set(executor_pkg._LAZY_SUBMODULES)
     initially_absent = {name for name in tracked_names if name not in executor_pkg.__dict__}
@@ -449,3 +474,234 @@ def test_relocated_executor_classes_serialization_round_trip() -> None:
     assert restored_wrapper._response is None
     assert restored_wrapper.logprobs == logprobs_result
     assert restored_wrapper.request_perf_metrics == {"arrival_time": 1.5}
+
+
+# ---------------------------------------------------------------------------
+# Proxy compatibility shim (will be removed in the future)
+# ---------------------------------------------------------------------------
+
+_PROXY_NEW = f"{_CLIENT}.proxy"
+_PROXY_NAMES = (
+    "GenerationExecutorFrontendProxy",
+    "GenerationExecutorProxy",
+)
+_SHIM_ROWS = tuple(
+    ShimRow(old, name, _PROXY_NEW, retire_in="the future")
+    for old in ("tensorrt_llm.executor", "tensorrt_llm.executor.proxy")
+    for name in _PROXY_NAMES
+)
+_PROXY_SHIM_MODULES = ("tensorrt_llm.executor.proxy",)
+
+
+def _find_pure_shim_module_imports(
+    shim_modules: tuple[str, ...], repo_root: Path, roots: tuple[str, ...] = SCAN_ROOTS
+) -> list[str]:
+    """Catch bare, relative, wildcard, and literal import_module loads of pure shim modules."""
+    banned = set(shim_modules)
+    files: list[Path] = []
+    for root in roots:
+        root_path = repo_root / root
+        if root_path.is_file():
+            files.append(root_path)
+        elif root_path.is_dir():
+            files.extend(sorted(root_path.rglob("*.py")))
+
+    problems: list[str] = []
+    for path in files:
+        text = path.read_text(errors="replace")
+        if not any(m.rsplit(".", 1)[-1] in text for m in banned):
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        rel = path.relative_to(repo_root)
+        parts = list(rel.parts)
+        if parts[-1] == "__init__.py":
+            file_module = ".".join(parts[:-1])
+            package = file_module
+        else:
+            parts[-1] = parts[-1][: -len(".py")]
+            file_module = ".".join(parts)
+            package = file_module.rpartition(".")[0]
+        if file_module in banned:
+            continue
+
+        def _resolve(level: int, module: str | None) -> str | None:
+            if level == 0:
+                return module
+            pkg_parts = package.split(".") if package else []
+            if level - 1 > len(pkg_parts):
+                return None
+            base = pkg_parts[: len(pkg_parts) - (level - 1)]
+            if module:
+                base.append(module)
+            return ".".join(base) if base else None
+
+        hits: set[tuple[int, str]] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name == m or alias.name.startswith(m + ".") for m in banned):
+                        hits.add((node.lineno, alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve(node.level, node.module)
+                if resolved is None:
+                    continue
+                if any(resolved == m or resolved.startswith(m + ".") for m in banned):
+                    hits.add((node.lineno, resolved))
+                for alias in node.names:
+                    candidate = f"{resolved}.{alias.name}"
+                    if candidate in banned:
+                        hits.add((node.lineno, candidate))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                is_import_module = (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "import_module"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "importlib"
+                ) or (isinstance(func, ast.Name) and func.id == "import_module")
+                if is_import_module and node.args and isinstance(node.args[0], ast.Constant):
+                    arg0 = node.args[0].value
+                    if isinstance(arg0, str) and any(
+                        arg0 == m or arg0.startswith(m + ".") for m in banned
+                    ):
+                        hits.add((node.lineno, arg0))
+
+        for lineno, module in sorted(hits):
+            problems.append(f"{rel}:{lineno} imports pure shim module `{module}`.")
+    return problems
+
+
+def _check_proxy_shim_warnings() -> None:
+    """Verify each kept proxy shim emits its one-shot FutureWarning with the expected text."""
+    # Pure shim module: warns once on fresh import, never on attribute reads.
+    proxy_mod_name = "tensorrt_llm.executor.proxy"
+    saved_proxy_mod = sys.modules.pop(proxy_mod_name, None)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            proxy_mod = importlib.import_module(proxy_mod_name)
+            import_msgs = [
+                str(r.message)
+                for r in caught
+                if issubclass(r.category, FutureWarning)
+                and str(r.message).startswith(f"{proxy_mod_name} has moved to ")
+            ]
+            assert import_msgs == [
+                f"{proxy_mod_name} has moved to {_PROXY_NEW} and will be removed in the future."
+            ]
+            for name in _PROXY_NAMES:
+                before = len(caught)
+                getattr(proxy_mod, name)
+                getattr(proxy_mod, name)
+                read_msgs = [
+                    str(r.message)
+                    for r in caught[before:]
+                    if issubclass(r.category, FutureWarning)
+                    and str(r.message).startswith(f"{proxy_mod_name}.{name} has moved to ")
+                ]
+                assert read_msgs == []
+    finally:
+        if saved_proxy_mod is not None:
+            sys.modules[proxy_mod_name] = saved_proxy_mod
+            if "tensorrt_llm.executor" in sys.modules:
+                sys.modules["tensorrt_llm.executor"].proxy = saved_proxy_mod
+        else:
+            sys.modules.pop(proxy_mod_name, None)
+            if "tensorrt_llm.executor" in sys.modules:
+                vars(sys.modules["tensorrt_llm.executor"]).pop("proxy", None)
+
+    # Package-root lazy names: warn never on package import, once on first read of each name.
+    pkg_name = "tensorrt_llm.executor"
+    saved_pkg = sys.modules.pop(pkg_name, None)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pkg = importlib.import_module(pkg_name)
+            import_msgs = [
+                str(r.message)
+                for r in caught
+                if issubclass(r.category, FutureWarning)
+                and str(r.message).startswith(f"{pkg_name} has moved to ")
+            ]
+            assert import_msgs == []
+            for name in _PROXY_NAMES:
+                for read_index in (1, 2):
+                    before = len(caught)
+                    getattr(pkg, name)
+                    read_msgs = [
+                        str(r.message)
+                        for r in caught[before:]
+                        if issubclass(r.category, FutureWarning)
+                        and str(r.message).startswith(f"{pkg_name}.{name} has moved to ")
+                    ]
+                    if read_index == 1:
+                        assert read_msgs == [
+                            f"{pkg_name}.{name} has moved to {_PROXY_NEW} "
+                            "and will be removed in the future."
+                        ]
+                    else:
+                        assert read_msgs == []
+    finally:
+        if saved_pkg is not None:
+            sys.modules[pkg_name] = saved_pkg
+            if "tensorrt_llm" in sys.modules:
+                sys.modules["tensorrt_llm"].executor = saved_pkg
+
+
+def test_proxy_shim_identity_and_warnings() -> None:
+    assert check_identity(_SHIM_ROWS) == []
+    _check_proxy_shim_warnings()
+
+
+def test_no_old_path_imports() -> None:
+    assert find_old_path_imports(_SHIM_ROWS, REPO_ROOT) == []
+    assert _find_pure_shim_module_imports(_PROXY_SHIM_MODULES, REPO_ROOT) == []
+
+
+def test_star_import_binds_moved_proxy() -> None:
+    import tensorrt_llm.executor as executor_pkg
+
+    initially_absent = {name for name in executor_pkg.__all__ if name not in executor_pkg.__dict__}
+    had_proxy = "GenerationExecutorProxy" in executor_pkg.__dict__
+    saved_proxy = executor_pkg.__dict__.pop("GenerationExecutorProxy", None)
+    namespace: dict = {}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            exec("from tensorrt_llm.executor import *", namespace)
+        expected = getattr(importlib.import_module(_PROXY_NEW), "GenerationExecutorProxy")
+        assert namespace.get("GenerationExecutorProxy") is expected
+    finally:
+        for name in initially_absent:
+            executor_pkg.__dict__.pop(name, None)
+        if had_proxy:
+            executor_pkg.__dict__["GenerationExecutorProxy"] = saved_proxy
+        else:
+            executor_pkg.__dict__.pop("GenerationExecutorProxy", None)
+
+
+@pytest.mark.parametrize("old_module", _PROXY_SHIM_MODULES)
+def test_forwarding_module_is_a_package_attribute(old_module: str) -> None:
+    package_name, _, attribute = old_module.rpartition(".")
+    package = importlib.import_module(package_name)
+    had_sys = old_module in sys.modules
+    saved_sys = sys.modules.pop(old_module, None)
+    had_attr = attribute in vars(package)
+    saved_attr = vars(package).pop(attribute, None)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            module = getattr(package, attribute)
+        assert module is sys.modules[old_module]
+    finally:
+        if had_sys:
+            sys.modules[old_module] = saved_sys
+        else:
+            sys.modules.pop(old_module, None)
+        if had_attr:
+            vars(package)[attribute] = saved_attr
+        else:
+            vars(package).pop(attribute, None)

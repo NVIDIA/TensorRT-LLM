@@ -38,7 +38,7 @@ l0_l40s:
   - accuracy/test_llm_api_pytorch_encode.py::TestEncoderEncode::test_qwen3_text_embedding_cuda_graph_matches_eager[qwen3-embedding-0.6b]
   # PyTorch: force NVFP4 Marlin on Ada to cover the SM89-compiled Marlin kernels.
   # Marlin NVFP4: Triton top-k combine matches the established ATen scatter-reduce.
-  - unittest/_torch/moe/test_marlin_triton_sum_topk.py
+  - unittest/_torch/moe/impls/test_marlin_cuda_fused_moe.py
   # FMHA v2 kernels compiled for SM89: paged context FMHA over an FP8 KV cache with BF16 output.
   - unittest/_torch/attention/test_trtllm_fp8_kv_paged_context.py
   # ------------- Encoder-decoder tests ---------------
