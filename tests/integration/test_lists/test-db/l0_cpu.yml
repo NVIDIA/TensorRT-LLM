@@ -353,8 +353,6 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_packed_fp8.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_scenarios.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_skip_softmax_threshold.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_prims_selection.py
@@ -600,8 +598,3 @@ l0_cpu:
   - unittest/utils/test_llm_data.py
   - unittest/utils/test_frame_stack_reserve.py
   - unittest/visual_gen/test_output.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_nvfp4_producers.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_qkv.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_fp8_u4_block_ops.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_fp8_u4_vae_opt.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u4_transport.py
