@@ -36,6 +36,8 @@
 #                           (MX_SERVICES_ENROOT=1)
 #   MX_PORT_LOCK_DIR        directory of the port lock; default: a per-user directory in /tmp
 #   MX_IMPORT_RETRY_DELAY   seconds between failed image import attempts; default 60
+#   MX_STOP_TIMEOUT         seconds that the services get to exit after SIGTERM before they are
+#                           killed; default 30
 #
 # Outputs (exported): MODEL_EXPRESS_URL, TRTLLM_MX_E2E_REQUIRED, MX_METADATA_PORT,
 # MX_WORKER_GRPC_PORT.
@@ -95,7 +97,8 @@ mx_port_owned_by_job() {
 #   base+1     the ModelExpress server
 #   base+2-9   the NIXL metadata bases (MX_METADATA_PORT): donor `base+2`, receiver
 #              `base+2 + tp`, each binding one port per rank
-#   base+10-15 the worker gRPC ports (MX_WORKER_GRPC_PORT): each donor GPU serves its tensor
+#   base+10-15 the worker gRPC ports (MX_WORKER_GRPC_PORT): the modelexpress client (0.5.1)
+#              reads this base, 6555 when it is unset, and each donor GPU serves its tensor
 #              manifest on `base+10 + device index`
 # Every block ends below 28672, where the 4096-port window that other CI tests probe below the
 # default ephemeral range starts when CONTAINER_PORT_START is unset. Call it under mx_port_lock:
@@ -190,7 +193,7 @@ mx_resolve_image() {
         return 0
     fi
     sqsh="$MX_CONTAINER_DIR/container-$(printf '%s' "$uri" | sha256sum | cut -d' ' -f1).sqsh"
-    mx_import_image "$uri" "$sqsh" >&2
+    mx_import_image "$uri" "$sqsh" >&2 || return 1
     echo "$sqsh"
 }
 
@@ -227,12 +230,26 @@ mx_wait_for_port() {
 }
 
 # Stops both services. It is the job's EXIT trap once the services are started, so it runs on
-# every exit path and leaves the exit status alone.
+# every exit path and leaves the exit status alone. A step that still runs MX_STOP_TIMEOUT
+# seconds after SIGTERM is killed, so that it cannot hold the job's GPUs until the time limit.
 mx_services_stop() {
     local pid
+    local deadline=$((SECONDS + ${MX_STOP_TIMEOUT:-30}))
     for pid in "$mxServerPid" "$mxRedisPid"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2> /dev/null || true
+        fi
+    done
+    for pid in "$mxServerPid" "$mxRedisPid"; do
+        if [ -z "$pid" ]; then
+            continue
+        fi
+        while kill -0 "$pid" 2> /dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+            sleep 1
+        done
+        if kill -0 "$pid" 2> /dev/null; then
+            echo "WARNING: service step $pid still runs after SIGTERM; killing it"
+            kill -KILL "$pid" 2> /dev/null || true
         fi
     done
     wait 2> /dev/null || true
@@ -247,8 +264,8 @@ mx_services_start() {
         # The registry credentials go away on every exit path, a failed import included.
         trap 'rm -rf "$MX_ENROOT_CONFIG_PATH"' EXIT
     fi
-    redisImage=$(mx_resolve_image "$MX_REDIS_IMAGE")
-    serverImage=$(mx_resolve_image "$MX_SERVER_IMAGE")
+    redisImage=$(mx_resolve_image "$MX_REDIS_IMAGE") || return 1
+    serverImage=$(mx_resolve_image "$MX_SERVER_IMAGE") || return 1
     if [ "${MX_SERVICES_ENROOT:-0}" = "1" ]; then
         rm -rf "$MX_ENROOT_CONFIG_PATH"
     fi

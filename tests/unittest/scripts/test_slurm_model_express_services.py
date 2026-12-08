@@ -33,9 +33,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 SERVICES = REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
 
 # `srun [--options] <service command>`: logs `<service> <port> <pid>`, then listens on the
-# service's port until it is killed, or exits at once when FAKE_FAILING_SERVICE names it.
+# service's port until it is killed, or exits at once when FAKE_FAILING_SERVICE names it. The
+# service that FAKE_SIGTERM_IGNORING_SERVICE names ignores SIGTERM.
 _SRUN_STUB = """#!/usr/bin/env python3
 import os
+import signal
 import socket
 import sys
 
@@ -48,6 +50,8 @@ with open(os.environ["FAKE_SERVICE_LOG"], "a") as log:
     log.write(f"{name} {port} {os.getpid()}\\n")
 if os.environ.get("FAKE_FAILING_SERVICE") == name:
     sys.exit(3)
+if os.environ.get("FAKE_SIGTERM_IGNORING_SERVICE") == name:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 listener = socket.socket()
 listener.bind(("127.0.0.1", port))
 listener.listen(8)
@@ -73,6 +77,12 @@ trap 'rc=$?; echo "Error on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' E
 source "$SERVICES_SCRIPT"
 mx_services_start
 echo "TEST_STEP $MODEL_EXPRESS_URL $MX_METADATA_PORT $MX_WORKER_GRPC_PORT $TRTLLM_MX_E2E_REQUIRED"
+"""
+
+# A caller without the launch script's errexit and ERR trap, which relies on the exit status of
+# `mx_services_start` alone.
+_PLAIN_CALLER = """source "$SERVICES_SCRIPT"
+mx_services_start && echo "TEST_STEP $MODEL_EXPRESS_URL"
 """
 
 
@@ -102,13 +112,13 @@ def _is_running(pid: int) -> bool:
 
 @pytest.fixture
 def launch(tmp_path: Path):
-    """Run the launch script with the stubs first on PATH; extra keyword arguments set its environment."""
+    """Run a launch script with the stubs first on PATH; extra keyword arguments set its environment."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_executable(bin_dir / "srun", _SRUN_STUB)
     _write_executable(bin_dir / "enroot", _ENROOT_STUB)
 
-    def run(**environment: str) -> subprocess.CompletedProcess:
+    def run(script: str = _LAUNCH, **environment: str) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -125,7 +135,7 @@ def launch(tmp_path: Path):
         }
         env.pop("BASH_ENV", None)
         return subprocess.run(
-            ["bash", "-c", _LAUNCH],
+            ["bash", "-c", script],
             env=env,
             capture_output=True,
             text=True,
@@ -164,6 +174,18 @@ def test_services_listen_on_the_job_port_block_until_the_job_exits(launch, tmp_p
         assert not _is_running(pid), f"the {name} service outlived the job"
 
 
+def test_a_service_that_ignores_sigterm_is_killed_when_the_job_exits(
+    launch, tmp_path: Path
+) -> None:
+    result = launch(FAKE_SIGTERM_IGNORING_SERVICE="server", MX_STOP_TIMEOUT="2")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "TEST_STEP" in result.stdout
+    assert "still runs after SIGTERM; killing it" in result.stdout
+    for name, _, pid in _started_services(tmp_path):
+        assert not _is_running(pid), f"the {name} service outlived the job"
+
+
 @pytest.mark.parametrize("failing_service", ["redis", "server"])
 def test_a_service_that_exits_at_startup_fails_the_job_before_the_test_step(
     launch, tmp_path: Path, failing_service: str
@@ -177,8 +199,9 @@ def test_a_service_that_exits_at_startup_fails_the_job_before_the_test_step(
         assert not _is_running(pid), f"the {name} service outlived the job"
 
 
+@pytest.mark.parametrize("script", [_LAUNCH, _PLAIN_CALLER], ids=["launch-script", "plain-caller"])
 def test_failed_image_imports_fail_the_job_and_remove_the_credentials(
-    launch, tmp_path: Path
+    launch, tmp_path: Path, script: str
 ) -> None:
     credentials = tmp_path / "mx-enroot-config"
     credentials.mkdir()
@@ -187,6 +210,7 @@ def test_failed_image_imports_fail_the_job_and_remove_the_credentials(
     enroot_data.mkdir()
 
     result = launch(
+        script,
         MX_SERVICES_ENROOT="1",
         MX_CONTAINER_DIR=str(tmp_path / "containers"),
         MX_ENROOT_CONFIG_PATH=str(credentials),

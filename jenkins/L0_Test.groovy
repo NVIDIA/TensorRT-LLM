@@ -2911,9 +2911,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // Redis and the ModelExpress server start as srun steps beside the test step.
                     def mxServicesLaunch = ""
                     if (modelExpress) {
-                        // The test step shares the job's resources with the two service steps,
-                        // which are still running when it starts.
-                        srunArgs.add("--overlap")
+                        // The two service steps run with --overlap, so they do not count against the
+                        // job's allocation and the test step still gets all of its CPUs, GPUs and
+                        // memory. The test step stays a normal step: before Slurm 26.05.3, an
+                        // overlapping step can be given one GPU fewer than the job.
                         def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
                         // enroot addresses an image as host#path.
                         def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
