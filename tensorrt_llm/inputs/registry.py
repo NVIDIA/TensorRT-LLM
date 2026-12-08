@@ -1930,7 +1930,7 @@ def create_input_processor_with_hash(
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return input_processor(inputs, sampling_params)
-        encoded_videos = []
+        encoded_videos = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
             if not any(isinstance(item, (bytes, str, Path)) for item in items):
@@ -1951,7 +1951,7 @@ def create_input_processor_with_hash(
                     if loader:
                         item = loader.load_bytes(item)
                     else:
-                        encoded_videos.append(len(values))
+                        encoded_videos[len(values)] = item
                 values.append(item)
             media[modality] = values
             decoded[modality] = values if isinstance(payload,
@@ -2041,10 +2041,17 @@ def create_input_processor_with_hash(
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
                                                        processed, refs,
                                                        settings)
-            for index in encoded_videos:
+            for index, source in encoded_videos.items():
                 videos = settings.media["video"]
                 video = videos[index] if isinstance(videos, list) else videos
                 if isinstance(video, VideoData):
+                    if video.raw_bytes_hash is None:
+                        # The processor decoded the clip itself. The source and
+                        # the sampling metadata identify its frames.
+                        video = replace(
+                            video,
+                            raw_bytes_hash=MultimodalHasher.source_digest(
+                                source).hex())
                     media["video"][index] = video
             hashes, uuids = MultimodalHasher.apply_mm_hashes(
                 media,
