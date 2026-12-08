@@ -1297,10 +1297,13 @@ class InputProcessorRegistry:
     def video_frame_selector(
         input_processor: object,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        clip: int = 0,
     ) -> Optional["VideoFrameSelector"]:
         """Bind the processor's frame plan to this checkpoint and request.
 
-        None keeps the loader's uniform schedule.
+        ``clip`` is the video's position among the request's videos, which
+        its ``video_metadata`` record follows. None keeps the loader's
+        uniform schedule.
         """
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return None
@@ -1310,7 +1313,7 @@ class InputProcessorRegistry:
         component = getattr(input_processor.processor, "video_processor", None)
         return bind_video_frame_plan(
             component, sampler,
-            VideoSamplingSpec.from_kwargs(mm_processor_kwargs))
+            VideoSamplingSpec.from_kwargs(mm_processor_kwargs), clip)
 
     def processor_classes(
         self,

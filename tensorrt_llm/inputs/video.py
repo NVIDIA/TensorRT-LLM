@@ -273,23 +273,53 @@ def _plan_encoded_video(
     video_processor: Any,
     sampler: VideoFrameSampler,
     spec: VideoSamplingSpec,
+    record: Mapping[str, Any],
     total_num_frames: int,
     source_fps: Optional[float],
     cap: int,
 ) -> list[int]:
-    # The loader records this duration with the decoded frames.
-    duration = total_num_frames / source_fps if source_fps else None
-    source = VideoSource(total_num_frames, source_fps, duration)
+    # The loader records this clock with the decoded frames. The request's record for this
+    # clip corrects it first, as for a complete clip. A record that names other source
+    # frames describes a clip that is already sampled.
+    clock = {key: record[key] for key in ("fps", "duration") if record.get(key) is not None}
+    if record.get("frames_indices") is not None or (
+        record.get("total_num_frames") not in (None, total_num_frames)
+    ):
+        clock = {}
+    fps, duration = _source_clock(clock or {"fps": source_fps}, total_num_frames)
+    duration = duration or (total_num_frames / fps if fps else None)
+    source = VideoSource(total_num_frames, fps, duration)
     return plan_video_frames(video_processor, sampler, spec, source, cap)
 
 
 def bind_video_frame_plan(
-    video_processor: Any, sampler: Optional[VideoFrameSampler], spec: VideoSamplingSpec
+    video_processor: Any,
+    sampler: Optional[VideoFrameSampler],
+    spec: VideoSamplingSpec,
+    clip: int = 0,
 ) -> Optional[Callable[[int, Optional[float], int], list[int]]]:
-    """The loader's selector for one request, or None to keep its uniform schedule."""
+    """The loader's selector for the request's video at position ``clip``.
+
+    None keeps the loader's uniform schedule.
+    """
     if not _sampling_on(video_processor, sampler, spec):
         return None
-    return partial(_plan_encoded_video, video_processor, sampler, spec)
+    records = video_metadata_records(spec.video_metadata or [], None)
+    record = records[clip] if clip < len(records) else {}
+    return partial(_plan_encoded_video, video_processor, sampler, spec, record)
+
+
+def _source_clock(record: Mapping[str, Any], total: int) -> tuple[Any, Any]:
+    """The FPS and the duration that a record gives a source of ``total`` frames."""
+    fps = record.get("fps")
+    duration = record.get("duration")
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        raise ValueError("Video duration must be finite and positive")
+    if fps is None and duration is not None:
+        fps = total / duration
+    if fps is not None and (not math.isfinite(fps) or fps <= 0):
+        raise ValueError("Video source FPS must be finite and positive")
+    return fps, duration
 
 
 def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
@@ -302,16 +332,9 @@ def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
         total = max([count, *(operator.index(i) + 1 for i in indices)])
     else:
         total = count
-    fps = record.get("fps")
-    duration = record.get("duration")
     if total <= 0 or count <= 0:
         raise ValueError("Video source and delivered frame counts must be positive")
-    if duration is not None and (not math.isfinite(duration) or duration <= 0):
-        raise ValueError("Video duration must be finite and positive")
-    if fps is None and duration is not None:
-        fps = total / duration
-    if fps is not None and (not math.isfinite(fps) or fps <= 0):
-        raise ValueError("Video source FPS must be finite and positive")
+    fps, duration = _source_clock(record, total)
 
     if indices is None:
         if total != count:
@@ -337,8 +360,11 @@ def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
     }
 
 
-def video_metadata_records(records: Any, count: int) -> Sequence[Mapping[str, Any]]:
-    """Align a single record, a sequence or a batch of sequences to the input clips."""
+def video_metadata_records(records: Any, count: Optional[int]) -> Sequence[Mapping[str, Any]]:
+    """Align a single record, a sequence or a batch of sequences to the input clips.
+
+    ``count`` is None while the clips are not loaded.
+    """
     if records is None:
         records = [{} for _ in range(count)]
     elif isinstance(records, Mapping):
@@ -347,7 +373,7 @@ def video_metadata_records(records: Any, count: int) -> Sequence[Mapping[str, An
         raise ValueError("video_metadata must be a mapping or a sequence of records")
     elif records and isinstance(records[0], (list, tuple)):
         records = [record for batch in records for record in batch]
-    if len(records) != count:
+    if count is not None and len(records) != count:
         raise ValueError(f"video_metadata has {len(records)} records for {count} videos")
     if not all(isinstance(record, Mapping) for record in records):
         raise ValueError("Each video_metadata record must be a mapping")
@@ -359,8 +385,13 @@ def _apply_video_metadata(
 ) -> Mapping[str, Any]:
     """Replace the decoder's record only when the request names its source frames."""
     given = {key: value for key, value in record.items() if value is not None}
-    if "total_num_frames" in given or "frames_indices" in given:
+    if "frames_indices" in given:
         return record
+    if "total_num_frames" in given:
+        if given["total_num_frames"] != attached.get("total_num_frames"):
+            return record
+        # The request repeats the decoder's frame count, so the decoder's source indices hold.
+        return {**record, "frames_indices": attached.get("frames_indices")}
     merged = dict(attached)
     if "fps" in given or "duration" in given:
         # The decoder derived its duration from its FPS. Replace the clock as a unit.

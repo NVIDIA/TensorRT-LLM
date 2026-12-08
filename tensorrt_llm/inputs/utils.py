@@ -11,7 +11,7 @@ import sys
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import (Any, Collection, Coroutine, Dict, Iterable, List,
@@ -972,12 +972,13 @@ class MultimodalDataTracker:
         self._request_media_io_kwargs = request_media_io_kwargs
         self._processor = processor
         self._mm_processor_kwargs = mm_processor_kwargs
+        self._num_videos = 0
 
-    @cached_property
     def video_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
-        """Resolve sampling options when the request contains a video."""
+        """Resolve sampling options for the request's next video."""
         selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
-            self._processor, self._mm_processor_kwargs)
+            self._processor, self._mm_processor_kwargs, self._num_videos)
+        self._num_videos += 1
         if selector is None:
             return self._request_media_io_kwargs
         request = dict(self._request_media_io_kwargs or {})
@@ -1854,12 +1855,14 @@ async def async_build_multimodal_prompt(
         request_media_io_kwargs=media_io_kwargs,
         processor=input_processor,
         mm_processor_kwargs=mm_processor_kwargs)
-    if modality == "video":
-        media_io_kwargs = mm_data_tracker.video_media_io_kwargs
     media_io = media_io_cls.create((media_io_kwargs or {}).get(modality), None)
 
     content_parts: List[Union[str, Dict[str, Any]]] = []
     for index, item in enumerate(media):
+        if modality == "video":
+            # Each video gets the frame plan for its position in the request.
+            video_kwargs = mm_data_tracker.video_media_io_kwargs() or {}
+            media_io = media_io_cls.create(video_kwargs.get(modality), None)
         # `add_data` takes the un-awaited fetch; they run concurrently below.
         mm_data_tracker.add_data(modality, media_io.async_load(item))
         content_parts.append({"type": modality, "media_index": index})
@@ -1955,10 +1958,11 @@ def default_multimodal_input_loader(
                                     num_frames,
                                     device=device,
                                     extract_audio=extract_audio,
-                                    select_video_frames=video_selector,
+                                    select_video_frames=video_selector
+                                    and video_selector(clip),
                                     **format_kwargs),
                     is_embedding=False,
-                ) for i in media
+                ) for clip, i in enumerate(media)
             ]
         elif modality == "audio":
             if is_embedding:
@@ -2060,7 +2064,8 @@ def default_multimodal_input_loader(
                         tokenizer,
                         trust_remote_code=trust_remote_code)
                 processor = input_processor.processor
-                video_selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
+                video_selector = partial(
+                    INPUT_PROCESSOR_REGISTRY.video_frame_selector,
                     input_processor, mm_processor_kwargs)
         if processor is None:
             processor = AutoProcessor.from_pretrained(
