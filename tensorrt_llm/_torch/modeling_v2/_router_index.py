@@ -379,6 +379,29 @@ def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
         )
 
 
+def _check_cache_levels(target: type, llm_args: "TorchLlmArgs") -> None:
+    """Raise ``NoTarget`` when cache levels need gpu.lo read-in-place and ``target`` declares no reader."""
+    kv = getattr(llm_args, "kv_cache_config", None)
+    dtype = getattr(kv, "dtype", None)
+    needs_gpu_lo = isinstance(dtype, str) and dtype.startswith("mixed_")
+    if not needs_gpu_lo:
+        comp = getattr(llm_args, "kv_cache_compression_config", None)
+        needs_gpu_lo = bool(getattr(comp, "cold_page_v2", False))
+    if not needs_gpu_lo:
+        return
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+        MODELING_V2_MANAGER,
+        MODELING_V2_READER,
+        modeling_v2_manager_cls,
+    )
+
+    if modeling_v2_manager_cls(target) is None:
+        raise NoTarget(
+            f"virtual cache levels gpu.lo is enabled, and {target.__name__} declares no "
+            f"{MODELING_V2_MANAGER}/{MODELING_V2_READER} reader"
+        )
+
+
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
     """Decide which modeling_v2 target, if any, this deployment builds.
 
@@ -408,6 +431,7 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
         if target is not None:
             _check_eplb_mode(target, config)
             _refuse_unhonored_moe_tactics(config, target, arch)
+            _check_cache_levels(target, llm_args)
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None

@@ -1472,8 +1472,6 @@ class KvCacheCreator:
         """What the decision knows of this deployment, after the model was loaded."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
             COLD_PAGE_ALGORITHM, CacheLevelsFacts)
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import \
-            attention_modules_outside_staging
 
         model_engine = self._model_engine
         model_config = model_engine.model.model_config
@@ -1505,8 +1503,6 @@ class KvCacheCreator:
             num_kv_shared_layers=int(
                 getattr(getattr(model_config, "pretrained_config", None),
                         "num_kv_shared_layers", 0) or 0),
-            attention_outside_staging=attention_modules_outside_staging(
-                model_engine.model),
             spec_config=model_engine.spec_config,
             sparse_attention_config=self._sparse_attention_config,
             compression_config=compression

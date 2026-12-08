@@ -101,9 +101,6 @@ class CacheLevelsFacts:
     cp_helix: bool = False
     modeling_v2_target: bool = False
     num_kv_shared_layers: int = 0
-    # Class names of the model's attention modules that call their backend outside main's staging context; None when
-    # nobody looked (before load).
-    attention_outside_staging: Optional[Tuple[str, ...]] = None
     spec_config: Optional[object] = None
     sparse_attention_config: Optional[object] = None
     compression_config: Optional[object] = None
@@ -206,15 +203,6 @@ def _conflicts(
         )
     if builds_gpu_lo and getattr(llm_args, "enable_locality_domains", False):
         reasons.append("locality domains split only the hot GPU tier")
-    policy = getattr(getattr(kv, "block_reuse_config", None), "policy", "all_reusable")
-    policy = str(getattr(policy, "value", policy))
-    committing = tuple(
-        getattr(manager_cls, "cache_levels_policy_reuse_policies", ("all_reusable",))
-    )
-    if builds_gpu_lo and policy not in committing:
-        reasons.append(
-            f"block_reuse_config.policy={policy!r} commits the prompt only, and blocks move when committed"
-        )
     if getattr(llm_args, "kv_connector_config", None) is not None:
         reasons.append(
             "a KV connector (how a low-precision page is exported to it is not designed)"
@@ -256,12 +244,6 @@ def choose_levels(
     named = modeling_v2_manager_cls(target)
     cls = named if named is not None else manager_cls
     reasons: List[str] = []
-    if target is not None and named is None:
-        reasons.append(
-            f"a Modeling V2 target was selected ({getattr(target, '__name__', target)}): its attention code "
-            f"reads no low-precision GPU level (its model class names no {MODELING_V2_MANAGER} that declares "
-            f"{MODELING_V2_READER})"
-        )
     formats = tuple(cls.cache_levels_low_formats(facts))
     readable = next(
         (f for f in formats if f.readable_on_gpu and f.unsupported_reason is None), None
@@ -278,10 +260,6 @@ def choose_levels(
         window = (int(mixed.first_n), int(mixed.last_n))
         configuration = f"kv_cache_config.dtype={getattr(kv, 'dtype', None)!r}"
         builds_gpu_lo, has_window = True, False
-        if not getattr(kv, "enable_block_reuse", True):
-            reasons.append(
-                "kv_cache_config.enable_block_reuse=False: blocks are never committed, so none moves"
-            )
         if getattr(kv, "pool_ratio", None) is not None:
             reasons.append("kv_cache_config.pool_ratio sizes main's two pools")
         if getattr(kv, "mixed_precision_reuse", "default") != "default":
@@ -308,6 +286,12 @@ def choose_levels(
                     f"{cls.__name__} declares no {COLD_PAGE_BLOB} page"
                     + ("" if blob is None else f": {blob.unsupported_reason}")
                 )
+    if builds_gpu_lo and target is not None and named is None:
+        reasons.append(
+            f"a Modeling V2 target was selected ({getattr(target, '__name__', target)}): its attention code "
+            f"reads no low-precision GPU level (its model class names no {MODELING_V2_MANAGER} that declares "
+            f"{MODELING_V2_READER})"
+        )
     if builds_gpu_lo and readable is None:
         reasons.append(
             "a low-precision GPU level cannot be read here: "

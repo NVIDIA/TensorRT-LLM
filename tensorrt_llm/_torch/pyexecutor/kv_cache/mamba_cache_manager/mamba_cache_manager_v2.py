@@ -221,8 +221,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # pages of a low-precision GPU level. NOT inherited: a class says it itself (``cls.__dict__``), because a
     # subclass can bring attention code of its own (a Modeling V2 target, a sparse family).
     cache_levels_attention_enters_staging = False
-    # The block reuse policies under which a level policy may move blocks to a low-precision GPU level.
-    cache_levels_policy_reuse_policies = ("all_reusable", "per_request")
     # The share of the attention pages' bytes that GPU level 0 keeps when a low-precision GPU level is built
     # (set per instance by _cache_levels_split_gpu_levels); 1.0 without one.
     _cache_levels_level0_attention_share = 1.0

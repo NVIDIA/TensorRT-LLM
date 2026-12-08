@@ -252,30 +252,39 @@ class CacheLevelsRuntime:
             for row in layer_group_kinds(self.manager)
         ]
 
-    def transfer(self, request_id: int, blocks: Sequence[int], level: str) -> List[object]:
+    def transfer(
+        self,
+        request_id: int,
+        blocks: Sequence[int],
+        level: str,
+        *,
+        owner_info: Optional[dict] = None,
+    ) -> List[object]:
         """Move ``blocks`` of a running request to ``level``, enlisting active sharers not in hand-over."""
         from tensorrt_llm.runtime.kv_cache_manager_v2 import TransferResult
 
         manager = self.manager
         kv_cache = manager.kv_cache_map[request_id]
         group = self.reader_layer_groups[0] if self.reader_layer_groups else self.layer_group_id
-        info = kv_cache.get_page_info(group)
-        own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
-        shared = [b for b in blocks if int(info["num_lockers"][b]) > 1]
+        info = owner_info if owner_info is not None else kv_cache.get_page_info(group)
+        num_lockers = info["num_lockers"]
+        shared = [b for b in blocks if int(num_lockers[b]) > 1]
         busy: set = set()
         others: Dict[int, List[int]] = {}
-        held = manager._cache_levels_handover or set()
-        for other_id, other in manager.kv_cache_map.items() if shared else ():
-            if other_id == request_id or not other.is_active:
-                continue
-            theirs = other.get_page_info(group)
-            t_lv, t_slot = np.asarray(theirs["level"]), np.asarray(theirs["slot"])
-            for b in shared:
-                if b < len(t_lv) and t_lv[b] == own_lv[b] and t_slot[b] == own_slot[b]:
-                    if other_id in held:
-                        busy.add(b)
-                    else:
-                        others.setdefault(int(other_id), []).append(b)
+        if shared:
+            own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
+            held = manager._cache_levels_handover or set()
+            for other_id, other in manager.kv_cache_map.items():
+                if other_id == request_id or not other.is_active:
+                    continue
+                theirs = other.get_page_info(group)
+                t_lv, t_slot = np.asarray(theirs["level"]), np.asarray(theirs["slot"])
+                for b in shared:
+                    if b < len(t_lv) and t_lv[b] == own_lv[b] and t_slot[b] == own_slot[b]:
+                        if other_id in held:
+                            busy.add(b)
+                        else:
+                            others.setdefault(int(other_id), []).append(b)
         handed = [b for b in blocks if b not in busy]
         caches, lists = [kv_cache], [handed]
         for other_id, named in others.items():
@@ -341,9 +350,10 @@ class CacheLevelsRuntime:
             covered, retry = self._covered_end.get(req_id, 0), self._retry.get(req_id)
             if end <= covered and (retry is None or self.window_steps < retry[0]):
                 continue
-            levels = np.asarray(kv_cache.get_page_info(group)["level"])[self.first_block : end]
+            info = kv_cache.get_page_info(group)
+            levels = np.asarray(info["level"])[self.first_block : end]
             blocks = (self.first_block + np.flatnonzero(levels == 0)).tolist()
-            answers = self.transfer(req_id, blocks, GPU_LO) if blocks else []
+            answers = self.transfer(req_id, blocks, GPU_LO, owner_info=info) if blocks else []
             self._covered_end[req_id] = end
             if not any(a in (TransferResult.NO_SPACE, TransferResult.BUSY) for a in answers):
                 self._retry.pop(req_id, None)

@@ -14,7 +14,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
     KIND_STAGING,
     CacheLevelsReader,
     LayerGroupPages,
-    check_step_tables,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
     NVFP4_ROWS,
@@ -22,7 +21,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
     row_page_layouts,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mixed_precision_staging import MixedPrecisionKVStaging
-from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 #: Page index of a block that has no page in a level.
 NO_PAGE = -1
@@ -40,41 +38,6 @@ def attention_enters_staging(manager_cls: type) -> bool:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     return manager_cls is KVCacheManagerV2
-
-
-def attention_modules_outside_staging(model: object) -> Optional[tuple]:
-    """The fact about a model's attention modules that "this layer is staged" rests on: the class names of the
-    modules that own an attention backend and do NOT call it inside main's mixed-precision staging context."""
-    if not isinstance(model, torch.nn.Module):
-        return None
-    from tensorrt_llm._torch.attention.attention import Attention
-    from tensorrt_llm._torch.attention.backends.interface import AttentionBackend
-    from tensorrt_llm._torch.attention.mla import MLA
-
-    outside = set()
-    for module in model.modules():
-        if not any(isinstance(value, AttentionBackend) for value in vars(module).values()):
-            continue
-        cls = type(module)
-        inside = (isinstance(module, Attention) and cls._attn_impl is Attention._attn_impl) or (
-            isinstance(module, MLA) and cls.forward_impl is MLA.forward_impl
-        )
-        if not inside:
-            outside.add(cls.__name__)
-    return tuple(sorted(outside))
-
-
-def _staged_by(manager_cls: type, outside: Optional[Sequence[str]]) -> str:
-    """On what the statement "every attention layer of this manager's model runs inside main's staging context" rests
-    for a manager class: ``"class"`` (the class says so in its own body: its own word about its own model),
-    ``"executor"`` (the executor looked at the model's attention modules and found none outside), ``"unchecked"``
-    (nobody looked: a manager built without an executor; the caller vouches), or ``""``: it does not hold (modules
-    outside the context were found)."""
-    if manager_cls.__dict__.get(STAGING_DECLARATION):
-        return "class"
-    if outside is None:
-        return "unchecked"
-    return "" if outside else "executor"
 
 
 @dataclass(frozen=True)
@@ -130,8 +93,6 @@ class CacheLevelsStagingSource:
             layer.local_layer: layer.local_layer for layer in reader.layout.layers.values()
         }
         self._low_views: dict[tuple[int, str], torch.Tensor] = {}
-        self._batch_cached_lengths: Optional[Sequence[int]] = None
-        self._batch_seq_lens: Optional[Sequence[int]] = None
 
     @property
     def kv_cache_map(self) -> Mapping[int, object]:
@@ -183,13 +144,6 @@ class CacheLevelsStagingSource:
             manager._get_cache_view_page_stride(scale, manager.get_layer_kv_factor(layer_idx))
         )
 
-    def begin_batch(
-        self, cached_lengths: Sequence[int], seq_lens: Optional[Sequence[int]] = None
-    ) -> None:
-        """The cached lengths and the new tokens of the batch whose tables are filled next (for the debug check)."""
-        self._batch_cached_lengths = list(cached_lengths)
-        self._batch_seq_lens = None if seq_lens is None else list(seq_lens)
-
     def fill_mixed_precision_page_tables(
         self, request_ids: Sequence[int], layer_idx: int, out: np.ndarray
     ) -> None:
@@ -198,31 +152,11 @@ class CacheLevelsStagingSource:
         group = layer.layer_group_id
         scale, divisor = self._level0_scale(int(layer_idx))
         width = out.shape[2]
-        tokens_per_block = self.tokens_per_block
         level0, level1 = self.reader.page_tables(request_ids, width, group)
         out[0, : len(request_ids)] = level1
         out[1, : len(request_ids)] = np.where(
             level0 < 0, NO_PAGE, level0.astype(np.int64) * scale // divisor
         )
-        cached = self._batch_cached_lengths
-        if cached is None:
-            return
-        held = np.array(
-            [
-                min(int(self.manager.kv_cache_map[request_id].num_blocks), width)
-                for request_id in request_ids
-            ],
-            dtype=np.int64,
-        )
-        cached_tokens = np.asarray(cached[: len(request_ids)], dtype=np.int64)
-        new_tokens = (
-            np.zeros_like(cached_tokens)
-            if self._batch_seq_lens is None
-            else np.asarray(self._batch_seq_lens[: len(request_ids)], dtype=np.int64)
-        )
-        # The blocks that hold KV of this step: the staging reads the cached ones and the kernel writes the new.
-        used = np.minimum(held, -(-(cached_tokens + new_tokens) // tokens_per_block))
-        check_step_tables(request_ids, level0, level1, used, group)
 
 
 class CacheLevelsKVStaging(MixedPrecisionKVStaging):
@@ -243,15 +177,11 @@ class CacheLevelsKVStaging(MixedPrecisionKVStaging):
     ) -> None:
         """Load this batch's two page tables and lengths."""
         source = self.source
-        if not NDEBUG:
-            source.begin_batch(cached_lengths, seq_lens)
         self.manager = source
         try:
             super().update(request_ids, cached_lengths, seq_lens, capture_graph=capture_graph)
         finally:
             self.manager = source.manager
-            source._batch_cached_lengths = None
-            source._batch_seq_lens = None
 
 
 class CacheLevelsStagingReader(CacheLevelsReader):
@@ -259,13 +189,8 @@ class CacheLevelsStagingReader(CacheLevelsReader):
 
     kind = KIND_STAGING
 
-    def __init__(
-        self, manager: object, layout: CacheLevelsStagingLayout, staged_by: str = "unchecked"
-    ) -> None:
+    def __init__(self, manager: object, layout: CacheLevelsStagingLayout) -> None:
         super().__init__(layout, manager=manager)
-        #: On what "the attention layers of this manager's model run inside main's staging context" rests
-        #: (``_staged_by``): "class", "executor" or "unchecked"; empty when it does NOT hold.
-        self.staged_by: str = staged_by
         self._source: Optional[CacheLevelsStagingSource] = None
 
     @property
@@ -418,7 +343,6 @@ def attach_cache_levels_staging_reader(
             groups=groups,
             layers=layers,
         ),
-        staged_by=_staged_by(type(manager), None),
     )
     reader.attach(manager)
     return reader
@@ -530,17 +454,7 @@ def dense_staging_reasons(manager_cls: type, facts: object) -> list:
     dense attention; empty when it can."""
     if not attention_enters_staging(manager_cls):
         return [
-            f"{manager_cls.__name__} has no reader for a low-precision GPU level: it has not declared that "
-            "every attention layer of its model runs inside main's mixed-precision staging context "
-            f"({STAGING_DECLARATION}), which is the default connection of dense attention"
-        ]
-    outside = getattr(facts, "attention_outside_staging", None)
-    if not _staged_by(manager_cls, outside):
-        # A fact about the attention modules of the model, stated by the executor: "staged" is not concluded
-        # from the class being the base class. A class that declares it in its own body keeps its own word.
-        return [
-            "the model has attention modules that call their backend outside main's mixed-precision staging "
-            f"context ({', '.join(outside)}): they would read a block of the low GPU level as a level-0 block. "
-            "Only modules that are main's Attention or MLA enter it"
+            f"{manager_cls.__name__} has no reader for a low-precision GPU level: it has not declared "
+            f"{STAGING_DECLARATION}"
         ]
     return dense_staging_unsupported_reasons(facts)

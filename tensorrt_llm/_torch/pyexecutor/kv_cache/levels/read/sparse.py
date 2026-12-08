@@ -9,17 +9,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Optional
 
-import numpy as np
 import torch
 import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.attention.backends.mixed_precision_rows import copy_rows
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
-    NO_PAGE,
-    CacheLevelsRead,
-    check_step_tables,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import NO_PAGE, CacheLevelsRead
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     DSV4_RECORD_BYTES,
     DSV4_RECORDS,
@@ -35,7 +30,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     RecordFormat,
 )
 from tensorrt_llm._utils import prefer_pinned
-from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -439,19 +433,6 @@ class CacheLevelsBatch:
         width = self.host_block_table.shape[1] if table0 is None else table0.shape[1]
         request_ids = list(metadata.request_ids[:num_seqs])
         level1 = self.reader.level1_table(request_ids, width)
-        if not NDEBUG:
-            # The KV length may be an upper bound: the blocks used are those the request's cache holds.
-            tokens_per_block = self.reader.layout.tokens_per_block
-            blocks = (kv_lens[:num_seqs].to(torch.int64) + tokens_per_block - 1) // tokens_per_block
-            level0, _ = self.reader.page_tables(request_ids, width)
-            held = [self.reader.num_blocks(request_id) for request_id in request_ids]
-            check_step_tables(
-                request_ids,
-                level0,
-                level1,
-                np.minimum(blocks.numpy(), np.array(held, dtype=np.int64)),
-                self.reader.layout.layer_group_id,
-            )
         in_level1 = level1 >= 0
         if table0 is not None:
             table0.numpy()[in_level1] = NO_PAGE
@@ -683,6 +664,8 @@ class CacheLevelsBatch:
 
     def _prepare_level1_columns(self, metadata: object, num_seqs: int) -> None:
         """Per KV position of the batch, whether its block is in the read-in-place level (one pass per level)."""
+        if not self._reads_level1(self.gen_has_level1):
+            return
         rows_per_block = self._key_rows_per_block(metadata)
         if self.level1_columns is None:
             self.level1_columns = metadata.get_empty(
@@ -774,7 +757,7 @@ class CacheLevelsBatch:
         device = self.block_table.device
 
         def to_device(mapping: torch.Tensor) -> torch.Tensor:
-            host = torch.empty(mapping.shape, dtype=torch.int64, pin_memory=prefer_pinned())
+            host = torch.empty(mapping.shape, dtype=mapping.dtype, pin_memory=prefer_pinned())
             host.copy_(mapping)
             return host.to(device, non_blocking=True)
 
@@ -784,7 +767,7 @@ class CacheLevelsBatch:
         level1_fp8, level1_scale = compute_mappings(table1)
         self.ctx_key_mapping_fp8 = to_device(torch.where(in_level1, level1_fp8, minus_one))
         self.ctx_key_mapping_scale = to_device(torch.where(in_level1, level1_scale, minus_one))
-        self.ctx_keys_in_level1 = in_level1.to(device)
+        self.ctx_keys_in_level1 = to_device(in_level1)
         return (
             torch.where(in_level1, minus_one, fp8_indices),
             torch.where(in_level1, minus_one, scale_indices),

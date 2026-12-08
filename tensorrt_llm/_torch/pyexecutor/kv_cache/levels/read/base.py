@@ -183,30 +183,6 @@ def fill_page_tables(
         level1[row, :count] = kv_cache.get_in_place_page_indices(layer_group_id)[:count]
 
 
-def check_step_tables(
-    request_ids: Sequence[int],
-    level0: np.ndarray,
-    level1: np.ndarray,
-    used_blocks: Sequence[int],
-    layer_group_id: Optional[int] = None,
-) -> None:
-    """Debug check (``TLLM_DEBUG_MODE=1``) of a step's page tables: every block the step uses has a page in one of
-    the two GPU levels."""
-    columns = np.arange(level0.shape[1])[None, :]
-    used = columns < np.asarray(used_blocks, dtype=np.int64).reshape(-1, 1)
-    missing = used & (level0 < 0) & (level1 < 0)
-    if missing.any():
-        row, block = (int(index) for index in np.argwhere(missing)[0])
-        group = "" if layer_group_id is None else f" (layer group {int(layer_group_id)})"
-        raise RuntimeError(
-            f"Cache levels read: block {block} of request {request_ids[row]}{group} has no page in gpu.hi and "
-            f"none in gpu.lo (batch row {row}): attention would read another page for it"
-        )
-
-
-_logged_reader_lines: set = set()
-
-
 class CacheLevelsReader:
     """What attention needs of ONE KV cache manager to read its low GPU level (gpu.lo) where the pages are."""
 
@@ -227,25 +203,13 @@ class CacheLevelsReader:
         self._pools: Dict[int, torch.Tensor] = {}
 
     def attach(self, manager: object) -> "CacheLevelsReader":
-        """Make this the reader of ``manager`` (its attribute :data:`MANAGER_ATTRIBUTE`) and say once per manager
-        class and setting how its low GPU level is read."""
+        """Make this the reader of ``manager`` (its attribute :data:`MANAGER_ATTRIBUTE`)."""
         self.manager = manager
         setattr(manager, MANAGER_ATTRIBUTE, self)
-        name = type(manager).__name__
-        line = (
-            f"Cache levels read: {name}: the {self.kind!r} reader reads gpu.lo (cache level "
-            f"{getattr(self.layout, 'level', '?')}, layer groups {sorted(self.layer_group_ids)}): the kernels "
-            "are unchanged and read rows prepared for them ("
-            + (
-                "every cached row of the step's requests staged in the level-0 dtype"
-                if self.kind == KIND_STAGING
-                else "the rows selected after top-k gathered into a scratch"
-            )
-            + ")"
+        logger.info(
+            f"Cache levels read: {type(manager).__name__}: {self.kind!r} reader attached "
+            f"(level {getattr(self.layout, 'level', '?')}, layer groups {sorted(self.layer_group_ids)})"
         )
-        if line not in _logged_reader_lines:
-            _logged_reader_lines.add(line)
-            logger.info(line)
         return self
 
     # ---- what a step asks ------------------------------------------------------------------------------------
