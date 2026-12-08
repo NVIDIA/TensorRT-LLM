@@ -262,15 +262,16 @@ def test_curve_listener_survives_rejected_connection(curve_pair) -> None:
         messages.append(frames[1:])
         received.set()
 
-    router.start_listener(on_message)
-    with ZMQMessenger("DEALER", router.endpoint, auth=None) as plain:
-        plain.send([b"UNAUTHORIZED"])
-        with pytest.raises(ConnectionAuthenticationError):
-            plain.receive(timeout_ms=2000)
-    good.send([b"AUTHORIZED"])
-    assert received.wait(2)
-    assert messages == [[b"AUTHORIZED"]]
-    assert router.auth_failures >= 1
+    with router:
+        router.start_listener(on_message)
+        with ZMQMessenger("DEALER", router.endpoint, auth=None) as plain:
+            plain.send([b"UNAUTHORIZED"])
+            with pytest.raises(ConnectionAuthenticationError):
+                plain.receive(timeout_ms=2000)
+        good.send([b"AUTHORIZED"])
+        assert received.wait(2)
+        assert messages == [[b"AUTHORIZED"]]
+        assert router.auth_failures >= 1
 
 
 @contextmanager

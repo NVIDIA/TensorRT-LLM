@@ -45,6 +45,7 @@ from typing import List, Optional
 import numpy as np
 import pytest
 import torch
+import zmq
 
 import tensorrt_llm
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
@@ -1276,7 +1277,7 @@ def test_transfer_worker_v2_with_native_auth(
     gen_enable_dp: bool,
     is_mla: bool,
 ) -> None:
-    """Transfers succeed end to end with signed control messages on every worker."""
+    """Transfers succeed end to end with CURVE control connections on every worker."""
     setup = create_transfer_worker_setup(
         ctx_tp=ctx_tp,
         ctx_pp=ctx_pp,
@@ -1296,9 +1297,8 @@ def test_transfer_worker_v2_with_native_auth(
         messengers = [w._sender._messenger for w in workers] + [
             w._receiver._messenger for w in workers
         ]
-        assert all(m._signer is not None for m in messengers)
+        assert all(m._socket.mechanism == zmq.CURVE for m in messengers)
         assert sum(m.auth_failures for m in messengers) == 0
-        assert sum(m.replays_rejected for m in messengers) == 0
     finally:
         _shutdown_transfer_worker_setup(setup)
 
