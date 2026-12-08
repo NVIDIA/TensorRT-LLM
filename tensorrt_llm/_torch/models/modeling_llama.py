@@ -1376,9 +1376,6 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         if not text_prompt:
             raise ValueError("Text prompt is required but not provided")
 
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
-
         if 'image' not in multimodal_embedding:
             raise ValueError(
                 "Only image modality is supported for external multimodal embedding"
