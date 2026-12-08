@@ -34,7 +34,8 @@ image-probe row alike.
 
 Donor snapshot: a row that loads only the first decoder layers of a sharded
 checkpoint links only the shards those layers need, and its snapshot is named
-by the identity of exactly the linked files.
+by the identity of exactly the linked files. A checkpoint with a numbered layer
+stack outside `model.layers.` is rejected instead of losing that stack's shards.
 """
 
 from __future__ import annotations
@@ -647,6 +648,23 @@ def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> 
         for name, shard in _SHARDED_WEIGHT_MAP.items()
         if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
     }
+
+
+def test_first_layers_reject_a_layer_stack_outside_the_decoder(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    index_path = model_path / SAFETENSORS_INDEX
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    # A vision encoder layer that the load needs, in shard 2 beside decoder
+    # layer 1; a one-layer selection by layer number would leave shard 2 out.
+    index["weight_map"]["vision_tower.encoder.layers.20.mlp.fc1.weight"] = (
+        "model-00002-of-00004.safetensors"
+    )
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"'vision_tower\.encoder\.layers\.20\.mlp\.fc1\.weight'"):
+        first_layers_checkpoint_files(
+            model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
+        )
 
 
 def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(tmp_path: Path) -> None:

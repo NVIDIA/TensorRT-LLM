@@ -66,7 +66,9 @@ WORKER_PATH = Path(__file__).with_name("mx_e2e_worker.py")
 WEIGHT_SUFFIXES = frozenset({".bin", ".ckpt", ".gguf", ".pt", ".pth", ".safetensors"})
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # The decoder-layer number in a checkpoint tensor name such as `model.layers.3.mlp.gate.weight`.
-_DECODER_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_DECODER_LAYER_PATTERN = re.compile(r"^model\.layers\.(\d+)\.")
+# A numbered layer of any stack, such as a vision encoder's `vision_tower.encoder.layers.20.`.
+_ANY_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.\d+\.")
 MINIMUM_MODELEXPRESS_VERSION = Version("0.5.1")
 _MODELEXPRESS_VERSION_PREFIX = "MODELEXPRESS_VERSION="
 MX_PREFLIGHT_SCRIPT = """
@@ -358,8 +360,9 @@ def first_layers_checkpoint_files(
 
     A load with `model_kwargs={"num_hidden_layers": N}` reads the tensors of
     the decoder layers below `N` and every tensor outside the decoder layers.
-    The weight shards that hold none of these are left out; a kept shard can
-    still hold tensors of later layers, which the load ignores.
+    The decoder layers are the tensors under `model.layers.`. The weight shards
+    that hold none of these are left out; a kept shard can still hold tensors
+    of later layers, which the load ignores.
 
     Args:
         model_path: Checkpoint directory with a `model.safetensors.index.json`.
@@ -369,12 +372,24 @@ def first_layers_checkpoint_files(
     Returns:
         The files to keep, without the index, and the checkpoint's index
         restricted to the kept shards.
+
+    Raises:
+        ValueError: If a tensor belongs to a numbered layer outside
+            `model.layers.`. Whether `num_hidden_layers` limits that stack is
+            not known here, so its shards cannot be selected safely.
     """
-    index = json.loads((model_path / SAFETENSORS_INDEX).read_text(encoding="utf-8"))
+    index_path = model_path / SAFETENSORS_INDEX
+    index = json.loads(index_path.read_text(encoding="utf-8"))
     weight_map = index["weight_map"]
     kept_shards = set()
     for tensor_name, shard in weight_map.items():
-        layer = _DECODER_LAYER_PATTERN.search(tensor_name)
+        layer = _DECODER_LAYER_PATTERN.match(tensor_name)
+        if layer is None and _ANY_LAYER_PATTERN.search(tensor_name):
+            raise ValueError(
+                f"{index_path} maps {tensor_name!r}, a layer outside the `model.layers.` decoder "
+                "stack, so the first decoder layers' shards cannot be selected; load the full "
+                "checkpoint or teach `first_layers_checkpoint_files` that stack"
+            )
         if layer is None or int(layer.group(1)) < num_hidden_layers:
             kept_shards.add(shard)
     kept_files = tuple(

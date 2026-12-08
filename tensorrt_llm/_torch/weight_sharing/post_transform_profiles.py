@@ -115,7 +115,8 @@ DEEPSEEK_V3_MLA_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = (
 # layer owns a DSA indexer whose `wk` and `weights_proj` projections and
 # `k_norm` are fp32. `wk` holds the checkpoint's `wk` as loaded: for an FP8
 # checkpoint, its E4M3 values cast to fp32 without the `weight_scale_inv` block
-# scale, so a loader change that applies the scale needs a new ABI id. Every
+# scale. Dropping that scale is a known loader defect, not an intended layout;
+# fixing it changes these bytes and needs a new ABI id. Every
 # MoE layer has an fp32 `e_score_correction_bias` on the replicated BF16 router
 # and DeepGEMM Hopper routed experts (`w3_w1_weight` with the up projection
 # before the gate projection, `w2_weight`, and their FP32 block scales)
