@@ -9319,6 +9319,20 @@ def test_try_commit_generation_blocks_defers_partial_block() -> None:
     assert manager.get_num_committed_tokens(request.py_request_id) == 6
 
 
+def test_try_commit_generation_blocks_commits_every_step_under_helix() -> None:
+    """Under helix commit() is what advances history_length, so a step inside a block commits."""
+    request = _generation_request(max_beam_num_tokens=7)
+    kv_cache = _RecordingKVCache(num_committed_tokens=4)
+    manager = _deferring_manager(kv_cache)
+    manager._has_cp_helix = True
+
+    manager.try_commit_generation_blocks(request)
+
+    assert kv_cache.calls == [("commit", [4, 5])]
+    assert kv_cache.num_committed_tokens == 6
+    assert not manager._deferred_generation_commits
+
+
 @pytest.mark.parametrize(
     ("steps", "final_state", "expected_commit"),
     [

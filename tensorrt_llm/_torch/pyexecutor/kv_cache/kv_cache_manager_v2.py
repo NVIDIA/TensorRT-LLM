@@ -2488,6 +2488,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # deferred; see try_commit_generation_blocks. Created on first use. While an
     # entry exists kv_cache.num_committed_tokens lags; read get_num_committed_tokens.
     _deferred_generation_commits: Optional[dict[int, tuple[LlmRequest, int]]] = None
+    # try_commit_generation_blocks reads it on instances tests build without __init__.
+    _has_cp_helix: bool = False
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -7962,7 +7964,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
             return 0
-        committed = kv_cache.num_committed_tokens
+        committed = int(getattr(kv_cache, "num_committed_tokens", 0) or 0)
         deferred = self._deferred_generation_commits
         entry = deferred.get(request_id) if deferred else None
         return max(committed, entry[1]) if entry else committed
@@ -10198,10 +10200,14 @@ class KVCacheManagerV2(BaseResourceManager):
         if stable_token_count > start:
             tokens_per_block = self.tokens_per_block
             deferred = self._deferred_generation_commits
-            if not is_end and stable_token_count // tokens_per_block == start // tokens_per_block:
-                # Within a block KvCache::_commit only appends tokens: commit_min_snapshot is off
-                # under ALL_REUSABLE and update_resources already advanced history_length. The
-                # call that fills the block commits them, or a flush before close/suspend does.
+            if (
+                not is_end
+                and not self._has_cp_helix
+                and stable_token_count // tokens_per_block == start // tokens_per_block
+            ):
+                # Within a block KvCache::_commit only appends tokens: no min snapshot under
+                # ALL_REUSABLE, and update_resources advanced history_length (helix leaves that
+                # to commit()). The call that fills the block commits them, or a flush does.
                 if deferred is None:
                     deferred = self._deferred_generation_commits = {}
                 deferred[request.py_request_id] = (request, stable_token_count)
