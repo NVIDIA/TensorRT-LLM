@@ -1028,6 +1028,47 @@ def test_auto_late_new_client_fits_its_own_socket(logs):
     assert donor.close()
 
 
+def socket_zero_left(left):
+    """Socket 0 holds a 1 GiB transfer buffer, the headroom and ``left`` more."""
+
+    def meminfo(node):
+        free = GIB + shd.NODE_HEADROOM_BYTES + left if node == 0 else 4096 * GIB
+        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
+
+    return meminfo
+
+
+@pytest.mark.parametrize("left, lent", [(45 * MIB, 20 * MIB), (25 * MIB, 0)])
+def test_auto_late_share_is_fitted_by_its_slab_charge(logs, left, lent):
+    # 40 MiB is two 20 MiB granules but a 48 MiB charge; 20 MiB costs 32 MiB.
+    # With 25 MiB left even one granule does not fit, so nothing is set up.
+    donor = auto_donor(
+        head=False,
+        late_mode="new_client",
+        meminfo=socket_zero_left(left),
+        granularity=20 * MIB,
+        margin_per_gpu=0,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances == []
+    donor.register_late()
+    (clamp,) = records(logs, "LATE_CLAMPED")
+    assert clamp["bytes"] == lent
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [r["bytes"] for r in late] == ([lent] if lent else [])
+    assert len(FakeStore.instances) == (1 if lent else 0)
+    assert donor.close()
+
+
+def test_largest_granule_multiple_counts_whole_slabs():
+    assert shd.largest_granule_multiple(45 * MIB, 20 * MIB) == 20 * MIB
+    assert shd.largest_granule_multiple(25 * MIB, 20 * MIB) == 0
+    assert shd.largest_granule_multiple(48 * MIB, 20 * MIB) == 40 * MIB
+    assert shd.largest_granule_multiple(-1, 20 * MIB) == 0
+    assert shd.largest_granule_multiple(16 * GIB + MIB, GIB) == 16 * GIB
+
+
 @pytest.mark.parametrize(
     "job",
     [

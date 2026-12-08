@@ -126,6 +126,22 @@ _GIB = 1 << 30
 #: Mooncake 0.3.14 rounds every mounted segment up to whole 16 MiB slabs
 #: (``Slab::kSize`` in mooncake-store).
 SLAB_BYTES = 16 << 20
+
+
+def slab_rounded(size: int) -> int:
+    """The bytes Mooncake charges for a ``size``-byte segment."""
+    return -(-size // SLAB_BYTES) * SLAB_BYTES
+
+
+def largest_granule_multiple(budget: int, granularity: int) -> int:
+    """The largest multiple of ``granularity`` whose slab-rounded charge fits ``budget``."""
+    fit = max(0, budget) // granularity * granularity
+    # Rounding adds less than one slab, so this steps back at most a slab's worth.
+    while fit > 0 and slab_rounded(fit) > budget:
+        fit -= granularity
+    return fit
+
+
 #: Kept free on a socket beyond the share, so a bound allocation is refused
 #: here instead of invoking the OOM killer inside the bound node.
 NODE_HEADROOM_BYTES = 1 << 30
@@ -922,7 +938,7 @@ class StoreHostDonor:
         """
         # Mooncake rounds a segment up to whole slabs, and opening a client
         # also allocates its transfer buffer under the binding.
-        need = -(-size // SLAB_BYTES) * SLAB_BYTES + (self.local_buffer_size if client else 0)
+        need = slab_rounded(size) + (self.local_buffer_size if client else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
         if obtainable is not None and obtainable < need + NODE_HEADROOM_BYTES:
@@ -1042,8 +1058,8 @@ class StoreHostDonor:
                 fits.append(bound.room - self.local_size * (peak + auto.margin_per_gpu) - buffer)
         if not fits:
             return True
-        granularity = auto.granularity
-        fit = max(0, min(fits)) // granularity * granularity
+        # Mooncake bills whole slabs, so a share is sized by its rounded charge.
+        fit = largest_granule_multiple(min(fits), auto.granularity)
         if fit >= reg.bytes:
             return True
         clamped = {
@@ -1270,7 +1286,7 @@ class StoreHostDonor:
         if not bound.limited:
             return True
         peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
-        need = self.local_buffer_size + auto.granularity
+        need = self.local_buffer_size + slab_rounded(auto.granularity)
         fits = (
             bound.room is not None
             and bound.room - self.local_size * (peak + auto.margin_per_gpu) >= need
