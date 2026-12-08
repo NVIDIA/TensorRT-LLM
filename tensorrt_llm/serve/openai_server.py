@@ -2042,7 +2042,7 @@ class OpenAIServer(_VideoRoutesMixin):
             except asyncio.CancelledError:
                 if self.harmony_adapter is not None:
                     self.harmony_adapter.cleanup_stream_state(
-                        promise.request_id)
+                        str(promise.request_id))
                 raise
             except Exception:
                 logger.error(traceback.format_exc())

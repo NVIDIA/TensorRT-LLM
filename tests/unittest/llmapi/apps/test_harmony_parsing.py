@@ -1345,18 +1345,17 @@ def test_none_tokenizer_num_postprocess_workers():
 class TestIncompleteToolCallGuard:
     """Verify cleanup warnings using real Harmony token streams."""
 
-    def _make_adapter_state(self):
+    def _make_adapter_state(self, request_id="test-guard-tool"):
         from tensorrt_llm.serve.harmony_adapter import HarmonyAdapter
 
         adapter = HarmonyAdapter(harmony_input=False, harmony_output=False)
-        request_id = "test-guard-tool"
         state = adapter.create_stream_state(
             request_id=request_id, available_tools=None, tool_choice=None
         )
         return adapter, request_id, state
 
     def test_cancelled_server_stream_cleans_active_call(self):
-        adapter, request_id, state = self._make_adapter_state()
+        adapter, request_id, state = self._make_adapter_state(request_id="42")
         state.process_token_batch(
             adapter.encoding.encode(
                 ' to=functions.search<|channel|>analysis<|message|>{"q":',
@@ -1368,7 +1367,7 @@ class TestIncompleteToolCallGuard:
         class BlockingPromise:
 
             def __init__(self):
-                self.request_id = request_id
+                self.request_id = int(request_id)
                 self.prompt_token_ids = [1]
 
             def __aiter__(self):
