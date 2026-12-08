@@ -36,6 +36,9 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_attention_deco.py
+  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_parity.py -k "cutedsl_sol_kernel"
+  - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py::test_cutedsl_sol_dense_prefix_survives_cuda_graph_capture
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_sol_attention.py
   # - unittest/_torch/modeling -k "modeling_qwen3" # https://nvbugs/5234573
   - unittest/_torch/attention/test_attention_mla.py
   - unittest/_torch/attention/test_pixtral_head104_attention.py

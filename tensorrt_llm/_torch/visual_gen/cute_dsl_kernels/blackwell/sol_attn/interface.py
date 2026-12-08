@@ -7,12 +7,14 @@ import functools
 import torch
 
 BLOCK_SIZE = 64
-# TensorRT-LLM ships the SM100 kernel only. It serves both datacenter Blackwell
-# steppings: the CuTe DSL JIT targets the device it compiles on and the kernel
-# body uses no SM100-exclusive construct (measured identical on B200 and B300).
+# The SM100 kernel serves both datacenter Blackwell steppings: the CuTe DSL JIT
+# targets the device it compiles on and the kernel body uses no SM100-exclusive
+# construct (measured identical on B200 and B300). RTX Blackwell (SM120) has no
+# tcgen05/TMEM and uses its own warp-MMA kernel.
 _CUTE_BACKENDS = {
     (10, 0): "cute_sm100",  # B200 / GB200
     (10, 3): "cute_sm100",  # B300 / GB300
+    (12, 0): "cute_sm120",  # RTX Blackwell
 }
 _compiled = {}
 
@@ -106,8 +108,8 @@ def get_sol_attn_backend(device: torch.device | str | int | None = None) -> str:
 def _validate_cute(arch, tokens, kv_splits):
     if kv_splits != 1:
         raise ValueError(
-            "kv_splits=2/4 was an SM90-only path; this build ships the SM100 "
-            "kernel only, so kv_splits must be 1."
+            "kv_splits=2/4 was an SM90-only path; the shipped Blackwell "
+            "kernels require kv_splits=1."
         )
     route_groups = ((tokens + 63) // 64 + 63) // 64
     if kv_splits > route_groups:
@@ -163,6 +165,41 @@ def _compile_sm100(
     return compiled, args
 
 
+def _compile_sm120(
+    key,
+    tensors,
+    scale,
+    sink_start_block,
+    sink_end_block,
+    stream,
+):
+    import cutlass.cute as cute
+
+    from .sm120 import make_kernel
+
+    operator = make_kernel()
+    args = _to_cute_tensors(tensors)
+    compiled = cute.compile(
+        operator,
+        *args,
+        scale,
+        sink_start_block,
+        sink_end_block,
+        stream=stream,
+        options="--enable-tvm-ffi",
+    )
+    _compiled[key] = compiled
+    return compiled, args
+
+
+# Compiler per kernel name in _CUTE_BACKENDS, so a new architecture mapped to
+# an existing kernel name compiles that kernel rather than a default.
+_COMPILERS = {
+    "cute_sm100": _compile_sm100,
+    "cute_sm120": _compile_sm120,
+}
+
+
 def _sol_attn_cute(
     q,
     k,
@@ -211,7 +248,8 @@ def _sol_attn_cute(
         tensors = [q, k, v, output, kc, vc, threshold, lse]
         compiled = _compiled.get(key)
         if compiled is None:
-            compiled, args = _compile_sm100(
+            compile_kernel = _COMPILERS[_CUTE_BACKENDS[arch]]
+            compiled, args = compile_kernel(
                 key,
                 tensors,
                 scale,
@@ -261,7 +299,7 @@ def sol_attn(
     if kv_splits != 1:
         raise ValueError(
             "kv_splits must be 1; the 2/4 path was SM90-only and this build "
-            "ships SM100 kernels only."
+            "ships Blackwell kernels with one split only."
         )
     _backend_for_arch(arch)  # raises on an architecture with no kernel
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)

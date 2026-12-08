@@ -817,17 +817,30 @@ def test_cutedsl_supported_archs_match_kernel_dispatch_map() -> None:
 
 
 @_CPU_ONLY
-def test_cutedsl_datacenter_blackwell_archs_are_supported() -> None:
-    """Both datacenter Blackwell steppings dispatch to the vendored kernel."""
+def test_cutedsl_blackwell_archs_are_supported() -> None:
+    """Blackwell architectures dispatch to their vendored kernels."""
 
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.sol_attn import interface
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_attention import (
+        SolAttention,
+    )
 
+    expected = {(10, 0): "cute_sm100", (10, 3): "cute_sm100", (12, 0): "cute_sm120"}
+    assert interface._CUTE_BACKENDS == expected
     # Resolve, don't just look up: a malformed value would satisfy a key check
     # and then fail at dispatch.
-    for arch in ((10, 0), (10, 3)):
-        kernel = interface._backend_for_arch(arch, cute_available=True)
-        assert kernel in interface._CUTE_BACKENDS.values()
-        assert isinstance(kernel, str) and kernel
+    for arch, kernel in expected.items():
+        assert interface._backend_for_arch(arch, cute_available=True) == kernel
+    # Every kernel name has its own compiler, so an architecture added to the
+    # map compiles the kernel it names rather than a default.
+    assert interface._COMPILERS == {
+        "cute_sm100": interface._compile_sm100,
+        "cute_sm120": interface._compile_sm120,
+    }
+    # The catalog op (also MiniMax-H3 V2's runtime gate) may only claim
+    # architectures the kernel map serves.
+    served = {f"sm_{major}{minor}" for major, minor in interface._CUTE_BACKENDS}
+    assert {arch.value for arch in SolAttention.ARCHS} <= served
 
 
 @_CPU_ONLY
