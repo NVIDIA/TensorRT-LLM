@@ -104,6 +104,13 @@ def _skip_capture_warmup_requested() -> bool:
     return requested
 
 
+def _qsa_plan_drops() -> int:
+    """How many times the QSA PrimTS sparse core has dropped its prepared plans (``plan_drops``)."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import plan_drops
+
+    return plan_drops()
+
+
 def _make_single_token_context_graph_batch(
     scheduled_requests: ScheduledRequests,
     is_multimodal_decode_compatible: Callable[[LlmRequest], bool] | None = None,
@@ -469,6 +476,7 @@ class DecoderCudaGraphs:
                     not (warm_up_before_capture or self._autotunes_lora()), with_mxfp8_tuning=True
                 )
                 self._agree_tactics_per_shape = may_skip
+                qsa_plan_drops = _qsa_plan_drops()
                 try:
                     self.run_cuda_graph_warmup(resource_manager)
                 finally:
@@ -477,8 +485,12 @@ class DecoderCudaGraphs:
                 self.reset_padding_dummies()
                 # A rank whose tuned tactics the ranks' agreement at the end of the warmup-only
                 # pass still changed has not run them, so every rank keeps the eager forwards.
-                self.cuda_graph_runner.skip_capture_warmup = (
-                    may_skip and self._agree_skip_capture_warmup(not self._retuned_tactics)
+                # So does a rank whose QSA PrimTS core dropped plans that pass prepared (a shape
+                # needed a larger workspace): a capture cannot prepare its shape again.
+                self.cuda_graph_runner.skip_capture_warmup = may_skip and (
+                    self._agree_skip_capture_warmup(
+                        not self._retuned_tactics and _qsa_plan_drops() == qsa_plan_drops
+                    )
                 )
                 try:
                     # Captured graphs keep the MoE communication timeouts that were

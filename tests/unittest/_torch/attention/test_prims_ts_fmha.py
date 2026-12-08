@@ -15,7 +15,7 @@
 
 import math
 from collections.abc import Iterator
-from dataclasses import asdict, replace
+from dataclasses import MISSING, asdict, fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
@@ -2177,71 +2177,82 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     assert fmha._mla_decode_wrappers == {}
 
 
-def test_workspace_grown_in_place_replans_the_cached_decode_plans() -> None:
-    """A workspace grown in place (a later CUDA-graph warmup shape's preparation
-    resized the same tensor) keeps every cached decode plan: each is made again
-    on the new allocation, a standard decode's at the tail its batch reserves.
-    Capture then finds each shape the warmup-only pass planned."""
+def _plan_state_with(state_type: type, **values: object) -> object:
+    """A ``state_type`` plan state holding ``values``, with None in its other required fields."""
+    required = {
+        field.name: None
+        for field in fields(state_type)
+        if field.default is MISSING and field.default_factory is MISSING
+    }
+    return state_type(**{**required, **values})
+
+
+def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -> None:
+    """A workspace grown in place (a later CUDA graph warmup shape resized the same tensor) keeps
+    every cached decode plan: its views are bound again on the new allocation without planning, a
+    standard decode's at the tail its batch reserves and an MLA decode's on the whole workspace.
+    This is safe inside a capture, which then finds each shape the warmup-only pass planned. A plan
+    whose scratch no longer fits is dropped."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    decode_layout = prims_decode_module._make_decode_workspace_layout(
+        ((2, 4), (2,), (4,)), torch.bfloat16, use_separate_reduction_kernel=False
+    )
+    mla_layout = prims_mla_module._make_mla_workspace_layout(64, 1, 1, include_lse=False)
+    scratch = decode_layout.total_bytes
+    # Sizes off the 32-byte grid, so the tail's offset rounds down to it.
+    before, after = max(scratch, mla_layout.total_bytes) + 100, 3 * scratch + 1000
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
-    workspace = torch.empty(256, dtype=torch.uint8)
+    workspace = torch.empty(before, dtype=torch.uint8)
     fmha._update_workspace_allocation(workspace)
-    decode, mla = Mock(), Mock()
+    tail = workspace[(before - scratch) // 32 * 32 :][:scratch]
+    decode = Mock()
+    decode._plan_state = _plan_state_with(
+        prims_decode_module._DecodePlanState,
+        device=workspace.device,
+        workspace_buffer=tail,
+        workspace_layout=decode_layout,
+        workspace=prims_decode_module._bind_decode_workspace(tail, decode_layout),
+    )
+    mla = Mock()
+    mla._plan_state = _plan_state_with(
+        prims_mla_module._MLADecodePlanState,
+        device=workspace.device,
+        workspace_buffer=workspace,
+        workspace_layout=mla_layout,
+        workspace_views=prims_mla_module._bind_mla_workspace(workspace, mla_layout),
+    )
     fmha._decode_wrappers[4] = decode
-    fmha._decode_plan_args[4] = (("cuda", 4), {"max_q_len": 1}, 64)
     fmha._mla_decode_wrappers[(4, 1)] = mla
-    fmha._mla_decode_plan_args[(4, 1)] = {"batch_size": 4}
 
+    workspace.resize_(after)
     fmha._update_workspace_allocation(workspace)
+
     decode.plan.assert_not_called()
     mla.plan.assert_not_called()
-
-    workspace.resize_(1000)
-    fmha._update_workspace_allocation(workspace)
-
-    decode.plan.assert_called_once()
-    assert decode.plan.call_args.args == ("cuda", 4)
-    kwargs = dict(decode.plan.call_args.kwargs)
-    scratch = kwargs.pop("workspace_buffer")
-    assert kwargs == {"max_q_len": 1}
-    assert scratch.numel() == 64
-    assert scratch.data_ptr() == workspace.data_ptr() + (1000 - 64) // 32 * 32
-    mla.plan.assert_called_once()
-    kwargs = dict(mla.plan.call_args.kwargs)
-    root = kwargs.pop("workspace_buffer")
-    assert kwargs == {"batch_size": 4, "zero_empty_rows": False}
-    assert (root.data_ptr(), root.numel()) == (workspace.data_ptr(), 1000)
     assert fmha._decode_wrappers == {4: decode}
     assert fmha._mla_decode_wrappers == {(4, 1): mla}
+    tail = workspace[(after - scratch) // 32 * 32 :][:scratch]
+    assert tail.numel() == scratch
+    state = decode._plan_state
+    assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
+        tail.data_ptr(),
+        scratch,
+    )
+    views = prims_decode_module._bind_decode_workspace(tail, decode_layout)
+    assert state.workspace.partial_o.data_ptr() == views.partial_o.data_ptr()
+    assert state.workspace.split_kv_counter.data_ptr() == views.split_kv_counter.data_ptr()
+    state = mla._plan_state
+    assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
+        workspace.data_ptr(),
+        after,
+    )
+    assert state.workspace_views.kernel_workspace.data_ptr() == workspace.data_ptr()
 
-
-def test_grown_workspace_is_followed_before_a_capture_not_inside_it(monkeypatch) -> None:
-    """follow_workspace_allocations makes the cached decode plans again on a workspace grown in
-    place, so a capture right after it plans nothing; a capture that would plan raises instead
-    of recording the planning into the graph."""
-    attn = _Attention()
-    fmha = PrimsTSFmha(attn)
-    workspace = torch.empty(256, dtype=torch.uint8)
+    workspace.resize_(16)
     fmha._update_workspace_allocation(workspace)
-    decode = Mock()
-    fmha._decode_wrappers[4] = decode
-    fmha._decode_plan_args[4] = (("cuda", 4), {"max_q_len": 1}, 64)
-
-    workspace.resize_(1000)
-    prims_ts_module.follow_workspace_allocations()
-    decode.plan.assert_called_once()
-    scratch = decode.plan.call_args.kwargs["workspace_buffer"]
-    assert scratch.data_ptr() == workspace.data_ptr() + (1000 - 64) // 32 * 32
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    fmha._update_workspace_allocation(workspace)
-    decode.plan.assert_called_once()
-
-    workspace.resize_(2000)
-    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
-        fmha._update_workspace_allocation(workspace)
-    decode.plan.assert_called_once()
-    assert fmha._decode_wrappers == {4: decode}
+    assert fmha._decode_wrappers == {}
+    assert fmha._mla_decode_wrappers == {}
 
 
 def _get_test_mla_wrapper(

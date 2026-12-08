@@ -248,29 +248,12 @@ def _run_abi(run_args) -> tuple:
 
 
 class _Plan:
-    __slots__ = ("wrapper", "abi", "workspace")
+    __slots__ = ("wrapper", "abi")
 
-    def __init__(self, wrapper, workspace: torch.Tensor) -> None:
+    def __init__(self, wrapper) -> None:
         self.wrapper = wrapper
         # Run ABI of the last validated launch; None until one succeeds.
         self.abi: tuple | None = None
-        # The workspace the plan was made on, which it keeps using after the
-        # core outgrows it.
-        self.workspace = workspace
-
-    def retire(self) -> None:
-        """Protect the plan's storage, about to be released, from eager uses still queued.
-
-        PrimTS launches use one ordered lane, while the tensors may have been
-        allocated on another stream.
-        """
-        stream = torch.cuda.current_stream(self.workspace.device)
-        self.workspace.record_stream(stream)
-        prepared = self.wrapper._prepared_plan
-        if prepared is not None:
-            offsets = prepared._attention_plan._qo_indptr
-            if offsets is not None:
-                offsets.record_stream(stream)
 
 
 class _PrimsTSSparseCore:
@@ -284,15 +267,27 @@ class _PrimsTSSparseCore:
         self._qo_indptr_buffer_key: tuple | None = None
         self._host_route_offsets: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         self._lock = threading.Lock()
+        # Workspace replacements that dropped prepared plans (see plan_drops()).
+        self.plan_drops = 0
 
     def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
-        """The workspace of a new plan: the current one, replaced by a larger one when it is too small.
-
-        The plans made on a replaced workspace keep it (see run()).
-        """
         ws = self._workspace
         if ws is None or ws.device != device or ws.numel() < nbytes:
+            if ws is not None:
+                # PrimTS launches use one ordered lane. Protect eager uses still
+                # queued on that lane when tensors were allocated on another stream.
+                stream = torch.cuda.current_stream(ws.device)
+                ws.record_stream(stream)
+                for plan in self._plans.values():
+                    prepared = plan.wrapper._prepared_plan
+                    if prepared is not None:
+                        offsets = prepared._attention_plan._qo_indptr
+                        if offsets is not None:
+                            offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+            if self._plans:
+                self.plan_drops += 1
+            self._plans.clear()
             self._workspace = ws
         return ws
 
@@ -449,17 +444,6 @@ class _PrimsTSSparseCore:
             )
         with self._lock:
             plan = self._plans.get(key)
-            if (
-                plan is not None
-                and plan.workspace is not self._workspace
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                # Made on a workspace the core has since outgrown: an eager run plans
-                # again on the current one. A capture keeps the plan (its first run,
-                # which must be eager, is behind it) and retains its workspace.
-                plan.retire()
-                del self._plans[key]
-                plan = None
             if plan is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("QSA PrimTS plan must be prepared before CUDA-graph capture")
@@ -495,16 +479,18 @@ class _PrimsTSSparseCore:
                     kv_dtype=k_cache.dtype,
                     out_dtype=out_dtype,
                 )
-                plan = self._plans[key] = _Plan(wrapper, workspace)
+                plan = self._plans[key] = _Plan(wrapper)
             else:
                 resources = _graph_resources.get()
                 if resources is not None or torch.cuda.is_current_stream_capturing():
                     # Retain the prepared state itself since the wrapper can replace it.
                     prepared = plan.wrapper._prepared_plan
+                    workspace = self._workspace
+                    assert workspace is not None
                     if prepared is not None:
                         if resources is None:
                             resources = self._unmanaged_graph_resources
-                        resources[id(prepared)] = (prepared, plan.workspace)
+                        resources[id(prepared)] = (prepared, workspace)
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (
@@ -554,6 +540,16 @@ class _PrimsTSSparseCore:
 
 
 _CORE = _PrimsTSSparseCore()
+
+
+def plan_drops() -> int:
+    """How many times a new shared workspace has dropped the prepared plans of the process-wide core.
+
+    The next eager run of each dropped shape prepares it again. A CUDA graph capture of that shape
+    with no eager run first cannot, so a capture pass skips its eager forwards only when no plan
+    was dropped since the warmup-only pass prepared them.
+    """
+    return _CORE.plan_drops
 
 
 def prims_ts_sparse_gqa(

@@ -393,20 +393,9 @@ class TestCaptureReplayStaticTensors:
         if kind == "decoder":
             assert names.count("trtllm::model_forward") == runner.WARMUP_STEPS + 1
 
-    def test_capture_after_the_warmup_only_pass_skips_its_warmup_forwards(
-        self, monkeypatch
-    ) -> None:
+    def test_capture_after_the_warmup_only_pass_skips_its_warmup_forwards(self) -> None:
         """With skip_capture_warmup, a capture after the warmup-only pass ran its shape runs no
-        eager forward before the stream capture, and the graph replays like the eager forward.
-        PrimTS layers follow their workspaces right before that capture, outside it."""
-        from tensorrt_llm._torch.attention.backends.fmha import prims_ts
-
-        follows: list[bool] = []
-        monkeypatch.setattr(
-            prims_ts,
-            "follow_workspace_allocations",
-            lambda: follows.append(torch.cuda.is_current_stream_capturing()),
-        )
+        eager forward before the stream capture, and the graph replays like the eager forward."""
         batch_size = 1
         runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
         key = KeyType(batch_size=batch_size, draft_len=0)
@@ -426,14 +415,12 @@ class TestCaptureReplayStaticTensors:
         )
         runner.is_warmup_only = False
         assert capturing == [False] * runner.WARMUP_STEPS
-        assert follows == []
         capturing.clear()
 
         runner.capture(
             key, forward_fn, self._make_inputs(attn_metadata, num_tokens, batch_size, value=5)
         )
         assert capturing == [True]
-        assert follows == [False]
 
         logits_cuda_graph = runner.replay(
             key, self._make_inputs(attn_metadata, num_tokens, batch_size, value=2)

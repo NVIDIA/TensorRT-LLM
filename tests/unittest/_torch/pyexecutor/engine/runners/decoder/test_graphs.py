@@ -1490,18 +1490,29 @@ def test_skip_capture_warmup_rejects_the_single_pass_switch(
 
 
 @pytest.mark.cpu_only
-def test_skip_capture_warmup_keeps_the_eager_forwards_after_a_retune() -> None:
+@pytest.mark.parametrize("cause", ["retune", "qsa_plan_drop"])
+def test_skip_capture_warmup_keeps_the_eager_forwards_after_a_retune_or_a_plan_drop(
+    monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
     """A rank whose tuned tactics the ranks' agreement changed after the warmup-only pass has
-    not run them yet, so its capture pass runs the eager forwards."""
+    not run them yet, and one whose QSA PrimTS core dropped prepared plans during that pass (a
+    later shape needed a larger workspace) cannot prepare them inside a capture, so its capture
+    pass runs the eager forwards."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
+
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
     graphs = decoder_graphs(decoder_config(), cuda_graph_runner=_capture_pass_runner())
     runner = graphs.cuda_graph_runner
     observed: list[bool] = []
 
     def record_pass(_rm: object) -> None:
-        if runner.is_warmup_only:
+        if not runner.is_warmup_only:
+            observed.append(runner.skip_capture_warmup)
+        elif cause == "retune":
             graphs._retuned_tactics += 1
         else:
-            observed.append(runner.skip_capture_warmup)
+            core.plan_drops += 1
 
     with (
         patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),

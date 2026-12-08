@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import weakref
@@ -64,20 +65,67 @@ if TYPE_CHECKING:
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 _WORKSPACE_ALIGNMENT = 32
 
-# The PrimTS layers whose cached decode plans follow their shared workspace (_update_workspace_allocation).
-_WORKSPACE_FOLLOWERS: weakref.WeakSet[PrimsTSFmha] = weakref.WeakSet()
 
+def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Tensor) -> bool:
+    """Bind a standard decode plan's scratch views to the tail its batch reserves in ``root_bytes``.
 
-def follow_workspace_allocations() -> None:
-    """Make each PrimTS layer's cached decode plans again on its workspace's current allocation.
-
-    A layer does so in its own next forward. Call this outside capture before a CUDA graph capture that has no
-    eager forward of its shape first: there the layer's next forward is the capture, which must not plan.
+    Workaround until PrimTS exposes a public rebind of a plan's workspace: the plan state keeps
+    its static workspace layout and compiled kernels, so only the views change. This allocates
+    nothing and launches no kernel. No scratch needs initializing: run_generation zeroes the
+    split-KV counter before every launch that reads it, fixed-length queries use the plan's own
+    offsets, and attention sinks are compiled out. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
     """
-    for layer in list(_WORKSPACE_FOLLOWERS):
-        workspace = layer._workspace_ref() if layer._workspace_ref is not None else None
-        if workspace is not None:
-            layer._update_workspace_allocation(workspace)
+    from tensorrt_llm._torch.attention.backends.prims_ts.decode import (
+        _bind_decode_workspace,
+        _validate_workspace_buffer,
+    )
+
+    state = wrapper._plan_state
+    scratch_bytes = state.workspace_buffer.numel() * state.workspace_buffer.element_size()
+    # The tail prepare_workspace reserves for this batch's scratch (_get_decode_workspace).
+    offset = (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
+    if offset < 0:
+        return False
+    buffer = root_bytes[offset : offset + scratch_bytes]
+    try:
+        _validate_workspace_buffer(
+            buffer, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper._plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=buffer,
+        workspace=_bind_decode_workspace(buffer, state.workspace_layout),
+    )
+    return True
+
+
+def _rebind_mla_decode_plan(
+    wrapper: BatchMLADecodePagedTSWrapper, root_bytes: torch.Tensor
+) -> bool:
+    """Bind an MLA decode plan's scratch views to ``root_bytes``, like _rebind_decode_plan.
+
+    MLA planning initializes no scratch either. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
+    """
+    from tensorrt_llm._torch.attention.backends.prims_ts.decode import _validate_workspace_buffer
+    from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import _bind_mla_workspace
+
+    state = wrapper._plan_state
+    try:
+        _validate_workspace_buffer(
+            root_bytes, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper._plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=root_bytes,
+        workspace_views=_bind_mla_workspace(root_bytes, state.workspace_layout),
+    )
+    return True
 
 
 @cache
@@ -306,14 +354,11 @@ class PrimsTSFmha(PhasedFmha):
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
         self._mla_fp8_scales: tuple[float, float] | None = None
-        # Decode plans retain views into the shared workspace and follow its
-        # underlying allocation (_update_workspace_allocation): the allocation,
-        # its tensor, and the arguments each cached decode plan was made with
-        # (standard decode: positional and keyword arguments and scratch bytes).
+        # Decode plans retain views into the shared workspace, which
+        # _update_workspace_allocation keeps on its current allocation: the
+        # allocation they are bound to and the tensor it belongs to.
         self._workspace_allocation: Optional[tuple[object, ...]] = None
         self._workspace_ref: Optional[weakref.ref[torch.Tensor]] = None
-        self._decode_plan_args: dict[int, tuple[tuple[Any, ...], dict[str, Any], int]] = {}
-        self._mla_decode_plan_args: dict[tuple[int, int], dict[str, Any]] = {}
         # Byte range reserved for PrimTS decode scratch within the caller-owned
         # shared FMHA workspace.
         self._decode_workspace_offset_bytes: Optional[int] = None
@@ -939,12 +984,13 @@ class PrimsTSFmha(PhasedFmha):
     def _update_workspace_allocation(self, workspace: torch.Tensor) -> None:
         """Keep the decode plans, which retain views into the workspace, on its current allocation.
 
-        When the workspace grew in place (a later shape's preparation resized the same tensor), the cached plans
-        are made again on the new allocation, so every shape planned so far stays planned for CUDA graph capture.
-        Inside a capture this raises instead, as planning launches kernels the graph would record:
-        follow_workspace_allocations makes them again before a capture with no eager forward first.
-        The plans of another workspace, or of a workspace too small for a plan's scratch, are dropped, as are all
-        of them when planning again fails.
+        When the workspace grew in place (a shape's preparation resized the same tensor, maybe in
+        another layer), each cached plan's views are bound again on the new allocation without
+        planning: a standard decode plan on the tail its batch reserves, an MLA plan on the whole
+        workspace. Binding allocates nothing and launches no kernel, so it is also safe inside a
+        CUDA graph capture, and every shape planned so far stays planned for capture. A plan whose
+        scratch does not fit is dropped, as are all the plans of another workspace; the next
+        forward of a dropped shape plans it again.
         """
 
         storage = workspace.untyped_storage()
@@ -958,53 +1004,19 @@ class PrimsTSFmha(PhasedFmha):
         )
         if allocation == self._workspace_allocation:
             return
-        same_workspace = self._workspace_ref is not None and self._workspace_ref() is workspace
-        self._workspace_ref = weakref.ref(workspace)
-        _WORKSPACE_FOLLOWERS.add(self)
-        root_bytes = workspace.reshape(-1).view(torch.uint8)
-        if not same_workspace or any(
-            scratch_bytes > root_bytes.numel()
-            for _, _, scratch_bytes in self._decode_plan_args.values()
-        ):
-            # A plan of another workspace, or one whose scratch no longer fits, is dropped.
-            self._clear_decode_plans()
-            self._workspace_allocation = allocation
-            return
-        if torch.cuda.is_current_stream_capturing() and (
-            self._decode_plan_args or self._mla_decode_plan_args
-        ):
-            raise RuntimeError(
-                "PrimTS decode plans must be made again on the grown workspace before CUDA graph "
-                "capture (follow_workspace_allocations)."
-            )
-        # The allocation is current only once every plan is made again on it.
-        self._workspace_allocation = None
-        try:
-            for batch_size, (args, kwargs, scratch_bytes) in self._decode_plan_args.items():
-                # The tail prepare_workspace reserves for this batch's scratch on the grown workspace.
-                offset = (
-                    (root_bytes.numel() - scratch_bytes)
-                    // _WORKSPACE_ALIGNMENT
-                    * _WORKSPACE_ALIGNMENT
-                )
-                self._decode_wrappers[batch_size].plan(
-                    *args, **kwargs, workspace_buffer=root_bytes[offset : offset + scratch_bytes]
-                )
-            for key, kwargs in self._mla_decode_plan_args.items():
-                self._mla_decode_wrappers[key].plan(
-                    **kwargs, workspace_buffer=root_bytes, zero_empty_rows=False
-                )
-        except BaseException:
-            # The next forward of each shape plans it again.
-            self._clear_decode_plans()
-            raise
+        if self._workspace_ref is None or self._workspace_ref() is not workspace:
+            self._decode_wrappers.clear()
+            self._mla_decode_wrappers.clear()
+        else:
+            root_bytes = workspace.reshape(-1).view(torch.uint8)
+            for batch_size, wrapper in list(self._decode_wrappers.items()):
+                if not _rebind_decode_plan(wrapper, root_bytes):
+                    del self._decode_wrappers[batch_size]
+            for key, wrapper in list(self._mla_decode_wrappers.items()):
+                if not _rebind_mla_decode_plan(wrapper, root_bytes):
+                    del self._mla_decode_wrappers[key]
         self._workspace_allocation = allocation
-
-    def _clear_decode_plans(self) -> None:
-        self._decode_wrappers.clear()
-        self._decode_plan_args.clear()
-        self._mla_decode_wrappers.clear()
-        self._mla_decode_plan_args.clear()
+        self._workspace_ref = weakref.ref(workspace)
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1085,7 +1097,7 @@ class PrimsTSFmha(PhasedFmha):
         from tensorrt_llm._torch.attention.backends.prims_ts.decode import BatchDecodePagedTSWrapper
 
         wrapper = BatchDecodePagedTSWrapper(kv_layout="HND")
-        args = (
+        wrapper.plan(
             workspace_buffer.device,
             batch_size,
             num_qo_heads,
@@ -1093,8 +1105,6 @@ class PrimsTSFmha(PhasedFmha):
             head_dim,
             page_size,
             max_kv_len,
-        )
-        kwargs = dict(
             max_q_len=seq_len_q,
             packed_query=False,
             q_dtype=q_dtype,
@@ -1102,19 +1112,11 @@ class PrimsTSFmha(PhasedFmha):
             out_dtype=output_dtype,
             mask_type=mask_type,
             window_left=window_left,
+            workspace_buffer=workspace_buffer,
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
-        wrapper.plan(*args, **kwargs, workspace_buffer=workspace_buffer)
         self._decode_wrappers[batch_size] = wrapper
-        # Planning again on a grown workspace needs only the scales' types, since each launch
-        # passes the current scales. A tensor scale can be a view into the workspace that grows,
-        # so the plan keeps a copy.
-        for name in ("softmax_scale", "output_scale"):
-            scale = kwargs[name]
-            if isinstance(scale, torch.Tensor):
-                kwargs[name] = scale.clone()
-        self._decode_plan_args[batch_size] = (args, kwargs, workspace_buffer.numel())
         return wrapper
 
     def _get_or_plan_mla_decode_wrapper(
@@ -1173,7 +1175,6 @@ class PrimsTSFmha(PhasedFmha):
         wrapper.plan(**plan_kwargs, workspace_buffer=workspace_buffer, zero_empty_rows=False)
         self._mla_decode_plan_profiles.add(_MlaDecodePlan(**plan_kwargs))
         self._mla_decode_wrappers[key] = wrapper
-        self._mla_decode_plan_args[key] = plan_kwargs
         return wrapper
 
     @staticmethod
@@ -1412,7 +1413,6 @@ class PrimsTSFmha(PhasedFmha):
             if self._mla_decode_plan_capacity != max_seq_len:
                 if self._mla_decode_plan_capacity is not None:
                     self._mla_decode_wrappers.clear()
-                    self._mla_decode_plan_args.clear()
                     self._mla_decode_plan_profiles.clear()
                 self._mla_decode_plan_capacity = max_seq_len
 

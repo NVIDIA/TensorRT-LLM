@@ -399,6 +399,9 @@ class CUDAGraphRunner:
     _adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
     # Whether _agree_graph_shape can agree on a replay key (config.skip_adp_count_gather).
     _agreement_carries_replay_key = True
+    # Set for a capture pass whose shapes were all warmed by the warmup-only
+    # pass: capture() then starts without an eager forward.
+    skip_capture_warmup: bool = False
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -466,9 +469,6 @@ class CUDAGraphRunner:
         # CUDA graphs.  Use allow_capture() context manager during warmup.
         self._capture_allowed = False
         self.is_warmup_only = False
-        # Set for a capture pass whose shapes were all warmed by the
-        # warmup-only pass: capture() then starts without an eager forward.
-        self.skip_capture_warmup = False
 
         # Attention-DP padding hint: the per-rank ``(can_run_cuda_graph,
         # batch_size, sample_tier)`` rows that ``_get_padded_batch`` otherwise
@@ -1460,14 +1460,6 @@ class CUDAGraphRunner:
 
             if self.is_warmup_only:
                 return output
-
-            if not _capture_warmup_steps(self):
-                # A PrimTS layer makes its decode plans again on a grown workspace in its next
-                # forward, which without the eager forwards above is this capture.
-                from ..attention.backends.fmha.prims_ts import \
-                    follow_workspace_allocations
-
-                follow_workspace_allocations()
 
             graph = torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
