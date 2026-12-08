@@ -13289,6 +13289,7 @@ class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
 
 
+@pytest.mark.no_xdist
 class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):
     """Finalization on a thread that has no CUDA context must not poison the process.
 
@@ -13301,7 +13302,8 @@ class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):
     Each test here leaves no manager alive, so a failure is blamed on it rather than on the test
     that happens to run next. Where the teardown releases device memory, the test also checks
     that the memory came back: a teardown that could not push the context leaks instead of
-    poisoning, and would otherwise pass unnoticed.
+    poisoning, and would otherwise pass unnoticed. That check reads device-wide free memory,
+    which other processes on the GPU change, so the class is marked no_xdist.
     """
 
     #: A teardown that deadlocks cannot be killed; failing here beats hanging the shard.

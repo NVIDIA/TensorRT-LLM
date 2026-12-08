@@ -636,7 +636,7 @@ def test_shutdown_does_not_block_on_dead_engine():
 
 
 def test_shutdown_keeps_blocking_semantics_when_engine_alive():
-    """Orderly shutdown is unchanged: futures reaped, session joined."""
+    """Orderly shutdown reaps futures, joins the dispatcher with a bounded timeout, and joins the session."""
     proxy = _teardown_proxy(engine_dead=False)
     done = _Future()
     done.set_result(None)

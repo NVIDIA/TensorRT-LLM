@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -30,6 +31,9 @@ try:
 except ImportError:
     from cuda import cudart
 
+from tensorrt_llm._profiler import (MetadataValue, custom_region_enabled,
+                                    record_function_metadata_scope,
+                                    record_workflow_scope)
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._utils import (CUASSERT, CudaStreamScope, current_cuda_stream,
                                  customized_gc_thresholds,
@@ -112,6 +116,7 @@ from .config_utils import is_decode_only
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
+from .context_logits_plan import FULL_CONTEXT_LOGITS_KEY, context_logits_rows
 from .conversation_activity import ConversationActivityTracker
 from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
@@ -137,11 +142,11 @@ from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
 # yapf: disable
-from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
-                          LlmRequest, LlmRequestState, LlmResponse,
-                          MultimodalEncoderRequestError, get_draft_token_length,
-                          get_mm_context_chunk_start, get_mm_items_for_chunk,
-                          get_mm_pending_items,
+from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
+                          ExecutorRequest, LlmRequest, LlmRequestState,
+                          LlmResponse, MultimodalEncoderRequestError,
+                          get_draft_token_length, get_mm_context_chunk_start,
+                          get_mm_items_for_chunk, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -185,6 +190,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import MpiProgressThread
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
+    from .checkpoint import NativeCheckpoint
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 
@@ -604,6 +610,96 @@ def _recv_sleep_wakeup_ack(comm, source: int, timeout_s: float) -> dict:
                                         time.monotonic() + timeout_s)
 
 
+def _scheduled_context_tokens(requests: list[LlmRequest]) -> int:
+    """Count decoder chunks and encoder rows restored for this forward."""
+    from .ced_replay import encoder_replay_tokens
+    return sum(req.context_chunk_size + encoder_replay_tokens(req)
+               for req in requests)
+
+
+def _forward_workflow_metadata(
+        executor: "PyExecutor",
+        scheduled_requests: ScheduledRequests,
+        new_tensors_device: Optional[SampleStateTensors] = None,
+        *,
+        microbatch_id: int | None = None,
+        **_kwargs: object) -> dict[str, MetadataValue]:
+    """Observe host scheduling state before model-engine graph padding."""
+    contexts = scheduled_requests.context_requests
+    generations = scheduled_requests.generation_requests
+    live_contexts = [req for req in contexts if not req.is_dummy]
+    live_generations = [req for req in generations if not req.is_dummy]
+    num_context_tokens = _scheduled_context_tokens(contexts)
+    fields: dict[str, MetadataValue] = {
+        "workflow.phase":
+        _forward_phase_scope_name(num_context_tokens,
+                                  len(generations)).removeprefix("trtllm::"),
+        "workflow.executor.iteration":
+        executor.iter_counter,
+        "workflow.batch.scheduled_context_requests":
+        len(contexts),
+        "workflow.batch.scheduled_generation_requests":
+        len(generations),
+        "workflow.batch.live_context_requests":
+        len(live_contexts),
+        "workflow.batch.live_generation_requests":
+        len(live_generations),
+        "workflow.batch.live_requests":
+        len(live_contexts) + len(live_generations),
+        "workflow.batch.scheduled_context_tokens":
+        num_context_tokens,
+        "workflow.batch.live_context_tokens":
+        _scheduled_context_tokens(live_contexts),
+        "workflow.batch.attention_dp_dummy_requests":
+        sum(
+            bool(req.is_attention_dp_dummy)
+            for req in (*contexts, *generations)),
+        "workflow.batch.cuda_graph_dummy_requests":
+        sum(bool(req.is_cuda_graph_dummy) for req in (*contexts, *generations)),
+        "workflow.batch.generic_dummy_requests":
+        sum(bool(req.is_dummy_request) for req in (*contexts, *generations)),
+    }
+    fields["workflow.executor.is_warmup"] = executor.is_warmup
+    fields["workflow.attention_dp_enabled"] = executor.enable_attention_dp
+    mapping = executor.dist.mapping
+    for name, value in (
+        ("rank", mapping.rank),
+        ("world_size", mapping.world_size),
+        ("tp_rank", mapping.tp_rank),
+        ("tp_size", mapping.tp_size),
+        ("pp_rank", mapping.pp_rank),
+        ("pp_size", mapping.pp_size),
+        ("cp_rank", mapping.cp_rank),
+        ("cp_size", mapping.cp_size),
+        ("moe_ep_rank", mapping.moe_ep_rank),
+        ("moe_ep_size", mapping.moe_ep_size),
+    ):
+        fields[f"workflow.{name}"] = value
+    if microbatch_id is None and mapping.pp_size == 1:
+        microbatch_id = 0
+    if microbatch_id is not None:
+        fields["workflow.executor.microbatch_slot"] = microbatch_id
+    return fields
+
+
+def _forward_phase_scope_name(num_context_tokens: int,
+                              num_generation_requests: int) -> str:
+    """Return the workflow phase from the current scheduled work.
+
+    Args:
+        num_context_tokens: Context tokens in the scheduled chunks, not prompts.
+        num_generation_requests: Scheduled generation-request count.
+
+    Returns:
+        The prefill, decode, or mixed user-scope name. Empty work uses decode.
+    """
+    if num_context_tokens > 0 and num_generation_requests > 0:
+        return "trtllm::mixed"
+    if num_context_tokens > 0:
+        return "trtllm::prefill"
+    return "trtllm::decode"
+
+
 @dataclasses.dataclass
 class _ADPLoopHeadResult:
     """Outcome of ``PyExecutor._adp_loop_head_exchange`` (enable_packed_sync).
@@ -804,6 +900,11 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
+                                                                 float]] = {}
+
+
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -877,6 +978,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
+    _torch_mem_fraction: Optional[float] = None
 
     def __init__(
         self,
@@ -1918,11 +2021,11 @@ class PyExecutor:
         # the executor's creator.
         self._memory_monitor_token: Optional[
             monitor_providers.ExecutorToken] = None
-        # Serialises concurrent sleep/wakeup calls so that the control_action
-        # + _sleep_wakeup_comm send/recv sequence is never interleaved.  Without
-        # this, two concurrent RPC calls could both pass control_request_barrier
-        # and race on the shared communicator, consuming the wrong ACKs.
+        # Serialize the group protocol independently of the local scheduler
+        # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
+        self._control_action_lock = threading.Lock()
+        self.checkpoint: Optional["NativeCheckpoint"] = None
 
         # enable_packed_sync: pack the per-iteration attention-DP votes of
         # the disaggregated loops into two fixed-width int64 tensor
@@ -2520,6 +2623,8 @@ class PyExecutor:
     def start_worker(self):
         with self.worker_lock:
             if not self.worker_started:
+                if self.checkpoint is not None:
+                    self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
                 # after configure_cpu_affinity(). Refresh the existing-thread
                 # snapshot immediately before launching executor threads.
@@ -3044,6 +3149,63 @@ class PyExecutor:
             self.executed_batch_response_queue = None
         self._resources_released = True
 
+    def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
+        """Record this executor as an active memory-cap owner on its CUDA device."""
+        self._torch_mem_fraction = fraction
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if fraction is None:
+                if owners is not None:
+                    owners.pop(self, None)
+                    if not owners:
+                        _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+                return
+            if owners is None:
+                owners = weakref.WeakKeyDictionary()
+                _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
+            owners[self] = fraction
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        own_fraction = self._torch_mem_fraction
+        self._torch_mem_fraction = None
+        if own_fraction is None:
+            return
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if owners is not None:
+                owners.pop(self, None)
+                if not owners:
+                    _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+            remaining_caps = list(owners.values()) if owners else []
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                if remaining_caps:
+                    if math.isclose(current,
+                                    own_fraction,
+                                    rel_tol=0.0,
+                                    abs_tol=1e-6):
+                        target = min(remaining_caps)
+                        if not math.isclose(
+                                current, target, rel_tol=0.0, abs_tol=1e-6):
+                            torch.cuda.set_per_process_memory_fraction(
+                                target, device=self.device_id)
+                elif math.isclose(current,
+                                  own_fraction,
+                                  rel_tol=0.0,
+                                  abs_tol=1e-6):
+                    torch.cuda.set_per_process_memory_fraction(
+                        1.0, device=self.device_id)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to restore PyTorch CUDA memory fraction on device %s: %s",
+                    self.device_id,
+                    exc,
+                )
+
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
@@ -3066,6 +3228,8 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+        if self._torch_mem_fraction is not None:
+            self._release_torch_mem_fraction()
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
@@ -3089,6 +3253,16 @@ class PyExecutor:
                 node_server.close()
                 self._openengine_node_server = None
             if self.worker_started:
+                checkpoint = getattr(self, "checkpoint", None)
+                if checkpoint is not None:
+                    try:
+                        checkpoint.close()
+                    except TimeoutError:
+                        logger.error(
+                            "Checkpoint control has not retired; retaining engine "
+                            "resources. The external supervisor must terminate the "
+                            "entire worker job before retrying startup.")
+                        raise
                 self.executor_request_queue.enqueue_shutdown_request()
                 self.shutdown_event.wait()
             if (self.enable_attention_dp
@@ -3548,10 +3722,12 @@ class PyExecutor:
         self.executor_request_queue.fail_sleep_wakeup_transition()
 
     def get_memory_status(self) -> dict[str, object]:
-        state, parked_tags = self.executor_request_queue.get_memory_status()
+        state, parked_tags, failure_reason = self.executor_request_queue.get_memory_status(
+        )
         return {
             "state": state.value,
             "parked_tags": sorted(parked_tags),
+            "failure_reason": failure_reason,
         }
 
     def get_request_admission_state(self) -> RequestAdmissionState:
@@ -4936,10 +5112,20 @@ class PyExecutor:
             )
 
     def _executor_loop_pp(self):
+        """Drive pipeline-parallel batches through their microbatch slots."""
         logger.debug(f"Starting executor loop for pp_rank {self.dist.pp_rank}")
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
+        # Ranks receiving a schedule run their scheduler outside the traced _schedule.
+        schedule_local = traced_schedule = None
+        if not self._pp_rank_schedules():
+            assert self.scheduler is not None
+            schedule_local = self.scheduler.schedule_request
+            if custom_region_enabled("workflow"):
+                traced_schedule = record_workflow_scope("trtllm::schedule")(
+                    schedule_local)
+        profiler_enabled = torch.autograd._profiler_enabled
         microbatch_id = 0
         with self._profiler() as profile_step, self.hang_detector:
             iter_start_time = time.time()
@@ -4983,15 +5169,18 @@ class PyExecutor:
                 # Stage 0: first PP rank schedules requests and propagates the result to all other PP ranks.
                 (scheduled_batch, fitting_disagg_gen_init_requests, _,
                  _) = self._pp_schedule_and_propagate(microbatch_id)
-                if not self._pp_rank_schedules():
+                if schedule_local is not None:
                     # Retry until current rank can run first PP's schedule result.
                     self._pp_retry_until_can_schedule(scheduled_batch)
                     # Run scheduler locally because scheduler may change llm requests' state.
                     if self.kv_cache_manager is not None:
                         self.kv_cache_manager.prepare_expect_snapshot_points(
                             self.active_requests)
-                    local_scheduler_output = self.scheduler.schedule_request(
-                        self.active_requests, self.inflight_req_ids)
+                    schedule = schedule_local
+                    if traced_schedule is not None and profiler_enabled():
+                        schedule = traced_schedule
+                    local_scheduler_output = schedule(self.active_requests,
+                                                      self.inflight_req_ids)
                     scheduled_batch.failed_requests.extend(
                         local_scheduler_output.failed_requests)
                     local_disagg_candidates = getattr(
@@ -5104,8 +5293,10 @@ class PyExecutor:
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
                         ), self._step_scope(scheduled_batch):
                             sample_state = self._forward_step_inter_pp(
-                                scheduled_batch, gpu_forward_start,
-                                gpu_forward_end)
+                                scheduled_batch,
+                                gpu_forward_start,
+                                gpu_forward_end,
+                                microbatch_id=microbatch_id)
                     else:
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_last_pp pp_rank {self.dist.pp_rank}"
@@ -5118,7 +5309,8 @@ class PyExecutor:
                             with self.perf_manager.record_perf_events(
                                     gpu_forward_start, gpu_forward_end):
                                 batch_outputs = self._forward_step(
-                                    scheduled_batch)
+                                    scheduled_batch,
+                                    microbatch_id=microbatch_id)
 
                             if batch_outputs is None:
                                 # _forward_step hit an exception; _handle_errors
@@ -6676,6 +6868,7 @@ class PyExecutor:
         return all(status[0] for status in all_rank_status) and any(
             status[1] for status in all_rank_status)
 
+    @record_workflow_scope("trtllm::prepare_batch")
     def _prepare_and_schedule_batch(
         self,
         defer_gen_receives: bool = False
@@ -7824,7 +8017,7 @@ class PyExecutor:
             scheduled. ``bs`` is the number of extend (context) requests
             and ``toks`` is the total number of context tokens being
             processed this iteration (sum of each request's
-            ``context_chunk_size``).
+            ``context_chunk_size`` plus encoder replay rows).
 
         Exactly one bare ``step[...]`` scope is emitted per iteration, so a
         trace consumer can derive iteration boundaries by counting them.
@@ -7843,12 +8036,11 @@ class PyExecutor:
         """
         num_ctx = scheduled_batch.num_context_requests
         num_gen = scheduled_batch.num_generation_requests
-        if num_ctx == 0:
+        total_toks = _scheduled_context_tokens(scheduled_batch.context_requests)
+        scope_name = _forward_phase_scope_name(total_toks, num_gen)
+        if scope_name == "trtllm::decode":
             label = f"step[DECODE bs={num_gen}]"
         else:
-            total_toks = 0
-            for req in scheduled_batch.context_requests:
-                total_toks += int(getattr(req, "context_chunk_size", 0) or 0)
             label = f"step[EXTEND bs={num_ctx} toks={total_toks}]"
         return f"{label} {phase}" if phase else label
 
@@ -8970,10 +9162,13 @@ class PyExecutor:
             runner.release_padding_dummy(self.resource_manager, draft_len)
 
     @contextmanager
-    def control_action(self,
-                       *,
-                       drain: bool = True,
-                       control_id: Optional[str] = None):
+    def control_action(
+            self,
+            *,
+            drain: bool = True,
+            control_id: Optional[str] = None,
+            checkpoint_owner: Optional["NativeCheckpoint"] = None,
+            timeout: Optional[float] = None) -> Iterator["PyExecutor"]:
         """Run an action at a scheduler step boundary.
 
         drain=True  (default): block until ``active_requests`` and
@@ -8982,19 +9177,66 @@ class PyExecutor:
                      In-flight requests keep their KV caches across the
                      action; same-batch requests fetched after the sentinel
                      are parked until the ``with`` block exits.
+
+        Args:
+            drain: Whether all requests must retire before the action starts.
+            control_id: Identity used to reject a late, cancelled sentinel.
+            checkpoint_owner: Native checkpoint authority, if it owns the gate.
+            timeout: Optional total budget for control ownership and scheduler drain.
+
+        Yields:
+            The protected executor. The admission gate is not released on exit.
+
+        Raises:
+            RuntimeError: If checkpoint ownership excludes this caller.
+            TimeoutError: If ownership or scheduler acknowledgement exceeds the budget.
+            ValueError: If a timed control has no identity for late cancellation.
         """
 
-        if self.dist.rank == 0:
-            self.executor_request_queue.enqueue_control_request(
-                drain=drain, control_id=control_id)
-
-        self.control_request_barrier.wait()
-
+        if timeout is not None and control_id is None:
+            raise ValueError("Timed scheduler control requires a control ID.")
+        owner = checkpoint_owner is not None and checkpoint_owner is self.checkpoint
+        if self.executor_request_queue.checkpoint_admission_closed(
+        ) and not owner:
+            raise RuntimeError(
+                "Checkpoint owns the scheduler control boundary.")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if not self._control_action_lock.acquire(
+                timeout=-1 if timeout is None else timeout):
+            raise TimeoutError(
+                "Timed out waiting for scheduler control ownership.")
         try:
-            yield self
+            if self.executor_request_queue.checkpoint_admission_closed(
+            ) and not owner:
+                raise RuntimeError(
+                    "Checkpoint owns the scheduler control boundary.")
+            if self.dist.rank == 0:
+                self.executor_request_queue.enqueue_control_request(
+                    drain=drain,
+                    control_id=control_id,
+                    checkpoint_session=self.checkpoint.session_id
+                    if owner else None)
+            remaining = None if deadline is None else max(
+                0, deadline - time.monotonic())
+            if not self.control_request_barrier.wait(timeout=remaining):
+                if control_id is not None:
+                    self._record_sleep_wakeup_abort(
+                        control_id,
+                        "Scheduler drain timed out.",
+                        release_active=True)
+                if owner:
+                    self.executor_request_queue.fail_checkpoint()
+                else:
+                    self.executor_request_queue.fail_sleep_wakeup_transition()
+                raise TimeoutError(
+                    "Timed out draining the scheduler for control.")
+            try:
+                yield self
+            finally:
+                self.control_request_barrier.clear()
+                self.control_action_done.set()
         finally:
-            self.control_action_done.set()
-            self.control_request_barrier.clear()
+            self._control_action_lock.release()
 
     def _wait_for_model_engine_input_copy(self):
         self.model_engine.wait_for_input_copy()
@@ -9049,6 +9291,7 @@ class PyExecutor:
             iter_start_time = time.time()
             iter_stats = None
             previous_tensors_device = None
+            forward_scope = None
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
@@ -9223,7 +9466,7 @@ class PyExecutor:
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         self._stage_mark('pre_forward')
-                        with self._step_scope(scheduled_batch):
+                        with self._step_scope(scheduled_batch) as forward_scope:
                             batch_outputs = self._forward_step(
                                 scheduled_batch, previous_tensors_device)
 
@@ -9334,7 +9577,11 @@ class PyExecutor:
                             sample_stream
                     ), self.perf_manager.record_perf_events(
                             None, gpu_sample_end) as sample_timing:
-                        with self._step_scope(scheduled_batch, phase="sample"):
+                        # Forward can consume the batch's replay rows. Keep its original label.
+                        sample_scope = (nullcontext() if forward_scope is None
+                                        else torch.profiler.record_function(
+                                            f"{forward_scope.name} sample"))
+                        with sample_scope:
                             if self.guided_decoder is not None:
                                 # add_batch must be called again to have updated new tokens.
                                 self.guided_decoder.add_batch(scheduled_batch)
@@ -9522,12 +9769,15 @@ class PyExecutor:
                 request.py_batch_idx = None
 
     def _forward_step_inter_pp(self,
-                               scheduled_batch,
-                               gpu_forward_start=None,
-                               gpu_forward_end=None) -> SampleState:
+                               scheduled_batch: ScheduledRequests,
+                               gpu_forward_start: torch.cuda.Event
+                               | None = None,
+                               gpu_forward_end: torch.cuda.Event | None = None,
+                               *,
+                               microbatch_id: int | None = None) -> SampleState:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
-            self._forward_step(scheduled_batch)
+            self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
         sampler_event = torch.cuda.Event()
         sampler_event.record()
         self._update_request_states(scheduled_batch)
@@ -10984,7 +11234,7 @@ class PyExecutor:
         self._fetch_and_enqueue_requests(waiting_queue,
                                          total_num_live_requests,
                                          new_requests_hint=new_requests_hint)
-        self._cancel_queued_context_requests(waiting_queue)
+        self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
         # ones for at-risk waiting requests.
@@ -11071,25 +11321,25 @@ class PyExecutor:
                     self._conversation_activity_capture_time = -math.inf
         return admitted_requests
 
-    def _cancel_queued_context_requests(self,
-                                        waiting_queue: WaitingQueue) -> None:
-        """Finish cancelled CTX work before admission or rank placement.
+    def _cancel_queued_requests(self, waiting_queue: WaitingQueue) -> None:
+        """Finish cancelled queued requests before admission or rank placement.
 
-        The executor loop serializes removal with activation. Entries already
-        activated remain on the existing active-request cancellation path.
-        No model, KV, or transfer resources have been acquired for these raw
-        entries, so only a terminal response is emitted, not resource teardown.
+        Every fetch runs this before admission, so it is the only place a
+        queued entry leaves the queue on cancellation, for every request type.
+        Entries already activated remain on the active-request cancellation
+        path. Raw entries hold no model, KV, transfer or KV-connector state
+        (connectors first see a request at allocation), so only a terminal
+        response is emitted, not resource teardown.
 
         Args:
             waiting_queue: Replicated queue of accepted, unactivated requests.
         """
-        if not self.canceled_req_ids or self.kv_connector_manager is not None:
+        if not self.canceled_req_ids:
             return
         cancelled_ids = set(self.canceled_req_ids)
         cancelled_items = [
             item for item in waiting_queue
-            if item.id in cancelled_ids and item.request is not None and
-            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if item.id in cancelled_ids and item.request is not None
         ]
         if not cancelled_items:
             return
@@ -11111,6 +11361,8 @@ class PyExecutor:
         responses = []
         for item in cancelled_items if emit_response else ():
             raw = item.request
+            assert raw is not None  # filtered above
+            inputs = ExecutorRequest.adapt(raw).inputs
             # Reuse native beam/sequence completion and result serialization,
             # without activation or copying multimodal/LoRA execution inputs.
             request = LlmRequest(
@@ -11124,8 +11376,9 @@ class PyExecutor:
                 exclude_input_from_output,
                 client_id=raw.client_id
                 if raw.client_id is not None else item.id,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=REQUEST_TYPE_MAPPING[raw.request_type],
                 return_perf_metrics=raw.output_config.return_perf_metrics,
+                arrival_time=inputs.arrival_time,
             )
             for child_id in item.child_req_ids or ():
                 request.create_child_request(child_id)
@@ -11653,7 +11906,9 @@ class PyExecutor:
         return encoder_requests
 
     @nvtx_range("_schedule")
+    @record_workflow_scope("trtllm::schedule")
     def _schedule(self):
+        """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
         if self.kv_cache_manager is not None:
@@ -13229,11 +13484,15 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    @record_workflow_scope("trtllm::forward",
+                           metadata_factory=_forward_workflow_metadata)
     def _forward_step(
-        self,
-        scheduled_requests: ScheduledRequests,
-        new_tensors_device: Optional[SampleStateTensors] = None
-    ) -> Optional[dict[str, object]]:
+            self,
+            scheduled_requests: ScheduledRequests,
+            new_tensors_device: Optional[SampleStateTensors] = None,
+            *,
+            microbatch_id: int | None = None) -> Optional[dict[str, object]]:
+        """Run a model batch with routing capture and stream ordering."""
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
@@ -13264,9 +13523,8 @@ class PyExecutor:
                                                   None), 'tokens_per_block', 0),
                                       shared_capacity=None if cap < 0 else cap)
 
-        from .ced_replay import encoder_replay_tokens
-        num_ctx_tokens = sum(req.context_chunk_size + encoder_replay_tokens(req)
-                             for req in scheduled_requests.context_requests)
+        num_ctx_tokens = _scheduled_context_tokens(
+            scheduled_requests.context_requests)
         adp_dummy_ctx_tokens, adp_dummy_gen_tokens = \
             self._compute_adp_dummy_tokens(scheduled_requests)
         self._iter_adp_dummy_ctx_tokens += adp_dummy_ctx_tokens
@@ -13311,8 +13569,23 @@ class PyExecutor:
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with CudaStreamScope(self.execution_stream):
-                outputs = forward(scheduled_requests, self.resource_manager,
-                                  new_tensors_device, cache_indirection_buffer)
+                if custom_region_enabled(
+                        "workflow") and torch.autograd._profiler_enabled():
+                    # The enclosing forward scope owns batch metadata; the
+                    # nested phase only marks the measured model interval.
+                    with record_function_metadata_scope(
+                            _forward_phase_scope_name(
+                                num_ctx_tokens,
+                                scheduled_requests.num_generation_requests),
+                            "workflow"):
+                        outputs = forward(scheduled_requests,
+                                          self.resource_manager,
+                                          new_tensors_device,
+                                          cache_indirection_buffer)
+                else:
+                    outputs = forward(scheduled_requests, self.resource_manager,
+                                      new_tensors_device,
+                                      cache_indirection_buffer)
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
@@ -13471,8 +13744,10 @@ class PyExecutor:
                                      self.sampler.current_sample_type)
 
     @nvtx_range("_sample_async")
+    @record_workflow_scope("trtllm::sampling")
     def _sample_async(self, scheduled_batch,
                       batch_outputs) -> SampleState | None:
+        """Handle model outputs and submit asynchronous token sampling."""
         self._maybe_record_hang_diagnostic_phase("sampling", scheduled_batch)
         try:
             if batch_outputs is not None:
@@ -13483,7 +13758,8 @@ class PyExecutor:
                     "context_logits_handled", False)
                 for request in scheduled_batch.context_requests:
                     context_chunk_size = request.context_chunk_size
-                    prefix_sum += context_chunk_size if request.py_return_context_logits and not context_logits_handled else 1
+                    prefix_sum += context_logits_rows(
+                        request, context_logits_handled=context_logits_handled)
                     num_context_logits_prefix_sum.append(prefix_sum)
                     num_context_tokens += context_chunk_size
 
@@ -13497,7 +13773,9 @@ class PyExecutor:
                                batch_outputs.get("logits"),
                                beam_width,
                                num_context_logits_prefix_sum,
-                               context_logits_handled=context_logits_handled)
+                               context_logits_handled=context_logits_handled,
+                               full_context_logits=batch_outputs.get(
+                                   FULL_CONTEXT_LOGITS_KEY))
 
                 HandleAdditionalOutputs()(scheduled_batch.context_requests,
                                           scheduled_batch.generation_requests,
@@ -13532,9 +13810,11 @@ class PyExecutor:
             self._handle_errors(error_msg)
 
     @nvtx_range("_update_requests")
+    @record_workflow_scope("trtllm::update_requests")
     def _update_requests(self,
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
+        """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)
@@ -14747,7 +15027,9 @@ class PyExecutor:
         return prepare_response(request)
 
     @nvtx_range("_handle_responses")
+    @record_workflow_scope("trtllm::handle_responses")
     def _handle_responses(self, emit_first_iter: bool = True):
+        """Publish ready responses and retire completed requests."""
         new_responses = []
         requests_to_terminate = []
         # Requests terminated by the coordinator's context reap (DISAGG_CONTEXT_COMPLETE);
