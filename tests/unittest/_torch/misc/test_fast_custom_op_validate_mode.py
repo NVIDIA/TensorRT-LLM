@@ -39,12 +39,26 @@ _OP_TESTS = (
     not torch.cuda.is_available() or get_sm_version() != 100, reason="needs an SM 10.0 GPU"
 )
 def test_op_tests_pass_with_validated_custom_ops() -> None:
+    # The per-test timeout makes a hung op test fail under its own id instead of the whole run.
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-rfE", *_OP_TESTS],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "-rfE",
+            "--timeout=300",
+            *_OP_TESTS,
+        ],
         cwd=_UNITTEST_ROOT,
         env=dict(os.environ, TLLM_VALIDATE_CUSTOM_OPS="1"),
         capture_output=True,
         text=True,
         timeout=1800,
     )
-    assert result.returncode == 0, result.stdout[-20000:] + result.stderr[-5000:]
+    failed = [line for line in result.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
+    assert result.returncode == 0, "\n".join(
+        [*failed, "", result.stdout[-20000:], result.stderr[-5000:]]
+    )

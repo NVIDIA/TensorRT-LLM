@@ -41,6 +41,7 @@ def _record_grad_mode(seen: list[bool], result: object = None) -> Callable[..., 
     return body
 
 
+@pytest.mark.cpu_only
 def test_mla_custom_op_inplace_runs_its_body_without_grad(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = []
     layer = types.SimpleNamespace(forward_impl=_record_grad_mode(seen))
@@ -52,6 +53,7 @@ def test_mla_custom_op_inplace_runs_its_body_without_grad(monkeypatch: pytest.Mo
     assert seen == [False]
 
 
+@pytest.mark.cpu_only
 def test_mla_dsa_proj_runs_its_body_without_grad(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = []
     monkeypatch.setattr(dsa_ops, "_extract_extra_attrs", lambda layer_idx: (None, None))
@@ -62,6 +64,7 @@ def test_mla_dsa_proj_runs_its_body_without_grad(monkeypatch: pytest.MonkeyPatch
     assert q.shape == (4, 8)
 
 
+@pytest.mark.cpu_only
 def test_mla_dsa_attn_inplace_runs_its_body_without_grad(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = []
     monkeypatch.setattr(dsa_ops, "_extract_extra_attrs", lambda layer_idx: (None, None))
@@ -72,6 +75,7 @@ def test_mla_dsa_attn_inplace_runs_its_body_without_grad(monkeypatch: pytest.Mon
     assert seen == [False]
 
 
+@pytest.mark.cpu_only
 def test_fp8_swap_ab_gemm_runs_its_body_without_grad(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = []
 
