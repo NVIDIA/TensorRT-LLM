@@ -32,13 +32,19 @@ from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.predictor impo
     BLOCK_SIZE as SOL_BLOCK_SIZE,
 )
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    BasePipeline,
+    ExtraParamSchema,
+    RefSlotSpec,
+    RoleSpec,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
 from .packed import pack
+from .prompt_upsampler import Flux3PromptUpsampler, resolve_prompt_upsampler
 from .transformer_flux3 import (
     IMAGE,
     IMAGE_COND,
@@ -320,10 +326,19 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 # =============================================================================
 
 
+def _require_prompt_upsampler(enhance_prompt: bool) -> None:
+    """Reject enhance_prompt on a pipeline loaded without a prompt upsampler."""
+    if enhance_prompt:
+        raise ValueError(
+            "FLUX 3 enhance_prompt needs a prompt upsampler; set "
+            "pipeline_config.prompt_upsampler_path when loading the model."
+        )
+
+
 @register_pipeline(
     "Flux3ModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein-base"],
-    defaults={"variant": None, "warmup_text_windows": None},
+    defaults={"variant": None, "warmup_text_windows": None, "prompt_upsampler_path": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein Base (text-to-image and reference-image generation).",
 )
@@ -344,6 +359,7 @@ class Flux3Pipeline(BasePipeline):
         self._check_pipeline_config(pipeline_config)
         super().__init__(pipeline_config)
         self.processor: Optional[Any] = None
+        self.prompt_upsampler: Optional[Flux3PromptUpsampler] = None
         self._warmup_reference_keys: Set[tuple] = set()
         self._warmup_layouts: Set[tuple] = set()
 
@@ -360,6 +376,12 @@ class Flux3Pipeline(BasePipeline):
         if config.cpu_offload_config.enable:
             raise ValueError(
                 "FLUX 3 does not support CPU offloading; set cpu_offload_config.enable to false."
+            )
+        upsampler_path = config.extra_attrs.get("prompt_upsampler_path")
+        if upsampler_path is not None and not (isinstance(upsampler_path, str) and upsampler_path):
+            raise ValueError(
+                "FLUX 3 pipeline_config.prompt_upsampler_path must be null, a local path or a "
+                f"HuggingFace Hub model ID, got {upsampler_path!r}."
             )
         cache = config.cache
         if cache is not None and cache.cache_backend != "cache_dit":
@@ -496,7 +518,9 @@ class Flux3Pipeline(BasePipeline):
         device: torch.device,
         skip_components: Optional[list] = None,
     ) -> None:
-        """Load the Qwen3-VL text encoder and its processor, the FP32 VAE and the scheduler."""
+        """Load the Qwen3-VL text encoder and its processor, the prompt upsampler if configured,
+        the FP32 VAE and the scheduler.
+        """
         skip_components = skip_components or []
         if PipelineComponent.TEXT_ENCODER not in skip_components:
             logger.info("Loading FLUX 3 text encoder...")
@@ -508,6 +532,12 @@ class Flux3Pipeline(BasePipeline):
             trim_for_text(text_encoder, max(HIDDEN_STATE_LAYERS))
             self.processor = AutoProcessor.from_pretrained(text_encoder_dir)
             self.text_encoder = text_encoder.to(device).eval()
+            # The upsampler writes the text the encoder reads, so it is skipped along with it.
+            upsampler_path = self.pipeline_config.extra_attrs.get("prompt_upsampler_path")
+            if upsampler_path is not None:
+                upsampler_dir = resolve_prompt_upsampler(upsampler_path)
+                logger.info(f"Loading FLUX 3 prompt upsampler from {upsampler_dir}...")
+                self.prompt_upsampler = Flux3PromptUpsampler.from_pretrained(upsampler_dir, device)
         if PipelineComponent.VAE not in skip_components:
             logger.info("Loading FLUX 3 VAE...")
             self.vae = (
@@ -583,6 +613,18 @@ class Flux3Pipeline(BasePipeline):
         }
 
     @property
+    def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
+        return {
+            "enhance_prompt": ExtraParamSchema(
+                type="bool",
+                default=False,
+                description="Use the prompt upsampler (pipeline_config.prompt_upsampler_path) to "
+                "rewrite the prompt as a full caption before generation.",
+                validator=_require_prompt_upsampler if self.prompt_upsampler is None else None,
+            ),
+        }
+
+    @property
     def default_warmup_resolutions(self) -> List[Tuple[int, int]]:
         return [(DEFAULT_SIZE, DEFAULT_SIZE)]
 
@@ -629,32 +671,59 @@ class Flux3Pipeline(BasePipeline):
                 f"got {num_images_per_prompt}."
             )
 
+    @staticmethod
+    def _request_prompt(prompt: Union[str, Sequence[str]]) -> str:
+        prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+        if len(prompts) != 1:
+            raise ValueError(f"FLUX 3 generates from one prompt per request, got {len(prompts)}.")
+        return prompts[0]
+
     def prepare_request(self, req: Any) -> None:
-        """Reject unsupported image counts, then preprocess references and resolve the size."""
+        """Reject unsupported image counts, preprocess references and resolve the size, then
+        upsample the prompt if the request sets enhance_prompt.
+        """
         params = req.params
         self._check_num_images(params.num_images_per_prompt)
-        if not params.image_reference:
-            return
-        # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the reference.
-        given = params.model_fields_set
-        references, params.height, params.width = self._prepare_references(
-            [ref.content for ref in params.image_reference],
-            params.height if "height" in given else None,
-            params.width if "width" in given else None,
-        )
-        req.prepared_inputs["references"] = references
+        enhance_prompt = (params.extra_params or {}).get("enhance_prompt", False)
+        if self.prompt_upsampler is None:
+            _require_prompt_upsampler(enhance_prompt)
+        if params.image_reference:
+            # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the
+            # reference.
+            given = params.model_fields_set
+            references, params.height, params.width = self._prepare_references(
+                [ref.content for ref in params.image_reference],
+                params.height if "height" in given else None,
+                params.width if "width" in given else None,
+            )
+            req.prepared_inputs["references"] = references
+        if enhance_prompt:
+            # Upsampled before the executor reads the warmup key. Forward's checks that do not
+            # depend on the caption run first, so a request forward would reject fails before
+            # the upsampler runs.
+            steps = params.num_inference_steps
+            if steps is not None and steps < 1:
+                raise ValueError(f"num_inference_steps must be positive, got {steps}.")
+            self._resolve_guidance(params.guidance_scale, params.negative_prompt)
+            self.validate_resolution(params.height or DEFAULT_SIZE, params.width or DEFAULT_SIZE, 1)
+            if params.image_reference:
+                self._check_token_counts({"reference": references.num_tokens})
+            start = time.time()
+            images = [ref.content for ref in params.image_reference or []]
+            caption = self.prompt_upsampler.upsample(self._request_prompt(req.prompt), images)
+            if self.rank == 0:
+                logger.info(f"FLUX 3 upsampled the prompt in {time.time() - start:.2f}s: {caption}")
+            req.prompt = [caption]
 
     def infer(self, req: Any) -> PipelineOutput:
         params = req.params
         self._check_num_images(params.num_images_per_prompt)
-        prompts = [req.prompt] if isinstance(req.prompt, str) else list(req.prompt)
-        if len(prompts) != 1:
-            raise ValueError(f"FLUX 3 generates from one prompt per request, got {len(prompts)}.")
+        prompt = self._request_prompt(req.prompt)
         image = req.prepared_inputs.get("references")
         if image is None and params.image_reference:
             image = [ref.content for ref in params.image_reference]
         return self.forward(
-            prompts[0],
+            prompt,
             negative_prompt=params.negative_prompt,
             height=params.height,
             width=params.width,
@@ -1110,7 +1179,7 @@ class Flux3Pipeline(BasePipeline):
 @register_pipeline(
     "Flux3DistilledModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein"],
-    defaults={"variant": None, "warmup_text_windows": None},
+    defaults={"variant": None, "warmup_text_windows": None, "prompt_upsampler_path": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein, step-distilled (text-to-image and reference-image "
     "generation).",

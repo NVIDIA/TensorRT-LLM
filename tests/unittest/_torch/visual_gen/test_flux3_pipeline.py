@@ -120,7 +120,7 @@ def config_stub(flow_map: bool = False, **overrides) -> SimpleNamespace:
         attention=SimpleNamespace(sparse_attention_config=None, quant_attention_config=None),
         quant_config=SimpleNamespace(quant_algo=None),
         dynamic_weight_quant=False,
-        extra_attrs={"variant": None, "warmup_text_windows": None},
+        extra_attrs={"variant": None, "warmup_text_windows": None, "prompt_upsampler_path": None},
         runtime_lora=None,
         visual_gen_mapping=None,
         torch_dtype=torch.bfloat16,
@@ -173,6 +173,7 @@ def bare_pipeline(cls=Flux3Pipeline, config=None) -> Flux3Pipeline:
     pipeline._warmup_reference_keys = set()
     pipeline._warmup_layouts = set()
     pipeline.transformer = pipeline.text_encoder = pipeline.vae = None
+    pipeline.prompt_upsampler = None
     return pipeline
 
 
@@ -186,7 +187,9 @@ def cpu_pipeline(cls=Flux3Pipeline, config=None) -> Flux3Pipeline:
     return pipeline
 
 
-def make_request(*references: bytes, height=None, width=None, num_images_per_prompt=1):
+def make_request(
+    *references: bytes, height=None, width=None, num_images_per_prompt=1, extra_params=None
+):
     params = SimpleNamespace(
         image_reference=[SimpleNamespace(content=r) for r in references] or None,
         height=height,
@@ -197,6 +200,7 @@ def make_request(*references: bytes, height=None, width=None, num_images_per_pro
         num_inference_steps=2,
         guidance_scale=None,
         seed=0,
+        extra_params=extra_params,
         model_fields_set={name for name, size in (("height", height), ("width", width)) if size},
     )
     return SimpleNamespace(prompt=["edit this image"], params=params, prepared_inputs={})
@@ -221,7 +225,11 @@ def test_pipelines_are_registered_and_listed():
         assert entry.pipeline_cls is pipeline_cls
         assert entry.hf_ids == [hf_id]
         assert hf_id in VisualGen.supported_models()
-        assert VisualGen.pipeline_config(hf_id) == {"variant": None, "warmup_text_windows": None}
+        assert VisualGen.pipeline_config(hf_id) == {
+            "variant": None,
+            "warmup_text_windows": None,
+            "prompt_upsampler_path": None,
+        }
 
 
 @pytest.mark.cpu_only
