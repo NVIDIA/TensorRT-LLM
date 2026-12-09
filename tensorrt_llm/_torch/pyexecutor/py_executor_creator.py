@@ -1515,15 +1515,34 @@ def _create_py_executor(
                 if spec_config is not None:
                     kwargs[
                         "max_num_draft_tokens"] = spec_config.tokens_per_gen_step - 1
+                    # Heavy guided steps (DSpark's many rows per request) are built by the grammar
+                    # library's native batch fill; every other mode builds serially.
+                    kwargs["native_batch_fill"] = (
+                        spec_config.spec_dec_mode.is_dspark())
 
                 if spec_config is None or spec_config.spec_dec_mode.support_guided_decoder(
                 ):
                     # GuidedDecoder is applicable to non-speculative decoding and drafter-based speculative decoding.
+                    if llm_args.guided_decoding_rank_split:
+                        raise ValueError(
+                            "guided_decoding_rank_split is supported only with DSpark speculative decoding."
+                        )
                     guided_decoder = GuidedDecoder(**kwargs)
                     model_engine.drop_greedy_only_outputs()
                 elif spec_config.spec_dec_mode.support_capturable_guided_decoder(
                 ):
                     # CapturableGuidedDecoder is applicable to one-model speculative decoding.
+                    if llm_args.guided_decoding_rank_split:
+                        if not spec_config.spec_dec_mode.is_dspark():
+                            raise ValueError(
+                                "guided_decoding_rank_split is supported only with DSpark speculative decoding."
+                            )
+                        if mapping.is_multi_node():
+                            raise ValueError(
+                                "guided_decoding_rank_split needs all tensor parallel ranks on one node."
+                            )
+                        kwargs["rank_split"] = (mapping.tp_rank,
+                                                mapping.tp_size)
                     capturable_guided_decoder = CapturableGuidedDecoder(
                         **kwargs)
                     success = model_engine.set_guided_decoder(

@@ -244,6 +244,7 @@ set(TRTLLM_LINK_LIBS
     csa2_sparse_decode_src
     fusedSamplingKernels_src
     mhcKernels_src
+    mhcSm103Kernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)

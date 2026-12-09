@@ -29,7 +29,6 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
@@ -511,7 +510,7 @@ class DecoderWarmup:
             self._context_warmups_supported
             and not self.mapping.has_cp_helix()
             and self.guided_decoder is None
-            and not isinstance(kv_cache_manager, MambaHybridCacheManager)
+            and not kv_cache_manager.keeps_recurrent_state
         )
         # Helix ranks on a disaggregated generation server and decode-only
         # workers never run a context batch, so every phase below warms up
@@ -530,7 +529,7 @@ class DecoderWarmup:
             and not generation_only
             # Aggregated Helix warms prefill in the autotuner warmup instead.
             and not self.mapping.has_cp_helix()
-            and not isinstance(kv_cache_manager, MambaHybridCacheManager)
+            and not kv_cache_manager.keeps_recurrent_state
         )
 
         log_mem_snapshot("warmup/before_warmup")
@@ -610,10 +609,10 @@ class DecoderWarmup:
             log_mem_snapshot("warmup/after_autotuner")
             # Pre-JIT Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels
             # for Mamba hybrid models. Runs regardless of enable_autotuner,
-            # since MambaHybridCacheManager skips _general_warmup and the
-            # default autotuner shape is single-seq / no-initstates. Safe
-            # no-op for non-Mamba models. It runs context requests, which a
-            # generation-only worker never serves.
+            # since a cache that keeps recurrent state skips _general_warmup
+            # and the default autotuner shape is single-seq / no-initstates.
+            # Safe no-op for non-Mamba models. It runs context requests, which
+            # a generation-only worker never serves.
             if not generation_only:
                 with (
                     self._warmup_timer.phase(
@@ -1333,9 +1332,10 @@ class DecoderWarmup:
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Ctx kernels")
 
-        # Kimi K3 / Kimi Linear are warmed by ``_run_mamba_hybrid_warmup``, not
-        # here: they always run on a ``MambaHybridCacheManager``, so neither
-        # warmup flag is set and the context and mixed configs never run.
+        # A cache that keeps recurrent state has neither warmup flag set, so
+        # only the generation shape above runs here and the context and mixed
+        # configs are skipped; ``_run_mamba_hybrid_warmup`` compiles the prefill
+        # kernels of Kimi K3 / Kimi Linear.
 
         if self.guided_decoder is None and supports_generation and can_run_general_warmup:
             # The cute_dsl_mla FMHA lib now only support the generation-only batch, we need to
@@ -1739,7 +1739,7 @@ class DecoderWarmup:
 
         Mamba hybrid models (e.g. Nemotron 3 Super 120B, Nemotron-Nano-12B-v2)
         skip ``_general_warmup`` because ``can_run_general_warmup`` is False
-        when the KV cache manager is a ``MambaHybridCacheManager``. The default
+        when the KV cache manager keeps recurrent state. The default
         ``_run_autotuner_warmup`` then issues a single ``least_requests=True``
         prefill = 1 sequence with ``num_cached_tokens_per_seq = 0``, which only
         compiles the ``num_seqs == 1`` / ``HAS_INITSTATES=False`` variants of
@@ -1780,7 +1780,7 @@ class DecoderWarmup:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        if kv_cache_manager is None or not isinstance(kv_cache_manager, MambaHybridCacheManager):
+        if kv_cache_manager is None or not kv_cache_manager.keeps_recurrent_state:
             return
 
         token_num_upper_bound = min(

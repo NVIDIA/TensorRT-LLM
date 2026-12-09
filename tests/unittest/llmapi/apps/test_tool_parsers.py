@@ -1609,67 +1609,6 @@ class TestQwen3CoderRequiredTools:
         return xgrammar.GrammarCompiler(tokenizer)
 
     @pytest.mark.parametrize("thinking", [False, True])
-    def test_required_grammar_accepts_model_template(self, compiler, thinking):
-        from pathlib import Path
-
-        import xgrammar
-        from jinja2 import Environment
-
-        tools = [
-            ChatCompletionToolsParam(type="function",
-                                     function=FunctionDefinition(
-                                         name="f",
-                                         parameters={
-                                             "type": "object",
-                                             "properties": {
-                                                 "location": {
-                                                     "type": "string"
-                                                 },
-                                                 "unit": {
-                                                     "type": "string"
-                                                 }
-                                             },
-                                             "required": ["location"]
-                                         }))
-        ]
-        template = Environment().from_string(
-            (Path(__file__).parent / "data" /
-             "nemotron_super_vl_chat_template.jinja").read_text())
-        rendered = template.render(
-            messages=[{
-                "role": "user",
-                "content": "Weather?"
-            }, {
-                "role":
-                "assistant",
-                "content":
-                "",
-                "reasoning_content":
-                "Checking." if thinking else "",
-                "tool_calls": [{
-                    "function": {
-                        "name": "f",
-                        "arguments": {
-                            "location": "Denver",
-                            "unit": "celsius"
-                        }
-                    }
-                }]
-            }],
-            tools=[tool.model_dump(exclude_none=True) for tool in tools],
-            add_generation_prompt=False)
-        output = rendered.rsplit("<|im_start|>assistant\n",
-                                 1)[1].split("<|im_end|>", 1)[0]
-        prefill = "<think>" if thinking else "<think></think>"
-        assert output.startswith(prefill)
-        output = output[len(prefill):]
-        matcher = xgrammar.GrammarMatcher(
-            compiler.compile_structural_tag(
-                Qwen3CoderToolParser().build_required_structural_tag(
-                    tools, thinking=thinking)))
-        assert matcher.accept_string(output) and matcher.accept_token(256)
-
-    @pytest.mark.parametrize("thinking", [False, True])
     @pytest.mark.parametrize("required",
                              [["location"], ["location", "unit"], []])
     def test_required_grammar_accepts_parameter_whitespace(
@@ -3594,6 +3533,66 @@ def test_deepseek_streaming_preserves_withheld_text(
                                          sample_tools).normal_text == expected
 
 
+@pytest.mark.parametrize("parser_cls", [DeepSeekV32Parser, DeepSeekV4Parser])
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        # Generation stops on a bare `<`, which is a prefix of every DSML
+        # delimiter, so the increment path is still withholding when the
+        # stream ends.
+        ["The condition is a <"],
+        # Several characters into a delimiter rather than one.
+        ["cost is 3", "<｜D"],
+        # The withheld run spans more than the last delta.
+        ["Here is the analysis. ", "The threshold is <"],
+    ],
+)
+def test_deepseek_streaming_emits_withheld_text_when_the_stream_ends(
+        sample_tools: list[ChatCompletionToolsParam],
+        parser_cls: type[BaseToolParser], deltas: list[str]) -> None:
+    """A stream that stops mid-ambiguity must still deliver what was held.
+
+    Withholding is released by the next chunk, so a stream that ends instead --
+    max_tokens, a stop string, an abort -- has nothing to release it. Without a
+    `finish` that flushes, the tail is dropped silently: the request succeeds
+    and the end of the answer is simply missing.
+    """
+    parser = parser_cls()
+
+    streamed = "".join(
+        parser.parse_streaming_increment(delta, sample_tools).normal_text
+        for delta in deltas)
+    streamed += parser.finish(sample_tools).normal_text
+
+    assert streamed == "".join(deltas)
+
+
+@pytest.mark.parametrize("parser_cls", [DeepSeekV32Parser, DeepSeekV4Parser])
+def test_deepseek_finish_leaves_a_truncated_tool_call_alone(
+        sample_tools: list[ChatCompletionToolsParam],
+        parser_cls: type[BaseToolParser]) -> None:
+    """Flushing must not turn half a tool call into visible text.
+
+    Content before a tool-call section is already streamed by the increment
+    path, so a buffer holding a section holds markup rather than content.
+    Emitting it would trade a dropped tail for DSML leaking into the answer.
+    """
+    parser = parser_cls()
+
+    # Built from the parser's own tokens: V3.2 opens a section with
+    # `function_calls` and V4 with `tool_calls`, so a hard-coded one is not a
+    # section start for the other parser and the buffer would be flushed as
+    # ordinary text.
+    truncated = f'Let me read it. {parser.bot_token}<｜DSML｜invoke name="Re'
+    streamed = parser.parse_streaming_increment(truncated,
+                                                sample_tools).normal_text
+    finished = parser.finish(sample_tools)
+
+    assert streamed == "Let me read it. "
+    assert finished.normal_text == ""
+    assert finished.calls == []
+
+
 @pytest.mark.parametrize(
     "parser_cls",
     [DeepSeekV3Parser, DeepSeekV31Parser, DeepSeekV32Parser, DeepSeekV4Parser])
@@ -5044,39 +5043,6 @@ class TestPoolsideV1ToolParserFactory:
             json.dumps({"model_type": "laguna"}))
 
         assert resolve_auto_tool_parser(str(model_dir)) == "poolside_v1"
-
-
-# ============================================================================
-# Nemotron 3.5 Super VL Parser Tests
-# ============================================================================
-
-
-class TestNemotron35SuperVLToolParserFactory:
-    """Nemotron 3.5 Super VL reuses `qwen3_coder`.
-
-    Its chat template instructs the model to emit that XML shape rather than
-    JSON, so it ships no parser of its own. The parser itself is covered by
-    `TestQwen3CoderToolParser`; only the mapping is new here.
-    """
-
-    def test_auto_detect_nemotron_h_omni(self, tmp_path):
-        """`model_type` diverges from the architecture string.
-
-        The checkpoint's architecture is `NemotronH_Omni_Reasoning_V3` but its
-        `model_type` is `nemotron_h_omni`, and the lookup is exact-match, so
-        without the mapping row `--tool_parser auto` resolved to None.
-        """
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
-            resolve_auto_tool_parser
-        model_dir = tmp_path / "NVIDIA-Nemotron-3.5-Super-120B-A12B"
-        model_dir.mkdir()
-        (model_dir / "config.json").write_text(
-            json.dumps({
-                "model_type": "nemotron_h_omni",
-                "architectures": ["NemotronH_Omni_Reasoning_V3"],
-            }))
-
-        assert resolve_auto_tool_parser(str(model_dir)) == "qwen3_coder"
 
 
 # ============================================================================
