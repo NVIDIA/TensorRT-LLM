@@ -1112,6 +1112,13 @@ def test_worker_load_fails_on_a_transfer_failure_where_a_miss_restarts(store_con
             worker.start_load_kv(None)
         assert worker.take_failed_load_requests() == set()
 
+        # The write may still land, so the executor must keep the KV pools and
+        # the store stays open under it.
+        assert worker.shutdown() is False
+        assert not fake_store.closed
+        assert worker._store is fake_store
+        assert fake_store.unregistered == []
+
 
 @pytest.mark.parametrize(
     "async_load, disable_overlap_scheduler, warned",
@@ -1132,20 +1139,54 @@ def test_worker_warns_about_async_load_under_the_overlap_scheduler(
 
 
 def test_worker_async_load_transfer_failure_is_fatal(store_config, fake_store):
-    """On a load thread too, only a miss restarts the request; a failed transfer fails the rank."""
-    enable_async_load(store_config)
+    """On a load thread too, only a miss restarts the request; a failed transfer fails the rank.
+
+    The failed read may still be writing the thread's destination, so the load
+    queued behind it never reaches the store, and shutdown keeps the buffers.
+    """
+    enable_async_load(store_config, workers=1)
     with make_worker(fake_store, layout=make_layout()) as worker:
         assert worker._recover_failed_loads
-        block_hash = b"\x0f" * 16
-        key = worker._namespaces[0].key(block_hash)
-        fake_store.objects.add(key)
+        block_hash, behind = b"\x0f" * 16, b"\x10" * 16
+        key, behind_key = (worker._namespaces[0].key(h) for h in (block_hash, behind))
+        fake_store.objects.update((key, behind_key))
         fake_store.fail_transfers_for.add(key)
-        queue_async(worker, RequestTransfers(5, [PageTransfer(block_hash, 0, 1)]))
+        queue_async(
+            worker,
+            RequestTransfers(5, [PageTransfer(block_hash, 0, 1)]),
+            RequestTransfers(6, [PageTransfer(behind, 0, 2)]),
+        )
         wait_async_idle(worker)
 
         with pytest.raises(RuntimeError, match="background load failed") as excinfo:
-            worker.get_finished([], [5])
+            worker.get_finished([], [5, 6])
         assert "does not rule out an in-flight write" in str(excinfo.value)
+        assert worker.take_failed_async_load_requests() == set()
+        assert [k for keys, _addresses, _sizes in fake_store.get_calls for k in keys] == [key]
+
+        assert worker.shutdown() is False
+        assert not fake_store.closed
+        assert worker._store is fake_store
+
+
+def test_worker_poll_raises_a_load_error_kept_after_its_first_check(store_config, fake_store):
+    """A fatal load that finishes between the poll's two checks is not handed back to restart."""
+    enable_async_load(store_config)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        error = RuntimeError("a result that does not rule out an in-flight write")
+
+        def finish_fatally(force=False):
+            # Runs between the first error check and the completion loop, as a
+            # load thread finishing at that moment would.
+            worker._stash_load_error(error)
+            with worker._load_lock:
+                worker._async_done[5] = True
+            return None
+
+        worker._maybe_log_load_stats = finish_fatally
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [5])
         assert worker.take_failed_async_load_requests() == set()
 
 
@@ -1745,6 +1786,37 @@ def test_worker_load_stats_are_flushed_at_shutdown(store_config, fake_store, mon
     assert len(_load_stats_lines(lines)) == 1
 
 
+def test_worker_load_stats_count_a_load_finishing_during_shutdown(
+    store_config, fake_store, monkeypatch
+):
+    """The flush follows the join, so a load that lands while shutdown waits is reported."""
+    set_pool_setting(store_config, stats_interval=60)
+    enable_async_load(store_config, workers=1)
+    lines = []
+    monkeypatch.setattr(worker_module.logger, "info", lines.append)
+    reading, release = _blocking_store_get(fake_store)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        block_hash = b"\x53" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        try:
+            queue_async(worker, RequestTransfers(1, [PageTransfer(block_hash, 0, 1)]))
+            assert reading.wait(30.0), "the load thread never reached the store"
+            put = worker._load_queue.put
+
+            def release_on_sentinel(item):
+                # Shutdown sends the sentinel just before it joins.
+                put(item)
+                if item is None:
+                    release.set()
+
+            worker._load_queue.put = release_on_sentinel
+            assert worker.shutdown() is True
+        finally:
+            release.set()
+        stats_lines = _load_stats_lines(lines)
+        assert len(stats_lines) == 1
+
+
 # ---- attention data parallelism ----
 
 
@@ -2236,18 +2308,20 @@ def test_staging_scatters_only_the_pages_that_landed(store_config, fake_store, s
         fake_store.objects.add(worker._namespaces[0].key(good))
         fake_store.objects.add(worker._namespaces[0].key(bad))
         fake_store.fail_gets_for.add(worker._namespaces[0].key(bad))
+        # The miss comes first, so a scatter that indexed slots by the landed
+        # pages' compacted positions would copy the failed slot.
         loads = [
-            RequestTransfers(7, [PageTransfer(good, 0, 1)]),
             RequestTransfers(8, [PageTransfer(bad, 0, 2)]),
+            RequestTransfers(7, [PageTransfer(good, 0, 1)]),
         ]
         worker.bind_connector_meta(SimpleNamespace(loads=loads, saves=[]))
         worker.start_load_kv(None)
 
         assert worker.take_failed_load_requests() == {8}
-        # Both pages shared one store call, so slot 0 holds the landed page.
+        # Both pages shared one store call, so slot 1 holds the landed page.
         assert len(fake_store.get_calls) == 1
         good_addresses, good_sizes = PageAddressing(layout).buffers(0, 1)
-        slot = worker._load_staging.slot_address(0)
+        slot = worker._load_staging.slot_address(1)
         expected = []
         offset = 0
         for address, size in zip(good_addresses, good_sizes):
@@ -2792,16 +2866,17 @@ def test_async_staged_load_scatters_only_landed_pages_on_the_loader_thread(
         for block_hash in (good, bad):
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
         fake_store.fail_gets_for.add(worker._namespaces[0].key(bad))
+        # The miss comes first; see `test_staging_scatters_only_the_pages_that_landed`.
         queue_async(
-            worker, RequestTransfers(7, [PageTransfer(good, 0, 1), PageTransfer(bad, 0, 2)])
+            worker, RequestTransfers(7, [PageTransfer(bad, 0, 2), PageTransfer(good, 0, 1)])
         )
         wait_async_idle(worker)
 
         assert worker.get_finished([], [7]) == ([], [7])
         assert worker.take_failed_async_load_requests() == {7}
-        # Both pages shared one store call, so slot 0 holds the landed page.
+        # Both pages shared one store call, so slot 1 holds the landed page.
         assert len(fake_store.get_calls) == 1
-        slot = worker._async_stagings[0].slot_address(0)
+        slot = worker._async_stagings[0].slot_address(1)
         good_addresses, good_sizes = PageAddressing(layout).buffers(0, 1)
         expected = []
         offset = 0

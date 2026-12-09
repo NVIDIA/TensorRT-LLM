@@ -631,6 +631,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # could not queue. Sticky: every later executor call raises it, until
         # shutdown; see `_reraise_background_error`.
         self._load_error: Optional[BaseException] = None
+        # Set by a load that failed with a result that does not rule out an
+        # in-flight native write (see `_QUIESCENT_GET_FAILURES`). Sticky: no
+        # load thread reads again, and `shutdown` keeps every buffer such a
+        # write may still target, since joining a Python thread does not prove
+        # the native transfer has drained.
+        self._unsettled_write = False
 
         # Transfer state, set before the store is opened so that `shutdown`
         # also runs on a worker whose store never opened.
@@ -1313,6 +1319,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         load threads (each with its own stream and staging pool). A store call
         is synchronous, and a staged batch's scatter is synced before the next
         batch reuses its slots, so no write into a page is in flight on return.
+        A raise after a failure that is not a quiescent miss is the exception:
+        the native read may still be writing its destination, so this marks the
+        worker unsettled (see `_unsettled_write`) before raising.
 
         Args:
             keys: Store key of every page, in transfer order.
@@ -1388,10 +1397,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     num_failed_pages += 1
                     if first_failure is None:
                         first_failure = batch_keys[position]
-                if recover and not quiescent:
+                if not quiescent:
                     # The native read can report failure before its transfer is
-                    # terminal. Restarting would free these pages for recompute
-                    # while that write may still land in them.
+                    # terminal, so its destination (a device page or a staging
+                    # slot) may still be written after this returns.
+                    with self._load_lock:
+                        self._unsettled_write = True
+                if recover and not quiescent:
+                    # Restarting would free these pages for recompute while
+                    # that write may still land in them.
                     raise RuntimeError(
                         f"mooncake-store failed to load {len(batch_keys) - len(landed)} of "
                         f"{len(batch_keys)} pages with a result that does not rule out an "
@@ -1544,6 +1558,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 with self._load_lock:
                     self._async_pending.discard(request_id)
                 continue
+            with self._load_lock:
+                unsettled = self._unsettled_write
+                if unsettled:
+                    # A failed read may still be writing this thread's staging
+                    # slots, so no later load may reuse them. The kept error
+                    # fails the next poll, so the request does not wait on it.
+                    self._async_pending.discard(request_id)
+                    self._async_done[request_id] = True
+            if unsettled:
+                continue
             self._run_async_load(index, request_id, transfers, enqueued_at, fence, staging, handle)
 
     def _run_async_load(
@@ -1674,7 +1698,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             RuntimeError: Chained from the kept error.
         """
         with self._load_lock:
-            error = self._load_error
+            self._raise_load_error_locked()
+
+    def _raise_load_error_locked(self) -> None:
+        """`_reraise_background_error` for a caller that holds `_load_lock`."""
+        error = self._load_error
         if error is not None:
             raise RuntimeError(
                 f"mooncake-store rank {self._rank}: a background load failed: "
@@ -1837,6 +1865,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         finished_loading: List[int] = []
         with self._load_lock:
+            # Checked again under the lock that consumes completions: a load
+            # thread can keep its error and mark its request done after the
+            # check above, and that request must not read as a restartable miss.
+            self._raise_load_error_locked()
             self._async_announced.update(started_loading_req_ids)
             for request_id in sorted(self._async_announced):
                 if request_id in self._async_done:
@@ -2027,8 +2059,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Stop the transfer threads, then release what they used. Idempotent.
 
         Returns:
-            False when a thread did not stop in time and may still write the KV
-            pools, which the executor must then keep; True once everything is
+            False when a thread did not stop in time, or a failed load may
+            still be writing (see `_unsettled_write`), so the KV pools may still
+            be written and the executor must keep them; True once everything is
             released.
         """
         if "_save_stream" not in self.__dict__:
@@ -2036,9 +2069,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # last field this reads is `_save_stream`); no thread was started
             # and no store opened, so there is nothing to stop or release.
             return True
-        # What accumulated since the last line would otherwise be lost.
-        self._maybe_log_hole_stats(force=True)
-        self._maybe_log_load_stats(force=True)
         # A load still queued is skipped rather than started.
         self._load_stop.set()
         save_thread = self._save_thread
@@ -2053,6 +2083,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         deadline = time.monotonic() + SAVE_DRAIN_TIMEOUT
         for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        # Flushed after the join, so a load that finished during it is counted;
+        # what accumulated since the last line would otherwise be lost.
+        self._maybe_log_hole_stats(force=True)
+        self._maybe_log_load_stats(force=True)
         alive = [thread.name for thread in threads if thread.is_alive()]
         if alive:
             # These threads use the KV pools through the store handle and the
@@ -2065,6 +2099,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"within {SAVE_DRAIN_TIMEOUT:g}s, so the store handle and its staging "
                 "buffers are left in place rather than freed under a transfer still "
                 "using them."
+            )
+            return False
+        with self._load_lock:
+            unsettled = self._unsettled_write
+        if unsettled:
+            # The load threads stopped, but a failed native read may still be
+            # writing a device page or a staging slot. Same end as above: keep
+            # the store handle, the staging buffers and, through the False
+            # return, the KV pools.
+            logger.error(
+                f"mooncake-store rank {self._rank}: a load failed with a result that "
+                "does not rule out an in-flight write, so the store handle, its "
+                "staging buffers and the KV pools are kept rather than freed under it."
             )
             return False
         self._save_thread = None

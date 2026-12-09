@@ -1108,6 +1108,7 @@ def test_plan_slot_geometry_rejects_degenerate_inputs(bad):
 def test_plan_slot_geometry_needs_the_configured_budget():
     """The budget is `staging_buffer_bytes` or a load thread's share, never a default."""
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         plan_slot_geometry(1024, 8)
 
 
