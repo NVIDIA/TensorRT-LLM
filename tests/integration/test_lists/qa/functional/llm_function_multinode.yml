@@ -8,6 +8,12 @@ defaults:
     world_size: 16
 
 tests:
+  # Sustained cross-node KV transfer, followed by V4.1 GSM8K and DSpark acceptance checks.
+  - case: stress_test/disaggregated/test_multinode.py::test_deepseek_v41_flash_1p1d_dep4
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
   # ModelingV2 GLM-5.2 on VR200 (SM107), TP8/TP16.
   - case: accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_accuracy.py::TestModelingV2Glm52Nvfp4Sm107LowLatency::test_mtp7_gsm8k_and_acceptance
   - case: accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_accuracy.py::TestModelingV2Glm52Nvfp4Sm107LowLatency::test_tp8_mtp3_gsm8k_and_acceptance
@@ -70,6 +76,19 @@ tests:
   - case: accuracy/modeling_v2/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_accuracy.py::TestModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4::test_sa2_gsm8k_and_acceptance[stock]
     launch:
       nodes: 4
+  # ModelingV2 DeepSeek-V4.1-Flash on 8 GB300 GPUs (SM103) over two trays: the rows post-merge leaves out (tep8
+  # without speculation, dep8 on the TRTLLM runner).
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_gsm8k[no_spec] TIMEOUT (120)
+    launch:
+      world_size: 8
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep8-no_spec] TIMEOUT (120)
+    launch:
+      world_size: 8
+  # ModelingV2 DeepSeek-V4.1-Flash dep at 32 ranks: 32 GB300 GPUs (SM103) over eight trays, attention DP + EP32.
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep32-dspark] TIMEOUT (120)
+    launch:
+      nodes: 8
+      world_size: 32
   # ModelingV2 MiniMax-M3: 8 Rubin GPUs (SM107) over two trays, TP8.
   - case: accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp8::test_eagle3_gsm8k_and_acceptance TIMEOUT (60)
     launch:
