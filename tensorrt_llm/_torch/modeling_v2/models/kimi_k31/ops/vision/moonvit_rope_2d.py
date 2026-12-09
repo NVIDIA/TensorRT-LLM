@@ -17,7 +17,7 @@ HEADS, HEAD_DIM, TABLE_SIDE, THETA = 12, 128, 512, 10000.0
 def moonvit_rope_table(
     head_dim: int, max_height: int, max_width: int, theta: float, device: torch.device
 ) -> torch.Tensor:
-    """Complex64 angles for positions along either spatial axis, shared by rows and columns."""
+    """Shared complex64 axis angles of shape [max(max_height, max_width), head_dim // 4]."""
     pos = torch.arange(max(max_height, max_width), device=device).float()
     dim_range = torch.arange(0, head_dim, 4, device=device)[: head_dim // 4].float()
     freqs = 1.0 / (theta ** (dim_range / head_dim))
@@ -26,7 +26,7 @@ def moonvit_rope_table(
 
 
 def moonvit_rope_angles(table: torch.Tensor, grids: Sequence[Tuple[int, int, int]]) -> torch.Tensor:
-    """Interleave column then row angles for each frame's patches, in row-major order."""
+    """Interleave column then row angles in row-major order, returning [sum(t * h * w), 2 * table.shape[1]]."""
     rows = sum(t * h * w for t, h, w in grids)
     freqs = table.shape[-1]
     angles = table.new_empty((rows, freqs, 2))
@@ -54,8 +54,8 @@ class MoonViTRope2d(OpWrapper):
             spec=dict(grids=((1, 64, 64),), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
-            why="a two-frame 2x4 grid followed by two images in the same call",
-            spec=dict(grids=((2, 2, 4), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
+            why="a two-frame 4x2 portrait grid followed by two landscape images",
+            spec=dict(grids=((2, 4, 2), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
             why="the table's far corner: a 512x512 grid",
