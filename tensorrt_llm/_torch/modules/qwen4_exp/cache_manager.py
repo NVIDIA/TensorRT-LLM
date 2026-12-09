@@ -1349,13 +1349,21 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 model_config, mapping, num_layers=local_attention_layers, **kwargs
             )
         params = sparse.to_sparse_params(pretrained_config=model_config.pretrained_config)
-        index_bytes = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
-        # Index keys are per layer; positions are shared. Reserve one packing step per block.
-        side_bytes = (
-            local_attention_layers * index_bytes
-            + QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
-            + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
-        )
+        if qsa_hot_compact_index_enabled() and not kwargs.get("is_draft", False):
+            # C1 packs 4:1 compressed FP8 (1 B/elem) index keys per sparse layer with no
+            # position plane. Reserve one packing step per block for pool-collision padding.
+            side_bytes = ceil_div(
+                local_attention_layers * params.index_kv_heads * params.index_head_dim,
+                _C1_COMPRESS_RATIO,
+            ) + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
+        else:
+            index_bytes = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
+            # Index keys are per layer; positions are shared. Reserve one packing step per block.
+            side_bytes = (
+                local_attention_layers * index_bytes
+                + QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
+                + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
+            )
         return slope + side_bytes, intercept, page_bytes
 
     @classmethod
