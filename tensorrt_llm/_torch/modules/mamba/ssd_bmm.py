@@ -140,6 +140,7 @@ def _bmm_chunk_fwd_kernel(
     IS_CAUSAL: tl.constexpr,
     dot_dtype: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
+    BROADCAST_ROWS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -210,11 +211,10 @@ def _bmm_chunk_fwd_kernel(
                 pid_h * stride_out_head)
     out_ptrs = out_ptr + (stride_outm * offs_m[:, None] +
                           offs_n[None, :] * stride_outn)
-    tl.store(
-        out_ptrs,
-        out,
-        mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size),
-    )
+    store_rows = offs_m < chunk_size
+    if BROADCAST_ROWS:
+        store_rows = offs_m == 0
+    tl.store(out_ptrs, out, mask=store_rows[:, None] & (offs_n[None, :] < chunk_size))
 
 
 def _bmm_chunk_fwd(a,
@@ -222,7 +222,8 @@ def _bmm_chunk_fwd(a,
                    chunk_size,
                    seq_idx=None,
                    causal=False,
-                   output_dtype=None):
+                   output_dtype=None,
+                   broadcast_rows=False):
     """
     Argument:
         a: (batch, seqlen, k) or (batch, seqlen, ngroups, k)
@@ -247,11 +248,17 @@ def _bmm_chunk_fwd(a,
     if b.stride(-1) != 1 and b.stride(1) != 1:
         b = b.contiguous()
     nchunks = math.ceil(seqlen / chunk_size)
+    if broadcast_rows:
+        # Exact decode broadcasts the current token's C over the whole chunk.
+        # Its CB rows have identical operands, so one row represents the tile.
+        assert has_groups and nchunks == 1 and seqlen == chunk_size and a.stride(1) == 0
+        assert seq_idx is None and not causal
+    output_rows = 1 if broadcast_rows else chunk_size
     # Allocates output.
     out_dtype = a.dtype if output_dtype is None else output_dtype
     out = torch.empty(
         ((batch, nchunks, chunk_size, chunk_size) if not has_groups else
-         (batch, nchunks, ngroups, chunk_size, chunk_size)),
+         (batch, nchunks, ngroups, output_rows, chunk_size)),
         device=a.device,
         dtype=out_dtype,
     )
@@ -260,7 +267,7 @@ def _bmm_chunk_fwd(a,
                  (tl.float16 if a.dtype == torch.float16
                   or b.dtype == torch.float16 else tl.float32))
     grid = lambda META: (
-        triton.cdiv(chunk_size, META["BLOCK_SIZE_M"]) * triton.cdiv(
+        triton.cdiv(output_rows, META["BLOCK_SIZE_M"]) * triton.cdiv(
             chunk_size, META["BLOCK_SIZE_N"]),
         batch,
         nchunks if not has_groups else nchunks * ngroups,
@@ -293,5 +300,8 @@ def _bmm_chunk_fwd(a,
             causal,
             dot_dtype,
             HAS_SEQ_IDX=seq_idx is not None,
+            BROADCAST_ROWS=broadcast_rows,
         )
+    if broadcast_rows:
+        return out.expand(batch, nchunks, ngroups, chunk_size, chunk_size)
     return out

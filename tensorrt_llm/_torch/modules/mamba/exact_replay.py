@@ -114,6 +114,32 @@ def pin_ssd_autotune_configs() -> None:
 
 
 @triton.jit
+def _read_decode_boundaries(
+    cache, initial, slots, has_boundary,
+    nheads: tl.constexpr, head_dim: tl.constexpr, dstate: tl.constexpr,
+    stride_slot, stride_head, stride_dim, stride_state,
+    BLOCK: tl.constexpr,
+):
+    """Read one dense boundary per decode row, starting fresh slots at zero."""
+    row = tl.program_id(1).to(tl.int64)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    elements = nheads * head_dim * dstate
+    live = offsets < elements
+    if tl.load(has_boundary + row):
+        slot = tl.load(slots + row).to(tl.int64)
+        address = (
+            slot * stride_slot
+            + offsets // (head_dim * dstate) * stride_head
+            + (offsets // dstate % head_dim) * stride_dim
+            + offsets % dstate * stride_state
+        )
+        values = tl.load(cache + address, mask=live, other=0.0)
+    else:
+        values = tl.full((BLOCK,), 0, tl.float32)
+    tl.store(initial + row * elements + offsets, values, mask=live)
+
+
+@triton.jit
 def _commit_decode_boundaries(
     final,
     cache,
@@ -130,11 +156,11 @@ def _commit_decode_boundaries(
     stride_state,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(1)
+    row = tl.program_id(1).to(tl.int64)
     fold = tl.load(positions + row) == chunk_size - 1
     if not fold and tl.load(has_boundary + row):
         return
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     elements = nheads * head_dim * dstate
     live = offsets < elements
     if fold:
@@ -210,7 +236,11 @@ def replay_ssd(
     states, final_states = (
         rearrange(t, "... (p n) -> ... p n", n=dstate) for t in (states, final_states)
     )
-    CB = _bmm_chunk_fwd(C, B, chunk_size, output_dtype=torch.float32)
+    # Only complete chunks have a valid C row at every broadcast position.
+    broadcast_rows = decode_positions is not None and C.shape[1] == chunk_size and C.stride(1) == 0
+    CB = _bmm_chunk_fwd(
+        C, B, chunk_size, output_dtype=torch.float32, broadcast_rows=broadcast_rows,
+    )
     _chunk_scan_fwd(
         CB, x, dt, dA_cumsum, C, states, D=D, out=out, output_positions=decode_positions
     )
@@ -510,9 +540,13 @@ def exact_replay_forward_core(
         C_dense = C_all[tokens, None].expand(-1, chunk_size, -1, -1)
         # A row without a boundary starts from the zero state; its slot holds
         # nothing to keep until the row's first chunk folds.
-        initial = ssm_states.index_select(0, slots)
-        initial.masked_fill_(
-            mamba_metadata.replay_has_boundary[rows].logical_not()[:, None, None, None], 0
+        nheads, head_dim, dstate = ssm_states.shape[1:]
+        block = 1024
+        grid = (triton.cdiv(nheads * head_dim * dstate, block), len(slots))
+        initial = ssm_states.new_empty((len(slots), nheads, head_dim, dstate))
+        _read_decode_boundaries[grid](
+            ssm_states, initial, slots, mamba_metadata.replay_has_boundary[rows],
+            nheads, head_dim, dstate, *ssm_states.stride(), BLOCK=block,
         )
         out_dense = torch.empty_like(dense[0])
         _, final = replay_ssd(

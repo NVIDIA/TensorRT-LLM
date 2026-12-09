@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
 
 from tensorrt_llm._torch.modules.mamba import cache_manager as mamba2_cache_manager
 from tensorrt_llm._torch.modules.mamba import exact_replay
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import (
 from tensorrt_llm._torch.modules.mamba.mamba2_mixer import Mamba2Mixer
 from tensorrt_llm._torch.modules.mamba.replay_metadata import ReplayMamba2Metadata
 from tensorrt_llm._torch.modules.mamba.selective_state_update import selective_state_update
+from tensorrt_llm._torch.modules.mamba.ssd_bmm import _bmm_chunk_fwd
 from tensorrt_llm._torch.modules.mamba.ssd_combined import mamba_chunk_scan_combined
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
@@ -1247,3 +1249,57 @@ def test_decode_boundary_commit_preserves_unmodified_and_strided_slots():
         BLOCK=64,
     )
     torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("batch,length,groups", [(1, 128, 8), (7, 128, 2), (3, 64, 2)])
+def test_broadcast_cb_is_bitwise_identical_to_dense(batch, length, groups):
+    torch.manual_seed(15)
+    x = torch.randn(batch, 1, groups, 128, device="cuda", dtype=torch.bfloat16)
+    a = x.expand(-1, length, -1, -1)
+    b = torch.randn_like(a, memory_format=torch.contiguous_format)
+    full = _bmm_chunk_fwd(a, b, length, output_dtype=torch.float32)
+    row = _bmm_chunk_fwd(a, b, length, output_dtype=torch.float32, broadcast_rows=True)
+    assert row.stride(-2) == 0
+    assert row.untyped_storage().nbytes() == batch * groups * length * 4
+    assert torch.equal(full.view(torch.int32), row.view(torch.int32))
+
+
+def test_boundary_gather_uses_slot_strides_and_zeros_stale_nan():
+    torch.manual_seed(22)
+    cache = torch.randn(8, 4, 129, 33, device="cuda").transpose(-1, -2)
+    slots = torch.tensor([6, 3, 1, 7], dtype=torch.int64, device="cuda")
+    has_boundary = torch.tensor([True, False, True, False], device="cuda")
+    cache[3].fill_(float("nan"))
+    # Preserve signed zero and arbitrary FP32 data in active slots.
+    cache[1, :, 0, 0] = -0.0
+    nheads, head_dim, dstate = cache.shape[1:]
+    out = cache.new_empty((4, nheads, head_dim, dstate))
+    block = 1024
+    grid = (triton.cdiv(nheads * head_dim * dstate, block), len(slots))
+    exact_replay._read_decode_boundaries[grid](
+        cache, out, slots, has_boundary, nheads, head_dim, dstate, *cache.stride(), BLOCK=block
+    )
+    reference = cache.index_select(0, slots)
+    reference.masked_fill_(~has_boundary[:, None, None, None], 0)
+    assert torch.equal(out.view(torch.int32), reference.view(torch.int32))
+
+
+def test_decode_short_chunk_with_broadcast_c_matches_dense_scan():
+    torch.manual_seed(37)
+    batch, length, heads, groups, state, head_dim = 2, 17, 4, 2, 128, 64
+    x = torch.randn(batch, length, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(batch, length, groups, state, device="cuda", dtype=torch.bfloat16)
+    C = torch.randn(batch, 1, groups, state, device="cuda", dtype=torch.bfloat16)
+    C = C.expand_as(B)
+    dt = torch.randn(batch, length, heads, device="cuda", dtype=torch.bfloat16)
+    A = -torch.rand(heads, device="cuda")
+    D, bias = torch.randn(2, heads, device="cuda").unbind()
+    initial = torch.randn(batch, heads, head_dim, state, device="cuda")
+    positions = torch.tensor([16, 5], device="cuda", dtype=torch.int32)
+    target = torch.arange(batch, device="cuda")
+    expected, actual = torch.empty_like(x), torch.empty_like(x)
+    exact_replay.replay_ssd(x, dt, A, B, C.contiguous(), 128, D, bias, initial, True, expected)
+    exact_replay.replay_ssd(x, dt, A, B, C, 128, D, bias, initial, True, actual,
+                           decode_positions=positions)
+    assert torch.equal(actual[target, positions].view(torch.int16),
+                       expected[target, positions].view(torch.int16))
