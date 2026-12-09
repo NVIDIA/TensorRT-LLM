@@ -58,6 +58,18 @@ def route(
     quant_algo = model_config.quant_config.quant_algo
     if quant_algo != QuantAlgo.MIXED_PRECISION:
         raise NoTarget(f"Ultra NVFP4 requires MIXED_PRECISION weights, got {quant_algo}")
+    layer_quants = model_config.quant_config_dict or {}
+    for layer, kind in enumerate(config.layers_block_type):
+        if kind != "moe":
+            continue
+        prefix = f"backbone.layers.{layer}.mixer.experts"
+        group_quant = layer_quants.get(prefix)
+        for expert in range(config.n_routed_experts):
+            for projection in ("up_proj", "down_proj"):
+                name = f"{prefix}.{expert}.{projection}"
+                quant = layer_quants.get(name, group_quant)
+                if quant is None or quant.quant_algo != QuantAlgo.NVFP4:
+                    raise NoTarget(f"Ultra requires NVFP4 main-layer routed experts: {name}")
     if engine_kv_cache_quant_algo(model_config, llm_args) != QuantAlgo.FP8:
         raise NoTarget("Ultra NVFP4 requires an FP8 KV cache")
     if model_config.torch_dtype != torch.bfloat16:

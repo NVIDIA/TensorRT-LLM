@@ -1187,6 +1187,9 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
         _weights.MODEL_WEIGHTS.load(self, weights)
 
     def post_load_weights(self):
+        # The loader has finished local checkpoint validation on every rank.
+        if self.model.compact_moe:
+            _weights.MODEL_WEIGHTS.check_compact_input_scales(self.model)
         super().post_load_weights()
         self.model.post_load_weights()
 

@@ -338,8 +338,10 @@ def _check_calibration_guard(rank, records):
     from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
         weights,
     )
+    from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import coordinate_error
 
     core = SimpleNamespace(
+        dims=SimpleNamespace(attn_layers=[], moe_layers=[0]),
         w={
             "l0_ex_fc1_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
             "l0_ex_fc2_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
@@ -347,12 +349,23 @@ def _check_calibration_guard(rank, records):
         compact_moe=True,
         model_config=SimpleNamespace(mapping=rank.mapping),
     )
-    dims = SimpleNamespace(attn_layers=[], moe_layers=[0])
-    weights.MODEL_WEIGHTS._check_loaded(core, dims)
+    if rank.rank == 1:
+        core.w["l0_ex_fc1_is"][0] = 2
+    local_error = None
+    try:
+        weights.MODEL_WEIGHTS._check_loaded(core, core.dims)
+    except AssertionError as exc:
+        local_error = exc
+    error = coordinate_error(rank.comm, "materialization", local_error)
+    assert error is not None and "Rank 1" in str(error) and "differs across experts" in str(error)
+
+    core.w["l0_ex_fc1_is"].fill_(1)
+    weights.MODEL_WEIGHTS._check_loaded(core, core.dims)
+    weights.MODEL_WEIGHTS.check_compact_input_scales(core)
     if rank.rank == 1:
         core.w["l0_ex_fc1_is"].fill_(2)
     with pytest.raises(ValueError, match="across all expert-parallel ranks"):
-        weights.MODEL_WEIGHTS._check_loaded(core, dims)
+        weights.MODEL_WEIGHTS.check_compact_input_scales(core)
     records["calibration_guard"] = rank.comm.allgather(True)
     assert records["calibration_guard"] == [True] * rank.world
     rank.barrier()
