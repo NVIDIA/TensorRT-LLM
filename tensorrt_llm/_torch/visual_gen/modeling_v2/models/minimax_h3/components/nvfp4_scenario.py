@@ -31,6 +31,9 @@ def _attentions(transformer):
 
 
 def configure_nvfp4_transformer(transformer):
+    for module in transformer.modules():
+        if getattr(module, "has_nvfp4", False):
+            module.nvfp4_backends = "cublaslt"
     transformer._supports_key_padding_mask = True
     transformer._requires_trailing_padding = True
     transformer.token_refiner._supports_key_padding_mask = True
