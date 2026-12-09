@@ -383,3 +383,8 @@ ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
   # (modeling_v2="off") 2.8847, modeling_v2 2.9110. ref_al is the STOCK reading; min_al is 95% of it.
   ref_al: 2.8847
   min_al: 2.7405
+
+# Read by TestQwen4_35B_A3B::test_fp8_mtp3 (greedy GSM8K with MTP3; min_al is 95% of ref_al).
+TestQwen4_35B_A3B::test_fp8_mtp3:
+  ref_al: 2.711
+  min_al: 2.575

@@ -70,9 +70,13 @@ l0_gb300:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload
   - accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[prefix_cache]
   - unittest/kv_cache_manager_v2_tests/test_kv_cache_manager_v2.py::TestSparseResolve::test_colliding_selections_preserve_slots_and_eviction
-  # moe/kernels/parallel and the indexer Top-K kernel tests run on B300 (l0_b300), the same
-  # SM103 kernels; the full Top-K grids run post-merge on GB300 (l0_gb300_multi_gpus).
-  - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_indexer_topk.py --ignore=unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py TIMEOUT (90)
+  # kernels/parallel (the indexer Top-K kernel tests included) and moe/kernels/parallel run on
+  # B300 (l0_b300), the same SM103 kernels; the full Top-K grids run post-merge on GB300
+  # (l0_gb300_multi_gpus). Two cases stay here: GB300's larger SM count makes the low-M GEMM
+  # serve two more prequantized shapes, which B300 skips, and the allocator race needs at least
+  # two GPUs, which the single-GPU B300 list does not have.
+  - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
+  - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/visual_gen/test_attention_deco.py
@@ -84,8 +88,6 @@ l0_gb300:
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/test_embedding_lookup.py
-  # GQA decode FMHA libraries (SM100 runs them with unittest/_torch/attention in l0_b200).
-  - unittest/_torch/attention/test_gqa_decode_fmha.py
   # One-model speculative decoding: step copies, MXFP8 draft head, MTP fc input, steady prepare.
   - unittest/_torch/kernels/test_spec_step_copies.py
   - unittest/_torch/pyexecutor/engine/runners/decoder/test_inputs.py -k "test_spec_decode_graph_step_gather_kernel"

@@ -920,10 +920,12 @@
         },
         "turboquant_bits": {
           "default": 4.0,
-          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "description": "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. 2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. 2.5 and 3.5 follow the paper: a quarter of the channels, those with the largest energy, take one bit more than the rest, so that with two BF16 scales a 128-value vector takes 2.5 or 3.5 bits per value; they need quantized widths divisible by 64 and a head-major KV cache. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
           "enum": [
             2,
+            2.5,
             3,
+            3.5,
             4
           ],
           "status": "prototype",
@@ -9818,6 +9820,13 @@
       "default": null,
       "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
       "title": "Guided Decoding Backend"
+    },
+    "guided_decoding_rank_split": {
+      "default": false,
+      "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+      "status": "prototype",
+      "title": "Guided Decoding Rank Split",
+      "type": "boolean"
     },
     "hf_revision": {
       "anyOf": [

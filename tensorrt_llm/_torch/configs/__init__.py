@@ -140,6 +140,9 @@ def _register_custom_configs_with_transformers() -> None:
         "qwen4_exp_text": Qwen4ExpTextConfig,
         "qwen4_exp": Qwen4ExpConfig,
         "qwen4_exp_vision": Qwen4ExpVisionConfig,
+        "qwen4_moe_text": Qwen4ExpTextConfig,
+        "qwen4_moe": Qwen4ExpConfig,
+        "qwen4_moe_vision": Qwen4ExpVisionConfig,
     }
     # Cosmos3Config resolves vision sub-configs via ``qwen3_vl_vision``; that
     # alias is only present in newer transformers releases.

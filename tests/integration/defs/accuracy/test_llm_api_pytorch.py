@@ -14,6 +14,7 @@
 # limitations under the License.
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -34,14 +35,13 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.model_config import MoeLoadBalancerConfig
 
 # isort: off
-from tensorrt_llm.llmapi import (AttentionDpConfig, AutoTunerNvMMHConfig,
-                                 CudaGraphConfig, DFlashDecodingConfig,
-                                 DSparkDecodingConfig, Eagle3DecodingConfig,
-                                 KvCacheConfig, MambaStateConfig, MoeConfig,
-                                 MTPDecodingConfig, PrefillCudaGraphBackend,
-                                 QSASparseAttentionConfig, SamplingParams,
-                                 SchedulerConfig, SkipSoftmaxAttentionConfig,
-                                 SAEnhancerConfig, TorchCompileConfig)
+from tensorrt_llm.llmapi import (
+    AttentionDpConfig, AutoTunerNvMMHConfig, CudaGraphConfig,
+    DFlashDecodingConfig, DSparkDecodingConfig, Eagle3DecodingConfig,
+    GuidedDecodingParams, KvCacheConfig, MambaStateConfig, MoeConfig,
+    MTPDecodingConfig, PrefillCudaGraphBackend, QSASparseAttentionConfig,
+    SamplingParams, SchedulerConfig, SkipSoftmaxAttentionConfig,
+    SAEnhancerConfig, TorchCompileConfig)
 # isort: on
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -3320,6 +3320,87 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
                     f"acceptance length {acceptance_length:.3f} < 4.0 "
                     f"(repeat={repeat})")
 
+    @skip_pre_blackwell
+    def test_dspark_guided_decoding(self):
+        """Standalone DSpark with a grammar and rejection sampling.
+
+        One engine runs three calls: a greedy guided call, which takes the
+        strict acceptance path (rejection sampling skips an all-greedy batch,
+        see ``_can_use_rejection_sampling``), a sampled guided call, which
+        takes the rejection path, and an unguided control. Every guided output
+        must match the regex. The target distribution is grammar-masked and
+        the draft distribution is unmasked, so both must stay grammar-valid.
+        The regex is already guaranteed by masking the target alone, so the
+        acceptance length of the sampled call is what shows that rejection
+        sampling ran and accepted drafts. A high temperature flattens the
+        target over the twenty digits, where strict acceptance of a drafted
+        digit is rare and rejection sampling accepts it with the probability
+        the two distributions overlap.
+        """
+        dspark_model_dir = (
+            f"{llm_models_root()}/dspark/dspark_qwen3_8b_block7")
+        target_model_dir = f"{llm_models_root()}/Qwen3/Qwen3-8B"
+        pattern = r"(red|green|blue) (cat|dog){2,4}[0-9]{20}"
+        spec_config = DSparkDecodingConfig(max_draft_len=7,
+                                           speculative_model=dspark_model_dir,
+                                           attention_backend="TRTLLM",
+                                           use_rejection_sampling=True)
+        with LLM(target_model_dir,
+                 max_batch_size=8,
+                 cuda_graph_config=CudaGraphConfig(max_batch_size=8,
+                                                   enable_padding=True),
+                 kv_cache_config=KvCacheConfig(enable_block_reuse=False,
+                                               free_gpu_memory_fraction=0.6),
+                 guided_decoding_backend="xgrammar",
+                 speculative_config=spec_config) as llm:
+            # The examples make the drafter's proposals match the grammar, so
+            # an acceptance length well above 1 is expected when drafts are
+            # verified correctly.
+            prompts = [
+                "red catdog83920174650291837465\n"
+                "green dogdogcat10293847561029384756\n"
+                "blue catcatdogdog56473829105647382910\nAnother one:"
+            ] * 16
+            greedy = dict(max_tokens=40, temperature=0)
+            sampling = dict(max_tokens=40, temperature=1.6)
+
+            def generate(params):
+                return llm.generate(prompts,
+                                    sampling_params=params,
+                                    use_tqdm=False)
+
+            def guided_params(**kwargs):
+                return SamplingParams(
+                    guided_decoding=GuidedDecodingParams(regex=pattern),
+                    **kwargs)
+
+            guided_greedy = generate(guided_params(**greedy))
+            guided_sampled = generate(guided_params(**sampling))
+            # Negative control on the same engine: without the grammar the
+            # model does not produce this odd pattern by itself, so the
+            # guided matches below come from the grammar, not the model.
+            control = generate(SamplingParams(**sampling))
+        # Every request must come back, or an empty result would pass the checks below.
+        for outputs in (guided_greedy, guided_sampled, control):
+            assert len(outputs) == len(prompts)
+        for outputs in (guided_greedy, guided_sampled):
+            for output in outputs:
+                assert re.fullmatch(pattern, output.outputs[0].text)
+        assert not all(
+            re.fullmatch(pattern, output.outputs[0].text) for output in control)
+        acceptance_length = sum(
+            output.avg_decoded_tokens_per_iter * output.decoding_iter
+            for output in guided_sampled) / sum(output.decoding_iter
+                                                for output in guided_sampled)
+        print(f"[AL] test_dspark_guided_decoding sampled: "
+              f"{acceptance_length:.3f}")
+        # 2.25 with rejection sampling (the same in three runs), 1.16 when it
+        # falls back to strict acceptance, 1.0 when every draft is rejected,
+        # on GB200 (TRTLLM backend).
+        assert acceptance_length >= 1.7, (
+            f"acceptance length {acceptance_length:.3f} < 1.7: rejection "
+            "sampling did not run or accepts too few drafts")
+
 
 class TestLagunaXS(LlmapiAccuracyTestHarness):
     MODEL_NAME = "poolside/laguna-XS.2"
@@ -4137,6 +4218,44 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         enable_attention_dp=True,
                         kv_cache_dtype="nvfp4",
                         enable_nvmmh=True)
+
+
+class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
+    """Qwen4-35B-A3B single-GPU FP8 accuracy and feature coverage (Hopper+)."""
+
+    MODEL_NAME = "Qwen/Qwen4-35B-A3B"
+    MODEL_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+
+    @skip_pre_hopper
+    @pytest.mark.skip_less_device_memory(80000)
+    def test_fp8_mtp3(self):
+        """FP8 with MTP3, chunked prefill, prefix caching, guided decoding, and AL gate."""
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5,
+                                        enable_block_reuse=True)
+        kv_cache_config.mamba_state_config.periodic_snapshot_interval = 256
+        with LLM(self.MODEL_PATH,
+                 trust_remote_code=True,
+                 max_batch_size=16,
+                 enable_chunked_prefill=True,
+                 encoder_max_batch_size=8,
+                 encoder_max_num_tokens=16384,
+                 cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                   max_batch_size=16),
+                 kv_cache_config=kv_cache_config,
+                 speculative_config=MTPDecodingConfig(max_draft_len=3),
+                 guided_decoding_backend="xgrammar",
+                 max_stats_len=-1,
+                 enable_iter_perf_stats=True) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestQwen4_35B_A3B::test_fp8_mtp3",
+                                             llm)
+            assert_guided_decoding_regex(llm)
+            reuse_prompt = llm.tokenizer.encode(
+                "The capital of France is Paris. " * 40 +
+                "Question: What is the capital of France? Answer:")
+            assert_kv_cache_reuse_for_llm(llm, reuse_prompt)
 
 
 @skip_pre_blackwell
