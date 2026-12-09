@@ -1394,18 +1394,23 @@ class TestEmbedsParts:
         in_flight = 0
         peak = 0
 
-        async def counting_decoder(*args, **kwargs):
+        async def counting_decoder(data, **kwargs):
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0)
             in_flight -= 1
-            return torch.zeros(1, 1)
+            return data
 
         monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", counting_decoder)
-        part = {"type": "image_embeds", "image_embeds": {"data": _b64_tensor(torch.zeros(1, 1))}}
-        loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(20)]
-        await asyncio.gather(*loads)
+        payloads = [_b64_tensor(torch.full((1, 1), float(i))) for i in range(20)]
+        loads = [
+            parse_chat_message_content_part(
+                {"type": "image_embeds", "image_embeds": {"data": data}}, mm_tracker
+            )["data"]
+            for data in payloads
+        ]
+        assert await asyncio.wait_for(asyncio.gather(*loads), timeout=10) == payloads
         assert peak == 8
 
     @pytest.mark.asyncio
