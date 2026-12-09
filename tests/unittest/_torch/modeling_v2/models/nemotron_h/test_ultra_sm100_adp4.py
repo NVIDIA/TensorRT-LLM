@@ -88,6 +88,9 @@ def _model_config(mapping: Mapping) -> SimpleNamespace:
         mapping=mapping,
         torch_dtype=torch.bfloat16,
         quant_config=SimpleNamespace(quant_algo=QuantAlgo.MIXED_PRECISION),
+        quant_config_dict={
+            "backbone.layers.2.mixer.experts": SimpleNamespace(quant_algo=QuantAlgo.NVFP4),
+        },
         spec_config=None,
         moe_backend_requested="TRTLLM",
     )
@@ -149,6 +152,39 @@ def test_real_mapping_selects_attention_layout(
     config = _model_config(mapping)
     config.moe_backend_requested = backend
     assert routing.route(config, _llm_args(), (10, 0)) is targets[layout]
+
+
+def test_routed_expert_quantization(targets) -> None:
+    config = _model_config(_mapping())
+    experts = "backbone.layers.2.mixer.experts"
+    nvfp4 = config.quant_config_dict.pop(experts)
+    config.quant_config_dict = {
+        f"{experts}.{expert}.{projection}": nvfp4
+        for expert in range(config.pretrained_config.n_routed_experts)
+        for projection in ("up_proj", "down_proj")
+    }
+    bf16 = SimpleNamespace(quant_algo=None)
+    config.pretrained_config.num_nextn_predict_layers = 1
+    config.pretrained_config.mtp_layers_block_type = ["attention", "moe"]
+    config.spec_config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_mtp_eagle_one_model=lambda: True),
+        use_dynamic_tree=False,
+        uses_replacement_heads=False,
+        sa_config=None,
+        max_draft_len=5,
+        draft_moe_dtype="auto",
+    )
+    config.quant_config_dict["mtp.layers.1.mixer.experts.0.up_proj"] = bf16
+    assert routing.route(config, _llm_args(), (10, 0)) is targets["dep4"]
+
+    last = f"{experts}.511.down_proj"
+    del config.quant_config_dict[last]
+    with pytest.raises(NoTarget, match="511.down_proj"):
+        routing.route(config, _llm_args(), (10, 0))
+    config.quant_config_dict[experts] = nvfp4
+    config.quant_config_dict[last] = bf16
+    with pytest.raises(NoTarget, match="511.down_proj"):
+        routing.route(config, _llm_args(), (10, 0))
 
 
 def test_breakable_prefill_requires_attention_dp(targets) -> None:

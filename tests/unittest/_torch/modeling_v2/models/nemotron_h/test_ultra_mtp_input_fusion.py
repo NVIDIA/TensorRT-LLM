@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.dual_rmsnorm_con
 __extra_import_path__ = ["../.."]
 from _validating import certifying  # noqa: E402,F401 — fixture by name
 
-assert torch.cuda.is_available(), "Ultra MTP input-fusion certification requires a CUDA device"
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def _inputs(rows: int, near_eps: bool = False) -> dict:
@@ -107,6 +107,7 @@ def _assert_native_codes(actual: torch.Tensor, expected: torch.Tensor) -> None:
         for c in op.CELLS
     ],
 )
+@requires_cuda
 def test_dual_rmsnorm_concat_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _inputs(cell.spec["rows"], cell.spec.get("near_eps", False))
@@ -129,6 +130,7 @@ def test_dual_rmsnorm_concat_cells(cell, certifying) -> None:  # noqa: F811
         assert torch.count_nonzero(actual[0, HIDDEN:]).item() == HIDDEN
 
 
+@requires_cuda
 def test_wrong_weight_and_joint_norm_controls(certifying) -> None:  # noqa: F811
     certifying(op)
     args = _inputs(7, near_eps=True)
@@ -152,6 +154,7 @@ def test_wrong_weight_and_joint_norm_controls(certifying) -> None:  # noqa: F811
         assert metrics["relative_l2"] > 0.1, (name, metrics)
 
 
+@requires_cuda
 def test_graph_replay_reads_both_inputs_and_weights(certifying) -> None:  # noqa: F811
     certifying(op)
     args = _inputs(60)
@@ -187,6 +190,7 @@ def test_graph_replay_reads_both_inputs_and_weights(certifying) -> None:  # noqa
 @pytest.mark.parametrize(
     "invalid", ["width", "height", "height_above", "dtype", "layout", "weight", "eps"]
 )
+@requires_cuda
 def test_unsupported_metadata_has_target_fallback_and_loud_op_error(invalid: str) -> None:
     args = _inputs(1)
     if invalid == "width":
@@ -216,6 +220,7 @@ class _InputBoundaryReached(Exception):
 
 
 @pytest.mark.parametrize("width", [HIDDEN, 32], ids=["fused-envelope", "unfused-fallback"])
+@requires_cuda
 def test_real_mtp_front_preserves_bound_callable_clamp_and_position_zero(
     monkeypatch,
     certifying,  # noqa: F811 — fixture by name

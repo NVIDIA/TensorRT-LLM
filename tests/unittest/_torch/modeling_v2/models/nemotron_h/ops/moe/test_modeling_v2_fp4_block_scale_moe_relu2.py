@@ -14,6 +14,7 @@ import zlib
 
 import pytest
 import torch
+from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.moe.fp4_block_scale_moe_relu2 import (  # noqa: E501
     ACT_TYPE_RELU2,
@@ -27,7 +28,10 @@ import _fp4_moe_test_utils as H  # noqa: E402
 from _precision import true_fp32_matmul  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
-assert torch.cuda.is_available(), "fp4_block_scale_moe_relu2 requires a CUDA device"
+pytestmark = [
+    skip_pre_blackwell,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+]
 
 DEV = "cuda"
 G1 = 137.0  # activation global scale, as the shared runner's test draws it
@@ -138,13 +142,25 @@ def _calibrate_down_input_scale(x, ids, up, off: int, n: int) -> float:
     checkpoint's `down_proj.input_scale` encodes."""
     amax = 0.0
     with true_fp32_matmul():
-        for e in range(n):
-            tok = (ids == off + e).nonzero(as_tuple=True)[0].unique()
+        for e in range(off, off + n):
+            tok = (ids == e).nonzero(as_tuple=True)[0].unique()
             if tok.numel() == 0:
                 continue
             u = x[tok] @ H._dequant(up[0][e], up[1][e]).t() * up[2][e].float()
             amax = max(amax, torch.relu(u).square().abs().max().item())
     return max(amax, 1e-6) / (H.E4M3_MAX * H.E2M1_MAX)
+
+
+def test_calibrate_nonzero_expert_offset() -> None:
+    x = torch.ones(1, H.SV, dtype=torch.float32, device=DEV)
+    ids = torch.tensor([[1]], device=DEV)
+    # Expert 1 has E2M1 code 2 (1.0), block scale 2 and global scale 3.
+    codes = torch.zeros(2, 1, H.SV, dtype=torch.uint8, device=DEV)
+    codes[1].fill_(2)
+    scales = torch.tensor([1.0, 2.0], device=DEV).reshape(2, 1, 1)
+    global_scales = torch.tensor([1.0, 3.0], device=DEV)
+    expected = (H.SV * 2.0 * 3.0) ** 2 / (H.E4M3_MAX * H.E2M1_MAX)
+    assert _calibrate_down_input_scale(x, ids, (codes, scales, global_scales), 1, 1) == expected
 
 
 def _call(data, sf, args, spec, s1, sg, s2, ids, wts, **overrides):

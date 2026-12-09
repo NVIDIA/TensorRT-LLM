@@ -716,18 +716,20 @@ class NemotronUltraDep4Weights:
             for s in ("ex_fc1_is", "ex_fc2_is"):
                 v = w[f"l{i}_{s}"]
                 assert bool((v == v[0]).all()), f"layer {i}: {s} differs across experts"
-        if core.compact_moe:
-            from tensorrt_llm._torch.distributed import allgather
 
-            # A prequantized token must have the same global input scale at
-            # its source and at every destination expert window.
-            local = torch.cat([w[f"l{i}_ex_fc1_is"][:1] for i in d.moe_layers]).view(1, -1)
-            gathered = allgather(local, core.model_config.mapping, dim=0)
-            if not torch.equal(gathered, gathered[:1].expand_as(gathered)):
-                raise ValueError(
-                    "compact Ultra ADP4 MoE requires identical up_proj.input_scale "
-                    "across all expert-parallel ranks"
-                )
+    @staticmethod
+    def check_compact_input_scales(core) -> None:
+        from tensorrt_llm._torch.distributed import allgather
+
+        # A prequantized token must have the same global input scale at
+        # its source and at every destination expert window.
+        local = torch.cat([core.w[f"l{i}_ex_fc1_is"][:1] for i in core.dims.moe_layers]).view(1, -1)
+        gathered = allgather(local, core.model_config.mapping, dim=0)
+        if not torch.equal(gathered, gathered[:1].expand_as(gathered)):
+            raise ValueError(
+                "compact Ultra ADP4 MoE requires identical up_proj.input_scale "
+                "across all expert-parallel ranks"
+            )
 
     @staticmethod
     def expected_unconsumed(d, weights, *, load_mtp: bool = False) -> set[str]:
