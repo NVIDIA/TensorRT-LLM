@@ -432,6 +432,12 @@ private:
     std::optional<RnnCacheState> mRnnCacheState;
 };
 
+/// @brief Validates a CacheState::ParallelConfig and returns an error reason if invalid.
+/// @details Requires positive TP, PP, and CP whose product fits in SizeType32. When mEnableAttentionDP is true,
+/// requires positive mDPsize dividing mTensorParallelism and mDPrank in [0, mDPsize). When mEnableAttentionDP is
+/// false, default mDPsize == 0 is valid.
+/// @param config Parallel configuration to check.
+/// @return nullptr if valid; otherwise a static diagnostic string describing the violation.
 [[nodiscard]] inline char const* checkParallelConfigError(CacheState::ParallelConfig const& config) noexcept
 {
     if (config.mTensorParallelism <= 0)
@@ -470,11 +476,15 @@ private:
     return nullptr;
 }
 
+/// @brief Returns true if the given CacheState::ParallelConfig satisfies checkParallelConfigError().
+/// @param config Parallel configuration to check.
 [[nodiscard]] inline bool isValidParallelConfig(CacheState::ParallelConfig const& config) noexcept
 {
     return checkParallelConfigError(config) == nullptr;
 }
 
+/// @brief Throws if the given CacheState::ParallelConfig is invalid according to checkParallelConfigError().
+/// @param config Parallel configuration to validate.
 inline void validateParallelConfig(CacheState::ParallelConfig const& config)
 {
     if (char const* err = checkParallelConfigError(config); err != nullptr)

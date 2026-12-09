@@ -279,7 +279,7 @@ class CacheSender::Impl
 public:
     using RequestIdType = LlmRequest::RequestIdType;
 
-    struct InvalidPeerRequestInfo : std::runtime_error
+    struct UndecodablePeerRequestInfo : std::runtime_error
     {
         using std::runtime_error::runtime_error;
     };
@@ -448,7 +448,7 @@ public:
             }
             catch (std::exception const& err)
             {
-                throw InvalidPeerRequestInfo(err.what());
+                throw UndecodablePeerRequestInfo(err.what());
             }
         }
 
@@ -864,7 +864,7 @@ private:
                 {
                     requestInfo = recvRequestInfo();
                 }
-                catch (InvalidPeerRequestInfo const& err)
+                catch (UndecodablePeerRequestInfo const& err)
                 {
                     TLLM_LOG_WARNING("Rejecting invalid peer RequestInfo: %s", err.what());
                     continue;

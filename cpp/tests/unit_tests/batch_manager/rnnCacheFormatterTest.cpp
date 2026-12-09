@@ -896,19 +896,40 @@ TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
     auto tpZeroPeer = makeKvState(0, 1, 1, false, 0, 0);
     auto tpCpOverflowPeer = makeKvState(65536, 1, 65536, false, 0, 0);
 
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(dpZeroPeer, validSelf, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(validSelf, dpZeroPeer, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(dpNegPeer, validSelf, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(dpGtTpPeer, validSelf, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(tpZeroPeer, validSelf, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(tpCpOverflowPeer, validSelf, 0), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(validPeer, validSelf, -1), std::exception);
-    EXPECT_THROW((void) texec::kv_cache::targetIRanks(validPeer, validSelf, 8), std::exception);
+    auto expectThrowContains = [](auto&& fn, std::string const& expectedSubstr)
+    {
+        try
+        {
+            fn();
+            FAIL() << "Expected exception containing: " << expectedSubstr;
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find(expectedSubstr), std::string::npos) << err.what();
+        }
+    };
 
-    EXPECT_THROW(
-        (void) tbm::cache_formatter_utils::needSendCache(dpZeroPeer, validPeer, 0, targetInfo), std::exception);
-    EXPECT_THROW(
-        (void) tbm::cache_formatter_utils::needSendCache(validSelf, dpZeroPeer, 0, targetInfo), std::exception);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpZeroPeer, validSelf, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validSelf, dpZeroPeer, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(dpNegPeer, validSelf, 0); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(dpGtTpPeer, validSelf, 0); }, "divisible by DPsize");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(tpZeroPeer, validSelf, 0); },
+        "tensorParallelism must be positive");
+    expectThrowContains(
+        [&]() { (void) texec::kv_cache::targetIRanks(tpCpOverflowPeer, validSelf, 0); }, "overflows SizeType32");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, -1); }, "Invalid selfRank");
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanks(validPeer, validSelf, 8); }, "Invalid selfPPRank");
+
+    expectThrowContains([&]()
+        { (void) tbm::cache_formatter_utils::needSendCache(dpZeroPeer, validPeer, 0, targetInfo); },
+        "DPsize must be positive when attention DP is enabled");
+    expectThrowContains([&]()
+        { (void) tbm::cache_formatter_utils::needSendCache(validSelf, dpZeroPeer, 0, targetInfo); },
+        "DPsize must be positive when attention DP is enabled");
 
     auto validRnn = makeRnnCacheState(/*numLayers=*/4, /*tp=*/2, /*pp=*/1, {4});
     auto invalidRnn = texec::kv_cache::CacheState{/*nbAttentionLayers=*/0, /*nbKvHeads=*/1, /*sizePerHead=*/64,
@@ -921,5 +942,6 @@ TEST_F(RnnTargetIRanksTest, ParallelConfigValidation)
     EXPECT_TRUE(tbm::rnn_cache_routing::inquireSupport(validRnn, validRnn));
     EXPECT_FALSE(tbm::rnn_cache_routing::inquireSupport(validRnn, invalidRnn));
     EXPECT_FALSE(tbm::rnn_cache_routing::inquireSupport(invalidRnn, validRnn));
-    EXPECT_THROW((void) texec::kv_cache::targetIRanksForRnn(invalidRnn, validRnn, 0), std::exception);
+    expectThrowContains([&]() { (void) texec::kv_cache::targetIRanksForRnn(invalidRnn, validRnn, 0); },
+        "DPsize must be positive when attention DP is enabled");
 }

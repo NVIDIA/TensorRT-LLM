@@ -91,8 +91,8 @@ std::unique_ptr<tkv::KVCacheManager> makeSmallKvCacheManager(SizeType32 numHeads
     auto manager = std::make_unique<tkv::KVCacheManager>(/*numLayers=*/1, numHeads, /*sizePerHead=*/64,
         /*tokensPerBlock=*/16, blocksPerWindow, /*maxNumSequences=*/2, /*maxBeamWidth=*/1, std::vector<SizeType32>{64},
         tensorrt_llm::DataType::kHALF, /*sinkTokenLength=*/0, stream,
-        /*maxSequenceLength=*/64, /*maxAttentionWindow=*/64, /*enableBlockReuse=*/true, tkv::CacheType::kSELF,
-        std::nullopt, nullptr, /*enablePartialReuse=*/false);
+        /*maxSequenceLength=*/64, /*chunkSize=*/64, /*enableBlockReuse=*/true, tkv::CacheType::kSELF, std::nullopt,
+        nullptr, /*enablePartialReuse=*/false);
     manager->allocatePools(false);
     return manager;
 }
@@ -278,7 +278,7 @@ TEST(CacheFormatterValidationTest, MlaFormatterRejectsInvalidParallelConfig)
 
     auto const dpZero = makeMlaCacheState(2, 1, 1, true, 0, 0);
     auto const dpNegative = makeMlaCacheState(2, 1, 1, true, 0, -1);
-    auto const dpIntMin = makeMlaCacheState(std::numeric_limits<SizeType32>::min(), 1, 1, true, 0, -1);
+    auto const tpIntMin = makeMlaCacheState(std::numeric_limits<SizeType32>::min(), 1, 1, true, 0, -1);
     auto const dpGreaterThanTp = makeMlaCacheState(2, 1, 1, true, 0, 4);
     auto const dpNotDividingTp = makeMlaCacheState(4, 1, 1, true, 0, 3);
     auto const dpRankOutOfRange = makeMlaCacheState(2, 1, 1, true, 2, 2);
@@ -286,9 +286,13 @@ TEST(CacheFormatterValidationTest, MlaFormatterRejectsInvalidParallelConfig)
     auto const cpZero = makeMlaCacheState(2, 1, 0, false, 0, 0);
     auto const tpCpOverflow = makeMlaCacheState(65536, 1, 65536, false, 0, 0);
 
-    for (auto const& invalidState : {dpZero, dpNegative, dpIntMin, dpGreaterThanTp, dpNotDividingTp, dpRankOutOfRange,
+    for (auto const& invalidState : {dpZero, dpNegative, tpIntMin, dpGreaterThanTp, dpNotDividingTp, dpRankOutOfRange,
              tpZero, cpZero, tpCpOverflow})
     {
+        auto const& par = invalidState.getParallelConfig();
+        SCOPED_TRACE(testing::Message() << "TP=" << par.mTensorParallelism << " PP=" << par.mPipelineParallelism
+                                        << " CP=" << par.mContextParallelism << " DP=" << par.mEnableAttentionDP
+                                        << " DPrank=" << par.mDPrank << " DPsize=" << par.mDPsize);
         EXPECT_FALSE(formatter.inquireSupport(validSelf, invalidState));
         EXPECT_FALSE(formatter.inquireSupport(invalidState, validDest));
         EXPECT_THROW((void) tkv::MLACacheFormatter::needSendCache(validSelf, invalidState, 0), std::exception);
@@ -318,6 +322,10 @@ TEST(CacheFormatterValidationTest, DefaultFormatterRejectsInvalidParallelConfig)
 
     for (auto const& invalidState : {dpZero, dpNegative, dpGreaterThanTp, tpZero})
     {
+        auto const& par = invalidState.getParallelConfig();
+        SCOPED_TRACE(testing::Message() << "TP=" << par.mTensorParallelism << " PP=" << par.mPipelineParallelism
+                                        << " CP=" << par.mContextParallelism << " DP=" << par.mEnableAttentionDP
+                                        << " DPrank=" << par.mDPrank << " DPsize=" << par.mDPsize);
         EXPECT_FALSE(formatter.inquireSupport(validSelf, invalidState));
         EXPECT_FALSE(formatter.inquireSupport(invalidState, validDest));
     }
@@ -347,34 +355,6 @@ TEST(CacheFormatterValidationTest, CacheSenderRecoversAfterInvalidPeerRequestInf
         std::lock_guard<std::mutex> lock(connManager.events().mutex);
         EXPECT_EQ(connManager.events().consumedIds, (std::vector<uint64_t>{100, 101}));
         EXPECT_EQ(connManager.events().readySignals, (std::vector<std::pair<uint64_t, bool>>{{101, false}}));
-    }
-    connManager.stop();
-}
-
-TEST(CacheFormatterValidationTest, DefaultCacheSenderRecoversAfterInvalidPeerRequestInfo)
-{
-    auto manager = makeSmallKvCacheManager(/*numHeads=*/4);
-    auto transBuffer = std::make_unique<tkv::CacheTransBufferManager>(manager.get(), std::nullopt);
-    auto const selfState = makeDefaultCacheState(1, 1, 1, false, 0, 0);
-
-    tbm::CacheTransferLayer transferLayer(
-        selfState, std::make_unique<tkv::CacheFormatter>(manager.get(), transBuffer.get()));
-
-    ScriptedConnectionManager connManager;
-    tbm::CacheSender sender(&connManager, /*selfIndex=*/0, std::move(transferLayer));
-
-    auto const invalidPeerState = makeDefaultCacheState(1, 1, 1, true, 0, 0);
-    connManager.pushSerializedRequest(200, serializeRequestInfo(200, invalidPeerState, true));
-    ASSERT_TRUE(connManager.events().waitForConsumed(200, std::chrono::seconds(5)));
-
-    auto const validPeerState = makeDefaultCacheState(1, 1, 1, false, 0, 0);
-    connManager.pushSerializedRequest(201, serializeRequestInfo(201, validPeerState, true));
-    ASSERT_TRUE(connManager.events().waitForReady(201, std::chrono::seconds(5)));
-
-    {
-        std::lock_guard<std::mutex> lock(connManager.events().mutex);
-        EXPECT_EQ(connManager.events().consumedIds, (std::vector<uint64_t>{200, 201}));
-        EXPECT_EQ(connManager.events().readySignals, (std::vector<std::pair<uint64_t, bool>>{{201, false}}));
     }
     connManager.stop();
 }

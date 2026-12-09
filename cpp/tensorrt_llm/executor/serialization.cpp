@@ -480,6 +480,7 @@ kv_cache::CacheState Serialization::deserializeCacheState(std::istream& is)
     auto indexerLayerNumPerPP = su::deserialize<std::vector<SizeType32>>(is);
     // RNN config (optional)
     auto hasRnnConfig = su::deserialize<bool>(is);
+    TLLM_CHECK_WITH_INFO(!is.fail(), "Truncated CacheState");
     std::optional<CacheState::RnnModelConfig> rnnModelConfig;
     std::vector<SizeType32> rnnLayerNumPerPP;
     tensorrt_llm::DataType convStateDataType{tensorrt_llm::DataType::kFLOAT};
@@ -500,6 +501,7 @@ kv_cache::CacheState Serialization::deserializeCacheState(std::istream& is)
         convStateDataType = su::deserialize<tensorrt_llm::DataType>(is);
         ssmStateDataType = su::deserialize<tensorrt_llm::DataType>(is);
         rnnLayerNumPerPP = su::deserialize<std::vector<SizeType32>>(is);
+        TLLM_CHECK_WITH_INFO(!is.fail(), "Truncated CacheState");
         rnnModelConfig = std::move(rnnCfg);
     }
     CacheState cacheState{nbKvHeadsPerLayer, sizePerHead, tokensPerBlock, tensorParallelism, pipelineParallelism,

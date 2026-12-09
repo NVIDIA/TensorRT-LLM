@@ -334,8 +334,8 @@ def test_result_pickle():
     result.decoding_iter = 1
     result.avg_decoded_tokens_per_iter = 1.5
     result.context_phase_params = trtllm.ContextPhaseParams(
-        [1, 2], 123, bytes([0,
-                            1]), [10, 20, 30], 1, "disagg_info_endpoint_24680")
+        [1, 2], 123, bytes([0, 0,
+                            0]), [10, 20, 30], 1, "disagg_info_endpoint_24680")
     result.request_perf_metrics = trtllm.RequestPerfMetrics()
     result.request_perf_metrics.last_iter = 33
     assert len(result.__getstate__()) == 9

@@ -1551,4 +1551,46 @@ TEST(SerializeUtilsTest, CacheStateParallelConfigValidation)
     EXPECT_THROW((void) roundTripCacheState(2, 1, 0, false, 0, 0), std::exception);
     EXPECT_THROW((void) roundTripCacheState(65536, 1, 65536, false, 0, 0), std::exception);
     EXPECT_THROW((void) roundTripRequestInfo(2, 1, 1, true, 0, 0), std::exception);
+
+    auto expectTruncatedCacheState = [](auto&& fn)
+    {
+        try
+        {
+            fn();
+            FAIL() << "Expected Truncated CacheState exception";
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find("Truncated CacheState"), std::string::npos) << err.what();
+        }
+    };
+
+    std::istringstream truncatedCacheState(std::string(4, '\0'));
+    expectTruncatedCacheState([&]() { (void) texec::Serialization::deserializeCacheState(truncatedCacheState); });
+
+    std::ostringstream validWithRnnPrefix;
+    texec::Serialization::serialize(defaultDpOff, validWithRnnPrefix);
+    std::string truncatedRnnPayload = validWithRnnPrefix.str();
+    ASSERT_FALSE(truncatedRnnPayload.empty());
+    truncatedRnnPayload.back() = 1;
+    std::istringstream truncatedRnnStream(truncatedRnnPayload);
+    expectTruncatedCacheState([&]() { (void) texec::Serialization::deserializeCacheState(truncatedRnnStream); });
+
+    std::vector<char> const truncatedOpaqueState{0, 1};
+    expectTruncatedCacheState(
+        [&]()
+        {
+            (void) texec::ContextPhaseParams(texec::VecTokens{1, 2}, 123, truncatedOpaqueState,
+                texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+        });
+
+    std::vector<char> const emptyValidState{0, 0, 0};
+    texec::ContextPhaseParams validParams(
+        texec::VecTokens{1, 2}, 123, emptyValidState, texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+    EXPECT_EQ(validParams.getSerializedState(), emptyValidState);
+
+    std::vector<char> const emptyBuffer{};
+    texec::ContextPhaseParams emptyParams(
+        texec::VecTokens{1, 2}, 123, emptyBuffer, texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+    EXPECT_EQ(emptyParams.getSerializedState(), emptyValidState);
 }
