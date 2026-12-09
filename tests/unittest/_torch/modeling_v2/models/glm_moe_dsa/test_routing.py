@@ -264,6 +264,45 @@ def test_glm52_high_throughput_declines_sm103() -> None:
         )
 
 
+def test_glm52_high_throughput_prefill_cuda_graph(_on_sm107, monkeypatch) -> None:
+    """High-throughput supports breakable prefill CUDA graphs without warning and refuses piecewise."""
+    from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    config = _model_config(_glm52_config(index_n_heads=32), **_DEP16)
+    config.moe_backend = "MEGAMOE_CUTEDSL"
+    piecewise_args = dict(
+        kv_cache_config=KvCacheConfig(dtype="nvfp4"), prefill_cuda_graph_backend="piecewise"
+    )
+    assert modeling_v2_resolve(config, _llm_args("auto", **piecewise_args)) is None
+    with pytest.raises(ValueError, match="piecewise"):
+        modeling_v2_resolve(config, _llm_args("require", **piecewise_args))
+
+    try:
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput.modeling import (
+            ModelingV2Glm52Nvfp4Sm107HighThroughput,
+        )
+    except NoTarget:
+        pytest.skip("requires libth_modeling_v2_glm_moe_dsa")
+
+    warnings = []
+    monkeypatch.setattr(
+        _router_index.logger,
+        "warning",
+        lambda msg, *a, **k: warnings.append(msg) if msg.startswith("modeling_v2:") else None,
+    )
+    breakable_args = _llm_args(
+        "require",
+        kv_cache_config=KvCacheConfig(dtype="nvfp4"),
+        prefill_cuda_graph_backend="breakable",
+    )
+    assert modeling_v2_resolve(config, breakable_args) is ModelingV2Glm52Nvfp4Sm107HighThroughput
+    assert warnings == []
+    assert (
+        PrefillCudaGraph.gaps(ModelingV2Glm52Nvfp4Sm107HighThroughput, config, breakable_args) == []
+    )
+
+
 _TEP4_DENSE_PROJECTIONS = [
     f"model.layers.{layer_idx}.mlp.{projection}"
     for layer_idx in range(3)

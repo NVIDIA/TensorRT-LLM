@@ -84,6 +84,165 @@ def test_lora_config_uses_restricted_serialization():
     assert restored == config
 
 
+@pytest.mark.parametrize(
+    "old_module, new_module, name",
+    [
+        (
+            "tensorrt_llm.executor.postproc_worker",
+            "tensorrt_llm.llmapi.engine_client.postproc_worker",
+            "PostprocWorker.Input",
+        ),
+        (
+            "tensorrt_llm.executor.result",
+            "tensorrt_llm.llmapi.engine_client.result",
+            "GenerationResult",
+        ),
+        (
+            "tensorrt_llm.llmapi.mpi_session",
+            "tensorrt_llm.executor.mpi_session",
+            "RemoteTask",
+        ),
+        (
+            "tensorrt_llm.llmapi.mpi_session",
+            "tensorrt_llm.executor.mpi_session",
+            "RemoteWorkerDeath",
+        ),
+    ],
+)
+def test_moved_classes_use_restricted_serialization(old_module: str,
+                                                    new_module: str,
+                                                    name: str) -> None:
+    import re
+    from importlib import import_module
+    from operator import attrgetter
+
+    expected = attrgetter(name)(import_module(new_module))
+    approved = serialization.BASE_EXAMPLE_CLASSES
+
+    # Protocol 4 GLOBAL references can contain a qualified class name.
+    legacy_global = b"\x80\x04c" + f"{old_module}\n{name}\n.".encode("ascii")
+    current_payload = serialization.dumps(expected)
+    old_pattern = [f"^{re.escape(old_module)}$"]
+    new_pattern = [f"^{re.escape(new_module)}$"]
+    unmatched_pattern = [r"^tensorrt_llm\.nonexistent_module$"]
+    assert serialization.loads(legacy_global,
+                               approved_imports=approved) is expected
+    assert serialization.loads(current_payload,
+                               approved_imports=approved) is expected
+    assert serialization.loads(legacy_global,
+                               approved_module_patterns=old_pattern) is expected
+    assert serialization.loads(legacy_global,
+                               approved_module_patterns=new_pattern) is expected
+
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_imports={new_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_module_patterns=unmatched_pattern)
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_imports=approved,
+                            disallowed_imports={new_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(current_payload,
+                            approved_imports=approved,
+                            disallowed_imports={old_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_module_patterns=new_pattern,
+                            disallowed_imports={old_module: [name]})
+
+
+def _dumps_with_legacy_module(obj, new_module: str, old_module: str) -> bytes:
+    """Pickle *obj* using protocol 4 while rewriting *new_module* globals to *old_module*."""
+    import io
+    import pickle
+
+    class _LegacyModulePickler(pickle._Pickler):
+
+        def save_global(self, obj, name=None):
+            if getattr(obj, "__module__", None) == new_module:
+                qualname = name or getattr(obj, "__qualname__", obj.__name__)
+                self.save(old_module)
+                self.save(qualname)
+                self.write(pickle.STACK_GLOBAL)
+                self.memoize(obj)
+                return
+            super().save_global(obj, name)
+
+    buf = io.BytesIO()
+    _LegacyModulePickler(buf, protocol=4).dump(obj)
+    payload = buf.getvalue()
+    assert old_module.encode("ascii") in payload
+    assert new_module.encode("ascii") not in payload
+    return payload
+
+
+def test_moved_worker_message_instances_use_restricted_serialization() -> None:
+    """Pre-move and current-path worker message instances load through restricted unpickling."""
+    from tensorrt_llm.executor.mpi_session import RemoteTask, RemoteWorkerDeath
+    from tensorrt_llm.executor.utils import ResponseWrapper
+    from tensorrt_llm.executor.worker import worker_main
+    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+
+    approved = serialization.BASE_EXAMPLE_CLASSES
+
+    task = RemoteTask(
+        task=worker_main,
+        args=(1, "payload"),
+        kwargs={"flag": True},
+        sync=True,
+        sys_path=("/app", ),
+    )
+    for payload in (
+            _dumps_with_legacy_module(
+                task,
+                "tensorrt_llm.executor.mpi_session",
+                "tensorrt_llm.llmapi.mpi_session",
+            ),
+            serialization.dumps(task),
+    ):
+        restored_task = serialization.loads(payload, approved_imports=approved)
+        assert type(restored_task) is RemoteTask
+        assert restored_task.task is worker_main
+        assert restored_task.args == (1, "payload")
+        assert restored_task.kwargs == {"flag": True}
+        assert restored_task.sync is True
+        assert restored_task.sys_path == ("/app", )
+
+    death = RemoteWorkerDeath(exc_type="RuntimeError", message="worker crashed")
+    for payload in (
+            _dumps_with_legacy_module(
+                death,
+                "tensorrt_llm.executor.mpi_session",
+                "tensorrt_llm.llmapi.mpi_session",
+            ),
+            serialization.dumps(death),
+    ):
+        restored_death = serialization.loads(payload, approved_imports=approved)
+        assert type(restored_death) is RemoteWorkerDeath
+        assert restored_death == death
+
+    postproc_input = PostprocWorker.Input(
+        rsp=ResponseWrapper(response=None),
+        streaming=True,
+    )
+    for payload in (
+            _dumps_with_legacy_module(
+                postproc_input,
+                "tensorrt_llm.llmapi.engine_client.postproc_worker",
+                "tensorrt_llm.executor.postproc_worker",
+            ),
+            serialization.dumps(postproc_input),
+    ):
+        restored_input = serialization.loads(payload, approved_imports=approved)
+        assert type(restored_input) is PostprocWorker.Input
+        assert type(restored_input.rsp) is ResponseWrapper
+        assert restored_input.rsp._response is None
+        assert restored_input.streaming is True
+
+
 def test_serialization_disallowed_class():
     obj = TestClass("test")
     a = serialization.dumps(obj)

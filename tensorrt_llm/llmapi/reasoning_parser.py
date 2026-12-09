@@ -503,6 +503,33 @@ class GlmReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content=remaining)
 
 
+@register_reasoning_parser("qwen4", reasoning_at_start=True)
+class Qwen4ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen4 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+    needs_raw_special_tokens = True
+
+    def __init__(
+        self,
+        *,
+        reasoning_at_start: bool = False,
+        chat_template_kwargs: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if chat_template_kwargs:
+            from tensorrt_llm.inputs.qwen4_thinking import \
+                resolve_qwen4_thinking_enabled
+
+            chat_template_kwargs = {
+                **chat_template_kwargs,
+                "enable_thinking":
+                resolve_qwen4_thinking_enabled(chat_template_kwargs),
+            }
+        super().__init__(
+            reasoning_at_start=reasoning_at_start,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -713,6 +740,7 @@ class MiniMaxM3ReasoningParser(DeepSeekR1Parser):
 
 MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "beam": "beam_harmony_text",
+    "inkling2": "inkling",
     "qwen3": "qwen3",
     "qwen3_moe": "qwen3",
     "qwen3_5": "qwen3",
@@ -736,7 +764,9 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "kimi_k31": "kimi_k31",
     "minimax_m3": "minimax_m3",
     "minimax_m3_vl": "minimax_m3",
+    "mistral_large_4": "mistral_large_4",
     "muse_spark": "musespark",
+    "qwen4_moe": "qwen4",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({
@@ -1742,6 +1772,9 @@ class KimiK31ReasoningParser(KimiK3ReasoningParser):
 # class it has not defined yet. The classes are re-exported lazily below so
 # callers can import every parser from this module.
 _MODEL_REASONING_PARSERS = {
+    "InklingReasoningParser": "tensorrt_llm.llmapi.reasoning.inkling",
+    "MistralLarge4ReasoningParser":
+    "tensorrt_llm.llmapi.reasoning.mistral_large_4",
     "MuseSparkReasoningParser": "tensorrt_llm.llmapi.reasoning.musespark",
 }
 for _module in set(_MODEL_REASONING_PARSERS.values()):

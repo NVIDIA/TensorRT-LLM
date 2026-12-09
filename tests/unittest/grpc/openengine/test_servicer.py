@@ -285,7 +285,7 @@ def test_disaggregated_params_context_only_from_extra() -> None:
 def test_independent_prefill_handoffs_keep_distinct_transfer_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import MIN_GLOBAL_ID
+    from tensorrt_llm.disaggregated_params import MIN_GLOBAL_ID
 
     nonces = iter((0, (1 << 63) - MIN_GLOBAL_ID - 1))
 
@@ -426,7 +426,7 @@ def test_disaggregated_params_dp_rank_none_preserved() -> None:
 
 def test_prefill_ready_carries_first_gen_log_probs() -> None:
     """Verbose logprobs (dict[int, Logprob] per position) survive the handoff."""
-    from tensorrt_llm.executor.result import Logprob
+    from tensorrt_llm.llmapi.engine_client.result import Logprob
 
     params = oe_disagg.DisaggregatedParams(
         request_type="context_only",

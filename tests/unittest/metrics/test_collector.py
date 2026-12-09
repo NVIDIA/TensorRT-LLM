@@ -205,7 +205,7 @@ class TestRequestTransferMetrics:
         self, collector, scrape, request_type
     ):
         from tensorrt_llm.disaggregated_params import DisaggregatedParams
-        from tensorrt_llm.executor.result import GenerationResultBase
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
         from tensorrt_llm.sampling_params import SamplingParams
 
         result = GenerationResultBase(id=1, sampling_params=SamplingParams())
@@ -482,6 +482,22 @@ class TestAttentionDpIterationMetrics:
                     "cache_tier": "connector",
                 },
             )
+
+    def test_alignment_forfeit_counters_are_ranked(self, collector: MetricsCollector) -> None:
+        for rank, served, recomputed in [(0, 44, 0), (1, 20, 24), (1, 0, 4)]:
+            collector.log_iteration_stats(
+                {
+                    "attentionDpRank": rank,
+                    "iterAlignmentForfeitedConnectorTokens": served,
+                    "iterAlignmentForfeitedRecomputedTokens": recomputed,
+                }
+            )
+        served_counter = "kv_cache_alignment_forfeited_connector_tokens_total"
+        recomputed_counter = "kv_cache_alignment_forfeited_recomputed_tokens_total"
+        assert _get_counter_value(collector, served_counter, 0) == 44
+        assert _get_counter_value(collector, recomputed_counter, 0) == 0
+        assert _get_counter_value(collector, served_counter, 1) == 20
+        assert _get_counter_value(collector, recomputed_counter, 1) == 28
 
     def test_request_and_config_labels_remain_independent(
         self, collector: MetricsCollector
@@ -848,7 +864,7 @@ class TestPerRequestTokenCounters:
 
         GENERATION_TOKENS accumulates per candidate.
 
-        This simulates what record_stats in executor/result.py produces:
+        This simulates what record_stats in llmapi/engine_client/result.py produces:
         candidate 0 emits both PROMPT_TOKENS and GENERATION_TOKENS,
         candidates 1+ emit only GENERATION_TOKENS (prompt is shared).
         """
@@ -1107,7 +1123,7 @@ class TestCollectedRequestRecords:
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
 
-        from tensorrt_llm.executor.result import GenerationResultBase
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
         from tensorrt_llm.metrics.perf import PerfMetricsCollector, PerfMetricsRecord
         from tensorrt_llm.sampling_params import SamplingParams
 
