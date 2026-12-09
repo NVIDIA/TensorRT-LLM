@@ -1058,8 +1058,14 @@ class StoreHostDonor:
             finally:
                 self._held_since = None
 
-    def _check_headroom(self, node: int, size: int, client: bool = False) -> Dict[str, int]:
+    def _check_headroom(
+        self, node: int, size: int, client: bool = False, auto: bool = False
+    ) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
+
+        An ``auto`` (AUTO late) share must also fit the job bound it was sized
+        under, re-read now: ``late_auto.job_memory_limit`` against the host
+        memory in use, less the process reserve its fit kept.
 
         The registering thread is bound to ``node`` (``MPOL_BIND``), which keeps
         a segment mounted at ``cpu:<node>`` there. It also keeps a new client's
@@ -1091,7 +1097,26 @@ class StoreHostDonor:
                 f"{job.get('path')} ({limit / _GIB:.1f} GiB limit, {held} held); refusing an "
                 "allocation that could be OOM-killed"
             )
+        if auto:
+            bound = _job_bound(job, self.late_auto.job_memory_limit)
+            reserve = self._late_process_reserve()
+            if bound.limited and (bound.room is None or need + reserve > bound.room):
+                room = (
+                    f"unreadable {bound.unreadable}"
+                    if bound.room is None
+                    else f"{bound.room / _GIB:.1f} GiB of room"
+                )
+                raise _NoRoom(
+                    f"{LOG_TAG}: {need / _GIB:.1f} GiB plus the {reserve / _GIB:.1f} GiB "
+                    f"process reserve does not fit the job memory bound ({room}); refusing "
+                    "an allocation over the configured job limit"
+                )
         return info
+
+    def _late_process_reserve(self) -> int:
+        """Host memory an AUTO late share leaves for this server's processes."""
+        peak = self.late_auto_record["process_peak_per_gpu"]
+        return self.local_size * (peak + self.late_auto.margin_per_gpu)
 
     def _log_registered(self, reg: _Registration, seconds: float, before: Dict[str, int]) -> None:
         after = self._meminfo(reg.share.numa_node)
@@ -1183,8 +1208,7 @@ class StoreHostDonor:
                 fits.append(0)
             else:
                 # Keep the peak-process reserve the planned size was computed with.
-                peak = record["process_peak_per_gpu"]
-                fits.append(bound.room - self.local_size * (peak + auto.margin_per_gpu) - buffer)
+                fits.append(bound.room - self._late_process_reserve() - buffer)
         if not fits:
             return True
         # Mooncake bills whole slabs, so a share is sized by its rounded charge.
@@ -1222,7 +1246,7 @@ class StoreHostDonor:
     def _open_client(self, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
             if fit:
-                self._register_fitted(reg, True, lambda: self._open_client_locked(reg))
+                self._register_fitted(reg, True, lambda: self._open_client_locked(reg, auto=True))
             else:
                 self._open_client_locked(reg)
 
@@ -1248,9 +1272,9 @@ class StoreHostDonor:
             f"{reg.share.numa_node}: room kept shrinking before setup ({last})"
         )
 
-    def _open_client_locked(self, reg: _Registration) -> None:
+    def _open_client_locked(self, reg: _Registration, auto: bool = False) -> None:
         node = reg.share.numa_node
-        before = self._check_headroom(node, reg.bytes, client=True)
+        before = self._check_headroom(node, reg.bytes, client=True, auto=auto)
         hostname = self._hostname()
         started = time.monotonic()
 
@@ -1288,13 +1312,15 @@ class StoreHostDonor:
     def _mount_on(self, base: _Registration, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
             if fit:
-                self._register_fitted(reg, False, lambda: self._mount_on_locked(base, reg))
+                self._register_fitted(
+                    reg, False, lambda: self._mount_on_locked(base, reg, auto=True)
+                )
             else:
                 self._mount_on_locked(base, reg)
 
-    def _mount_on_locked(self, base: _Registration, reg: _Registration) -> None:
+    def _mount_on_locked(self, base: _Registration, reg: _Registration, auto: bool = False) -> None:
         node = reg.share.numa_node
-        before = self._check_headroom(node, reg.bytes)
+        before = self._check_headroom(node, reg.bytes, auto=auto)
         started = time.monotonic()
         store = base.store
 

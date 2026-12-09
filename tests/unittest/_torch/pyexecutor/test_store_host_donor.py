@@ -1227,6 +1227,43 @@ def test_auto_late_refits_when_room_drops_before_setup(logs, late_mode, recovers
     assert donor.close()
 
 
+@pytest.mark.parametrize("late_mode", ["auto", "new_client"])
+def test_auto_late_final_check_enforces_the_configured_job_limit(logs, late_mode):
+    # No cgroup limit, ample sockets: only late_auto.job_memory_limit bounds the
+    # share. Host usage rises once the first late pre-allocation check starts,
+    # leaving 73 GiB under the limit: the 53 GiB process reserve plus 20 GiB.
+    limit, reserve = 1280 * GIB, 2 * (24 * GIB + 2560 * MIB)
+    final_room = 73 * GIB
+    used = {"now": 100 * GIB}
+    donor = auto_donor(
+        head=False,
+        late_mode=late_mode,
+        job=lambda: {"limit": None, "nonfile": None, "host_used": used["now"]},
+        job_memory_limit=limit,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    check = donor._check_headroom
+
+    def check_after_usage_rises(*args, **kwargs):
+        used["now"] = limit - final_room
+        return check(*args, **kwargs)
+
+    donor._check_headroom = check_after_usage_rises
+    donor.register_late()
+    allocated = [
+        c[-1] if c[0] == "setup" else c[1]
+        for store in FakeStore.instances
+        for c in store.calls
+        if c[0] in ("setup", "mount")
+    ]
+    registered = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    # Nothing larger than the final configured room (less the reserve) is set up.
+    assert registered and all(r["bytes"] <= final_room - reserve for r in registered)
+    assert allocated and all(size <= final_room - reserve for size in allocated)
+    assert donor.close()
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "same_client"])
 def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
     # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB
