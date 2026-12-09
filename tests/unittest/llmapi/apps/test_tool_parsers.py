@@ -2294,6 +2294,59 @@ class TestQwen3CoderStrictAndForcedTools:
             calls = parser.detect_and_parse(output, tools).calls
             assert json.loads(calls[0].parameters) == {"x": "hello"}
 
+    def test_referenced_parameter_types_are_converted(self, compiler):
+        schema = {
+            "type": "object",
+            "$defs": {
+                "Days": {
+                    "type": "integer"
+                },
+                "Place": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string"
+                        }
+                    },
+                    "required": ["city"],
+                    "additionalProperties": False
+                }
+            },
+            "properties": {
+                "days": {
+                    "$ref": "#/$defs/Days"
+                },
+                "place": {
+                    "$ref": "#/$defs/Place"
+                }
+            },
+            "required": ["days", "place"],
+            "additionalProperties": False
+        }
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="forecast",
+                                         parameters=schema,
+                                         strict=True))
+        ]
+        parser = Qwen3CoderToolParser()
+        output = self._call(
+            "forecast", "<parameter=days>\n3\n</parameter>\n"
+            '<parameter=place>\n{"city": "Denver"}\n</parameter>\n')
+        assert self._accepts(
+            self._compile(compiler,
+                          parser.build_strict_structural_tag_format(tools)),
+            output)
+        parser.grammar_constrained = True
+        calls = parser.detect_and_parse(output, tools).calls
+        assert json.loads(calls[0].parameters) == {
+            "days": 3,
+            "place": {
+                "city": "Denver"
+            }
+        }
+
     def test_forced_unknown_function_raises(self):
         with pytest.raises(ValueError, match="not present in `tools`"):
             Qwen3CoderToolParser().build_forced_structural_tag_format(
