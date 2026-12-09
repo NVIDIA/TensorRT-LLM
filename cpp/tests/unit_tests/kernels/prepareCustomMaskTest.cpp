@@ -26,7 +26,6 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/memoryUtils.h"
 #include "tensorrt_llm/common/tllmDataType.h"
-#include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaKernels.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunnerParams.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/prepareCustomMask.h"
 #include "tensorrt_llm/runtime/bufferManager.h"

@@ -49,7 +49,7 @@ if(TRTLLM_BUILD_CPP_TEST_BUNDLE)
 endif()
 
 add_custom_target(google-tests)
-foreach(owner common runtime executor batch-manager kernel)
+foreach(owner common runtime executor batch-manager kernel thop)
   add_custom_target(${owner}-tests)
 endforeach()
 

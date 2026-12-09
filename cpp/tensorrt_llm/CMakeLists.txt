@@ -218,7 +218,6 @@ set(TRTLLM_LINK_LIBS
     ${CUBLASLT_LIB}
     ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    kernels_src
     flash_mla_src
     context_attention_src
     decoder_attention_src
@@ -246,15 +245,8 @@ set(TRTLLM_LINK_LIBS
     mhcKernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
-if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} low_latency_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
-endif()
-
-if(USING_OSS_CUTLASS_FP4_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_FP4_GEMM")
-endif()
+list(APPEND TRTLLM_LINK_LIBS tllm::kernel_low_latency_gemm
+     tllm::kernel_fp4_gemm)
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
   set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} moe_gemm_src)
@@ -391,21 +383,14 @@ foreach(component ${TLLM_FACADE_COMPONENT_TARGETS} fp8_blockscale_gemm_src
                         PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
 endforeach()
 
-foreach(component IN LISTS TLLM_KERNEL_COMPONENT_TARGETS)
-  target_link_libraries(${SHARED_TARGET}
-                        PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
-  set_property(TARGET ${SHARED_TARGET}
-               PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
-endforeach()
-
 # Components also link each other normally; retain all component exports here.
 foreach(component IN LISTS TLLM_FACADE_COMPONENT_TARGETS)
   set_property(TARGET ${SHARED_TARGET}
                PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
 endforeach()
 
-# Link kernel_src and cutlass_src. static internal cutlass lib overridden.
-target_link_libraries(${SHARED_TARGET} PUBLIC kernels_src cutlass_src)
+# Keep aggregate dependencies private and retain the explicit facade exports.
+tllm_link_kernel_facade(${SHARED_TARGET})
 
 if(TARGET ${UCX_WRAPPER_TARGET})
   add_dependencies(${SHARED_TARGET} ${UCX_WRAPPER_TARGET})
