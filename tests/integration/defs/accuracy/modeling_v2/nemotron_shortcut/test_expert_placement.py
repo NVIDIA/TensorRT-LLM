@@ -74,18 +74,17 @@ def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
             assert _generate(llm, prompt) == tokens
 
 
-# Online placement runs at MoE TP 1, so it is compared with that layout without a balancer.
-_ONLINE_LAYOUT = {"moe_tensor_parallel_size": 1, "moe_expert_parallel_size": 4}
+# Online placement with MTP at dep4; the GSM8K cases cover online placement without MTP.
+_ONLINE_LAYOUT = {
+    "moe_tensor_parallel_size": 1,
+    "moe_expert_parallel_size": 4,
+    "enable_attention_dp": True,
+}
 
 
 @pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize(
-    ("checkpoint", "mtp", "attention_dp"),
-    [("mxfp8", False, False), ("nvfp4", False, True), ("nvfp4", True, True)],
-    indirect=["checkpoint"],
-    ids=["mxfp8-online", "nvfp4-online", "nvfp4-online-mtp"],
-)
-def test_online_expert_placement_preserves_generation(checkpoint, mtp, attention_dp):
+@pytest.mark.parametrize("checkpoint", ["nvfp4"], indirect=True, ids=["nvfp4-online-mtp"])
+def test_online_expert_placement_preserves_generation(checkpoint):
     if not checkpoint.is_dir():
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
@@ -93,16 +92,13 @@ def test_online_expert_placement_preserves_generation(checkpoint, mtp, attention
     # Reverse the rank ownership and give each rank a replicated slot.
     placement = list(reversed(range(cfg["n_routed_experts"]))) + list(range(ep_size))
     layers = [i for i, kind in enumerate(cfg["layer_types"]) if kind.startswith("shortcut_moe")]
-    if mtp:
-        layers.append(len(cfg["layer_types"]))
+    layers.append(len(cfg["layer_types"]))
     config = MoeLoadBalancerConfig(
         num_slots=len(placement),
         initial_global_assignments=dict.fromkeys(layers, placement),
         layer_updates_per_iter=2,
     )
-    options = {**_ONLINE_LAYOUT, "enable_attention_dp": attention_dp}
-    if mtp:
-        options["speculative_config"] = MTPDecodingConfig(max_draft_len=2)
+    options = {**_ONLINE_LAYOUT, "speculative_config": MTPDecodingConfig(max_draft_len=2)}
     with _engine(checkpoint, **options) as llm:
         expected = [_generate(llm, prompt) for prompt in _PROMPTS]
     assert all(expected)

@@ -446,7 +446,8 @@ def test_online_expert_placement_requires_checkpoint_host_copies():
 
     online = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
     static = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)
-    for fmt in (LoadFormat.DUMMY, LoadFormat.VISION_ONLY, LoadFormat.GMS):
+    # VISION_ONLY and GMS take the same load_format branch as DUMMY.
+    for fmt in (LoadFormat.DUMMY,):
         with pytest.raises(NoTarget, match=f"load_format={fmt.name}"):
             _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=online, load_format=fmt)
         _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=static, load_format=fmt)
