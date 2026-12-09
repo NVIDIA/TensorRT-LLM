@@ -18,9 +18,9 @@ l0_h100:
   tests:
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
   - unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_routing_round_trip
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_public_activation_ids
-  - unittest/_torch/moe/test_moe_backend.py::test_cutlass_fp8_block_scales_skewed_routing
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_fp8_block_scales_skewed_routing
   # Covers the GPU cases of tests/unittest/_torch/attention/ on H100; its cpu_only cases
   # run on CPU (l0_cpu). kernels/ has no entry of its own on any list, so this entry is
   # what runs it here. multi_gpu/ is excluded; distributed cases run on Blackwell
@@ -65,12 +65,15 @@ l0_h100:
   # Pre-merge runs the SM-agnostic load balancer and fused DeepGEMM helper tests on B200
   # (l0_b200), and post-merge here.
   - unittest/_torch/moe/test_moe_routing.py
-  - unittest/_torch/moe/fused_moe/test_triton_fp8_block_scale.py
-  # ------------- MoE: test_moe_backend (by backend) ---------------
+  - unittest/_torch/moe/impls/test_trtllm_triton_grouped_gemm.py
+  - unittest/_torch/moe/impls/test_trtllm_triton_fp8_act_grouped_gemm.py
+  # ------------- MoE: test_moe_impl (by impl) ---------------
   # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
-  - unittest/_torch/moe/test_moe_backend.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
-  # ------------- MoE: test_single_gpu (by backend) ---------------
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sm89_without_pre_quant_scale
   # ------------- Kimi K3 MoE unit tests ---------------
   # Any-CUDA (Triton trtllm::situ_and_mul op + torch reference, requires_cuda
   # only; not SM100/SM103-gated), so they run on Hopper rather than consuming
@@ -117,6 +120,7 @@ l0_h100:
   - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_modeling_whisper.py
   - unittest/_torch/modeling/test_gemma4_unified.py
+  - unittest/_torch/modeling/test_prompt_embeds_model_forward.py
   - unittest/_torch/modeling/test_modeling_deepseekv3.py
   - unittest/_torch/modeling/test_modeling_deepseekv32.py
   - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_sanity
@@ -167,16 +171,13 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=vanilla-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_no_kv_cache_reuse[quant_dtype=fp8-mtp_nextn=2-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=True-fp8kv=False-overlap_scheduler=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_dummy_load_format
   - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_fp8]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark[VANILLA]
   - accuracy/test_llm_api_pytorch_encode.py::TestEncoderEncode::test_qwen3_text_embedding_cuda_graph_matches_eager[qwen3-embedding-0.6b]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=0]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=2]
-  - accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
   - accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu[DeepSeek-V3-Lite-fp8]
@@ -267,9 +268,8 @@ l0_h100:
     - unittest/_torch/ray_orchestrator/single_gpu/test_llm_sleep.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_postproc_workers.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_kv_cache_reset_events.py
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part0"
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part1"
-    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py -m "part2"
+    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_update_weights.py::test_llm_update_weights[Qwen3/Qwen3-8B]
+    - unittest/_torch/ray_orchestrator/single_gpu/test_partial_loading.py
     - unittest/llmapi/test_llm_pytorch.py
     - unittest/llmapi/test_llm_pytorch_errors.py
     - unittest/llmapi/test_llm_pytorch_lora.py
@@ -323,6 +323,7 @@ l0_h100:
       orchestrator: mpi
   tests:
   # ------------- PyTorch tests ---------------
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and not None"
   # Encoder-decoder full matrix (dtype, model-size, kv-v2, overlap variants);
   # the representative pre-merge subset runs on L40S (l0_l40s.yml).
   - llmapi/test_llm_api_pytorch_bart.py::test_bart_pytorch_generate_encoder_decoder_end_to_end[fp16-kv-v2-cuda-graph-on-greedy-bart-large-cnn]
@@ -419,14 +420,20 @@ l0_h100:
   - accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL::test_auto_dtype[forced_chunked_prefill]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestNemotron_Nano_12B_V2_VL::test_auto_dtype[forced_chunked_prefill]
   # ---- moved to post-merge (MoE CI optimization) ----
-  - unittest/_torch/moe/test_moe_backend.py::test_moe_backend -k "CUTLASS"
+  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
   # SM90 runs of the SM-agnostic MoE checks that pre-merge runs on B200 (l0_b200).
   - unittest/_torch/moe/test_moe_load_balancer.py
-  - unittest/_torch/moe/fused_moe/test_deepgemm_fused_gather_finalize.py
-  - unittest/_torch/moe/fused_moe/test_deepgemm_fused_expand_quant.py
+  - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
+  # SM90 runs of the GVR Top-K grid cases outside PRE_MERGE_CELLS; the cells run in the
+  # kernels/parallel pre_merge entry. test_indexer_topk.py needs no entry: its other cases
+  # skip on SM90.
+  - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
   # Documentation link validation (CPU-only, no GPU needed)
   - test_doc.py::test_http_url_validity
   - test_doc.py::test_relative_path_validity
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=0]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=True-v2_kv_cache=False]
 - condition:
     ranges:
       system_gpu_count:

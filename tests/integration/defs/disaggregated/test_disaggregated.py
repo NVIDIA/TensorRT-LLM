@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+__extra_import_path__ = ["."]
+
 import asyncio
 import csv
 import json
@@ -32,6 +34,7 @@ import numpy as np
 import pytest
 import requests
 import yaml
+from defs.common import enforce_aiperf_error_rate
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import (parse_gsm8k_output, resolve_llm_model_path,
                          wait_for_reported_addr, wait_for_server)
@@ -44,6 +47,8 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
+from test_common.disagg_timeout import configure_weight_loading
+from test_common.error_utils import is_benign_line
 from test_common.perf_metrics_utils import (get_timing_metrics,
                                             validate_timing_metrics,
                                             wait_for_perf_metrics_jsonl)
@@ -146,6 +151,8 @@ def scan_logs_for_fatal_errors(processes):
         try:
             with open(log_path, "r", errors="replace") as f:
                 for line in f:
+                    if is_benign_line(line):
+                        continue
                     for pat in _FATAL_LOG_PATTERNS:
                         if pat in line:
                             counts[pat] += 1
@@ -180,7 +187,8 @@ def print_first_fatal_log_context(processes,
             with open(log_path, "r", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     if matched is None:
-                        pat = next((p for p in patterns if p in line), None)
+                        pat = (None if is_benign_line(line) else next(
+                            (p for p in patterns if p in line), None))
                         if pat is None:
                             before.append(line)
                             continue
@@ -797,8 +805,9 @@ def setup_disagg_cluster(
         config_file: Path to disaggregated server config YAML
         model_name: Model path override (defaults to config's 'model' field)
         env: Environment variables to pass to subprocess (workers and disagg server)
-        server_start_timeout: Timeout in seconds for server to become ready;
-            None picks one from the config (see resolve_server_start_timeout)
+        server_start_timeout: Timeout in seconds for server to become ready.
+            With separate loading supervision, this starts after loading.
+            None picks one from the config (see resolve_server_start_timeout).
         schedule_style: Disagg schedule style ('context_first' or 'generation_first')
         disagg_cluster_overrides: Entries merged over
             get_default_disagg_cluster_config(), e.g. PRODUCTION_CLUSTER_TIMINGS
@@ -904,6 +913,16 @@ def setup_disagg_cluster(
                     gen_servers.get("pipeline_parallel_size", 1) *
                     gen_servers.get("context_parallel_size", 1))
 
+    context_environments = [(ctx_worker_env or os.environ).copy()
+                            for _ in range(num_ctx_instances)]
+    generation_environments = [(gen_worker_env or os.environ).copy()
+                               for _ in range(num_gen_instances)]
+    readiness = configure_weight_loading(
+        [(worker_env, gpus_per_ctx) for worker_env in context_environments] +
+        [(worker_env, gpus_per_gen) for worker_env in generation_environments])
+    safety_timeout = (readiness.safety_timeout
+                      if readiness is not None else server_start_timeout)
+
     internal_request_auth_key = config.get(
         "internal_request_auth_key") or secrets.token_hex(32)
 
@@ -964,8 +983,12 @@ def setup_disagg_cluster(
                                               server_port,
                                               report_addr=report_addr,
                                               **server_launch_kwargs)
+            address_timeout = server_start_timeout
+            if readiness is not None:
+                address_timeout = readiness.limit_address_timeout(
+                    address_timeout, time.monotonic())
             _, server_port = wait_for_reported_addr(report_addr,
-                                                    server_start_timeout,
+                                                    address_timeout,
                                                     disagg_server.process)
             disagg_server.port = server_port
             disagg_cluster = dict(
@@ -990,9 +1013,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=ctx_worker_env,
+                               env=context_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             ctx_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1011,9 +1035,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=gen_worker_env,
+                               env=generation_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             gen_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1046,13 +1071,20 @@ def setup_disagg_cluster(
                         startup_callback(now - start)
                         last_tick = now
 
+                    elapsed = int(now - start)
+                    remaining = server_start_timeout - elapsed
+                    if readiness is not None:
+                        remaining = readiness.remaining(start,
+                                                        server_start_timeout,
+                                                        now)
                     if now - last_status_log >= 10:
-                        elapsed = int(now - start)
-                        remaining = int(server_start_timeout - elapsed)
+                        status = (
+                            "waiting for weight loading"
+                            if remaining is None else
+                            f"{int(max(remaining, 0))}s left until timeout")
                         print(
                             f"[startup] {elapsed}s elapsed, "
-                            f"{max(remaining, 0)}s left until timeout "
-                            f"(timeout={server_start_timeout}s, "
+                            f"{status} (timeout={server_start_timeout}s, "
                             f"workers registered: {last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
@@ -1096,10 +1128,11 @@ def setup_disagg_cluster(
             # asyncio.wait(FIRST_COMPLETED) means whichever finishes first
             # (success or exception) immediately cancels the other, so a dead
             # worker detected by _tick() doesn't leave wait_for_disagg_server_ready
-            # polling silently for up to server_start_timeout seconds.
+            # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=server_start_timeout))
+                                             timeout=safety_timeout,
+                                             processes=[disagg_server]))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(
@@ -1115,11 +1148,15 @@ def setup_disagg_cluster(
                     pass
 
             # Re-raise the first exception. Prefer tick_task's message (it names
-            # the dead worker); fall back to ready_task (timeout error).
+            # the dead worker); fall back to ready_task (timeout or disagg_server exit).
             for t in [tick_task, ready_task]:
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:
                     raise t.exception()
+            if readiness is not None:
+                readiness.require_complete()
+                readiness.remaining(start, server_start_timeout,
+                                    time.monotonic())
 
         asyncio.run(_wait_with_ticker())
         print(
@@ -2126,15 +2163,21 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # to the 1200s budget other disagg tests already use (a real hang still
     # fails at 1200s). H100 registers in ~138s and its 300s-mark failures are
     # dominated by a separate UCX/NIXL issue, not slow warmup, so keep 300s
-    # there rather than delaying those failures.
-    server_start_timeout = 300
-    if get_sm_version() in (100, 103):
+    # there rather than delaying those failures. The B200/B300 and H100 figures
+    # were measured at the default max_batch_size (2048); the config now sets 8.
+    #
+    # On Rubin (SM107) PrimTS dense MLA decode is the default and compiles its
+    # decode kernels during warmup. Cold-start readiness is ~530s on Rubin with
+    # the max_batch_size of 8 this test's config sets, so SM107 gets the 1200s
+    # budget too.
+    sm_version = get_sm_version()
+    server_start_timeout = 1200 if sm_version in (100, 103, 107) else 300
+    if sm_version in (100, 103):
         gen_env = {
             "TLLM_LOG_LEVEL": "INFO",
             "TLLM_FMHA_LIBS": "cute_dsl_mla,fallback"
         }
         assert_gen_log_contains = "CuteDSL MLA decode: compiling kernel variant"
-        server_start_timeout = 1200
 
     run_disaggregated_test(disaggregated_example_root,
                            "deepseek_v3_lite_fp8_nixl",
@@ -2545,131 +2588,6 @@ def get_config_for_benchmark(model_root, backend):
         }
     }
     return serve_config
-
-
-def enforce_aiperf_error_rate(artifact_dir,
-                              max_error_rate,
-                              expected_records=None):
-    """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
-
-    aiperf exits 0 and counts HTTP 500s as completed requests, so without this
-    gate a mid-run server error storm (e.g. "Cluster is not ready" readiness
-    flapping, nvbugs/6472256) passes silently. Reads aiperf's per-record export
-    (profile_export.jsonl in artifact_dir), where each line carries an optional
-    "error" object with code/type/message. Intentional client-side cancellations
-    (HTTP 499 / RequestCancellationError) are excluded from both the numerator
-    and the denominator — stress tests cancel a fraction of requests on purpose.
-
-    Record schema validated against aiperf==0.8.0 (the pin in
-    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
-    ({"metadata", "metrics", "error"}), and both cancellation construction
-    sites in aiperf's aiohttp client emit exactly error.code == 499 with
-    error.type == "RequestCancellationError". Reference gate output from the
-    35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
-    [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
-
-    The export must be substantive for the gate to pass: an empty or
-    unparsable export, an all-cancelled record set, or a record count far
-    below expected_records fails loudly instead of degrading into a silent
-    pass (a broken export is itself evidence of a broken run).
-    """
-    export_path = os.path.join(artifact_dir, "profile_export.jsonl")
-    # Explicit raise (not assert): asserts are stripped under python -O, which
-    # would defer the failure to open() without this diagnostic.
-    if not os.path.exists(export_path):
-        raise FileNotFoundError(
-            f"aiperf per-record export not found at {export_path}; cannot "
-            "enforce the request error-rate gate. If this aiperf "
-            "version/export level does not produce it, pass "
-            "max_error_rate=None explicitly.")
-    total = 0
-    cancelled = 0
-    decode_failures = 0
-    non_request = 0
-    # (code, type) -> [count, example message]
-    error_counts: dict[tuple, list] = {}
-    with open(export_path, "r", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                decode_failures += 1
-                continue
-            if not isinstance(record, dict) or ("metrics" not in record
-                                                and "error" not in record):
-                # Non-request records would inflate the denominator and
-                # under-report the rate. The aiperf==0.8.0 record export is
-                # request-only, but stay robust to future metadata additions.
-                non_request += 1
-                continue
-            total += 1
-            error = record.get("error")
-            # Schema-drift fallback: per-record metadata carries was_cancelled
-            # independently of the error object's code/type, so a cancelled
-            # request is excluded even if a future aiperf changes the error
-            # shape (or omits the error object for cancellations entirely).
-            metadata = record.get("metadata") or {}
-            was_cancelled = bool(metadata.get("was_cancelled"))
-            if not error:
-                if was_cancelled:
-                    cancelled += 1
-                continue
-            code = error.get("code")
-            err_type = error.get("type")
-            if (code == 499 or err_type == "RequestCancellationError"
-                    or was_cancelled):
-                cancelled += 1
-                continue
-            entry = error_counts.setdefault((code, err_type),
-                                            [0, error.get("message", "")])
-            entry[0] += 1
-    # Substantiveness checks: never let a broken export read as a clean run.
-    # A single truncated trailing line is tolerated; wholesale parse failure
-    # means the record format changed and the gate can no longer be trusted.
-    if decode_failures > max(1, (total + decode_failures) // 100):
-        raise AssertionError(
-            f"{export_path}: {decode_failures} of {total + decode_failures} "
-            "lines failed to parse as JSON — the export is corrupt or the "
-            "aiperf record format changed; refusing to compute an error rate "
-            "from it.")
-    if total == 0:
-        raise AssertionError(
-            f"{export_path} contained no parseable request records — the "
-            "benchmark produced no per-request accounting, which itself "
-            "indicates a broken run.")
-    if expected_records is not None and total < expected_records * 0.9:
-        raise AssertionError(
-            f"{export_path} contained only {total} records but "
-            f"~{expected_records} were expected — per-request accounting is "
-            "incomplete; refusing to compute an error rate from it.")
-    considered = total - cancelled
-    if considered <= 0:
-        raise AssertionError(
-            f"all {total} records in {export_path} were classified as "
-            "cancelled — implausible at the configured cancellation rate and "
-            "indicates a broken run or cancellation-classification drift.")
-    errors = sum(count for count, _ in error_counts.values())
-    error_rate = errors / considered
-    print(
-        f"[aiperf-gate] non-cancellation errors: {errors}/{considered} "
-        f"({error_rate:.2%}), cancelled: {cancelled}, "
-        f"decode failures: {decode_failures}, "
-        f"non-request records: {non_request}, "
-        f"threshold: {max_error_rate:.2%}",
-        flush=True)
-    if error_rate > max_error_rate:
-        breakdown = "\n".join(
-            f"  code={code} type={err_type}: {count} (e.g. {message[:200]})"
-            for (code, err_type), (count, message) in sorted(
-                error_counts.items(), key=lambda kv: -kv[1][0]))
-        raise AssertionError(
-            f"aiperf request error rate {error_rate:.2%} exceeds threshold "
-            f"{max_error_rate:.2%} ({errors} non-cancellation errors out of "
-            f"{considered} requests; {cancelled} intentional cancellations "
-            f"excluded). Error breakdown:\n{breakdown}")
 
 
 def run_disaggregated_aiperf(config_file,
@@ -3312,6 +3230,7 @@ def _deepseek_v41_handoff(metrics_dir: str, transfer_dir: str,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on TP4/EP4 workers."""
@@ -3322,6 +3241,7 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on attention DP4/EP4 workers."""

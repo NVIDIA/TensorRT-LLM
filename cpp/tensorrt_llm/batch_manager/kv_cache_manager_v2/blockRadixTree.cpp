@@ -341,7 +341,7 @@ Block::Block(BlockKey k, std::vector<TokenIdExt> toks, NodeBase* prevNode)
         }
         for (auto iter = tokens.rbegin(); iter != tokens.rend(); ++iter)
         {
-            if (iter->isDigest())
+            if (iter->isDigest() && !iter->mmItemContext().promptEmbed)
             {
                 mLastMmItemContext = iter->sharedMmItemContext();
                 break;
