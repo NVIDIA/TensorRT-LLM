@@ -1269,13 +1269,14 @@ to over a minute to compile; running it takes milliseconds.
   `test_attention_backends.py`.
 - Test planning, caching, and dispatch logic with fakes rather than real
   compiles.
-- Measure the cold and warm cost before adding a test: run
-  `TRTLLM_CACHE_DIR=<empty dir> pytest --durations=0 <file>` twice with the same
-  directory. The first run is cold, the second warm. `TRTLLM_CACHE_DIR` only
-  fills in cache variables that are unset, so unset the per-tool ones first
-  (`FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR`, `CUTE_DSL_CACHE_DIR`,
-  `TRTLLM_CUTE_DSL_CACHE_DIR`; see
-  [Unified Cache for Compiled Artifacts](../../../docs/source/llm-api/index.md#unified-cache-for-compiled-artifacts)).
+- Measure the cold and warm cost before adding a test: starting from an empty
+  `<dir>`, run
+  `TRTLLM_CACHE_DIR=<dir> TRTLLM_CUTE_DSL_CACHE_DIR=<dir>/cute_dsl_kernels pytest --durations=0 <file>`
+  twice. The first run is cold, the second warm. `TRTLLM_CACHE_DIR` does not
+  set `TRTLLM_CUTE_DSL_CACHE_DIR`, and it only fills in cache variables that are
+  unset, so unset `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR` and
+  `CUTE_DSL_CACHE_DIR` first; see
+  [Unified Cache for Compiled Artifacts](../../../docs/source/llm-api/index.md#unified-cache-for-compiled-artifacts).
 
 Keep reusable sparse computation in the root `test_sparse_mla_forward.py`,
 `test_sparse_mqa_gqa.py`, and `test_sparse_mha.py` modules. Shared framework
