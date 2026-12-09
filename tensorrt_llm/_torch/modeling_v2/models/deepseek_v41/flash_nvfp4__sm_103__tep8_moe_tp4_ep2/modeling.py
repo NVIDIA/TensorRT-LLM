@@ -69,6 +69,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     fp4_block_scale_moe_runner,
@@ -1868,6 +1869,7 @@ def _context_spans(step: "_Step", attn_metadata) -> list:
     return (torch.stack([step.positions[b - 1] for _, b in step.bounds]).long() + 1).tolist()
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget:
     """The general case: context rows (chunks), a mixed batch, or any step too wide for the paged indexer."""
 
@@ -1881,6 +1883,7 @@ class PrefillTarget:
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget:
     """Generation-only steps: lengths stay on the device (CUDA-graph safe), paged indexer kernel."""
 
@@ -1894,6 +1897,9 @@ class DecodeTarget:
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in model's step-loop hooks (`step_hooks`), the speculative set when DSpark runs."""

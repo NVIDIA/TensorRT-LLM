@@ -116,6 +116,43 @@ class MyLogitsProcessor(LogitsProcessor):
             logits[..., self.biased_word_id] = 0
 
 
+def _logits_processor_request() -> tuple[SamplingParams, str, list[int]]:
+    """Sampling params whose logits processor forces token "Z" every step.
+
+    Returns:
+        The sampling params, the output text they must produce, and the token
+        ids they must produce.
+    """
+    tokenizer = TransformersTokenizer.from_pretrained(llama_model_path)
+    biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
+    max_tokens = 6
+    sampling_params = SamplingParams(
+        max_tokens=max_tokens, logits_processor=MyLogitsProcessor(biased_word_id)
+    )
+
+    # The biased token's decoded text (e.g. with or without a leading space)
+    # is tokenizer-specific, so derive the expected repeated-token output
+    # rather than hardcoding a particular tokenizer's rendering.
+    expected_token_ids = [biased_word_id] * max_tokens
+    return sampling_params, tokenizer.decode(expected_token_ids), expected_token_ids
+
+
+def check_logits_processor(llm: LLM) -> None:
+    """Check that a per-request logits processor steers every generation step.
+
+    The request's processor forces token "Z" at every step, so the output must
+    be exactly that token, ``max_tokens`` times: a fuzzy text match would pass
+    when one step skips the processor or the request stops early.
+
+    Args:
+        llm: An LLM of ``llama_model_path``.
+    """
+    sampling_params, expected_output, expected_token_ids = _logits_processor_request()
+    output = llm.generate(["A B C"], sampling_params=sampling_params)[0].outputs[0]
+    assert output.token_ids == expected_token_ids, output
+    assert output.text == expected_output, output
+
+
 def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
     tp_size = llm_kwargs.get("tensor_parallel_size", 1)
     pp_size = llm_kwargs.get("pipeline_parallel_size", 1)
@@ -125,20 +162,14 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
             f"world_size ({world_size}) is greater than available GPUs ({torch.cuda.device_count()})"
         )
 
-    tokenizer = TransformersTokenizer.from_pretrained(llama_model_path)
-    biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
-    max_tokens = 6
-    processor = MyLogitsProcessor(biased_word_id)
+    sampling_params, expected_output, expected_token_ids = _logits_processor_request()
+    max_tokens = sampling_params.max_tokens
+    processor = sampling_params.logits_processor
 
     prompt = "A B C"
     if llm_kwargs.get("enable_chunked_prefill", None):
         prompt = prompt * 256
         llm_kwargs["max_num_tokens"] = 256
-
-    # The biased token's decoded text (e.g. with or without a leading space)
-    # is tokenizer-specific, so derive the expected repeated-token output
-    # rather than hardcoding a particular tokenizer's rendering.
-    expected_output = tokenizer.decode([biased_word_id] * max_tokens)
 
     # Block reuse is off so the batch below prefills its prompts instead of
     # reusing the blocks of the first run.
@@ -157,7 +188,7 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
             llm,
             [prompt],
             [expected_output],
-            sampling_params=SamplingParams(max_tokens=max_tokens, logits_processor=processor),
+            sampling_params=sampling_params,
             similar_threshold=1.0,
         )
 
@@ -175,7 +206,7 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
                 SamplingParams(max_tokens=max_tokens),
             ],
         )
-        assert processed.outputs[0].token_ids == [biased_word_id] * max_tokens
+        assert processed.outputs[0].token_ids == expected_token_ids
         # The prompts sit at different rows of one batch and, with chunked
         # prefill, are split into chunks at different points, so allow BF16
         # rounding: two requests without a processor differ by up to 0.47
