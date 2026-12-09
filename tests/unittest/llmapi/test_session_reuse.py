@@ -6,6 +6,7 @@ import contextlib
 import multiprocessing
 import subprocess
 import sys
+import threading
 
 import pytest
 from test_common import session_reuse
@@ -365,7 +366,6 @@ def test_drain_kills_recorded_worker_when_shutdown_wedges(
 def test_drain_releases_exit_joins_when_shutdown_remains_wedged(
     reuse_cache: SessionReuseCache,
 ) -> None:
-    import threading
     import time
 
     class _ManagerWedgedPool(_FakePool):
@@ -521,6 +521,231 @@ def test_failed_item_fences_cached_pools(reuse_cache, monkeypatch):
     assert real.shut  # fence drained the cached pool
     s2 = reuse_cache.acquire(_FakePool, 2)
     assert s2._real is not real  # fresh pool, no reuse across the failure
+
+
+def test_pool_checked_out_across_a_failed_item_is_retired(reuse_cache, monkeypatch):
+    """A pool checked out across a failed test is retired, not cached.
+
+    A class- or module-scoped LLM holds its pool across its tests and returns it
+    at the scope's last teardown, after the failure fence ran.
+    """
+    from test_common import session_reuse_hooks as hooks
+
+    monkeypatch.setattr(hooks, "REUSE", reuse_cache)
+
+    s = reuse_cache.acquire(_FakePool, 2)  # the class fixture's LLM
+    real = s._real
+
+    class _FailedReport:
+        failed = True
+        nodeid = "tests/foo.py::TestBar::test_first"
+
+    hooks.pytest_runtest_logreport(_FailedReport)
+    hooks.pytest_runtest_logfinish(_FailedReport.nodeid, None)
+    assert not real.shut  # still checked out: the fence cannot reach it
+
+    s.shutdown()  # the class fixture's teardown
+    session_reuse._reap_retires()
+    assert real.shut  # retired, not cached
+    assert reuse_cache._pools == {}
+    s2 = reuse_cache.acquire(_FakePool, 2)
+    assert s2._real is not real  # fresh pool, no reuse across the failure
+
+
+def test_pool_checked_out_and_acquired_after_a_failure_is_cached(reuse_cache, monkeypatch):
+    """A pool acquired after an earlier failure goes back to the cache.
+
+    Only failures while a pool is checked out retire it.
+    """
+    from test_common import session_reuse_hooks as hooks
+
+    monkeypatch.setattr(hooks, "REUSE", reuse_cache)
+
+    class _FailedReport:
+        failed = True
+        nodeid = "tests/foo.py::test_earlier"
+
+    hooks.pytest_runtest_logreport(_FailedReport)
+    hooks.pytest_runtest_logfinish(_FailedReport.nodeid, None)
+
+    s = reuse_cache.acquire(_FakePool, 2)
+    real = s._real
+    s.shutdown()
+    assert not real.shut
+    assert reuse_cache._pools == {2: real}
+
+
+class _StandInWorkers(dict):
+    """pid -> stand-in worker process, plus the release of parked world joins."""
+
+    def __init__(self):
+        super().__init__()
+        self.unjoin = threading.Event()
+
+
+def _stand_in_worker_pool(workers: _StandInWorkers, shutdown_mode: str) -> type:
+    """A ``_FakePool`` whose one recorded worker is a real child process.
+
+    The worker exits 0 shortly after its stdin closes (a graceful stop).
+    ``shutdown_mode`` is what the pool's graceful ``shutdown()`` does:
+    ``"blocks"`` until the worker dies (a worker that never finishes its task,
+    so ``mpi_pool.shutdown(wait=True)`` never returns), ``"returns"`` leaving
+    it running (a pool marked dead skips that join, and the library stops
+    waiting for the workers' exit), ``"graceful"`` stops it and returns
+    before it exited, ``"joins_world"`` joins the worker world unless the
+    pool was marked dead first, and that join never returns (the executor
+    join of a world whose workers were killed).
+    """
+
+    class _StandInPool(_FakePool):
+        def __init__(self, n_workers, wait_shutdown=False, env_overrides=None):
+            super().__init__(n_workers, wait_shutdown, env_overrides)
+            self.shutdown_calls = 0
+            self.worker = subprocess.Popen(
+                [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(0.2)"],
+                stdin=subprocess.PIPE,
+            )
+            workers[self.worker.pid] = self.worker
+            self._worker_identities = ((self.worker.pid, b"owned"),)
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+            if shutdown_mode == "blocks":
+                self.worker.wait()
+            elif shutdown_mode == "graceful":
+                assert self.worker.stdin is not None
+                self.worker.stdin.close()
+            elif shutdown_mode == "joins_world" and not self.exit_joins_released:
+                workers.unjoin.wait()
+            self.shut = True
+
+    return _StandInPool
+
+
+@pytest.fixture
+def stand_in_workers(monkeypatch):
+    """Child processes standing in for MPI workers, reaped at teardown.
+
+    A recorded identity holds while its process runs. ``poll`` reaps an exited
+    child, as a real worker's own parent does, so the reuse layer's exit
+    checks and its kill guard see the real process state.
+    """
+    workers = _StandInWorkers()
+
+    def _start_time(pid):
+        proc = workers.get(pid)
+        return b"owned" if proc is not None and proc.poll() is None else None
+
+    monkeypatch.setattr(session_reuse, "_worker_start_time", _start_time)
+    yield workers
+    workers.unjoin.set()
+    for proc in workers.values():
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdin.close()
+
+
+def _retire_after_failed_item(reuse_cache, monkeypatch, pool_cls):
+    """Retire a class-scoped LLM's pool the way a failed test of its class does."""
+    from test_common import session_reuse_hooks as hooks
+
+    monkeypatch.setattr(hooks, "REUSE", reuse_cache)
+    session = reuse_cache.acquire(pool_cls, 1)
+
+    class _FailedReport:
+        failed = True
+        nodeid = "tests/foo.py::TestBar::test_first"
+
+    hooks.pytest_runtest_logreport(_FailedReport)
+    hooks.pytest_runtest_logfinish(_FailedReport.nodeid, None)
+    session.shutdown()  # the class fixture's teardown: retired, not cached
+    assert reuse_cache._pools == {}
+    return session._real
+
+
+def test_failed_item_retire_kills_workers_when_shutdown_blocks(
+    reuse_cache, monkeypatch, stand_in_workers
+):
+    import signal
+
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 0.2)
+    pool = _retire_after_failed_item(
+        reuse_cache, monkeypatch, _stand_in_worker_pool(stand_in_workers, "blocks")
+    )
+    # acquire() joins in-flight retires before an instant handover: the join
+    # must not return before the retire killed the worker it could not stop.
+    session_reuse._reap_retires()
+    assert pool.shut  # the one graceful shutdown returned once its worker died
+    assert pool.worker.returncode == -signal.SIGKILL
+    assert pool.shutdown_calls == 1  # never a second, concurrent shutdown
+
+
+def test_failed_item_retire_kills_workers_left_alive_by_shutdown(
+    reuse_cache, monkeypatch, stand_in_workers
+):
+    import signal
+
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 0.2)
+    pool = _retire_after_failed_item(
+        reuse_cache, monkeypatch, _stand_in_worker_pool(stand_in_workers, "returns")
+    )
+    session_reuse._reap_retires()
+    assert pool.worker.returncode == -signal.SIGKILL
+    assert pool.shutdown_calls == 1
+
+
+def test_failed_item_retire_stays_graceful(reuse_cache, monkeypatch, stand_in_workers):
+    kills = []
+    kill = session_reuse._kill_recorded_workers
+    monkeypatch.setattr(
+        session_reuse, "_kill_recorded_workers", lambda real: kills.append(real) or kill(real)
+    )
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 10.0)
+    pool = _retire_after_failed_item(
+        reuse_cache, monkeypatch, _stand_in_worker_pool(stand_in_workers, "graceful")
+    )
+    session_reuse._reap_retires()
+    # The worker exited on its own after shutdown returned; the retire waited
+    # for that exit (a handover cannot race it) instead of killing it.
+    assert pool.worker.returncode == 0
+    assert kills == []
+    assert pool.shutdown_calls == 1
+
+
+def test_drain_kills_recorded_worker_left_alive_by_shutdown(reuse_cache, stand_in_workers):
+    import signal
+
+    session = reuse_cache.acquire(_stand_in_worker_pool(stand_in_workers, "returns"), 1)
+    pool = session._real
+    session.shutdown()  # cached
+    reuse_cache.drain(timeout=0.2)
+    assert pool.worker.returncode == -signal.SIGKILL
+    assert pool.shutdown_calls == 1
+
+
+def test_failed_probe_retire_does_not_join_the_killed_world(
+    reuse_cache, monkeypatch, stand_in_workers
+):
+    import signal
+
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 0.2)
+    pool_cls = _stand_in_worker_pool(stand_in_workers, "joins_world")
+    session = reuse_cache.acquire(pool_cls, 1)
+    pool = session._real
+    session.shutdown()  # cached
+
+    def _probe_fails(session, fn):
+        raise RuntimeError("health probe timed out")
+
+    monkeypatch.setattr(session_reuse, "submit_sync_per_worker", _probe_fails)
+    reuse_cache.acquire(pool_cls, 1)  # retires the cached pool as broken
+    session_reuse._reap_retires()
+    assert pool.worker.returncode == -signal.SIGKILL
+    # Marked dead before its one shutdown, which therefore returned instead of
+    # joining the killed worker world.
+    assert pool.exit_joins_released and pool.shut
+    assert pool.shutdown_calls == 1
 
 
 class _FakeProbeSession:
@@ -683,11 +908,11 @@ def test_seam_shim_is_isinstance_transparent():
 
 def test_patched_library_seam_survives_isinstance(reuse_cache):
     # End to end against the real seam: whatever currently sits on
-    # tensorrt_llm.executor.proxy.MpiPoolSession (the real class, or the
+    # tensorrt_llm.llmapi.engine_client.proxy.MpiPoolSession (the real class, or the
     # shim installed by the session-reuse plugin active in this test
     # session), the proxy.py isinstance pattern must not raise. On the
     # pre-fix code (function at the seam) this raises TypeError.
-    proxy = pytest.importorskip("tensorrt_llm.executor.proxy")
+    proxy = pytest.importorskip("tensorrt_llm.llmapi.engine_client.proxy")
     reuse_cache.install_pool_factory_if_loaded()
     assert isinstance(object(), proxy.MpiPoolSession) in (False, True)
     assert issubclass(type(object()), proxy.MpiPoolSession) in (False, True)

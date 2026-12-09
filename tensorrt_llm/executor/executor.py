@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
@@ -38,15 +39,15 @@ from ..llmapi.utils import (enable_llm_debug,
                             print_colored)
 from ..sampling_params import LogprobParams, SamplingParams
 from ..scheduling_params import SchedulingParams
-from .postproc_worker import PostprocParams, PostprocWorkerConfig
 from .request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest, LoRARequest,
-                      PromptAdapterRequest)
+                      PostprocParams, PromptAdapterRequest)
 from .result import GenerationResult, IterationResult
-from .utils import ProcessPoolExecutorSession, RequestError
+from .utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
+                    RequestError)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
-    from .proxy import GenerationExecutorProxy
+    from ..llmapi.engine_client.proxy import GenerationExecutorProxy
     from .worker import GenerationExecutorWorker
 
 __all__ = [
@@ -135,12 +136,16 @@ class GenerationExecutor(ABC):
                                                 list]] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
 
         ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
         omit this argument or pass None.
+
+        ``prompt_embeds`` is internal: only ``LLM`` builds it (``build_prompt_embeds``),
+        and its digest is trusted as the KV cache identity.
         """
         assert isinstance(prompt_token_ids, np.ndarray) or isinstance(
             prompt_token_ids[0], int)
@@ -168,11 +173,15 @@ class GenerationExecutor(ABC):
             arrival_time=arrival_time,
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
-            kv_hints=kv_hints)
+            kv_hints=kv_hints,
+            prompt_embeds=prompt_embeds)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):
             del request.multimodal_params
+        if prompt_embeds is not None:
+            # The worker holds the submitted rows; the client keeps the identity.
+            request.prompt_embeds = prompt_embeds.identity_only()
         return result
 
     def generate(
@@ -560,7 +569,7 @@ class GenerationExecutor(ABC):
             return GenerationExecutorWorker(**worker_kwargs,
                                             is_llm_executor=is_llm_executor)
         else:
-            from .proxy import GenerationExecutorProxy
+            from ..llmapi.engine_client.proxy import GenerationExecutorProxy
             return GenerationExecutorProxy(
                 worker_kwargs,
                 model_world_size=model_world_size,
@@ -614,7 +623,8 @@ class GenerationExecutor(ABC):
                 raise ValueError(
                     "TLLM_EXECUTOR_ATTACH_INFO only supports the classic IPC "
                     f"executor path, got mode={attach_info.get('mode')!r}")
-            from .proxy import GenerationExecutorFrontendProxy
+            from ..llmapi.engine_client.proxy import \
+                GenerationExecutorFrontendProxy
             frontend_id_env = os.getenv("TLLM_EXECUTOR_FRONTEND_ID")
             if frontend_id_env is None:
                 raise ValueError(

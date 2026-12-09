@@ -1826,7 +1826,7 @@
             }
           ],
           "default": null,
-          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp. Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
+          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
           "status": "prototype",
           "title": "Sampling Variants"
         }
@@ -3203,6 +3203,13 @@
           "default": null,
           "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
           "title": "Guided Decoding Backend"
+        },
+        "guided_decoding_rank_split": {
+          "default": false,
+          "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+          "status": "prototype",
+          "title": "Guided Decoding Rank Split",
+          "type": "boolean"
         },
         "hf_revision": {
           "anyOf": [
@@ -4921,6 +4928,35 @@
       },
       "then": {
         "if": {
+          "not": {
+            "properties": {
+              "moe_config": {
+                "properties": {
+                  "load_balancer": {
+                    "properties": {
+                      "planner": {
+                        "enum": [
+                          "halo_r"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "planner"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "load_balancer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "moe_config"
+            ],
+            "type": "object"
+          },
           "properties": {
             "prefill_cuda_graph_backend": {
               "const": "breakable"
@@ -6285,12 +6321,13 @@
         },
         "mamba_ssm_cache_dtype": {
           "default": "auto",
-          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config.",
+          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. 'int8' is accepted only when the modeling_v2 target that claims the model declares its state-pool layout; it is refused otherwise.",
           "enum": [
             "auto",
             "float16",
             "bfloat16",
-            "float32"
+            "float32",
+            "int8"
           ],
           "title": "Mamba Ssm Cache Dtype",
           "type": "string"
@@ -7270,7 +7307,7 @@
             }
           ],
           "default": "oom",
-          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees (including matching PyTorch allocator failures escaping startup), with component rows for a matching PyTorch snapshot; 'full' also records startup tags and live-block Python stacks, reports when startup completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
           "title": "Mode"
         },
         "oom_report_interval_s": {
@@ -7316,7 +7353,7 @@
         },
         "record_stacks": {
           "default": false,
-          "description": "In 'full' mode, record the Python stack of every live PyTorch allocation so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
+          "description": "In 'full' mode, continue recording the Python stack of every live PyTorch allocation while serving (live startup allocations already carry Python stacks in full mode) so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation while serving; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
           "title": "Record Stacks",
           "type": "boolean"
         },
@@ -7734,6 +7771,7 @@
         "layer_updates_per_iter": {
           "default": 0,
           "description": "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB.",
+          "minimum": 0,
           "title": "Layer Updates Per Iter",
           "type": "integer"
         },
@@ -7777,12 +7815,29 @@
     },
     "MoePerLayerDynamicLoadBalancerConfig": {
       "additionalProperties": false,
-      "description": "Configure per-layer dynamic EPLB with Halo-Q scheduling.",
+      "description": "Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling.",
+      "else": {
+        "properties": {
+          "auxiliary_sms": {
+            "maximum": 8
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "planner": {
+            "const": "halo_r"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "properties": {
         "auxiliary_sms": {
           "default": 4,
-          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
-          "maximum": 8,
+          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
+          "maximum": 16,
           "minimum": 1,
           "status": "prototype",
           "title": "Auxiliary Sms",
@@ -7790,7 +7845,7 @@
         },
         "helper_slot_mode": {
           "default": "shared_banks",
-          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -7813,11 +7868,33 @@
           "status": "prototype",
           "title": "Num Slots",
           "type": "integer"
+        },
+        "planner": {
+          "default": "halo_q",
+          "description": "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+          "enum": [
+            "halo_q",
+            "halo_r"
+          ],
+          "status": "prototype",
+          "title": "Planner",
+          "type": "string"
         }
       },
       "required": [
         "num_slots"
       ],
+      "then": {
+        "properties": {
+          "auxiliary_sms": {
+            "default": 16,
+            "minimum": 2
+          },
+          "helper_slot_mode": {
+            "default": "per_layer_resident"
+          }
+        }
+      },
       "title": "MoePerLayerDynamicLoadBalancerConfig",
       "type": "object"
     },
@@ -7862,6 +7939,14 @@
           "maximum": 1.0,
           "status": "prototype",
           "title": "Decay",
+          "type": "number"
+        },
+        "drift_alpha": {
+          "default": 0.0,
+          "description": "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round normalized routing distribution delta; 0 disables extrapolation.",
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Drift Alpha",
           "type": "number"
         },
         "interval_steps": {
@@ -7937,6 +8022,15 @@
           "status": "prototype",
           "title": "Start Step",
           "type": "integer"
+        },
+        "step_ema": {
+          "default": 0.0,
+          "description": "Per-planned-round exponential smoothing factor over counter increments on rank 0; 0 disables EMA and plans directly on the decayed counters.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Step Ema",
+          "type": "number"
         }
       },
       "required": [
@@ -12046,6 +12140,13 @@
       "default": null,
       "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
       "title": "Guided Decoding Backend"
+    },
+    "guided_decoding_rank_split": {
+      "default": false,
+      "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+      "status": "prototype",
+      "title": "Guided Decoding Rank Split",
+      "type": "boolean"
     },
     "hf_revision": {
       "anyOf": [

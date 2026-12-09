@@ -305,15 +305,44 @@ Per-layer dynamic EPLB has the following constraints:
 
 * **Backend**: `MEGAMOE_CUTEDSL` only. `AUTO`, the default, resolves to it; any other explicit backend is rejected.
 * **Models**: an architecture listed in `moe_model_arch_list` (see [`load_balancer`](../README.md#load_balancer)) with NVFP4 MoE weights, as `MEGAMOE_CUTEDSL` requires. The model can have at most 384 routed experts, and the expert count must be divisible by the EP size.
-* **GPUs**: SM100, SM103 or SM107, with all EP ranks in one NVLink domain that supports multicast. The helper slots are CUDA fabric-handle allocations bound to NVLink multicast objects.
+* **GPUs**: SM100, SM103 or SM107, with all EP ranks in one NVLink domain that supports multicast. The helper slots are CUDA fabric-handle allocations; with `halo_q` they are bound to NVLink multicast objects, with `halo_r` they are not (see below).
 * **Parallelism**: attention DP (`enable_attention_dp: true`) with pure expert parallelism: `moe_expert_parallel_size` equals the number of GPUs, with no MoE tensor parallelism and no pipeline parallelism. The EP size must be even and between 2 and 32, and the MoE smart router (`moe_cluster_size` greater than 1) is not supported. Unlike `standard` mode, an unsupported model, an EP size of 1, or the smart router raises an error instead of silently disabling the load balancer.
-* **CUDA graphs**: not supported. A non-null `cuda_graph_config` is replaced with `null` and a warning is logged, and any `prefill_cuda_graph_backend` other than `DISABLED` is rejected.
+* **CUDA graphs**: not supported for decode. A non-null `cuda_graph_config` is replaced with `null` and a warning is logged. `prefill_cuda_graph_backend: piecewise` is rejected. `breakable` requires `prefill_capture_num_tokens: [8192]` and `enable_attention_dp: true` with `planner: halo_q`, and neither with `planner: halo_r` (see below).
 * **Launch queues**: CUDA must be initialized with `CUDA_SCALE_LAUNCH_QUEUES=4x`. The LLM API sets it automatically, in the main process and in every worker, before CUDA is initialized. If the process has already initialized CUDA when the LLM is created, construction fails; export `CUDA_SCALE_LAUNCH_QUEUES=4x` before starting such a process.
-* **`auxiliary_sms`**: the number of SMs of the kernel that runs the HALO-Q scheduler and then the copy, one CTA per SM. It defaults to 4, must be between 1 and 8, and must be lower than the GPU's SM count. Input quantization and, on the SM100 family, DeepSeek-V4's fused shared-expert kernel leave these SMs free, so planning and copying run alongside them.
+* **`auxiliary_sms`**: the number of SMs of the kernel that runs the replica planner and then the copy, one CTA per SM. It defaults to 4 with `halo_q` and 16 with `halo_r`, must be between 1 and 8 with `halo_q` and between 2 and 16 with `halo_r`, and must be lower than the GPU's SM count. Input quantization and, on the SM100 family, DeepSeek-V4's fused shared-expert kernel leave these SMs free, so planning and copying run alongside them.
 * **`helper_slot_mode`**: `per_layer_resident` (the default) gives every MoE layer its own helper slots and skips copying experts that they still hold from the previous forward pass. It costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copies every helper expert in every forward pass.
 * **Speculative decoding**: a one-model draft's MoE layers follow the same rule as the target's: every MoE layer that runs on `MEGAMOE_CUTEDSL` registers as one more per-layer dynamic layer after the target layers, is planned and load-balanced like them, and, with `per_layer_resident`, gets its own helper slots. DSpark drafters shipped inside an NVFP4 target checkpoint, such as `DeepSeek-V4-Pro-nvfp4-DSpark`, do so with NVFP4 draft experts. A draft layer runs under this load balancer only if its checkpoint experts are NVFP4: the `mtp.*` routed experts of the `DeepSeek-V4-Pro-NVFP4` checkpoint are MXFP4, which `MEGAMOE_CUTEDSL` does not serve, and no other backend consumes per-layer dynamic EPLB plans, so building that MTP layer fails with an `UnsupportedError` ("no MoE implementation can serve this layer") that lists each backend's reason. Without this load balancer, MTP on that checkpoint works: `speculative_config.moe_backend: AUTO` runs the MTP layer on TRTLLM-Gen while the other layers stay on `MEGAMOE_CUTEDSL` (without it, the MTP layer falls back to Cutlass).
 * **DWDP**: not supported; `dwdp_config` must keep `dwdp_size` at 1.
-* **Fields**: only `mode`, `num_slots`, `auxiliary_sms` and `helper_slot_mode`. `num_slots` is required, must be greater than the expert count, and must be divisible by the EP size. `layer_updates_per_iter` and `initial_global_assignments` are `standard`-only and rejected in this mode.
+* **Fields**: only `mode`, `num_slots`, `auxiliary_sms`, `helper_slot_mode` and `planner`. `num_slots` is required, must be greater than the expert count, and must be divisible by the EP size. `layer_updates_per_iter` and `initial_global_assignments` are `standard`-only and rejected in this mode.
+
+### HALO-R planner
+
+`planner` selects the replica planner and its weight copy. The default, `halo_q`, is described above. `planner: halo_r` replaces both, in one kernel on the same `auxiliary_sms` CTAs:
+
+1. **Plan.** After the same routed-token count exchange, one warp computes the balanced target load and repeatedly moves the routed tokens of an overloaded rank's hottest experts to the lowest-indexed eligible rank that has room for them below that target. Each overloaded rank offers its 4 hottest experts; each receiving rank takes up to `(num_slots - num_experts) / ep_size` distinct experts, one per helper slot. Every rank computes the same plan, and every routed token is then mapped to its owner's resident slot or to a receiver's helper slot.
+2. **Copy.** A relay copy moves each replicated expert over NVLink with ordinary unicast loads and stores. The receivers of an expert split its weights into 32 KiB slices; each receiver pulls its share from the owner and writes it into the helper slot of every receiver. Only the READY flag uses multicast: it is published through the same multicast READY row as with `halo_q`. The helper slots themselves are not bound to multicast objects, so per-layer helper slots add no multicast binds as the number of MoE layers grows.
+
+```yaml
+moe_config:
+    backend: MEGAMOE_CUTEDSL
+    load_balancer:
+      mode: per_layer_dynamic
+      planner: halo_r
+      num_slots: 448     # 384 experts + 2 helper slots on each of 32 EP ranks
+      auxiliary_sms: 16  # optional; 16 is the default with halo_r
+```
+
+**When to choose `halo_r`.** Choose it for large EP sizes, where helper slots are spread over many ranks. With `halo_q`, every helper set is bound to multicast objects, and `per_layer_resident` at EP32 (DeepSeek-V4-Pro) would exceed the multicast binding budget, so the slot pool rejects it at startup; `halo_q` therefore needs `shared_banks` there. `halo_r`'s helper sets have no multicast objects, so it keeps per-layer helper slots at EP32.
+
+`planner: halo_r` works with both helper slot modes and adds these constraints:
+
+* **Helper slots**: at most 4 per rank.
+* **Parallelism**: an even EP size between 2 and 32, with at least 4 experts per rank.
+* **`auxiliary_sms`**: between 2 and 16, 16 by default: CTA 0 plans while the others map routes, and then every CTA copies its share of the relay. More SMs give the relay more copy bandwidth and leave fewer to the fused shared-expert kernel.
+* **`helper_slot_mode`**: `per_layer_resident` unless set (`halo_q` defaults to `shared_banks`). With `per_layer_resident`, every rank keeps the same table of the expert each helper slot of a layer holds, so the relay skips a receiver whose slot already holds its expert, and an expert that a receiver keeps stays in its slot. Hot weight reload is not supported.
+* **Tokens**: the planner counts routed tokens in 24 bits, so `max_num_tokens` times the model's top-k must stay below 2^24 (16,777,216) per rank. Each MoE layer checks it when it binds its weights.
+* **Prefill CUDA graphs**: `prefill_cuda_graph_backend: breakable` is supported. The MoE layers are captured, including the HALO-R kernel; the graph breaks only where the breakable runner already breaks (attention). Every layer call hands the device the same READY value and route target: every launch publishes READY 1, and the next launch of the layer waits for every rank's READY and resets the row before its count exchange; the route wait waits for the kernel's launch completion event, then for `auxiliary_sms`, and then resets its counter. A replay therefore needs no host bookkeeping, and eager calls and replays can be mixed. The capture pass runs each bucket for the first time under the serving MoE communication timeouts, so a layer's first eager launch at each bucket size waits up to the warmup timeout (`TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC`, 1800 s by default) for its peers; the captured launches keep the serving timeout.
+* **Failures**: a HALO-R kernel that cannot plan or route (a timeout waiting for a peer, an invalid route) stops the process with a CUDA error before any routes or helper weights it computed are used.
 
 ## Modeling V2 targets
 
@@ -321,6 +350,149 @@ A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs 
 
 | Target | EPLB modes | Layouts |
 |---|---|---|
-| DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
+| DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static, online | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
 
-Every other target declines EPLB, so those deployments run the built-in model. To collect the expert statistics for `generate_eplb_config.py`, run the statistics pass with `modeling_v2: off`. The built-in model uses the same router, so its statistics describe the same load.
+Every other target declines EPLB, so those deployments run the built-in model.
+
+### Run EPLB on the Modeling V2 target
+
+The steps below run the DeepSeek-R1-0528 NVFP4 target with EPLB at dep8: attention DP with 8-way expert parallelism, on two GB200 or GB300 trays. They follow the steps above at the scale the target runs EPLB. `modeling_v2: require` builds the target or fails with the reason it does not fit; with `auto`, a deployment the target does not fit runs the built-in model instead.
+
+Set up the environment:
+
+```bash
+export MODEL_NAME=nvidia/DeepSeek-R1-0528-FP4
+export MODEL_PATH=<YOUR_MODEL_PATH>
+```
+
+Prepare a dataset following the [benchmarking documentation](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/perf-benchmarking.md#preparing-a-dataset), for example:
+
+```bash
+trtllm-bench --model ${MODEL_PATH} prepare-dataset \
+    --output ./dataset.json \
+    token-norm-dist \
+    --num-requests 4096 \
+    --input-mean 1024 --output-mean 1024 \
+    --input-stdev 0 --output-stdev 0
+```
+
+#### Static EPLB
+
+1. Collect the expert statistics on the built-in model. The Modeling V2 target does not record them, and the built-in model routes with the same router, so its statistics describe the same load. Quote `"off"`: YAML reads a bare `off` as `false`.
+
+   ```bash
+   export EXPERT_STATISTIC_PATH=./expert_statistic
+   export EXPERT_STATISTIC_ITER_RANGE=100-200
+
+   cat > ./config_stats.yaml <<EOF
+   modeling_v2: "off"
+   enable_attention_dp: true
+   EOF
+
+   trtllm-llmapi-launch \
+   trtllm-bench --model ${MODEL_NAME} \
+       --model_path ${MODEL_PATH} \
+       throughput \
+       --tp 8 \
+       --ep 8 \
+       --config ./config_stats.yaml \
+       --kv_cache_free_gpu_mem_fraction 0.75 \
+       --dataset ./dataset.json \
+       --warmup 0 \
+       --eos_id -1
+   ```
+
+2. Generate the placement for 8 ranks and 288 slots (36 slots a rank: 32 experts and 4 replicas), then stop counting:
+
+   ```bash
+   python report_load_statistics.py --expert_statistic_path $EXPERT_STATISTIC_PATH
+   python generate_eplb_config.py \
+       --ep_size 8 \
+       --num_slots 288 \
+       --expert_statistic_path $EXPERT_STATISTIC_PATH \
+       --output_path ./moe_load_balancer.yaml
+   unset EXPERT_STATISTIC_PATH EXPERT_STATISTIC_ITER_RANGE
+   ```
+
+3. Run the Modeling V2 target with the placement. The target runs an FP8 KV cache only.
+
+   ```bash
+   cat > ./config_v2_static.yaml <<EOF
+   modeling_v2: require
+   enable_attention_dp: true
+   kv_cache_config:
+     dtype: fp8
+   moe_config:
+     load_balancer: ./moe_load_balancer.yaml
+   EOF
+
+   trtllm-llmapi-launch \
+   trtllm-bench --model ${MODEL_NAME} \
+       --model_path ${MODEL_PATH} \
+       throughput \
+       --tp 8 \
+       --ep 8 \
+       --config ./config_v2_static.yaml \
+       --kv_cache_free_gpu_mem_fraction 0.75 \
+       --dataset ./dataset.json \
+       --warmup 0 \
+       --eos_id -1
+   ```
+
+   The log names the target on every rank: `modeling_v2: building tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.modeling.ModelingV2DeepseekR10528Nvfp4Sm10xDefault on all 8 rank(s)`.
+
+   To serve the same deployment:
+
+   ```bash
+   trtllm-llmapi-launch \
+   trtllm-serve ${MODEL_PATH} \
+       --tp_size 8 \
+       --ep_size 8 \
+       --config ./config_v2_static.yaml \
+       --host 0.0.0.0 \
+       --port 8000
+   ```
+
+#### Online EPLB
+
+Online EPLB starts from the default placement and moves experts while serving, two layers an iteration here:
+
+```bash
+cat > ./moe_load_balancer_online.yaml <<EOF
+num_slots: 288
+layer_updates_per_iter: 2
+EOF
+
+cat > ./config_v2_online.yaml <<EOF
+modeling_v2: require
+enable_attention_dp: true
+kv_cache_config:
+  dtype: fp8
+moe_config:
+  load_balancer: ./moe_load_balancer_online.yaml
+EOF
+
+trtllm-llmapi-launch \
+trtllm-bench --model ${MODEL_NAME} \
+    --model_path ${MODEL_PATH} \
+    throughput \
+    --tp 8 \
+    --ep 8 \
+    --config ./config_v2_online.yaml \
+    --kv_cache_free_gpu_mem_fraction 0.75 \
+    --dataset ./dataset.json \
+    --warmup 0 \
+    --eos_id -1
+```
+
+The balancer writes expert weights into GPU memory from the host. Grace systems (GB200, GB300) have that built in; x86 systems need GDRCopy, with a `gdrdrv` kernel module that matches the GDRCopy library.
+
+#### dep4
+
+On one GB200 or GB300 tray, generate the placement with `--ep_size 4` and run with `--tp 4 --ep 4` (`--tp_size 4 --ep_size 4` for `trtllm-serve`). 288 slots give 72 slots a rank.
+
+#### Limits
+
+- The target runs EPLB at dep4 and dep8 only: attention DP with pure expert parallelism over 4 or 8 GPUs. With EPLB at any other layout, including the 32- and 36-way expert parallelism of the steps above, `auto` runs the built-in model and `require` fails, naming the layout.
+- Static and online EPLB only. With per-layer dynamic EPLB, `auto` runs the built-in model and `require` fails.
+- The statistics in step 1 come from the built-in model.

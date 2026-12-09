@@ -1474,6 +1474,7 @@ def test_creator_uses_v2_affine_cache_cost():
             return 20, 21
 
     creator = object.__new__(KvCacheCreator)
+    creator._model_engine = None
     creator._mapping = Mock()
     creator._tokens_per_block = 64
     creator._max_seq_len = 1024
@@ -2657,7 +2658,14 @@ def test_derive_v2_windows_skip_hybrid_linear_configs() -> None:
     manager indexes them by global layer id, so the two would disagree."""
     model_config = Mock()
     model_config.pretrained_config = _mixed_schedule_pretrained(
-        [_SLIDING, _FULL, _SLIDING, _FULL], hybrid_override_pattern="M*M*"
+        [_SLIDING, _FULL, _SLIDING, _FULL],
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="M*M*",
+        ssm_state_size=16,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        n_groups=1,
+        mamba_head_dim=8,
     )
 
     assert (
