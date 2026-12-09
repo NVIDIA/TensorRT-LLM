@@ -188,14 +188,6 @@ def share_batch(options: dict[str, Any], member: str | None, ranks: int | None =
         graphs["batch_sizes"] = kept
 
 
-def member_llm_api_overlay(member: str | None) -> dict[str, Any]:
-    """The LLM-API settings a member needs that its gate command cannot carry: attention DP."""
-    if not member:
-        return {}
-    kind, _ = parse_parallel_segment(member)
-    return {"enable_attention_dp": True} if kind == "dep" else {}
-
-
 #: Startup cost of a member's topology, cheapest first: ``tep`` partitions the
 #: experts and slices attention, ``dep`` replicates attention on every rank,
 #: ``tp`` holds a slice of every expert on every rank.
@@ -855,7 +847,6 @@ __all__ = [
     "launch_kv_caches",
     "llm_api_batch_sizes",
     "load_llm_api_options",
-    "member_llm_api_overlay",
     "merge_options",
     "options_capture",
     "order_members_by_cost",
