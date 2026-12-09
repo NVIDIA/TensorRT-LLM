@@ -1398,4 +1398,35 @@ private:
     TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk tier
 };
 
+//! RAII guard that keeps pages out of the eviction queue across an allocation or transfer.
+//! Destructor returns still-evictable pages to the queue unless release() transfers ownership to a formal lock.
+class EvictionLock
+{
+public:
+    explicit EvictionLock(StorageManager& storage) noexcept
+        : mStorage(storage)
+    {
+    }
+
+    ~EvictionLock()
+    {
+        unlock();
+    }
+
+    EvictionLock(EvictionLock const&) = delete;
+    EvictionLock& operator=(EvictionLock const&) = delete;
+
+    void lock(SharedPtr<Page> page);
+    void unlock();
+
+    void release() noexcept
+    {
+        mPages.clear();
+    }
+
+private:
+    StorageManager& mStorage;
+    std::vector<SharedPtr<Page>> mPages;
+};
+
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

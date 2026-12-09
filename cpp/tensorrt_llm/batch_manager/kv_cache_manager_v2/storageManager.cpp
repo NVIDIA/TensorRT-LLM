@@ -6201,4 +6201,25 @@ TypedVec<PoolGroupIndex, float> StorageManager::constrainPoolGroupRatio(
     return normalizeToRatio(gpuStorage.allMediaBytes(slotCountList));
 }
 
+void EvictionLock::lock(SharedPtr<Page> page)
+{
+    if (page && page->scheduledForEviction())
+    {
+        mStorage.excludeFromEviction(*page);
+        mPages.push_back(std::move(page));
+    }
+}
+
+void EvictionLock::unlock()
+{
+    for (auto const& page : mPages)
+    {
+        if (page->hasValidSlot() && !page->scheduledForEviction() && mStorage.isEvictable(*page))
+        {
+            mStorage.scheduleForEviction(*page);
+        }
+    }
+    mPages.clear();
+}
+
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
