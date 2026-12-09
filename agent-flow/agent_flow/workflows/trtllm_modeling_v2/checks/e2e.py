@@ -85,7 +85,10 @@ MODELS_ROOT_ENV = "LLM_MODELS_ROOT"
 #: How a case names a path under the models root.
 MODELS_ROOT_PREFIX = "${LLM_MODELS_ROOT}"
 #: Where the tree's tests read a benchmark's dataset under the models root.
-DATASET_DIRS: dict[str, str] = {"gsm8k": "datasets/openai/gsm8k"}
+DATASET_DIRS: dict[str, str] = {
+    "gsm8k": "datasets/openai/gsm8k",
+    "gsm8k_inferencex": "datasets/openai/gsm8k",
+}
 #: The message of the flow's own commit of the generated files.
 COMMIT_SUBJECT = "[None][test] {target}: the e2e test the trtllm_modeling_v2 run generated"
 

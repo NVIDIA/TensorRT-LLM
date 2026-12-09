@@ -703,6 +703,20 @@ def _tree_runner(repo: Path = Path(__file__).resolve().parents[4]):
     return module
 
 
+def test_a_case_scores_gsm8k_under_the_inferencex_protocol_when_its_test_names_it(tmp_path):
+    # A model that reasons first is scored as InferenceX does: the chat template, a 12288-token
+    # budget and strict-match, which accuracy_core's GSM8KInferenceX task carries itself.
+    tests = {"core": {"e2e": {"datasets": ["generate", "gsm8k_inferencex"]}}}
+    data = _load(tmp_path, _spec(tmp_path, tests))
+    case = e2e.build_case(_environment(), data, _test(data, "core", "e2e"), "dep4", [])
+    [benchmark] = [d for d in case["datasets"] if d["kind"] == "benchmark"]
+    assert (benchmark["name"], benchmark["task"]) == ("gsm8k_inferencex", "GSM8KInferenceX")
+    parsed = _tree_runner().parse_cases(e2e.build_cases(data, "Qwen/Qwen3-8B", [case]))[0]
+    assert [d["task"] for d in parsed["datasets"] if d["kind"] == "benchmark"] == [
+        "GSM8KInferenceX"
+    ]
+
+
 @pytest.mark.parametrize(
     "acceptance",
     [

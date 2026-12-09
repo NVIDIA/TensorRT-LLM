@@ -35,7 +35,7 @@ from ...spec.verification import DATASET_ACCEPTANCE, DEFAULT_BENCHMARK
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
 #: Benchmark -> the dataset repository and where the tree's tests read it under the models root.
-KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k"}
+KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k", "gsm8k_inferencex": "openai/gsm8k"}
 #: How long a gate waits for a dataset still being staged.
 WAIT_S = 30 * 60.0
 STAGING, READY, FAILED = "staging", "ready", "failed"
