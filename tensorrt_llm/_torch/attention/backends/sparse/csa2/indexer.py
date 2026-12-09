@@ -1627,20 +1627,33 @@ class CSA2Indexer(Indexer):
         if (
             self.options.skip_indexer_for_short_seqs
             and publish is None
-            and plan is None
             and short_bound <= self.index_topk
         ):
-            positions = (
-                candidates
-                if candidates is not None
-                else torch.arange(short_bound, device=device).expand(count, -1)
-            )
-            slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
-            positions = torch.where(slots >= 0, positions, -1)
-            self._select_all_visible(positions, visible, logical)
-            if prior is not None:
-                metadata.publish_indexer_prior(self.layer_idx, logical)
-            return logical
+            if plan is None or plan.role(metadata.mapping.tp_rank) == "recv":
+                if plan is not None:
+                    self._join_index_ready()
+                    self._run_groups_with_peer_offload(
+                        metadata,
+                        layer.kv_source,
+                        (),
+                        plan,
+                        q_fp8,
+                        weights,
+                        q_scale,
+                        visible,
+                        logical,
+                    )
+                positions = (
+                    candidates
+                    if candidates is not None
+                    else torch.arange(short_bound, device=device).expand(count, -1)
+                )
+                slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
+                positions = torch.where(slots >= 0, positions, -1)
+                self._select_all_visible(positions, visible, logical)
+                if prior is not None:
+                    metadata.publish_indexer_prior(self.layer_idx, logical)
+                return logical
 
         # Everything below may read the side stream's index weights and paged descriptors.
         self._join_index_ready()

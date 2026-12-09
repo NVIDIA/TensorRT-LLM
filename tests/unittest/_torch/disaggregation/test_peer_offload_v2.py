@@ -22,7 +22,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import enter_decoder_replay
+from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
+    enter_decoder_replay,
+    enter_remote_tail_decoder,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
     _PEER_OFFLOAD_FIELDS,
@@ -90,7 +93,7 @@ def test_plan_peer_offload_and_decoder_replay_clear():
     assert fb is not None and not fb.use_v2
     assert plan_peer_offload([_blk(0, []), light], 500, 2, 132) is None
 
-    # enter_decoder_replay must clear stale offload plan even on non-updating identity ranks.
+    # enter_decoder_replay and enter_remote_tail_decoder must clear stale offload plans.
     meta = SimpleNamespace(
         csa2_indexer_offload=plan, _csa2_offload_pieces=[(0, 64, 0, 128)], all_rank_num_tokens=None
     )
@@ -98,61 +101,102 @@ def test_plan_peer_offload_and_decoder_replay_clear():
     enter_decoder_replay(meta, replay_plan)  # type: ignore[arg-type]
     assert meta.csa2_indexer_offload is None and meta._csa2_offload_pieces is None
 
+    rt_meta = SimpleNamespace(
+        csa2_indexer_offload=plan,
+        _csa2_offload_pieces=[(0, 64, 0, 128)],
+        num_contexts=0,
+        num_generations=1,
+        _copy_csa2_tensor=lambda _name, t: t,
+        _get_csa2_buffer=lambda _name, shape, dtype: torch.zeros(shape, dtype=dtype),
+        csa2_replay_start_positions=torch.zeros(1, dtype=torch.int64),
+    )
+    enter_remote_tail_decoder(rt_meta, [])  # type: ignore[arg-type]
+    assert rt_meta.csa2_indexer_offload is None and rt_meta._csa2_offload_pieces is None
+
+    # Empty dummy receiver (0 pieces, flag=2) must still produce a valid offload plan.
+    dummy_plan = plan_peer_offload([heavy, _blk(2, [])], 500, 2, 132)
+    assert dummy_plan is not None and (dummy_plan.sender, dummy_plan.receiver) == (0, 1)
+    assert dummy_plan.use_v2
+
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and IS_CUTLASS_DSL_AVAILABLE), reason="needs CUDA + CuTe DSL"
 )
 def test_short_seq_receiver_does_not_skip_peer_offload():
-    # Regression guard for P0 deadlock: an idle/short receiver must NOT early-return before
-    # _run_groups_with_peer_offload when skip_indexer_for_short_seqs=True and a plan is active.
+    # Regression guard for DEP2 asymmetric dummy/short receiver deadlock:
+    # dummy context (num_contexts=1, short_bound=0), dummy generation (num_contexts=0,
+    # short_bound=0), and short real context (short_bound<=topk) receivers must ALL execute
+    # _run_groups_with_peer_offload(groups=()) AND retain the short-seq fast path (never calling
+    # prepare_indexer / _paged_decode on 0-key dummy generation requests).
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
 
     dev = torch.device("cuda", 0)
     heavy = _blk(2, [(0, 8192, 65536, 65536), (1, 8192, 131072, 131072)])
-    light = _blk(2, [(0, 1, 0, 1)])
-    plan = plan_peer_offload([heavy, light], 500, 2, 132)
+    plan = plan_peer_offload([heavy, _blk(2, [])], 500, 2, 132)
     assert plan is not None and plan.receiver == 1
 
-    called = {"offload": False}
-    idx = CSA2Indexer.__new__(CSA2Indexer)
-    idx.layer_idx, idx.index_topk = 2, 2048
-    idx.top_k = SimpleNamespace(needs_gvr_prior=False)
-    idx.options = SimpleNamespace(skip_indexer_for_short_seqs=True)
-    idx.layout = SimpleNamespace(
-        layer=lambda _: SimpleNamespace(
-            mode=CSA2Mode.FULL,
-            kv_source=2,
-            candidate_source=None,
-            consumes_candidates=False,
-            compress_ratio=2,
-        ),
-        compress_ratios={2: 2},
-    )
-    idx._join_index_ready = lambda: None
-    idx._native_decode = lambda _m, _c: (1, False)
-    idx._run_groups_with_peer_offload = lambda *a, **kw: called.__setitem__("offload", True)
-    meta = SimpleNamespace(
-        is_cuda_graph=False,
-        csa2_indices={},
-        csa2_visible_lengths={2: torch.ones(1, dtype=torch.int32, device=dev)},
-        csa2_global_max_positions={2: 131072},
-        csa2_request_start_positions=[0],
-        csa2_request_query_ranges=[(0, 1)],
-        csa2_indexer_offload=plan,
-        csa2_indexer_groups={2: []},
-        csa2_indexer_decode_planned=False,
-        mapping=Mapping(world_size=2, tp_size=2, rank=1, enable_attention_dp=True),
-    )
-    idx.sparse_attn_indexer(
-        meta,
-        torch.zeros((1, 16), dtype=torch.bfloat16, device=dev),
-        torch.zeros((1, 32, 64), dtype=torch.int8, device=dev),
-        None,
-        None,
-        torch.zeros((1, 32), dtype=torch.float32, device=dev),
-        torch.zeros((1, 32), dtype=torch.int32, device=dev),
-    )
-    assert called["offload"] is True
+    for case, num_ctx, count, vis_len, expected_sel in (
+        ("dummy_ctx", 1, 1, 0, -1),
+        ("dummy_gen", 0, 1, 0, -1),
+        ("short_ctx", 1, 8, 4, 0),
+    ):
+        called = {"offload": False, "groups": None}
+        idx = CSA2Indexer.__new__(CSA2Indexer)
+        idx.layer_idx, idx.index_topk = 2, 512
+        idx.top_k = SimpleNamespace(needs_gvr_prior=False)
+        idx.options = SimpleNamespace(skip_indexer_for_short_seqs=True)
+        idx.layout = SimpleNamespace(
+            layer=lambda _: SimpleNamespace(
+                mode=CSA2Mode.FULL,
+                kv_source=2,
+                candidate_source=None,
+                consumes_candidates=False,
+                compress_ratio=2,
+            ),
+            compress_ratios={2: 2},
+        )
+        idx._join_index_ready = lambda: None
+        idx._native_decode = lambda _m, _c: (0 if num_ctx == 0 else _c, num_ctx == 0)
+
+        def _rec_offload(_m, _kv, groups, *_a, _c=called, **_kw):
+            _c["offload"] = True
+            _c["groups"] = groups
+
+        idx._run_groups_with_peer_offload = _rec_offload
+
+        def _fail_prepare_indexer(*_a, **_kw):
+            raise AssertionError(f"prepare_indexer must not run on {case} short/dummy receiver")
+
+        meta = SimpleNamespace(
+            is_cuda_graph=False,
+            csa2_indices={},
+            csa2_visible_lengths={2: torch.full((count,), vis_len, dtype=torch.int32, device=dev)},
+            csa2_global_max_positions={2: 131072},
+            csa2_request_start_positions=[0],
+            csa2_request_query_ranges=[(0, count)],
+            csa2_num_context_requests=num_ctx,
+            csa2_indexer_offload=plan,
+            csa2_indexer_groups={2: []},
+            csa2_indexer_decode_planned=False,
+            mapping=Mapping(world_size=2, tp_size=2, rank=1, enable_attention_dp=True),
+            prepare_indexer=_fail_prepare_indexer,
+            global_slot_tile=lambda _l, _s, _c, pos: pos.clone(),
+        )
+        out = idx.sparse_attn_indexer(
+            meta,
+            torch.zeros((count, 16), dtype=torch.bfloat16, device=dev),
+            torch.zeros((count, 32, 64), dtype=torch.int8, device=dev),
+            None,
+            None,
+            torch.zeros((count, 32), dtype=torch.float32, device=dev),
+            torch.zeros((count, 32), dtype=torch.int32, device=dev),
+        )
+        assert called["offload"] is True and called["groups"] == (), case
+        if vis_len == 0:
+            assert torch.all(out == expected_sel), case
+        else:
+            ref = torch.arange(vis_len, dtype=torch.int32, device=dev).expand(count, -1)
+            assert torch.equal(out[:, :vis_len], ref) and torch.all(out[:, vis_len:] == -1), case
 
 
 def _pair(dev: torch.device, slot: int, name: str, ms: int):
