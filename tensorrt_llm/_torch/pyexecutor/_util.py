@@ -18,6 +18,7 @@ import os
 from contextlib import ExitStack
 from typing import Dict, List, Optional, Sequence, Union
 
+import psutil
 import torch
 
 import tensorrt_llm
@@ -97,6 +98,17 @@ from .scheduler.gen_preemption import (headroom_for_args,
 from .seq_slot_manager import SeqSlotManager
 
 GB = 1 << 30
+
+
+def _get_free_gpu_memory_for_kv_sizing() -> tuple[int, int]:
+    """Include reclaimable page cache in integrated-GPU KV sizing."""
+    free, total = torch.cuda.mem_get_info()
+    if is_device_integrated():
+        available = psutil.virtual_memory().available
+        free = max(free, min(available, total))
+    return free, total
+
+
 _DEFAULT_INDEX_MAPPER_RESERVED_SLOTS = 1
 _CONFIDENCE_INDEX_MAPPER_RESERVED_SLOTS = 2
 
@@ -1777,10 +1789,10 @@ class KvCacheCreator:
         max_memory = self._kv_cache_config.free_gpu_memory_fraction * free_mem
         kv_size_per_token = self._get_kv_size_per_token()
         if kv_size_per_token.intercept > 0 and is_device_integrated():
-            # Unified-memory free-memory counters can include mmap-backed weights.
-            # Relax only the provisional dry-run cap; final affine sizing remains
-            # unchanged.
-            kv_size_per_token = CacheCost(slope=kv_size_per_token.slope)
+            # CUDA's free-memory count excludes reclaimable page cache on integrated GPUs.
+            # Relax the dry-run cap. Final sizing still charges the fixed state cost.
+            kv_size_per_token = dataclasses.replace(kv_size_per_token,
+                                                    intercept=0)
         max_num_tokens_in_memory = (
             kv_size_per_token.tokens_for_budget(max_memory) //
             self._tokens_per_block * self._tokens_per_block)
@@ -1928,7 +1940,7 @@ class KvCacheCreator:
 
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        end, total_gpu_memory = torch.cuda.mem_get_info()
+        end, total_gpu_memory = _get_free_gpu_memory_for_kv_sizing()
         total_used_bytes = total_gpu_memory - end
         model_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         logger.info(
@@ -1977,7 +1989,7 @@ class KvCacheCreator:
 
                 # Clear the caching allocator before measuring the current memory usage
                 torch.cuda.empty_cache()
-                end, total_gpu_memory = torch.cuda.mem_get_info()
+                end, total_gpu_memory = _get_free_gpu_memory_for_kv_sizing()
                 torch_used_bytes = torch.cuda.memory_stats(
                 )["allocated_bytes.all.current"]
             finally:

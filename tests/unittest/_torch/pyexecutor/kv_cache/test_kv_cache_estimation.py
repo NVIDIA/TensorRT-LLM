@@ -23,11 +23,13 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFea
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor._util import (
     CacheCost,
     KvCacheCreator,
     _create_kv_cache_manager,
     _derive_v2_layer_type_attention_windows,
+    _get_free_gpu_memory_for_kv_sizing,
     _get_num_pool_groups_for_estimation,
     _get_num_storage_pool_groups,
     get_mla_context_workspace_kv_len_cap,
@@ -440,6 +442,32 @@ def _make_creator(
     return c
 
 
+@pytest.mark.parametrize(
+    ("is_integrated", "available", "expected_free"),
+    [
+        (True, 110, 110),
+        (True, 125, 120),
+        (True, 40, 60),
+        (False, 110, 60),
+    ],
+)
+def test_free_memory_for_kv_sizing(
+    monkeypatch: pytest.MonkeyPatch,
+    is_integrated: bool,
+    available: int,
+    expected_free: int,
+) -> None:
+    """Count reclaimable page cache only on integrated GPUs and cap at total."""
+    gb = 1 << 30
+    monkeypatch.setattr(_util.torch.cuda, "mem_get_info", lambda: (60 * gb, 120 * gb))
+    monkeypatch.setattr(_util, "is_device_integrated", lambda: is_integrated)
+    monkeypatch.setattr(
+        _util.psutil, "virtual_memory", lambda: SimpleNamespace(available=available * gb)
+    )
+
+    assert _get_free_gpu_memory_for_kv_sizing() == (expected_free * gb, 120 * gb)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -549,9 +577,9 @@ def test_regression_without_fix_would_overcount():
     assert result != wrong
 
 
-def test_integrated_gpu_estimation_ignores_affine_intercept():
-    """Unified-memory estimation must not clamp to zero just because the
-    recurrent-state fixed cost exceeds the mem_get_info-derived budget."""
+@pytest.mark.parametrize(("is_integrated", "expected_tokens"), [(True, 64), (False, 0)])
+def test_v1_estimation_with_fixed_state_cost(is_integrated: bool, expected_tokens: int) -> None:
+    """Only integrated GPUs relax the fixed state cost in the dry-run cap."""
     tpb = 16
     c = _make_creator(
         tpb,
@@ -571,10 +599,10 @@ def test_integrated_gpu_estimation_ignores_affine_intercept():
         ),
         patch(
             "tensorrt_llm._torch.pyexecutor._util.is_device_integrated",
-            return_value=True,
+            return_value=is_integrated,
         ),
     ):
-        assert c._get_token_num_for_estimation() == 64
+        assert c._get_token_num_for_estimation() == expected_tokens
 
 
 @pytest.mark.parametrize(
