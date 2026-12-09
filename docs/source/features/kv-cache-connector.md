@@ -383,7 +383,10 @@ kv_cache_config:
 ```
 
 - **Decode.** Disaggregated generation admission reserves pages through each request's output
-  limit, including speculative padding. Incoming transfers may overlap decoding, but cannot
+  limit, including speculative padding, and never less than its first decode step needs. A
+  beam-one request limited to one new token is the exception where the server closes it out on
+  the transferred first token (a cache transceiver and no connector that moves KV): it reserves
+  only its prompt and speculative padding. Incoming transfers may overlap decoding, but cannot
   consume the pages reserved for admitted requests to finish.
 - **Context admission.** Context-only requests reserve their remaining prompt; full requests
   also reserve decode growth, with or without a connector. Before allocating the first chunk,
@@ -850,9 +853,10 @@ block boundary the pool serves from.
   serves the trimmed block along with the rest of the prefix, at the cost of that block's transfer.
 
 `off` is the default because it keeps the whole local hit without an extra transfer, and under
-strict acceptance, the default, it can change only draft acceptance, never the output. Choose
-`align` when a deployment uses relaxed acceptance or seeded sampling and needs output that does not
-depend on which server's KV it reused.
+strict acceptance, the default, it can change only draft acceptance, never greedy output. Seeded
+sampling can still produce different text, since a different acceptance pattern draws a different
+random sequence. Choose `align` when a deployment uses relaxed acceptance or seeded sampling and
+needs output that does not depend on which server's KV it reused.
 
 It is an engine setting read from the `mooncake_store` block on every rank rather than part of the
 rendered client config, so a deployment that inherits `MOONCAKE_CONFIG_PATH` without the block gets
@@ -996,7 +1000,7 @@ disable_overlap_scheduler: true
 | Path | How a load thread fills the pages |
 |---|---|
 | Zero copy (default) | The NIC writes into the registered KV pools, from the load thread. |
-| `stage_through_host` | Each load thread has its own CUDA stream and `staging_buffer_bytes / async_load_workers` of pinned slots, and scatters each batch on that stream. No separate synchronous load buffer is pinned. |
+| `stage_through_host` | Each load thread has its own CUDA stream and `staging_buffer_bytes / async_load_workers` of pinned slots, and scatters each batch on that stream. That share is a target: each thread pins at least one page, so with a share below one page the load threads together pin more than `staging_buffer_bytes`. No separate synchronous load buffer is pinned. |
 
 A load thread first waits for the KV cache manager's allocation fence for the request's pages,
 so the executor never blocks on it. A page that is gone by load time restarts only that request,
