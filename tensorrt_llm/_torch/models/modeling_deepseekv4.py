@@ -633,35 +633,30 @@ def _has_raw_deepseek_v4_keys(weights: Dict) -> bool:
 
 
 def _call_child_load_weights(
-    module: nn.Module,
-    weight_groups: List[Dict],
-    *,
-    allow_partial_loading: bool = False,
+    module: nn.Module, weight_groups: List[Dict], *, allow_partial_loading: bool = False
 ) -> None:
     """Forward ``allow_partial_loading`` to child loaders that support it."""
-    if not allow_partial_loading:
-        module.load_weights(weights=weight_groups)
-        return
-    if "allow_partial_loading" not in inspect.getfullargspec(module.load_weights).args:
-        module.load_weights(weights=weight_groups)
-        return
-    quant_method = getattr(module, "quant_method", None)
-    if quant_method is None and hasattr(module, "backend"):
-        quant_method = getattr(module.backend, "quant_method", None)
-    if quant_method is not None:
-        from ..moe.fused_moe.quantization import (
-            MXFP4WeightFusedMoEMethod,
-            W4A8MXFP4MXFP8MegaMoEDeepGemmMethod,
+    if (
+        allow_partial_loading
+        and "allow_partial_loading" in inspect.getfullargspec(module.load_weights).args
+    ):
+        quant_method = getattr(module, "quant_method", None) or getattr(
+            getattr(module, "backend", None), "quant_method", None
         )
+        if quant_method is not None:
+            from ..moe.fused_moe.quantization import (
+                MXFP4WeightFusedMoEMethod,
+                W4A8MXFP4MXFP8MegaMoEDeepGemmMethod,
+            )
 
-        if isinstance(
-            quant_method, (MXFP4WeightFusedMoEMethod, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod)
-        ):
-            # MXFP4 MoE quant methods do not implement partial expert subsets;
-            # keep whole-layer MoE loads working under outer partial reloads.
-            module.load_weights(weights=weight_groups)
-            return
-    module.load_weights(weights=weight_groups, allow_partial_loading=True)
+            if isinstance(
+                quant_method, (MXFP4WeightFusedMoEMethod, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod)
+            ):
+                module.load_weights(weights=weight_groups)
+                return
+        module.load_weights(weights=weight_groups, allow_partial_loading=True)
+        return
+    module.load_weights(weights=weight_groups)
 
 
 class DeepseekV4WeightLoader:
@@ -688,11 +683,9 @@ class DeepseekV4WeightLoader:
         from tensorrt_llm._torch import pinned_weight_staging
 
         with pinned_weight_staging.staging_scope():
-            if allow_partial_loading:
-                return self._load_weights_impl(
-                    weights, skip_modules=skip_modules, allow_partial_loading=True
-                )
-            return self._load_weights_impl(weights, skip_modules=skip_modules)
+            return self._load_weights_impl(
+                weights, skip_modules=skip_modules, allow_partial_loading=allow_partial_loading
+            )
 
     def _load_weights_impl(
         self,
@@ -1276,8 +1269,8 @@ class DeepseekV4WeightLoader:
                                 f"DeepSeek-V4 partial load for {name!r} requires all fused "
                                 f"source parts {params_map[names[-1]]}"
                             )
-                    _call_child_load_weights(
-                        module, module_weights, allow_partial_loading=allow_partial_loading
+                    module.load_weights(
+                        weights=module_weights, allow_partial_loading=allow_partial_loading
                     )
                     if mark_consumed:
                         for src_name in params_map[names[-1]]:
@@ -4094,10 +4087,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
 
     def load_weights(self, weights: Dict, allow_partial_loading: bool = False):
         weight_loader = self.weight_loader_cls(self)
-        if allow_partial_loading:
-            weight_loader.load_weights(weights, allow_partial_loading=True)
-        else:
-            weight_loader.load_weights(weights)
+        weight_loader.load_weights(weights, allow_partial_loading=allow_partial_loading)
 
     def _post_load_decoder_layers(self) -> nn.ModuleList:
         return self.model.layers[: self.config.num_hidden_layers]

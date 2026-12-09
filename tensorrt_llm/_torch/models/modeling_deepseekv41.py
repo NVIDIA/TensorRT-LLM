@@ -3668,12 +3668,9 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Engram):
                     module._gate_norm_product = None
-        if allow_partial_loading:
-            result = super().load_weights(
-                weights, skip_modules=skip_modules, allow_partial_loading=True
-            )
-        else:
-            result = super().load_weights(weights, skip_modules=skip_modules)
+        result = super().load_weights(
+            weights, skip_modules=skip_modules, allow_partial_loading=allow_partial_loading
+        )
         self.assert_load_complete(allow_partial_loading=allow_partial_loading)
         return result
 

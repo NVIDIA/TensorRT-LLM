@@ -164,48 +164,49 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     def load_weights(
         self, weights, weight_mapper=None, allow_partial_loading: bool = False
     ) -> None:
-        if self.vision is not None:
-            has_vision_weights = any(
+        if self.vision is not None and (
+            not allow_partial_loading
+            or any(
                 key.startswith(("vision.", "aligner."))
                 or key in ("image_start", "image_end", "image_newline")
                 for key in weights
             )
-            if has_vision_weights or not allow_partial_loading:
-                device = self.text_embedding_layer.weight.device
-                if device.type == "meta":
-                    device = torch.device("cuda", torch.cuda.current_device())
+        ):
+            device = self.text_embedding_layer.weight.device
+            if device.type == "meta":
+                device = torch.device("cuda", torch.cuda.current_device())
 
-                def load_image_weight(
-                    key: str, shape: tuple[int, ...], dtype: torch.dtype
-                ) -> torch.Tensor:
-                    if key not in weights:
-                        raise ValueError(f"Missing DeepSeek-V4.1 image weight: {key}")
-                    value = weights[key]
-                    if not isinstance(value, torch.Tensor):
-                        value = value[:]
-                    if value.shape != shape:
-                        raise ValueError(f"DeepSeek-V4.1 image weight shape mismatch: {key}")
-                    return value.to(device=device, dtype=dtype)
+            def load_image_weight(
+                key: str, shape: tuple[int, ...], dtype: torch.dtype
+            ) -> torch.Tensor:
+                if key not in weights:
+                    raise ValueError(f"Missing DeepSeek-V4.1 image weight: {key}")
+                value = weights[key]
+                if not isinstance(value, torch.Tensor):
+                    value = value[:]
+                if value.shape != shape:
+                    raise ValueError(f"DeepSeek-V4.1 image weight shape mismatch: {key}")
+                return value.to(device=device, dtype=dtype)
 
-                for prefix, module in (("vision", self.vision), ("aligner", self.aligner)):
-                    state = {}
-                    for name, target in module.state_dict().items():
-                        full_key = f"{prefix}.{name}"
-                        if allow_partial_loading and full_key not in weights:
-                            continue
-                        state[name] = load_image_weight(full_key, target.shape, target.dtype)
-                    if state:
-                        module.load_state_dict(state, strict=not allow_partial_loading, assign=True)
-                for name in ("image_start", "image_end", "image_newline"):
-                    if allow_partial_loading and name not in weights:
-                        continue
-                    value = load_image_weight(name, (self.embedding_dim,), self.embedding_dtype)
-                    setattr(self, name, nn.Parameter(value))
+            for prefix, module in (("vision", self.vision), ("aligner", self.aligner)):
+                state = {
+                    name: load_image_weight(f"{prefix}.{name}", target.shape, target.dtype)
+                    for name, target in module.state_dict().items()
+                    if not allow_partial_loading or f"{prefix}.{name}" in weights
+                }
+                if state:
+                    module.load_state_dict(
+                        state,
+                        strict=not allow_partial_loading,
+                        assign=not allow_partial_loading,
+                    )
+            for name in ("image_start", "image_end", "image_newline"):
+                if allow_partial_loading and name not in weights:
+                    continue
+                value = load_image_weight(name, (self.embedding_dim,), self.embedding_dtype)
+                setattr(self, name, nn.Parameter(value))
         # Preserve lazy checkpoint metadata and consumable-weight ownership.
-        if allow_partial_loading:
-            self.llm.load_weights(weights, allow_partial_loading=True)
-        else:
-            self.llm.load_weights(weights)
+        self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)
 
     def _encode_images(self, pixel_values, image_grid_hw, llm_grid_hw):
         height, width = image_grid_hw
