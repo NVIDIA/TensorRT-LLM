@@ -764,7 +764,8 @@ def _recover_plan(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> bool
     existing = _find_followup(gh, plan)
     if existing:
         existing = gh.get(f"repos/{gh.consumer_repo}/pulls/{existing['number']}")
-        _verify_followup(gh, plan, existing)
+        with _disarm_on_rejection(gh, existing if args.publish else None):
+            _verify_followup(gh, plan, existing)
         if existing.get("merged"):
             plan.completed_pr = existing
             return True
@@ -800,9 +801,10 @@ def _recover_plan(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> bool
             _verify_upstream_snapshot(gh, plan.record)
             if not re.search(r"^Signed-off-by: .+ <.+>$", message, re.MULTILINE):
                 raise ValueError("Local promotion commit has no DCO sign-off.")
-    _check_source_repo(gh, plan.canonical_repo)
-    _check_fork(gh, plan.fork, gh.consumer_repo)
-    _check_current(gh, plan)
+    with _disarm_on_rejection(gh, existing if args.publish else None):
+        _check_source_repo(gh, plan.canonical_repo)
+        _check_fork(gh, plan.fork, gh.consumer_repo)
+        _check_current(gh, plan)
     return True
 
 
@@ -946,25 +948,40 @@ def _verify_followup(gh: GitHub, plan: Promotion, pr: dict) -> str:
     message = _verified_lock_change(gh, plan, gh.consumer_repo, landed, landed=True)
     # GitHub chooses the squash message for a merge queue. Bind the signed-off
     # PR head to the landed commit using the queue's own completion event.
-    result = gh.api(
-        "graphql",
-        method="POST",
-        payload={
-            "query": (
-                "query($id:ID!){node(id:$id){... on PullRequest{headRefOid mergeCommit{oid} "
-                "timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{"
-                "... on RemovedFromMergeQueueEvent{reason beforeCommit{oid}}}}}}}"
-            ),
-            "variables": {"id": pr["node_id"]},
-        },
-    )
-    node = result["data"]["node"]
+    query = {
+        "query": (
+            "query($id:ID!){node(id:$id){... on PullRequest{headRefOid mergeCommit{oid} "
+            "timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{"
+            "... on RemovedFromMergeQueueEvent{reason beforeCommit{oid}}}}}}}"
+        ),
+        "variables": {"id": pr["node_id"]},
+    }
+    try:
+        result = gh.api("graphql", method="POST", payload=query)
+        node = result["data"]["node"]
+        head_oid, merge_oid = node["headRefOid"], node["mergeCommit"]["oid"]
+        events = node["timelineItems"]["nodes"]
+        if result.get("errors") or not isinstance(events, list):
+            raise ValueError("Incomplete GraphQL timeline response")
+        removal = events[0] if events else None
+        queued_merge = removal is not None and removal["reason"] == "merged"
+        queue_oid = removal["beforeCommit"]["oid"] if queued_merge else None
+    except (
+        RuntimeError,
+        OSError,
+        subprocess.TimeoutExpired,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as error:
+        raise RuntimeError(
+            f"Cannot read queue history for {pr['html_url']}. Retry completion verification: {error}"
+        ) from error
     head = _sha(pr["head"]["sha"])
-    if node["headRefOid"] != head or node["mergeCommit"] != {"oid": landed}:
+    if head_oid != head or merge_oid != landed:
         raise ValueError("Follow-up head or landed commit changed during verification.")
-    events = node["timelineItems"]["nodes"]
-    if events and events[0]["reason"] == "merged":
-        if events[0]["beforeCommit"] != {"oid": landed}:
+    if queued_merge:
+        if queue_oid != landed:
             raise ValueError("Landed SHA has no matching completed queue merge.")
         return _verify_remote_commit(gh, plan, gh.consumer_repo, head)
     if re.search(r"(?:BEGIN|END) (?:VENDOR|PRIMTS) PROMOTION", message):
@@ -1174,8 +1191,7 @@ def _report_merged(pr: dict) -> None:
     )
 
 
-def _checked_merge_status(gh: GitHub, pr: dict) -> dict:
-    """Return the verified head's status or disarm an open follow-up whose head moved."""
+def _merge_status(gh: GitHub, pr: dict) -> dict:
     status_query = {
         "query": (
             "query($id:ID!){node(id:$id){... on PullRequest{headRefOid mergeStateStatus "
@@ -1183,25 +1199,83 @@ def _checked_merge_status(gh: GitHub, pr: dict) -> dict:
         ),
         "variables": {"id": pr["node_id"]},
     }
-    node = gh.api("graphql", method="POST", payload=status_query)["data"]["node"]
-    if node["headRefOid"] == pr["head"]["sha"]:
-        return node
-    if not node["closed"] and node["isInMergeQueue"]:
-        gh.api(
-            "graphql",
-            method="POST",
-            payload={
-                "query": "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
-                "variables": {"id": pr["node_id"]},
-            },
-        )
-        node = gh.api("graphql", method="POST", payload=status_query)["data"]["node"]
-    if not node["closed"] and node["autoMergeRequest"]:
-        _disable_auto_merge(gh, pr)
-    raise ValueError("Follow-up PR head changed; revalidate before enabling auto-merge.")
+    response = gh.api("graphql", method="POST", payload=status_query)
+    node = response["data"]["node"]
+    if response.get("errors") or not isinstance(node, dict):
+        raise RuntimeError("GitHub returned incomplete follow-up merge status.")
+    return node
+
+
+def _disarm_followup(gh: GitHub, pr: dict) -> None:
+    """Reconcile both admission states, including a pending request entering the queue."""
+    node = _merge_status(gh, pr)
+    last_error = None
+    for _ in range(3):
+        if (
+            node["merged"]
+            or node["closed"]
+            or not (node["isInMergeQueue"] or node["autoMergeRequest"])
+        ):
+            break
+        try:
+            if node["isInMergeQueue"]:
+                gh.api(
+                    "graphql",
+                    method="POST",
+                    payload={
+                        "query": "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
+                        "variables": {"id": pr["node_id"]},
+                    },
+                )
+            else:
+                _disable_auto_merge(gh, pr)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            # GitHub may have applied the mutation or advanced the request before replying.
+            last_error = error
+        node = _merge_status(gh, pr)
+    if node["merged"]:
+        raise RuntimeError("Follow-up already merged; verify the landed promotion.")
+    if node["isInMergeQueue"] or node["autoMergeRequest"]:
+        detail = f": {last_error}" if last_error else ""
+        raise RuntimeError(f"GitHub still reports an active merge request{detail}")
+
+
+@contextlib.contextmanager
+def _disarm_on_rejection(gh: GitHub, pr: dict | None) -> Iterator[None]:
+    """Preserve the verification failure and surface any unconfirmed cancellation."""
+    try:
+        yield
+    except (ValueError, KeyError, TypeError) as rejection:
+        if pr is not None and pr["state"] == "open":
+            try:
+                _disarm_followup(gh, pr)
+            except (
+                RuntimeError,
+                OSError,
+                subprocess.TimeoutExpired,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as error:
+                raise RuntimeError(
+                    f"{rejection}. Cannot confirm cancellation for {pr['html_url']}: {error}"
+                ) from error
+        raise
+
+
+def _checked_merge_status(gh: GitHub, pr: dict) -> dict:
+    node = _merge_status(gh, pr)
+    if node["headRefOid"] != pr["head"]["sha"]:
+        raise ValueError("Follow-up PR head changed; revalidate before enabling auto-merge.")
+    return node
 
 
 def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None:
+    with _disarm_on_rejection(gh, pr):
+        _request_auto_merge(gh, plan, pr, message)
+
+
+def _request_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None:
     queued_base = _check_auto_merge(gh)
     _check_current(gh, plan)
     number, head = pr["number"], pr["head"]["sha"]
@@ -1242,8 +1316,7 @@ def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None
         ):
             print(f"Existing squash auto-merge message verified: {pr['html_url']}")
             return
-        _disable_auto_merge(gh, pr)
-        raise ValueError("Existing auto-merge message differs; disabled. Inspect before retrying.")
+        raise ValueError("Existing auto-merge message differs. Inspect before retrying.")
     # Query only necessary fields: gh pr merge's broader PR query can require
     # read:org even when the token already has permission to merge this PR.
     operation = (
@@ -1282,8 +1355,7 @@ def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None
             or saved.get("commit_title") != title
             or saved.get("commit_message", "").strip() != body.strip()
         ):
-            _disable_auto_merge(gh, pr)
-            raise ValueError("Auto-merge message/head verification failed; auto-merge disabled.")
+            raise ValueError("Auto-merge message/head verification failed.")
         print(f"Squash auto-merge enabled and message verified: {updated['html_url']}")
 
 
@@ -1360,18 +1432,14 @@ def _ensure_ci_skip(gh: GitHub, plan: Promotion, pr: dict) -> dict:
     return current
 
 
-def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
-    if plan.completed_pr is not None:
-        _report_merged(plan.completed_pr)
-        return plan.completed_pr
-    existing = _find_followup(gh, plan)
+def _prepare_followup(
+    args: argparse.Namespace, gh: GitHub, plan: Promotion, existing: dict | None
+) -> tuple[dict, str]:
     remote = gh.optional(f"repos/{plan.fork}/git/ref/heads/{plan.branch}")
     if existing:
-        existing = gh.get(f"repos/{gh.consumer_repo}/pulls/{existing['number']}")
         message = _verify_followup(gh, plan, existing)
         if existing.get("merged"):
-            _report_merged(existing)
-            return existing
+            return existing, message
         sha = existing["head"]["sha"]
         if remote is None or remote["object"]["sha"] != sha:
             raise ValueError("Follow-up branch is missing or changed; inspect before resuming.")
@@ -1421,8 +1489,24 @@ def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
                 "head_repo": plan.fork.split("/")[1],
             },
         )
+    return existing, message
+
+
+def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
+    if plan.completed_pr is not None:
+        _report_merged(plan.completed_pr)
+        return plan.completed_pr
+    existing = _find_followup(gh, plan)
+    if existing:
+        existing = gh.get(f"repos/{gh.consumer_repo}/pulls/{existing['number']}")
+    with _disarm_on_rejection(gh, existing):
+        existing, message = _prepare_followup(args, gh, plan, existing)
+    if existing.get("merged"):
+        _report_merged(existing)
+        return existing
     print(f"Lock-only promotion PR: {existing['html_url']}")
-    existing = _ensure_ci_skip(gh, plan, existing)
+    with _disarm_on_rejection(gh, existing):
+        existing = _ensure_ci_skip(gh, plan, existing)
     if existing.get("merged"):
         return existing
     if args.auto_merge:
@@ -1435,12 +1519,14 @@ def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
                 _verify_followup(gh, plan, current)
                 _report_merged(current)
                 break
-            if current["state"] == "closed" or current["head"]["sha"] != existing["head"]["sha"]:
-                if args.auto_merge and current.get("auto_merge"):
-                    _disable_auto_merge(gh, current)
-                raise ValueError(
-                    "Follow-up PR closed or changed while waiting; inspect before proceeding."
-                )
+            with _disarm_on_rejection(gh, current):
+                if (
+                    current["state"] == "closed"
+                    or current["head"]["sha"] != existing["head"]["sha"]
+                ):
+                    raise ValueError(
+                        "Follow-up PR closed or changed while waiting; inspect before proceeding."
+                    )
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     "Promotion PR is still pending; rerun promote to verify after merge."

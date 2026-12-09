@@ -540,7 +540,9 @@ def test_resume_after_upstream_head_moves_retains_snapshot(world: World) -> None
 
 
 @pytest.mark.parametrize("merge_path", ["direct", "queue-ready", "queue-waiting"])
-def test_bot_attribution_survives_retry_and_squash_merge(world: World, merge_path: str) -> None:
+def test_bot_attribution_survives_retry_and_squash_merge(
+    world: World, merge_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     queued = merge_path != "direct"
     if queued:
         world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
@@ -610,6 +612,20 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World, merge_pat
         with pytest.raises(ValueError, match="no matching completed queue merge"):
             m._make_plan(args, world)
         world.queue_removals[0]["beforeCommit"]["oid"] = world.main
+    if merge_path == "direct":
+        api = world.api
+
+        def unavailable(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            if endpoint == "graphql" and payload and "timelineItems" in payload["query"]:
+                raise RuntimeError("HTTP 503")
+            return api(endpoint, method=method, payload=payload)
+
+        with monkeypatch.context() as offline:
+            offline.setattr(world, "api", unavailable)
+            with pytest.raises(RuntimeError, match="Cannot read queue history.*Retry.*HTTP 503"):
+                m._make_plan(args, world)
     completed = m._make_plan(args, world)
     assert completed.completed_pr["merged"]
     assert completed.record == original.record
@@ -842,6 +858,77 @@ def test_changed_followup_head_cancels_queue_request(
     with pytest.raises(ValueError, match="head changed"):
         m._arm_auto_merge(world, plan, pr, "")
     assert live["auto_merge"] is None and not world.in_queue
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["pending-enters-queue", "already-queued"])
+def test_poll_disarms_rejected_open_followup(
+    world: World, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    world.state = "CLEAN" if queued else "BLOCKED"
+    with contextlib.closing(b.Store(":memory:")) as store:
+        monitor = b.Monitor(_bot_args(world, publish=True), world, store)
+        monitor.poll()
+        followup = world.prs[99]
+        assert world.in_queue if queued else followup["auto_merge"]
+        checkpoint = len(world.calls)
+        monitor.poll()
+        assert not world.writes_since(checkpoint)
+        # A new commit adds an unrelated file on top of the verified follow-up.
+        worktree = world.root / f"promotion-17-{world.reviewed[:12]}"
+        _write(worktree, "unexpected.py", "value = 1\n")
+        followup["head"]["sha"] = _commit(worktree, "unrelated change")
+        monitor.args.publish = False
+        monitor.poll()
+        assert "change only the vendor lock" in store.get("problem:17")
+        assert not world.writes_since(checkpoint)
+        assert world.in_queue if queued else followup["auto_merge"]
+
+        api = world.api
+
+        def moved_to_queue(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            if (
+                endpoint == "graphql"
+                and payload
+                and "disablePullRequestAutoMerge" in payload["query"]
+            ):
+                world.in_queue = True
+                followup["auto_merge"] = None
+                raise RuntimeError("Request already entered the queue")
+            return api(endpoint, method=method, payload=payload)
+
+        monitor.args.publish = True
+        if queued:
+            attempts = 0
+
+            def deny_dequeue(
+                endpoint: str, *, method: str = "GET", payload: dict | None = None
+            ) -> dict | list:
+                nonlocal attempts
+                if endpoint == "graphql" and payload and "dequeuePullRequest" in payload["query"]:
+                    attempts += 1
+                    raise RuntimeError("Permission denied")
+                return api(endpoint, method=method, payload=payload)
+
+            with monkeypatch.context() as denied:
+                denied.setattr(world, "api", deny_dequeue)
+                monitor.poll()
+            problem = store.get("problem:17")
+            assert (
+                "change only the vendor lock" in problem
+                and "Cannot confirm cancellation" in problem
+            )
+            assert "Permission denied" in problem and world.in_queue and attempts == 3
+        monkeypatch.setattr(world, "api", moved_to_queue)
+        monitor.poll()
+        assert "change only the vendor lock" in store.get("problem:17")
+        assert followup["auto_merge"] is None and not world.in_queue
+        writes = world.writes_since(checkpoint)
+        assert len(writes) == 1 and "dequeuePullRequest" in writes[0][2]["query"]
 
 
 @pytest.mark.parametrize("field,value", [("merged", False), ("base", {"ref": "release"})])
@@ -1752,6 +1839,27 @@ def test_wait_timeout_preserves_enabled_auto_merge(
     assert world.prs[99]["auto_merge"]
 
 
+def test_wait_dequeues_changed_head(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    world.state = "CLEAN"
+    args = world.args(publish=True, auto_merge=True, wait=True)
+
+    get = world.get
+
+    def changed_on_wait(endpoint: str) -> dict:
+        if world.in_queue and endpoint == f"repos/{_CONSUMER}/pulls/99":
+            assert world.prs[99]["auto_merge"] is None
+            world.prs[99]["head"]["sha"] = "b" * 40
+        return get(endpoint)
+
+    monkeypatch.setattr(world, "get", changed_on_wait)
+    with pytest.raises(ValueError, match="changed while waiting"):
+        m._publish(args, world, m._make_plan(args, world))
+    assert not world.in_queue
+
+
 def test_source_fetch_uses_reviewed_sha_when_no_local_checkout(world: World) -> None:
     args = world.args(publish=True, source_repo=None)
     m._publish(args, world, m._make_plan(args, world))
@@ -2292,7 +2400,7 @@ def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper:
     world.git_calls.clear()
     with pytest.raises(ValueError):
         m._recover_plan(args, world, m._plan_identity(args, world))
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] in ("push", "commit", "worktree") for call in world.git_calls)
 
 
