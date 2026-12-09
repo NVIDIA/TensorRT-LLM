@@ -20,6 +20,7 @@ their own or in the rows it reads in the workspace (`moe_alltoall_combine_rows`)
 
 import pickle
 import sys
+from types import SimpleNamespace
 from typing import Iterator
 
 import cloudpickle
@@ -32,6 +33,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.moe_alltoall import (
     INVALID_SLOT,
     MoeAlltoallDispatch,
     alltoall_rounds,
+    moe_alltoall_gathered_statistic,
 )
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -72,6 +74,19 @@ def test_the_rounds_cover_every_row_once():
     rounds = alltoall_rounds(counts, 512)
     assert [sum(r[i] for r in rounds) for i in range(len(counts))] == counts
     assert all(max(r) <= 512 for r in rounds)
+
+
+@pytest.mark.cpu_only
+def test_the_gathered_histogram_is_copied_out_of_the_workspace():
+    """A peer's next dispatch overwrites the workspace's one histogram, and the balancer
+    reads what it was handed later, so it is handed a copy."""
+    in_workspace = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    workspace = SimpleNamespace(get_eplb_gathered_statistics=lambda: in_workspace)
+    statistic = moe_alltoall_gathered_statistic(workspace)
+    in_workspace.zero_()
+    assert statistic.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    empty = SimpleNamespace(get_eplb_gathered_statistics=lambda: None)
+    assert moe_alltoall_gathered_statistic(empty) is None
 
 
 # --- the cells (4 GPUs) -------------------------------------------------------------------

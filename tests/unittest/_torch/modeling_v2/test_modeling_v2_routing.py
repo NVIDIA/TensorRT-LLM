@@ -28,6 +28,7 @@ The things worth proving:
 
 from __future__ import annotations
 
+import platform
 import re
 from dataclasses import replace
 from types import SimpleNamespace
@@ -136,11 +137,12 @@ def _on_sm10x(request, monkeypatch):
     return request.param
 
 
-def _set_mnnvl(monkeypatch, available: bool) -> None:
+def _set_mnnvl(monkeypatch, available: bool, machine: str = "aarch64") -> None:
     """Whether the nodes share multi-node NVLink, as `MNNVLAllReduce.is_mnnvl` and
-    `MnnvlMemory.supports_mnnvl` report."""
+    `MnnvlMemory.supports_mnnvl` report, on hosts of the `machine` architecture."""
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: available))
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: available))
+    monkeypatch.setattr(platform, "machine", lambda: machine)
 
 
 def _gpt_oss_config(**overrides):
@@ -2353,6 +2355,25 @@ def test_r1_wide_ep_without_multi_node_nvlink_keeps_the_builtin_model(
     """Wide expert parallelism, and EPLB from dep16 on, were measured only over the routed
     experts' alltoall, which needs multi-node NVLink."""
     _set_mnnvl(monkeypatch, False)
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, eplb_mode",
+    [
+        pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
+        pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+    ],
+)
+def test_r1_wide_ep_on_x86_hosts_keeps_the_builtin_model(monkeypatch, mapping_kwargs, eplb_mode):
+    """NVLink up on an x86 host reaches the GPUs of that host only: `MnnvlMemory` shares by
+    file descriptor there, so the routed experts' alltoall cannot span hosts."""
+    _set_mnnvl(monkeypatch, True, machine="x86_64")
     config = _model_config(_r1_config(), **mapping_kwargs)
     if eplb_mode is not None:
         config = _balanced(config, eplb_mode)

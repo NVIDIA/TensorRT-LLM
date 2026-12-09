@@ -347,8 +347,12 @@ def moe_alltoall_combine_rows(workspace, max_tokens: int, hidden_size: int) -> t
 
 def moe_alltoall_gathered_statistic(workspace) -> Optional[torch.Tensor]:
     """Every rank's histogram, `[ep_size, eplb_num_experts]`, that the last dispatch on
-    `workspace` carried; None when it carried none. `EplbLayer.gathered` takes it."""
-    return workspace.get_eplb_gathered_statistics()
+    `workspace` carried, copied out of the workspace on the current stream; None when it
+    carried none. `EplbLayer.gathered` takes it. The workspace holds one histogram, which a
+    peer's next dispatch overwrites once this rank's combine has run, and the balancer reads
+    the copy later, on its own stream."""
+    statistic = workspace.get_eplb_gathered_statistics()
+    return None if statistic is None else statistic.clone()
 
 
 moe_alltoall_dispatch = MoeAlltoallDispatch()

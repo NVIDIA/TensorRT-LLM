@@ -62,7 +62,6 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -127,7 +126,7 @@ from tensorrt_llm._utils import mpi_allgather, mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..routing import ALLTOALL_MIN_EP
+from ..routing import ALLTOALL_MIN_EP, _multi_node_nvlink
 from . import weights as _weights
 from .ops.moe.fused_moe import fused_moe
 
@@ -251,19 +250,24 @@ _FUSED_MOE_ACT_SWIGLU = 5
 # `M_k[RMSNorm(h); RMSNorm(e)]`; a flip is silent, only the draft acceptance rate shows it.
 _MTP_EMBED_BLOCK_FIRST = True
 
-# The widest MoE runner call: at this geometry the runner is certified up to the rows a rank
-# receives at dep32 (32 ranks sending 8192 each), bitwise equal to the same rows run 8192 at
-# a time. Under attention DP the gathered set reaches world * max_num_tokens, so a wider
-# call is chunked; every token is independent through routing, quantization and the expert
-# GEMMs, so the chunks re-joined are the whole call.
-_MOE_MAX_T = 32 * 8192
+# The MoE runner's certified token columns stop at 8192. Under attention DP the gathered set
+# reaches world * max_num_tokens, so the expert call is chunked; every token is independent
+# through routing, quantization and the expert GEMMs, so the chunks re-joined are the whole
+# call.
+_MOE_MAX_T = 8192
+# The rows a rank receives from the alltoall, at most ep_size * max_num_tokens, are run this
+# many a call. At this geometry the runner is certified up to the rows a rank receives at
+# dep32 (32 ranks sending 8192 each), bitwise equal to the same rows run 8192 at a time; the
+# runner's buffers grow with the rows of a call, and the engine sizes the KV cache after them.
+_ALLTOALL_MAX_T = 4 * 8192
 # The MTP layer's bf16 `fused_moe` is certified to 8192 rows a call.
 _MTP_MAX_T = 8192
 
 
 def _moe_alltoall(mapping) -> bool:
     """Whether the routed experts exchange tokens with an alltoall: attention DP with pure
-    expert parallelism over `ALLTOALL_MIN_EP` or more ranks, on multi-node NVLink. Every
+    expert parallelism over `ALLTOALL_MIN_EP` or more ranks, on multi-node NVLink
+    (`_multi_node_nvlink`). Every
     other layout gathers every rank's tokens.
 
     Each rank probes its own NVLink, and ranks that disagreed would split between the
@@ -279,7 +283,7 @@ def _moe_alltoall(mapping) -> bool:
         and mapping.moe_ep_size == mapping.world_size >= ALLTOALL_MIN_EP
     ):
         return False
-    local = MnnvlMemory.supports_mnnvl()
+    local = _multi_node_nvlink()
     every = _every_rank(local)
     if local and not every:
         logger.warning(
@@ -669,7 +673,7 @@ class _Alltoall(NamedTuple):
 def _alltoall_communicators(core: "DeepseekV3DefaultModelingV2") -> _Alltoall:
     """Build the alltoall communicators, collective over the EP group. A round sends at most
     the engine's `max_num_tokens` rows a rank, so a forward is one round, as the built-in
-    MoE's is; a rank receives up to `ep_size` times that, which the runner takes `_MOE_MAX_T`
+    MoE's is; a rank receives up to `ep_size` times that, which the runner takes `_ALLTOALL_MAX_T`
     rows a call. Under online EPLB the last dispatch of a forward carries every rank's
     histogram of the router's 256 experts."""
     cfg = core.model_config.pretrained_config
@@ -979,7 +983,7 @@ def _experts_alltoall(
             rows = moe_alltoall_combine_rows(a2a, max(sizes), chunk.shape[1])
             outs.append(
                 moe_alltoall_combine(
-                    a2a, _received_in_runner_calls(run, _MOE_MAX_T, rows, rq, rsf, rids, rw)
+                    a2a, _received_in_runner_calls(run, _ALLTOALL_MAX_T, rows, rq, rsf, rids, rw)
                 )
             )
     if L.eplb is not None:

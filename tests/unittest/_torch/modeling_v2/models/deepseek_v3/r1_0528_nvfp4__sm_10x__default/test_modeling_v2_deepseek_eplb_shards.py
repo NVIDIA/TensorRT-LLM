@@ -538,7 +538,7 @@ def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
         gathered.append(ok)
         return [ok, *others]
 
-    monkeypatch.setattr(M.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: mine))
+    monkeypatch.setattr(M, "_multi_node_nvlink", lambda: mine)
     monkeypatch.setattr(M, "mpi_disabled", lambda: False)
     monkeypatch.setattr(M, "mpi_allgather", allgather)
     mapping = SimpleNamespace(

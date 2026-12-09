@@ -109,11 +109,15 @@ ALLTOALL_MIN_EP = 16
 
 
 def _multi_node_nvlink() -> bool:
-    """Whether this rank's GPU reaches the others over multi-node NVLink, which the routed
-    experts' alltoall needs."""
+    """Whether this rank's GPU reaches the GPUs of other hosts over NVLink, which the routed
+    experts' alltoall needs: its NVLinks are up, and its host is aarch64, where `MnnvlMemory`
+    shares GPU memory by fabric handle, across the trays of an NVLink domain. On an x86 host
+    it shares by file descriptor, which no other host can open."""
+    import platform
+
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
-    return MnnvlMemory.supports_mnnvl()
+    return "aarch64" in platform.machine().lower() and MnnvlMemory.supports_mnnvl()
 
 
 if TYPE_CHECKING:

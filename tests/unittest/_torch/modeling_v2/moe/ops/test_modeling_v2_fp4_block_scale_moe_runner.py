@@ -2203,8 +2203,8 @@ _WIDE_WINDOWS = (
     (9, 63, 288),
     (8, 280, 288),
 )
-#: Rows a rank receives at dep32 from ranks that each send 8192: the widest call the
-#: DeepSeek-R1 target issues (`_MOE_MAX_T`).
+#: Rows a rank receives at dep32 from ranks that each send 8192, which the DeepSeek-R1
+#: target runs `_ALLTOALL_MAX_T` rows a call.
 WIDE_TOKENS = 32 * 8192
 
 
