@@ -7,7 +7,7 @@ row, or the decode of a gpu.lo record. The unchanged sparse MLA kernel reads the
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 import triton
@@ -48,13 +48,744 @@ _DECODE_BLOCK_ROWS = 4
 _GATHER_GEN_BLOCK_PAIRS = 4
 _GATHER_CTX_BLOCK_KV = 4
 _GATHER_CTX_BLOCK_PAIRS = 1024
+_CUTE_GATHER_MIN_COOP_PAIRS = 8192
+_CUTE_GATHER_WARPS_PER_BLOCK = 8
+_CUTE_GATHER_BLOCKS_PER_SM = 8
+_CUTE_GATHER_COOP_TILE_P = 8
 #: Rows DeepSeek-V4's prefill scratch keeps behind its last numbered row, beyond the tail of one KV tile.
 _FMHA_SELECTION_PAD_ROWS = 4
+
+_cutlass: Any = None
+_cute: Any = None
+_cute_dsl_available: Optional[bool] = None
+_cute_gather_cls: Optional[type] = None
+_cute_gather_cache: dict[tuple[str, bool, int, int], Callable[..., None]] = {}
+_device_sm_counts: dict[int, int] = {}
 
 
 def _has_sm100_ptx() -> bool:
     """Whether the current CUDA device supports SM100 E2M1/E4M3 PTX conversions."""
     return get_sm_version() >= 100
+
+
+def _get_sm_count(device: torch.device) -> int:
+    """Return the cached multiprocessor count for a CUDA device."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sms = _device_sm_counts.get(idx)
+    if sms is None:
+        sms = _device_sm_counts[idx] = int(
+            torch.cuda.get_device_properties(idx).multi_processor_count
+        )
+    return sms
+
+
+def _load_cute_gather_cls() -> Optional[type]:
+    """Lazily import CuTe DSL and build the SM100 persistent two-level gather kernel class."""
+    global _cutlass, _cute, _cute_dsl_available, _cute_gather_cls
+    if _cute_dsl_available is False:
+        return None
+    if _cute_gather_cls is not None:
+        return _cute_gather_cls
+    try:
+        import cutlass  # pyrefly: ignore[missing-import]
+        import cutlass.cute as cute  # pyrefly: ignore[missing-import]
+        from cutlass._mlir.dialects import llvm  # pyrefly: ignore[missing-import]
+        from cutlass.cutlass_dsl import T, dsl_user_op  # pyrefly: ignore[missing-import]
+    except Exception:
+        _cute_dsl_available = False
+        return None
+
+    _cutlass = cutlass
+    _cute = cute
+    att = llvm.AsmDialect.AD_ATT
+    Int32 = cutlass.Int32
+    Int64 = cutlass.Int64
+    Uint32 = cutlass.Uint32
+
+    def _asm(result, args, body, constraints, side_effects=True, loc=None, ip=None):
+        return llvm.inline_asm(
+            result,
+            [a.ir_value(loc=loc, ip=ip) for a in args],
+            body,
+            constraints,
+            has_side_effects=side_effects,
+            is_align_stack=False,
+            asm_dialect=att,
+            loc=loc,
+            ip=ip,
+        )
+
+    def _fields(out, n, ty, wrap, loc, ip):
+        return tuple(wrap(llvm.extractvalue(ty, out, [i], loc=loc, ip=ip)) for i in range(n))
+
+    @dsl_user_op
+    def _ldg_s32(addr, *, loc=None, ip=None):
+        return Int32(
+            _asm(
+                T.i32(),
+                [Int64(addr)],
+                "ld.global.nc.s32 $0, [$1];",
+                "=r,l",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _ldg_u8(addr, *, loc=None, ip=None):
+        return Uint32(
+            _asm(
+                T.i32(),
+                [Int64(addr)],
+                "{ .reg .u16 t; ld.global.nc.u8 t, [$1]; cvt.u32.u16 $0, t; }",
+                "=r,l",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _ldg_v2_u32(addr, *, loc=None, ip=None):
+        out = _asm(
+            llvm.StructType.get_literal([T.i32()] * 2),
+            [Int64(addr)],
+            "ld.global.nc.v2.u32 {$0, $1}, [$2];",
+            "=r,=r,l",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return _fields(out, 2, T.i32(), Uint32, loc, ip)
+
+    @dsl_user_op
+    def _ldg_v4_u32(addr, *, loc=None, ip=None):
+        out = _asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int64(addr)],
+            "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return _fields(out, 4, T.i32(), Uint32, loc, ip)
+
+    @dsl_user_op
+    def _stg_v4_u32(addr, w0, w1, w2, w3, *, loc=None, ip=None):
+        _asm(
+            None,
+            [Int64(addr), Uint32(w0), Uint32(w1), Uint32(w2), Uint32(w3)],
+            "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+            "l,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _stg_s32(addr, val, *, loc=None, ip=None):
+        _asm(
+            None,
+            [Int64(addr), Int32(val)],
+            "st.global.s32 [$0], $1;",
+            "l,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _cvt_e2m1x16_scale_to_e4m3x16(p0, p1, sc_u32, *, loc=None, ip=None):
+        """Decode 16 packed E2M1 nibbles with one E4M3 scale byte into 16 E4M3 bytes."""
+        out = _asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Uint32(p0), Uint32(p1), Uint32(sc_u32)],
+            "{\n"
+            "  .reg .b8  b0, b1, b2, b3, b4, b5, b6, b7;\n"
+            "  .reg .b16 sc16, r0, r1, r2, r3, r4, r5, r6, r7;\n"
+            "  .reg .b32 scdup, sc2, h0, h1, h2, h3, h4, h5, h6, h7;\n"
+            "  shl.b32 scdup, $6, 8;\n"
+            "  or.b32 scdup, scdup, $6;\n"
+            "  cvt.u16.u32 sc16, scdup;\n"
+            "  cvt.rn.f16x2.e4m3x2 sc2, sc16;\n"
+            "  mov.b32 {b0, b1, b2, b3}, $4;\n"
+            "  mov.b32 {b4, b5, b6, b7}, $5;\n"
+            "  cvt.rn.f16x2.e2m1x2 h0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 h1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 h2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 h3, b3;\n"
+            "  cvt.rn.f16x2.e2m1x2 h4, b4;\n"
+            "  cvt.rn.f16x2.e2m1x2 h5, b5;\n"
+            "  cvt.rn.f16x2.e2m1x2 h6, b6;\n"
+            "  cvt.rn.f16x2.e2m1x2 h7, b7;\n"
+            "  mul.rn.f16x2 h0, h0, sc2;\n"
+            "  mul.rn.f16x2 h1, h1, sc2;\n"
+            "  mul.rn.f16x2 h2, h2, sc2;\n"
+            "  mul.rn.f16x2 h3, h3, sc2;\n"
+            "  mul.rn.f16x2 h4, h4, sc2;\n"
+            "  mul.rn.f16x2 h5, h5, sc2;\n"
+            "  mul.rn.f16x2 h6, h6, sc2;\n"
+            "  mul.rn.f16x2 h7, h7, sc2;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r0, h0;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r1, h1;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r2, h2;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r3, h3;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r4, h4;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r5, h5;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r6, h6;\n"
+            "  cvt.rn.satfinite.e4m3x2.f16x2 r7, h7;\n"
+            "  mov.b32 $0, {r0, r1};\n"
+            "  mov.b32 $1, {r2, r3};\n"
+            "  mov.b32 $2, {r4, r5};\n"
+            "  mov.b32 $3, {r6, r7};\n"
+            "}",
+            "=r,=r,=r,=r,r,r,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return _fields(out, 4, T.i32(), Uint32, loc, ip)
+
+    class _PersistentTwoLevelGatherCute:
+        """Persistent one-warp-per-row SM100 gather with warp-cooperative pair metadata prefetch."""
+
+        def __init__(
+            self,
+            has_level1: bool,
+            rope_dim: int,
+            record_bytes: int,
+            rope_offset: int,
+            scale_offset: int,
+            swizzled_scales: bool,
+            tile_p: int,
+            num_sms: int,
+        ):
+            self.has_level1 = has_level1
+            self.rope_dim = rope_dim
+            self.row_dim = NOPE_DIM + rope_dim
+            self.record_bytes = record_bytes
+            self.rope_offset = rope_offset
+            self.scale_offset = scale_offset
+            self.swizzled_scales = swizzled_scales
+            self.warps_per_block = _CUTE_GATHER_WARPS_PER_BLOCK
+            self.blocks_per_sm = _CUTE_GATHER_BLOCKS_PER_SM
+            self.threads = self.warps_per_block * 32
+            self.tile_p = tile_p
+            self.max_blocks = num_sms * self.blocks_per_sm
+
+        @cute.jit
+        def __call__(
+            self,
+            requests: _cute.Tensor,
+            indices: _cute.Tensor,
+            table0: _cute.Tensor,
+            table1: _cute.Tensor,
+            level0: _cute.Tensor,
+            pool1: _cute.Tensor,
+            scratch: _cute.Tensor,
+            compact: _cute.Tensor,
+            ti_s0: _cutlass.Int64,
+            ti_s1: _cutlass.Int64,
+            bt0_s0: _cutlass.Int64,
+            bt0_s1: _cutlass.Int64,
+            bt0_cols: _cutlass.Int32,
+            stride0: _cutlass.Int64,
+            offset0_rows: _cutlass.Int64,
+            pool0_rows: _cutlass.Int64,
+            bt1_s0: _cutlass.Int64,
+            bt1_s1: _cutlass.Int64,
+            bt1_cols: _cutlass.Int32,
+            stride1: _cutlass.Int64,
+            offset1_rows: _cutlass.Int64,
+            pool1_rows: _cutlass.Int64,
+            compact_s0: _cutlass.Int64,
+            compact_col_offset: _cutlass.Int32,
+            num_pairs: _cutlass.Int32,
+            width: _cutlass.Int32,
+            rows_per_block: _cutlass.Int32,
+            stream,
+        ):
+            work_tiles = (num_pairs + Int32(self.tile_p - 1)) // Int32(self.tile_p)
+            work_blocks = (work_tiles + Int32(self.warps_per_block - 1)) // Int32(
+                self.warps_per_block
+            )
+            grid_x = work_blocks
+            if grid_x > Int32(self.max_blocks):
+                grid_x = Int32(self.max_blocks)
+            if grid_x < Int32(1):
+                grid_x = Int32(1)
+            self.kernel(
+                requests,
+                indices,
+                table0,
+                table1,
+                level0,
+                pool1,
+                scratch,
+                compact,
+                ti_s0,
+                ti_s1,
+                bt0_s0,
+                bt0_s1,
+                bt0_cols,
+                stride0,
+                offset0_rows,
+                pool0_rows,
+                bt1_s0,
+                bt1_s1,
+                bt1_cols,
+                stride1,
+                offset1_rows,
+                pool1_rows,
+                compact_s0,
+                compact_col_offset,
+                num_pairs,
+                width,
+                rows_per_block,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=(self.threads, 1, 1),
+                min_blocks_per_mp=self.blocks_per_sm,
+                stream=stream,
+            )
+
+        @cute.jit
+        def _resolve_pair(
+            self,
+            pair: _cutlass.Int32,
+            req_base: _cutlass.Int64,
+            idx_base: _cutlass.Int64,
+            t0_base: _cutlass.Int64,
+            t1_base: _cutlass.Int64,
+            cmp_base: _cutlass.Int64,
+            ti_s0: _cutlass.Int64,
+            ti_s1: _cutlass.Int64,
+            bt0_s0: _cutlass.Int64,
+            bt0_s1: _cutlass.Int64,
+            bt0_cols: _cutlass.Int32,
+            stride0: _cutlass.Int64,
+            offset0_rows: _cutlass.Int64,
+            pool0_rows: _cutlass.Int64,
+            bt1_s0: _cutlass.Int64,
+            bt1_s1: _cutlass.Int64,
+            bt1_cols: _cutlass.Int32,
+            stride1: _cutlass.Int64,
+            offset1_rows: _cutlass.Int64,
+            pool1_rows: _cutlass.Int64,
+            compact_s0: _cutlass.Int64,
+            compact_col_offset: _cutlass.Int32,
+            width: _cutlass.Int32,
+            rows_per_block: _cutlass.Int32,
+        ):
+            """Resolve one pair into (kind, row_lo, row_hi) and write its compact index."""
+            q_row = pair // width
+            col = pair - q_row * width
+            out_cmp_addr = cmp_base + (
+                Int64(q_row) * compact_s0 + Int64(compact_col_offset + col)
+            ) * Int64(4)
+            tok = _ldg_s32(idx_base + (Int64(q_row) * ti_s0 + Int64(col) * ti_s1) * Int64(4))
+            req = _ldg_s32(req_base + Int64(q_row) * Int64(4))
+
+            kind = Int32(0)
+            row_idx = Int64(0)
+            cmp_val = Int32(-1)
+
+            if (tok >= Int32(0)) & (req >= Int32(0)):
+                blk = tok // rows_per_block
+                rem = tok - blk * rows_per_block
+                slot0 = Int32(-1)
+                if blk < bt0_cols:
+                    slot0 = _ldg_s32(
+                        t0_base + (Int64(req) * bt0_s0 + Int64(blk) * bt0_s1) * Int64(4)
+                    )
+                # Issue the level-1 lookup concurrently with level-0 to overlap table latency.
+                slot1 = Int32(-1)
+                if cutlass.const_expr(self.has_level1):
+                    if blk < bt1_cols:
+                        slot1 = _ldg_s32(
+                            t1_base + (Int64(req) * bt1_s0 + Int64(blk) * bt1_s1) * Int64(4)
+                        )
+                if slot0 >= Int32(0):
+                    row0 = Int64(slot0) * stride0 + offset0_rows + Int64(rem)
+                    if row0 < pool0_rows:
+                        kind = Int32(1)
+                        row_idx = row0
+                        cmp_val = pair
+                elif cutlass.const_expr(self.has_level1):
+                    if slot1 >= Int32(0):
+                        row1 = Int64(slot1) * stride1 + offset1_rows + Int64(rem)
+                        if row1 < pool1_rows:
+                            kind = Int32(2)
+                            row_idx = row1
+                            cmp_val = pair
+
+            _stg_s32(out_cmp_addr, cmp_val)
+            row_lo = Int32(row_idx)
+            row_hi = Int32(row_idx >> Int64(32))
+            return kind, row_lo, row_hi
+
+        @cute.jit
+        def _exec_row_l0(
+            self,
+            l0_base: _cutlass.Int64,
+            scr_base: _cutlass.Int64,
+            row0: _cutlass.Int64,
+            pair: _cutlass.Int32,
+            lane: _cutlass.Int32,
+            lane_off16: _cutlass.Int64,
+        ):
+            src_row = l0_base + row0 * Int64(self.row_dim)
+            dst_row = scr_base + Int64(pair) * Int64(self.row_dim)
+            a0, a1, a2, a3 = _ldg_v4_u32(src_row + lane_off16)
+            if cutlass.const_expr(self.rope_dim > 0):
+                r0 = Uint32(0)
+                r1 = Uint32(0)
+                r2 = Uint32(0)
+                r3 = Uint32(0)
+                if lane < Int32(self.rope_dim // 16):
+                    r0, r1, r2, r3 = _ldg_v4_u32(src_row + Int64(NOPE_DIM) + lane_off16)
+                _stg_v4_u32(dst_row + lane_off16, a0, a1, a2, a3)
+                if lane < Int32(self.rope_dim // 16):
+                    _stg_v4_u32(dst_row + Int64(NOPE_DIM) + lane_off16, r0, r1, r2, r3)
+            else:
+                _stg_v4_u32(dst_row + lane_off16, a0, a1, a2, a3)
+
+        @cute.jit
+        def _exec_row_l1(
+            self,
+            p1_base: _cutlass.Int64,
+            scr_base: _cutlass.Int64,
+            row1: _cutlass.Int64,
+            pair: _cutlass.Int32,
+            lane: _cutlass.Int32,
+            lane_off8: _cutlass.Int64,
+            lane_off16: _cutlass.Int64,
+            scale_off: _cutlass.Int64,
+        ):
+            rec_row = p1_base + row1 * Int64(self.record_bytes)
+            dst_row = scr_base + Int64(pair) * Int64(self.row_dim)
+            p0, p1 = _ldg_v2_u32(rec_row + lane_off8)
+            sc = _ldg_u8(rec_row + scale_off)
+            if cutlass.const_expr(self.rope_dim > 0):
+                r0 = Uint32(0)
+                r1 = Uint32(0)
+                r2 = Uint32(0)
+                r3 = Uint32(0)
+                if lane < Int32(self.rope_dim // 16):
+                    r0, r1, r2, r3 = _ldg_v4_u32(rec_row + Int64(self.rope_offset) + lane_off16)
+                o0, o1, o2, o3 = _cvt_e2m1x16_scale_to_e4m3x16(p0, p1, sc)
+                _stg_v4_u32(dst_row + lane_off16, o0, o1, o2, o3)
+                if lane < Int32(self.rope_dim // 16):
+                    _stg_v4_u32(dst_row + Int64(NOPE_DIM) + lane_off16, r0, r1, r2, r3)
+            else:
+                o0, o1, o2, o3 = _cvt_e2m1x16_scale_to_e4m3x16(p0, p1, sc)
+                _stg_v4_u32(dst_row + lane_off16, o0, o1, o2, o3)
+
+        @cute.kernel
+        def kernel(
+            self,
+            requests: _cute.Tensor,
+            indices: _cute.Tensor,
+            table0: _cute.Tensor,
+            table1: _cute.Tensor,
+            level0: _cute.Tensor,
+            pool1: _cute.Tensor,
+            scratch: _cute.Tensor,
+            compact: _cute.Tensor,
+            ti_s0: _cutlass.Int64,
+            ti_s1: _cutlass.Int64,
+            bt0_s0: _cutlass.Int64,
+            bt0_s1: _cutlass.Int64,
+            bt0_cols: _cutlass.Int32,
+            stride0: _cutlass.Int64,
+            offset0_rows: _cutlass.Int64,
+            pool0_rows: _cutlass.Int64,
+            bt1_s0: _cutlass.Int64,
+            bt1_s1: _cutlass.Int64,
+            bt1_cols: _cutlass.Int32,
+            stride1: _cutlass.Int64,
+            offset1_rows: _cutlass.Int64,
+            pool1_rows: _cutlass.Int64,
+            compact_s0: _cutlass.Int64,
+            compact_col_offset: _cutlass.Int32,
+            num_pairs: _cutlass.Int32,
+            width: _cutlass.Int32,
+            rows_per_block: _cutlass.Int32,
+        ):
+            tid, _, _ = cute.arch.thread_idx()
+            bid, _, _ = cute.arch.block_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            lane = tid & Int32(31)
+            warp_id = tid >> Int32(5)
+
+            req_base = requests.iterator.toint()
+            idx_base = indices.iterator.toint()
+            t0_base = table0.iterator.toint()
+            t1_base = table1.iterator.toint()
+            l0_base = level0.iterator.toint()
+            p1_base = pool1.iterator.toint()
+            scr_base = scratch.iterator.toint()
+            cmp_base = compact.iterator.toint()
+
+            lane_off8 = Int64(lane) * Int64(8)
+            lane_off16 = Int64(lane) * Int64(16)
+            if cutlass.const_expr(self.swizzled_scales):
+                scale_off = Int64(
+                    self.scale_offset + Int32(8) * (lane & Int32(3)) + (lane >> Int32(2))
+                )
+            else:
+                scale_off = Int64(self.scale_offset + lane)
+
+            if cutlass.const_expr(self.tile_p == 1):
+                pair = bid * Int32(self.warps_per_block) + warp_id
+                pair_stride = gdim * Int32(self.warps_per_block)
+                while pair < num_pairs:
+                    k0 = Int32(0)
+                    rlo = Int32(0)
+                    rhi = Int32(0)
+                    if lane == Int32(0):
+                        k0, rlo, rhi = self._resolve_pair(
+                            pair,
+                            req_base,
+                            idx_base,
+                            t0_base,
+                            t1_base,
+                            cmp_base,
+                            ti_s0,
+                            ti_s1,
+                            bt0_s0,
+                            bt0_s1,
+                            bt0_cols,
+                            stride0,
+                            offset0_rows,
+                            pool0_rows,
+                            bt1_s0,
+                            bt1_s1,
+                            bt1_cols,
+                            stride1,
+                            offset1_rows,
+                            pool1_rows,
+                            compact_s0,
+                            compact_col_offset,
+                            width,
+                            rows_per_block,
+                        )
+                    kind = cute.arch.shuffle_sync(k0, 0)
+                    row_lo = cute.arch.shuffle_sync(rlo, 0)
+                    row_hi = cute.arch.shuffle_sync(rhi, 0)
+                    row_idx = (Int64(row_hi) << Int64(32)) | (Int64(row_lo) & Int64(0xFFFFFFFF))
+                    if kind == Int32(1):
+                        self._exec_row_l0(l0_base, scr_base, row_idx, pair, lane, lane_off16)
+                    elif kind == Int32(2):
+                        if cutlass.const_expr(self.has_level1):
+                            self._exec_row_l1(
+                                p1_base,
+                                scr_base,
+                                row_idx,
+                                pair,
+                                lane,
+                                lane_off8,
+                                lane_off16,
+                                scale_off,
+                            )
+                    pair += pair_stride
+            else:
+                tile_base = (bid * Int32(self.warps_per_block) + warp_id) * Int32(self.tile_p)
+                tile_stride = gdim * Int32(self.warps_per_block) * Int32(self.tile_p)
+                while tile_base < num_pairs:
+                    my_kind = Int32(0)
+                    my_rlo = Int32(0)
+                    my_rhi = Int32(0)
+                    if lane < Int32(self.tile_p):
+                        p_mine = tile_base + lane
+                        if p_mine < num_pairs:
+                            my_kind, my_rlo, my_rhi = self._resolve_pair(
+                                p_mine,
+                                req_base,
+                                idx_base,
+                                t0_base,
+                                t1_base,
+                                cmp_base,
+                                ti_s0,
+                                ti_s1,
+                                bt0_s0,
+                                bt0_s1,
+                                bt0_cols,
+                                stride0,
+                                offset0_rows,
+                                pool0_rows,
+                                bt1_s0,
+                                bt1_s1,
+                                bt1_cols,
+                                stride1,
+                                offset1_rows,
+                                pool1_rows,
+                                compact_s0,
+                                compact_col_offset,
+                                width,
+                                rows_per_block,
+                            )
+                    for k in cutlass.range_constexpr(self.tile_p):
+                        kind = cute.arch.shuffle_sync(my_kind, k)
+                        rlo = cute.arch.shuffle_sync(my_rlo, k)
+                        rhi = cute.arch.shuffle_sync(my_rhi, k)
+                        row_idx = (Int64(rhi) << Int64(32)) | (Int64(rlo) & Int64(0xFFFFFFFF))
+                        if kind == Int32(1):
+                            self._exec_row_l0(
+                                l0_base, scr_base, row_idx, tile_base + Int32(k), lane, lane_off16
+                            )
+                        elif kind == Int32(2):
+                            if cutlass.const_expr(self.has_level1):
+                                self._exec_row_l1(
+                                    p1_base,
+                                    scr_base,
+                                    row_idx,
+                                    tile_base + Int32(k),
+                                    lane,
+                                    lane_off8,
+                                    lane_off16,
+                                    scale_off,
+                                )
+                    tile_base += tile_stride
+
+    _cute_gather_cls = _PersistentTwoLevelGatherCute
+    _cute_dsl_available = True
+    return _cute_gather_cls
+
+
+def _compile_cute_gather(
+    fmt: RecordFormat, has_level1: bool, tile_p: int, num_sms: int
+) -> Optional[Callable[..., None]]:
+    """Return a cached compiled CuTe DSL gather launcher for (format, has_level1, tile_p, num_sms)."""
+    if _cute_dsl_available is False:
+        return None
+    key = (fmt.name, has_level1, tile_p, num_sms)
+    compiled = _cute_gather_cache.get(key)
+    if compiled is not None:
+        return compiled
+    cls = _load_cute_gather_cls()
+    if cls is None:
+        return None
+    from cutlass.cute.runtime import (  # pyrefly: ignore[missing-import]
+        make_fake_stream,
+        make_fake_tensor,
+    )
+
+    _, rope_dim, rope_offset, scale_offset, swizzled_scales = _format_params(fmt)
+    kernel_obj = cls(
+        has_level1=has_level1,
+        rope_dim=rope_dim,
+        record_bytes=fmt.record_bytes,
+        rope_offset=rope_offset,
+        scale_offset=scale_offset,
+        swizzled_scales=swizzled_scales,
+        tile_p=tile_p,
+        num_sms=num_sms,
+    )
+    Int32 = _cutlass.Int32
+    Int64 = _cutlass.Int64
+
+    def mk_i32_1d():
+        return make_fake_tensor(Int32, (_cute.sym_int64(),), (1,), assumed_align=4)
+
+    def mk_i32_2d():
+        return make_fake_tensor(
+            Int32,
+            (_cute.sym_int64(), _cute.sym_int64()),
+            (_cute.sym_int64(), _cute.sym_int64()),
+            assumed_align=4,
+        )
+
+    def mk_u8_1d():
+        return make_fake_tensor(_cutlass.Uint8, (_cute.sym_int64(),), (1,), assumed_align=16)
+
+    z32 = Int32(0)
+    z64 = Int64(0)
+    compiled = _cute.compile(
+        kernel_obj,
+        mk_i32_1d(),
+        mk_i32_2d(),
+        mk_i32_2d(),
+        mk_i32_2d(),
+        mk_u8_1d(),
+        mk_u8_1d(),
+        mk_u8_1d(),
+        mk_i32_2d(),
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z32,
+        z32,
+        z32,
+        make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+    _cute_gather_cache[key] = compiled
+    return compiled
+
+
+def _can_use_cute_gather(
+    requests: torch.Tensor,
+    indices: torch.Tensor,
+    table0: torch.Tensor,
+    table1: torch.Tensor,
+    level0_u8: torch.Tensor,
+    pool1_u8: torch.Tensor,
+    scratch_u8: torch.Tensor,
+    compact: torch.Tensor,
+    num_pairs: int,
+    nope_dim: int,
+    rope_dim: int,
+    record_bytes: int,
+    rope_offset: int,
+    has_level1: bool,
+) -> bool:
+    """Whether all tensors meet the alignment, contiguity, and layout requirements of the CuTe kernel."""
+    if (
+        nope_dim != NOPE_DIM
+        or (rope_dim & 15) != 0
+        or (record_bytes & 15) != 0
+        or (rope_offset & 15) != 0
+        or num_pairs > 0x7FFFFFFF
+    ):
+        return False
+    if (
+        requests.dim() != 1
+        or requests.dtype != torch.int32
+        or not requests.is_contiguous()
+        or indices.dim() != 2
+        or indices.dtype != torch.int32
+        or table0.dim() != 2
+        or table0.dtype != torch.int32
+        or table1.dim() != 2
+        or table1.dtype != torch.int32
+        or compact.dim() != 2
+        or compact.dtype != torch.int32
+        or compact.stride(1) != 1
+    ):
+        return False
+    if has_level1 and table1.shape[0] < table0.shape[0]:
+        return False
+    if not (level0_u8.is_contiguous() and pool1_u8.is_contiguous() and scratch_u8.is_contiguous()):
+        return False
+    return (
+        (level0_u8.data_ptr() & 15) == 0
+        and (pool1_u8.data_ptr() & 15) == 0
+        and (scratch_u8.data_ptr() & 15) == 0
+    )
 
 
 def _format_params(fmt: RecordFormat) -> tuple[int, int, int, int, bool]:
@@ -506,6 +1237,55 @@ def fused_gather_two_level_gen(
     block_p = _GATHER_GEN_BLOCK_PAIRS
     grid = (triton.cdiv(num_pairs, block_p),)
     if _has_sm100_ptx():
+        if _can_use_cute_gather(
+            requests,
+            indices,
+            table0,
+            table1,
+            level0_u8,
+            pool1_u8,
+            scratch_u8,
+            compact,
+            num_pairs,
+            nope_dim,
+            rope_dim,
+            record_bytes,
+            rope_offset,
+            has_level1,
+        ):
+            tile_p = _CUTE_GATHER_COOP_TILE_P if num_pairs >= _CUTE_GATHER_MIN_COOP_PAIRS else 1
+            compiled = _compile_cute_gather(fmt, has_level1, tile_p, _get_sm_count(indices.device))
+            if compiled is not None:
+                compiled(
+                    requests,
+                    indices,
+                    table0,
+                    table1,
+                    level0_u8.view(-1),
+                    pool1_u8.view(-1),
+                    scratch_u8.view(-1),
+                    compact,
+                    indices.stride(0),
+                    indices.stride(1),
+                    table0.stride(0),
+                    table0.stride(1),
+                    table0.shape[1],
+                    stride0,
+                    offset0_rows,
+                    level0_u8.numel() // row_dim,
+                    table1.stride(0),
+                    table1.stride(1),
+                    table1.shape[1],
+                    stride1,
+                    offset1_rows,
+                    pool1_u8.numel() // record_bytes,
+                    compact.stride(0),
+                    compact_col_offset,
+                    num_pairs,
+                    width,
+                    rows_per_block,
+                )
+                return
         _fused_gather_two_level_gen_ptx_kernel[grid](
             requests,
             indices,

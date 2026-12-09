@@ -65,6 +65,7 @@ E2M1_VALUES = (
     -6.0,
 )
 _unit_scales: dict[torch.device, torch.Tensor] = {}
+_e2m1_tables: dict[torch.device, torch.Tensor] = {}
 
 
 def _unit_scale(device: torch.device) -> torch.Tensor:
@@ -72,6 +73,13 @@ def _unit_scale(device: torch.device) -> torch.Tensor:
     if scale is None:
         scale = _unit_scales[device] = torch.ones(1, dtype=torch.float32, device=device)
     return scale
+
+
+def _e2m1_table(device: torch.device) -> torch.Tensor:
+    table = _e2m1_tables.get(device)
+    if table is None:
+        table = _e2m1_tables[device] = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
+    return table
 
 
 def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -168,6 +176,20 @@ def _copy_regions_parallel_kernel(
 
 
 @triton.jit
+def _find_region(reg_row_starts_ptr, num_regions, in_page_row):
+    """Return (region_index, local_row) for an in-page record row via binary search."""
+    lo = 0
+    hi = num_regions
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(reg_row_starts_ptr + mid) <= in_page_row:
+            lo = mid
+        else:
+            hi = mid
+    return lo, in_page_row - tl.load(reg_row_starts_ptr + lo)
+
+
+@triton.jit
 def _gather_clean_bf16_regions_kernel(
     hot_bases_ptr,
     hot_slot_bytes_ptr,
@@ -184,16 +206,7 @@ def _gather_clean_bf16_regions_kernel(
     page_i = row_i // rows_per_page
     in_page_row = row_i - page_i * rows_per_page
 
-    lo = 0
-    hi = num_regions
-    while lo + 1 < hi:
-        mid = (lo + hi) >> 1
-        if tl.load(reg_row_starts_ptr + mid) <= in_page_row:
-            lo = mid
-        else:
-            hi = mid
-    reg_i = lo
-    local_row = in_page_row - tl.load(reg_row_starts_ptr + reg_i)
+    reg_i, local_row = _find_region(reg_row_starts_ptr, num_regions, in_page_row)
     hot_base = tl.load(hot_bases_ptr + reg_i)
     hot_slot_bytes = tl.load(hot_slot_bytes_ptr + reg_i)
     h_slot = tl.load(hot_index_ptr + page_i).to(tl.int64)
@@ -240,16 +253,7 @@ def _pack_records_to_cold_kernel(
     page_i = row_i // rows_per_page
     in_page_row = row_i - page_i * rows_per_page
 
-    lo = 0
-    hi = num_regions
-    while lo + 1 < hi:
-        mid = (lo + hi) >> 1
-        if tl.load(reg_row_starts_ptr + mid) <= in_page_row:
-            lo = mid
-        else:
-            hi = mid
-    reg_i = lo
-    local_row = in_page_row - tl.load(reg_row_starts_ptr + reg_i)
+    reg_i, local_row = _find_region(reg_row_starts_ptr, num_regions, in_page_row)
     cold_reg_off = tl.load(reg_cold_offsets_ptr + reg_i)
     c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
     dst_rec = (
@@ -262,7 +266,7 @@ def _pack_records_to_cold_kernel(
     p_offs = tl.arange(0, PACKED_BYTES)
     s_offs = tl.arange(0, NUM_SCALES)
     scales = tl.load(scales_ptr + row_i.to(tl.int64) * NUM_SCALES + s_offs)
-    p_scales = tl.load(scales_ptr + row_i.to(tl.int64) * NUM_SCALES + (p_offs // 8))
+    p_scales = tl.reshape(tl.broadcast_to(scales[:, None], (NUM_SCALES, 8)), (PACKED_BYTES,))
     packed = tl.load(packed_ptr + row_i.to(tl.int64) * PACKED_BYTES + p_offs)
     packed = tl.where(p_scales == 0, packed & 0x88, packed)
     tl.store(dst_rec + p_offs, packed)
@@ -310,7 +314,7 @@ def decode_dsv4_records(record: torch.Tensor) -> torch.Tensor:
     nearest E4M3 value (ties to even), saturating at 448."""
     packed, scales = record[:, :DSV4_SCALE_OFFSET], record[:, DSV4_SCALE_OFFSET:]
     rows = packed.shape[0]
-    e2m1 = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=packed.device)
+    e2m1 = _e2m1_table(packed.device)
     nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).view(rows, scales.shape[1], 16)
     value = e2m1[nibble.long()] * scales.view(torch.float8_e4m3fn).to(torch.float32).unsqueeze(-1)
     return value.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).view(rows, -1)
@@ -539,33 +543,6 @@ class ColdPageCodecProvider:
         self._streams: dict[int, torch.cuda.Stream] = {}
         self._pinned_pool: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         self._region_descs: dict[tuple[int, torch.device], tuple] = {}
-        self._record_descs: dict[tuple[int, torch.device], tuple] = {}
-
-    def _record_region_desc(
-        self, layout: RecordPageLayout, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-        key = (id(layout), device)
-        desc = self._record_descs.get(key)
-        if desc is None:
-            row_dim = layout.format.row_dim
-            starts: list[int] = []
-            cur = 0
-            for region in layout.record_regions:
-                starts.append(cur)
-                cur += region.hot_bytes // row_dim
-            hot_bases = torch.tensor(
-                [r.base for r in layout.record_regions], dtype=torch.int64, device=device
-            )
-            hot_slots = torch.tensor(
-                [r.slot_bytes for r in layout.record_regions], dtype=torch.int64, device=device
-            )
-            cold_offs = torch.tensor(
-                [r.cold_offset for r in layout.record_regions], dtype=torch.int64, device=device
-            )
-            row_starts = torch.tensor(starts, dtype=torch.int32, device=device)
-            desc = (hot_bases, hot_slots, cold_offs, row_starts, len(layout.record_regions), cur)
-            self._record_descs[key] = desc
-        return desc
 
     def _upload_indices(
         self, cold_pages: np.ndarray, hot_slots: np.ndarray, device: torch.device
@@ -590,6 +567,13 @@ class ColdPageCodecProvider:
         ev.record(torch.cuda.current_stream(device))
         if len(self._pinned_pool) < 8:
             self._pinned_pool.append((buf, ev))
+        else:
+            candidates = [i for i, (_, e) in enumerate(self._pinned_pool) if e.query()] or range(
+                len(self._pinned_pool)
+            )
+            smallest_i = min(candidates, key=lambda i: self._pinned_pool[i][0].shape[1])
+            if buf.shape[1] > self._pinned_pool[smallest_i][0].shape[1]:
+                self._pinned_pool[smallest_i] = (buf, ev)
         return dev[0], dev[1]
 
     def _copy_regions_parallel(
@@ -693,11 +677,12 @@ class ColdPageCodecProvider:
     ) -> None:
         if num_pages == 0:
             return
-        # KV cache manager V2's host array is valid only during the call.
-        pairs = np.empty((num_pages, 2), dtype=np.int32)
-        ctypes.memmove(pairs.ctypes.data, page_indices, 8 * num_pages)
-        dst, src = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
-        cold_pages, hot_slots = (dst, src) if encode else (src, dst)
+        # Borrow the host pair array for this call; _upload_indices copies both columns to pinned
+        # memory before _run returns.
+        pairs = np.ctypeslib.as_array(
+            (ctypes.c_int32 * (2 * num_pages)).from_address(page_indices)
+        ).reshape(num_pages, 2)
+        cold_pages, hot_slots = (pairs[:, 0], pairs[:, 1]) if encode else (pairs[:, 1], pairs[:, 0])
         with torch.cuda.stream(self._stream(stream)):
             self._convert(codec_state, lifecycle_index, cold_base, cold_pages, hot_slots, encode)
 
@@ -722,6 +707,36 @@ class ColdPageCodecProvider:
 
 class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
     """The provider of the record pages, in the first format of :data:`RECORD_FORMATS` the manager's layers fit."""
+
+    def __init__(self, chunk_bytes: Optional[int] = None) -> None:
+        super().__init__(chunk_bytes=chunk_bytes)
+        self._record_descs: dict[tuple[int, torch.device], tuple] = {}
+
+    def _record_region_desc(
+        self, layout: RecordPageLayout, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+        key = (id(layout), device)
+        desc = self._record_descs.get(key)
+        if desc is None:
+            row_dim = layout.format.row_dim
+            starts: list[int] = []
+            cur = 0
+            for region in layout.record_regions:
+                starts.append(cur)
+                cur += region.hot_bytes // row_dim
+            hot_bases = torch.tensor(
+                [r.base for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            hot_slots = torch.tensor(
+                [r.slot_bytes for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            cold_offs = torch.tensor(
+                [r.cold_offset for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            row_starts = torch.tensor(starts, dtype=torch.int32, device=device)
+            desc = (hot_bases, hot_slots, cold_offs, row_starts, len(layout.record_regions), cur)
+            self._record_descs[key] = desc
+        return desc
 
     def create_cold_page_codec(
         self,

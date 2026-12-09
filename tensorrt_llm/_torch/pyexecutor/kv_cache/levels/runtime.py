@@ -25,6 +25,8 @@ _CONVERSION = {
     "DECODE_HIGH": "unpack",
     "ENCODE_LOW": "encode",
     "DECODE_LOW": "decode",
+    "ENCODE": "encode",
+    "DECODE": "decode",
 }
 
 
@@ -34,10 +36,16 @@ def _level(level: int) -> object:
     return CacheLevel(int(level))
 
 
-def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
-    """The plan's names (gpu.hi, gpu.lo, host.lo, ...), or ``<tier>.hi`` / ``<tier>.lo`` by native precision."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CachePrecision
+def _is_low_level(native: object, level: int) -> bool:
+    from tensorrt_llm.runtime import kv_cache_manager_v2 as kvcm
 
+    if hasattr(native, "cache_format"):
+        return native.cache_format(_level(level)) != getattr(kvcm, "NATIVE_FORMAT", 0)
+    return native.cache_precision(_level(level)) == getattr(kvcm, "CachePrecision").LOW
+
+
+def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
+    """The plan's names (gpu.hi, gpu.lo, host.lo, ...), or ``<tier>.hi`` / ``<tier>.lo`` by native format."""
     native = manager.impl
     tiers = [str(name) for name in manager._stats_cache_level_tier_names()]
     plan = manager._level_plan
@@ -45,7 +53,7 @@ def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
         return tuple(plan.names)
     has_table = bool(getattr(native, "has_virtual_levels", False))
     return tuple(
-        f"{tier}.{'lo' if (i > 0 and has_table and native.cache_precision(_level(i)) == CachePrecision.LOW) else 'hi'}"
+        f"{tier}.{'lo' if (i > 0 and has_table and _is_low_level(native, i)) else 'hi'}"
         for i, tier in enumerate(tiers)
     )
 
@@ -179,10 +187,13 @@ class CacheLevelsRuntime:
                 )
             )
         self.reader_layer_groups = groups
-        self.layer_group_ids = groups or self._converted_groups()
-        self.layer_group_id = int(self.layer_group_ids[0])
         self.method = manager._level_method
-        self.capacity = manager._cache_levels_capacity
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransferResult
+
+        self._level_by_name: Dict[str, Tuple[int, object]] = {
+            name: (idx, CacheLevel(idx)) for idx, name in enumerate(self.level_names)
+        }
+        self._transfer_result = TransferResult
         window = self.plan.choice.window if self.plan.choice.feature == MIXED_DTYPE else None
         self.window = window
         if window is not None:
@@ -193,37 +204,10 @@ class CacheLevelsRuntime:
         self.window_steps = 0
 
     def transition(self, src: str, dst: str) -> Tuple[str, Optional[str]]:
-        kind, op = self.manager.impl.transition_matrix()[self.level_names.index(src)][
-            self.level_names.index(dst)
+        kind, op = self.manager.impl.transition_matrix()[self._level_by_name[src][0]][
+            self._level_by_name[dst][0]
         ]
         return kind.name.lower(), _CONVERSION.get(op.name)
-
-    def _converted_groups(self) -> Tuple[int, ...]:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CachePrecision
-
-        native = self.manager.impl
-        kinds = layer_group_kinds(self.manager)
-        low = next(
-            (
-                lv
-                for lv in range(1, len(native.cache_tier_list))
-                if getattr(native, "has_virtual_levels", False)
-                and native.cache_precision(_level(lv)) == CachePrecision.LOW
-            ),
-            None,
-        )
-        groups = (
-            [
-                r["layer_group"]
-                for r in kinds
-                if _page_bytes(native, low, r["layer_group"])
-                not in (0, _page_bytes(native, 0, r["layer_group"]))
-            ]
-            if low is not None
-            else []
-        )
-        full = [r["layer_group"] for r in kinds if r["kind"] == "full history"]
-        return tuple(sorted(groups or full or [0], key=lambda g: (g not in full, g)))
 
     def kv_cache(self, request: object) -> Optional[object]:
         req_id = request if isinstance(request, int) else int(request.py_request_id)
@@ -259,46 +243,116 @@ class CacheLevelsRuntime:
         level: str,
         *,
         owner_info: Optional[dict] = None,
+        peer_cache: Optional[Dict[int, Tuple[np.ndarray, np.ndarray]]] = None,
     ) -> List[object]:
         """Move ``blocks`` of a running request to ``level``, enlisting active sharers not in hand-over."""
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import TransferResult
-
+        if not blocks:
+            return []
         manager = self.manager
         kv_cache = manager.kv_cache_map[request_id]
-        group = self.reader_layer_groups[0] if self.reader_layer_groups else self.layer_group_id
+        group = self.reader_layer_groups[0] if self.reader_layer_groups else 0
         info = owner_info if owner_info is not None else kv_cache.get_page_info(group)
         num_lockers = info["num_lockers"]
         shared = [b for b in blocks if int(num_lockers[b]) > 1]
+        dst_level_idx, dst_level = self._level_by_name[level]
+        tr_moved = self._transfer_result.MOVED
+        if not shared:
+            answers = list(manager.impl.transfer_blocks([kv_cache], [list(blocks)], dst_level)[0])
+            if peer_cache is not None and request_id in peer_cache:
+                moved = [b for b, a in zip(blocks, answers) if a == tr_moved]
+                if moved:
+                    if dst_level_idx == 0:
+                        peer_cache.pop(request_id, None)
+                    else:
+                        c_lv, c_slot = peer_cache[request_id]
+                        c_lv[moved] = dst_level_idx
+                        c_slot[moved] = -1
+            return answers
+
+        own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
+        if peer_cache is not None and request_id not in peer_cache:
+            peer_cache[request_id] = (own_lv.copy(), own_slot.copy())
         busy: set = set()
         others: Dict[int, List[int]] = {}
-        if shared:
-            own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
-            held = manager._cache_levels_handover or set()
-            for other_id, other in manager.kv_cache_map.items():
-                if other_id == request_id or not other.is_active:
-                    continue
+        held = manager._cache_levels_handover or set()
+        single_shared = len(shared) == 1
+        if single_shared:
+            b0 = shared[0]
+            own_lv0 = int(own_lv[b0])
+            own_slot0 = int(own_slot[b0])
+        else:
+            shared_arr = np.asarray(shared, dtype=np.intp)
+            own_lv_s = own_lv[shared_arr]
+            own_slot_s = own_slot[shared_arr]
+            shared_min = int(shared_arr.min())
+            shared_max = int(shared_arr.max())
+        for other_id, other in manager.kv_cache_map.items():
+            if other_id == request_id or not other.is_active:
+                continue
+            cached = peer_cache.get(other_id) if peer_cache is not None else None
+            if cached is None:
                 theirs = other.get_page_info(group)
-                t_lv, t_slot = np.asarray(theirs["level"]), np.asarray(theirs["slot"])
-                for b in shared:
-                    if b < len(t_lv) and t_lv[b] == own_lv[b] and t_slot[b] == own_slot[b]:
-                        if other_id in held:
-                            busy.add(b)
-                        else:
-                            others.setdefault(int(other_id), []).append(b)
+                t_lv = np.array(theirs["level"], copy=True)
+                t_slot = np.array(theirs["slot"], copy=True)
+                if peer_cache is not None:
+                    peer_cache[other_id] = (t_lv, t_slot)
+            else:
+                t_lv, t_slot = cached
+            n_t = len(t_lv)
+            if single_shared:
+                if b0 < n_t and int(t_lv[b0]) == own_lv0 and int(t_slot[b0]) == own_slot0:
+                    if other_id in held:
+                        busy.add(b0)
+                    else:
+                        others[int(other_id)] = [b0]
+            else:
+                if n_t <= shared_min:
+                    continue
+                if n_t > shared_max:
+                    matched = shared_arr[
+                        (t_lv[shared_arr] == own_lv_s) & (t_slot[shared_arr] == own_slot_s)
+                    ]
+                else:
+                    in_bounds = shared_arr < n_t
+                    sb = shared_arr[in_bounds]
+                    matched = sb[
+                        (t_lv[sb] == own_lv_s[in_bounds]) & (t_slot[sb] == own_slot_s[in_bounds])
+                    ]
+                if matched.size:
+                    if other_id in held:
+                        busy.update(matched.tolist())
+                    else:
+                        others[int(other_id)] = matched.tolist()
         handed = [b for b in blocks if b not in busy]
-        caches, lists = [kv_cache], [handed]
+        if not handed:
+            return [self._transfer_result.BUSY for _ in blocks]
+        caches, cache_ids, lists = [kv_cache], [request_id], [handed]
         for other_id, named in others.items():
-            clean = [b for b in named if b not in busy]
+            clean = [b for b in named if b not in busy] if busy else named
             if clean:
                 caches.append(manager.kv_cache_map[other_id])
+                cache_ids.append(other_id)
                 lists.append(clean)
-        answers = (
-            manager.impl.transfer_blocks(caches, lists, _level(self.level_names.index(level)))[0]
-            if handed
-            else []
-        )
+        all_answers = manager.impl.transfer_blocks(caches, lists, dst_level)
+        answers = all_answers[0]
+        if peer_cache is not None:
+            for rid, blks, ans in zip(cache_ids, lists, all_answers):
+                cached = peer_cache.get(rid)
+                if cached is None:
+                    continue
+                moved = [b for b, a in zip(blks, ans) if a == tr_moved]
+                if moved:
+                    if dst_level_idx == 0:
+                        peer_cache.pop(rid, None)
+                    else:
+                        c_lv, c_slot = cached
+                        c_lv[moved] = dst_level_idx
+                        c_slot[moved] = -1
+        if not busy:
+            return list(answers)
         by_block = dict(zip(handed, answers))
-        return [TransferResult.BUSY if b in busy else by_block[b] for b in blocks]
+        tr_busy = self._transfer_result.BUSY
+        return [tr_busy if b in busy else by_block[b] for b in blocks]
 
     def set_pressure_target(
         self, request: object, blocks: Sequence[int], level: Optional[str], layer_groups
@@ -306,7 +360,7 @@ class CacheLevelsRuntime:
         kv_cache = self.kv_cache(request)
         if kv_cache is None:
             return 0
-        target = None if level is None else self.level_names.index(level)
+        target = None if level is None else self._level_by_name[level][0]
         return int(
             kv_cache.mark_block_pressure_level([int(b) for b in blocks], target, list(layer_groups))
         )
@@ -326,7 +380,7 @@ class CacheLevelsRuntime:
             scope = ReuseScope(
                 lora_id=request.lora_task_id, salt=manager._derive_reuse_salt(request.cache_salt)
             )
-            target = None if level is None else self.level_names.index(level)
+            target = None if level is None else self._level_by_name[level][0]
             changed += int(manager.impl.mark_reuse_pressure_level(scope, tokens, target, groups))
         full_blocks = committed // self.tokens_per_block
         if full_blocks:
@@ -336,9 +390,11 @@ class CacheLevelsRuntime:
         return changed
 
     def _move_window(self, requests: Iterable[object]) -> None:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import TransferResult
-
+        tr_no_space = self._transfer_result.NO_SPACE
+        tr_busy = self._transfer_result.BUSY
+        tr_moved = self._transfer_result.MOVED
         group = self.reader_layer_groups[0]
+        peer_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         for req in requests:
             if getattr(req, "is_dummy_request", False) or not self.is_running(req):
                 continue
@@ -351,14 +407,21 @@ class CacheLevelsRuntime:
             if end <= covered and (retry is None or self.window_steps < retry[0]):
                 continue
             info = kv_cache.get_page_info(group)
-            levels = np.asarray(info["level"])[self.first_block : end]
+            own_lv = np.asarray(info["level"])
+            if peer_cache:
+                peer_cache[req_id] = (own_lv.copy(), np.array(info["slot"], copy=True))
+            levels = own_lv[self.first_block : end]
             blocks = (self.first_block + np.flatnonzero(levels == 0)).tolist()
-            answers = self.transfer(req_id, blocks, GPU_LO, owner_info=info) if blocks else []
+            answers = (
+                self.transfer(req_id, blocks, GPU_LO, owner_info=info, peer_cache=peer_cache)
+                if blocks
+                else []
+            )
             self._covered_end[req_id] = end
-            if not any(a in (TransferResult.NO_SPACE, TransferResult.BUSY) for a in answers):
+            if not any(a in (tr_no_space, tr_busy) for a in answers):
                 self._retry.pop(req_id, None)
                 continue
-            moved = any(a == TransferResult.MOVED for a in answers)
+            moved = any(a == tr_moved for a in answers)
             pause = 2 if end > covered or retry is None or moved else min(64, 2 * retry[1])
             self._retry[req_id] = (self.window_steps + pause, pause)
         self.window_steps += 1
