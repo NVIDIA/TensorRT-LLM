@@ -16,7 +16,7 @@
 import functools
 import os
 import weakref
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import torch
 from einops import rearrange, repeat
@@ -49,6 +49,9 @@ from .selective_state_update import \
     selective_state_update as selective_state_update_native
 from .selective_state_update import selective_state_update_mtp_ssm_cache_trtllm
 from .ssd_combined import mamba_chunk_scan_combined
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.common import BaseMambaCacheManager
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
@@ -640,9 +643,11 @@ class Mamba2Mixer(nn.Module):
             ssm_states[state_indices_p] = current_ssm_states
 
         if num_decodes > 0:
+            mamba_manager = cast("BaseMambaCacheManager",
+                                 attn_metadata.kv_cache_manager)
             is_target_verify = (spec_metadata is not None
-                                and spec_metadata.runtime_draft_len > 0 and
-                                attn_metadata.kv_cache_manager.is_speculative())
+                                and spec_metadata.runtime_draft_len > 0
+                                and mamba_manager.is_speculative())
             if is_target_verify:
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \

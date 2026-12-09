@@ -60,7 +60,7 @@ _LAYOUTS = {
 }
 
 
-def _make_decode_mixer() -> Mamba2Mixer:
+def _make_decode_mixer(*, exact_dynamics: bool = False) -> Mamba2Mixer:
     with torch.device("cuda"):
         mixer = Mamba2Mixer(
             d_model=256,
@@ -78,6 +78,13 @@ def _make_decode_mixer() -> Mamba2Mixer:
         for p in (mixer.conv1d.weight, mixer.conv1d.bias, mixer.D, mixer.dt_bias):
             p.copy_(torch.randn(p.shape, generator=gen, device="cuda") * 0.5)
         mixer.A.copy_(-0.5 - torch.rand(mixer.A.shape, generator=gen, device="cuda"))
+        if exact_dynamics:
+            mixer.conv1d.weight.zero_()
+            mixer.conv1d.weight[..., -1] = 1
+            mixer.conv1d.bias.zero_()
+            mixer.A.zero_()
+            mixer.D.zero_()
+            mixer.dt_bias.zero_()
     mixer.post_load_weights()
     assert mixer._use_flashinfer
     return mixer
@@ -195,3 +202,89 @@ def test_mamba2_decode_copies_misaligned_views(
     ref_out, ref_ssm_state = _run_decode_with_copies(mixer, monkeypatch)
     assert torch.equal(out, ref_out)
     assert torch.equal(ssm_state, ref_ssm_state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("verify_width", [3, 4], ids=["narrow", "full"])
+@torch.inference_mode()
+def test_mamba2_variable_width_forward_core(verify_width: int, monkeypatch: pytest.MonkeyPatch):
+    """Commit two verified inputs and resume single-token decode with spec metadata present."""
+    monkeypatch.setenv("TRTLLM_MAMBA2_MTP_USE_CUSTOM_OP", "1")
+    mixer = _make_decode_mixer(exact_dynamics=True)
+    batch, steps = 2, 4
+    slots = torch.tensor([5, 3], device="cuda", dtype=torch.int32)
+    scratch = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    cache = SimpleNamespace(
+        conv=torch.zeros(6, _CONV_DIM, _D_CONV - 1, **options),
+        temporal=torch.zeros(6, _HEADS, _HEAD_DIM, _D_STATE, **options),
+        intermediate_conv_window=torch.zeros(3, steps, _CONV_DIM, _D_CONV - 1, **options),
+        intermediate_ssm=torch.zeros(3, steps, _HEADS, _HEAD_DIM, _D_STATE, **options),
+    )
+    ref = SimpleNamespace(conv=cache.conv.clone(), temporal=cache.temporal.clone())
+    # With A=0 each step adds dt*B*x. These powers of two stay exact in BF16
+    # after SiLU/softplus and distinguish accepted, rejected and next inputs.
+    tokens = torch.zeros(batch, steps + 1, _D_IN_PROJ, **options)
+    x = tokens[:, :, _D_INNER : 2 * _D_INNER]
+    x[:] = torch.tensor([[16, 32, 64, 128, 32], [32, 64, 32, 16, 64]], **options)[:, :, None]
+    tokens[:, :, 2 * _D_INNER : _D_INNER + _CONV_DIM : _D_STATE] = 16
+    tokens[:, :, -_HEADS:] = 32
+
+    def forward(layer_cache, values, spec):
+        flat = values.reshape(-1, _D_IN_PROJ).contiguous()
+        mamba = SimpleNamespace(state_indices=slots)
+        metadata = SimpleNamespace(
+            num_contexts=0,
+            num_ctx_tokens=0,
+            num_tokens=flat.shape[0],
+            seq_lens=torch.full((batch,), flat.shape[0] // batch, dtype=torch.int32),
+            kv_cache_manager=SimpleNamespace(
+                mamba_layer_cache=lambda _: layer_cache,
+                is_speculative=lambda: True,
+                get_replay_state_update_metadata=lambda: None,
+                intermediate_state_indices=scratch,
+            ),
+        )
+        out = torch.empty(flat.shape[0], _D_INNER, **options)
+        mixer.forward_core(flat, metadata, mamba, spec, out)
+        return out.view(batch, -1, _D_INNER)
+
+    # Record dispatch while executing the real CUDA implementations.
+    calls = []
+    custom = mamba2_mixer_mod.selective_state_update_mtp_ssm_cache_trtllm
+    ordinary = mixer.selective_state_update_func
+
+    def custom_spy(*args, **kwargs):
+        calls.append(("custom", args[8]))
+        assert args[8] == steps
+        return custom(*args, **kwargs)
+
+    def ordinary_spy(*args, **kwargs):
+        calls.append(
+            ("verify", kwargs["cache_steps"]) if "cache_steps" in kwargs else ("decode", 1)
+        )
+        return ordinary(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(mamba2_mixer_mod, "selective_state_update_mtp_ssm_cache_trtllm", custom_spy)
+        m.setattr(mixer, "selective_state_update_func", ordinary_spy)
+        verified = forward(
+            cache, tokens[:, :verify_width], SimpleNamespace(runtime_draft_len=verify_width - 1)
+        )
+        cache.conv[slots.long()] = cache.intermediate_conv_window[scratch.long(), 1]
+        cache.temporal[slots.long()] = cache.intermediate_ssm[scratch.long(), 1]
+        committed = (cache.conv.clone(), cache.temporal.clone())
+        next_out = forward(cache, tokens[:, -1], SimpleNamespace(runtime_draft_len=0))
+    assert calls == [("custom" if verify_width == steps else "verify", steps), ("decode", 1)]
+
+    reference_outputs = [forward(ref, tokens[:, step], None) for step in range(2)]
+    accepted_conv, accepted_ssm = ref.conv.clone(), ref.temporal.clone()
+    for step in range(2, verify_width):
+        reference_outputs.append(forward(ref, tokens[:, step], None))
+    torch.testing.assert_close(verified, torch.cat(reference_outputs, dim=1), rtol=0, atol=0)
+    torch.testing.assert_close(committed[0], accepted_conv, rtol=0, atol=0)
+    torch.testing.assert_close(committed[1], accepted_ssm, rtol=0, atol=0)
+    ref.conv, ref.temporal = accepted_conv, accepted_ssm
+    torch.testing.assert_close(next_out, forward(ref, tokens[:, -1], None), rtol=0, atol=0)
+    torch.testing.assert_close(cache.conv, ref.conv, rtol=0, atol=0)
+    torch.testing.assert_close(cache.temporal, ref.temporal, rtol=0, atol=0)
