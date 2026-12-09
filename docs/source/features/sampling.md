@@ -218,10 +218,13 @@ modes.
 The Torch Sampler samples every non-greedy strategy (temperature, top-k, top-p, min-p and their
 combinations) with one fused kernel, which applies all the filters in a single launch and takes
 the sampling parameters and the random seed and offset per row. A seeded request's random stream
-therefore depends only on its own seed and how far it has decoded, not on where it sits in the
-batch. The sampled tokens can still differ across batch sizes, because the kernel picks its
-algorithm by the number of rows. The kernel computes the complete set of token sampling
-probabilities (after top-k / top-p masking etc.) only when the user requests them.
+therefore depends only on its own seed, prompt length and draws so far, not on where it sits in
+the batch. With one sampled token per step (no speculative decoding), a token's offset is its
+sequence position, prompt included, so a request whose prompt is an earlier request's prompt plus
+the first tokens it generated, with the same seed, draws the same random numbers at each position
+as the earlier request did. The sampled tokens can still differ across batch sizes, because the
+kernel picks its algorithm by the number of rows. The kernel computes the complete set of token
+sampling probabilities (after top-k / top-p masking etc.) only when the user requests them.
 
 Moreover, Torch Sampler internally batches requests with compatible sampling parameters. This
 can greatly reduce the overall latency of the sampling step when request batches are comprised

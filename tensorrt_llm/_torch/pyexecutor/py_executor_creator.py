@@ -1514,15 +1514,34 @@ def _create_py_executor(
                 if spec_config is not None:
                     kwargs[
                         "max_num_draft_tokens"] = spec_config.tokens_per_gen_step - 1
+                    # Heavy guided steps (DSpark's many rows per request) are built by the grammar
+                    # library's native batch fill; every other mode builds serially.
+                    kwargs["native_batch_fill"] = (
+                        spec_config.spec_dec_mode.is_dspark())
 
                 if spec_config is None or spec_config.spec_dec_mode.support_guided_decoder(
                 ):
                     # GuidedDecoder is applicable to non-speculative decoding and drafter-based speculative decoding.
+                    if llm_args.guided_decoding_rank_split:
+                        raise ValueError(
+                            "guided_decoding_rank_split is supported only with DSpark speculative decoding."
+                        )
                     guided_decoder = GuidedDecoder(**kwargs)
                     model_engine.drop_greedy_only_outputs()
                 elif spec_config.spec_dec_mode.support_capturable_guided_decoder(
                 ):
                     # CapturableGuidedDecoder is applicable to one-model speculative decoding.
+                    if llm_args.guided_decoding_rank_split:
+                        if not spec_config.spec_dec_mode.is_dspark():
+                            raise ValueError(
+                                "guided_decoding_rank_split is supported only with DSpark speculative decoding."
+                            )
+                        if mapping.is_multi_node():
+                            raise ValueError(
+                                "guided_decoding_rank_split needs all tensor parallel ranks on one node."
+                            )
+                        kwargs["rank_split"] = (mapping.tp_rank,
+                                                mapping.tp_size)
                     capturable_guided_decoder = CapturableGuidedDecoder(
                         **kwargs)
                     success = model_engine.set_guided_decoder(
@@ -1892,20 +1911,23 @@ def _create_py_executor(
             py_executor.shutdown()
             raise
 
-    _adjust_torch_mem_fraction(
+    torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
+        py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
 
     # Only the final executor advertises ready publishers.
     events = getattr(llm_args.kv_cache_config, "kv_events_config", None)
-    if (getattr(llm_args, "_openengine_discovery", None) is not None
-            and events is not None and events.enable_kv_cache_events
-            and events.publisher == "zmq"):
-        from tensorrt_llm.grpc.openengine.node import initialize_node_discovery
-        initialize_node_discovery(py_executor)
     try:
+        if (getattr(llm_args, "_openengine_discovery", None) is not None
+                and events is not None and events.enable_kv_cache_events
+                and events.publisher == "zmq"):
+            from tensorrt_llm.grpc.openengine.node import \
+                initialize_node_discovery
+            initialize_node_discovery(py_executor)
         from tensorrt_llm.executor.checkpoint import checkpoint_enabled
 
         from .checkpoint import NativeCheckpoint
@@ -1917,8 +1939,10 @@ def _create_py_executor(
                                       metric_name="worker_start_seconds"):
                 py_executor.start_worker()
     except BaseException:
-        if py_executor._openengine_node_server is not None:
+        if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
+        if isinstance(py_executor, PyExecutor):
+            py_executor._release_torch_mem_fraction()
         raise
 
     py_executor.metrics.update(initial_model_engine_metrics)

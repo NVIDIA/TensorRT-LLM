@@ -163,6 +163,13 @@ CommittedPage::CommittedPage(
 
 CommittedPage::~CommittedPage()
 {
+    // A committed host page leaving outside last-level eviction is handed off while its block link and slot still
+    // hold the data. Like every Block access here, it is skipped once KVCM2 is poisoned.
+    if (cacheLevel != kHotLevel && block != nullptr && hasValidSlot() && !hostDropHandled
+        && (manager->hostDropAsync() || manager->hasHostDropHook()))
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { manager->handOffDestroyedPage(*this); });
+    }
     if (block != nullptr)
     {
         // unlinkPage nulls storage[lc]->block (i.e. our member), so capture

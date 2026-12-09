@@ -590,15 +590,28 @@ void KvCacheManager::shutdown()
     //
     // The latch is read under the lock because it is normally set by a thread holding it: a read
     // taken before blocking would only say the cache was intact before this call started waiting.
+    //
+    // Every shutdown, poisoned included, takes the host-drop hook out: its Python callable may refer back
+    // to the manager's owner. Declared before the lock, so it is destroyed after the lock is released.
+    HostDropHook hostDropHook;
     auto const apiLock = lockExclusive();
+    auto const takeHostDropHook = [&]()
+    {
+        if (mStorage)
+        {
+            hostDropHook = mStorage->setHostDropHook({});
+        }
+    };
     if (Poison::poisoned() || mShutDown)
     {
+        takeHostDropHook();
         // Recorded on the poisoned path too: nothing will be released later either way, and the
         // destructor should not then report a missing shutdown() to a caller who made it.
         mShutDown = true;
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
+    takeHostDropHook();
     clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
 
