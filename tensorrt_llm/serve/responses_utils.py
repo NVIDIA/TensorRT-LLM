@@ -1734,7 +1734,7 @@ async def request_preprocess(
         },
         reasoning_parser=reasoning_parser,
         chat_template_kwargs=(
-            {} if use_harmony else reasoning_chat_template_kwargs(
+            None if use_harmony else reasoning_chat_template_kwargs(
                 request,
                 model_type=resolve_top_level_model_type(model_config))),
     )

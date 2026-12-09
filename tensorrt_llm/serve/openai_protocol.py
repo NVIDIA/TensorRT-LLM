@@ -1984,15 +1984,10 @@ class ResponsesRequest(OpenAIBaseModel):
         # Structured output
         guided_decoding = None
         if self.text is not None and self.text.format is not None:
-            effective_kwargs = (chat_template_kwargs if chat_template_kwargs
-                                is not None else getattr(
-                                    self, "chat_template_kwargs", None))
-            if not isinstance(effective_kwargs, dict):
-                effective_kwargs = None
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
                 self.text.format,
                 reasoning_parser=reasoning_parser,
-                chat_template_kwargs=effective_kwargs)
+                chat_template_kwargs=chat_template_kwargs)
 
         # Responses output carries no logprobs: leave them unset unless the
         # request asks for them with a positive top_logprobs.

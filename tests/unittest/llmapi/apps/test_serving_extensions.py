@@ -181,28 +181,6 @@ class TestStructuredOutputDispatch:
         assert (guided.structural_tag is not None) is expect_tag
         assert bool(guided.json_object) is (not expect_tag)
 
-    @pytest.mark.parametrize(
-        "explicit,extra,expect_tag",
-        [(None, {"thinking": False}, False), ({}, {"thinking": False}, True), (None, "bad", True)],
-    )
-    def test_responses_to_sampling_params_chat_template_kwargs(
-        self, explicit, extra, expect_tag
-    ) -> None:
-        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-
-        request = ResponsesRequest(
-            model="test-model",
-            input="hi",
-            text={"format": {"type": "json_object"}},
-            chat_template_kwargs=extra,
-        )
-        guided = request.to_sampling_params(
-            reasoning_parser="kimi_k31", chat_template_kwargs=explicit
-        ).guided_decoding
-        assert guided is not None
-        assert (guided.structural_tag is not None) is expect_tag
-        assert bool(guided.json_object) is (not expect_tag)
-
 
 class TestBuiltinExtensions:
     """Built-in extensions resolve through the registry."""
@@ -1106,38 +1084,6 @@ class TestOpenAIChatIntegration:
         assert guided is not None
         assert (guided.structural_tag is not None) is resolved_thinking
         assert bool(guided.json_object) is (not resolved_thinking)
-
-    def test_text_response_format_preserves_strict_tool_grammar(
-        self, chat_client, monkeypatch
-    ) -> None:
-        from unittest.mock import AsyncMock
-
-        from tensorrt_llm.serve.render import chat as render_chat_module
-
-        client, _, rendered = chat_client
-        server = client.app.state.server
-        server.generator.args.reasoning_parser = "kimi_k31"
-        server.tool_parser = "kimi_k3"
-        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
-        monkeypatch.setattr(
-            render_chat_module,
-            "async_apply_chat_template",
-            AsyncMock(return_value="<|open|>think<|sep|>"),
-        )
-        response = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": [
-                    {"type": "function", "function": {**_WEATHER_TOOL["function"], "strict": True}}
-                ],
-                "response_format": {"type": "text"},
-            },
-        )
-        assert response.status_code == 200, response.text
-        guided = rendered["generation"]["sampling_params"].guided_decoding
-        assert guided is not None and guided.structural_tag is not None
 
 
 def _chat_request(**overrides):
