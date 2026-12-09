@@ -312,6 +312,13 @@ class Qwen3CoderToolParser(BaseToolParser):
                         else line
                         for line in parameters.splitlines()
                     )
+                    # XGrammar allows any whitespace around a parameter value,
+                    # but extraction trims only the one newline the chat
+                    # template writes on each side. Allow just that newline,
+                    # so a value the grammar accepts is the value extracted.
+                    parameters = parameters.replace('">" [ \\n\\r\\t]*', '">" ("\\n")?').replace(
+                        '[ \\n\\r\\t]* "</parameter>"', '("\\n")? "</parameter>"'
+                    )
                     tag.content = structural_tag.GrammarFormat(grammar=parameters)
                 tag.end = "</function>\n</tool_call>"
         except (RuntimeError, jsonschema.ValidationError) as exc:
