@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     EngineStartupError,
     EngineUnavailableError,
     EngineUnsupportedError,
+    error_info_to_exception,
     redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
@@ -89,7 +90,12 @@ if TYPE_CHECKING:
         time_breakdown: _TimeBreakdownProto
         tensors: Sequence[_OutputTensorProto]
 
+    class _ErrorInfoProto(_ProtoMessageLike, Protocol):
+        message: str
+        engine_fatal: bool
+
     class _RowExtraProto(_ProtoMessageLike, Protocol):
+        error: _ErrorInfoProto
         prompt_info: _PromptInfoProto
         final_info: _FinalInfoProto
         tensors: Sequence[_OutputTensorProto]
@@ -550,6 +556,16 @@ def _queue_depth(queue: object) -> int:
         except (NotImplementedError, TypeError, ValueError):
             return 0
     return 0
+
+
+def _engine_fatal_message(row: wire_codec.FrameRow) -> str | None:
+    """Return the ErrorInfo message of an engine_fatal row, or None for any other row."""
+    if not isinstance(row.extra, ProtoMessage):
+        return None
+    extra = cast("_RowExtraProto", row.extra)
+    if not extra.HasField("error") or not extra.error.engine_fatal:
+        return None
+    return str(extra.error.message)
 
 
 class GenerationExecutorGrpcProxy(GenerationExecutor):
@@ -1250,11 +1266,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def _redact_response_item(
         self, res: ZmqStepResponse | ErrorResponse | ResponseWrapper
     ) -> ZmqStepResponse | ErrorResponse | ResponseWrapper:
-        """Redact raw endpoints/addresses from user-visible error messages.
-
-        Error rows that carry engine ErrorInfo fields become an ``ErrorResponse`` holding an
-        ``EngineRequestError``, so the caller keeps the error code, retry scope and HTTP status.
-        """
+        """Redact raw endpoints/addresses from user-visible error messages."""
         if isinstance(res, ErrorResponse):
             if not isinstance(res.error_msg, str):
                 # Typed errors are built from already redacted messages.
@@ -1267,31 +1279,53 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if isinstance(inner, ZmqStepResponse) and inner.has_error():
             raw_msg = str(inner.error_msg or "")
             safe_msg = redact_addresses(raw_msg, self.endpoint)
-            err_info = inner.error_info
-            if isinstance(err_info, dict) and isinstance(err_info.get("code"), int):
-                raw_field = err_info.get("field")
-                raw_scope = err_info.get("retry_scope")
-                return ErrorResponse(
-                    inner.client_id,
-                    EngineRequestError(
-                        int(err_info["code"]),
-                        safe_msg,
-                        retry_scope=(
-                            int(raw_scope)
-                            if isinstance(raw_scope, int)
-                            else int(pb.common_pb2.RETRY_SCOPE_NONE)
-                        ),
-                        field=raw_field if isinstance(raw_field, str) else None,
-                        engine_fatal=bool(err_info.get("engine_fatal", False)),
-                    ),
-                    inner.request_id,
-                )
             if safe_msg != raw_msg:
                 inner.error_msg = safe_msg
                 if isinstance(inner.error_info, dict) and "message" in inner.error_info:
                     inner.error_info = dict(inner.error_info)
                     inner.error_info["message"] = safe_msg
         return res
+
+    def _typed_row_errors(
+        self,
+        finalized: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
+        step_rsps: Sequence[ZmqStepResponse],
+    ) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
+        """Turn string ``ErrorResponse`` items of rows that carry ErrorInfo into typed errors.
+
+        ``finalize_step_responses`` keeps only the error message; the matching decoded row
+        still holds the ErrorInfo fields, which become an ``EngineRequestError`` so the
+        caller keeps the error code, retry scope, field and HTTP status.
+        """
+        info_by_client: dict[int, dict[str, object]] = {
+            int(rsp.client_id): rsp.error_info
+            for rsp in step_rsps
+            if rsp.has_error() and isinstance(rsp.error_info, dict)
+        }
+        if not info_by_client:
+            return finalized
+        out: list[ZmqStepResponse | ErrorResponse | ResponseWrapper] = []
+        for item in finalized:
+            info = (
+                info_by_client.get(int(item.client_id))
+                if isinstance(item, ErrorResponse) and isinstance(item.error_msg, str)
+                else None
+            )
+            if info is None:
+                out.append(item)
+                continue
+            proto_info = pb.common_pb2.ErrorInfo(message=str(item.error_msg))
+            for key in ("code", "retry_scope"):
+                value = info.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    setattr(proto_info, key, value)
+            proto_info.engine_fatal = info.get("engine_fatal") is True
+            field = info.get("field")
+            if isinstance(field, str) and field:
+                proto_info.field = redact_addresses(field, self.endpoint)
+            typed = error_info_to_exception(proto_info, target=self.endpoint)
+            out.append(ErrorResponse(item.client_id, typed, item.request_id))
+        return out
 
     def _deliver_responses(
         self, items: Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper]
@@ -1522,6 +1556,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
         """SessionClient frame_sink callback running on the background asyncio loop."""
+        # An engine_fatal row means the engine is unusable, even when its own request is
+        # no longer pending: remember it and mark the engine lost once rows are delivered.
+        fatal_row = next((row for row in rows if _engine_fatal_message(row) is not None), None)
         remapped_rows: list[wire_codec.FrameRow] = []
         client_row_flags: dict[int, int] = {}
         with self._results_lock:
@@ -1556,6 +1593,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 remapped_rows.append(row)
 
         if not remapped_rows:
+            if fatal_row is not None:
+                self._mark_engine_fatal_row(fatal_row)
             return
 
         # Decode with unlink_shm=False (gRPC sessions are inline-only and must never unlink
@@ -1673,28 +1712,17 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             f"(ignored): {abort_exc}"
                         )
 
-        self._deliver_responses(finalized)
+        self._deliver_responses(self._typed_row_errors(finalized, step_rsps))
+        if fatal_row is not None:
+            self._mark_engine_fatal_row(fatal_row)
 
-        # An engine_fatal row means the engine is unusable: fail every other pending
-        # request and stop admitting new ones instead of waiting for ENGINE_DEAD or health.
-        fatal_rsp = next(
-            (
-                rsp
-                for rsp in step_rsps
-                if rsp.has_error()
-                and isinstance(rsp.error_info, dict)
-                and bool(rsp.error_info.get("engine_fatal", False))
-            ),
-            None,
+    def _mark_engine_fatal_row(self, row: wire_codec.FrameRow) -> None:
+        """Fail every pending request and stop admitting new ones after an engine_fatal row."""
+        message = _engine_fatal_message(row) or ""
+        self._mark_engine_lost(
+            "Engine reported a fatal error on a response row",
+            log_detail=f"Engine reported engine_fatal for handle {int(row.handle)}: {message}",
         )
-        if fatal_rsp is not None:
-            self._mark_engine_lost(
-                "Engine reported a fatal error on a response row",
-                log_detail=(
-                    f"Engine reported engine_fatal for request {fatal_rsp.client_id}: "
-                    f"{fatal_rsp.error_msg}"
-                ),
-            )
 
     async def _watch_stream_accepted(self, client_id: int, stream: RequestStream) -> None:
         try:
@@ -1704,29 +1732,35 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         except Exception as exc:
             if self._closing or self.doing_shutdown:
                 return
+            fatal = isinstance(exc, EngineRequestError) and exc.engine_fatal
             with self._results_lock:
                 still_pending = client_id in self._results
-            if not still_pending:
-                return
-            if self._engine_dead or self._fatal_error is not None:
+            if still_pending and not (self._engine_dead or self._fatal_error is not None):
+                error: str | EngineRequestError
+                if isinstance(exc, EngineRequestError):
+                    # Keep code, retry_scope, field and HTTP status for the caller.
+                    error = EngineRequestError(
+                        exc.code,
+                        redact_addresses(exc.engine_message, self.endpoint),
+                        retry_scope=exc.retry_scope,
+                        field=(
+                            redact_addresses(exc.field, self.endpoint)
+                            if exc.field is not None
+                            else None
+                        ),
+                        engine_fatal=exc.engine_fatal,
+                        http_status=exc.http_status,
+                    )
+                else:
+                    error = redact_addresses(str(exc), self.endpoint)
+                self._deliver_responses([ErrorResponse(client_id, error, client_id)])
+            elif still_pending:
                 self._fail_all_pending_results(EngineDeadError(self._fatal_error))
-                return
-            error: str | EngineRequestError
-            if isinstance(exc, EngineRequestError):
-                # Keep code, retry_scope, field and HTTP status for the caller.
-                error = EngineRequestError(
-                    exc.code,
-                    redact_addresses(exc.engine_message, self.endpoint),
-                    retry_scope=exc.retry_scope,
-                    field=exc.field,
-                    engine_fatal=exc.engine_fatal,
-                    http_status=exc.http_status,
+            if fatal:
+                self._mark_engine_lost(
+                    "Engine rejected a request with a fatal error",
+                    log_detail=f"Engine rejected request {client_id} with engine_fatal: {exc}",
                 )
-            else:
-                error = redact_addresses(str(exc), self.endpoint)
-            self._deliver_responses([ErrorResponse(client_id, error, client_id)])
-            if isinstance(exc, EngineRequestError) and exc.engine_fatal:
-                self._mark_engine_lost("Engine rejected a request with a fatal error")
 
     async def _async_submit(
         self,
@@ -1933,7 +1967,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
         # Apply truncate_prompt_tokens before building GenerationResult so its
         # prompt_token_ids, prompt logprob alignment and token counts match the wire request.
-        if request.prompt_token_ids is not None:
+        if (
+            getattr(request.sampling_params, "truncate_prompt_tokens", None) is not None
+            and request.prompt_token_ids is not None
+        ):
             truncated_ids = apply_prompt_truncation(
                 request.prompt_token_ids, request.sampling_params
             )

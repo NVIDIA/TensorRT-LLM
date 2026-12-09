@@ -2618,8 +2618,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         p._error_queue = Queue()
         p._healthy = True
         p._verified_ready = True
+        p._reconnecting = False
         p._control_timeout = 2.0
         p._max_queued_responses = 16384
+        p._llm_args = None
+        p._session = None
+        p._loop = None
+        p._thread = None
         p._session_gen = 1
         p._results = {}
         p._results_lock = threading.Lock()
@@ -2698,6 +2703,24 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert not proxy_fatal._healthy
     with pytest.raises(EngineDeadError):
         res_other.result(timeout=5.0)
+    # An engine_fatal row whose own request is no longer pending still fails the engine.
+    proxy_gone = _make_proxy()
+    res_gone_other = _register(proxy_gone, 2, 402)
+    proxy_gone._on_frame_rows(1, [_error_row(401, engine_fatal=True)])
+    assert proxy_gone._engine_dead
+    with pytest.raises(EngineDeadError):
+        res_gone_other.result(timeout=5.0)
+    # ERROR_CODE_UNSPECIFIED is normalized to ERROR_CODE_INTERNAL like SubmitAck errors.
+    proxy_unspec = _make_proxy()
+    res_unspec = _register(proxy_unspec, 1, 501)
+    unspec_row = _error_row(501, engine_fatal=False)
+    unspec_row.extra.error.code = pb.common_pb2.ERROR_CODE_UNSPECIFIED
+    unspec_row.extra.error.ClearField("field")
+    proxy_unspec._on_frame_rows(1, [unspec_row])
+    with pytest.raises(EngineRequestError) as unspec_exc:
+        res_unspec.result(timeout=5.0)
+    assert unspec_exc.value.code == pb.common_pb2.ERROR_CODE_INTERNAL
+    assert unspec_exc.value.field is None
     with pytest.raises(EngineDeadError):
         proxy_fatal.submit(
             GenerationRequest(
@@ -2739,6 +2762,18 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
                 res_ack_other.result(timeout=5.0)
         else:
             assert 2 in proxy_ack._results
+
+    # A fatal SubmitAck rejection for a request that is no longer pending still fails the engine.
+    proxy_ack_gone = _make_proxy()
+    asyncio.run(
+        proxy_ack_gone._watch_stream_accepted(
+            7,
+            _RejectedStream(
+                EngineRequestError(pb.common_pb2.ERROR_CODE_INTERNAL, "boom", engine_fatal=True)
+            ),
+        )
+    )
+    assert proxy_ack_gone._engine_dead
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_proxy()
