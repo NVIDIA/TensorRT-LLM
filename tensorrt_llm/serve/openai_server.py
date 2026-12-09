@@ -3063,12 +3063,18 @@ class OpenAIServer(_VideoRoutesMixin):
                     raise
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            # Keep them as the int32 array: the request takes a flat array
-            # straight into its int32 wire buffer, so neither this process nor
-            # the pickle to the worker builds one Python int per token.
+            # A generation-only relay resolves no media, so it keeps them as
+            # the int32 array: the request takes a flat array straight into its
+            # int32 wire buffer, so neither this process nor the pickle to the
+            # worker builds one Python int per token. Any other request gets
+            # the list: expanding its media placeholders copies the ids into a
+            # list, which the executor takes only as Python ints.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:
-                request.prompt_token_ids = _decode_prompt_token_ids_b64(
+                prompt_token_ids = _decode_prompt_token_ids_b64(
                     request.prompt_token_ids_b64)
+                if resolve_media:
+                    prompt_token_ids = prompt_token_ids.tolist()
+                request.prompt_token_ids = prompt_token_ids
 
             rendered_prompt = None
             if request.prompt_token_ids is not None:

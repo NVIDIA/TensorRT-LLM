@@ -26,8 +26,9 @@ The engine is stubbed, so what these tests read is the prompt dict as it leaves
 import base64
 import io
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 from fastapi import FastAPI
@@ -241,3 +242,92 @@ def test_aggregated_request_keeps_media(route_client, media_kind):
     prompt = _post(route_client, media_kind, None)
 
     assert prompt[prompt_key]
+
+
+# One image placeholder, in a prompt sent as base64 int32 the way the router
+# relays prompt_token_ids_b64. Its first token is not the placeholder, as in any
+# prompt that starts with BOS.
+IMAGE_TOKEN_ID = 32
+B64_TOKEN_IDS = [1, IMAGE_TOKEN_ID, 2]
+IMAGE_TOKENS = 3
+
+
+def _b64_chat_body(disaggregated_params: dict | None) -> dict:
+    """The image request with its prompt as base64 int32 instead of a list."""
+    body = _chat_body("image_url", disaggregated_params)
+    del body["prompt_token_ids"]
+    body["prompt_token_ids_b64"] = base64.b64encode(
+        np.asarray(B64_TOKEN_IDS, dtype=np.int32).tobytes()
+    ).decode("ascii")
+    return body
+
+
+def _llava_next_processor():
+    """LLaVA-Next's input processor, built without a checkpoint."""
+    from tensorrt_llm._torch.models.modeling_llava_next import LlavaNextInputProcessor
+
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=8, torch_dtype=torch.float32),
+        torch_dtype=torch.float32,
+        image_token_index=IMAGE_TOKEN_ID,
+        vocab_size=64,
+    )
+    with patch("tensorrt_llm._torch.models.modeling_llava_next.AutoProcessor") as auto_processor:
+        auto_processor.from_pretrained.return_value = Mock(mm_special_token_ids=None)
+        return LlavaNextInputProcessor(
+            model_path="dummy_path", config=config, tokenizer=Mock(), trust_remote_code=True
+        )
+
+
+@pytest.mark.parametrize(
+    "disaggregated_params",
+    [None, {"request_type": "context_only"}],
+    ids=["aggregated", "context_only"],
+)
+def test_a_base64_prompt_with_media_reaches_the_executor_as_ints(
+    route_client, disaggregated_params
+):
+    """A request that keeps its media gets a base64 prompt as a list of Python ints.
+
+    The input processor expands the image placeholder in those ids, copying them
+    into a new list, and the executor's input check takes a list only of Python
+    ints. LLaVA-Next's expansion stands in for every processor that expands
+    token ids.
+    """
+    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    client, captured = route_client
+    response = client.post("/v1/chat/completions", json=_b64_chat_body(disaggregated_params))
+
+    assert response.status_code == 200, response.text
+    prompt = captured["inputs"]
+    assert prompt["multi_modal_data"]
+    expanded, _ = _llava_next_processor().expand_prompt_token_ids_for_mm(
+        prompt["prompt_token_ids"], [IMAGE_TOKENS]
+    )
+    submitted = []
+    executor = SimpleNamespace(
+        _maybe_initialize_iteration_results=lambda: None, submit=submitted.append
+    )
+    GenerationExecutor.generate_async(executor, expanded, SamplingParams(max_tokens=1))
+    (request,) = submitted
+    assert request.prompt_token_ids == [1, *[IMAGE_TOKEN_ID] * IMAGE_TOKENS, 2]
+
+
+def test_a_generation_only_relay_keeps_its_base64_prompt_as_int32(route_client):
+    """The relay resolves no media, so nothing expands its ids and they stay int32.
+
+    The request then takes the array straight into its int32 wire buffer.
+    """
+    client, captured = route_client
+    response = client.post(
+        "/v1/chat/completions", json=_b64_chat_body({"request_type": "generation_only"})
+    )
+
+    assert response.status_code == 200, response.text
+    prompt = captured["inputs"]
+    assert "multi_modal_data" not in prompt
+    token_ids = prompt["prompt_token_ids"]
+    assert isinstance(token_ids, np.ndarray) and token_ids.dtype == np.int32
+    assert token_ids.tolist() == B64_TOKEN_IDS
