@@ -49,6 +49,7 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
+    from defs.accuracy.accuracy_core import AccuracyTask
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
     from tensorrt_llm.evaluate.lm_eval import LmEvalEvaluator
@@ -102,8 +103,11 @@ class _AccuracyConfig:
     threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
+    task: str = "gsm8k"
 
     def __post_init__(self) -> None:
+        if self.task not in ("gsm8k", "gsm8k_inferencex"):
+            raise ValueError(f"Unsupported accuracy task: {self.task}")
         for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
             if name == "threshold" and value is None:
                 continue
@@ -335,10 +339,16 @@ class _Cluster:
             assert any("Using KvCacheTransceiverV2" in line for line in log), self.worker.log_path
 
 
-def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+def _accuracy_task(config: _AccuracyConfig) -> "AccuracyTask":
+    from defs.accuracy.accuracy_core import GSM8K, GSM8KInferenceX
+
+    task_class = {"gsm8k": GSM8K, "gsm8k_inferencex": GSM8KInferenceX}[config.task]
+    return task_class(config.model_name)
+
+
+def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
     from typing import cast
 
-    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
     from openai import OpenAI
 
     from tensorrt_llm.llmapi import SamplingParams
@@ -369,6 +379,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
         non_speculative_stats: list[tuple[int, int]] = []
+        finish_reasons: list[str] = []
         submitted = 0
 
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
@@ -395,6 +406,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
+            finish_reasons.append(choice.finish_reason)
             assert response.usage is not None
             prompt_tokens = len(
                 tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
@@ -436,32 +448,22 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             return SimpleNamespace(result=result)
 
         try:
-            task = GSM8K(config.model_name)
+            task = _accuracy_task(config)
             task.NUM_SAMPLES = config.request_count
-            task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
-            hypothesis = HypothesisTestingParams(
-                ref_accuracy=config.ref_accuracy,
-                threshold=config.threshold,
-                num_samples=config.request_count,
-                metric_name=task.METRIC_NAME,
-                alpha=task.ALPHA,
-                beta=task.BETA,
-                sigma=task.SIGMA,
-                higher_is_better=task.HIGHER_IS_BETTER,
-            )
+            if config.scores_filter is not None:
+                task.EVALUATE_KWARGS = {
+                    **task.EVALUATE_KWARGS,
+                    "scores_filter": config.scores_filter,
+                }
             evaluator = cast(
                 "LmEvalEvaluator",
                 task.create_evaluator(
                     config.request_count,
-                    dict(
-                        num_fewshot=5,
-                        log_samples=True,
-                        output_path=str(cluster.artifacts / "gsm8k"),
-                    ),
+                    dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
                 ),
             )
             assert evaluator.num_samples == config.request_count
-            gsm8k_task = evaluator.task_dict["gsm8k"]
+            gsm8k_task = evaluator.task_dict[config.task]
             gsm8k_task.set_config(
                 key="generation_kwargs",
                 value={
@@ -480,19 +482,18 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 **task.EVALUATE_KWARGS,
             )
             assert submitted == config.request_count, (submitted, config.request_count)
+            assert len(finish_reasons) == submitted
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            print(hypothesis.report(score), flush=True)
-            hypothesis.assert_passing(score)
             summary = dict(
                 score=score,
-                ref_accuracy=config.ref_accuracy,
-                threshold=hypothesis.threshold,
+                task=config.task,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
                 max_input_tokens=workload.input_len_mean,
                 max_output_tokens=workload.output_len_mean,
+                length_limited_requests=finish_reasons.count("length"),
             )
             if config.min_acceptance_length is not None:
                 evidence = generation_stats + non_speculative_stats
@@ -507,9 +508,31 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
-            (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
+            return summary
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+    from defs.accuracy.accuracy_core import HypothesisTestingParams
+
+    config = cluster.config.accuracy
+    task = _accuracy_task(config)
+    hypothesis = HypothesisTestingParams(
+        ref_accuracy=config.ref_accuracy,
+        threshold=config.threshold,
+        num_samples=config.request_count,
+        metric_name=task.METRIC_NAME,
+        alpha=task.ALPHA,
+        beta=task.BETA,
+        sigma=task.SIGMA,
+        higher_is_better=task.HIGHER_IS_BETTER,
+    )
+    summary = _evaluate_accuracy(cluster, server_url)
+    print(hypothesis.report(summary["score"]), flush=True)
+    hypothesis.assert_passing(summary["score"])
+    summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
+    (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 @pytest.fixture
@@ -722,3 +745,28 @@ def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
     """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(12000)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(180000)
+def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
+    """Collect the healthy 8k/1k MiniMax baseline before registering its stress gate."""
+    cluster = disagg_cluster
+    if cluster.rank:
+        _run_stress_test(cluster)
+    else:
+        print("BASELINE COLLECTION ONLY: no stress load or reference-accuracy gate", flush=True)
+        summary = _evaluate_accuracy(cluster, f"http://{cluster.hosts[0]}:{FRONTEND_PORT}")
+        summary["measurement_only"] = True
+        print(json.dumps(summary, indent=2), flush=True)
+        (cluster.artifacts / "baseline_collection.json").write_text(
+            json.dumps(summary, indent=2) + "\n"
+        )
+        cluster.check()
+        cluster.check_logs()
+        cluster.connection.sendall(b"D")
+        wait_for_signal(
+            cluster.connection, b"P", cluster.budget.timeout("peer_completion"), cluster.check_local
+        )
+    cluster.succeeded = True
