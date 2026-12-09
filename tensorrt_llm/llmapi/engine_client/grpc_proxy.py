@@ -626,6 +626,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         health_poll_interval: float = HEALTH_POLL_SECONDS,
         want_iteration_stats: bool = False,
         check_tokenizer_fingerprint: bool = True,
+        verify_tokenizer_files: bool = True,
         grpc_options: Sequence[tuple[str, object]] = (),
         wait_ready: bool = True,
         start_health_watcher: bool = True,
@@ -723,6 +724,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._max_queued_responses = int(max_queued_responses)
         self._want_iteration_stats = bool(want_iteration_stats)
         self._check_fingerprint = bool(check_tokenizer_fingerprint)
+        self._verify_tokenizer_files = bool(verify_tokenizer_files)
         self._grpc_options: list[tuple[str, object]] = list(grpc_options)
         self._on_engine_lost = on_engine_lost
 
@@ -893,13 +895,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=min(self._ready_timeout, max(self._control_timeout, 10.0))
             )
             self._session_gen += 1
-            if self._check_fingerprint and self._tokenizer is not None:
-                self._capabilities.check_tokenizer_fingerprint(
-                    self._tokenizer,
-                    self._hf_model_dir or None,
-                    tokenizer_dir=self._tokenizer_dir or None,
-                    strict=True,
-                )
+            self._verify_tokenizer_fingerprint()
         except BaseException:
             if self._session is not None:
                 try:
@@ -925,6 +921,36 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if start_health_watcher:
             self._health_task = asyncio.create_task(
                 self._watch_health(), name="grpc-proxy-health-watcher"
+            )
+
+    def _verify_tokenizer_fingerprint(self) -> None:
+        """Check the local tokenizer against the engine's CAP-02 fingerprint.
+
+        Without local tokenizer files (``verify_tokenizer_files=False``) only the
+        in-memory fields (vocab size, EOS and BOS ids) are compared.
+        """
+        if not self._check_fingerprint or self._tokenizer is None:
+            return
+        if self._verify_tokenizer_files:
+            self._capabilities.check_tokenizer_fingerprint(
+                self._tokenizer,
+                self._hf_model_dir or None,
+                tokenizer_dir=self._tokenizer_dir or None,
+                strict=True,
+            )
+            return
+        mismatches = [
+            mismatch
+            for mismatch in self._capabilities.check_tokenizer_fingerprint(
+                self._tokenizer, self._hf_model_dir or None, strict=False
+            )
+            if mismatch.item != "files_sha256"
+        ]
+        if mismatches:
+            detail = "; ".join(str(m) for m in mismatches)
+            raise EngineStartupError(
+                f"Tokenizer fingerprint mismatch with engine "
+                f"{self._capabilities.engine_name!r}: {detail}"
             )
 
     def _build_request_mapper(self) -> None:
@@ -992,13 +1018,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 pass
         if self._closing:
             return
-        if self._check_fingerprint and self._tokenizer is not None:
-            self._capabilities.check_tokenizer_fingerprint(
-                self._tokenizer,
-                self._hf_model_dir or None,
-                tokenizer_dir=self._tokenizer_dir or None,
-                strict=True,
-            )
+        self._verify_tokenizer_fingerprint()
         self._build_request_mapper()
         self._last_iter_seen_by_rank.clear()
         self._last_load_stat_key = None

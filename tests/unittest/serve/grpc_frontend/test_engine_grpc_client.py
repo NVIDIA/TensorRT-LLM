@@ -239,6 +239,27 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
     with pytest.raises(EngineStartupError, match="vocab_size"):
         CapabilityCache(caps_bad).check_tokenizer_fingerprint(tok, tmp_path, strict=True)
 
+    # Without local tokenizer files the proxy still compares the in-memory fields and ignores
+    # only the file hashes.
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy._check_fingerprint = True
+    proxy._verify_tokenizer_files = False
+    proxy._tokenizer = tok
+    proxy._hf_model_dir = str(tmp_path)
+    proxy._tokenizer_dir = ""
+    files_only_proto = pb.capabilities_pb2.TokenizerFingerprint()
+    files_only_proto.CopyFrom(proto_fp)
+    files_only_proto.files_sha256 = b"\x00" * 32
+    caps_files_only = _make_caps()
+    caps_files_only.tokenizer.CopyFrom(files_only_proto)
+    proxy._capabilities = CapabilityCache(caps_files_only)
+    proxy._verify_tokenizer_fingerprint()
+    proxy._capabilities = CapabilityCache(caps_bad)
+    with pytest.raises(EngineStartupError, match="vocab_size"):
+        proxy._verify_tokenizer_fingerprint()
+
     rng = pb.capabilities_pb2.FloatParamDomain(
         kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE,
         min_value=0.0,
@@ -1627,10 +1648,10 @@ def test_grpc_proxy_edge_cases_and_contracts(
     )
     assert captured_proxy_kwargs["hf_model_dir"] == tmp_path
     assert captured_proxy_kwargs["tokenizer_dir"] == tok_dir
-    assert captured_proxy_kwargs["check_tokenizer_fingerprint"] is True
+    assert captured_proxy_kwargs["verify_tokenizer_files"] is True
 
     # A separate tokenizer source that does not resolve must not be fingerprinted against the
-    # model directory: the strict check is skipped instead.
+    # model directory's tokenizer files: only the in-memory fields are checked.
     captured_proxy_kwargs.clear()
     GenerationExecutor.create(
         hf_model_dir=tmp_path,
@@ -1639,7 +1660,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         llm_args=SimpleNamespace(tokenizer="org/other-tokenizer", model="org/model"),
     )
     assert captured_proxy_kwargs["tokenizer_dir"] is None
-    assert captured_proxy_kwargs["check_tokenizer_fingerprint"] is False
+    assert captured_proxy_kwargs["verify_tokenizer_files"] is False
     monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
     # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
@@ -1667,6 +1688,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         proxy._hf_model_dir = ""
         proxy._tokenizer_dir = ""
         proxy._check_fingerprint = False
+        proxy._verify_tokenizer_files = True
         proxy._cap_notice_gen = 0
         proxy._session_gen = 1
         proxy._results = {}
