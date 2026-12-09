@@ -128,11 +128,14 @@ def decode_prompt_logprobs_proto(
         )
 
     if count == 0:
+        if plp_msg.topk_offsets:
+            offsets = _unpack_le_int(plp_msg.topk_offsets, "I", 1, "prompt_logprobs.topk_offsets")
+            if offsets[0] != 0:
+                raise EngineProtocolError(f"prompt_logprobs.topk_offsets[0]={offsets[0]} != 0")
         inline_cols: tuple[tuple[str, bytes], ...] = (
             ("ids", plp_msg.ids),
             ("sampled", plp_msg.sampled),
             ("rank", plp_msg.rank),
-            ("topk_offsets", plp_msg.topk_offsets),
             ("topk_ids", plp_msg.topk_ids),
             ("topk_logprobs", plp_msg.topk_logprobs),
         )

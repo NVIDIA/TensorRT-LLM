@@ -23,6 +23,7 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
     check_param_domain,
@@ -3220,7 +3221,9 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     assert looped._loop is None and looped._thread is None
 
 
-def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
+def test_prompt_logprobs_bounds_and_strict_column_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Reject oversized start/count/topk, trailing column bytes, and payload_ref."""
     # Oversized start with count=0 (e.g. 0xFFFFFFFF) must be rejected before allocation.
     plp_huge_start = pb.output_pb2.PromptLogprobs(start=0xFFFFFFFF, count=0, has_more=False)
@@ -3253,6 +3256,9 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
         decode_prompt_logprobs_proto(plp_huge_topk)
 
     # Cumulative topk count across continuation fragments is bounded in FrameDecoder.
+    # Use a small budget of 5 and send three 2-candidate fragments so the counter must genuinely
+    # accumulate across fragments (2 + 2 <= 5, then + 2 > 5).
+    monkeypatch.setattr(frame_decoder_mod, "_MAX_PROMPT_LOGPROBS_TOPK_ENTRIES", 5)
     decoder = FrameDecoder()
     frag1 = pb.output_pb2.PromptLogprobs(
         start=0,
@@ -3272,6 +3278,16 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
         topk_offsets=struct.pack("<2I", 0, 2),
         topk_ids=struct.pack("<2i", 12, 13),
         topk_logprobs=struct.pack("<2f", -0.3, -0.4),
+        has_more=True,
+    )
+    frag3 = pb.output_pb2.PromptLogprobs(
+        start=2,
+        count=1,
+        ids=struct.pack("<i", 14),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 14, 15),
+        topk_logprobs=struct.pack("<2f", -0.5, -0.6),
         has_more=False,
     )
     frame1 = wire_codec.encode_frame(
@@ -3292,8 +3308,6 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
     st = decoder.get_state(10, 0)
     assert st is not None
     assert st.prompt_logprobs_topk_entries == 2
-    # Simulate an almost-full cumulative topk budget so frag2 overflows the remaining cap.
-    st.prompt_logprobs_topk_entries = _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES - 1
     frame2 = wire_codec.encode_frame(
         [
             wire_codec.FrameRow(
@@ -3308,11 +3322,50 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
         ],
         frame_seq=2,
     )
+    decoder.decode(frame2)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 4
+    frame3 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[3],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag3)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
     with pytest.raises(EngineProtocolError, match="topk candidates"):
-        decoder.decode(frame2)
+        decoder.decode(frame3)
     assert decoder.get_state(10, 0) is None
 
-    # count=0 with non-empty inline column bytes must raise EngineProtocolError.
+    # count=0 accepts either omitted topk_offsets or a single [0] CSR offset, while rejecting
+    # non-zero offsets, bad offset lengths, or non-empty data columns.
+    plp_zero_csr = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<I", 0), has_more=False
+    )
+    decoded_zero_csr = decode_prompt_logprobs_proto(plp_zero_csr)
+    assert decoded_zero_csr.start == 0
+    assert decoded_zero_csr.ids == []
+    assert decoded_zero_csr.complete is True
+
+    plp_zero_bad_offset = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<I", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_bad_offset)
+
+    plp_zero_extra_offsets = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<2I", 0, 0), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_extra_offsets)
+
     plp_zero_trailing = pb.output_pb2.PromptLogprobs(
         start=0, count=0, ids=struct.pack("<i", 1), has_more=False
     )
@@ -3584,9 +3637,37 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("peer:fd00::1 refused", "ipv6:[fd00::1]:50051") == "peer:<engine> refused"
     )
+    # Hex-ending label prefixes (backend:, failed:, node1:) must not suppress bare IPv6 redaction.
+    for labeled in ("backend:fd00::1", "failed:fd00::1", "node1:fd00::1"):
+        prefix = labeled.split(":", 1)[0]
+        assert redact_addresses(f"{labeled} refused", "ipv6:[fd00::1]:50051") == (
+            f"{prefix}:<engine> refused"
+        )
+    # Non-hex tokens and longer IPv6 addresses sharing a prefix/suffix remain untouched.
     assert (
         redact_addresses("peer fe80::1 and ::1:2 failed", "[::1]:50051")
         == "peer fe80::1 and ::1:2 failed"
+    )
+    assert (
+        redact_addresses("ns::1 and ::1ms and fe80::1%enp0s3", "[::1]:50051")
+        == "ns::1 and ::1ms and fe80::1%enp0s3"
+    )
+    assert (
+        redact_addresses("peer fe80::1%enp0s3 stayed", "ipv6:[fe80::1%en]:50051")
+        == "peer fe80::1%enp0s3 stayed"
+    )
+    # Unbracketed ipv6: targets (::1, fd00::1, fe80::1%eth0) route through IPv6 variant logic.
+    assert (
+        redact_addresses("peer ::1 and fe80::1 refused", "ipv6:::1")
+        == "peer <engine> and fe80::1 refused"
+    )
+    assert (
+        redact_addresses("peer fd00::1 and fd00: other", "ipv6:fd00::1")
+        == "peer <engine> and fd00: other"
+    )
+    assert (
+        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:fe80::1%eth0")
+        == "peer <engine> refused"
     )
     # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
     assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
@@ -3598,6 +3679,14 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("peer ipv4:///10.0.0.1:50051,10.0.0.2:50052 failed")
         == "peer <engine> failed"
+    )
+    # Exact UDS socket paths containing embedded IP:port are redacted as a single unit.
+    assert (
+        redact_addresses(
+            "cannot open /run/private/10.0.0.1:50051.sock",
+            "unix:///run/private/10.0.0.1:50051.sock",
+        )
+        == "cannot open <engine>"
     )
     # Non-IPv6 bracketed numbers must not be falsely redacted.
     assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
@@ -3620,7 +3709,8 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     )
     assert redact_addresses("(unix:///tmp/a.sock), retry") == "(<engine>), retry"
 
-    # Relative unix:/unix-abstract: and portless dns:/unix:// names are token-anchored so normal words stay intact.
+    # Relative unix:/unix-abstract: and portless dns:/unix:// names are token-anchored, and
+    # short (1-3 char) relative/abstract names or colon-containing abstract names do not corrupt prose.
     assert (
         redact_addresses("request unsupported on engine", "unix-abstract:port")
         == "request unsupported on engine"
@@ -3628,6 +3718,22 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert (
         redact_addresses("failed on port (unix-abstract:port)", "unix-abstract:port")
         == "failed on <engine> (<engine>)"
+    )
+    assert (
+        redact_addresses("failed to connect with id 12", "unix:to")
+        == "failed to connect with id 12"
+    )
+    assert (
+        redact_addresses("failed to connect with id 12", "unix-abstract:id")
+        == "failed to connect with id 12"
+    )
+    assert (
+        redact_addresses("xsvc:foo and svc:fooy stayed", "unix-abstract:svc:foo")
+        == "xsvc:foo and svc:fooy stayed"
+    )
+    assert (
+        redact_addresses("connect to svc:foo failed", "unix-abstract:svc:foo")
+        == "connect to <engine> failed"
     )
     assert (
         redact_addresses("request unsupported on engine", "unix:port")
