@@ -24,13 +24,13 @@ The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fast
 
 ## Attention and parallelism
 
-The [H3 attention layer](components/attention/layer.py) owns projections, normalization, RoPE, and layer-boundary input validation against each adapter's `accepted_inputs`. Under [components/attention/](components/attention/), each adapter module mirrors one [catalog/attention/](../../catalog/attention/) entry, recipes and thresholds are modes of that class, [dispatch.py](components/attention/dispatch.py) resolves the claiming class once at load via `claims()` and `build()`, and model-level facts (`key_padding`, `padding_delivery`, `accepted_inputs`, `padded_config_description`) live on the adapter classes rather than backend-name branches.
+[components/attention/](components/attention/) wraps one [catalog/attention/](../../catalog/attention/) entry per adapter module, selected once at load in [dispatch.py](components/attention/dispatch.py), with model-facing capabilities declared on the adapter classes.
 
-Known H3 exceptions:
+H3 exceptions:
 
-- `vanilla.py` (`H3VanillaAttention`) wraps PyTorch SDPA directly and has no `catalog/attention/` entry.
-- Unquantized TRTLLM context and TRTLLM SOL trim trailing padding via a host `valid_seq_len` prefix (`H3PaddingDelivery.HOST_PREFIX`) even though the underlying TRTLLM catalog ops declare `KeyPadding.NONE`.
-- Scheduled sparse attention ([scheduled_sparse.py](components/attention/scheduled_sparse.py)) switches between dense and sparse children by `dense_layers`, `disabled_until_timestep`, and CUDA-graph `sparse_attn_phase`, and `sol.py` retains a dense fallback when `sol_attention` reports a runtime ineligibility reason.
+- `vanilla.py` wraps PyTorch SDPA directly with no catalog entry.
+- Unquantized TRTLLM context and TRTLLM SOL trim trailing padding via a host `valid_seq_len` prefix while their catalog ops declare `KeyPadding.NONE`.
+- [scheduled_sparse.py](components/attention/scheduled_sparse.py) switches between dense and sparse adapters across layers and denoising steps, and `sol.py` falls back to dense attention when the CuTe SOL kernel is ineligible for the runtime shape.
 
 ```text
 TP       project local heads -> attention on those heads -> output projection and sum
