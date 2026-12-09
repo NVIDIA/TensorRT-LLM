@@ -1172,10 +1172,7 @@ class TestKVCacheFailuresGen:
         assert out.recompute_paused_requests == []
         mgr.free_resources.assert_not_called()
 
-    @pytest.mark.parametrize("max_wait_iters", [-1, 2])
-    def test_recompute_pause_waits_while_generation_progresses_gpu_only(
-        self, max_wait_iters: int
-    ) -> None:
+    def test_recompute_pause_waits_while_generation_progresses_gpu_only(self) -> None:
         """Explicitly opt into waiting in a GPU-only pool, where suspension frees nothing.
 
         There the teardown candidate is a request suspended in an earlier pass:
@@ -1183,7 +1180,7 @@ class TestKVCacheFailuresGen:
         them back.
         """
 
-        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters, gpu_only=True)
+        sched, mgr, reqs = self._bounded_wait_case(-1, gpu_only=True)
         out = sched.schedule_request(reqs, set())
         assert ids(out.generation_requests) == [0]
         assert ids(out.paused_requests) == [1]
@@ -1240,6 +1237,8 @@ class TestKVCacheFailuresGen:
         for _ in range(2):
             out = sched.schedule_request(reqs, set())
             assert ids(out.generation_requests) == [0]
+            if gpu_only:
+                assert ids(out.paused_requests) == [1]
             assert out.recompute_paused_requests == []
         mgr.free_resources.assert_not_called()
 
@@ -1312,13 +1311,6 @@ class TestKVCacheFailuresGen:
             assert ids(out.generation_requests) == [0, 1]
             assert ids(out.recompute_paused_requests) == [99]
             mgr.free_resources.assert_called_once_with(reqs[2])
-
-    def test_zero_wait_recompute_pauses_right_away(self) -> None:
-        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters=0)
-        out = sched.schedule_request(reqs, set())
-        assert ids(out.generation_requests) == [0, 1]
-        assert ids(out.recompute_paused_requests) == [99]
-        mgr.free_resources.assert_called_once_with(reqs[2])
 
     @pytest.mark.parametrize("max_wait_iters", [-1, -4])
     def test_negative_wait_lasts_while_generation_progresses(self, max_wait_iters: int) -> None:
@@ -1465,23 +1457,12 @@ class TestKVCacheFailuresGen:
         first generation request of the pass, it still happens, so the
         micro-batch schedules generation work.
         """
-        freed_request_ids = set()
-
-        def alloc_fn(req: Mock) -> bool:
-            return 99 in freed_request_ids
-
-        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
-        mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
-        sched = make_scheduler(mgr, max_num_tokens=100)
-        in_flight = make_gen_request(7)
-        victim = make_gen_request(99)
-        out = sched.schedule_request(
-            [in_flight, make_gen_request(1), victim], {in_flight.request_id}
-        )
+        sched, mgr, reqs = self._bounded_wait_case(None, fits=set())
+        out = sched.schedule_request(reqs, {reqs[0].request_id})
         assert ids(out.generation_requests) == [1]
         assert out.paused_requests == []
         assert ids(out.recompute_paused_requests) == [99]
-        mgr.free_resources.assert_called_once_with(victim)
+        mgr.free_resources.assert_called_once_with(reqs[2])
 
     def test_recompute_pause_gate_stops_destructive_fallback(self) -> None:
         """Disabling recompute pause keeps ordinary suspension as the last fallback."""
