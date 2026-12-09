@@ -5,11 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Copy Plan (H2D / D2D Optimization)
 
-## Overview
+## Introduction
 
 Eliminates per-step host-to-device and device-to-device launch chains between decode CUDA graph replays by staging copies into a single pack (`CopyPlan`), skipping unchanged buffers (`DeviceCopyBuffer`), and optionally issuing the final scatter from the replayed graph's own prologue (`InGraph`). See also [Per-Step Device Copies: the Copy Plan](../device-copy-plan.md).
 
-## Core Pattern
+## Usage in Modeling V2
 
 ```python
 from tensorrt_llm._torch.pyexecutor.device_copy import (
@@ -39,10 +39,10 @@ kv_table_buf = DeviceCopyBuffer(dev_kv_table, site=MySite.KV_TABLE, pin_memory=T
 kv_table_buf.update(host_kv_table, changed_span=True)
 ```
 
-## Usage in Modeling V2
+## Reference
 
-- `tensorrt_llm/_torch/pyexecutor/device_copy.py`, `DecoderRunner`, and `dwdp` implement `CopyPlan` as the active runtime copy mechanism going forward.
-- Earlier Modeling V2 targets (`minimax_m3`, `deepseek_v41`, `glm_moe_dsa`) were authored prior to `CopyPlan` and still use the legacy `RuntimeHooks(pack_step_inputs=True, skip_unchanged_h2d=True)` switches; new ModelCores should adopt `CopyPlan` directly.
+- **Decode CUDA graph replays & DWDP (`tensorrt_llm/_torch/pyexecutor/device_copy.py`, `tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py`, `tensorrt_llm/_torch/modules/dwdp/`)**: `CopyPlan` is implemented in the shared decoder runner for per-step decode graph inputs (position IDs, KV/prompt lengths, graph static buffers, speculative Philox RNG seeds/offsets) and in DWDP weight prefetch plans.
+- **Current Modeling V2 targets (`minimax_m3`, `deepseek_v41`, `glm_moe_dsa`)**: were authored before `CopyPlan` landed and still use the legacy `RuntimeHooks` switches (`pack_step_inputs`, `skip_unchanged_h2d`). No target under `modeling_v2/models/` declares `copy_plan` yet; new ModelCores should adopt `CopyPlan` directly instead of adding legacy users.
 
 ## Pitfalls & Notes
 

@@ -5,15 +5,17 @@ SPDX-License-Identifier: Apache-2.0
 
 # Fused Speculative Decoding
 
-## Overview
+## Introduction
 
-Sets `spec_worker = None` and executes target verification, token sampling/acceptance, state commits, and the draft chain inside the ModelCore's own `forward`, enabling the entire speculative step to capture into a single CUDA graph.
+Sets `self.spec_worker = None` and executes target verification, token sampling/acceptance, state commits, and the draft chain inside the ModelCore's own `forward`, enabling the entire speculative step to capture into a single CUDA graph.
 
-## Core Pattern
+## Usage in Modeling V2
 
 ```python
 class MyFusedSpecForCausalLM(DecoderModelForCausalLM):
-    spec_worker = None  # disable external SpecWorker
+    def __init__(self, model_config):
+        super().__init__(...)
+        self.spec_worker = None  # disable external SpecWorker
 
     def validate_request(self, request) -> None:
         # Required if forward samples in-kernel and returns empty logits
@@ -47,11 +49,11 @@ class MyFusedSpecForCausalLM(DecoderModelForCausalLM):
         }
 ```
 
-## Usage in Modeling V2
+## Reference
 
-- `glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused`: runs one-model MTP-Eagle in PyTorch (`Glm5NextMtpStep`), including verification, `strict_accept`, KDA state commit, and the MTP draft loop.
-- `glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4`: executes verify, in-kernel greedy/Gumbel-max sampling, and the MTP draft chain via a native C++ `StepProgram`, returning empty `logits`.
-- `glm5_next/routing.py`: routes to the fused ModelCore first and falls back to the split sibling (`glm_5_3_flash_nvfp4__sm_100__default`) for unsupported speculative modes (dynamic trees, `draft_len_schedule`, guided decoding).
+- **In-forward MTP-Eagle in PyTorch** (`glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused`): sets `self.spec_worker = None` and runs target verify, `strict_accept`, KDA `update_mamba_states`, and the 1-layer MTP draft loop inside `forward` via `Glm5NextMtpStep` for uniform linear speculative decoding.
+- **In-forward MTP-Eagle via native C++ `StepProgram`** (`glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4`): runs verify, in-kernel greedy/Gumbel-max sampling, KDA replay updates, and the 3-draft MTP chain in a single `StepProgram` call (`spec_step`), returning empty `logits`.
+- **Route fallback & split peers** (`glm5_next/routing.py`): prioritizes the fused ModelCore for supported deployments and falls back to the split sibling (`glm_5_3_flash_nvfp4__sm_100__default`) for dynamic trees, `draft_len_schedule`, guided decoding, or DWDP. Other Modeling V2 families (`deepseek_v3`, `qwen4_exp`, `kimi_k3_vl`, `kimi_k31`, `minimax_m3`, `mistral_large4`) use split speculative workers.
 
 ## Pitfalls & Notes
 

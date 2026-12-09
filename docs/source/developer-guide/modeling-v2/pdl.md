@@ -5,11 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Programmatic Dependent Launch (PDL)
 
-## Overview
+## Introduction
 
 Allows a consumer kernel to launch early—preloading static weights or issuing non-binding L2 prefetches before `griddepcontrol.wait()`—and synchronize on `griddepcontrol.launch_dependents()` from the producer only when reading dynamic producer outputs.
 
-## Core Pattern
+## Usage in Modeling V2
 
 ```python
 # 1. Target constant + routing check (kimi_k3_vl/ops/common/sm107_launch.py)
@@ -30,11 +30,13 @@ def kernel(self, mA, mW, mOut, ...):
 self.kernel(...).launch(grid=..., block=..., stream=stream, use_pdl=self.pdl)
 ```
 
-## Usage in Modeling V2
+## Reference
 
-- **Constant gating at route time** (`kimi_k3_vl/ops/common/sm107_launch.py`): SM107 targets hardcode `USE_PDL = True` and `routing.py` declines deployments that disable `TRTLLM_ENABLE_PDL`, avoiding per-layer env checks.
-- **Static weight & index preloading** (`qwen4_exp`, `mistral_large4`): decode GEMVs, fused all-reduce + RMSNorm, and sparse indexer kernels load static weights or page indices ahead of `griddepcontrol_wait()`.
-- **Early trigger + pre-wait prefetch** (`minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep/idx_pdl.py`): fires `launch_dependents` immediately after the producer's own `griddepcontrol.wait()` instead of at kernel exit, while the reader L2-prefetches pages prior to waiting.
+PDL is concentrated in **Decode / low-M paths** (where launch and weight-streaming latency dominate) and is also enabled on selected **Prefill / phase-shared kernels**:
+
+- **Decode GEMVs & small-M projections**: `qwen4_exp` (`bf16_gemv_pdl.py` for `<=4` decode rows, `fp8_gemv.py`, `nvfp4_gemv.py`, `low_m_bf16_mm.py`, `mid_rows_mm.py` for 17–256 decode rows); `glm5_next` (`glm_5_3_flash_fp8__sm_10x__tp4/ops/gemm/low_m_bf16_gemm.py` for `M <= 32`); `kimi_k3_vl` (`k3_decode_gemv`, `k3_ctm_gemv`, `k3_fp8w_lowm`); `minimax_m3` (`m3_mx_gemv_kernel.py`, `m3_lowm_splitk.py`); `mistral_large4` (`_fused_fp8_quant_gemv.py`).
+- **Decode sparse attention, indexer & collectives**: `qwen4_exp` (`qsa_paged_sparse_gqa_decode.py`, `qsa_paged_sparse_gqa_nvfp4_decode.py`, `_verify.py`, `qwen4_exp_attn_decode_prologue.py`); `deepseek_v41` (`csa2_indexer_decode.py`, `csa2_indexer_split_row.py`); `mistral_large4` (`_ds_mla_sparse_decode_kernel.py`, `_radix_topk_decode.py`, `_lamport.py`); `glm5_next` (`sparse_mla_decode.py`, `mhc_ar_boundary.py` for `<=8` decode rows, `decode_moe.py`); `minimax_m3` (`minimax_m3_1_flash_nvfp4__sm_107__dep/idx_pdl.py`, pure-decode early trigger after producer wait + 6-page pre-wait L2 prefetch).
+- **Prefill & phase-shared ops**: `kimi_k3_vl` SM107 targets enforce `USE_PDL = True` (`ops/common/sm107_launch.py`) in both the context target (`kimi_k3_nvfp4__sm_107__tp1`) and generation targets (`dep16`, `helix8`) for `rms_norm_gated` and MoE kernels; `qwen4_exp` (`qsa_rowtile_attention_cute.py`), `mistral_large4` (`cute_dsl_allreduce_add_rmsnorm.py`, `cute_dsl_indexer_q_side_fused.py`, `fp8_quantize_1x128_packed_ue8m0.py`), and `glm5_next` (`rms_norm_gated_token_major.py`) also launch with PDL.
 
 ## Pitfalls & Notes
 

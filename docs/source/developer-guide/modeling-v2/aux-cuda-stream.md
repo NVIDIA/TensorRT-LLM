@@ -5,11 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Aux CUDA Stream
 
-## Overview
+## Introduction
 
 Uses the engine-provided `aux_stream` and CUDA events to run independent work concurrently during CUDA graph capture, or to move stream-blocking copies off the main compute stream, while guarding tensor lifetimes with `record_stream` outside graph capture.
 
-## Core Pattern
+## Usage in Modeling V2
 
 ```python
 import torch
@@ -34,11 +34,13 @@ else:
     res0, res1 = fn0(), fn1()
 ```
 
-## Usage in Modeling V2
+## Reference
 
-- **Operator concurrency** (`kimi_k31/ops/common/multi_stream.py`, `kimi_k3_vl/ops/common/sm107_streams.py`): `maybe_execute_in_parallel` / `fork_join` overlap MLA `bmm` with RoPE, KDA projections, and shared vs. routed MoE branches across `kimi_k31`, `kimi_k3_vl`, `deepseek_v41`, and `minimax_m3`.
-- **SM partitioning via Green Contexts** (`minimax_m3/ops/green_partition.py`, `minimax_m3_1_flash_nvfp4__sm_107__dep/se_side.py`): splits device SMs (e.g. 184 main / 28 side) into disjoint streams so side-stream work cannot contend for SMs with persistent main-stream grids.
-- **PDL-preserving copy forks** (`minimax_m3/m31_capture_fork.py`): forks `cudaMemcpy2DAsync` hidden-state capture copies onto a side stream and joins after the decoder stack so main-stream kernels keep their PDL edges.
+- **Decode & Prefill CUDA graph capture (`do_multi_stream()`)**:
+  - **Shared vs. routed MoE**: `glm5_next` (`sm_100__default`, `sm_100__default_mtp_fused`), `glm_moe_dsa` (`sm_107__low_latency`), `kimi_k31`, `kimi_k3_vl`, `minimax_m3`, and `mistral_large4` (`sm_107__tp`) run shared experts concurrently with routed MoE via `maybe_execute_in_parallel` / `fork_join` (`kimi_k31/ops/common/multi_stream.py`, `kimi_k3_vl/ops/common/sm107_streams.py`).
+  - **Projections, RoPE & cache updates**: `kimi_k31` and `kimi_k3_vl` overlap KDA `qkvg` vs. `(beta, g)`, MLA `w_uk` vs. RoPE/cache update, and `q` vs. `compressed_kv`; `qwen3_5` (`qwen3_8_27b_nvfp4__sm_120__tp1`) overlaps `in_proj_qkvz` vs. `in_proj_ba` in both Decode (`maybe_execute_in_parallel`) and Prefill above `_BA_FORK_MIN_ROWS` (explicit CUDA events); `minimax_m3` overlaps Q/K/V vs. indexer projections and speculative draft forks (`_m3_fc_fork`).
+- **Decode MegaMoE SM isolation** (`minimax_m3/ops/green_partition.py`, `minimax_m3_1_flash_nvfp4__sm_107__dep/se_side.py`): uses CUDA Green Contexts on 212-SM devices (184 main / 28 side SM split) for 65–128-row decode buckets so side-stream shared experts cannot contend with persistent main-stream grids.
+- **Decode Eagle3 capture fork** (`minimax_m3/m31_capture_fork.py`): forks `cudaMemcpy2DAsync` hidden-state capture copies onto a side stream during decode layers and joins after the decoder stack so main-stream kernels retain their PDL edges.
 
 ## Pitfalls & Notes
 
