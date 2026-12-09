@@ -210,6 +210,16 @@ def test_h3_attention_claims_are_disjoint_and_consistent(
     assert takes_token_tags(config) is expected_tags
 
 
+def _cpu_model_config(attention: AttentionConfig) -> DiffusionModelConfig:
+    return DiffusionModelConfig.model_construct(
+        attention=attention,
+        attention_metadata_state={},
+        quant_config=None,
+        component_name=None,
+        pretrained_config=None,
+    )
+
+
 @pytest.mark.cpu_only
 def test_h3_attention_resolver_rejects_unknown_and_overlapping_claims(monkeypatch):
     unknown = AttentionConfig.model_construct(
@@ -221,7 +231,7 @@ def test_h3_attention_resolver_rejects_unknown_and_overlapping_claims(monkeypatc
     assert resolve_h3_attention_cls(unknown) is None
     with pytest.raises(ValueError, match="backend='CUTEDSL'.*SageQuantAttentionConfig"):
         create_h3_attention(
-            DiffusionModelConfig.model_construct(attention=unknown, attention_metadata_state={}),
+            _cpu_model_config(unknown),
             num_heads=2,
             head_dim=128,
             layer_idx=0,
@@ -250,11 +260,8 @@ def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkey
         ("CUTEDSL", H3CuteFMHAAttention),
     ):
         built = create_h3_attention(
-            DiffusionModelConfig(
-                attention=AttentionConfig.model_construct(
-                    backend=backend, sparse_attention_config=skip
-                ),
-                attention_metadata_state={},
+            _cpu_model_config(
+                AttentionConfig.model_construct(backend=backend, sparse_attention_config=skip)
             ),
             num_heads=2,
             head_dim=128,
@@ -269,9 +276,8 @@ def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkey
 
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
     bf16_sol = create_h3_attention(
-        DiffusionModelConfig(
-            attention=AttentionConfig(backend="TRTLLM", sparse_attention_config=sol),
-            attention_metadata_state={},
+        _cpu_model_config(
+            AttentionConfig.model_construct(backend="TRTLLM", sparse_attention_config=sol)
         ),
         num_heads=2,
         head_dim=128,
@@ -283,13 +289,12 @@ def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkey
 
     fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
     fp8_sol = create_h3_attention(
-        DiffusionModelConfig(
-            attention=AttentionConfig.model_construct(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
                 backend="TRTLLM",
                 quant_attention_config=fp8,
                 sparse_attention_config=sol,
-            ),
-            attention_metadata_state={},
+            )
         ),
         num_heads=2,
         head_dim=128,
@@ -336,11 +341,8 @@ def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkey
 def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
     attn = create_h3_attention(
-        DiffusionModelConfig(
-            attention=AttentionConfig.model_construct(
-                backend="CUTEDSL", sparse_attention_config=sol
-            ),
-            attention_metadata_state={},
+        _cpu_model_config(
+            AttentionConfig.model_construct(backend="CUTEDSL", sparse_attention_config=sol)
         ),
         num_heads=2,
         head_dim=128,
