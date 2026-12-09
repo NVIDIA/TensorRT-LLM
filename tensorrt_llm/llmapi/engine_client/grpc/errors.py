@@ -32,11 +32,13 @@ __all__ = [
     "redact_addresses",
 ]
 
-_IPV6_LITERAL_PAT = r"[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?"
+_IPV6_LITERAL_PAT = r"(?=[0-9a-fA-F:.]*:)[0-9a-fA-F:.]+(?:%(?:25)?[A-Za-z0-9_.-]+)?"
+_SCHEME_TOKEN_CHAR = r"[^\s\"'<>()\[\]{},;]"
+_IPV_ENTRY_PAT = rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?|(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?::\d+)?)"
 _GRPC_ADDRESS_RE = re.compile(
-    rf"(?:\b(?:ipv4|ipv6):(?:(?:\[{_IPV6_LITERAL_PAT}\]:\d+|(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+)"
-    rf"(?:,(?:\[{_IPV6_LITERAL_PAT}\]:\d+|(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+))*|[^\s\"'<>()\[\]{{}},;]+)"
-    rf"|\b(?:unix|unix-abstract|dns|vsock):[^\s\"'<>()\[\]{{}},;]+"
+    rf"(?:\b(?:ipv4|ipv6):(?:///)?(?:{_IPV_ENTRY_PAT}(?:,{_IPV_ENTRY_PAT})*|{_SCHEME_TOKEN_CHAR}+)"
+    rf"|\bdns:(?:{_SCHEME_TOKEN_CHAR}|\[{_IPV6_LITERAL_PAT}\])+"
+    rf"|\b(?:unix|unix-abstract|vsock):{_SCHEME_TOKEN_CHAR}+"
     rf"|(?<!\w)\[\s*{_IPV6_LITERAL_PAT}\s*\]:\d+\b"
     rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
@@ -87,6 +89,33 @@ _CLIENT_FAULT_CODES: frozenset[int] = frozenset(
 )
 
 
+def _append_ipv6_variants(
+    bracketed: str,
+    exact_variants: list[str],
+    anchored_variants: list[str],
+) -> None:
+    stripped_host = bracketed[1:-1].strip()
+    if not stripped_host:
+        return
+    exact_variants.append(bracketed)
+    if ":" not in stripped_host:
+        return
+    anchored_variants.append(stripped_host)
+    base_v6, sep_pct, zone = stripped_host.partition("%")
+    if sep_pct and base_v6:
+        anchored_variants.append(base_v6)
+        exact_variants.append(f"[{base_v6}]")
+        # Interoperate between RFC 6874 percent-encoded "%25zone" and raw "%zone" log forms.
+        if zone.startswith("25") and len(zone) > 2:
+            raw_zone_host = f"{base_v6}%{zone[2:]}"
+            anchored_variants.append(raw_zone_host)
+            exact_variants.append(f"[{raw_zone_host}]")
+        elif zone:
+            enc_zone_host = f"{base_v6}%25{zone}"
+            anchored_variants.append(enc_zone_host)
+            exact_variants.append(f"[{enc_zone_host}]")
+
+
 def _append_host_variants(
     host_port: str,
     exact_variants: list[str],
@@ -94,24 +123,39 @@ def _append_host_variants(
 ) -> None:
     if not host_port or host_port.startswith("/") or "://" in host_port:
         return
+    if host_port.startswith("[") and host_port.endswith("]"):
+        _append_ipv6_variants(host_port, exact_variants, anchored_variants)
+        return
     host_part, sep, port_part = host_port.rpartition(":")
     if not (sep and host_part and port_part.isdigit()):
         return
     if host_part.startswith("[") and host_part.endswith("]"):
-        stripped_host = host_part[1:-1].strip()
-        if stripped_host:
-            exact_variants.append(host_part)
-            # Bracketed IPv6 literals (including short forms like [::1]) and zone-less
-            # forms are always unambiguous addresses.
-            if ":" in stripped_host:
-                anchored_variants.append(stripped_host)
-                base_v6, _, _zone = stripped_host.partition("%")
-                if base_v6 and base_v6 != stripped_host:
-                    anchored_variants.append(base_v6)
-                    exact_variants.append(f"[{base_v6}]")
+        _append_ipv6_variants(host_part, exact_variants, anchored_variants)
         return
     if len(host_part) >= 4:
         anchored_variants.append(host_part)
+
+
+def _add_endpoint_token(
+    token: str,
+    exact_variants: list[str],
+    anchored_variants: list[str],
+) -> None:
+    """Classify a parsed host[:port] or path fragment as exact vs boundary-anchored."""
+    if not token:
+        return
+    if token.startswith("/"):
+        exact_variants.append(token)
+        return
+    if token.startswith("[") and token.endswith("]"):
+        _append_ipv6_variants(token, exact_variants, anchored_variants)
+        return
+    host_part, sep, port_part = token.rpartition(":")
+    if sep and host_part and port_part.isdigit():
+        exact_variants.append(token)
+        return
+    if len(token) >= 4:
+        anchored_variants.append(token)
 
 
 def redact_addresses(text: str, target: str = "") -> str:
@@ -123,7 +167,12 @@ def redact_addresses(text: str, target: str = "") -> str:
         if target.startswith("unix:///"):
             exact_variants.append(target[len("unix://") :])
         elif target.startswith("unix://"):
-            exact_variants.append(target[len("unix://") :])
+            rest = target[len("unix://") :]
+            authority, slash, path_rest = rest.partition("/")
+            if authority:
+                _add_endpoint_token(authority, exact_variants, anchored_variants)
+            if slash and path_rest:
+                exact_variants.append(f"/{path_rest}")
         elif target.startswith("unix:"):
             uds_rest = target[len("unix:") :]
             if uds_rest.startswith("/"):
@@ -139,22 +188,20 @@ def redact_addresses(text: str, target: str = "") -> str:
             rest = target[len("dns://") :]
             authority, slash, path_target = rest.partition("/")
             if authority:
-                if ":" in authority:
-                    exact_variants.append(authority)
-                elif len(authority) >= 4:
-                    anchored_variants.append(authority)
+                _add_endpoint_token(authority, exact_variants, anchored_variants)
             if slash and path_target:
-                exact_variants.append(path_target)
+                _add_endpoint_token(path_target, exact_variants, anchored_variants)
         elif target.startswith("dns:"):
-            exact_variants.append(target[len("dns:") :].lstrip("/"))
+            _add_endpoint_token(
+                target[len("dns:") :].lstrip("/"), exact_variants, anchored_variants
+            )
         elif target.startswith(("ipv4:", "ipv6:")):
             addr_list = target.split(":", 1)[1].lstrip("/")
             if addr_list:
-                exact_variants.append(addr_list)
+                if "," in addr_list:
+                    exact_variants.append(addr_list)
                 for item in addr_list.split(","):
-                    entry = item.strip()
-                    if entry:
-                        exact_variants.append(entry)
+                    _add_endpoint_token(item.strip(), exact_variants, anchored_variants)
 
         # Preserve exact scheme-prefixed targets (e.g. UDS paths with parentheses) before
         # generic regex redaction, then run _GRPC_ADDRESS_RE before bare host:port / host
@@ -185,11 +232,16 @@ def redact_addresses(text: str, target: str = "") -> str:
         ):
             escaped = re.escape(variant)
             if anchor_host:
-                pattern = (
-                    f"(?<![A-Za-z0-9_.:-]){escaped}(?![A-Za-z0-9_.:-])"
-                    if ":" in variant
-                    else f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])"
-                )
+                if ":" in variant:
+                    # For bare IPv6 literals, forbid IPv6 continuation characters on either side
+                    # without blocking trailing sentence punctuation (".") or message separators
+                    # (": " / "prefix:").
+                    pattern = (
+                        rf"(?<![0-9A-Fa-f_-])(?<!:[0-9A-Fa-f:])(?<![0-9A-Fa-f]:){escaped}"
+                        rf"(?![0-9A-Fa-f_%\-])(?!:[0-9A-Fa-f:])(?!\.\d)"
+                    )
+                else:
+                    pattern = f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])"
             else:
                 pattern = escaped
             text = re.sub(pattern, "<engine>", text, flags=re.IGNORECASE)

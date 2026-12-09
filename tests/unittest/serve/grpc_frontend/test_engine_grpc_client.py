@@ -3323,7 +3323,7 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
     plp_shm = pb.output_pb2.PromptLogprobs(
         start=0,
         count=0,
-        shm=pb.common_pb2.ShmLocation(name="trtllm_se_test", byte_size=16),
+        shm=pb.common_pb2.ShmLocation(name="/trtllm_se_test", size=16),
     )
     with pytest.raises(EngineProtocolError, match="payload_ref=shm"):
         decode_prompt_logprobs_proto(plp_shm)
@@ -3331,7 +3331,7 @@ def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
     plp_blob = pb.output_pb2.PromptLogprobs(
         start=0,
         count=1,
-        blob=pb.common_pb2.BlobLocation(blob_id=1, byte_size=16),
+        blob=pb.common_pb2.BlobLocation(blob_id=1, size=16),
     )
     with pytest.raises(EngineProtocolError, match="payload_ref=blob"):
         decode_prompt_logprobs_proto(plp_blob)
@@ -3506,6 +3506,37 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
         decoder.decode(f_bad_row)
     assert decoder.get_state(23, 0) is None
 
+    # Multi-row frame: FINISH_REASON_ERROR on row 0 without REQUEST_DONE must drop subsequent
+    # rows for the same handle in the same frame so sibling state is not re-created and leaked.
+    f_err_and_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="fatal row"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[42],
+                row_flags=wire_codec.ROW_FLAG_NONE,
+            ),
+        ],
+        frame_seq=8,
+    )
+    multi_err_rows = decoder.decode(f_err_and_sibling)
+    assert len(multi_err_rows) == 1
+    assert multi_err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert decoder.get_state(24, 0) is None
+    assert decoder.get_state(24, 1) is None
+
 
 def test_redact_addresses_hardening_and_error_info_field() -> None:
     """Redact multi-target ipv4/ipv6, IPv4-mapped/zone/[::1], JSON delimiters, and ErrorInfo.field."""
@@ -3540,6 +3571,47 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("peer [::1] and ::1 refused", "[::1]:50051")
         == "peer <engine> and <engine> refused"
     )
+    # Bare IPv6 adjacent to sentence/message punctuation (":" / ".") is still redacted,
+    # while distinct addresses sharing a suffix (e.g. "::1" inside "fe80::1") remain untouched.
+    assert (
+        redact_addresses("connect to fd00::1: connection refused", "ipv6:[fd00::1]:50051")
+        == "connect to <engine>: connection refused"
+    )
+    assert (
+        redact_addresses("Connection reset by peer fd00::1.", "ipv6:[fd00::1]:50051")
+        == "Connection reset by peer <engine>."
+    )
+    assert (
+        redact_addresses("peer:fd00::1 refused", "ipv6:[fd00::1]:50051") == "peer:<engine> refused"
+    )
+    assert (
+        redact_addresses("peer fe80::1 and ::1:2 failed", "[::1]:50051")
+        == "peer fe80::1 and ::1:2 failed"
+    )
+    # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
+    assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
+    assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
+    assert (
+        redact_addresses("connect dns://[fd00::1]:53/secret-host.internal:50051 failed")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("peer ipv4:///10.0.0.1:50051,10.0.0.2:50052 failed")
+        == "peer <engine> failed"
+    )
+    # Non-IPv6 bracketed numbers must not be falsely redacted.
+    assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
+        "version [1.2]:80 and bucket [0]:128"
+    )
+    # RFC 6874 %25-encoded and raw % zone IDs interoperate without leaking interface names.
+    assert (
+        redact_addresses("peer fe80::1%eth0 refused", "ipv6:[fe80::1%25eth0]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer <engine> refused"
+    )
 
     # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
     assert (
@@ -3548,7 +3620,7 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     )
     assert redact_addresses("(unix:///tmp/a.sock), retry") == "(<engine>), retry"
 
-    # Relative unix: and unix-abstract: names are token-anchored so normal words stay intact.
+    # Relative unix:/unix-abstract: and portless dns:/unix:// names are token-anchored so normal words stay intact.
     assert (
         redact_addresses("request unsupported on engine", "unix-abstract:port")
         == "request unsupported on engine"
@@ -3561,6 +3633,11 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("request unsupported on engine", "unix:port")
         == "request unsupported on engine"
     )
+    for portless_target in ("dns:port", "dns:///port", "dns://10.0.0.2/port", "unix://port"):
+        assert (
+            redact_addresses("request unsupported on engine", portless_target)
+            == "request unsupported on engine"
+        )
 
     # ErrorInfo.field is also redacted.
     err = error_info_to_exception(
@@ -3577,10 +3654,12 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
 
 
 def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
-    """Oversized single-request rejection in _writer_loop must not advance _last_reported_frame_seq."""
+    """Oversized single-request rejection in _writer_loop must not swallow unreported progress."""
 
     async def _run() -> None:
         caps = _make_caps()
+        received_standalone_progress: list[int] = []
+        progress_seen = asyncio.Event()
 
         class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
@@ -3609,8 +3688,10 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
                         )
                     )
                 )
-                async for _msg in request_iterator:
-                    pass
+                async for msg in request_iterator:
+                    if msg.WhichOneof("payload") == "progress":
+                        received_standalone_progress.append(int(msg.progress.consumed_frame_seq))
+                        progress_seen.set()
 
         server = grpc.aio.server()
         grpc_stubs.add_SessionServiceServicer_to_server(_AcceptOnlySvc(), server)
@@ -3630,7 +3711,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
             sess._unreported_frame_bytes = 512
 
             # Submit two requests that pass submit() checks, then tighten max_submit_bytes before
-            # the writer loop runs so the shrink loop drops to 1 and fails the single-request guard.
+            # the writer loop runs so the single-request guard rejects them without writing.
             req1 = pb.request_pb2.Request(
                 prompt_tokens=[1] * 32,
                 phase=pb.common_pb2.PHASE_AGGREGATED,
@@ -3657,40 +3738,13 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
             # Nothing was written to the wire, so progress state must remain unreported.
             assert sess.reported_frame_seq == 0
             assert sess._unreported_frame_bytes == 512
-
-            # Exercise the post-shrink single-request guard directly: make batch_reqs reach the
-            # shrink loop with a request that passes the initial single_sb check, then exceeds
-            # max_submit_bytes after shrinking (when the guard checks final_msg before write).
-            req3 = pb.request_pb2.Request(
-                prompt_tokens=[3] * 16,
-                phase=pb.common_pb2.PHASE_AGGREGATED,
-                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
-            )
-            exact_with_small_seq = pb.session_pb2.SubmitBatch(
-                requests=[req3], consumed_frame_seq=5
-            ).ByteSize()
-            sess.state.limits.max_submit_bytes = exact_with_small_seq
-            sess._local_consumed_frame_seq = 5
-            sess._last_reported_frame_seq = 0
-            sess._unreported_frame_bytes = 256
-            s3 = RequestStream(sess, 999, pb.common_pb2.PHASE_AGGREGATED)
-            req3.handle = 999
-            sess._inflight[999] = s3
-            # Grow consumed_frame_seq so the varint pushes SubmitBatch over max_submit_bytes.
-            sess._local_consumed_frame_seq = 1 << 40
-            sess._pending_submits.append((req3, s3))
-            sess._schedule_flush()
-
-            with pytest.raises(EngineRequestError) as exc3:
-                await asyncio.wait_for(s3.wait_accepted(), timeout=5.0)
-            assert exc3.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-            assert sess.reported_frame_seq == 0
-            assert sess._unreported_frame_bytes == 256
+            assert not received_standalone_progress
 
             # Directly trigger the post-shrink single-request guard (after the initial single_sb
-            # check passes) by bumping _local_consumed_frame_seq when req4 is popped from
-            # _pending_submits so the shrink/final size check sees a larger consumed_frame_seq
-            # varint and fails without writing.
+            # check passes): keep _local_consumed_frame_seq below progress_interval_frames when
+            # bumped across a varint boundary (127 -> 128 adds 1 byte, while 128 - 100 = 28 < 100)
+            # so standalone Progress does NOT fire, proving the guard itself leaves progress
+            # untouched when rejecting req4.
             req4 = pb.request_pb2.Request(
                 handle=1000,
                 prompt_tokens=[4] * 16,
@@ -3698,30 +3752,31 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
                 stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
             )
             exact_req4 = pb.session_pb2.SubmitBatch(
-                requests=[req4], consumed_frame_seq=5
+                requests=[req4], consumed_frame_seq=127
             ).ByteSize()
             sess.state.limits.max_submit_bytes = exact_req4
-            sess._local_consumed_frame_seq = 5
-            sess._last_reported_frame_seq = 0
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
             sess._unreported_frame_bytes = 384
             s4 = RequestStream(sess, 1000, pb.common_pb2.PHASE_AGGREGATED)
             sess._inflight[1000] = s4
             orig_pending = sess._pending_submits
 
             class _BumpConsumedDeque(collections.deque[tuple[ProtoMessage, RequestStream]]):
-                def __init__(self, target_sess: SessionClient) -> None:
+                def __init__(self, target_sess: SessionClient, target_seq: int) -> None:
                     super().__init__()
                     self._target_sess = target_sess
+                    self._target_seq = target_seq
                     self._bumped = False
 
                 def popleft(self) -> tuple[ProtoMessage, RequestStream]:
                     item = super().popleft()
                     if not self._bumped:
                         self._bumped = True
-                        self._target_sess._local_consumed_frame_seq = 1 << 40
+                        self._target_sess._local_consumed_frame_seq = self._target_seq
                     return item
 
-            bump_queue = _BumpConsumedDeque(sess)
+            bump_queue = _BumpConsumedDeque(sess, 128)
             bump_queue.append((req4, s4))
             sess._pending_submits = bump_queue
             try:
@@ -3730,8 +3785,41 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
                     await asyncio.wait_for(s4.wait_accepted(), timeout=5.0)
                 assert exc4.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
                 # Progress must remain unconsumed because req4 was never written to the wire.
-                assert sess.reported_frame_seq == 0
+                assert sess.reported_frame_seq == 100
                 assert sess._unreported_frame_bytes == 384
+                assert not received_standalone_progress
+            finally:
+                sess._pending_submits = orig_pending
+
+            # When the post-shrink guard rejects a request and unreported frames ALSO exceed
+            # progress_interval_frames, a real standalone Progress message must reach the server
+            # instead of being silently swallowed before the continue.
+            req5 = pb.request_pb2.Request(
+                handle=1001,
+                prompt_tokens=[5] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req5 = pb.session_pb2.SubmitBatch(
+                requests=[req5], consumed_frame_seq=127
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req5
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
+            sess._unreported_frame_bytes = 256
+            s5 = RequestStream(sess, 1001, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1001] = s5
+            bump_queue_hi = _BumpConsumedDeque(sess, 1 << 40)
+            bump_queue_hi.append((req5, s5))
+            sess._pending_submits = bump_queue_hi
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc5:
+                    await asyncio.wait_for(s5.wait_accepted(), timeout=5.0)
+                assert exc5.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                await asyncio.wait_for(progress_seen.wait(), timeout=5.0)
+                assert received_standalone_progress[-1] == (1 << 40)
+                assert sess.reported_frame_seq == (1 << 40)
             finally:
                 sess._pending_submits = orig_pending
         finally:
@@ -3857,14 +3945,15 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             )
             sess._apply_submit_ack(ack_later)
 
-            # Handle 2 is rejected, while batch 1 (handle 1) remains pending and NOT accepted.
+            # Handle 2 is rejected and pruned from batch 2, while batch 1 (handle 1) remains
+            # pending and NOT accepted.
             assert s2.done is True
             assert isinstance(s2._terminal_error, EngineRequestError)
             assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
             assert 2 not in sess._inflight
             assert s1.accepted is False
             assert s3.accepted is False
-            assert list(sess._pending_batches) == [(1, [1]), (2, [2, 3])]
+            assert list(sess._pending_batches) == [(1, [1]), (2, [3])]
 
             # A genuine batch_seq=0 ack with rejected handle belonging to batch 1 pops batch 1.
             ack_first = pb.common_pb2.SubmitAck(
@@ -3881,11 +3970,39 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             sess._apply_submit_ack(ack_first)
             assert s1.done is True
             assert isinstance(s1._terminal_error, EngineRequestError)
-            assert list(sess._pending_batches) == [(2, [2, 3])]
+            assert list(sess._pending_batches) == [(2, [3])]
 
             # Empty batch_seq=0 ack now pops batch 2 and accepts remaining handle 3.
             sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
             assert s3.accepted is True
+            assert not sess._pending_batches
+
+            # When an unsolicited batch_seq=0 ack rejects the ONLY handle of batch 2, batch 2 is
+            # pruned cleanly so it never lingers as an empty batch ahead of later acks.
+            s4 = RequestStream(sess, 4, pb.common_pb2.PHASE_AGGREGATED)
+            s5 = RequestStream(sess, 5, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[4] = s4
+            sess._inflight[5] = s5
+            sess._pending_batches.append((3, [4]))
+            sess._pending_batches.append((4, [5]))
+            sess._apply_submit_ack(
+                pb.common_pb2.SubmitAck(
+                    batch_seq=0,
+                    rejected=[
+                        pb.common_pb2.RejectedRequest(
+                            handle=5,
+                            error=pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_OVERLOADED, message="drop 5"
+                            ),
+                        )
+                    ],
+                )
+            )
+            assert s5.done is True
+            assert s4.accepted is False
+            assert list(sess._pending_batches) == [(3, [4])]
+            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            assert s4.accepted is True
             assert not sess._pending_batches
         finally:
             await channel.close()

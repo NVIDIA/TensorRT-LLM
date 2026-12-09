@@ -93,8 +93,7 @@ def decode_prompt_logprobs_proto(
     max_topk_entries: int = _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
 ) -> DecodedPromptLogprobs:
     """Decode inline columnar bytes of output_pb2.PromptLogprobs into lists."""
-    which_oneof = getattr(plp, "WhichOneof", None)
-    ref_kind = which_oneof("payload_ref") if callable(which_oneof) else None
+    ref_kind = plp.WhichOneof("payload_ref")
     if ref_kind is not None:
         raise EngineProtocolError(
             f"PromptLogprobs payload_ref={ref_kind} is not supported on inline-only client"
@@ -112,8 +111,15 @@ def decode_prompt_logprobs_proto(
         )
 
     if count == 0:
-        for col_name in ("ids", "sampled", "rank", "topk_offsets", "topk_ids", "topk_logprobs"):
-            raw = getattr(plp, col_name, b"")
+        inline_cols: tuple[tuple[str, bytes], ...] = (
+            ("ids", plp.ids),
+            ("sampled", plp.sampled),
+            ("rank", plp.rank),
+            ("topk_offsets", plp.topk_offsets),
+            ("topk_ids", plp.topk_ids),
+            ("topk_logprobs", plp.topk_logprobs),
+        )
+        for col_name, raw in inline_cols:
             if raw:
                 raise EngineProtocolError(
                     f"PromptLogprobs.{col_name} must be empty when count=0 (got {len(raw)}B)"
@@ -289,12 +295,15 @@ class FrameDecoder:
                 ) from exc
 
         decoded_rows: list[DecodedRow] = []
+        terminated_handles: set[int] = set()
         frame_seq = int(frame.frame_seq)
         iter_first = int(frame.iter_first)
         iter_last = int(frame.iter_last)
 
         for row in raw_rows:
-            if active_handles is not None and row.handle not in active_handles:
+            if row.handle in terminated_handles or (
+                active_handles is not None and row.handle not in active_handles
+            ):
                 self.clear_handle(row.handle)
                 continue
             try:
@@ -309,6 +318,7 @@ class FrameDecoder:
                 raise
             decoded_rows.append(drow)
             if drow.is_request_done or drow.finish == pb.common_pb2.FINISH_REASON_ERROR:
+                terminated_handles.add(drow.handle)
                 self.clear_handle(drow.handle)
         return decoded_rows
 
@@ -548,7 +558,7 @@ class FrameDecoder:
         self, st: SequenceAssemblyState, tb: ProtoMessage
     ) -> DecodedTimeBreakdown | None:
         ref_kind = tb.WhichOneof("payload_ref")
-        if ref_kind in ("shm", "blob"):
+        if ref_kind is not None:
             raise EngineProtocolError(
                 f"TimeBreakdown payload_ref={ref_kind} is not supported on inline-only client"
             )

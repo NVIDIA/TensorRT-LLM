@@ -771,13 +771,18 @@ class SessionClient:
         if self._flush_event is not None:
             self._flush_event.set()
 
-    def _take_consumed_seq_for_piggyback(self) -> int:
-        if self._local_consumed_frame_seq > self._last_reported_frame_seq:
-            self._last_reported_frame_seq = self._local_consumed_frame_seq
-            self._unreported_frame_bytes = 0
-            self._first_unreported_frame_time = None
+    def _commit_consumed_seq_for_piggyback(self, seq: int) -> None:
+        if seq > self._last_reported_frame_seq:
+            self._last_reported_frame_seq = seq
+            if seq >= self._local_consumed_frame_seq:
+                self._unreported_frame_bytes = 0
+                self._first_unreported_frame_time = None
             self._last_progress_report_time = time.monotonic()
-        return self._local_consumed_frame_seq
+
+    def _take_consumed_seq_for_piggyback(self) -> int:
+        seq = self._local_consumed_frame_seq
+        self._commit_consumed_seq_for_piggyback(seq)
+        return seq
 
     def _max_submit_batch(self) -> int:
         if self._state and self._state.limits and self._state.limits.max_submit_batch > 0:
@@ -1076,11 +1081,8 @@ class SessionClient:
                             )
                         continue
 
-                    # All size checks passed; commit piggybacked progress immediately before write.
-                    consumed = self._take_consumed_seq_for_piggyback()
-                    if consumed != peek_consumed:
-                        sb.consumed_frame_seq = consumed
-                        final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
+                    # All size checks passed; commit the exact piggybacked progress that was sized.
+                    self._commit_consumed_seq_for_piggyback(peek_consumed)
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
@@ -1229,18 +1231,27 @@ class SessionClient:
                 else:
                     stream._mark_accepted()
 
-        for handle, err_info in rejected_by_handle.items():
-            stream = self._inflight.pop(handle, None)
-            self._decoder.clear_handle(handle)
-            if stream is not None:
-                stream._mark_rejected(
-                    error_info_to_exception(
-                        err_info,
-                        target=self._endpoint,
-                        phase=stream.phase,
-                        accepted=False,
+        if rejected_by_handle:
+            rejected_set = set(rejected_by_handle)
+            pruned_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
+            for bseq, bhandles in self._pending_batches:
+                remaining_handles = [h for h in bhandles if h not in rejected_set]
+                if remaining_handles:
+                    pruned_batches.append((bseq, remaining_handles))
+            self._pending_batches = pruned_batches
+
+            for handle, err_info in rejected_by_handle.items():
+                stream = self._inflight.pop(handle, None)
+                self._decoder.clear_handle(handle)
+                if stream is not None:
+                    stream._mark_rejected(
+                        error_info_to_exception(
+                            err_info,
+                            target=self._endpoint,
+                            phase=stream.phase,
+                            accepted=False,
+                        )
                     )
-                )
 
     def _fail_inflight_decode_error(
         self, handle: int, *, raw_row_flags: int, exc: Exception
