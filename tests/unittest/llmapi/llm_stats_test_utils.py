@@ -335,26 +335,34 @@ def llm_get_stats_async_test_harness(
         async def task1(repetition_index: int, first_output: asyncio.Event):
             results = []
             await first_output.wait()
+            completed = 0
+            drain_until = None
             while True:
-                batch = []
-                stats_stream = llm.get_stats_async(10)
+                timeout = 10.0 if drain_until is None else drain_until - time.monotonic()
+                if timeout <= 0:
+                    break
+                received = False
+                stats_stream = llm.get_stats_async(timeout)
                 async for stats in stats_stream:
-                    batch.append(stats)
-                    if pytorch_backend and stats["numCompletedRequests"]:
-                        # Drain trailing records and let the iterator mark itself done before reuse.
-                        stats_stream.set_timeout(0.5)
-                results.extend(batch)
-                # The proxy fetches a snapshot. Completion may arrive in the next batch.
-                if (
-                    not pytorch_backend
-                    or not batch
-                    or any(r["numCompletedRequests"] for r in batch)
-                ):
+                    received = True
+                    results.append(stats)
+                    if pytorch_backend:
+                        completed += stats["numCompletedRequests"]
+                        assert completed <= 1, "Multiple completions for one request"
+                        if completed:
+                            if drain_until is None:
+                                # Refetch worker snapshots before submitting the next request.
+                                drain_until = time.monotonic() + 0.5
+                            # A proxy iterator only drains its current RPC snapshot.
+                            stats_stream.set_timeout(0.01)
+                            if time.monotonic() >= drain_until:
+                                break
+                if not pytorch_backend or not received:
                     break
 
             assert results
             if pytorch_backend:
-                assert sum(r["numCompletedRequests"] for r in results) == 1
+                assert completed == 1
             if not use_overlap:
                 validate_stats(
                     results=results,

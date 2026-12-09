@@ -23,6 +23,7 @@ l0_a100:
     - unittest/llmapi/test_llm_pytorch_errors.py
     - unittest/llmapi/test_llm_pytorch_lora.py
     - unittest/llmapi/test_llm_pytorch_disagg.py
+    - unittest/llmapi/test_request_priority_gpu.py
     - unittest/llmapi/test_llm_postprocess.py::test_llm_with_postprocess_parallel_and_result_handler
     - unittest/llmapi/test_llm_encode.py
     - unittest/llmapi/test_llm_scheduled_pooling.py
@@ -341,6 +342,10 @@ l0_a100:
   - unittest/llmapi/test_llm_lifecycle.py
   - unittest/llmapi/test_llm_metrics.py::test_llm_get_queued_stats
   - unittest/llmapi/test_llm_postprocess.py::test_llm_with_postprocess_parallel
+  - unittest/llmapi/test_llm_pytorch_logprobs.py::test_llm_return_logprobs[generation-logits-with-logprobs]
+  - unittest/llmapi/test_llm_pytorch_rpc.py::test_llm_rpc
+  - unittest/llmapi/test_llm_pytorch_rpc.py::test_llm_rpc_streaming
+  - unittest/llmapi/test_llm_pytorch_lora_kernels.py::test_lora_cuda_graph_params_filling_kernel_special_cases
   - llmapi/test_llm_examples.py::test_llmapi_chat_example
   - llmapi/test_llm_examples.py::test_llmapi_server_example
   - llmapi/test_llm_examples.py::test_llmapi_kv_cache_connector[Qwen3/Qwen3-0.6B]

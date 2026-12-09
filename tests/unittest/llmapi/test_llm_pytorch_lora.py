@@ -3,6 +3,7 @@
 
 import shutil
 import tempfile
+from pathlib import Path
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from utils.util import force_ampere, skip_gpu_memory_less_than_40gb
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.sampling_params import SamplingParams
@@ -34,20 +36,22 @@ def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
         print("Creating dummy LoRAs...")
 
         model = AutoModelForCausalLM.from_pretrained(
-            model_dir, dtype=torch.bfloat16, device_map="auto"
+            model_dir, dtype=torch.bfloat16, device_map="cpu"
         )
-        hf_modules = ["q_proj", "k_proj", "v_proj"]
         peft_lora_config = PeftLoraConfig(
-            r=8, target_modules=hf_modules, bias="none", task_type="CAUSAL_LM"
+            r=8, target_modules=["q_proj", "k_proj", "v_proj"], bias="none", task_type="CAUSAL_LM"
         )
-        lora_paths = []
-        for i in range(2):
-            lora_model = get_peft_model(model, peft_lora_config)
-            for param in lora_model.parameters():
-                param.data.zero_()
-            lora_path = f"{lora_dir}/lora_{i}"
-            lora_model.save_pretrained(lora_path)
-            lora_paths.append(lora_path)
+        lora_model = get_peft_model(model, peft_lora_config)
+        lora_paths = [f"{lora_dir}/lora_{i}" for i in range(2)]
+        # PEFT initializes B to zero. Pair that no-op adapter with a reproducible nonzero one.
+        lora_model.save_pretrained(lora_paths[0])
+        generator = torch.Generator().manual_seed(42)
+        with torch.no_grad():
+            for name, param in lora_model.named_parameters():
+                if ".lora_A." in name or ".lora_B." in name:
+                    param.normal_(std=0.05, generator=generator)
+        lora_model.save_pretrained(lora_paths[1])
+        del lora_model, model
 
         trtllm_lora_config = LoraConfig(
             lora_dir=lora_paths,
@@ -61,41 +65,50 @@ def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
             enable_block_reuse=False,
             enable_partial_reuse=False,
         )
-        llm = LLM(
+        prompt = "What is the capital of France?"
+        requests = [LoRARequest(f"lora-{i}", i, path) for i, path in enumerate(lora_paths)]
+        sampling = SamplingParams(
+            max_tokens=2, temperature=0, ignore_eos=True, return_generation_logits=True
+        )
+        with LLM(
             model_dir,
             lora_config=trtllm_lora_config,
             kv_cache_config=kv_cache_config,
             cuda_graph_config=cuda_graph_config,
-        )
-
-        prompts = [
-            "Is it ok to fill diesel in a petrol car?",
-            "What is the capital of France?",
-        ]
-        lora_req1 = LoRARequest("lora-1", 0, lora_paths[0])
-        lora_req2 = LoRARequest("lora-2", 1, lora_paths[1])
-        lora_requests = [lora_req1, lora_req2]
-        sampling_params = SamplingParams(max_tokens=2, ignore_eos=True)
-
-        outputs = llm.generate(prompts, sampling_params, lora_request=lora_requests)
+            gather_generation_logits=True,
+        ) as llm:
+            references = []
+            for req in requests:
+                ref = llm.generate(prompt, sampling, lora_request=req)
+                references.append(ref.outputs[0].generation_logits[0].float().softmax(dim=-1))
+            outputs = llm.generate([prompt, prompt], sampling, lora_request=requests)
 
         assert len(outputs) == 2
-        assert all(len(result.outputs[0].token_ids) == 2 for result in outputs)
+        for i, result in enumerate(outputs):
+            output = result.outputs[0]
+            assert len(output.token_ids) == sampling.max_tokens
+            # Batch kernels can round differently. Each row must be closer to its own adapter.
+            probs = output.generation_logits[0].float().softmax(dim=-1)
+            assert torch.dist(probs, references[i]) < torch.dist(probs, references[1 - i])
 
 
 @skip_gpu_memory_less_than_40gb
-def test_lora_many_adapters_no_memory_leak(monkeypatch) -> None:
+def test_lora_many_adapters_no_memory_leak(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify GPU memory stays bounded when loading many unique LoRA adapters.
 
     Creates 20 dummy adapters but sets max_loras=2 and max_cpu_loras=4 to
     force eviction.  Without proper cleanup, _lora_weights can accumulate
     GPU tensors for every loaded adapter, causing unbounded memory growth.
     """
+    if mpi_disabled():
+        pytest.skip("Ray allocates adapter memory in a separate worker process")
+
     model_dir = f"{llm_models_root()}/gemma/gemma-3-1b-it"
     num_adapters = 20
     target_modules = ["attn_q", "attn_k", "attn_v"]
     # memory_allocated() measures allocations in the calling process.
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
 
     with tempfile.TemporaryDirectory() as lora_dir:
         model = AutoModelForCausalLM.from_pretrained(
@@ -157,14 +170,14 @@ def test_lora_many_adapters_no_memory_leak(monkeypatch) -> None:
 
 
 @pytest.fixture(scope="module")
-def nemo_checkpoint(tmp_path_factory):
+def nemo_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return create_mock_nemo_lora_checkpoint(
         tmp_path_factory.mktemp("nemo_lora"), hidden_size=128, num_layers=2, lora_rank=8
     )
 
 
 @pytest.mark.parametrize("target_modules", [[], ["attn_qkv"]], ids=["inferred", "explicit"])
-def test_load_torch_nemo_lora_function(nemo_checkpoint, target_modules):
+def test_load_torch_nemo_lora_function(nemo_checkpoint: Path, target_modules: list[str]) -> None:
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora
 
     lora_config = LoraConfig(
@@ -179,7 +192,7 @@ def test_load_torch_nemo_lora_function(nemo_checkpoint, target_modules):
     assert lora_config.trtllm_modules_to_hf_modules == {"attn_qkv": "attn_qkv"}
 
 
-def test_nemo_lora_unsupported_modules_validation(nemo_checkpoint):
+def test_nemo_lora_unsupported_modules_validation(nemo_checkpoint: Path) -> None:
     """Test validation of unsupported modules in NeMo LoRA."""
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora
 

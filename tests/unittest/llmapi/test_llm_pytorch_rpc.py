@@ -28,12 +28,12 @@ def test_llm_rpc():
         assert len(single.outputs[0].token_ids) == 4
 
         batch = llm.generate(
-            ["The capital of France is", "The capital of Japan is"], sampling_params=sampling_params
+            ["The capital of France is", "The capital of Japan is"],
+            sampling_params=[SamplingParams(max_tokens=2, ignore_eos=True), sampling_params],
         )
         assert len(batch) == 2
-        for result in batch:
-            assert len(result.outputs) == 1
-            assert len(result.outputs[0].token_ids) == 4
+        assert all(len(result.outputs) == 1 for result in batch)
+        assert [len(result.outputs[0].token_ids) for result in batch] == [2, 4]
 
 
 @skip_ray

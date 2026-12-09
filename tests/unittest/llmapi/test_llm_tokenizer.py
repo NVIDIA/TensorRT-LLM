@@ -58,12 +58,16 @@ def test_tokenizer_decode_incrementally(
     )
 
     num_perfect = 0
+    preflush_samples = 0
     for text in sample_texts:
         token_ids = tokenizer.encode(text, add_special_tokens=False)
         seq_len = len(token_ids)
         prompt_len = rng.randint(1, seq_len // 2)
         decoded_text, states = tokenizer.decode_incrementally(token_ids[:prompt_len])
+        prompt_text = decoded_text
         for i in range(prompt_len, len(token_ids)):
+            if i == seq_len - 1 and len(decoded_text) > len(prompt_text):
+                preflush_samples += 1
             decoded_text, states = tokenizer.decode_incrementally(
                 [token_ids[i]], decoded_text, states, flush=i == seq_len - 1
             )
@@ -76,4 +80,5 @@ def test_tokenizer_decode_incrementally(
         else:
             # For non-perfect matching cases, decoded_text should also be very similar to the reference
             assert similar(decoded_text, reference, 0.99)
+    assert preflush_samples > 0, "No sample emitted continuation text before the final flush"
     assert num_perfect / len(sample_texts) >= threshold

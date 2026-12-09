@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Iterator
+
 import pytest
 from utils.util import force_ampere
 
@@ -44,14 +46,14 @@ def test_llm_generate_async_with_stream_interval(chunked):
 
 
 @pytest.fixture(scope="module", params=[get_model_path(qwen3_tokenizer_model_name)])
-def llm(request):
+def llm(request: pytest.FixtureRequest) -> Iterator[LLM]:
     """Share the Qwen engine across the stop-word and bad-word cases."""
     with LLM(model=request.param, kv_cache_config=global_kvcache_config) as engine:
         yield engine
 
 
 @force_ampere
-def test_generate_with_stop_words(llm):
+def test_generate_with_stop_words(llm: LLM) -> None:
     # The model continues "A B C" with space-separated letters, so the token
     # it generates for N is the space-prefixed " N"; with BPE tokenizers
     # (e.g. Qwen3) that differs from the token of a bare "N".
@@ -131,7 +133,7 @@ def test_generate_with_stop_words(llm):
 
 
 @force_ampere
-def test_generate_with_detokenization_stop_words(llm):
+def test_generate_with_detokenization_stop_words(llm: LLM) -> None:
     # Format the prompt using chat template
     messages = [{"role": "user", "content": "Say exactly: Hello there! How can I help"}]
 
@@ -190,7 +192,7 @@ def test_generate_with_detokenization_stop_words(llm):
 
 
 @force_ampere
-def test_generate_with_detokenization_stop_words_streaming(llm):
+def test_generate_with_detokenization_stop_words_streaming(llm: LLM) -> None:
     # Format the prompt using chat template
     messages = [{"role": "user", "content": "Say exactly: Hello there! How can I help"}]
 
@@ -244,7 +246,7 @@ def test_generate_with_detokenization_stop_words_streaming(llm):
 
 
 @force_ampere
-def test_generate_with_bad_words(llm):
+def test_generate_with_bad_words(llm: LLM) -> None:
     # The model continues "A B C" with space-separated letters, so the tokens
     # it generates are the space-prefixed ones (" N", " I", " J"); with BPE
     # tokenizers (e.g. Qwen3) these differ from the tokens of bare "N" / "I J".

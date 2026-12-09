@@ -15,7 +15,7 @@ from .llm_logprobs_test_utils import llm_return_logprobs_test_harness
     [
         (2, None, True, False, "pytorch"),  # prompt_logprobs with context_logits
         (None, 1, False, False, "pytorch"),  # generation logprobs only (top-1, PyTorch limit)
-        (None, 1, False, True, "pytorch"),  # generation logprobs and generation logits
+        pytest.param(None, 1, False, True, "pytorch", id="generation-logits-with-logprobs"),
         (2, None, False, False, "pytorch"),  # prompt_logprobs without context_logits
         (None, None, False, False, "pytorch"),  # no logprobs at all
     ],
