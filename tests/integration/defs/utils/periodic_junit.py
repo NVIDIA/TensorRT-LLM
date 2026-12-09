@@ -34,7 +34,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from types import FrameType
-from typing import Any, Optional, TextIO
+from typing import TYPE_CHECKING, Any, Optional, TextIO
 
 import pytest
 from _pytest._code.code import ExceptionRepr
@@ -42,14 +42,15 @@ from pluggy import Result
 from pytest import Item
 from test_common.disagg_timeout import can_supervise, is_supervised
 
+if TYPE_CHECKING:
+    from _pytest.reports import TestReport
+
 try:
     from _pytest.config import Config
     from _pytest.junitxml import LogXML
-    from _pytest.reports import TestReport
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
-    TestReport = None  # type: ignore
     LogXML = None  # type: ignore
 
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
@@ -335,7 +336,9 @@ class PeriodicJUnitXML:
         self._session_finishing = False
         self._tearing_down = False
         self._cancelled_setup_error: Optional[BaseException] = None
-        self._cancelled_setup_reports: dict[int, tuple[TestReport, str]] = {}
+        self._cancelled_setup_reports: dict[int, tuple["TestReport", str]] = {}
+        self.finished_nodeids: set[str] = set()
+        self.session_complete = False
 
         # Seconds spent on per-test report files, summarized at session end.
         self._file_io_seconds = {
@@ -501,7 +504,7 @@ class PeriodicJUnitXML:
             self._file_io_seconds["unfinished_start"] += (time.perf_counter() -
                                                           start)
 
-    def pytest_runtest_logreport(self, report: TestReport):
+    def pytest_runtest_logreport(self, report: "TestReport") -> None:
         """Collect reports; keep outcome filtering in the JUnit consumer."""
         # The teardown report lands after every fixture finalizer, so the item is
         # genuinely done. Disarm first: otherwise the timer stays armed until the
@@ -514,6 +517,7 @@ class PeriodicJUnitXML:
 
         # Only increment counter and check for save on teardown phase
         if report.when == "teardown":
+            self.finished_nodeids.add(report.nodeid)
             self.completed_tests += 1
             current_time = time.time()
 
@@ -561,10 +565,18 @@ class PeriodicJUnitXML:
             yield
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
-    def pytest_sessionfinish(self, session: pytest.Session) -> Iterator[None]:
+    def pytest_sessionfinish(self, session: pytest.Session,
+                             exitstatus: int) -> Iterator[None]:
         """Generate final report at session end."""
         self._session_finishing = True
         self._cancelled_setup_error = None
+        session_complete = (exitstatus in (0, 1) and session.testscollected > 0
+                            and len(self.finished_nodeids)
+                            == session.testscollected)
+        if (self.session_complete != session_complete
+                and os.environ.get("TRTLLM_UNITTEST_ENTRY")):
+            self._report_dirty = True
+        self.session_complete = session_complete
         initial_error = None
         try:
             self._generate_report(is_final=True)
@@ -731,6 +743,20 @@ class PeriodicJUnitXML:
                 )
 
                 # Add all test cases using pytest's node reporters
+                if entry := os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                    properties = ET.SubElement(suite_node, "properties")
+                    for name, value in {
+                            "unittest_entry":
+                            entry,
+                            "unittest_report_id":
+                            os.environ.get("TRTLLM_UNITTEST_REPORT_ID", ""),
+                            "pytest_session_complete":
+                            str(self.session_complete).lower(),
+                    }.items():
+                        ET.SubElement(properties,
+                                      "property",
+                                      name=name,
+                                      value=value)
                 for node_reporter in logxml.node_reporters_ordered:
                     suite_node.append(node_reporter.to_xml())
 

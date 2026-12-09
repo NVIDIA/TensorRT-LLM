@@ -511,6 +511,7 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     "scenario,batch_size,expected_attempts,expected_publications",
     [
         ("ordinary", 1, 1, 1),
+        ("unit-entry", 1, 2, 2),
         ("ordinary", 10, 1, 1),
         ("retry", 10, 2, 1),
         ("late", 10, 2, 2),
@@ -540,6 +541,7 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     ],
     ids=[
         "batch-flushed",
+        "completed-unit-entry-metadata",
         "pending-at-finish",
         "failed-publication",
         "finish-hook-report",
@@ -643,6 +645,8 @@ def test_sessionfinish_only_publishes_changed_reports(
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         PYTEST_ADDOPTS="",
         PYTEST_PLUGINS="",
+        TRTLLM_UNITTEST_ENTRY=("unittest/tools/test_child.py" if scenario == "unit-entry" else ""),
+        TRTLLM_UNITTEST_REPORT_ID="periodic-child",
         PROGRESS_SNAPSHOT_SCRIPT=str(
             Path(__file__).resolve().parents[3] / "jenkins/scripts/progress_snapshot.sh"
         ),
@@ -663,17 +667,28 @@ def test_sessionfinish_only_publishes_changed_reports(
         "publications": expected_publications,
     }
     report_path = tmp_path / report_relative
-    names = {case.get("name") for case in ET.parse(report_path).iter("testcase")}
+    report_tree = ET.parse(report_path)
+    names = {case.get("name") for case in report_tree.iter("testcase")}
     expected_names = {"test_one"}
     if scenario == "late":
         expected_names.add("test_late")
     elif scenario == "checkpoint":
         expected_names.add("test_two")
     assert names == expected_names
+    if scenario == "unit-entry":
+        properties = {
+            entry.get("name"): entry.get("value")
+            for entry in report_tree.findall(".//testsuite/properties/property")
+        }
+        assert properties == {
+            "unittest_entry": "unittest/tools/test_child.py",
+            "unittest_report_id": "periodic-child",
+            "pytest_session_complete": "true",
+        }
     if scenario in {"interrupt", "staging"}:
         assert (tmp_path / "interrupted-writer").exists()
     if scenario == "interrupt":
-        assert ET.parse(report_path).find("testsuite[@time='9.999']") is not None
+        assert report_tree.find("testsuite[@time='9.999']") is not None
     elif scenario == "checkpoint":
         assert (tmp_path / "snapshot-ran").exists()
         with tarfile.open(tmp_path / "checkpoint.tar.gz") as archive:

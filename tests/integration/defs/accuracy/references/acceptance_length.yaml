@@ -98,6 +98,13 @@ TestStep3p7SpeculativeDecoding::test_step3p7_mtp:
 TestKimiK3DSpark::test_gsm8k_tep8:
   ref_al: 4.323
   min_al: 4.0
+# Inferact drafter on aggregated Helix, FP8 KV, GB300. min_al is 95% of ref_al.
+TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_kv_pressure:
+  ref_al: 4.285
+  min_al: 4.07
+TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv[tp1cp8]:
+  ref_al: 4.276
+  min_al: 4.06
 disagg::TestDeepSeekV3Lite::test_auto_dtype:
   ref_al: 2.581477287026551
   min_al: 2.452403422675223
@@ -370,3 +377,8 @@ ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
   # (modeling_v2="off") 2.8847, modeling_v2 2.9110. ref_al is the STOCK reading; min_al is 95% of it.
   ref_al: 2.8847
   min_al: 2.7405
+
+# Read by TestQwen4_35B_A3B::test_fp8_mtp3 (greedy GSM8K with MTP3; min_al is 95% of ref_al).
+TestQwen4_35B_A3B::test_fp8_mtp3:
+  ref_al: 2.711
+  min_al: 2.575
