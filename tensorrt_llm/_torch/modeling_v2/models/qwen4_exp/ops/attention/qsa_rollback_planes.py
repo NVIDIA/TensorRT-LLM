@@ -191,7 +191,9 @@ class QsaRollbackGather(OpWrapper):
         """
         return torch.stack([t[pages, within].reshape(-1, ROW) for t in planes[:num_planes]])
 
-    def is_valid(self, ptrs, page_strides, pages, within, num_planes: int) -> None:
+    def is_valid(
+        self, ptrs, page_strides, pages, within, num_planes: int, compact: bool = False
+    ) -> None:
         assert ptrs.dtype == torch.int64 and ptrs.numel() == num_planes, (
             "ptrs must be plane_table's int64 table of exactly num_planes addresses; a "
             "num_planes past it reads addresses beyond the table"

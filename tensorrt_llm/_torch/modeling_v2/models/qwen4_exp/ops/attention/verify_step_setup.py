@@ -245,6 +245,7 @@ class VerifyStepSetup(OpWrapper):
         plane_ptrs,
         plane_strides,
         num_planes: int,
+        compact: bool = False,
     ) -> None:
         pos2 = torch.reshape(position_ids, [3, -1])
         assert pos2.stride(1) == 1

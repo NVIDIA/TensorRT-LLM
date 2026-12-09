@@ -286,6 +286,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     MIN_GROUPS as _BITMAP_OP_MIN_GROUPS,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
+    _use_split_plan as _gqa_use_split_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
     fp8_sparse_gqa_verify_grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
@@ -1608,6 +1611,7 @@ _BITMAP_MIN_REQUESTS = 8  # capacity: fixed: a dispatch threshold
 #: The most requests a rank `DP_GQA_BITMAP_ENV` takes a trunk verify step at: past it the row
 #: table's grouped kernel was faster (dep4 and dep8, 48 and 52 requests a rank).
 _BITMAP_MAX_REQUESTS = 40  # capacity: fixed: a dispatch threshold
+_BITMAP_SPLIT_PLAN_MAX_REQUESTS = 76  # capacity: fixed: split-plan bitmap ceiling
 #: Opt-in, attention DP only: `TRTLLM_QWEN4_EXP_DP_TOPK_CLUSTER_ROWS=<n>` (n in
 #: `_TOPK_CLUSTER_MAX_ROWS` + 1..`_TOPK_CLUSTER_PAIR_MAX_ROWS`; unset is the op's own 37) lets a
 #: generation step's selection (`_selection`, not a context part) take the cluster top-k up to
@@ -5044,7 +5048,16 @@ def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side, pf_cfg=N
                 raise RuntimeError(f"{DP_MOE_FIN_RS_ENV}: the runner's output: {why}")
             main.wait_stream(side)
             return _RsInjected(
-                *rsi.rs.run_fin(*partial, hc, inject, norm, core.eps, shared, gate, pf_cfg=pf_cfg)
+                *rsi.rs.run_fin(
+                    *partial,
+                    hc,
+                    inject,
+                    norm,
+                    core.eps,
+                    shared,
+                    gate,
+                    **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
+                )
             )
         why = rsi.rs.refuses(partial, hc, inject, norm, shared, gate)
         if why is not None:
@@ -5056,7 +5069,16 @@ def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side, pf_cfg=N
             return None
         main.wait_stream(side)
         return _RsInjected(
-            *rsi.rs.run(partial, hc, inject, norm, core.eps, shared, gate, pf_cfg=pf_cfg)
+            *rsi.rs.run(
+                partial,
+                hc,
+                inject,
+                norm,
+                core.eps,
+                shared,
+                gate,
+                **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
+            )
         )
 
     return tail
@@ -10318,7 +10340,7 @@ class _TepTpSumOp:
                 return _SiteBFolded(*self.op.fused_hc(x, hc_in, inj, norm_w))
         if not self.op.takes(x):
             return self.stock(x)
-        return self.op(x, pf_cfg=pf_cfg)
+        return self.op(x, pf_cfg=pf_cfg) if pf_cfg is not None else self.op(x)
 
 
 # ---- Cross-Layer Weight L2 Prefetch (`TRTLLM_QWEN4_EXP_XLAYER_PF`, default off) ----
@@ -11093,10 +11115,11 @@ def _tep_finar_routed(
     if late_shared is not None:
         core._side_stream.wait_stream(torch.cuda.current_stream())
         late_shared()
+    _pf_kw = {"pf_cfg": pf_cfg} if pf_cfg is not None else {}
     if quarter is None:
-        return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, pf_cfg=pf_cfg)
+        return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, **_pf_kw)
     torch.cuda.current_stream().wait_stream(core._side_stream)
-    return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, *quarter, pf_cfg=pf_cfg)
+    return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, *quarter, **_pf_kw)
 
 
 def _routed_experts(
@@ -12931,21 +12954,16 @@ def _moe_block(
             main.wait_stream(side)
             return forked[0]
 
-        routed = _tep_finar_routed(
-            core,
-            fin,
-            x,
-            L,
-            fp4,
-            router_mm,
-            quarter,
-            late_shared=(shared_expert if tep_late else None),
-            hc_next=tep_hc_next,
-            ext_shared_operands=(
-                _ext_sh_ops if (tep_hc_next is not None and quarter is None) else None
-            ),
-            pf_cfg=pf_cfg,
-        )
+        _finar_kw = {}
+        if tep_late:
+            _finar_kw["late_shared"] = shared_expert
+        if tep_hc_next is not None:
+            _finar_kw["hc_next"] = tep_hc_next
+            if quarter is None:
+                _finar_kw["ext_shared_operands"] = _ext_sh_ops
+        if pf_cfg is not None:
+            _finar_kw["pf_cfg"] = pf_cfg
+        routed = _tep_finar_routed(core, fin, x, L, fp4, router_mm, quarter, **_finar_kw)
         if type(routed) is _SiteBFolded:
             return routed, None, None
     if tep_late and not forked:
@@ -13004,12 +13022,12 @@ def _moe_block(
             forked,
             main,
             side,
-            pre_gug=(
-                _pre_gug
+            **(
+                {"pre_gug": _pre_gug}
                 if (not forked and not (decode_gemm is not None and L.sh_gu_g is not None))
-                else None
+                else {}
             ),
-            pf_cfg=pf_cfg,
+            **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
         )
         if packed is not None:
             routed, joined = packed
@@ -13038,12 +13056,24 @@ def _moe_block(
                 and not pad_rows
                 and rsi is None
             )
-            return _routed_experts(core, rows, L, fp4, router_mm, return_permuted=_can_perm)
+            return (
+                _routed_experts(core, rows, L, fp4, router_mm, return_permuted=True)
+                if _can_perm
+                else _routed_experts(core, rows, L, fp4, router_mm)
+            )
 
         if rsi is None:
             routed = core.expert_sum(window, x, pad_rows)
         else:
-            tail = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side, pf_cfg=pf_cfg)
+            tail = _rs_inject_tail(
+                core,
+                rsi,
+                rs_next,
+                lambda: forked[0],
+                main,
+                side,
+                **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
+            )
             routed = core.expert_sum(window, x, pad_rows, tail)
             if type(routed) is _RsInjected:
                 # Joined in front of the fused launch; nothing is left for the next site.
@@ -14462,10 +14492,11 @@ def _gqa_bitmap_serves(
     `[rows, heads * dim]` gate rows 16-byte aligned) and the kernel's own plan (`takes_grouped`:
     SM103, a shared-memory plan, row offsets the group table addresses). Host side, on shapes
     only."""
+    max_reqs = _BITMAP_SPLIT_PLAN_MAX_REQUESTS if _gqa_use_split_plan() else _BITMAP_MAX_REQUESTS
     return (
         (p > 1 or (one_row and p == 1))
         and q.shape[0] >= floor * p
-        and (one_row or q.shape[0] <= _BITMAP_MAX_REQUESTS * p)
+        and (one_row or q.shape[0] <= max_reqs * p)
         and q.dim() == 3
         and q.stride(2) == 1
         and q.stride(1) == q.shape[2]
@@ -17146,7 +17177,7 @@ class DecodeTarget:
                 gate_logits,
                 topk_w,
                 topk_rows,
-                pf_cfg=pf_cfg,
+                **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
             )
         mixed, inject = _hc_mixer(core, normed, first, up, with_inject, release)
         return hc, mixed, inject
@@ -17763,7 +17794,13 @@ class DecodeTarget:
             )
             return hc, mixed, inject, (xq, xsf)
         hc, normed = qwen4_exp_hc_inject_norm(
-            hc, block_out, inject, L.mhc_norm, core.eps, core.hc_count, pf_cfg=pf_cfg
+            hc,
+            block_out,
+            inject,
+            L.mhc_norm,
+            core.eps,
+            core.hc_count,
+            **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
         )
         mixed, inject, fp4 = _hc_moe_mixer(core, normed, L)
         return hc, mixed, inject, fp4
@@ -17791,7 +17828,15 @@ class DecodeTarget:
         router_mm = _decode_router_mid(core, L, captured)
         if not fold:
             routed, gate_logits, shared = _moe_block(
-                core, x, L, pad_rows, fp4, router_mm, core.decode_mm, rs_next, pf_cfg=pf_cfg
+                core,
+                x,
+                L,
+                pad_rows,
+                fp4,
+                router_mm,
+                core.decode_mm,
+                rs_next,
+                **({"pf_cfg": pf_cfg} if pf_cfg is not None else {}),
             )
             if type(routed) is _RsInjected or (gate_logits is None and shared is None):
                 return routed, None

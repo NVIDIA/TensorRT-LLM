@@ -187,9 +187,11 @@ def test_plain_tp_sum_matches_its_reference():
 
 @pytest.mark.cpu_only
 def test_takes():
-    x = torch.empty(32, op.HIDDEN + 64, dtype=torch.bfloat16)[:, : op.HIDDEN]
+    x = torch.empty(op.TP_SUM_MAX_ROWS, op.HIDDEN + 64, dtype=torch.bfloat16)[:, : op.HIDDEN]
     assert op.TepTpSum.takes(x)
-    assert not op.TepTpSum.takes(torch.empty(33, op.HIDDEN, dtype=torch.bfloat16))
+    assert not op.TepTpSum.takes(
+        torch.empty(op.TP_SUM_MAX_ROWS + 1, op.HIDDEN, dtype=torch.bfloat16)
+    )
     assert not op.TepTpSum.takes(torch.empty(4, op.HIDDEN, dtype=torch.float32))
     assert not op.TepTpSum.takes(torch.empty(4, 2048, dtype=torch.bfloat16))
 
@@ -233,8 +235,14 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, f
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
     cpu_dev = torch.device("cpu")
+    from types import SimpleNamespace
+
     monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
-    monkeypatch.setattr(op, "_sm_count", lambda *a, **kw: 148)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **kw: SimpleNamespace(multi_processor_count=148),
+    )
     monkeypatch.setattr(op, "_check_rank_config_agreement", lambda *a, **kw: None)
     monkeypatch.setattr(
         op,

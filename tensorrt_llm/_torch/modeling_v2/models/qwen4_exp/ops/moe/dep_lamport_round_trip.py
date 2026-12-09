@@ -709,6 +709,12 @@ class DepRoundTrip:
     def gather(self, x: torch.Tensor, release: bool = False) -> torch.Tensor:
         """`[R, H]` on every rank -> the group's rows `[world * R, H]`, rank-major. `release`:
         the launch releases its PDL dependents at its start (the same rows, slots and bytes)."""
+        assert (
+            x.dim() == 2
+            and 1 <= x.shape[0] <= self.max_rows
+            and x.shape[1] == self.hidden
+            and x.dtype == torch.bfloat16
+        ), (x.shape, x.dtype, self.max_rows, self.hidden)
         x = x.contiguous()
         if x.data_ptr() % 16:
             x = x.clone(memory_format=torch.contiguous_format)
@@ -718,11 +724,17 @@ class DepRoundTrip:
 
     def reduce_scatter(self, y: torch.Tensor) -> torch.Tensor:
         """`[world * R, H]` partials on every rank -> this rank's `[R, H]` summed slice."""
+        assert (
+            y.dim() == 2
+            and y.shape[1] == self.hidden
+            and y.dtype == torch.bfloat16
+            and y.shape[0] % self.world == 0
+            and 1 <= y.shape[0] // self.world <= self.max_rows
+        ), (y.shape, y.dtype, self.world, self.max_rows, self.hidden)
         y = y.contiguous()
         if y.data_ptr() % 16:
             y = y.clone(memory_format=torch.contiguous_format)
         rows = y.shape[0] // self.world
-        assert rows * self.world == y.shape[0] and rows <= self.max_rows, (y.shape, self.max_rows)
         out = torch.empty((rows, self.hidden), dtype=y.dtype, device=y.device)
         self._launch(self.reduce_fn, y, out)
         return out

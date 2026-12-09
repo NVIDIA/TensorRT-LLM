@@ -102,7 +102,12 @@ def test_build_needs_the_tep4_route_front(monkeypatch):
     "mine, peers, layers, agreed",
     [
         ((4, 8, 12, 16), None, 48, (4, 8, 12, 16)),
-        ((4, 8, 12, 16, 32), None, 48, (4, 8, 12, 16)),  # past the launch's rows
+        (
+            (4, 8, 12, 16, M._TEP_FINAR.MAX_ROWS + 1),
+            None,
+            48,
+            (4, 8, 12, 16),
+        ),  # past the launch's rows
         ((4, 8, 12, 16), (4, 16), 48, (4, 16)),  # a peer's route front lacks 8 and 12
         (None, (4, 8), 48, ()),  # this rank has no route front, its peers do
         ((4, 8), (), 48, ()),  # the peers have none
@@ -224,7 +229,7 @@ def test_shared_quarter_is_off_by_default(monkeypatch):
 
 
 def test_shared_quarter_rows_are_the_measured_ones():
-    assert M._TEP_FINAR_SHARED_ROWS == (12, 16)
+    assert M._TEP_FINAR_SHARED_ROWS == (12, 16, 32)
 
 
 def _quarter_core(inter=32, hidden=8, layers=2, rank=1):

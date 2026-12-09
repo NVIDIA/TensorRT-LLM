@@ -594,6 +594,14 @@ class SpecRollbackCommit(OpWrapper):
         plane_ptrs,
         plane_strides,
         index_old,
+        *,
+        compact: bool = False,
+        tail_k=None,
+        tail_pos=None,
+        verify_raw_k=None,
+        verify_coords=None,
+        logical_positions=None,
+        n_tail_layers: int = 0,
     ) -> None:
         # The kernel reads every staged tensor by raw offset in the layout its producer writes,
         # and the pools by their strides. A wrong shape is read short or past its end, and a

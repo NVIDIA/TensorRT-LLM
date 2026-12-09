@@ -244,7 +244,8 @@ def test_sparse_gqa_nvfp4_pool_keeps_its_kernels(monkeypatch):
     [
         (True, 4, torch.float8_e4m3fn, 2051, "splitk"),  # one request of four rows
         (True, 16, torch.float8_e4m3fn, 2051, "splitk"),  # four requests
-        (True, 20, torch.float8_e4m3fn, 2051, None),  # past the shard's rows
+        (True, 32, torch.float8_e4m3fn, 2051, "splitk"),  # eight requests (cap 32)
+        (True, 36, torch.float8_e4m3fn, 2051, None),  # past the shard's rows
         (True, 16, torch.bfloat16, 2051, None),  # the op's own table decides a bf16 pool
         (True, 16, torch.float8_e4m3fn, 64, None),  # a selection of one tile
         (False, 4, torch.float8_e4m3fn, 2051, None),  # not a tep4 rank, or the switch off
@@ -266,7 +267,7 @@ def test_sparse_gqa_tep4_shard_on_splitk(monkeypatch, tep_fast, rows, dtype, sel
         assert out is None and calls == []
     else:
         assert out == expected and calls == [("splitk", True, None)]
-        assert splitk.kwargs == [{"max_rows": 16}]
+        assert splitk.kwargs == [{"max_rows": 32}]
 
 
 @pytest.mark.parametrize(
@@ -274,7 +275,8 @@ def test_sparse_gqa_tep4_shard_on_splitk(monkeypatch, tep_fast, rows, dtype, sel
     [
         (True, 4, True, "e4m3"),  # the shard's rows on the e4m3 entry
         (True, 16, True, "e4m3"),
-        (True, 20, True, None),  # past the shard's rows: neither kernel
+        (True, 32, True, "e4m3"),
+        (True, 36, True, None),  # past the shard's rows: neither kernel
         (True, 16, False, "splitk"),  # the entry declines the operands: the split-K kernel
         (False, 16, True, "splitk"),  # the switch off
     ],

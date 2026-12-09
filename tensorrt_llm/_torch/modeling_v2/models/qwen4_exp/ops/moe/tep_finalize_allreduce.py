@@ -2601,7 +2601,16 @@ class TepFinalizeAllReduce(OpWrapper):
         return acc.to(torch.bfloat16)
 
     def is_valid(
-        self, fc2, wts, perm, rows: int, slot: int, finar: TepFinar, shared=None, gate=None
+        self,
+        fc2,
+        wts,
+        perm,
+        rows: int,
+        slot: int,
+        finar: TepFinar,
+        shared=None,
+        gate=None,
+        pf_cfg=None,
     ) -> None:
         assert finar.takes(fc2, wts, perm, rows) and 0 <= slot < SLOTS
         assert (shared is None) == (gate is None), "shared and gate come together"
