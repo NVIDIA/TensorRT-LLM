@@ -37,6 +37,33 @@ NON_GREEDY_CAPTURE_SAMPLING_PARAMS = SamplingParams(
 TEMPERATURE_ONLY_CAPTURE_SAMPLING_PARAMS = SamplingParams(temperature=0.7)
 
 
+def _free_dummy_requests(
+    requests: Sequence[LlmRequest], kv_cache_manager: Any, draft_kv_cache_manager: Any
+) -> Exception | None:
+    """Attempt every target and draft release; return the first failure."""
+    first_error = None
+    for request in requests:
+        for manager in (kv_cache_manager, draft_kv_cache_manager):
+            if manager is None:
+                continue
+            try:
+                manager.free_resources(request)
+            except Exception as error:  # noqa: BLE001
+                if first_error is None:
+                    first_error = error
+    return first_error
+
+
+def _raise_cleanup_error(cleanup_error: Exception | None) -> None:
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
+def _note_cleanup_error(error: Exception, cleanup_error: Exception | None) -> None:
+    if cleanup_error is not None:
+        error.add_note(f"Releasing the dummy requests also failed: {cleanup_error!r}")
+
+
 class DummyRequestFactory:
     """Builds the dummy batches that warmup and CUDA graph capture run.
 
@@ -386,32 +413,36 @@ class DummyRequestFactory:
             ]
             long_dummy_request_kwargs["locality_domain_ids"] = list(range(num_long_requests))
 
+        def free_context_requests() -> Exception | None:
+            return _free_dummy_requests(context_requests, kv_cache_manager, draft_kv_cache_manager)
+
         # Fill all rows but the longest with minimal-length generation requests.
         num_fillers = batch_size - num_long_requests - num_contexts
         requests = []
         if num_fillers > 0:
-            requests = kv_cache_manager.add_dummy_requests(
-                list(range(num_contexts, batch_size - num_long_requests)),
-                token_nums=(
-                    None
-                    if self._dummy_request_tokens is None
-                    else [self._dummy_request_tokens] * num_fillers
-                ),
-                is_gen=True,
-                max_num_draft_tokens=runtime_draft_token_buffer_width,
-                kv_reserve_draft_tokens=self._config.max_draft_loop_tokens,
-                use_mrope=self._config.use_mrope,
-                max_beam_width=self._config.max_beam_width,
-                draft_kv_cache_manager=draft_kv_cache_manager,
-                capture_sampling_params=capture_sampling_params,
-                **self._dummy_request_kwargs(resource_manager, num_fillers),
-                **short_dummy_request_kwargs,
-            )
+            try:
+                requests = kv_cache_manager.add_dummy_requests(
+                    list(range(num_contexts, batch_size - num_long_requests)),
+                    token_nums=(
+                        None
+                        if self._dummy_request_tokens is None
+                        else [self._dummy_request_tokens] * num_fillers
+                    ),
+                    is_gen=True,
+                    max_num_draft_tokens=runtime_draft_token_buffer_width,
+                    kv_reserve_draft_tokens=self._config.max_draft_loop_tokens,
+                    use_mrope=self._config.use_mrope,
+                    max_beam_width=self._config.max_beam_width,
+                    draft_kv_cache_manager=draft_kv_cache_manager,
+                    capture_sampling_params=capture_sampling_params,
+                    **self._dummy_request_kwargs(resource_manager, num_fillers),
+                    **short_dummy_request_kwargs,
+                )
+            except Exception as error:
+                _note_cleanup_error(error, free_context_requests())
+                raise
             if requests is None:
-                for request in context_requests:
-                    kv_cache_manager.free_resources(request)
-                    if draft_kv_cache_manager is not None:
-                        draft_kv_cache_manager.free_resources(request)
+                _raise_cleanup_error(free_context_requests())
                 return None
         requests = context_requests + requests
 
@@ -457,6 +488,82 @@ class DummyRequestFactory:
             result, resource_manager, batch_size, draft_len
         )
 
+    def uniform_decode_token_num(self, resource_manager: ResourceManager, token_num: int) -> int:
+        """Returns the per-row token count ``create_uniform_decode_warmup_request`` allocates."""
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        kv_draft = self._config.max_draft_loop_tokens
+        max_seq_len = min(self._config.max_seq_len, kv_cache_manager.max_seq_len)
+        token_num = min(
+            token_num,
+            max_seq_len - 1 - get_num_extra_kv_tokens(self._config.spec_config) - kv_draft,
+        )
+        max_position_embeddings = self._dummy_position_limit()
+        if max_position_embeddings is not None:
+            token_num = min(token_num, max_position_embeddings - kv_draft)
+        return int(token_num)
+
+    def create_uniform_decode_warmup_request(
+        self,
+        resource_manager: ResourceManager,
+        batch_size: int,
+        draft_len: int,
+        token_num: int,
+    ) -> ScheduledRequests | None:
+        """Creates a dummy decode batch whose ``batch_size`` rows all hold ``token_num`` tokens."""
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        if getattr(
+            kv_cache_manager, "context_swa_layer_limit", None
+        ) is not None or is_context_only_kv_cache(kv_cache_manager):
+            return None
+        draft_kv_cache_manager = get_draft_kv_cache_manager(
+            self._config.spec_config, resource_manager
+        )
+        kv_draft = self._config.max_draft_loop_tokens
+        token_num = self.uniform_decode_token_num(resource_manager, token_num)
+        if token_num < 1:
+            return None
+
+        locality_kwargs: dict[str, Any] = {}
+        if (
+            isinstance(kv_cache_manager, KVCacheManagerV2)
+            and kv_cache_manager.num_locality_domains > 1
+        ):
+            num_locality_domains = kv_cache_manager.num_locality_domains
+            locality_kwargs["locality_domain_ids"] = [
+                request_idx % num_locality_domains for request_idx in range(batch_size)
+            ]
+
+        requests = kv_cache_manager.add_dummy_requests(
+            request_ids=list(range(batch_size)),
+            token_nums=[token_num] * batch_size,
+            is_gen=True,
+            max_num_draft_tokens=self.get_runtime_tokens_per_gen_step(draft_len) - 1,
+            kv_reserve_draft_tokens=kv_draft,
+            use_mrope=self._config.use_mrope,
+            max_beam_width=self._config.max_beam_width,
+            draft_kv_cache_manager=draft_kv_cache_manager,
+            **self._dummy_request_kwargs(resource_manager, batch_size),
+            **locality_kwargs,
+        )
+        if requests is None:
+            return None
+        result = ScheduledRequests()
+        result.generation_requests = requests
+        try:
+            return self.finish_cuda_graph_warmup_request(
+                result, resource_manager, batch_size, draft_len
+            )
+        except Exception as error:
+            try:
+                self._free_requests(requests, resource_manager)
+            except Exception as cleanup_error:  # noqa: BLE001
+                _note_cleanup_error(error, cleanup_error)
+            raise
+
     def add_longest_dummy_request(
         self,
         resource_manager: ResourceManager,
@@ -496,11 +603,8 @@ class DummyRequestFactory:
             self._config.spec_config, resource_manager
         )
 
-        def free_warmup_requests() -> None:
-            for r in requests:
-                kv_cache_manager.free_resources(r)
-                if draft_kv_cache_manager is not None:
-                    draft_kv_cache_manager.free_resources(r)
+        def free_warmup_requests() -> Exception | None:
+            return _free_dummy_requests(requests, kv_cache_manager, draft_kv_cache_manager)
 
         # Add the dummy requests with the maximum possible sequence length.
         available_tokens_batch_size = math.ceil(batch_size / num_long_requests)
@@ -540,22 +644,26 @@ class DummyRequestFactory:
 
         token_num = int(token_num)  # Ensure int for range() in add_dummy_requests
 
-        max_seq_len_requests = kv_cache_manager.add_dummy_requests(
-            request_ids=list(range(batch_size - num_long_requests, batch_size)),
-            token_nums=[token_num] * num_long_requests,
-            is_gen=True,
-            max_num_draft_tokens=runtime_draft_token_buffer_width,
-            kv_reserve_draft_tokens=self._config.max_draft_loop_tokens,
-            use_mrope=self._config.use_mrope,
-            max_beam_width=self._config.max_beam_width,
-            draft_kv_cache_manager=draft_kv_cache_manager,
-            capture_sampling_params=capture_sampling_params,
-            **self._dummy_request_kwargs(resource_manager, num_long_requests),
-            **(dummy_request_kwargs or {}),
-        )
+        try:
+            max_seq_len_requests = kv_cache_manager.add_dummy_requests(
+                request_ids=list(range(batch_size - num_long_requests, batch_size)),
+                token_nums=[token_num] * num_long_requests,
+                is_gen=True,
+                max_num_draft_tokens=runtime_draft_token_buffer_width,
+                kv_reserve_draft_tokens=self._config.max_draft_loop_tokens,
+                use_mrope=self._config.use_mrope,
+                max_beam_width=self._config.max_beam_width,
+                draft_kv_cache_manager=draft_kv_cache_manager,
+                capture_sampling_params=capture_sampling_params,
+                **self._dummy_request_kwargs(resource_manager, num_long_requests),
+                **(dummy_request_kwargs or {}),
+            )
+        except Exception as error:
+            _note_cleanup_error(error, free_warmup_requests())
+            raise
 
         if max_seq_len_requests is None:
-            free_warmup_requests()
+            _raise_cleanup_error(free_warmup_requests())
             return None
         return max_seq_len_requests
 
@@ -608,11 +716,20 @@ class DummyRequestFactory:
         spec_resource_manager = resource_manager.get_resource_manager(
             ResourceManagerType.SPEC_RESOURCE_MANAGER
         )
+        first_error: Exception | None = None
         for req in requests:
-            kv_cache_manager.free_resources(req)
-            if draft_kv_cache_manager is not None:
-                draft_kv_cache_manager.free_resources(req)
-            if spec_resource_manager is not None:
-                spec_resource_manager.free_resources(req)
+            for manager in (kv_cache_manager, draft_kv_cache_manager, spec_resource_manager):
+                if manager is None:
+                    continue
+                try:
+                    manager.free_resources(req)
+                except Exception as error:  # noqa: BLE001
+                    if first_error is None:
+                        first_error = error
             if self._release_request_state is not None:
-                self._release_request_state(req.py_request_id)
+                try:
+                    self._release_request_state(req.py_request_id)
+                except Exception as error:  # noqa: BLE001
+                    if first_error is None:
+                        first_error = error
+        _raise_cleanup_error(first_error)

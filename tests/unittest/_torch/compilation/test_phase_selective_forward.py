@@ -248,6 +248,8 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     warmup.model = model
     warmup.dist = None
     warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
+    warmup._dummy_requests = None
+    warmup._power_probe_resolved = False
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}

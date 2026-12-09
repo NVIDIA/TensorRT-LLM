@@ -51,6 +51,7 @@ from tensorrt_llm.mapping import CpType, Mapping
 
 from .admit_limit import apply_admit_limit
 from .metadata import resolve_mamba_metadata_cls
+from .power_probe import apply_power_probe
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.embedding import LMHead
@@ -356,6 +357,7 @@ class DecoderWarmup:
         # Token shape of the last autotuner warmup that ran a forward pass.
         self._completed_autotuner_warmup_num_tokens: int | None = None
         self._prims_ts_dense_mla_warmup = PrimsTSDenseMlaWarmup()
+        self._power_probe_resolved: bool = False
 
     @property
     def guided_decoder(self) -> CapturableGuidedDecoder | None:
@@ -642,6 +644,15 @@ class DecoderWarmup:
                 resource_manager,
                 self.dist,
                 self.mapping,
+            )
+            self._power_probe_resolved = apply_power_probe(
+                self._config,
+                self._graphs,
+                self._dummy_requests,
+                resource_manager,
+                self.dist,
+                self.mapping,
+                already_resolved=self._power_probe_resolved,
             )
             # KV-cache estimation always uses both passes, so the KV-cache size ignores the
             # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
