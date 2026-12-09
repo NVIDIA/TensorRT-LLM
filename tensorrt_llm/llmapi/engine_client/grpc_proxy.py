@@ -29,7 +29,7 @@ from tensorrt_llm.executor import (
     GenerationResult,
     PostprocWorkerConfig,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper, is_llm_response
+from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse, _decode_frame_rows
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
@@ -783,7 +783,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     continue
                 inner = res._response if isinstance(res, ResponseWrapper) else res
                 is_terminal = isinstance(inner, ErrorResponse) or (
-                    is_llm_response(inner)
+                    isinstance(inner, ZmqStepResponse)
                     and (
                         inner.has_error()
                         or bool(inner.result is not None and inner.result.is_final)
