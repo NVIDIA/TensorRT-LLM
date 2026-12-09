@@ -287,3 +287,5 @@ def cleanup_fp8_transformer(transformer) -> None:
         workspace = getattr(attention, "_fp8_workspace", None)
         if workspace is not None:
             workspace.cleanup()
+        attention._fp8_workspace = None
+    transformer._fp8_initialized = False

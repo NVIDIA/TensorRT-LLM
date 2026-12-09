@@ -25,8 +25,7 @@ from .cudnn_prefix import configure_refiner_prefix
 
 
 def _attentions(transformer):
-    # The token refiner keeps the family attention, as the recipe does; only the main blocks
-    # take the fused producer and the pre-quantized cuDNN attention.
+    # Only main blocks use static Q/K scales; the refiner retains dynamic backend quantization.
     for block in transformer.transformer_blocks:
         yield block.attn
 

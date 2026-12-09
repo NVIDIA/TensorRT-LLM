@@ -62,6 +62,8 @@ def check_nvfp4_sm_107_u1_u4(config) -> None:
         raise NoScenario("does not serve fullgraph compilation")
     if getattr(getattr(config, "cpu_offload_config", None), "enable", False):
         raise NoScenario("needs resident transformer weights")
+    if getattr(config, "runtime_lora", None) is not None:
+        raise NoScenario("does not serve runtime LoRA with packed NVFP4 activations")
     if getattr(transformer_quant_config(config), "ignore_steps", None):
         raise NoScenario("does not serve per-step Linear quantization exclusions")
     if getattr(model, "torch_dtype", None) != torch.bfloat16:

@@ -74,7 +74,7 @@ from .packing import (
     resolve_canvas_size,
     video_latent_num_frames,
 )
-from .scenarios import select_scenario
+from .scenarios import select_scenario, ulysses_size
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
@@ -386,6 +386,7 @@ class H3PipelineBase(BasePipeline):
         self._configure_scheduler_shifts()
         scenario = getattr(self, "_h3_scenario", None)
         fp8_scenario = scenario in FP8_SCENARIOS
+        nvfp4_scenario = scenario == "nvfp4_sm107_u1_u4"
         if fp8_scenario:
             initialize_fp8_transformer(self.transformer, scenario)
         if self.vae is not None and self.device.type == "cuda":
@@ -397,12 +398,13 @@ class H3PipelineBase(BasePipeline):
                 or getattr(self, "_sleep_manager", None) is not None
                 or "vae" in offloaded
             )
-            if fp8_scenario:
+            if fp8_scenario or nvfp4_scenario:
                 if managed_vae:
-                    raise ValueError("FP8 H3 scenarios require resident VAE weights")
+                    raise ValueError("Quantized H3 scenarios require resident VAE weights")
                 _prepare_vae_decoder(
                     self.vae,
-                    fp8_ulysses_size=1 if scenario == "fp8_sm107_u1" else 4,
+                    fp8_ulysses_size=ulysses_size(self.pipeline_config),
+                    fp8_tiling=nvfp4_scenario,
                 )
             else:
                 _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)

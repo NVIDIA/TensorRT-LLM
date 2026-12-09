@@ -640,6 +640,7 @@ def _prepare_vae_decoder(
     *,
     cache_rope: bool = True,
     fp8_ulysses_size: int | None = None,
+    fp8_tiling: bool = False,
 ) -> None:
     """Prepare the FP16 video decoder, install fused CuTe-DSL/Triton/QuACK kernels, and calibrate tile batches."""
     vae.decoder._cache_rope_tables = cache_rope
@@ -654,7 +655,7 @@ def _prepare_vae_decoder(
         configure_u4_video_vae_pre_load(vae, device)
         if not configure_u4_video_vae_post_load(vae, device, ulysses_size=fp8_ulysses_size):
             raise ValueError("The admitted FP8 scenario requires a resident SM103/SM107 VAE")
-        if fp8_ulysses_size == 1:
+        if fp8_ulysses_size == 1 or fp8_tiling:
             vae.enable_tiling(
                 tile_sample_min_height=288,
                 tile_sample_min_width=272,

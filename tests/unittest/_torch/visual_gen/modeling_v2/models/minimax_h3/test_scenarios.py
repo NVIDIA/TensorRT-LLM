@@ -28,6 +28,7 @@ def _config(
     dtype=torch.bfloat16,
     sparse=None,
     ring=1,
+    runtime_lora=None,
 ):
     return SimpleNamespace(
         model_configs={
@@ -54,6 +55,7 @@ def _config(
         else SimpleNamespace(ulysses_size=ulysses, ring_size=ring),
         mapping=SimpleNamespace(tp_size=tp_size),
         parallel=SimpleNamespace(async_ulysses=async_ulysses),
+        runtime_lora=runtime_lora,
     )
 
 
@@ -84,6 +86,7 @@ def test_static_admission_reads_the_transformer_flag_not_the_pipeline_flag(sm_10
         ((10, 7), {"dtype": torch.float32}, "BF16 transformer"),
         ((10, 7), {"sparse": object()}, "dense attention"),
         ((10, 7), {"ring": 2}, "ring parallelism"),
+        ((10, 7), {"runtime_lora": object()}, "runtime LoRA"),
         ((10, 7), {"backend": "trtllm"}, "attention.backend=CUDNN, found 'TRTLLM'"),
         ((10, 7), {"recipe": None}, "per-tensor FP8 attention recipe"),
         ((10, 7), {"recipe": ("fp8", "bf16")}, "per-tensor FP8 attention recipe"),
@@ -111,7 +114,7 @@ def test_selector_leaves_sm100_and_nonmatching_configs_unchanged(monkeypatch):
 @pytest.mark.parametrize("size,packed_output", [(1, True), (4, True), (4, False)])
 def test_nvfp4_attention_wires_prefix_and_packed_exchange(monkeypatch, size, packed_output):
     """Stub-only: every op is mocked. Catch omitted exchange, a local/global prefix mixup and
-    output requantization; the device tests cover the real ops."""
+    output requantization. This does not validate numerical results or device execution."""
     rows, heads, dim = 3, 4, 128
     projection = Mock(return_value=torch.zeros(1, rows, 64))
     projection.input_scale = torch.ones(1)

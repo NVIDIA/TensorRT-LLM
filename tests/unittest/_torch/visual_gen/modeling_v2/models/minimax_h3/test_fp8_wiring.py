@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stub-only CPU control-flow probes.
 
-Each test executes functions extracted from the family source by AST against stub namespaces;
-no real module, op, tensor or attribute is checked. GPU behaviour is covered by the op suites
-and the scenario device tests."""
+Each test executes functions extracted from the family source by AST against stub namespaces.
+These probes do not validate package imports, real operator contracts, numerical results or
+GPU execution."""
 
 import ast
 import builtins
@@ -214,8 +214,8 @@ def test_u1_exclusions_follow_fused_checkpoint_names():
             check(config)
 
 
-@pytest.mark.parametrize("size", [None, 1, 4])
-def test_vae_conversion_and_fp16_fusions_are_exclusive(size):
+@pytest.mark.parametrize("size,tiling", [(None, False), (1, False), (4, False), (4, True)])
+def test_vae_conversion_and_fp16_fusions_are_exclusive(size, tiling):
     calls = []
     linear = NS(to=lambda dtype: calls.append(("cast", dtype)))
     decoder = NS(modules=lambda: [linear], parameters=lambda: iter([NS(device="cuda")]))
@@ -236,14 +236,61 @@ def test_vae_conversion_and_fp16_fusions_are_exclusive(size):
             "configure_u4_video_vae_post_load": lambda *a, **k: calls.append(("fp8", k)) or True,
         },
     )
-    ns["_prepare_vae_decoder"](vae, fp8_ulysses_size=size)
+    ns["_prepare_vae_decoder"](vae, fp8_ulysses_size=size, fp8_tiling=tiling)
     assert calls[0] == ("cast", "fp16") and calls[-1] == "calibrate"
     if size is None:
         assert calls == [("cast", "fp16"), "norms", "ffn", "calibrate"]
     else:
         assert "norms" not in calls and "ffn" not in calls
         assert calls[1:3] == ["pre", ("fp8", {"ulysses_size": size})]
-        assert ("tiling" in calls) == (size == 1)
+        assert ("tiling" in calls) == (size == 1 or tiling)
+
+
+def test_cleanup_releases_workspace_and_allows_reinitialization():
+    calls = []
+    attention = NS(_fp8_workspace=NS(cleanup=lambda: calls.append("cleanup")))
+    transformer = NS(transformer_blocks=[NS(attn=attention)], _fp8_initialized=True)
+    ns = _functions("components/fp8_scenario.py", ("cleanup_fp8_transformer",), {})
+    ns["cleanup_fp8_transformer"](transformer)
+    assert calls == ["cleanup"]
+    assert attention._fp8_workspace is None
+    assert not transformer._fp8_initialized
+    ns["cleanup_fp8_transformer"](transformer)
+    assert calls == ["cleanup"]
+
+
+@pytest.mark.parametrize("size,managed", [(1, False), (4, False), (4, True)])
+def test_nvfp4_post_load_routes_to_fp8_vae(size, managed):
+    calls = []
+    tree = ast.parse((FAMILY / "pipeline.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "H3PipelineBase")
+    method = next(
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "post_load_weights"
+    )
+    ns = {
+        "super": lambda: NS(post_load_weights=lambda: None),
+        "FP8_SCENARIOS": ("fp8_sm107_u1", "fp8_sm103_107_u4"),
+        "ulysses_size": lambda config: config.size,
+        "_prepare_vae_decoder": lambda vae, **kw: calls.append(kw),
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "pipeline.py", "exec"), ns)
+    pipeline = NS(
+        _h3_scenario="nvfp4_sm107_u1_u4",
+        transformer=NS(initialize_nvfp4_scenario=lambda: None),
+        _configure_scheduler_shifts=lambda: None,
+        pipeline_config=NS(size=size),
+        device=NS(type="cuda"),
+        vae=object(),
+        audio_vae=None,
+        offloader=NS(requested_components=lambda: {"vae"} if managed else set()),
+    )
+    if managed:
+        with pytest.raises(ValueError, match="resident VAE"):
+            ns["post_load_weights"](pipeline)
+        assert calls == []
+    else:
+        ns["post_load_weights"](pipeline)
+        assert calls == [{"fp8_ulysses_size": size, "fp8_tiling": True}]
 
 
 @pytest.mark.parametrize("fused", [False, True])
