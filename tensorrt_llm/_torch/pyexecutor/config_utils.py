@@ -890,11 +890,14 @@ def load_pretrained_config(model_name_or_path: str,
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
         translated = translate_speculators_dspark_config(config_dict)
         model_config = CONFIG_MAPPING["qwen3"].from_dict(translated)
+        window = translated.get("sliding_window")
+        window_note = ("no sliding window" if window is None else
+                       f"a causal sliding window of {window} positions")
         logger.info(
             f"{model_name_or_path}: speculators-format DSpark drafter, read as "
             f"qwen3 with target_layer_ids "
             f"{translated['dflash_config']['target_layer_ids']} "
-            f"(aux_hidden_state_layer_ids - 1) and no sliding window")
+            f"(aux_hidden_state_layer_ids - 1) and {window_note}")
     elif model_type in ("glm5_next", "glm5_next_text"):
         from tensorrt_llm._torch import configs
         config_name = ("Glm5NextConfig"

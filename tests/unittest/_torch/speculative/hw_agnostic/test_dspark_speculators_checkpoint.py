@@ -15,16 +15,23 @@
 """A DSpark drafter saved in the vLLM speculators format (CPU-only, no weights).
 
 The reference is the config that a hand conversion
-(make_redhat_dspark_adapter.py) wrote for RedHatAI/Kimi-K3-speculator.dspark,
-which every Kimi K3 DSpark measurement so far used. The checkpoint as downloaded
-must give exactly the drafter that the converted one gave.
+(make_redhat_dspark_adapter.py) wrote for RedHatAI/Kimi-K3-speculator.dspark.
+The checkpoint as downloaded must give the drafter that the converted one gave,
+except for the attention window: the conversion dropped it, and the translation
+keeps the causal sliding window the checkpoint states. A checkpoint that states
+no causal window still gives exactly the converted drafter.
+
+Inferact/Kimi-K3.1-Pro-DSpark (the Kimi K3.1 Pro drafter) has the same layout,
+with a causal 2048-position window in every layer.
 """
 
 import copy
 import json
 
 import pytest
+import torch
 
+from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.llmapi.llm_args import (
     DSparkDecodingConfig,
@@ -137,6 +144,82 @@ CONVERTED_CONFIG = {
     "draft_vocab_size": 163840,
 }
 
+# The window the checkpoint states: every layer a causal sliding-window layer.
+CAUSAL_WINDOW = {
+    "use_sliding_window": True,
+    "sliding_window": 2048,
+    "max_window_layers": 28,
+    "layer_types": ["sliding_attention"] * 5,
+    "sliding_window_non_causal": False,
+}
+TRANSLATED_CONFIG = {**CONVERTED_CONFIG, **CAUSAL_WINDOW}
+
+# Inferact/Kimi-K3.1-Pro-DSpark config.json, as published.
+K31_SPECULATORS_CONFIG = {
+    "architectures": ["DSparkDraftModel"],
+    "auto_map": {"": "config.DSparkSpeculatorConfig"},
+    "aux_hidden_state_layer_ids": [76, 80, 84, 88, 92],
+    "block_size": 7,
+    "confidence_head_with_markov": True,
+    "draft_vocab_size": 163840,
+    "dtype": "bfloat16",
+    "enable_confidence_head": True,
+    "full_attention_causal": True,
+    "markov_head_type": "vanilla",
+    "markov_rank": 512,
+    "mask_token_id": 163839,
+    "sample_from_anchor": True,
+    "sliding_window_non_causal": False,
+    "speculators_config": {
+        "algorithm": "dspark",
+        "default_proposal_method": "greedy",
+        "proposal_methods": [
+            {
+                "accept_tolerance": 0.0,
+                "proposal_type": "greedy",
+                "speculative_tokens": 7,
+                "verifier_accept_k": 1,
+            }
+        ],
+        "verifier": {
+            "architectures": ["KimiK31ForConditionalGeneration"],
+            "name_or_path": "Inferact/Kimi-K3.1-Pro",
+        },
+    },
+    "speculators_model_type": "dspark",
+    "speculators_version": "0.9.0a331",
+    "target_hidden_size": None,
+    "tie_word_embeddings": False,
+    "transformer_layer_config": {
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "bos_token_id": 163584,
+        "eos_token_id": 163586,
+        "head_dim": 64,
+        "hidden_act": "silu",
+        "hidden_size": 7168,
+        "initializer_range": 0.02,
+        "intermediate_size": 14336,
+        "layer_types": ["sliding_attention"] * 5,
+        "max_position_embeddings": 1048576,
+        "max_window_layers": 28,
+        "model_type": "qwen3",
+        "num_attention_heads": 96,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 16,
+        "pad_token_id": 163839,
+        "rms_norm_eps": 1e-05,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "sliding_window": 2048,
+        "tie_word_embeddings": False,
+        "transformers_version": "5.20.2",
+        "use_cache": True,
+        "use_sliding_window": True,
+        "vocab_size": 163840,
+    },
+    "transformers_version": "5.20.2",
+}
+
 # Bookkeeping that differs between a config read from a directory and one built
 # from a dict, without changing the model.
 _LOAD_METADATA = ("_name_or_path", "_commit_hash", "transformers_version")
@@ -167,9 +250,129 @@ def _comparable(config):
     return values
 
 
-def test_translation_is_the_converted_config():
+def _with(config, top=None, backbone=None, drop=()):
+    """A copy of a speculators config with top-level / backbone fields set, or top-level fields dropped."""
+    config = copy.deepcopy(config)
+    config.update(top or {})
+    config["transformer_layer_config"].update(backbone or {})
+    for key in drop:
+        del config[key]
+    return config
+
+
+def _block_attention(pretrained_config, backend="TRTLLM"):
+    """The GQA DSpark drafter's block attention per layer (causal, window), without building the model."""
+    drafter = GQADSparkForCausalLM.__new__(GQADSparkForCausalLM)
+    torch.nn.Module.__init__(drafter)
+    drafter.config = pretrained_config
+    drafter._is_dflash2 = False
+    drafter._sliding_layers_causal = False
+    drafter.dflash_attention_backend = backend
+    drafter._layer_windows = [(-1, -1)] * pretrained_config.num_hidden_layers
+    drafter.validate_block_attention_windows()
+    return [
+        drafter._resolve_block_attention(layer_idx)
+        for layer_idx in range(pretrained_config.num_hidden_layers)
+    ]
+
+
+def test_translation_is_the_converted_config_with_the_stated_causal_window():
     # Every config.json reader of the drafter goes through this translation.
-    assert translate_speculators_dspark_config(SPECULATORS_CONFIG) == CONVERTED_CONFIG
+    assert translate_speculators_dspark_config(SPECULATORS_CONFIG) == TRANSLATED_CONFIG
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        # A non-causal window: the drafter attention backends reject it.
+        _with(SPECULATORS_CONFIG, top={"sliding_window_non_causal": True}),
+        _with(SPECULATORS_CONFIG, top={"is_causal": False}),
+        _with(SPECULATORS_CONFIG, backbone={"is_causal": False}),
+        # Causality not stated.
+        _with(SPECULATORS_CONFIG, drop=("sliding_window_non_causal",)),
+        # No window to keep.
+        _with(SPECULATORS_CONFIG, backbone={"use_sliding_window": False}),
+        _with(SPECULATORS_CONFIG, backbone={"sliding_window": None}),
+        _with(SPECULATORS_CONFIG, backbone={"sliding_window": 0}),
+        _with(SPECULATORS_CONFIG, backbone={"sliding_window": True}),
+        _with(SPECULATORS_CONFIG, backbone={"layer_types": ["full_attention"] * 5}),
+        _with(SPECULATORS_CONFIG, backbone={"layer_types": None}),
+    ],
+)
+def test_translation_without_a_stated_causal_window_is_the_converted_config(config):
+    """No-regression: only a causal sliding window the checkpoint states is kept."""
+    assert translate_speculators_dspark_config(config) == CONVERTED_CONFIG
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        _with(SPECULATORS_CONFIG, top={"is_causal": True}, drop=("sliding_window_non_causal",)),
+        _with(SPECULATORS_CONFIG, backbone={"is_causal": True}),
+        # is_causal wins over the speculators spelling.
+        _with(SPECULATORS_CONFIG, top={"is_causal": True, "sliding_window_non_causal": True}),
+    ],
+)
+def test_translation_keeps_a_window_stated_causal_by_is_causal(config):
+    assert translate_speculators_dspark_config(config) == TRANSLATED_CONFIG
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        # Causal full-attention layers: the block decode runs a full-attention layer non-causally.
+        _with(SPECULATORS_CONFIG, top={"is_causal": True}, backbone={"use_sliding_window": False}),
+        _with(
+            K31_SPECULATORS_CONFIG,
+            backbone={"layer_types": ["sliding_attention"] * 4 + ["full_attention"]},
+        ),
+        _with(K31_SPECULATORS_CONFIG, backbone={"sliding_window": None}),
+        _with(K31_SPECULATORS_CONFIG, backbone={"layer_types": ["full_attention"] * 5}),
+    ],
+)
+def test_translation_rejects_causal_full_attention_layers(config):
+    with pytest.raises(ValueError, match="causal attention for its full-attention layers"):
+        translate_speculators_dspark_config(config)
+
+
+def test_mixed_layers_keep_the_window_on_their_sliding_layers(tmp_path):
+    layer_types = ["sliding_attention", "full_attention"] * 2 + ["sliding_attention"]
+    config = _with(SPECULATORS_CONFIG, backbone={"layer_types": layer_types})
+
+    assert translate_speculators_dspark_config(config)["layer_types"] == layer_types
+    native = load_pretrained_config(_checkpoint(tmp_path, "native", config))
+    assert _block_attention(native) == [
+        (True, (2047, 0)) if layer_type == "sliding_attention" else (False, (-1, -1))
+        for layer_type in layer_types
+    ]
+
+
+def test_kimi_k31_pro_drafter_decodes_with_its_causal_window(tmp_path):
+    """Inferact/Kimi-K3.1-Pro-DSpark: a block query at position p attends the keys in (p - 2048, p]."""
+    translated = translate_speculators_dspark_config(K31_SPECULATORS_CONFIG)
+    assert translated["dflash_config"] == {
+        "mask_token_id": 163839,
+        "target_layer_ids": [75, 79, 83, 87, 91],
+    }
+    assert {key: translated[key] for key in CAUSAL_WINDOW} == CAUSAL_WINDOW
+    assert translated["markov_rank"] == 512
+
+    native = load_pretrained_config(_checkpoint(tmp_path, "native", K31_SPECULATORS_CONFIG))
+    assert native.architectures == ["Qwen3ForCausalLM"]
+    for backend in ("TRTLLM", "VANILLA", "FA4"):
+        assert _block_attention(native, backend) == [(True, (2047, 0))] * 5
+
+    spec_config = _spec_config(_checkpoint(tmp_path, "spec", K31_SPECULATORS_CONFIG), 5)
+    assert spec_config.target_layer_ids == [75, 79, 83, 87, 91]
+    assert spec_config.mask_token_id == 163839
+    assert spec_config.markov_rank == 512
+    assert spec_config.block_size == 5
+
+
+def test_converted_drafter_keeps_its_full_non_causal_attention(tmp_path):
+    """No-regression: a flat config without a window decodes as before."""
+    converted = load_pretrained_config(_checkpoint(tmp_path, "converted", CONVERTED_CONFIG))
+    assert _block_attention(converted) == [(False, (-1, -1))] * 5
 
 
 @pytest.mark.parametrize(
@@ -214,15 +417,23 @@ def test_translation_rejects_invalid_aux_layer_ids(aux_layer_ids):
 def test_translation_preserves_positive_integer_layer_ids(aux_layer_ids, target_layer_ids):
     config = copy.deepcopy(SPECULATORS_CONFIG)
     config["aux_hidden_state_layer_ids"] = aux_layer_ids
-    expected = copy.deepcopy(CONVERTED_CONFIG)
+    expected = copy.deepcopy(TRANSLATED_CONFIG)
     expected["dflash_config"]["target_layer_ids"] = target_layer_ids
 
     assert translate_speculators_dspark_config(config) == expected
 
 
-def test_drafter_config_matches_the_converted_checkpoint(tmp_path):
-    native = load_pretrained_config(_checkpoint(tmp_path, "native", SPECULATORS_CONFIG))
-    converted = load_pretrained_config(_checkpoint(tmp_path, "converted", CONVERTED_CONFIG))
+@pytest.mark.parametrize(
+    "native_config, flat_config",
+    [
+        (SPECULATORS_CONFIG, TRANSLATED_CONFIG),
+        (_with(SPECULATORS_CONFIG, top={"sliding_window_non_causal": True}), CONVERTED_CONFIG),
+    ],
+    ids=["causal_window", "no_causal_window"],
+)
+def test_drafter_config_matches_the_converted_checkpoint(tmp_path, native_config, flat_config):
+    native = load_pretrained_config(_checkpoint(tmp_path, "native", native_config))
+    converted = load_pretrained_config(_checkpoint(tmp_path, "converted", flat_config))
 
     assert type(native) is type(converted)
     assert native.architectures == ["Qwen3ForCausalLM"]
