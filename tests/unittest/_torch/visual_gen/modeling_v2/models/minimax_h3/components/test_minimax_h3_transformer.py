@@ -47,6 +47,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
     H3DenseAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
+    ffn_swiglu as ffn_swiglu_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
 )
@@ -410,6 +413,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
             self.dtype = output_dtype
             self.out_features = out_features
             self.output_dtype = output_dtype
+            self.has_any_quant = True
             self.input_dtypes: list[torch.dtype] = []
 
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -438,6 +442,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
 
     model(**_model_inputs("cuda"))
 
+    assert all(spy.input_dtypes for spy in spies.values())
     assert all(
         input_dtype != torch.float8_e4m3fn
         for spy in spies.values()
@@ -906,7 +911,8 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
 
     # row = timestep_index * 3 + modality_tag
     torch.testing.assert_close(
-        capture_block.adaln_indices, torch.tensor([1, 3, 5, 0], device="cuda")
+        capture_block.adaln_indices,
+        torch.tensor([1, 3, 5, 0], dtype=torch.int32, device="cuda"),
     )
     torch.testing.assert_close(capture_block.attention_timestep, torch.tensor([1.0], device="cuda"))
 
@@ -1507,8 +1513,8 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
         calls.append(1)
         raise RuntimeError("test JIT failure")
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", fail)
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", fail)
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((3, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -1516,7 +1522,7 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
     expected = torch.nn.functional.silu(gate) * up
     for _ in range(2):
         torch.testing.assert_close(
-            gated_mlp_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
+            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
         )
     assert len(calls) == 1
 
@@ -1531,7 +1537,7 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The model decides once: on for BF16 on every block, off for quantized configurations."""
-    monkeypatch.setattr(gated_mlp_module, "gate_up_swiglu_quack_available", lambda: True)
+    monkeypatch.setattr(ffn_swiglu_module, "gate_up_swiglu_quack_available", lambda: True)
     bf16 = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2, num_refiner_layers=1))
     assert len(_ff_modules(bf16)) == 3
     assert all(ff.fuse_bf16_gate_up_swiglu for ff in _ff_modules(bf16))
@@ -1551,13 +1557,13 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
 )
 def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """With eligible shapes every refiner and transformer block's FFN takes the fused op once."""
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
-    assert gated_mlp_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
+    assert ffn_swiglu_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
     model = h3.MiniMaxH3Transformer3DModel(
         _make_model_config(num_layers=2, num_refiner_layers=1, **_NVFP4_SHAPES)
     ).to("cuda")
     _initialize_weights(model, scale=0.1)
-    provider = gated_mlp_module.quack_gate_up_swiglu
+    provider = ffn_swiglu_module.quack_gate_up_swiglu
     completed_calls = 0
 
     def tracked(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1566,7 +1572,7 @@ def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPat
         completed_calls += 1
         return result
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", tracked)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", tracked)
     hidden_states = torch.randn(7, 32, dtype=torch.bfloat16, device="cuda")
     blocks = _ff_modules(model)
     assert len(blocks) == 3
@@ -1663,7 +1669,8 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
-        inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0), (0, pad)
+        (inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0)).to(torch.int32),
+        (0, pad),
     )
     full_timesteps = F.pad(inputs["timestep_indices"], (0, pad))
     full_mask = F.pad(inputs["token_tags"] >= 0, (0, pad), value=False).unsqueeze(0)
