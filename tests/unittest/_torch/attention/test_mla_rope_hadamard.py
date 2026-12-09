@@ -183,6 +183,7 @@ def _append(
         data = torch.zeros(
             (num_blocks, TOKENS_PER_BLOCK, lora_size + ROPE_DIM), dtype=q.dtype, device="cuda"
         )
+        scales = None
         pools = [[data.data_ptr(), 0], [0, 0]]
         quant = {"kv_scale_orig_quant": None, "residual_dim": 0, "quant_mode": 0}
     q_out, latent_out = q.clone(), latent.clone()
@@ -221,6 +222,7 @@ def _append(
             [_cache_row(data, block_offsets, *token) for token in appended]
         ).cpu()
     elif residual_dim == RESIDUAL_LAYOUT_DIM:
+        assert scales is not None
         rows = [_pool_row(block_offsets, *token) for token in appended]
         result["read"] = _read_residual_rows(data, scales, rows).cpu()
     return result
