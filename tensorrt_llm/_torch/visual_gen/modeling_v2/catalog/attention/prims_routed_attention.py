@@ -48,9 +48,11 @@ def _sage_config(spec: PrimsSageQuantization):
 def supports_dense_sage_profile(
     q: torch.Tensor, k: torch.Tensor, sage: PrimsSageQuantization
 ) -> bool:
-    from tensorrt_llm._torch.attention.backends.prims_ts.sage.config import validate_int8_qk_device
     from tensorrt_llm._torch.attention.backends.prims_ts.variants.block_sparse.config import (
         validate_block_sparse_static_profile,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.sage.config import (
+        validate_int8_qk_device,
     )
 
     batch, q_len, heads, dim = q.shape

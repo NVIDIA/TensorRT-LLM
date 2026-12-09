@@ -414,22 +414,23 @@ index 58a34e2ef31565cfff79e7bd890de7690efe2c5c..b687ac40395329ee53ab3f60abecc8e9
  
  @functools.cache
 diff --git a/variants/q_token_kv_block_sparse_metadata/selection.py b/variants/q_token_kv_block_sparse_metadata/selection.py
-index b3162e178658e366e7003302d1d132b9a2e254a0..66562ed1317f8c39b6c9fb92f4dc9c9b1ee88278 100644
+index b3162e178658e366e7003302d1d132b9a2e254a0..9e80f29fcc762a5004d9b920e125c324dcfda18b 100644
 --- a/variants/q_token_kv_block_sparse_metadata/selection.py
 +++ b/variants/q_token_kv_block_sparse_metadata/selection.py
-@@ -501,11 +501,7 @@ def suggest_sparse_group(
-     best_group, best_cost = 1, None
-     candidates = sorted({g for g in CANDIDATE_GROUPS if g <= largest} | {largest})
-     for group in candidates:
--        if group > 8 and (
--            not packed_query
--            or group not in SUPPORTED_GROUP_SIZES
--            or block_size > MAX_WIDE_GROUP_BLOCK_SIZE
--        ):
-+        if group > 8:
-             continue
-         full_groups, tail = divmod(seq_len_q, group)
-         groups_per_request = full_groups + int(tail > 0)
+@@ -20,10 +20,9 @@ caller-owned; only the recommendation evaluates alternative groups.
+ from dataclasses import dataclass, replace
+ from typing import Dict, NamedTuple
+ 
+-# Groups beyond G8 use two (G16) or four (G32) page-major membership planes and
+-# the Keeps recipes; the recommendation considers powers of two up to G32.
+-MAX_GROUP_SIZE = 32
+-SUPPORTED_GROUP_SIZES = (*range(1, 9), 16, 32)
++# Pinned flashinfer-python 0.7.3 metadata extension supports Q1-Q8 only.
++MAX_GROUP_SIZE = 8
++SUPPORTED_GROUP_SIZES = tuple(range(1, 9))
+ # Widest sparse block for G16/G32: their Keeps softmax reads each lane's
+ # memberships four blocks per word, so a lane must own at least four blocks.
+ MAX_WIDE_GROUP_BLOCK_SIZE = 16
 diff --git a/variants/vc_attention/kernel/prepare.py b/variants/vc_attention/kernel/prepare.py
 index 4e01f1fe2485da14668ed4d5bbf428ee32c6d272..3f14fe20cfc7f9f60b344b7bca09a8d250bf7743 100644
 --- a/variants/vc_attention/kernel/prepare.py
@@ -443,3 +444,31 @@ index 4e01f1fe2485da14668ed4d5bbf428ee32c6d272..3f14fe20cfc7f9f60b344b7bca09a8d2
  
  from .. import (
      E4M3_MAX,
+diff --git a/variants/vc_attention/quantization.py b/variants/vc_attention/quantization.py
+index c48752aec922719577966cf759244b72c5823974..3b6727f1d3923deb0efe6f4efe1998e274c7cf37 100644
+--- a/variants/vc_attention/quantization.py
++++ b/variants/vc_attention/quantization.py
+@@ -177,6 +177,7 @@ class VCAttentionPreprocessor:
+         grouped_tokens: tuple[int, int] | None = None,
+         mode: str | None = None,
+         enable_pdl: Optional[bool] = None,
++        qk_dtype: torch.dtype | None = None,
+     ) -> VCAttentionOperands:
+         """Return the operands of one run for ``[B, S, H, D]`` bf16 K/V, and Q
+         under VC-Attention-QK8.
+@@ -275,9 +276,14 @@ class VCAttentionPreprocessor:
+             perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
+         if q is not None:
+             # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
++            code_dtype = vc_qk8_dtype(k.device) if qk_dtype is None else qk_dtype
++            if code_dtype not in (torch.float8_e4m3fn, torch.int8):
++                raise ValueError(
++                    f"VC-Attention-QK8 supports float8_e4m3fn or int8 Q/K, got {code_dtype}"
++                )
+             quantize = (
+                 vc_quantize_int8
+-                if vc_qk8_dtype(k.device) is torch.int8
++                if code_dtype is torch.int8
+                 else vc_quantize_fp8
+             )
+             return quantize(q, k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)

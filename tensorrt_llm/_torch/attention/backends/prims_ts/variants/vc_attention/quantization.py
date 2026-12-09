@@ -177,6 +177,7 @@ class VCAttentionPreprocessor:
         grouped_tokens: tuple[int, int] | None = None,
         mode: str | None = None,
         enable_pdl: Optional[bool] = None,
+        qk_dtype: torch.dtype | None = None,
     ) -> VCAttentionOperands:
         """Return the operands of one run for ``[B, S, H, D]`` bf16 K/V, and Q
         under VC-Attention-QK8.
@@ -275,9 +276,14 @@ class VCAttentionPreprocessor:
             perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
         if q is not None:
             # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
+            code_dtype = vc_qk8_dtype(k.device) if qk_dtype is None else qk_dtype
+            if code_dtype not in (torch.float8_e4m3fn, torch.int8):
+                raise ValueError(
+                    f"VC-Attention-QK8 supports float8_e4m3fn or int8 Q/K, got {code_dtype}"
+                )
             quantize = (
                 vc_quantize_int8
-                if vc_qk8_dtype(k.device) is torch.int8
+                if code_dtype is torch.int8
                 else vc_quantize_fp8
             )
             return quantize(q, k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)

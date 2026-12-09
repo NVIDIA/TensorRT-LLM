@@ -20,10 +20,9 @@ caller-owned; only the recommendation evaluates alternative groups.
 from dataclasses import dataclass, replace
 from typing import Dict, NamedTuple
 
-# Groups beyond G8 use two (G16) or four (G32) page-major membership planes and
-# the Keeps recipes; the recommendation considers powers of two up to G32.
-MAX_GROUP_SIZE = 32
-SUPPORTED_GROUP_SIZES = (*range(1, 9), 16, 32)
+# Pinned flashinfer-python 0.7.3 metadata extension supports Q1-Q8 only.
+MAX_GROUP_SIZE = 8
+SUPPORTED_GROUP_SIZES = tuple(range(1, 9))
 # Widest sparse block for G16/G32: their Keeps softmax reads each lane's
 # memberships four blocks per word, so a lane must own at least four blocks.
 MAX_WIDE_GROUP_BLOCK_SIZE = 16
@@ -501,7 +500,11 @@ def suggest_sparse_group(
     best_group, best_cost = 1, None
     candidates = sorted({g for g in CANDIDATE_GROUPS if g <= largest} | {largest})
     for group in candidates:
-        if group > 8:
+        if group > 8 and (
+            not packed_query
+            or group not in SUPPORTED_GROUP_SIZES
+            or block_size > MAX_WIDE_GROUP_BLOCK_SIZE
+        ):
             continue
         full_groups, tail = divmod(seq_len_q, group)
         groups_per_request = full_groups + int(tail > 0)
