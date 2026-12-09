@@ -36,7 +36,6 @@ pytestmark = pytest.mark.cpu_only
     [
         ("kimi_k3", "template"),
         ("kimi_k31", "prefer_grammar"),
-        ("nemotron_h_omni", "grammar"),
         ("nemotron_h", "grammar"),
         ("nemotron4", "grammar"),
         ("nemotron4_text", "grammar"),
@@ -226,7 +225,6 @@ class TestBuiltinExtensions:
         [
             ("kimi_k3", "template"),
             ("nemotron_h", "grammar"),
-            ("nemotron_h_omni", "grammar"),
             ("mistral_large_4", "native"),
         ],
     )
@@ -603,13 +601,13 @@ class TestOpenAIChatIntegration:
         postproc_params = rendered["create_chat_response"].call_args.args[1]
         assert postproc_params.postproc_args.num_prompt_tokens_offset == 0
 
-    @pytest.fixture(params=["nemotron_h_omni", "nemotron_h"])
-    def required_chat_client(self, chat_client, monkeypatch, request):
+    @pytest.fixture
+    def required_chat_client(self, chat_client, monkeypatch):
         from tensorrt_llm.serve.render import chat as render_chat_module
 
         client, events, rendered = chat_client
         server = client.app.state.server
-        type(server.model_config).model_type = request.param
+        type(server.model_config).model_type = "nemotron_h"
         server.tool_parser = "qwen3_coder"
         server.generator.args.reasoning_parser = "nemotron-v3"
         server.generator.args.guided_decoding_backend = "xgrammar"
@@ -755,7 +753,6 @@ class TestOpenAIChatIntegration:
         assert postproc.chat_template_kwargs["enable_thinking"] is thinking
         assert postproc.tool_parser_grammar_constrained is True
 
-    @pytest.mark.parametrize("required_chat_client", ["nemotron_h"], indirect=True)
     @pytest.mark.parametrize(
         ("thinking", "token_ids"),
         [(False, {"prompt_token_ids": [1]}), (True, {"prompt_token_ids_b64": "AQAAAA=="})],
@@ -880,10 +877,10 @@ class TestOpenAIChatIntegration:
             ("qwen3", "qwen3_coder", "xgrammar"),
             ("qwen3_moe", "qwen3_coder", "xgrammar"),
             ("qwen3_next", "qwen3_coder", "xgrammar"),
-            ("nemotron_h_omni", "qwen3", "xgrammar"),
-            ("nemotron_h_omni", None, "xgrammar"),
-            ("nemotron_h_omni", "qwen3_coder", None),
-            ("nemotron_h_omni", "qwen3_coder", "llguidance"),
+            ("nemotron_h", "qwen3", "xgrammar"),
+            ("nemotron_h", None, "xgrammar"),
+            ("nemotron_h", "qwen3_coder", None),
+            ("nemotron_h", "qwen3_coder", "llguidance"),
         ],
     )
     def test_required_rejects_unsupported_configuration(
