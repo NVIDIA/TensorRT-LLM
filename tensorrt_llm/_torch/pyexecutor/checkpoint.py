@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from .cuda_graph_runner import CUDAGraphRunner
     from .engine.runners.decoder import DecoderRunner
+    from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from .py_executor import PyExecutor
 
 # Each architecture requires the profile checks documented in checkpoint-lifecycle.md.
@@ -82,6 +83,92 @@ def _resident_graph_inventory(runner: "CUDAGraphRunner") -> dict:
         "shared_inputs": {
             name: tensor_binding(tensor) for name, tensor in runner.shared_static_tensors.items()
         },
+    }
+
+
+def _resident_tp1_kv_inventory(manager: "KVCacheManagerV2", padding_ids: set[int]) -> dict:
+    """Check the parked GPU-only, no-reuse manager and detach its live slot assignments.
+
+    Args:
+        manager: Resident V2 manager after the scheduler and copies have drained.
+        padding_ids: Internal requests retained by the warmed graph runner.
+
+    Returns:
+        The scheduler rows, owned page indices and per-pool occupancy to compare on restore.
+
+    Raises:
+        RuntimeError: If backing, ownership or a live page table is inconsistent.
+    """
+    from .kv_cache.kv_cache_manager_v2 import _GUARD_PAGE_REQUEST_ID, BAD_PAGE_INDEX
+
+    if not manager.impl.is_memory_ready():
+        raise RuntimeError("Resident KV backing is not ready.")
+    guards = {
+        layer: page
+        for layer in manager.layer_offsets
+        if (page := manager.guard_page_index(layer)) is not None
+    }
+    expected = padding_ids | ({_GUARD_PAGE_REQUEST_ID} if guards else set())
+    mapper = manager.index_mapper
+    if expected != manager.kv_cache_map.keys() or mapper.size() != len(expected):
+        raise RuntimeError("Resident KV owners do not match the graph and scheduler.")
+
+    owners = []
+    rows = set()
+    for request_id in sorted(expected):
+        cache = manager.kv_cache_map[request_id]
+        row = mapper.get_index(request_id)
+        if (
+            cache.id != request_id
+            or not cache.is_active
+            or cache.num_committed_tokens != 0
+            or not 0 <= cache.history_length <= cache.capacity
+            or not 1 <= cache.beam_width <= manager.max_beam_width
+            or cache.num_blocks
+            != (cache.capacity + manager.tokens_per_block - 1) // manager.tokens_per_block
+            or not manager.impl.is_stats_excluded(request_id)
+            or not 0 <= row < mapper.size() + mapper.num_free_slots()
+            or row in rows
+        ):
+            raise RuntimeError("Invalid resident KV owner or scheduler row.")
+        rows.add(row)
+        slots = []
+        for group in range(manager.num_pools):
+            stale_start, stale_end = manager._stale_block_range(group, cache.history_length)
+            for beam in range(cache.beam_width):
+                # The cached table can alias mutable, padded host storage. The reference
+                # reads actual page holders; neither padding nor a borrowed view is evidence.
+                owned = tuple(cache.get_aggregated_page_indices(group, beam))
+                table = cache.get_base_page_indices(group, beam)
+                host_row = manager.host_kv_cache_block_offsets[
+                    group, row * manager.max_beam_width + beam, 0
+                ]
+                if (
+                    len(owned) != cache.num_blocks
+                    or tuple(table[: cache.num_blocks]) != owned
+                    or tuple(host_row[: cache.num_blocks].tolist()) != owned
+                    or any(
+                        slot == BAD_PAGE_INDEX and not stale_start <= ordinal < stale_end
+                        for ordinal, slot in enumerate(owned)
+                    )
+                ):
+                    raise RuntimeError("Resident KV page table disagrees with its owned slots.")
+                slots.append(owned)
+        owners.append(
+            (request_id, row, cache.capacity, cache.history_length, cache.beam_width, slots)
+        )
+    for layer, page in guards.items():
+        # The attention backend consumes layer-scaled guard indices, not raw native slots.
+        indices = manager.get_batch_cache_indices([_GUARD_PAGE_REQUEST_ID], layer_idx=layer)[0]
+        if page != next((slot for slot in indices if slot != BAD_PAGE_INDEX), None):
+            raise RuntimeError("Resident KV guard does not reference its reserved page.")
+    stats = manager.impl.get_storage_statistics(0)
+    if any(pool.evictable for pool in stats):
+        raise RuntimeError("Resident GPU-only KV without reuse still has evictable pages.")
+    return {
+        "owners": owners,
+        "guards": guards,
+        "occupancy": [(pool.total, pool.free) for pool in stats],
     }
 
 
@@ -727,13 +814,18 @@ class NativeCheckpoint:
         ):
             raise RuntimeError("Checkpoint lacks a fully drained, protected scheduler boundary.")
         manager = engine.kv_cache_manager
-        owners = []
-        for request_id, cache in sorted(manager.kv_cache_map.items()):
-            if not manager.impl.is_stats_excluded(request_id):
-                raise RuntimeError("Checkpoint still has a user KV owner.")
-            owners.append((request_id, cache.num_committed_tokens))
         decoder = self._resident_decoder()
         runner = decoder.cuda_graph_runner
+        if engine.dist.world_size == 1:
+            owners = _resident_tp1_kv_inventory(
+                manager, runner.retiring_padding_ids(engine.resource_manager, manager)
+            )
+        else:
+            owners = []
+            for request_id, cache in sorted(manager.kv_cache_map.items()):
+                if not manager.impl.is_stats_excluded(request_id):
+                    raise RuntimeError("Checkpoint still has a user KV owner.")
+                owners.append((request_id, cache.num_committed_tokens))
         runner_storage = {}
         for field in fields(decoder._buffers):
             tensor = getattr(decoder._buffers, field.name)
