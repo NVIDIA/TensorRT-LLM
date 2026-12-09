@@ -1030,6 +1030,34 @@ def test_local_worker_env_overrides(
     assert executor_module._local_worker_env_overrides(world_size, cpu_count) == expected
 
 
+def test_available_cpu_count_is_the_affinity_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CPUs this process may run on, not every CPU of the host, are split among workers.
+    monkeypatch.setattr(executor_module.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
+    monkeypatch.setattr(executor_module.os, "cpu_count", lambda: 64)
+    cpu_count = executor_module._available_cpu_count()
+    assert cpu_count == 4
+    assert executor_module._local_worker_env_overrides(2, cpu_count) == {"OMP_NUM_THREADS": "2"}
+
+
+@pytest.mark.parametrize("affinity", ["oserror", "unavailable"])
+@pytest.mark.parametrize(("host_cpus", "expected"), [(8, 8), (None, 1)], ids=["8-cpus", "unknown"])
+def test_available_cpu_count_falls_back_to_the_host_cpu_count(
+    monkeypatch: pytest.MonkeyPatch, affinity: str, host_cpus: int | None, expected: int
+) -> None:
+    # Without an affinity mask (a failing call, or a platform without sched_getaffinity) the
+    # host CPU count is used, and one CPU when even that is unknown.
+    if affinity == "oserror":
+
+        def sched_getaffinity(pid: int) -> set[int]:
+            raise OSError("affinity unavailable")
+
+        monkeypatch.setattr(executor_module.os, "sched_getaffinity", sched_getaffinity)
+    else:
+        monkeypatch.delattr(executor_module.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(executor_module.os, "cpu_count", lambda: host_cpus)
+    assert executor_module._available_cpu_count() == expected
+
+
 @pytest.mark.parametrize("start_fails", [False, True], ids=["started", "start-fails"])
 @pytest.mark.parametrize("previous", [None, "", "3"], ids=["key-absent", "key-empty", "key-set"])
 def test_worker_spawner_scopes_env_overrides_to_process_start(
