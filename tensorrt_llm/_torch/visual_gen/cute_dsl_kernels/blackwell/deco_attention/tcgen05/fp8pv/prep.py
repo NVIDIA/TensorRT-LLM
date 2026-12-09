@@ -43,11 +43,12 @@ from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 
-from ...constants import HEAD_DIM, KEY_TILE, key_tiles, qk_channels, qk_scale_atoms
+from ... import target
+from ...constants import DEFAULT_QK, HEAD_DIM, KEY_TILE, key_tiles, qk_channels, qk_scale_atoms
 from ...inputs import Compensation, hadamard
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import EIG_THREADS, GMAX_WORDS, clear_kernel, eig_directions, eig_kernel
-from ..prep.encode import encode_kernel, encode_threads
+from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
 from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel
 from .softmax import MIN_SCORE_LOG2
 from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
@@ -77,7 +78,7 @@ def _launch_chain(
     gmax, ut_q, ut_k, q_sfv, k_sfv = scratch
     QP, KP, VP = pitches
     v_grid, qgrid, egrid, v_counted = grids
-    rank, separate, eig, two_row_sets, rows_mode, pdl, grams = config
+    rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, S, H = (Int32(n) for n in q.shape[:3])
     BH = B * H
@@ -128,12 +129,21 @@ def _launch_chain(
     tma_k = cute.nvgpu.make_tiled_tma_atom_A(
         op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
     )
-    qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, q_sfv, k_sfv, gmax)
-    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate)
+    sf_dst_q = q_sf if qk_dtype == "mxfp8" else q_sfv
+    sf_dst_k = k_sf if qk_dtype == "mxfp8" else k_sfv
+    qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, sf_dst_q, sf_dst_k, gmax)
+    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate, qk_dtype)
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
-    encode_kernel(
-        q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank
-    ).launch(grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream)
+    if qk_dtype == "mxfp8":
+        mxfp8_finalize_kernel(gmax, score_scale, v8_scale).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+        )
+    else:
+        encode_kernel(
+            q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank
+        ).launch(
+            grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream
+        )
 
 
 def _make_host(config: tuple) -> Callable:
@@ -227,15 +237,14 @@ def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
 _HOST_OPERANDS = ("q4", "k4", "q_sf", "k_sf", "score_scale", "v8", "v_mean", "v8_scale")
 
 
-def scratch(B: int, S: int, H: int, rank: tuple[int, int], bases: str) -> Layout:
-    """Return the scratch of the chain at this shape, rank and bases, name -> (dtype, shape); every call rewrites it
-    first, except uT under a caller's basis."""
+def scratch(
+    B: int, S: int, H: int, rank: tuple[int, int], bases: str, qk: str = DEFAULT_QK
+) -> Layout:
+    """Return the scratch of the chain at this shape, rank, bases and QK format."""
     NB = key_tiles(S)
-    atoms = qk_scale_atoms(qk_channels(rank))
+    atoms = qk_scale_atoms(qk_channels(rank, qk), qk)
     directions = eig_directions(rank)
-    return {
-        # the per-call words (maxima and the V scan's piece count), U^T of the basis (one per term with bases
-        # "separate"; none without compensation channels) and the provisional Q' / K' block scales
+    out: Layout = {
         "gmax": (torch.float32, (GMAX_WORDS,)),
         **(
             {
@@ -247,9 +256,11 @@ def scratch(B: int, S: int, H: int, rank: tuple[int, int], bases: str) -> Layout
             if directions
             else {}
         ),
-        "q_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
-        "k_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
     }
+    if qk == "nvfp4":
+        out["q_sfv"] = (torch.bfloat16, (B, H, NB, atoms, 512))
+        out["k_sfv"] = (torch.bfloat16, (B, H, NB, atoms, 512))
+    return out
 
 
 def basis(buffers: dict[str, torch.Tensor], bases: str) -> Basis:
@@ -266,6 +277,7 @@ def run(
     buffers: dict[str, torch.Tensor],
     lens: torch.Tensor | None,
     comp: Compensation,
+    qk: str = DEFAULT_QK,
 ) -> None:
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
 
@@ -309,12 +321,14 @@ def run(
     v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
     qgrid = min(nsm, BH * NB * 2)
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * NB)
+    q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
+    k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
-    tensors += (gmax, ut_q, buffers["q_sfv"], buffers["k_sfv"])
+    tensors += (gmax, ut_q, q_sfv, k_sfv)
     sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk)
     lens_addr = 0 if lens is None else lens.data_ptr()
     pdl = pdl_enabled()
-    config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None)
+    config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None, qk)
     values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr)
 
     # the chain compiles per device and configuration (_make_host)

@@ -60,7 +60,7 @@ from typing import NamedTuple
 import torch
 
 from . import target
-from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
@@ -73,12 +73,9 @@ class Operands(NamedTuple):
     rank: tuple[int, int]
     shape: tuple[int, int, int]
     buffers: dict[str, torch.Tensor]
-    # the caller's valid prefix lengths (int32 [B], read in place by the attention), or None
     valid_seq_lens: torch.Tensor | None = None
-    # the compensation basis of the call: FP32 [B, H, directions, 128] in the rotated frame, the leading direction
-    # last; a pair (basis of the Q-residual term, basis of the K-residual term) with two terms on bases "separate";
-    # None without compensation channels. The basis the caller passed, or views into the workspace (prepare: basis)
     basis: torch.Tensor | Basis | None = None
+    qk: str = DEFAULT_QK
 
 
 def pv_formats() -> tuple[str, ...]:
@@ -86,9 +83,20 @@ def pv_formats() -> tuple[str, ...]:
     return target.family().pv_formats()
 
 
-def max_comp_channels() -> int:
-    """Return the most compensation channels r_q + r_k of the current target: 64, or 128 with the 256-channel QK."""
-    return target.family().max_comp_channels()
+def qk_formats() -> tuple[str, ...]:
+    """Return the QK formats of the kernels of the current target, among "nvfp4" and "mxfp8"."""
+    return target.family().qk_formats()
+
+
+def max_comp_channels(qk: str = DEFAULT_QK) -> int:
+    """Return the most compensation channels r_q + r_k of the current target for QK format `qk`."""
+    family = target.family()
+    if qk not in family.qk_formats():
+        raise ValueError(
+            f"qk {qk!r} is not offered on {target.arch()}: the QK formats of this target are "
+            f"{family.qk_formats()}"
+        )
+    return family.max_comp_channels(qk)
 
 
 def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
@@ -97,26 +105,33 @@ def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
     return RESCALE_THRESHOLDS[_family(pv)[1]]
 
 
-def _family(pv: str | None) -> tuple[ModuleType, str]:
-    """Check pv; return the target's family and the PV format of its kernel: pv, or the family's default."""
+def _family(pv: str | None, qk: str | None = None) -> tuple[ModuleType, str, str]:
+    """Check pv and qk; return (family, resolved_pv, resolved_qk)."""
     family = target.family()
     if pv is None:
-        return family, family.DEFAULT_PV
-    if pv not in family.pv_formats():
+        pv = family.DEFAULT_PV
+    elif pv not in family.pv_formats():
         raise ValueError(
             f"pv {pv!r} is not offered on {target.arch()}: the PV formats of this target are "
             f"{family.pv_formats()}"
         )
-    return family, pv
+    if qk is None:
+        qk = family.DEFAULT_QK
+    elif qk not in family.qk_formats():
+        raise ValueError(
+            f"qk {qk!r} is not offered on {target.arch()}: the QK formats of this target are "
+            f"{family.qk_formats()}"
+        )
+    return family, pv, qk
 
 
 def _terms(
-    rank: int | tuple[int, int] | list[int] | None, bases: str
+    rank: int | tuple[int, int] | list[int] | None, bases: str, qk: str = DEFAULT_QK
 ) -> tuple[tuple[int, int], str, float]:
     """Resolve the rank, eigensolver variant and Q contribution for shared and single-operand bases."""
     if bases not in BASES:
         raise ValueError(f"bases {bases!r} is not one of {BASES}")
-    rank = rank_pair(rank)
+    rank = rank_pair(rank, qk)
     if bases == "separate" and not all(rank):
         return rank, "shared", 0.0 if rank[1] == 0 else 1.0
     return rank, bases, 0.5
@@ -124,7 +139,7 @@ def _terms(
 
 def min_seq_len(pv: str | None = None) -> int:
     """Return the shortest sequence that the kernel of PV format pv (None: the family's default) takes."""
-    family, pv = _family(pv)
+    family, pv, _ = _family(pv)
     return family.min_seq_len(pv)
 
 
@@ -259,13 +274,13 @@ def workspace_size(
     rank: int | tuple[int, int] | None = None,
     *,
     bases: str = "shared",
+    qk: str | None = None,
 ) -> int:
-    """Return the bytes of workspace that one call of this shape, rank and bases needs on `device`, whose SM count
-    sets the launch plans: the operands, the scratch of the preparation and the scratch of the attention."""
-    family, pv = _family(pv)
-    rank, bases, _ = _terms(rank, bases)
+    """Return the bytes of workspace that one call of this shape, PV/QK format, rank and bases needs on `device`."""
+    family, pv, qk = _family(pv, qk)
+    rank, bases, _ = _terms(rank, bases, qk)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases)
+    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases, qk)
 
 
 def prepare(
@@ -281,6 +296,7 @@ def prepare(
     bases: str = "shared",
     grams: torch.Tensor | None = None,
     basis: torch.Tensor | Basis | None = None,
+    qk: str | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -319,8 +335,8 @@ def prepare(
               [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
     """
-    family, pv = _family(pv)
-    rank, bases, q_weight = _terms(rank, bases)
+    family, pv, qk = _family(pv, qk)
+    rank, bases, q_weight = _terms(rank, bases, qk)
     shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
     _check_seq_len(family, pv, shape[1])
     if (
@@ -382,12 +398,12 @@ def prepare(
         raise ValueError(f"rank {rank} has no compensation channels and takes no rows")
     map_rows = rows_q is not None and rows is None and lens is not None
     comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
-    buffers = family.prepare(q, k, v, workspace, pv, lens, comp)
+    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], buffers, lens, basis)
+    return Operands(pv, rank, shape[:3], buffers, lens, basis, qk)
 
 
 def attention(
@@ -415,5 +431,6 @@ def attention(
         operands.rank,
         operands.valid_seq_lens,
         float(rescale_threshold),
+        operands.qk,
     )
     return out

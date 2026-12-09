@@ -72,9 +72,10 @@ def kernel_family() -> str:
     return _TARGETS[arch()][0]
 
 
-def default_rank() -> int:
-    """Return the default number of channels for each compensation term on the current target."""
-    return _TARGETS[arch()][1]
+def default_rank(qk: str = "nvfp4") -> int:
+    """Return the default number of channels for each compensation term on the current target and QK format."""
+    base = _TARGETS[arch()][1]
+    return base // 2 if qk == "mxfp8" else base
 
 
 @functools.cache
@@ -98,6 +99,10 @@ def has_k128_fp4_mma() -> bool:
 
 
 def has_k64_fp8_mma() -> bool:
+    return arch() in _K64_FP8_MMA
+
+
+def has_k64_mxf8_mma() -> bool:
     return arch() in _K64_FP8_MMA
 
 

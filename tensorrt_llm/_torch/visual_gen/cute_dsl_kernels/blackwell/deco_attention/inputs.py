@@ -71,18 +71,15 @@ class Compensation(NamedTuple):
 
 def rank_pair(
     rank: int | tuple[int | None, int | None] | list[int] | list[int | None] | None,
+    qk: str = "nvfp4",
 ) -> tuple[int, int]:
-    """Return the rank (r_q, r_k), the channels of the Q-residual and of the K-residual compensation term, of a rank
-    argument: None (the target's default rank for each), an int r (r each) or a pair, a tuple or a list
-    of two channel counts. A None count takes the target's default rank. ValueError for any other value, bools and
-    floats among them, and unless both are multiples of QK_BLOCK from 0 up whose sum is within the target's
-    max_comp_channels()."""
-    default = target.default_rank()
+    """Return the rank (r_q, r_k) of a rank argument for QK format `qk` ("nvfp4" or "mxfp8")."""
+    default = target.default_rank(qk)
     if rank is None:
         return default, default
     if isinstance(rank, (tuple, list)) and len(rank) == 2:
         rank = tuple(default if r is None else r for r in rank)
-    return _explicit_rank(rank, target.family().max_comp_channels())
+    return _explicit_rank(rank, target.family().max_comp_channels(qk))
 
 
 def _explicit_rank(rank: object, limit: int | None) -> tuple[int, int]:
@@ -114,15 +111,11 @@ def sample_count(
     rank: int | tuple[int, int] | list[int] | None = None,
     rate: float | None = None,
     min_rows: int | None = None,
+    *,
+    qk: str = "nvfp4",
 ) -> int:
-    """Return the number of sampled tokens of a sequence of s tokens: floor(s rate), at least min_rows.
-
-    * rank: a rank argument (rank_pair), checked whatever the other arguments.
-    * rate: None is 1 / SAMPLE_FRAC; a fraction of the tokens in (0, 1], a float (or the int 1).
-    * min_rows: None is twice the channels of the larger compensation term of the rank, at least MIN_SAMPLE_ROWS; an
-      int from 1 up.
-    """
-    return _sample_count(s, rank_pair(rank), rate, min_rows)
+    """Return the number of sampled tokens of a sequence of s tokens: floor(s rate), at least min_rows."""
+    return _sample_count(s, rank_pair(rank, qk), rate, min_rows)
 
 
 def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: int | None) -> int:

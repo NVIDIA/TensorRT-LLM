@@ -261,7 +261,7 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
     )
 
 
-_DECO_MAX_COMPENSATION_CHANNELS = 128
+_DECO_MAX_COMPENSATION_CHANNELS = {"nvfp4": 128, "mxfp8": 64}
 DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
 DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 
@@ -269,7 +269,7 @@ DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
-    nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
+    nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
     quantization error of the scores. Both terms use one shared basis estimated from sampled
     Q/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
@@ -279,10 +279,13 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description="Quantized attention algorithm discriminator.",
     )
-    qk_dtype: Literal["nvfp4"] = Field(
+    qk_dtype: Literal["nvfp4", "mxfp8"] = Field(
         "nvfp4",
         status="prototype",
-        description="Q/K quantization format. nvfp4 is a block-scaled format.",
+        description=(
+            "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 "
+            "uses block-scaled E4M3 with per-32 UE8M0 scales on tcgen05 GPUs."
+        ),
     )
     v_dtype: Literal["fp8", "nvfp4"] = Field(
         "fp8",
@@ -344,14 +347,15 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
 
     @model_validator(mode="after")
     def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
-        half = _DECO_MAX_COMPENSATION_CHANNELS // 2
+        max_channels = _DECO_MAX_COMPENSATION_CHANNELS[self.qk_dtype]
+        half = max_channels // 2
         q_channels = half if self.q_channels is None else self.q_channels
         k_channels = half if self.k_channels is None else self.k_channels
-        if q_channels + k_channels > _DECO_MAX_COMPENSATION_CHANNELS:
+        if q_channels + k_channels > max_channels:
             raise ValueError(
-                f"DeCo-Attention takes at most {_DECO_MAX_COMPENSATION_CHANNELS} compensation "
-                f"channels; an unset term takes {half} on the widest supported GPU. Got "
-                f"q_channels={self.q_channels} and k_channels={self.k_channels}."
+                f"DeCo-Attention with qk_dtype={self.qk_dtype!r} takes at most {max_channels} "
+                f"compensation channels; an unset term takes {half} on the widest supported GPU. "
+                f"Got q_channels={self.q_channels} and k_channels={self.k_channels}."
             )
         return self
 

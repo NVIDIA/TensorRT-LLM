@@ -34,18 +34,19 @@ def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
     qk_dtype, v_dtype = recipe.qk_dtype, recipe.v_dtype
     try:
         kernels = _kernels()
-        formats = tuple(kernels.pv_formats())
+        pv_formats = tuple(kernels.pv_formats())
+        qk_formats = tuple(kernels.qk_formats())
     except (ImportError, OSError) as error:
         return f"The DeCo-Attention kernels do not import: {error}"
     except NotImplementedError:
         return "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
-    if qk_dtype != "nvfp4" or v_dtype not in formats:
+    if qk_dtype not in qk_formats or v_dtype not in pv_formats:
         return (
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
-            f"GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {formats}."
+            f"GPU, whose kernels take qk_dtype in {qk_formats} with v_dtype in {pv_formats}."
         )
     try:
-        kernels.rank_pair((recipe.q_channels, recipe.k_channels))
+        kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=qk_dtype)
     except ValueError as error:
         return f"DeCo-Attention {error}"
     return None
@@ -114,7 +115,7 @@ def _launch(
     token_counts = None
     if key_padding_mask is not None:
         token_counts = key_padding_mask.to(q.device).sum(dim=1, dtype=torch.int32)
-    rank = kernels.rank_pair((recipe.q_channels, recipe.k_channels))
+    rank = kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=recipe.qk_dtype)
     rows, grams = kernels.basis_inputs(
         q,
         k,
@@ -128,7 +129,7 @@ def _launch(
     )
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
-            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank
+            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank, qk=recipe.qk_dtype
         )
         operands = kernels.prepare(
             q,
@@ -140,6 +141,7 @@ def _launch(
             rows=rows,
             grams=grams,
             valid_seq_lens=token_counts,
+            qk=recipe.qk_dtype,
         )
         return kernels.attention(operands, torch.empty_like(q))
 

@@ -930,10 +930,166 @@ class QkK128(QkK64):
         super().issue_qk(qk_mma, j, d, (sA, sB), si_handle, k0=2 * self.k128_mmas)
 
 
-def for_target(mma_tiler, channels):
-    """Return the QK of the compile target for a QK build of `channels` channels (constants.qk_channels): QkK96,
-    QkK128 or QkK64."""
-    if target.has_k96_fp4_mma():
+class QkMxf8(QkK64):
+    """Block-scaled MXFP8 QK (E4M3 x E4M3 with UE8M0 scales per 32 channels).
+
+    * sm_100a / sm_103a: MmaMXF8F6F4Op with K = 32 (4, 5 or 6 MMAs for 128, 160 or 192 channels).
+    * sm_107a: SM107BlockScaledMmaMXF8F6F4Op with K = 64 (2 or 3 MMAs for 128 or 192 channels).
+    * Scale factors: one 512-byte UE8M0 atom per 128 channels (1 atom = 4 TMEM cols for 128 ch; 2 atoms = 8 TMEM
+      cols for 160 or 192 ch -> 16 cols total, well within the 32 reserved columns 192..223).
+    """
+
+    sf_dtype = cutlass.Float8E8M0FNU
+    k_smem_dtype = cutlass.Float8E4M3FN
+    q_tmem = False
+    sf_vec_size = 32
+    tmem_qsf_offset = 192
+
+    def __init__(self, mma_tiler, channels):
+        self.channels = channels
+        self.mma_k = 64 if target.has_k64_mxf8_mma() else 32
+        self.sf_atoms = (channels + 127) // 128
+        self.sf_channels = self.sf_atoms * 128
+        self.pad_channels = ((channels + 63) // 64) * 64
+        self.mma_tiler_mnk = (*mma_tiler, self.sf_channels)
+        self.pad_tiler = (*mma_tiler, self.pad_channels)
+        self.tmem_ksf_offset = self.tmem_qsf_offset + 4 * self.sf_atoms
+        self.k_blocks = channels // self.mma_k
+
+    def global_tensors(self, qk_ptrs, s, h, b):
+        q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
+        h_r = 1
+        d = self.pad_channels
+        layout = cute.make_layout(
+            (s, d, ((h_r, h), b)),
+            stride=(h * d, 1, ((d, d), Int64(s) * h * d)),
+        )
+        atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.K).layout
+        q_sf = cute.make_tensor(
+            q_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, ((h_r, h), b)), (2, 1, 3))
+        )
+        k_sf = cute.make_tensor(
+            k_sf_ptr, cute.tile_to_shape(atom, (s, self.sf_channels, (h, b)), (2, 1, 3))
+        )
+        return cute.make_tensor(q_ptr, layout), cute.make_tensor(k_ptr, layout), q_sf, k_sf
+
+    def make_tiled_mma(self, cta_group, a_source=tcgen05.OperandSource.SMEM):
+        f8 = cutlass.Float8E4M3FN
+        if target.has_k64_mxf8_mma():
+            op = tcgen05.SM107BlockScaledMmaMXF8F6F4Op(
+                f8,
+                f8,
+                self.sf_dtype,
+                (*self.mma_tiler_mnk[:2], 64),
+                cta_group,
+                a_source,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        else:
+            op = tcgen05.MmaMXF8F6F4Op(
+                f8,
+                f8,
+                (*self.mma_tiler_mnk[:2], 32),
+                cta_group,
+                a_source,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        return cute.make_tiled_mma(op)
+
+    def smem_layouts(self, tiled_mma, q_stage, kv_stage):
+        f8 = cutlass.Float8E4M3FN
+        q_smem_layout_staged = sm100_utils.make_smem_layout_a(
+            tiled_mma, self.pad_tiler, f8, q_stage
+        )
+        k_smem_layout_staged = sm100_utils.make_smem_layout_b(
+            tiled_mma, self.pad_tiler, f8, kv_stage
+        )
+        q_sf = blockscaled_utils.make_smem_layout_sfa(
+            tiled_mma, self.mma_tiler_mnk, self.sf_vec_size, q_stage
+        )
+        k_sf = blockscaled_utils.make_smem_layout_sfb(
+            tiled_mma, self.mma_tiler_mnk, self.sf_vec_size, kv_stage
+        )
+        return q_smem_layout_staged, cute.select(k_smem_layout_staged, mode=[0, 1, 2]), (q_sf, k_sf)
+
+    def tma_atoms(
+        self,
+        tma_load_op,
+        tma_kv_load_op,
+        tensors,
+        q_smem_layout_staged,
+        k_smem_layout_staged,
+        sf_layouts,
+        tiled_mma,
+        cluster_shape_mn,
+        cluster_layout_vmnk,
+        s,
+        h,
+        b,
+    ):
+        atoms, _, _ = super().tma_atoms(
+            tma_load_op,
+            tma_kv_load_op,
+            tensors,
+            q_smem_layout_staged,
+            k_smem_layout_staged,
+            sf_layouts,
+            tiled_mma,
+            cluster_shape_mn,
+            cluster_layout_vmnk,
+            s,
+            h,
+            b,
+        )
+        f8 = cutlass.Float8E4M3FN
+        q_smem_layout = cute.select(q_smem_layout_staged, mode=[0, 1, 2])
+        k_smem_layout = cute.select(k_smem_layout_staged, mode=[0, 1, 2])
+        q_sf_smem_layout = cute.slice_(sf_layouts[0], (None, None, None, 0))
+        k_sf_smem_layout = cute.slice_(sf_layouts[1], (None, None, None, 0))
+        q_bytes = cute.size_in_bytes(f8, q_smem_layout) + cute.size_in_bytes(
+            self.sf_dtype, q_sf_smem_layout
+        )
+        k_bytes = cute.size_in_bytes(f8, k_smem_layout) + cute.size_in_bytes(
+            self.sf_dtype, k_sf_smem_layout
+        )
+        return atoms, q_bytes, k_bytes
+
+    def storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align):
+        fields = QkK96.storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align)
+        # E4M3 elements, one byte each
+        fields["sQ"] = cute.struct.Align[
+            cute.struct.MemRange[cutlass.Uint8, cute.cosize(q_smem_layout_staged.outer)], align
+        ]
+        return fields
+
+    def smem_tensors(self, storage, q_smem_layout_staged, k_smem_layout_staged, sf_layouts):
+        f8 = cutlass.Float8E4M3FN
+        sQ = cute.make_tensor(
+            cute.recast_ptr(
+                cute.recast_ptr(storage.sQ.data_ptr(), dtype=f8), q_smem_layout_staged.inner
+            ),
+            q_smem_layout_staged.outer,
+        )
+        sK = cute.make_tensor(
+            cute.recast_ptr(
+                cute.recast_ptr(storage.sK.data_ptr(), dtype=f8), k_smem_layout_staged.inner
+            ),
+            k_smem_layout_staged.outer,
+        )
+        return (
+            sQ,
+            sK,
+            (storage.sQSF.get_tensor(sf_layouts[0]), storage.sKSF.get_tensor(sf_layouts[1])),
+        )
+
+
+def for_target(mma_tiler, channels, qk_dtype: str = "nvfp4"):
+    """Return the QK of the compile target for `channels` channels and format `qk_dtype` ("nvfp4" or "mxfp8")."""
+    if qk_dtype == "mxfp8":
+        return QkMxf8(mma_tiler, channels)
+    if target.has_k96_fp4_mma() and channels == 192:
         return QkK96(mma_tiler, channels)
     if target.has_k128_fp4_mma():
         return QkK128(mma_tiler, channels)

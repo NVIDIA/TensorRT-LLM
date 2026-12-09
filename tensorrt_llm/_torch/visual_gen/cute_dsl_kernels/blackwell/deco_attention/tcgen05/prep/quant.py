@@ -12,14 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""E2M1 block quantizers of the preparation passes: NVFP4 blocks of 16 values with a UE4M3 scale."""
+"""Block quantizers of the preparation passes: NVFP4 (16 values, UE4M3) and MXFP8 (32 values, UE8M0)."""
 
+import cutlass
 import cutlass.cute as cute
-from cutlass import Float32
+from cutlass import Float32, Uint8, Uint32
 
-from ...common.expmath import rcp_or_zero, round_m3
+from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, rcp_or_zero, round_m3, u2f
 from ...common.ptx import f32x8_to_e2m1x8
-from ..ptx import e2m1x8_to_f32x8
+from ..ptx import e2m1x8_to_f32x8, e4m3x4_to_f32x4
 
 _SIXTH = 0.16666667163372040
 
@@ -67,3 +68,48 @@ def quant16(x, am=None):
     """Quantize an NVFP4 block of 16 values (am: their max |x| where it is known): return the UE4M3 scale and two
     words of E2M1 codes."""
     return _nvfp4_codes(x, _absmax(x) if am is None else am)
+
+
+def _mxfp8_codes(x, am):
+    """Return (ue8m0_u8, scale_f32, 8 u32 words of 32 E4M3 bytes) for a 32-value block whose max |x| is am."""
+    nz = am > Float32(0.0)
+    sc_pos = pow2_ceil_448(am)
+    exp_pos = (f2u(sc_pos) >> Uint32(23)) & Uint32(0xFF)
+    # Clamp UE8M0 exponent to [1, 254] so exact power-of-two reciprocal u2f((254 - exp) << 23) stays normal.
+    exp_clamped = Uint32(
+        cutlass.select_(
+            exp_pos < Uint32(1),
+            Uint32(1),
+            cutlass.select_(exp_pos > Uint32(254), Uint32(254), exp_pos),
+        )
+    )
+    sc = Float32(cutlass.select_(nz, u2f(exp_clamped << Uint32(23)), Float32(0.0)))
+    ue8m0 = Uint32(cutlass.select_(nz, exp_clamped, Uint32(0)))
+    inv = Float32(
+        cutlass.select_(nz, u2f((Uint32(254) - exp_clamped) << Uint32(23)), Float32(0.0))
+    )
+    y = _mul2_list(x, inv)
+    words = [e4m3x4(y[4 * k], y[4 * k + 1], y[4 * k + 2], y[4 * k + 3]) for k in range(8)]
+    return ue8m0.to(Uint8), sc, words
+
+
+def quant32_mxf8_dq_knownmax(x, am0, am1):
+    """Quantize an MXFP8 block of 32 values with known half-block maxima: return (ue8m0_u8, 8 u32 E4M3 words, dq[32])."""
+    am = cute.arch.fmax(am0, am1)
+    ue8m0, sc, words = _mxfp8_codes(x, am)
+    nsc = -sc
+    dq = []
+    for k in range(8):
+        vals = e4m3x4_to_f32x4(words[k])
+        for j in (0, 2):
+            p = cute.arch.fma_packed_f32x2(
+                (vals[j], vals[j + 1]), (nsc, nsc), (x[4 * k + j], x[4 * k + j + 1])
+            )
+            dq += [p[0], p[1]]
+    return ue8m0, words, dq
+
+
+def quant32_mxf8(x, am=None):
+    """Quantize an MXFP8 block of 32 values (am: max |x| if known): return (ue8m0_u8, 8 u32 E4M3 words)."""
+    ue8m0, _, words = _mxfp8_codes(x, _absmax(x) if am is None else am)
+    return ue8m0, words

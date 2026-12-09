@@ -24,12 +24,17 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
         pytest.param(
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
             id="untagged-per-sample-padding-1over256",
-        )
+        ),
+        pytest.param(
+            dict(qk_dtype="mxfp8", v_dtype="fp8", tokens=8448, padding=(256, 0)),
+            id="mxfp8-qk-per-sample-padding",
+        ),
     ],
 )
 def test_deco_attention(spec, require_deco_kernels):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("DeCo-Attention cells are certified on SM100")
+    qk_dtype = spec.get("qk_dtype", "nvfp4")
     v_dtype, tokens, padding = spec["v_dtype"], spec["tokens"], spec["padding"]
     untagged_rate = spec.get("untagged_rate")
     require_deco_kernels(v_dtype)
@@ -48,7 +53,7 @@ def test_deco_attention(spec, require_deco_kernels):
         sampling = dict(
             q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
         )
-    kwargs = dict(recipe=DeCoQuantAttentionConfig(v_dtype=v_dtype, **sampling))
+    kwargs = dict(recipe=DeCoQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype, **sampling))
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")

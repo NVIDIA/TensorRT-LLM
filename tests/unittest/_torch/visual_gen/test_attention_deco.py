@@ -329,13 +329,32 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     assert deco_attention.default_rank() == default_rank
     assert DeCoAttention(**args)._rank == (default_rank, default_rank)
 
-    # This configuration is valid on Rubin. Narrower GPUs reject it during layer construction.
+    # Wide compensation (up to 128 channels) is offered on all tcgen05 GPUs; narrower GPUs reject it.
     wide_args = {**args, "quant_attention_config": deco_recipe(q_channels=64)}
     if max_channels == 64:
         with pytest.raises(ValueError, match="is not offered on"):
             DeCoAttention(**wide_args)
     else:
         assert DeCoAttention(**wide_args)._rank == (64, default_rank)
+        assert (
+            DeCoAttention(**{**args, "quant_attention_config": deco_recipe(q_channels=64, k_channels=64)})._rank
+            == (64, 64)
+        )
+
+    if "mxfp8" in deco_backend.supported_qk_dtypes():
+        mxf8_default = 32 if torch.cuda.get_device_capability(device) == (10, 7) else 16
+        assert deco_attention.default_rank("mxfp8") == mxf8_default
+        assert deco_attention.max_comp_channels("mxfp8") == 64
+        mxf8_recipe = DeCoQuantAttentionConfig(qk_dtype="mxfp8")
+        assert DeCoAttention(**{**args, "quant_attention_config": mxf8_recipe})._rank == (
+            mxf8_default,
+            mxf8_default,
+        )
+        mxf8_wide = DeCoQuantAttentionConfig(qk_dtype="mxfp8", q_channels=32, k_channels=32)
+        assert DeCoAttention(**{**args, "quant_attention_config": mxf8_wide})._rank == (32, 32)
+    else:
+        with pytest.raises(ValueError, match="no kernel for qk_dtype='mxfp8'"):
+            DeCoAttention(**{**args, "quant_attention_config": DeCoQuantAttentionConfig(qk_dtype="mxfp8")})
 
     for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})
@@ -880,7 +899,8 @@ def test_deco_basis_spans_the_leading_eigenspace(
     families."""
     device = require_deco_kernels()
     max_channels = deco_attention.max_comp_channels()
-    r_q, r_k = rank or (max_channels // 2, max_channels // 2)
+    default = deco_attention.default_rank()
+    r_q, r_k = rank or (default, default)
     if r_q + r_k > max_channels:
         pytest.skip(f"{r_q + r_k} compensation channels have no kernel on this GPU.")
     seq_len, num_heads = 2048, 3
@@ -1813,3 +1833,45 @@ def test_deco_cuda_graph(require_deco_kernels, v_dtype: str) -> None:
     with pytest.raises(RuntimeError, match="eagerly once before capturing"):
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
             deco_attention.prepare(*unseen, workspace, v_dtype)
+
+
+def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
+    """MXFP8 QK (0/0, 16/16, 32/32, 16/32) and 256-channel NVFP4 (64/64) follow SDPA, honor
+    prefix key padding masks, and capture cleanly into a CUDA graph on tcgen05 GPUs."""
+    device = require_deco_kernels("fp8")
+    if "mxfp8" not in deco_backend.supported_qk_dtypes():
+        pytest.skip("MXFP8 QK kernels are offered on tcgen05 GPUs only.")
+    num_heads = 2
+    q, k, v = _random_qkv(2, 1032, num_heads, device, q_scale=4.0)
+    mask = (
+        torch.arange(q.shape[1], device=device)[None]
+        < torch.tensor([800, 960], device=device)[:, None]
+    )
+    for qk_dtype, rank in (
+        ("nvfp4", (64, 64)),
+        ("mxfp8", (0, 0)),
+        ("mxfp8", (16, 16)),
+        ("mxfp8", (32, 32)),
+        ("mxfp8", (16, 32)),
+    ):
+        recipe = DeCoQuantAttentionConfig(
+            qk_dtype=qk_dtype, v_dtype="fp8", q_channels=rank[0], k_channels=rank[1]
+        )
+        attn = _backend(num_heads, recipe)
+        out = attn.forward(q, k, v, key_padding_mask=mask)
+        assert torch.equal(out[0, 800:], torch.zeros_like(out[0, 800:]))
+        assert torch.equal(out[1, 960:], torch.zeros_like(out[1, 960:]))
+        _assert_follows_the_scores(out[:1, :800], q[:1, :800], k[:1, :800], v[:1, :800])
+
+    recipe = DeCoQuantAttentionConfig(
+        qk_dtype="mxfp8", v_dtype="fp8", q_channels=16, k_channels=16
+    )
+    attn = _backend(num_heads, recipe)
+    eager = attn.forward(q, k, v, key_padding_mask=mask)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attn.forward(q, k, v, key_padding_mask=mask)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(eager, captured)

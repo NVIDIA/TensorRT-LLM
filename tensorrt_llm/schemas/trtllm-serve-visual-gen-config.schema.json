@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. Both terms use one shared basis estimated from sampled\nQ/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. Both terms use one shared basis estimated from sampled\nQ/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -476,9 +476,12 @@
           "type": "number"
         },
         "qk_dtype": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Q/K quantization format. nvfp4 is a block-scaled format.",
+          "description": "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 uses block-scaled E4M3 with per-32 UE8M0 scales on tcgen05 GPUs.",
+          "enum": [
+            "nvfp4",
+            "mxfp8"
+          ],
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
