@@ -448,11 +448,11 @@ rounding, and native staging, the gather and the direct decode multiply it back 
 PrimTS's gather and producer kernels decode MAIN into the SWA rows' domain (`decode_main_*`
 banks and `PackedKvProducer.main_scale_exponent`), where it saturates at `448 * 2**e`, and
 scale Q.K and the output by `2**e`. Its NVFP4 MAIN kernel decodes MAIN at unit scale, so
-PrimTS selects it only at `e = 0`. The direct decode of generation steps of up to 16 rows
-decodes keys into BF16, and for PrimTS rounds them RN/satfinite through E4M3 at those
-kernels' scale (MAIN at `2**e`, scaled SWA records at unit scale, and the RoPE'd query at
-`2**e_q`), matching both upper saturation and subnormal underflow whatever a step's row
-count.
+PrimTS selects it only at `e = 0`. For PrimTS, the direct decode of generation steps of up
+to 16 rows attends directly in E4M3 via `m16n8k32` FP8 MMA: `swa_fp8` rows copy straight
+into shared memory, MAIN decodes directly to E4M3 at `2**e`, scaled SWA records round at
+unit scale, and the RoPE'd query rounds at `2**e_q`, matching both upper saturation and
+subnormal underflow whatever a step's row count.
 
 PrimTS's E4M3 Q likewise holds E4M3(q / 2**e_q) at one process-wide power-of-two scale:
 `TRTLLM_CSA2_Q_FP8_AMAX` (default 448, so `e_q = 0`) is the largest query magnitude, and

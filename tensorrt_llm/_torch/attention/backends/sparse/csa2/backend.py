@@ -612,6 +612,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 int(inputs.swa_indices.shape[1]),
                 int(inputs.topk_indices.shape[1]),
                 q.device,
+                saturate=self.compute_backend == "prims_ts",
             )
         inputs, slots_out, row_images = self._exported_slots(
             inputs, metadata, module, row_image_bytes
