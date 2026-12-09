@@ -522,6 +522,13 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
             1,
             marks=pytest.mark.skipif(sys.platform != "linux", reason="requires SIGTERM"),
         ),
+        pytest.param(
+            "completion-signal",
+            1,
+            3,
+            3,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires SIGTERM"),
+        ),
         ("ordinary", 10, 1, 1),
         ("retry", 10, 2, 1),
         ("late", 10, 2, 2),
@@ -556,6 +563,7 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
         "builtin-junit-finish-error",
         "outer-finish-wrapper-error",
         "signal-during-finish-metadata",
+        "signal-during-completion-publication",
         "pending-at-finish",
         "failed-publication",
         "finish-hook-report",
@@ -577,6 +585,7 @@ def test_sessionfinish_only_publishes_changed_reports(
         "builtin-finish-error",
         "outer-finish-error",
         "finish-signal",
+        "completion-signal",
     }
     unit_entry = scenario == "unit-entry" or failed_test
     (tmp_path / "conftest.py").write_text(
@@ -630,6 +639,11 @@ def test_sessionfinish_only_publishes_changed_reports(
         "        counts['attempts'] += 1\n"
         f"        if {scenario!r} == 'retry' and counts['attempts'] == 1:\n"
         "            raise OSError('publication failed')\n"
+        f"        if {scenario!r} == 'completion-signal':\n"
+        "            completion = ET.parse(source).find(\n"
+        "                \".//property[@name='pytest_session_complete']\")\n"
+        "            if completion.get('value') == 'true':\n"
+        "                interrupt_once()\n"
         "    replace(source, destination)\n"
         "    if is_xml:\n"
         "        counts['publications'] += 1\n"
@@ -694,7 +708,9 @@ def test_sessionfinish_only_publishes_changed_reports(
         timeout=_POLL_TIMEOUT,
     )
     expected_status = (
-        143 if scenario in {"interrupt", "staging", "finish-signal"} else int(failed_test)
+        143
+        if scenario in {"interrupt", "staging", "finish-signal", "completion-signal"}
+        else int(failed_test)
     )
     assert result.returncode == expected_status, result.stdout + result.stderr
     report_path = tmp_path / report_relative
@@ -729,7 +745,7 @@ def test_sessionfinish_only_publishes_changed_reports(
         "attempts": expected_attempts,
         "publications": expected_publications,
     }
-    if scenario in {"interrupt", "staging"}:
+    if scenario in {"interrupt", "staging", "completion-signal"}:
         assert (tmp_path / "interrupted-writer").exists()
     if scenario == "interrupt":
         assert report_tree.find("testsuite[@time='9.999']") is not None

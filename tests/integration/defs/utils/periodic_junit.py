@@ -684,6 +684,10 @@ class PeriodicJUnitXML:
         """
         if self._report_generation_active:
             return
+        if self.session_complete and self._termination_signals:
+            self.session_complete = False
+            if os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                self._report_dirty = True
         termination_count = len(self._termination_signals)
         cleanup_warning = None
         try:
