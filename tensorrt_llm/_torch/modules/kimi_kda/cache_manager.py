@@ -1726,9 +1726,9 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         # target's attention layers and in the draft layers: max_draft_len + 1
         # tokens, enough for either DSpark slot convention.
         spec_config = kwargs.get("spec_config")
-        draft_scratch_tokens = (
-            spec_config.max_draft_len + 1 if draft_layer_specs and spec_config is not None else 0
-        )
+        draft_scratch_tokens = kwargs.pop("draft_scratch_tokens", 0)
+        if draft_layer_specs and spec_config is not None:
+            draft_scratch_tokens = spec_config.max_draft_len + 1
         slope, intercept = super().get_cache_size_per_token(
             model_config, mapping, draft_scratch_tokens=draft_scratch_tokens, **kwargs
         )
