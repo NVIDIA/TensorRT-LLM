@@ -98,10 +98,10 @@ class _V1Manager:
 
 @pytest.mark.cpu_only
 def test_released_kv_cache_is_listed_not_counted():
-    from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KvCacheProvider
+    from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KvCacheProviderV1
 
     manager = _V1Manager()
-    provider = KvCacheProvider(manager)
+    provider = KvCacheProviderV1(manager)
     pools.clear_registered_pools()
     try:
         pools.register_pool((7, 5), "sleep: kv_cache", sleep_tag="kv_cache")
@@ -317,7 +317,7 @@ def test_reports_are_written_to_files_when_asked(monkeypatch, tmp_path):
     text = triggers.report_now(tag="unit", rank=3)
     (path,) = list((tmp_path / "reports").iterdir())
     assert path.name.startswith(f"memory_rank3_pid{os.getpid()}_") and path.name.endswith(
-        "_unit.txt"
+        "_unit.log"
     )
     assert path.read_text().strip() == text.strip()
 

@@ -40,7 +40,10 @@ from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
 from ..pyexecutor.device_copy import CopySite
-from ..pyexecutor.resource_manager import ResourceManagerType
+from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from ..pyexecutor.resource_manager import (ResourceManagerType,
+                                           SpeculativeAcceptance,
+                                           SpeculativeAcceptancePhase)
 
 if TYPE_CHECKING:
     from ..pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -215,12 +218,8 @@ def should_use_separate_draft_kv_cache(spec_config) -> bool:
     if (spec_config.spec_dec_mode.is_dflash()
             and spec_config.attention_backend in ("VANILLA", "FA4")):
         return False
-    # The embedded DSpark draft owns a dedicated rolling-window cache in
-    # DSv4DSparkWorker and never reads the paged draft KV cache that attention
-    # metadata manages. A standalone DSpark drafter runs on DSparkWorker
-    # (DFlash lineage), which does read it, so it keeps the default -- hence a
-    # form check, not a mode check
-    # (see DSparkDecodingConfig.draft_is_embedded_in_target).
+    # Embedded DSpark uses worker-owned windows on V4 and target-owned pages
+    # on V4.1. Standalone DSpark uses the DFlash-style draft cache.
     if (spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target):
         return False
@@ -1829,11 +1828,11 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            self.batch_slot_ids[:len(per_request_slot_ids)].copy_(
+            step_inputs.copy_metadata_(
+                self.batch_slot_ids[:len(per_request_slot_ids)],
                 torch.tensor(per_request_slot_ids,
                              dtype=torch.long,
                              pin_memory=prefer_pinned()),
-                non_blocking=True,
             )
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
@@ -2167,6 +2166,37 @@ class SpecWorkerBase(nn.Module, ABC):
         temperature-only steps are a CUDA graph variant (``SpecMetadata.is_all_temperature_only``)."""
         return False
 
+    @property
+    def samples_fused_target_temperature(self) -> bool:
+        """Whether replicated temperature-only decode steps take a fused Gumbel-Max target head
+        and should capture the ``temperature_only`` CUDA graph variant."""
+        return False
+
+    def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata,
+                                spec_metadata) -> bool:
+        """Whether this replicated verify step computes target tokens inside a fused LM-head
+        epilogue without materializing full logits."""
+        return False
+
+    def fused_target_head(self, lm_head: nn.Module, spec_metadata):
+        """The callable passed to ``logits_processor.forward`` when
+        :meth:`takes_fused_target_head` holds."""
+        return lm_head
+
+    def prewarm_fused_heads(
+        self,
+        lm_head: nn.Module,
+        max_rows: int,
+        max_requests: Optional[int] = None,
+    ) -> int:
+        """JIT-compile reachable fused target/draft head kernels up to ``max_rows`` tokens
+        (and ``max_requests`` requests for per-request draft heads).
+
+        Called at startup through :meth:`SpecDecOneEngineForCausalLM.prewarm_decode_kernels`
+        so eager serving steps never compile inline while peer ranks wait in collectives.
+        """
+        return 0
+
     def register_auxiliary_state_handler(
             self, handler: AuxiliarySpeculativeStateHandler) -> None:
         """Register one model-owned state handler without re-parenting the module."""
@@ -2184,6 +2214,37 @@ class SpecWorkerBase(nn.Module, ABC):
         for handler in self._auxiliary_state_handlers:
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
+
+    def prepare_managed_draft_cache(self, draft_model, spec_metadata,
+                                    attn_metadata, resource_manager) -> None:
+        """Runtime hook before each forward (eager, CUDA graph capture or replay) for a worker whose
+        drafter keeps its context KV in the target's KV cache manager; a no-op by default."""
+
+    def snapshot_managed_draft_history(self) -> None:
+        """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
+
+    def _commit_accepted_base_state(self,
+                                    acceptance: SpeculativeAcceptance) -> None:
+        """Have the cache keep the state written for the accepted tokens."""
+        manager = acceptance.attn_metadata.kv_cache_manager
+        if manager is not None and acceptance.num_gens > 0:
+            manager.on_speculative_acceptance(
+                acceptance, SpeculativeAcceptancePhase.BASE_STATE)
+
+    def _commit_accepted_auxiliary_state(
+            self, acceptance: SpeculativeAcceptance) -> None:
+        """Commit the state that registered handlers and the cache keep beside it."""
+        if self._auxiliary_state_handlers:
+            batch_size = acceptance.num_contexts + acceptance.num_gens
+            mamba_metadata = acceptance.attn_metadata.mamba_metadata
+            self.commit_auxiliary_speculative_states(
+                acceptance.num_accepted_tokens,
+                mamba_metadata.state_indices[:batch_size],
+                acceptance.num_contexts)
+        manager = acceptance.attn_metadata.kv_cache_manager
+        if manager is not None:
+            manager.on_speculative_acceptance(
+                acceptance, SpeculativeAcceptancePhase.AUXILIARY_STATE)
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -2575,6 +2636,18 @@ class SpecWorkerBase(nn.Module, ABC):
                                    num_contexts,
                                    batch_size,
                                    has_drafts=False)
+
+        # Replay states verify every generation step, so its token is
+        # committed after sampling even without drafts.
+        kv_cache_manager = getattr(attn_metadata, "kv_cache_manager", None)
+        if (isinstance(kv_cache_manager, MambaHybridCacheManager)
+                and kv_cache_manager.commits_every_generation_step
+                and batch_size > num_contexts):
+            kv_cache_manager.update_mamba_states(
+                attn_metadata=attn_metadata,
+                num_accepted_tokens=num_accepted_tokens,
+                state_indices=attn_metadata.mamba_metadata.state_indices,
+            )
 
         next_draft_tokens = torch.zeros((batch_size, 0),
                                         dtype=torch.int,
@@ -4551,7 +4624,9 @@ class SpecWorkerBase(nn.Module, ABC):
             watermark_plans = self._plan_watermark(spec_metadata, num_contexts,
                                                    batch_size, draft_tokens)
             planned = [plan for plan in watermark_plans if plan is not None]
-            seeds = torch.cat([plan.seeds.reshape(-1) for plan in planned])
+            seeds = torch.cat([(plan.seeds if plan.draw_seeds is None else
+                                plan.draw_seeds).reshape(-1)
+                               for plan in planned])
             active = torch.cat([plan.active.reshape(-1) for plan in planned])
             assert seeds.shape[0] == num_tokens, (
                 "watermark windows do not match the sampled rows")

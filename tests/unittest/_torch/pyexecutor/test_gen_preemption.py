@@ -109,15 +109,19 @@ def test_pool_headroom(settings, extra):
     assert mamba._max_resident_sequences() == 128 + extra
 
 
-def test_headroom_follows_each_executor_configuration(monkeypatch):
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig
+@pytest.mark.parametrize("sleep", [False, True], ids=["awake", "sleep-enabled"])
+def test_headroom_follows_each_executor_configuration(
+    monkeypatch: pytest.MonkeyPatch, sleep: bool
+) -> None:
+    """Sleep support does not remove the V2 scheduler's reserved headroom."""
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig, SleepConfig
 
     monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
     enabled = SimpleNamespace(
         scheduler_config=SchedulerConfig(gen_preemption=ON),
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
         max_beam_width=1,
-        sleep_config=None,
+        sleep_config=SleepConfig() if sleep else None,
     )
     disabled = SimpleNamespace(scheduler_config=SchedulerConfig())
     for args, expected in ((enabled, 48), (disabled, 0), (enabled, 48)):
@@ -437,6 +441,7 @@ def executor_for_preemption(p, reqs, scheduler):
         active_requests=reqs,
         inflight_req_ids=set(),
         canceled_req_ids=[],
+        _held_transfer_failures=lambda: {},
         kv_cache_manager=Mock(spec=["prepare_expect_snapshot_points"]),
         kv_cache_transceiver=None,
         _cancelled_disagg_model_request_ids=lambda: set(),
