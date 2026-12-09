@@ -1585,6 +1585,12 @@ class CapturableGuidedDecoder(GuidedDecoder):
         torch.cuda.current_stream().wait_event(self.bitmask_event)
         self._drain_host_functions()
 
+    def close(self) -> None:
+        """Also stop the grammar compile threads of jump-forward drafting."""
+        if self.jump_forward is not None:
+            self.jump_forward.shutdown()
+        super().close()
+
     def enable_jump_forward(self, encode: Callable[[str], List[int]]) -> bool:
         """Draft the tokens a JSON grammar forces next, for SA speculative decoding.
 
@@ -1613,8 +1619,10 @@ class CapturableGuidedDecoder(GuidedDecoder):
                              num_accepted_tokens: torch.Tensor) -> None:
         """Replace, in place, the drafts of requests whose grammar forces the next tokens.
 
-        Call after rollback_rejected_batch of the same step. Does nothing unless
-        enable_jump_forward succeeded and the forward runs guided decoding.
+        Call after rollback_rejected_batch of the same step, and also at steps
+        without drafts so the drafter follows every committed token. Does
+        nothing unless enable_jump_forward succeeded and the forward runs
+        guided decoding.
 
         Args:
             next_draft_tokens: Int32 tensor of shape [batch_size, draft_len], the

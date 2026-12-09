@@ -163,7 +163,7 @@ class SAWorker(SpecWorkerBase):
         runtime_draft_len = spec_metadata.runtime_draft_len
 
         if runtime_draft_len == 0:
-            return self.skip_drafting(
+            outputs = self.skip_drafting(
                 input_ids,
                 position_ids,
                 hidden_states,
@@ -172,6 +172,12 @@ class SAWorker(SpecWorkerBase):
                 spec_metadata,
                 draft_model,
             )
+            if self.guided_decoder is not None:
+                # No drafts to replace, but grammar jump-forward still follows the committed tokens.
+                self.guided_decoder.propose_jump_forward(
+                    outputs["next_draft_tokens"], outputs["new_tokens"], outputs["new_tokens_lens"]
+                )
+            return outputs
 
         self._execute_guided_decoder_if_present(logits)
 

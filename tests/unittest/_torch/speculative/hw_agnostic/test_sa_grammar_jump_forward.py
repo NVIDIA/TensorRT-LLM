@@ -67,8 +67,16 @@ def _params(guide_type=GuidedDecodingParams.GuideType.JSON_SCHEMA, guide=SCHEMA)
     return GuidedDecodingParams(guide_type=guide_type, guide=guide)
 
 
-def _decode(drafter: JumpForwardDrafter, answer: str, draft_len: int = 8, params=None):
+def _decode(
+    drafter: JumpForwardDrafter,
+    answer: str,
+    draft_len: int = 8,
+    params=None,
+    steps_without_drafts=frozenset(),
+):
     """Greedy verification of a target that writes ``answer`` and then EOS.
+
+    The steps in ``steps_without_drafts`` propose with ``draft_len`` 0, as at a zero runtime draft length.
 
     Returns the committed tokens, the number of verification steps, and the drafts proposed after each step.
     """
@@ -107,7 +115,8 @@ def _decode(drafter: JumpForwardDrafter, answer: str, draft_len: int = 8, params
         sampled = truth[pos + num_drafts]
         pos += num_drafts + 1
         steps += 1
-        drafts = drafter.propose([request], [sampled], [num_drafts + 1], draft_len)[0]
+        width = 0 if steps in steps_without_drafts else draft_len
+        drafts = drafter.propose([request], [sampled], [num_drafts + 1], width)[0]
         proposals.append(drafts)
     return committed + [sampled], steps, proposals
 
@@ -143,6 +152,17 @@ def test_styles_the_model_leaves_stop_drafting() -> None:
 
 
 @pytest.mark.cpu_only
+def test_steps_without_drafts_keep_the_grammar_state() -> None:
+    """A zero runtime draft length proposes nothing, but the drafter still follows the committed tokens."""
+    drafter = JumpForwardDrafter(_compiler(), _encode)
+    answer = '{"city": "Paris", "days": 3}'
+    committed, _, proposals = _decode(drafter, answer, steps_without_drafts={1, 2, 3, 5})
+    assert committed == _encode(answer) + [EOS]
+    assert not any(proposals[step] for step in (1, 2, 3, 5))
+    assert _encode(', "days": ')[:8] in proposals
+
+
+@pytest.mark.cpu_only
 def test_without_drafts_every_token_takes_a_step() -> None:
     drafter = JumpForwardDrafter(_compiler(), _encode, styles=())
     answer = '{"city": "Paris", "days": 3}'
@@ -156,13 +176,23 @@ def test_without_drafts_every_token_takes_a_step() -> None:
 def test_waits_for_the_grammars_at_the_ready_step() -> None:
     """Drafts must not depend on how fast a rank compiles, so the drafter waits at a fixed step."""
     compiler = _compiler()
-    started, release = threading.Event(), threading.Event()
+    started, waiting, release = threading.Event(), threading.Event(), threading.Event()
 
     class GatedCompiler:
         def compile_json_schema(self, *args, **kwargs):
             started.set()
             assert release.wait(30)
             return compiler.compile_json_schema(*args, **kwargs)
+
+    class SignalingFuture:
+        """Signals when the drafter starts waiting for the grammars."""
+
+        def __init__(self, future):
+            self._future = future
+
+        def result(self):
+            waiting.set()
+            return self._future.result()
 
     drafter = JumpForwardDrafter(GatedCompiler(), _encode, ready_at_step=1)
     context = GuidedRequest(
@@ -174,6 +204,8 @@ def test_waits_for_the_grammars_at_the_ready_step() -> None:
     )
     assert drafter.propose([context], [TOK["{"]], [1], 8) == [[]]
     assert started.wait(30)
+    state = drafter._states[1]
+    state.grammars = SignalingFuture(state.grammars)
     step = GuidedRequest(
         guided_decoding_params=_params(),
         request_id=1,
@@ -182,15 +214,74 @@ def test_waits_for_the_grammars_at_the_ready_step() -> None:
         new_token=TOK["{"],
         draft_tokens=[EOS] * 8,
     )
-    # The compile is still blocked when the ready step starts; the step waits for it and drafts.
-    timer = threading.Timer(0.1, release.set)
-    timer.start()
+    result = []
+    worker = threading.Thread(
+        target=lambda: result.append(drafter.propose([step], [TOK['"']], [1], 8))
+    )
     try:
-        assert drafter.propose([step], [TOK['"']], [1], 8) == [_encode('city": "')]
-    finally:
-        timer.cancel()
+        worker.start()
+        # The compile stays blocked until the ready step is waiting for it; the step then drafts.
+        assert waiting.wait(30)
+        assert worker.is_alive() and not result
         release.set()
+        worker.join(30)
+        assert result == [[_encode('city": "')]]
+    finally:
+        release.set()
+        worker.join(30)
         drafter.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_forced_bytes_inside_a_character_draft_nothing() -> None:
+    """Forced bytes that start inside a multi-byte character are no text to draft (xgrammar 0.2.8 raises there)."""
+    lead, cont = len(VOCAB), len(VOCAB) + 1  # the two bytes of "é"
+    info = xgrammar.TokenizerInfo(
+        VOCAB + [b"\xc3", b"\xa9"],
+        vocab_type=xgrammar.VocabType.RAW,
+        vocab_size=VOCAB_PADDED,
+        stop_token_ids=[EOS],
+    )
+    schema = json.dumps(
+        {
+            "type": "object",
+            "properties": {"\u00e9\u00e9": {"type": "integer"}},
+            "required": ["\u00e9\u00e9"],
+            "additionalProperties": False,
+        }
+    )
+
+    def encode(text: str) -> list[int]:
+        return [t for c in text for t in ([lead, cont] if c == "\u00e9" else [TOK[c]])]
+
+    drafter = JumpForwardDrafter(xgrammar.GrammarCompiler(info), encode, ready_at_step=1)
+    params = _params(guide=schema)
+
+    def step(new_token: int, sampled: int) -> list[int]:
+        request = GuidedRequest(
+            guided_decoding_params=params,
+            request_id=1,
+            seq_slot=0,
+            is_generation_in_progress_state=True,
+            new_token=new_token,
+            draft_tokens=[EOS] * 8,
+        )
+        return drafter.propose([request], [sampled], [1], 8)[0]
+
+    context = GuidedRequest(
+        guided_decoding_params=params,
+        request_id=1,
+        seq_slot=0,
+        is_context_init_state=True,
+        is_last_context_chunk=True,
+    )
+    assert drafter.propose([context], [TOK["{"]], [1], 8) == [[]]
+    assert step(TOK["{"], TOK['"']) == encode('\u00e9\u00e9": ')
+    # The target rejects the drafts and samples the first byte of the key.
+    assert step(TOK['"'], lead) == []
+    # The shadow matchers kept their state: after the whole character the rest of the key is forced.
+    assert step(lead, cont) == encode('\u00e9": ')
+    drafter.shutdown()
 
 
 @pytest.mark.cpu_only
@@ -215,10 +306,12 @@ def test_requests_without_a_json_guide_keep_their_drafts() -> None:
 def test_any_json_guide_follows_an_object() -> None:
     drafter = JumpForwardDrafter(_compiler(), _encode)
     answer = '{"a": [1, 2]}'
-    committed, _, _ = _decode(
+    committed, _, proposals = _decode(
         drafter, answer, params=GuidedDecodingParams(guide_type=GuidedDecodingParams.GuideType.JSON)
     )
     assert committed == _encode(answer) + [EOS]
+    # After the first key the object grammar forces the key separator.
+    assert _encode(": ") in proposals
 
 
 # ---------------------------------------------------------------------------------------------------- GPU
@@ -294,13 +387,16 @@ def _steps():
 
 
 SA_DRAFT = 7  # what the suffix automaton drafted, in every position
+# Per step of ``_steps``, the drafts of the guided row: the grammar needs two generation steps before it drafts,
+# then after `{"c` the schema forces `ity": "`, of which the drafts hold the first K tokens.
+GUIDED_DRAFTS = [[SA_DRAFT] * K, [SA_DRAFT] * K, _encode('ity": "')[:K]]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="host functions run on a CUDA stream")
 @pytest.mark.threadleak(enabled=False)
 def test_replaces_only_the_rows_the_grammar_forces() -> None:
     decoder = _decoder()
-    for requests, accepted, num_accepted in _steps():
+    for (requests, accepted, num_accepted), guided_drafts in zip(_steps(), GUIDED_DRAFTS):
         _set_batch(decoder, requests)
         drafts = torch.full((2, K), SA_DRAFT, dtype=torch.int32, device="cuda")
         decoder.propose_jump_forward(
@@ -309,9 +405,29 @@ def test_replaces_only_the_rows_the_grammar_forces() -> None:
             torch.tensor(num_accepted, dtype=torch.int32, device="cuda"),
         )
         torch.cuda.synchronize()
-    # After `{"c` the schema forces `ity": "`; the drafts hold its first K tokens.
-    assert drafts[0].tolist() == _encode('ity": "')[:K]
+        assert drafts[0].tolist() == guided_drafts
+        assert drafts[1].tolist() == [SA_DRAFT] * K
+    decoder.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="host functions run on a CUDA stream")
+@pytest.mark.threadleak(enabled=False)
+def test_steps_without_drafts_run_the_drafter() -> None:
+    """At a zero runtime draft length the host function still runs, so the drafter follows the committed tokens."""
+    decoder = _decoder()
+    for index, (requests, accepted, num_accepted) in enumerate(_steps()):
+        _set_batch(decoder, requests)
+        width = 0 if index == 1 else K
+        drafts = torch.full((2, width), SA_DRAFT, dtype=torch.int32, device="cuda")
+        decoder.propose_jump_forward(
+            drafts,
+            torch.tensor([row[: width + 1] for row in accepted], dtype=torch.int32, device="cuda"),
+            torch.tensor(num_accepted, dtype=torch.int32, device="cuda"),
+        )
+        torch.cuda.synchronize()
+    assert drafts[0].tolist() == GUIDED_DRAFTS[-1]
     assert drafts[1].tolist() == [SA_DRAFT] * K
+    decoder.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="host functions run on a CUDA stream")
@@ -329,12 +445,23 @@ def test_replays_in_a_cuda_graph() -> None:
     with torch.cuda.graph(graph):
         decoder.propose_jump_forward(drafts, accepted, num_accepted)
 
-    for requests, accepted_rows, counts in steps:
+    for (requests, accepted_rows, counts), guided_drafts in zip(steps, GUIDED_DRAFTS):
         _set_batch(decoder, requests)
         drafts.fill_(SA_DRAFT)
         accepted.copy_(torch.tensor(accepted_rows, dtype=torch.int32))
         num_accepted.copy_(torch.tensor(counts, dtype=torch.int32))
         graph.replay()
         torch.cuda.synchronize()
-    assert drafts[0].tolist() == _encode('ity": "')[:K]
-    assert drafts[1].tolist() == [SA_DRAFT] * K
+        assert drafts[0].tolist() == guided_drafts
+        assert drafts[1].tolist() == [SA_DRAFT] * K
+    decoder.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.threadleak(enabled=False)
+def test_close_stops_the_compile_threads() -> None:
+    decoder = _decoder()
+    pool = decoder.jump_forward.drafter._compile_pool
+    decoder.close()
+    with pytest.raises(RuntimeError):
+        pool.submit(lambda: None)

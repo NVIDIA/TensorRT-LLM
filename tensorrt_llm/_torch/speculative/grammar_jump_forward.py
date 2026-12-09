@@ -160,7 +160,11 @@ class JumpForwardDrafter:
                 return
 
     def _ready(self, state: _RequestState) -> bool:
-        """Whether the request drafts at this step. Waits for its grammars at the fixed step."""
+        """Whether the request drafts at this step.
+
+        Waits for its grammars at the first drafting step from the fixed one on. The wait does not depend on how fast
+        a rank compiles, so every tensor parallel rank drafts the same tokens.
+        """
         if state.matchers is not None:
             return True
         if state.num_generation_steps < self._ready_at_step:
@@ -178,8 +182,13 @@ class JumpForwardDrafter:
         for matcher in state.matchers:
             if matcher.is_terminated() or not matcher.accept_token(sampled_token):
                 continue
-            text = "" if matcher.is_terminated() else matcher.find_jump_forward_string()
-            matcher.rollback(1)
+            try:
+                text = "" if matcher.is_terminated() else matcher.find_jump_forward_string()
+            except UnicodeDecodeError:
+                # The forced bytes start inside a multi-byte character (xgrammar < 0.2.9 raises here).
+                text = ""
+            finally:
+                matcher.rollback(1)
             return self._encode(text)[:max_len] if text else []
         return []
 
@@ -197,7 +206,8 @@ class JumpForwardDrafter:
                 ``draft_tokens`` are the tokens verified at this step.
             sampled_tokens: Per row, the token the target sampled at this step (the last accepted one).
             num_accepted_tokens: Per row, the number of accepted tokens, the sampled one included.
-            draft_len: Maximum number of draft tokens per row.
+            draft_len: Maximum number of draft tokens per row. At zero the step drafts nothing, but the requests
+                still follow their committed tokens.
 
         Returns:
             Per row, the tokens the grammar forces next (at most ``draft_len``); empty where it forces none.
@@ -234,7 +244,7 @@ class JumpForwardDrafter:
             else:
                 continue
             state.last_seen = self._step
-            if not self._ready(state) or not state.matchers:
+            if draft_len == 0 or not self._ready(state) or not state.matchers:
                 continue
             drafts[i] = self._jump_forward(state, sampled_tokens[i], draft_len)
             if drafts[i]:
@@ -329,7 +339,8 @@ class GrammarJumpForward:
     ) -> None:
         """Replace, in place, the rows of ``next_draft_tokens`` where the grammar forces tokens.
 
-        Runs after ``CapturableGuidedDecoder.rollback_rejected_batch`` of the same step.
+        Runs after ``CapturableGuidedDecoder.rollback_rejected_batch`` of the same step. Steps without drafts
+        (``draft_len`` 0) still run the drafter, so its grammar state follows every committed token.
 
         Args:
             guided_decoder: The guided decoder of the step.
@@ -338,7 +349,7 @@ class GrammarJumpForward:
             num_accepted_tokens: [batch_size] number of accepted tokens, the sampled one included.
         """
         batch_size, draft_len = next_draft_tokens.shape
-        if batch_size == 0 or draft_len == 0:
+        if batch_size == 0:
             return
         if batch_size > self.max_num_sequences or draft_len > self.max_draft_len:
             raise ValueError(
@@ -357,17 +368,19 @@ class GrammarJumpForward:
         with torch.cuda.stream(guided_decoder.stream):
             torch.cuda.current_stream().wait_event(self._inputs_ready)
             self._propose_hostfunc(guided_decoder, batch_size, draft_len)
-            drafts.copy_(
-                self._drafts_host[: batch_size * draft_len].view(batch_size, draft_len),
-                non_blocking=True,
-            )
-            lens.copy_(self._lens_host[:batch_size], non_blocking=True)
+            if draft_len > 0:
+                drafts.copy_(
+                    self._drafts_host[: batch_size * draft_len].view(batch_size, draft_len),
+                    non_blocking=True,
+                )
+                lens.copy_(self._lens_host[:batch_size], non_blocking=True)
             self._drafts_ready.record()
         torch.cuda.current_stream().wait_event(self._drafts_ready)
-        forced = (lens > 0).unsqueeze(1)
-        next_draft_tokens.copy_(
-            torch.where(forced, drafts.to(next_draft_tokens.dtype), next_draft_tokens)
-        )
+        if draft_len > 0:
+            forced = (lens > 0).unsqueeze(1)
+            next_draft_tokens.copy_(
+                torch.where(forced, drafts.to(next_draft_tokens.dtype), next_draft_tokens)
+            )
         if not torch.cuda.is_current_stream_capturing():
             # A pending host function deadlocks a later native call that holds the GIL while it waits on the device
             # (see CapturableGuidedDecoder._drain_host_functions).
