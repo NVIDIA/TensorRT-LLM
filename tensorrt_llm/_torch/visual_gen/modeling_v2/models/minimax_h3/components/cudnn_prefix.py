@@ -40,6 +40,8 @@ def configure_refiner_prefix(transformer):
     for block in transformer.token_refiner.refiner_blocks:
         attention = block.attn.attn
         if hasattr(attention, "inner"):
+            if attention.inner_heads_first:
+                raise ValueError("The cuDNN prefix adapter requires BSHD Ulysses inputs")
             attention.inner = H3CudnnPrefixAttention(attention.inner)
         else:
             block.attn.attn = H3CudnnPrefixAttention(attention)

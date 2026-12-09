@@ -74,12 +74,10 @@ from .packing import (
     resolve_canvas_size,
     video_latent_num_frames,
 )
+from .scenarios import select_scenario
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
-
-
-from .scenarios import select_scenario
 
 
 def _component_skipped(
