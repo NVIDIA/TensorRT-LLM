@@ -1106,19 +1106,12 @@ class DeepseekV4WeightLoader:
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
-                    parent_prefix = ".".join(names[:-1])
-                    kv_a_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight"
-                    q_a_key = f"{parent_prefix}.q_a_proj.weight"
                     if allow_partial_loading:
-                        has_kv_a = kv_a_key in weights
-                        has_q_a = not is_lite and q_a_key in weights
-                        if not has_kv_a and not has_q_a:
+                        parent_prefix = ".".join(names[:-1])
+                        if f"{parent_prefix}.kv_a_proj_with_mqa.weight" not in weights and (
+                            is_lite or f"{parent_prefix}.q_a_proj.weight" not in weights
+                        ):
                             continue
-                        if not is_lite and has_kv_a != has_q_a:
-                            raise ValueError(
-                                f"DeepSeek-V4 partial load for {name!r} requires both "
-                                f"{kv_a_key!r} and {q_a_key!r}"
-                            )
                     nvfp4_fused_a = (
                         self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
                         and weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"].dtype
@@ -1261,20 +1254,15 @@ class DeepseekV4WeightLoader:
                         module_weights.append(
                             filter_weights(".".join(names[:-1] + [new_name]), weights)
                         )
-                    if allow_partial_loading:
-                        if not any(module_weights):
-                            continue
-                        if not all(module_weights):
-                            raise ValueError(
-                                f"DeepSeek-V4 partial load for {name!r} requires all fused "
-                                f"source parts {params_map[names[-1]]}"
-                            )
+                    if allow_partial_loading and not any(module_weights):
+                        continue
                     module.load_weights(
                         weights=module_weights, allow_partial_loading=allow_partial_loading
                     )
                     if mark_consumed:
-                        for src_name in params_map[names[-1]]:
-                            weights.mark_consumed(".".join(names[:-1] + [src_name]))
+                        for src_name, src_weights in zip(params_map[names[-1]], module_weights):
+                            if src_weights:
+                                weights.mark_consumed(".".join(names[:-1] + [src_name]))
                 elif names[-1] == "experts":
                     module_weights = filter_weights(name, weights)
                     if allow_partial_loading and not module_weights:
