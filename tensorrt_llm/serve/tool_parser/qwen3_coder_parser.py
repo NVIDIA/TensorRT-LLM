@@ -128,6 +128,33 @@ def _extract_types_from_schema(schema: Any) -> list[str]:
     return list(types) if types else ["string"]
 
 
+def _inline_local_refs(schema: Any, root: dict, seen: frozenset[str] = frozenset()) -> Any:
+    """Replace local ``$ref`` pointers in ``schema`` with the schemas they name.
+
+    Follows refs at the top level and inside ``anyOf``/``oneOf``/``allOf``,
+    which is where ``_extract_types_from_schema`` looks for types. Sibling
+    keywords next to a ``$ref`` win over the referenced ones. A ref that is
+    not local, does not resolve, or loops back is left as it is.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#") and ref not in seen:
+        target: Any = root
+        for part in ref[1:].split("/")[1:]:
+            part = part.replace("~1", "/").replace("~0", "~")
+            target = target.get(part) if isinstance(target, dict) else None
+        if isinstance(target, dict):
+            siblings = {key: value for key, value in schema.items() if key != "$ref"}
+            return _inline_local_refs({**target, **siblings}, root, seen | {ref})
+    inlined = dict(schema)
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        choices = schema.get(keyword)
+        if isinstance(choices, list):
+            inlined[keyword] = [_inline_local_refs(choice, root, seen) for choice in choices]
+    return inlined
+
+
 def _is_json_finite(value: Any) -> bool:
     """Whether ``value`` serializes to valid JSON, i.e. holds no inf or nan."""
     try:
@@ -854,7 +881,11 @@ class Qwen3CoderToolParser(BaseToolParser):
             if config.type == "function" and config.function.name == func_name:
                 params = getattr(config.function, "parameters", None)
                 properties = params.get("properties") if isinstance(params, dict) else None
-                return properties if isinstance(properties, dict) else {}
+                if not isinstance(properties, dict):
+                    return {}
+                return {
+                    name: _inline_local_refs(schema, params) for name, schema in properties.items()
+                }
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}
 
