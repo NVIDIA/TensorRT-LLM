@@ -381,6 +381,9 @@ def _required_property(name: str, schema: dict) -> dict:
 
 def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
     """Describe the constraints on the inline per-layer dynamic EPLB form."""
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
     from tensorrt_llm.llmapi.llm_args import (
         _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS,
         PrefillCudaGraphBackend,
@@ -392,6 +395,24 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
         "prefill_capture_num_tokens": {"const": [_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS]},
         "enable_attention_dp": {"const": True},
     }
+    # Mirror TorchLlmArgs.validate_per_layer_dynamic_eplb_cuda_graph(): only a planner whose
+    # layers join the parent MoE graph needs them; the runner captures the others' layer calls.
+    own_capture = _required_property(
+        "moe_config",
+        _required_property(
+            "load_balancer",
+            _required_property(
+                "planner",
+                {
+                    "enum": [
+                        name
+                        for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                        if not spec.uses_parent_moe_graph
+                    ]
+                },
+            ),
+        ),
+    )
 
     return {
         "if": _required_property("moe_config", _required_property("load_balancer", inline_dynamic)),
@@ -404,9 +425,12 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
                     "not": _required_property("enable_piecewise_cuda_graph", {"const": True}),
                 },
             },
-            "if": _required_property(
-                "prefill_cuda_graph_backend", {"const": PrefillCudaGraphBackend.BREAKABLE}
-            ),
+            "if": {
+                **_required_property(
+                    "prefill_cuda_graph_backend", {"const": PrefillCudaGraphBackend.BREAKABLE}
+                ),
+                "not": own_capture,
+            },
             "then": {"properties": capture_fields},
         },
     }
@@ -423,6 +447,10 @@ def _serve_schema() -> dict:
     """The serve schema without ``_cross_field_rules``, so that later merges see unmodified definitions."""
     from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, InternalRequestAuthKey
     from tensorrt_llm.llmapi.llm_args import (
+        _HALO_Q_MAX_AUXILIARY_SMS,
+        _HALO_R_DEFAULT_AUXILIARY_SMS,
+        _HALO_R_DEFAULT_HELPER_SLOT_MODE,
+        _HALO_R_MIN_AUXILIARY_SMS,
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
@@ -458,6 +486,23 @@ def _serve_schema() -> dict:
         inline_dynamic,
         {"type": ["string", "null"]},
     ]
+    # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
+    # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
+    schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
+        {
+            "if": {"properties": {"planner": {"const": "halo_r"}}, "required": ["planner"]},
+            "then": {
+                "properties": {
+                    "auxiliary_sms": {
+                        "default": _HALO_R_DEFAULT_AUXILIARY_SMS,
+                        "minimum": _HALO_R_MIN_AUXILIARY_SMS,
+                    },
+                    "helper_slot_mode": {"default": _HALO_R_DEFAULT_HELPER_SLOT_MODE},
+                }
+            },
+            "else": {"properties": {"auxiliary_sms": {"maximum": _HALO_Q_MAX_AUXILIARY_SMS}}},
+        }
+    )
     # The model validator allows at most one non-null preemption bound.
     schema["$defs"]["GenPreemptionConfig"]["anyOf"] = [
         {"properties": {name: {"type": "null"}}} for name in ("tpot_budget", "target_output_tps")
@@ -742,9 +787,16 @@ def generate_disagg_schema() -> dict:
 
 def generate_visual_gen_schema() -> dict:
     """Describe the separate VisualGen engine-args YAML file."""
-    from tensorrt_llm.visual_gen.args import VisualGenArgs
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VisualGenArgs
 
     schema = _schema_for(VisualGenArgs)
+    # Validation reads `algorithm` before choosing a branch of quant_attention_config: a mapping
+    # that names it is the config of that algorithm, one without it a QuantAttentionConfig.
+    # Require it on the other branches; the definitions keep their Python defaults.
+    quant_attention = schema["$defs"]["AttentionConfig"]["properties"]["quant_attention_config"]
+    for branch in quant_attention["anyOf"][0]["oneOf"]:
+        if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
+            branch["required"] = ["algorithm"]
     # ModelOpt dictionaries remain extensible, but their diffusion step selector
     # has the same constraint as the typed LinearQuantConfig branch.
     quant_config = schema["properties"]["quant_config"]

@@ -65,6 +65,12 @@ IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
 # probe; empty while the flag is True or when CuTe DSL itself is absent.
 MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = ""
 
+# SM versions each MXFP8 fused FC12 op runs on. The op runners check them, and
+# the MoE leaf builds its SM table (TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs)
+# from them.
+MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS = (107, )
+MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS = (100, 103)
+
 # The MXFP8 fused FC12 workspace reset indexes the output it zeroes and the raw
 # input it quantizes with Int32, so each holds at most this many elements.
 MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS = 2**31 - 1

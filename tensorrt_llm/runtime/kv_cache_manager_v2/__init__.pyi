@@ -131,11 +131,16 @@ CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 
 class MmItemContext:
-    def __init__(self, digest: bytes, uuid: str | None = None) -> None: ...
+    def __init__(
+        self, digest: bytes, uuid: str | None = None, prompt_embed: bool = False
+    ) -> None: ...
     @property
     def digest(self) -> bytes: ...
     @property
     def uuid(self) -> str | None: ...
+    # Keys a prompt-embedding row: hashed like any digest, but KV cache events treat it as text.
+    @property
+    def prompt_embed(self) -> bool: ...
 
 TokenIdExt = Union[TokenId, bytes, MmItemContext]
 
@@ -631,6 +636,9 @@ class KVCacheManagerConfig:
     # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
     # per-layer-group slot-count proportions at cold page sizes.
     cold_typical_step: BatchDesc | None = None
+    # Rounds each match candidate down to a multiple of this; must divide
+    # tokens_per_block. 1 keeps token-granular reuse.
+    reuse_match_alignment: int = 1
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 

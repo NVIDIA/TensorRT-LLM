@@ -1727,6 +1727,7 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    thinking_budget_processor: bool = True,
 ) -> tuple[PromptInputs, SamplingParams]:
 
     sampling_params = request.to_sampling_params(
@@ -1787,11 +1788,12 @@ async def request_preprocess(
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
-    add_thinking_budget_logits_processor(
-        sampling_params,
-        reasoning_parser=reasoning_parser,
-        tokenizer=tokenizer,
-    )
+    if thinking_budget_processor:
+        add_thinking_budget_logits_processor(
+            sampling_params,
+            reasoning_parser=reasoning_parser,
+            tokenizer=tokenizer,
+        )
     return input_tokens, sampling_params
 
 
