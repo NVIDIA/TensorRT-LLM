@@ -28,8 +28,8 @@ from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
 
 # isort: off
 from utils.llm_data import llm_models_root
@@ -42,11 +42,11 @@ from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult
-from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
@@ -1072,9 +1072,10 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     gpu_worker.RayWorkerWrapper = MagicMock()
     for name, module in dependencies.items():
         monkeypatch.setitem(sys.modules, name, module)
-    source = Path(base_worker.__file__).parent / "ray" / "executor.py"
+    package_root = Path(base_worker.__file__).parents[1]
+    source = package_root / "llmapi/engine_client/ray_executor.py"
     spec = importlib.util.spec_from_file_location(
-        "tensorrt_llm.executor.ray._submit_test", source)
+        "tensorrt_llm.llmapi.engine_client._submit_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.RayExecutor
