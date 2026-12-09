@@ -171,6 +171,7 @@ def test_chat_placeholder_and_disabled_encoder(
 ) -> None:
     from types import SimpleNamespace
 
+    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayers
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.multimodal import ShortcutMedia
 
     path = Path(processor.model_path)
@@ -187,7 +188,7 @@ def test_chat_placeholder_and_disabled_encoder(
     class _Base:
         def __init__(self, _model_config):
             self.model = SimpleNamespace(
-                w={"embed": torch.zeros(4, 8, dtype=torch.bfloat16)}, hidden=8
+                w={"embed": torch.zeros(4, 8, dtype=torch.bfloat16)}, hidden=8, eplb=EplbLayers()
             )
             self.loaded = False
             self.cached = False

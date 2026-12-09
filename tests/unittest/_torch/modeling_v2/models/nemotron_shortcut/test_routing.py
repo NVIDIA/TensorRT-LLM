@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 from dataclasses import replace
 
 import pytest
@@ -56,6 +57,8 @@ def _route(
     torch_compile_config: TorchCompileConfig | None = None,
     prefill_cuda_graph_backend: PrefillCudaGraphBackend = PrefillCudaGraphBackend.DISABLED,
     mutate=None,
+    load_format=None,
+    checkpoint_format=None,
     **recipe,
 ):
     text_settings = dict(
@@ -124,6 +127,13 @@ def _route(
             max_attention_window=max_attention_window,
         ),
     )
+    if load_format is not None or checkpoint_format is not None:
+        args = args.model_copy(
+            update={
+                "load_format": load_format or args.load_format,
+                "checkpoint_format": checkpoint_format,
+            }
+        )
     return route(model, args, capability)
 
 
@@ -269,26 +279,73 @@ def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, **kwargs)
 
 
-def test_rejects_online_expert_placement():
-    online = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
-    with pytest.raises(NoTarget, match="layer_updates_per_iter: 0"):
-        _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=online)
-    static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
-    cls = _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=static)
-    config = ModelConfig(
-        pretrained_config=NemotronShortcutTextConfig(
-            architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
-        ),
-        mapping=Mapping(world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2),
-        moe_load_balancer=static,
-    )
+def test_target_features_admit_static_and_online_expert_placement():
     args = TorchLlmArgs(model="/tmp/dummy_model")
-    # Feature admission must agree with the family's static-only placement policy.
-    assert MoeLoadBalancer.gap(cls, config, args) is None
-    config.moe_load_balancer = online
-    refusal = MoeLoadBalancer.gap(cls, config, args)
-    assert refusal is not None
-    assert "online EPLB" in refusal
+    for updates in (0, 1):
+        lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=updates)
+        cls = _route(QuantAlgo.MIXED_PRECISION, 4, 1, attn_dp=True, moe_load_balancer=lb)
+        config = ModelConfig(
+            pretrained_config=NemotronShortcutTextConfig(
+                architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
+            ),
+            mapping=Mapping(
+                world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, enable_attention_dp=True
+            ),
+            moe_load_balancer=lb,
+        )
+        # Feature admission must agree with the family's static and online placement.
+        assert MoeLoadBalancer.gap(cls, config, args) is None
+
+
+def test_accepts_static_and_online_expert_placement():
+    for quant, world, moe_tp, attn_dp, cap in (
+        (QuantAlgo.MXFP8, 4, 2, False, (10, 3)),
+        (QuantAlgo.MXFP8, 4, 1, True, (10, 0)),
+        (QuantAlgo.MIXED_PRECISION, 4, 2, False, (10, 3)),
+        (QuantAlgo.MIXED_PRECISION, 4, 1, True, (10, 0)),
+        (QuantAlgo.MIXED_PRECISION, 2, 1, False, (10, 0)),
+    ):
+        for updates in (0, 1):
+            lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=updates)
+            route = functools.partial(
+                _route, quant, world, moe_tp, attn_dp=attn_dp, capability=cap, moe_load_balancer=lb
+            )
+            if updates and moe_tp > 1:
+                with pytest.raises(NoTarget, match="moe_tensor_parallel_size=1"):
+                    route()
+                continue
+            if updates and quant == QuantAlgo.MXFP8 and attn_dp:
+                with pytest.raises(NoTarget, match="MXFP8 online expert placement"):
+                    route()
+                continue
+            route()
+    bf16_static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
+    _route(None, 4, 2, moe_load_balancer=bf16_static)
+    bf16_online = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="host shared-memory capacity"):
+        _route(None, 4, 1, moe_load_balancer=bf16_online)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    online = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
+    assert _route(
+        QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=online
+    ).__name__.endswith("ForCausalLM")
+    # Explicit initial assignments with MTP enabled must also cover the MTP layer (layer 6).
+    placement = list(range(16)) + [0, 1]
+    trunk_only = MoeLoadBalancerConfig(
+        num_slots=18,
+        layer_updates_per_iter=1,
+        initial_global_assignments={2: placement, 3: placement},
+    )
+    with pytest.raises(NoTarget, match="Invalid expert placement"):
+        _route(QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=trunk_only)
+    with_mtp = MoeLoadBalancerConfig(
+        num_slots=18,
+        layer_updates_per_iter=1,
+        initial_global_assignments={2: placement, 3: placement, 6: placement},
+    )
+    assert _route(
+        QuantAlgo.MIXED_PRECISION, 2, 1, spec=spec, moe_load_balancer=with_mtp
+    ).__name__.endswith("ForCausalLM")
     for strategy in ("UB", "LOWPRECISION"):
         with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)
@@ -306,10 +363,11 @@ def test_rejects_online_expert_placement():
     # Multimodal checkpoints keep the VLM class even when disable_mm_encoder=True.
     vlm_cls = _route(
         QuantAlgo.MIXED_PRECISION,
-        4,
         2,
+        1,
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
+        moe_load_balancer=online,
     )
     assert vlm_cls.__name__.endswith("ForConditionalGeneration")
 
@@ -319,6 +377,10 @@ def test_rejects_online_expert_placement():
     [
         ({"attn_dp": True}, "attention DP over more than two ranks"),
         ({"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, "LoRA"),
+        (
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "online expert placement",
+        ),
         (
             {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
             "replicated expert placement slots",
@@ -377,3 +439,16 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+
+def test_online_expert_placement_requires_checkpoint_host_copies():
+    from tensorrt_llm.llmapi.llm_args import LoadFormat
+
+    online = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
+    static = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)
+    for fmt in (LoadFormat.DUMMY, LoadFormat.VISION_ONLY, LoadFormat.GMS):
+        with pytest.raises(NoTarget, match=f"load_format={fmt.name}"):
+            _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=online, load_format=fmt)
+        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=static, load_format=fmt)
+    with pytest.raises(NoTarget, match="checkpoint_format=MX"):
+        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=online, checkpoint_format="MX")

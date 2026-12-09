@@ -301,11 +301,13 @@ class WeightLayout:
         cfg, mapping = model_config.pretrained_config, model_config.mapping
         tp = 1 if mapping.enable_attention_dp else mapping.tp_size
         spec = model_config.spec_config
+        mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
         slots = placement_slots(
             model_config,
             cfg.block_types,
             ("shortcut_moe_attn", "shortcut_moe_gdp"),
             cfg.n_routed_experts,
+            mtp_enabled=mtp_enabled,
         )
         return cls(
             slices=dict(
@@ -332,7 +334,7 @@ class WeightLayout:
             expert_inter=cfg.moe_intermediate_size // mapping.moe_tp_size,
             num_experts=cfg.n_routed_experts,
             latent=cfg.moe_latent_size,
-            mtp_enabled=spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model(),
+            mtp_enabled=mtp_enabled,
             expert_slot_ids={prefix: value.slot_experts for prefix, value in slots.items()},
         )
 

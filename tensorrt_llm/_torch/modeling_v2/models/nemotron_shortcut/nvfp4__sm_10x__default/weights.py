@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+from ..expert_placement import reject_online_reload
 from ..manifest import (
     WeightLayout,
     block_columns,
@@ -52,9 +53,8 @@ class Projection:
             weights[self.name] = P(*self.shape)
             return
         *bank, rows, cols = self.shape
-        scalars = bank or [1]
-        weights[self.name + "_input_scale"] = P(*scalars, dtype=torch.float32)
         if self.algorithm == "FP8":
+            weights[self.name + "_input_scale"] = P(1, dtype=torch.float32)
             weights[self.name] = P(rows, cols, dtype=torch.float8_e4m3fn)
             weights[self.name + "_weight_scale"] = P(1, dtype=torch.float32)
             return
@@ -63,7 +63,13 @@ class Projection:
         padded = (rows + 127) // 128 * 128
         weights[self.name] = P(*bank, padded, cols // 2, dtype=torch.uint8)
         weights[self.name + "_weight_scale"] = P(*bank, padded * (cols // 16), dtype=torch.uint8)
-        weights[self.name + "_weight_scale_2"] = P(*scalars, dtype=torch.float32)
+        if self.is_bank:
+            # Store derived per-slot calibration so online migration moves them with each expert.
+            weights[self.name + "_inv_input_scale"] = P(*bank, dtype=torch.float32)
+            weights[self.name + "_alpha"] = P(*bank, dtype=torch.float32)
+        else:
+            weights[self.name + "_input_scale"] = P(1, dtype=torch.float32)
+            weights[self.name + "_weight_scale_2"] = P(1, dtype=torch.float32)
 
     def check_shape(self) -> None:
         """Validate packing dimensions before any parameter allocation."""
@@ -75,10 +81,18 @@ class Projection:
     def view(self, w: Mapping[str, torch.nn.Parameter]) -> Any:
         if self.algorithm == "BF16":
             return w[self.name]
-        scale = w[self.name + "_input_scale"]
         block = w[self.name + "_weight_scale"]
         if self.algorithm == "FP8":
-            return Fp8Projection(w[self.name], scale, block)
+            return Fp8Projection(w[self.name], w[self.name + "_input_scale"], block)
+        if self.is_bank:
+            return Nvfp4Projection(
+                w[self.name],
+                block,
+                w[self.name + "_inv_input_scale"],
+                w[self.name + "_alpha"],
+                self.shape[-2],
+            )
+        scale = w[self.name + "_input_scale"]
         return Nvfp4Projection(
             w[self.name],
             block,
@@ -186,6 +200,47 @@ def _copy_scalar(weights: Mapping[str, Any], key: str, target: torch.Tensor) -> 
     copy_checked(target.reshape(()), weights[key][()], key)
 
 
+def _read_scalar(weights: Mapping[str, Any], key: str, device: torch.device) -> torch.Tensor:
+    out = torch.empty((), dtype=torch.float32, device=device)
+    _copy_scalar(weights, key, out)
+    return out
+
+
+def _prepare_nvfp4_bank_weight(
+    part: Projection,
+    expert: int,
+    weights: Mapping[str, Any],
+    padded_rows: int,
+    device: torch.device,
+) -> torch.Tensor:
+    rows, cols = part.shape[-2:]
+    ((window, _),) = part.windows
+    win = window[1:] or (slice(None),)
+    key = part.module(expert) + ".weight"
+    out = torch.zeros((padded_rows, cols // 2), dtype=torch.uint8, device=device)
+    copy_checked(out[:rows], weights[key][block_columns(win, 2)], key)
+    return out
+
+
+def _prepare_nvfp4_bank_scale(
+    part: Projection,
+    expert: int,
+    weights: Mapping[str, Any],
+    padded_rows: int,
+    device: torch.device,
+) -> torch.Tensor:
+    rows, cols = part.shape[-2:]
+    ((window, _),) = part.windows
+    win = window[1:] or (slice(None),)
+    key = part.module(expert) + ".weight_scale"
+    linear = torch.zeros((padded_rows, cols // 16), dtype=torch.uint8, device=device)
+    copy_checked(linear[:rows].view(torch.float8_e4m3fn), weights[key][block_columns(win, 16)], key)
+    # MV2-EXCEPTION(op): keep load-only scale packing beside its sharding windows;
+    # test_separate_attention_scales_and_padded_segmented_projection certifies
+    # the calibrated projection against an independent dequantized oracle.
+    return torch.ops.trtllm.block_scale_interleave(linear).reshape(-1).view(torch.uint8)
+
+
 def _load_projection(
     part: Projection, w: Mapping[str, torch.nn.Parameter], weights: Mapping[str, Any]
 ) -> None:
@@ -204,15 +259,27 @@ def _load_projection(
             key = module + ".weight"
             load_unquantized(weight, [(key, src, dst, None) for src, dst in windows], weights)
             continue
+        nvfp4 = part.algorithm == "NVFP4"
+        rows, cols = part.shape[-2:]
+        if part.is_bank and nvfp4:
+            padded_rows = weight.shape[0]
+            weight[rows:].zero_()
+            win = windows[0][0] or (slice(None),)
+            key = module + ".weight"
+            copy_checked(weight[:rows], weights[key][block_columns(win, 2)], key)
+            w[name + "_weight_scale"][i].copy_(
+                _prepare_nvfp4_bank_scale(part, expert, weights, padded_rows, weight.device)
+            )
+            inp = _read_scalar(weights, module + ".input_scale", weight.device)
+            ws2 = _read_scalar(weights, module + ".weight_scale_2", weight.device)
+            w[name + "_inv_input_scale"][i].copy_(inp.reciprocal())
+            w[name + "_alpha"][i].copy_(inp * ws2)
+            continue
         scale = w[name + "_weight_scale"]
         inp_scale = w[name + "_input_scale"][i]
         _copy_scalar(weights, module + ".input_scale", inp_scale)
-        nvfp4 = part.algorithm == "NVFP4"
-        rows, cols = part.shape[-2:]
         if nvfp4:
             _copy_scalar(weights, module + ".weight_scale_2", w[name + "_weight_scale_2"][i])
-            if part.is_bank:
-                scale = scale[i]
             # Assemble GDP's discontiguous head windows before swizzling.
             linear = torch.empty(
                 (weight.shape[0], cols // 16), device=weight.device, dtype=torch.uint8
@@ -236,6 +303,48 @@ def _load_projection(
             # the calibrated projection against an independent dequantized oracle.
             swizzled = torch.ops.trtllm.block_scale_interleave(linear)
             scale.copy_(swizzled.reshape(-1).view(torch.uint8))
+
+
+def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
+    """Share this rank's host copies of routed experts in slot layout for online EPLB."""
+    for prefix, eplb in core.expert_placements.items():
+        if not eplb.online:
+            continue
+        slot_weights = core.slot_weights(prefix)
+        parts = {plane: core.projections[f"{prefix}experts_{plane}"][0] for plane in ("up", "down")}
+
+        def expert_weight(
+            name: str,
+            expert: int,
+            parts: dict[str, Projection] = parts,
+            slot_weights: dict[str, torch.nn.Parameter] = slot_weights,
+        ) -> torch.Tensor:
+            if name in ("up", "down"):
+                part = parts[name]
+                if part.algorithm == "BF16":
+                    ((window, _),) = part.windows
+                    return weights[part.module(expert) + ".weight"][window[1:] or (slice(None),)]
+                return _prepare_nvfp4_bank_weight(
+                    part, expert, weights, slot_weights[name].shape[-2], torch.device("cpu")
+                )
+            plane, suffix = name.split("_", 1)
+            part = parts[plane]
+            device = slot_weights[name].device
+            if suffix == "weight_scale":
+                return _prepare_nvfp4_bank_scale(
+                    part, expert, weights, slot_weights[plane].shape[-2], device
+                )
+            module = part.module(expert)
+            inp = _read_scalar(weights, module + ".input_scale", device)
+            if suffix == "inv_input_scale":
+                return inp.reciprocal()
+            if suffix == "alpha":
+                ws2 = _read_scalar(weights, module + ".weight_scale_2", device)
+                return inp * ws2
+            raise ValueError(f"Unexpected expert slot plane: {name}")
+
+        eplb.share_experts(slot_weights, expert_weight)
+        core.eplb_host_copies.add(prefix)
 
 
 def _kv_scale_keys(
@@ -307,6 +416,7 @@ def check_expert_bank_formats(projections: Mapping[str, Sequence[Projection]]) -
 @torch.no_grad()
 def load(model: Any, weights: Mapping[str, Any]) -> None:
     core = model.model
+    reject_online_reload(core)
     check_expert_bank_formats(core.projections)
     kv_scale_keys = _check_keys(core, weights)
     for name, entries in core.weight_manifest.items():
@@ -323,6 +433,7 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
                 _load_projection(part, core.w, weights)
             continue
         load_unquantized(core.w[name], entries, weights)
+    _share_experts(core, weights)
 
     head = model.lm_head
     if head.weight.dtype != torch.float8_e4m3fn:

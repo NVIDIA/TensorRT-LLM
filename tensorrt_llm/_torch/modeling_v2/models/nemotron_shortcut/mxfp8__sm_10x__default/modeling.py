@@ -38,6 +38,15 @@ class Mxfp8Decoder(ShortcutDecoder):
         weights[name] = P(*bank, padded_n, padded_k, dtype=torch.float8_e4m3fn)
         weights[name + "_scale"] = P(*bank, padded_n * (padded_k // 32), dtype=torch.uint8)
 
+    def slot_weights(self, prefix: str) -> dict[str, torch.nn.Parameter]:
+        slots: dict[str, torch.nn.Parameter] = {}
+        for plane in ("up", "down"):
+            name = f"{prefix}experts_{plane}"
+            slots[plane] = self.w[name]
+            if name in self.mxfp8_shapes:
+                slots[f"{plane}_scale"] = self.w[f"{name}_scale"]
+        return slots
+
     def _matrix_view(self, name: str) -> Any:
         if name in self.mxfp8_shapes:
             view = Mxfp8Projection(
