@@ -983,7 +983,8 @@ def _spawn_ranks() -> None:
     mpi_env = {
         k: v
         for k, v in os.environ.items()
-        if k != "TLLM_DISABLE_MPI" and not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_"))
+        if k != "TLLM_DISABLE_MPI"
+        and not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_"))
     }
     mpi_cmd = [
         "mpirun",
