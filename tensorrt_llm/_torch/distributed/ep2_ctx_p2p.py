@@ -248,20 +248,19 @@ def get_ep2_ctx_channel(
     return channel
 
 
-def ep2_engram_direct_lookup_launch(
+def prepare_ep2_engram_direct_channel(
     table,
-    hash_indices: torch.Tensor,
     group_num_tokens: tuple[int, ...],
     mapping: Optional[Mapping],
-    max_ctas: Optional[int],
     *,
     min_tokens: int = _DEFAULT_DIRECT_MIN_TOKENS,
     max_tokens: int = _DEFAULT_DIRECT_MAX_TOKENS,
-) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int, int]]:
-    """Launch fused Engram packed lookup + direct EP=2 NVLink-5 peer write on the current stream.
+) -> Optional[Ep2CtxP2pChannel]:
+    """Validate eligibility and return/lazily allocate the direct-lookup channel on the caller stream.
 
-    Returns ``(channel, slot, my_tokens, row_bytes, expected_epoch)`` on success, or ``None`` to
-    fall back cleanly to the standard packed lookup + NCCL ``alltoallv_tokens`` path.
+    Must be invoked on the main caller stream before switching to the Engram side stream so that
+    lazy ``PeerBuffers.create`` (``cudaMalloc`` + ``cudaMemset`` + MPI ``tp_allgather``) never runs
+    inside a side-stream context.
     """
     if (
         mapping is None
@@ -280,14 +279,44 @@ def ep2_engram_direct_lookup_launch(
     local_heads = int(table.num_local_heads)
     row_bytes = packed_row_bytes(local_heads, int(table.embedding_dim), int(table.block_size))
     slot_bytes = 2 * max_tokens * row_bytes
-    channel = get_ep2_ctx_channel(mapping, "engram_direct_packed", slot_bytes)
+    return get_ep2_ctx_channel(mapping, "engram_direct_packed", slot_bytes)
+
+
+def ep2_engram_direct_lookup_launch(
+    table,
+    hash_indices: torch.Tensor,
+    group_num_tokens: tuple[int, ...],
+    mapping: Optional[Mapping],
+    max_ctas: Optional[int],
+    *,
+    min_tokens: int = _DEFAULT_DIRECT_MIN_TOKENS,
+    max_tokens: int = _DEFAULT_DIRECT_MAX_TOKENS,
+    channel: Optional[Ep2CtxP2pChannel] = None,
+) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int, int]]:
+    """Launch fused Engram packed lookup + direct EP=2 NVLink-5 peer write on the current stream.
+
+    Returns ``(channel, slot, my_tokens, row_bytes, expected_epoch)`` on success, or ``None`` to
+    fall back cleanly to the standard packed lookup + NCCL ``alltoallv_tokens`` path.
+    """
     if channel is None:
+        channel = prepare_ep2_engram_direct_channel(
+            table,
+            group_num_tokens,
+            mapping,
+            min_tokens=min_tokens,
+            max_tokens=max_tokens,
+        )
+    if channel is None or mapping is None:
         return None
     if channel.poisoned:
         raise RuntimeError(
             f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
             "prior indeterminate CUDA wait/release failure."
         )
+    r0, r1 = int(group_num_tokens[0]), int(group_num_tokens[1])
+    total_tokens = r0 + r1
+    local_heads = int(table.num_local_heads)
+    row_bytes = packed_row_bytes(local_heads, int(table.embedding_dim), int(table.block_size))
 
     weight, scale = table.storage()
     rank = int(mapping.tp_rank)
@@ -545,6 +574,7 @@ __all__ = [
     "ep2_engram_direct_wait",
     "get_ep2_ctx_channel",
     "is_ep2_p2p_enabled",
+    "prepare_ep2_engram_direct_channel",
     "probe_ep2_p2p_capability",
     "reset_ep2_p2p_state",
 ]

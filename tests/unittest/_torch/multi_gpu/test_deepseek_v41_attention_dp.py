@@ -1827,32 +1827,65 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         quota_calls = MPI.COMM_WORLD.allgather(mock_get_quota.call_count)
         assert quota_calls == [0, 0], f"cached path unexpectedly called get_quota: {quota_calls}"
 
-        # Case E: terminal zero-quota transition (1st call stays None, 2nd latches False,
-        # 3rd with >16 GiB stays False without re-reading get_quota).
+        # Case E: terminal zero-quota transition on the same kv_cache_manager.impl (1st call stays
+        # None, 2nd latches False, 3rd on the same impl does not call get_quota again).
         stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_checked_kv_impl = None
         stub_model._engram_ep2_p2p_zero_quota_probes = 0
-        prev_len = len(recorded_allow)
-        stub_model._precompute_engram(
-            1, dummy_h, torch.bfloat16, _meta_with_quota(0 if rank == 0 else (20 << 30))
+        mock_zero_quota = Mock(return_value=(0 if rank == 0 else (20 << 30)))
+        zero_impl = SimpleNamespace(get_quota=mock_zero_quota)
+        zero_meta = SimpleNamespace(
+            all_rank_num_tokens=[4, 4],
+            kv_cache_manager=SimpleNamespace(impl=zero_impl),
         )
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, zero_meta)
         _assert_quota_case("terminal_zero_1st", None, False, prev_len)
         prev_len = len(recorded_allow)
-        stub_model._precompute_engram(
-            1, dummy_h, torch.bfloat16, _meta_with_quota(0 if rank == 0 else (20 << 30))
-        )
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, zero_meta)
         _assert_quota_case("terminal_zero_2nd_latches_false", False, False, prev_len)
         prev_len = len(recorded_allow)
-        mock_post_zero_quota = Mock(return_value=(20 << 30))
-        post_zero_meta = SimpleNamespace(
-            all_rank_num_tokens=[4, 4],
-            kv_cache_manager=SimpleNamespace(impl=SimpleNamespace(get_quota=mock_post_zero_quota)),
-        )
-        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, post_zero_meta)
-        _assert_quota_case("terminal_zero_3rd_cached_false", False, False, prev_len)
-        post_zero_calls = MPI.COMM_WORLD.allgather(mock_post_zero_quota.call_count)
+        mock_zero_quota.reset_mock()
+        mock_zero_quota.return_value = 20 << 30
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, zero_meta)
+        _assert_quota_case("terminal_zero_3rd_same_impl_cached_false", False, False, prev_len)
+        post_zero_calls = MPI.COMM_WORLD.allgather(mock_zero_quota.call_count)
         assert post_zero_calls == [0, 0], (
-            f"latched-False path unexpectedly called get_quota: {post_zero_calls}"
+            f"latched-False path unexpectedly called get_quota on same impl: {post_zero_calls}"
         )
+
+        # Case F: PyExecutor memory-profiling (~4 GiB impl) -> final serving (>16 GiB new impl)
+        # transition re-evaluates once when kv_cache_manager.impl changes and then caches True.
+        stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_checked_kv_impl = None
+        stub_model._engram_ep2_p2p_zero_quota_probes = 0
+        prof_quota = Mock(return_value=(4 << 30))
+        prof_meta = SimpleNamespace(
+            all_rank_num_tokens=[4, 4],
+            kv_cache_manager=SimpleNamespace(impl=SimpleNamespace(get_quota=prof_quota)),
+        )
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, prof_meta)
+        _assert_quota_case("profiling_4g_latches_false", False, False, prev_len)
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, prof_meta)
+        _assert_quota_case("profiling_4g_cached_no_reprobe", False, False, prev_len)
+        prof_calls = MPI.COMM_WORLD.allgather(prof_quota.call_count)
+        assert prof_calls == [1, 1], f"expected 1 probe on profiling impl, got {prof_calls}"
+
+        serve_quota = Mock(return_value=(150 << 30))
+        serve_meta = SimpleNamespace(
+            all_rank_num_tokens=[4, 4],
+            kv_cache_manager=SimpleNamespace(impl=SimpleNamespace(get_quota=serve_quota)),
+        )
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, serve_meta)
+        _assert_quota_case("serving_150g_transitions_true", True, True, prev_len)
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, serve_meta)
+        _assert_quota_case("serving_150g_cached_true", True, True, prev_len)
+        serve_calls = MPI.COMM_WORLD.allgather(serve_quota.call_count)
+        assert serve_calls == [1, 1], f"expected 1 probe on serving impl, got {serve_calls}"
 
         # 5. EP=2 NVLink-5 P2P AllGather vs NCCL allgather: 100% bitwise exact across shapes.
         ag_cases = [
@@ -2529,6 +2562,189 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             ab_err = f"rank {rank}: post-abort direct P2P WKV mismatch"
         ab_errs = [e for e in MPI.COMM_WORLD.allgather(ab_err) if e is not None]
         assert not ab_errs, ab_errs
+
+        # 6f. Asymmetric DEP2 c=1/c=4 dummy & empty-rank stress ([4096,0], [0,4096], [4096,1],
+        #     [1,4096], [8192,1], [1,8192] x2 rounds = 12 steps) covering both P2P hash gather
+        #     and direct lookup + WKV projection with zero deadlocks and 100% bitwise parity.
+        asym_shapes = [
+            [4096, 0],
+            [0, 4096],
+            [4096, 1],
+            [1, 4096],
+            [8192, 1],
+            [1, 8192],
+        ] * 2
+        for asym_idx, asym_counts in enumerate(asym_shapes):
+            my_asym_t = asym_counts[rank]
+            g_as = torch.Generator().manual_seed(6200 + asym_idx * 17 + rank)
+            local_as_h = (
+                torch.cat(
+                    [
+                        torch.randint(0, n, (my_asym_t, 1), dtype=torch.int64, generator=g_as)
+                        for n in buckets
+                    ],
+                    dim=1,
+                ).to(device)
+                if my_asym_t > 0
+                else torch.empty((0, num_heads), dtype=torch.int64, device=device)
+            )
+            st_ref = staged_engram.precompute_lookup(
+                local_as_h, asym_counts, max_ctas=32, allow_p2p=False
+            )
+            kv_ref = staged_engram.project_lookup(st_ref).kv
+            staged_engram.sync_event.synchronize()
+            st_p2p = staged_engram.precompute_lookup(
+                local_as_h, asym_counts, max_ctas=32, allow_p2p=True
+            )
+            kv_p2p = staged_engram.project_lookup(st_p2p).kv
+            staged_engram.sync_event.synchronize()
+            as_err: str | None = None
+            if st_p2p.direct_p2p_info is None:
+                as_err = f"rank {rank}: asymmetric shape {asym_counts} did not engage direct P2P"
+            elif not torch.equal(kv_p2p, kv_ref):
+                as_err = f"rank {rank}: asymmetric shape {asym_counts} WKV mismatch"
+            as_errs = [e for e in MPI.COMM_WORLD.allgather(as_err) if e is not None]
+            assert not as_errs, as_errs
+
+        # 6g. EncoderPassGraph asymmetric empty-rank deadlock regression (live.rows=2049 on rank 0,
+        #     live.rows=0 on rank 1): exercises REAL DeepseekV41Model._run_encoder_pass() project()
+        #     closures (layers 0 & 6) and REAL DeepseekV41DecoderLayer._engram_live_rows() (layer 1)
+        #     so rank 1 participates in every collective even when live.rows == 0.
+        from tensorrt_llm._torch.models.deepseekv41_decoder_graph import PassRows
+        from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41DecoderLayer
+
+        epg_counts = [2049, 0]
+        g_epg0 = torch.Generator().manual_seed(7301)
+        g_epg14 = torch.Generator().manual_seed(7314)
+        epg_h1 = (
+            torch.cat(
+                [
+                    torch.randint(0, n, (2049, 1), dtype=torch.int64, generator=g_epg0)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            if rank == 0
+            else torch.empty((0, num_heads), dtype=torch.int64, device=device)
+        )
+        epg_h14 = (
+            torch.cat(
+                [
+                    torch.randint(0, n, (2049, 1), dtype=torch.int64, generator=g_epg14)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            if rank == 0
+            else torch.empty((0, num_heads), dtype=torch.int64, device=device)
+        )
+        ref_epg1 = staged_engram.project_lookup(
+            staged_engram.precompute_lookup(epg_h1, epg_counts, max_ctas=32, allow_p2p=False)
+        ).kv
+        staged_engram.sync_event.synchronize()
+        ref_epg14 = staged_engram.project_lookup(
+            staged_engram.precompute_lookup(epg_h14, epg_counts, max_ctas=32, allow_p2p=False)
+        ).kv
+        staged_engram.sync_event.synchronize()
+
+        epg_model = DeepseekV41Model.__new__(DeepseekV41Model)
+        epg_model.model_config = SimpleNamespace(mapping=mapping)
+        epg_model.hc_mult = 4
+        epg_model.decoder_replay_split = 7
+        epg_model._engram_ep2_p2p_ready = True
+        epg_model._engram_ep2_p2p_active = True
+        epg_model._engram_ep2_p2p_checked_kv_impl = None
+        epg_model._engram_ep2_p2p_zero_quota_probes = 0
+        epg_model._engram_context_overlap = True
+        epg_model._engram_overlap_decision = True
+        epg_model._engram_lookup_ctas = {1: 32, 14: 32}
+        epg_model._engram_projection_layers = {0: 1, 6: 14}
+        epg_model._pending_direct_p2p_lookups = []
+        epg_model._use_engram_context_overlap = lambda _meta: True
+        epg_model._init_hc_state = lambda x: x
+        epg_model._resolve_hc_state = lambda x: x
+
+        epg_layer1 = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
+        torch.nn.Module.__init__(epg_layer1)
+        epg_layer1.layer_idx = 1
+        epg_layer1.engram = staged_engram
+        epg_kv_seen: dict[int, torch.Tensor | None] = {}
+
+        def _make_stub_layer(layer_i: int):
+            def _call(
+                *,
+                hc_state,
+                live_rows=None,
+                after_live_rows=None,
+                **_kw,
+            ):
+                if after_live_rows is not None:
+                    after_live_rows()
+                if layer_i == 1 and live_rows is not None:
+                    # Invoke the REAL DeepseekV41DecoderLayer._engram_live_rows eager break
+                    # (with engram.__call__ stubbed to record the resolved WKV without running gate).
+                    with patch.object(
+                        staged_engram,
+                        "forward",
+                        side_effect=lambda tgt, emb, **_fk: (
+                            epg_kv_seen.__setitem__(1, staged_engram.resolve_kv(tgt.shape[0], emb))
+                            or tgt
+                        ),
+                    ):
+                        epg_layer1._engram_live_rows(hc_state, live_rows, None)
+                return hc_state
+
+            stub = SimpleNamespace(engram=(staged_engram if layer_i in (1, 14) else None))
+            return type(
+                "_EpgStubLayer",
+                (),
+                {"engram": stub.engram, "__call__": staticmethod(_call)},
+            )()
+
+        epg_layers = [_make_stub_layer(i) for i in range(15)]
+        epg_model.layers = epg_layers  # type: ignore[assignment]
+        epg_meta = SimpleNamespace(all_rank_num_tokens=list(epg_counts))
+        epg_cache: dict[int, object] = {
+            1: epg_model._precompute_engram(1, epg_h1, torch.bfloat16, epg_meta)
+        }
+        epg_events = {1: staged_engram.sync_event}
+
+        def _epg_launch(start_layer: int) -> None:
+            if start_layer == 1:
+                epg_cache[14] = epg_model._precompute_engram(14, epg_h14, torch.bfloat16, epg_meta)
+                epg_events[14] = staged_engram.sync_event
+
+        epg_live = PassRows(
+            rows=2049 if rank == 0 else 0,
+            attn_metadata=epg_meta,
+            all_rank_num_tokens=list(epg_counts),
+            engram=epg_cache,
+            engram_events=epg_events,
+            launch_engram=_epg_launch,
+        )
+        epg_dummy_in = torch.zeros((2049, 16), dtype=torch.bfloat16, device=device)
+        epg_dummy_pos = torch.zeros((2049,), dtype=torch.int32, device=device)
+        epg_model._run_encoder_pass(epg_dummy_in, epg_dummy_pos, epg_dummy_pos, epg_meta, epg_live)
+        assert epg_live.engram_events is not None
+        ev14 = epg_live.engram_events.get(14)
+        if ev14 is not None:
+            ev14.wait(torch.cuda.current_stream())
+        epg_kv1 = epg_kv_seen.get(1)
+        epg_kv14 = staged_engram.resolve_kv(epg_live.rows, epg_cache[14])
+        epg_model._pending_direct_p2p_lookups = None
+        torch.cuda.synchronize()
+
+        epg_err: str | None = None
+        if rank == 0:
+            if epg_kv1 is None or not torch.equal(epg_kv1, ref_epg1):
+                epg_err = "rank 0: EncoderPassGraph asymmetric L1 WKV mismatch"
+            elif epg_kv14 is None or not torch.equal(epg_kv14, ref_epg14):
+                epg_err = "rank 0: EncoderPassGraph asymmetric L14 WKV mismatch"
+        else:
+            if epg_kv1 is not None or epg_kv14 is not None:
+                epg_err = "rank 1: EncoderPassGraph empty rank expected None WKV"
+        epg_errs = [e for e in MPI.COMM_WORLD.allgather(epg_err) if e is not None]
+        assert not epg_errs, epg_errs
 
         # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
         exchange = adp_exchange.EngramAdpExchange.create(

@@ -949,21 +949,31 @@ class DeepseekV41Engram(Engram):
             and self.exchange_size == 2
             and not torch.cuda.is_current_stream_capturing()
         ):
-            from ..distributed.ep2_ctx_p2p import ep2_engram_direct_lookup_launch
+            from ..distributed.ep2_ctx_p2p import (
+                ep2_engram_direct_lookup_launch,
+                prepare_ep2_engram_direct_channel,
+            )
 
-            stream.wait_stream(caller_stream)
-            hash_indices.record_stream(stream)
-            with torch.cuda.stream(stream):
-                direct_info = ep2_engram_direct_lookup_launch(
-                    self.multi_head_embedding,
-                    hash_indices,
-                    group_num_tokens,
-                    self.mapping,
-                    max_ctas,
-                )
-                if direct_info is not None:
-                    lookup_event.record()
-                    return _StagedEngramLookup(None, group_num_tokens, direct_p2p_info=direct_info)
+            channel = prepare_ep2_engram_direct_channel(
+                self.multi_head_embedding, group_num_tokens, self.mapping
+            )
+            if channel is not None:
+                stream.wait_stream(caller_stream)
+                hash_indices.record_stream(stream)
+                with torch.cuda.stream(stream):
+                    direct_info = ep2_engram_direct_lookup_launch(
+                        self.multi_head_embedding,
+                        hash_indices,
+                        group_num_tokens,
+                        self.mapping,
+                        max_ctas,
+                        channel=channel,
+                    )
+                    if direct_info is not None:
+                        lookup_event.record()
+                        return _StagedEngramLookup(
+                            None, group_num_tokens, direct_p2p_info=direct_info
+                        )
         # Outputs come from the caller's pool, which reuses them; the Engram stream only writes.
         rows = self.multi_head_embedding.empty_packed(hash_indices.shape[0], hash_indices.device)
         stream.wait_stream(caller_stream)
@@ -1297,17 +1307,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             rows = live.rows
             if rows > states.shape[0]:
                 raise ValueError("Engram rows exceed the padded pass input")
-            if not rows:
+            if live.engram is None and live.launch_engram is None:
                 return
             with live.live_counts():
                 if live.launch_engram is not None:
-                    # Lookups that start at this layer, as the layer loop launches them.
+                    # Collective lookup launch must run on every rank, including rows == 0.
                     live.launch_engram(layer_idx)
                 if live.engram is None or layer_idx not in live.engram:
                     return
                 event = live.engram_events.get(layer_idx)
                 if event is not None:
                     event.wait(torch.cuda.current_stream())
+                if not rows:
+                    # Still join any collective inside resolve_kv (e.g. alltoallv_tokens).
+                    if self.engram is not None:
+                        self.engram.resolve_kv(0, live.engram[layer_idx])
+                    return
                 target = states[:rows]
                 result = self.engram(
                     target,
@@ -1542,9 +1557,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     if rows > rp.shape[0]:
                         raise ValueError("Engram rows exceed the padded pass input")
                     kv = None
-                    if rows > 0:
+                    if live.engram is not None or live.launch_engram is not None:
                         with live.live_counts():
                             if live.launch_engram is not None:
+                                # Collective lookup launch must run on every rank, even if rows == 0.
                                 live.launch_engram(layer_idx)
                             if live.engram is not None and layer_idx in live.engram:
                                 event = live.engram_events.get(layer_idx)
@@ -1930,6 +1946,7 @@ class DeepseekV41Model(DeepseekV4Model):
     _engram_context_overlap = False
     _engram_ep2_p2p_ready = False
     _engram_ep2_p2p_active: bool | None = None
+    _engram_ep2_p2p_checked_kv_impl: object = None
     _engram_ep2_p2p_zero_quota_probes = 0
     _pending_direct_p2p_lookups: list[tuple[DeepseekV41Engram, _StagedEngramLookup]] | None = None
     _engram_projection_layers: dict[int, int] = {}
@@ -2362,9 +2379,17 @@ class DeepseekV41Model(DeepseekV4Model):
         if self._use_engram_context_overlap(attn_metadata):
             allow_p2p = False
             if self._engram_ep2_p2p_ready and not torch.cuda.is_current_stream_capturing():
-                if self._engram_ep2_p2p_active is None:
-                    kvm = getattr(attn_metadata, "kv_cache_manager", None)
-                    impl = getattr(kvm, "impl", None) if kvm is not None else None
+                kvm = getattr(attn_metadata, "kv_cache_manager", None)
+                impl = getattr(kvm, "impl", None) if kvm is not None else None
+                # Decide once per kv_cache_manager.impl so the temporary ~4 GiB memory-profiling
+                # KV cache manager does not permanently disable P2P once PyExecutor swaps in the
+                # final serving KV cache manager (>16 GiB), while keeping 0 steady-state overhead.
+                should_probe = self._engram_ep2_p2p_active is None or (
+                    self._engram_ep2_p2p_active is False
+                    and impl is not None
+                    and impl is not self._engram_ep2_p2p_checked_kv_impl
+                )
+                if should_probe:
                     get_quota = getattr(impl, "get_quota", None) if impl is not None else None
                     has_getter = callable(get_quota)
                     local_quota = int(get_quota(0)) if callable(get_quota) else -1
@@ -2377,6 +2402,7 @@ class DeepseekV41Model(DeepseekV4Model):
                     )
                     if not all(has_g for has_g, _ in rank_quotas):
                         self._engram_ep2_p2p_active = False
+                        self._engram_ep2_p2p_checked_kv_impl = impl
                         logger.info(
                             "DeepSeek-V4.1 EP=2 Engram context transport: NCCL "
                             "(kv_cache_manager.impl.get_quota unavailable on at least one rank)."
@@ -2386,6 +2412,7 @@ class DeepseekV41Model(DeepseekV4Model):
                             quota > _ENGRAM_EP2_P2P_MIN_KV_QUOTA_BYTES for _, quota in rank_quotas
                         )
                         self._engram_ep2_p2p_active = active
+                        self._engram_ep2_p2p_checked_kv_impl = impl
                         quotas_gib = [round(q / (1 << 30), 2) for _, q in rank_quotas]
                         logger.info(
                             f"DeepSeek-V4.1 EP=2 Engram context transport: "
@@ -2400,6 +2427,7 @@ class DeepseekV41Model(DeepseekV4Model):
                             >= _ENGRAM_EP2_P2P_MAX_ZERO_QUOTA_PROBES
                         ):
                             self._engram_ep2_p2p_active = False
+                            self._engram_ep2_p2p_checked_kv_impl = impl
                             logger.info(
                                 "DeepSeek-V4.1 EP=2 Engram context transport: NCCL "
                                 "(KV cache quota remained 0 across consecutive probes)."
@@ -2929,7 +2957,9 @@ class DeepseekV41Model(DeepseekV4Model):
             if idx in self._engram_projection_layers:
 
                 def project(after=idx):
-                    if live.rows and live.engram is not None:
+                    # Collective projection callback must run on every rank (including rows == 0)
+                    # whenever a live forward replay is active; live.engram is None during capture.
+                    if live.engram is not None:
                         with live.live_counts():
                             work = self._engram_after_attention_callback(
                                 after, live.engram, live.attn_metadata
