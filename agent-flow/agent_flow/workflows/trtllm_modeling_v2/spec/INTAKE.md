@@ -312,7 +312,7 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
 - `environment.gpus_per_node` (or a session's) is what tells a member or a deployment wider
   than one node from one that fits: without it everything is launched on one node. What spans
   nodes needs a gates session of that many nodes (`nodes: N`) started with its lead,
-  `environment.step_args`, and a `TMPDIR` that is a directory of each node: README, "anything
+  `environment.step_args`, and a `TMPDIR` that allows running files: README, "anything
   wider than one node". Preflight refuses a spec whose gates sessions hold too few nodes.
 
 ## 7. Agents for the graph workflow

@@ -45,6 +45,10 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    with another output budget or score filter needs a test of the tree
    ([intake, section 5](spec/INTAKE.md#5-tests-accuracy-and-boot)). A *unit* is core or a
    feature, a *member* is a deployment such as `tp1`, and a *variant* changes settings for a unit.
+   List every member you will deliver in this one task, for example `tp1` and `tep8`. The
+   generated e2e test (step 2) holds the cases of one task, so a second task for the same
+   target replaces them. A member wider than a node needs compute sessions, and then every member
+   runs through them (step 3).
 2. **Implement and commit.** Start with `architectures` in `config.json`, the weight index and
    a matching [family router and ModelCore](../../../../tensorrt_llm/_torch/modeling_v2/README.md#adding-a-family-or-a-modelcore).
    For example, [GPT-OSS routing](../../../../tensorrt_llm/_torch/modeling_v2/models/gpt_oss/routing.py)
@@ -160,9 +164,11 @@ a container runtime, a shell). The run needs:
   or directory`) and an account. A step's shell is a fresh one, so `session render` also
   writes `session_env.sh`, the entry's exports and setup lines, which every step reads first:
   render again after changing either. A step's `PYTHONPATH` is its job's, so a directory the
-  ranks import from goes into `environment.env`. Every step keeps its Triton cache under its node's
-  `TMPDIR` when the run declares one, so that is a directory of each node. This is Slurm with
-  a named container; the flow starts a world across nodes no other way.
+  ranks import from goes into `environment.env`. When the run declares a `TMPDIR`, every step
+  keeps its Triton cache in a directory of its own node below it (`$TMPDIR/triton-cache/<node>`),
+  so `TMPDIR` may be on shared storage. It must allow running files, since Triton loads the
+  kernels it compiles from there; a `noexec` mount such as `/dev/shm` on many hosts does not.
+  This is Slurm with a named container; the flow starts a world across nodes no other way.
 
 **Disaggregation.** `verification.disagg` states a deployment (`deployment: {config, context, generation}`), which the flow serves and scores
 through its proxy, or an existing in-tree `pytest` test. See `task.example.yaml` for both forms.

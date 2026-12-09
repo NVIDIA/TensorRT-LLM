@@ -34,6 +34,17 @@ from .sessions import (
 #: The wrapper that makes a pre-launched MPI world work: rank 0 runs the leader and the task,
 #: every other rank a worker.
 LLMAPI_LAUNCH = "trtllm-llmapi-launch"
+#: Run the rest of a step's words with ``TRITON_CACHE_DIR`` narrowed to the node the rank runs on.
+#: Ranks on several nodes compiling one Triton kernel into one directory on shared storage race
+#: (``OSError: [Errno 521]``) and kill the engine; on one node they share it safely.
+NODE_TRITON_CACHE = (
+    "bash -c "
+    + shlex.quote(
+        'export TRITON_CACHE_DIR="$TRITON_CACHE_DIR/${SLURMD_NODENAME:-$(hostname)}" '
+        '&& exec env "$@"'
+    )
+    + " node-cache"
+)
 
 #: Set at one rank (:attr:`RunEnvironment.launch_env`): the LLM API then runs its worker in its
 #: own process instead of spawning it over MPI.
@@ -167,8 +178,9 @@ class RunEnvironment:
         """``argv`` as ``ranks`` tasks of one world on ``nodes`` of the job's hosts (``steps.py``)."""
         declared = {**replace(self, world_size=ranks).launch_env, **(env or {})}
         if declared.get("TMPDIR"):
-            # Nodes compiling one Triton kernel in one shared directory race and kill the engine.
+            # One directory a node under TMPDIR, wherever TMPDIR is (NODE_TRITON_CACHE).
             declared["TRITON_CACHE_DIR"] = os.path.join(declared["TMPDIR"], "triton-cache")
+            argv = f"{NODE_TRITON_CACHE} {argv}"
         path = [os.path.dirname(self.python)] if os.path.isabs(self.python) else []
         if declared.get("PATH"):
             path.append(declared.pop("PATH"))
