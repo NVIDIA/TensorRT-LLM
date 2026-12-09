@@ -353,11 +353,11 @@ def make_logprob(logprob: float, rank: int | None = None) -> object:
 
 
 def make_completion_output(index: int) -> object:
-    """Instantiate native executor.result.CompletionOutput if available, else ClientCompletionOutput."""
+    """Instantiate native llmapi.engine_client.result.CompletionOutput if available, else ClientCompletionOutput."""
     global _COMPLETION_OUTPUT_CLS
     if _COMPLETION_OUTPUT_CLS is None:
         try:
-            from tensorrt_llm.executor.result import CompletionOutput
+            from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 
             _COMPLETION_OUTPUT_CLS = CompletionOutput
         except (ImportError, ModuleNotFoundError):

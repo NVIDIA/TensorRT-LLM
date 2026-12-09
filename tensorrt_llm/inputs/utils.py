@@ -43,6 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -1374,6 +1376,20 @@ def _openai_chat_messages(
     return messages
 
 
+def _strip_internal_message_keys(
+        conversation: list[ConversationMessage]) -> list[dict[str, Any]]:
+    """Return message copies without internal media or content_parts keys.
+
+    Native renderers may deep-copy messages, and pending media coroutines
+    cannot be deep-copied; ``content`` already holds any inserted placeholders.
+    """
+    return [{
+        key: value
+        for key, value in message.items()
+        if key not in ("media", "content_parts")
+    } for message in conversation]
+
+
 def apply_chat_template(
     *,
     model_type: str,
@@ -1431,13 +1447,7 @@ def apply_chat_template(
             raise ChatRejectedError(str(error)) from error
 
     if dispatch.kind == "deepseek_v41":
-        # The native renderer deep-copies messages; omit pending media coroutines
-        # and retain flattened content with its interleaved image placeholders.
-        messages = [{
-            key: value
-            for key, value in message.items()
-            if key not in ("media", "content_parts")
-        } for message in conversation]
+        messages = _strip_internal_message_keys(conversation)
         native_kwargs = dict(chat_template_kwargs or {})
         native_kwargs.update(tokenize=enable_tokenize,
                              add_generation_prompt=add_generation_prompt)
@@ -1462,10 +1472,13 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
         return tokenizer.apply_chat_template(
-            conversation,
+            _strip_internal_message_keys(conversation),
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,
