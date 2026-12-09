@@ -43,18 +43,18 @@ An L0 entry fails C1 when, after resolving its selector and applying the filters
 
 ## Criterion 2: Claim Mismatch, Escape Path, Silent Fallback, or 100% Duplicate (C2)
 
-An entry fails C2 when runnable subtests fail to verify what they claim, hit an undocumented escape/fallback path, or are a 100% duplicate. A 100% duplicate is a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr.
+An entry fails C2 when runnable subtests fail to verify what they claim, hit an undocumented escape/fallback path, or are a 100% duplicate. A 100% duplicate is a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr with compatible execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`).
 
 | Pattern | What to look for | Evidence to cite | Typical action |
 |---|---|---|---|
 | Parameter not on function | `name=value` token in list id is absent from function signature/parametrization | Function signature, decorators, and list id | Drop dead entry or fix parametrization |
 | Parameter ignored or overwritten | Accepted param never reaches `LLM(...)`/config object or is overwritten by defaults in body | Config/builder call or overwriting assignment | Wire param through, or unlist with `NOTE` |
-| Flag dropped by selector/validator | Selector or config validator (`select_comm_strategy`, MoE/attention/GEMM dispatch, `llm_args.py`) coerces or resets the claimed flag/backend for tested `(gpu_sm, dtype, tp/ep/cp)` | Branch line in `tensorrt_llm/` or `cpp/` | Remove unreachable case, fail fast via `pytest.fail` on invalid combo, keep valid combinations |
+| Flag dropped by selector/validator | Selector or config validator (`select_comm_strategy`, MoE/attention/GEMM dispatch, `llm_args.py`) coerces or resets the claimed flag/backend for tested `(gpu_sm, dtype, tp/ep/cp)` | Branch line in `tensorrt_llm/` or `cpp/` | Remove unreachable case, only keep valid combinations |
 | Threshold outside test cap | Schedule or trigger sits above a cap in the same test (for example `draft_len_schedule` > `max_batch_size`, or `max_tokens=1` skipping decode/CUDA graph) | Both cap and threshold lines in test | Move thresholds inside cap and assert triggered behavior |
 | Harness decides claim | Fixture/helper picks the mode or worker claimed to be controlled by tested config | Fixture/helper and test config setup | Unlist with `NOTE`, point to covering test |
 | Undocumented escape branch | Early `return` before assertions, `try/except: pass` or fallback check, unannounced mock/stub on real-path test, or synthetic/local fallback oracle (`fail_if_path_is_invalid=False`) | Escape branch line in test/helper | Remove silent escape and raise/assert loudly, or unlist with `NOTE` |
 | Unverified claim or duplicate leaf | Assertions check only output finiteness/accuracy without proving the claimed path ran (path flag, dispatch choice, call count, sharding state, nonzero delta), or fallback duplicates sibling test | Missing assertion and shared leaf branch | Add feature-execution assertion, or remove redundant case and name covering test |
-| Duplicate parent entry | Individual case listed alongside a file or directory entry selecting the same test on the same stage/markexpr | Parent entry, selector, and waivers | Remove redundant narrower entry |
+| Duplicate parent entry | Individual case listed alongside a file or directory entry selecting the same test on the same stage/markexpr whose parent preserves the child's execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`) | Parent entry, selector, scheduling options (`ISOLATION`, `TIMEOUT`), and waivers | Remove redundant narrower entry only when execution compatibility is preserved |
 
 Quick check for any C2 claim: find the line asserting that the claimed feature actually executed. If the feature can be turned off or bypassed without failing any assertion, the case fails C2.
 
@@ -64,4 +64,5 @@ Quick check for any C2 claim: find the line asserting that the claimed feature a
 - **Skips only on unscheduled stages:** A hardware/SM skip guard that does not trigger on any stage listed for that block.
 - **Documented fallback contract tests:** Tests whose name, docstring, and assertions explicitly target and verify that an intended fallback branch occurred.
 - **Distinct coverage with similar names:** Two entries differing in backend, boundary, or lifecycle check that execute distinct leaf paths.
+- **Narrower entries with stricter execution boundaries:** A child entry selected by a parent file or directory entry when the parent does not preserve the child's `ISOLATION`, `TIMEOUT`, or other scheduling/execution options.
 - **Tests on neither an L0 nor a QA list:** Valid unlisted tests are outside this audit. A test that runs only on a QA list is not invalid for being absent from L0.

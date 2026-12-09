@@ -15,7 +15,7 @@ Scan L0 and QA test-list entries for invalid tests and report evidence, ownershi
 An L0 or QA entry is **invalid** when either condition applies.
 
 1. **Entirely Skipped or Dead Entry (Condition 1):** All the subtests referred by the entry cannot execute on the platform the list specifies.
-2. **Claim Mismatch, Escape Path, Silent Fallback, or 100% Duplicate (Condition 2):** Test does not check what its node id, parameters, docstrings, and comments claim, or hitting any undocumented escape branch or silent fallback path. The entry is also invalid when it is a 100% duplicate: a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr.
+2. **Claim Mismatch, Escape Path, Silent Fallback, or 100% Duplicate (Condition 2):** Test does not check what its node id, parameters, docstrings, and comments claim, or hitting any undocumented escape branch or silent fallback path. The entry is also invalid when it is a 100% duplicate: a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr with compatible execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`).
 
 ## When to Use
 
@@ -50,7 +50,7 @@ Do not run the full test suite to discover invalid entries. Inspect code, list c
 ### 1. Enumerate All L0 and QA Entries and Their Schedules
 
 1. Glob every `tests/integration/test_lists/test-db/l0_*.yml` file across the repository. Also glob every `tests/integration/test_lists/qa/**/*.yml` and `*.txt`; include `qa/functional/`, and classify each list by its consumer. Do not treat `infra_dry_run.yml` as an L0 list.
-2. For L0, parse every context block (every top-level key other than `version`) and every entry under `tests:`, recording file path, line number, `condition` (`terms`, `ranges`, `wildcards`, `match_any`, `match_none`), and selector text. Strip scheduling directives (`ISOLATION`, `TIMEOUT (N)`) and YAML comments (`# ...`) when resolving node ids; scheduling options are not test claims.
+2. For L0, parse every context block (every top-level key other than `version`) and every entry under `tests:`, recording file path, line number, `condition` (`terms`, `ranges`, `wildcards`, `match_any`, `match_none`), scheduling directives (`ISOLATION`, `TIMEOUT (N)`), and selector text. Strip scheduling directives and YAML comments (`# ...`) when resolving node ids; scheduling options are not test claims, but must be retained when checking duplicate execution compatibility.
 3. QA database YAML uses the pinned trt-test-db reader. QA text lists go through --test-list. The functional multinode YAML supplies tests[].case and launch overrides on top of defaults.launch. The multinode perf YAML uses the separate trtllm-ci parser with clusters, tiers, and conditional waives. See the QA README and file header.
 4. Map L0 blocks to live stages in `jenkins/L0_Test.groovy` (`x86TestConfigs`, `SBSATestConfigs`, `buildStageConfigs`, `getMakoArgsFromStageName`, `parseTaskConfigFromStageName`). You can run `python3 scripts/test_to_stage_mapping.py --tests "<id>"` for quick lookup, then verify `ranges` (`system_gpu_count`), `wildcards` (`gpu`), `orchestrator` (`mpi`/`ray`), `auto_trigger`, `backend`, and `stage` (`pre_merge`/`post_merge`) directly against `jenkins/L0_Test.groovy`.
 5. For QA, a QA entry is platform-agnostic unless its own list states a platform restriction: a `condition` GPU or `clusters` value, or a launch field such as `nodes`, `world_size`, or `gpus_per_node`. A platform-agnostic entry can run on any QA platform that satisfies the test, so only entries cannot run on any platform belong to C1.
@@ -103,7 +103,7 @@ After the static C1 list is complete, remove any candidate covered by `waives.tx
 
 ### 4. Check Invalid Criterion 2: Claim Mismatch, Escape Path, Silent Fallback, or 100% Duplicate
 
-An entry belongs to C2 when runnable subtests fail to verify what they claim, hit an undocumented escape/fallback path, or are a 100% duplicate. A 100% duplicate is a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr.
+An entry belongs to C2 when runnable subtests fail to verify what they claim, hit an undocumented escape/fallback path, or are a 100% duplicate. A 100% duplicate is a fallback that reaches the same leaf path as a sibling test, or a narrower list entry already selected by a file or directory entry on the same stage and markexpr with compatible execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`).
 
 For every runnable subtest, extract its **claim** from node id (`file::Class::func[params]`), `parametrize_with_ids` / `parametrize` tokens, docstring, inline comments, list comments, and `condition`. Trace the test body, fixtures, and product source (`tensorrt_llm/`, `cpp/`, kernels) to leaf execution. Flag **C2 (Claim Mismatch / Escape or Fallback / 100% Duplicate)** when:
 
@@ -114,7 +114,7 @@ For every runnable subtest, extract its **claim** from node id (`file::Class::fu
 - **Harness decides claim:** A fixture or helper picks the mode or worker claimed to be controlled by the tested config.
 - **Undocumented escape branch:** An early `return` happens before assertions, `try/except: pass` swallows the failure, a silent `pytest.skip` or unannounced mock/stub replaces the real path, or a synthetic/local fallback oracle is used (`fail_if_path_is_invalid=False` or a fallback processor loader) when real inputs fail.
 - **Unverified claim or duplicate leaf:** Assertions check only generic finiteness or accuracy without proving the claimed path ran (flag, dispatch choice, call count, sharding state, nonzero delta), or a fallback sends the test to a leaf path already covered by a sibling test.
-- **100% duplicate list entry:** A narrower entry (`file.py::test_x`) is already selected by a file or directory entry on the same stage and markexpr.
+- **100% duplicate list entry:** A narrower entry (`file.py::test_x`) is already selected by a file or directory entry on the same stage and markexpr, and the parent preserves the child's execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`). Check execution compatibility before classifying the child as removable; do not mark it as a duplicate if removing it would change its outer session or time budget.
 
 A fallback path is valid **only** when the test name, docstring, and assertions explicitly document and verify that the intended fallback triggered. Distinct entries that differ in backend, boundary, or lifecycle and execute distinct leaf paths are not duplicates.
 
@@ -148,7 +148,7 @@ Assign every invalid row a **Type** aside from **Criterion**, which describes a 
 | Untracked skip | C1. The case is skipped by `pytest.mark.skip` or `pytest.skip` without nvbugs citation, and no `waives.txt` line covers the whole entry. |
 | Tracked skip without waive | C1. `pytest.mark.skip` or `pytest.skip` cites `https://nvbugs/<id>`, and no `waives.txt` line covers the whole entry. |
 | Dead block | C1. The block matches no live stage because every `jenkins/L0_Test.groovy` stage for that context is commented out. |
-| Duplicate entry | C2. A parent file or directory entry in the same block already selects this entry, and the suggested action is to remove the narrower entry. |
+| Duplicate entry | C2. A parent file or directory entry in the same block already selects this entry with compatible execution boundaries and scheduling options (`ISOLATION`, `TIMEOUT`), and the suggested action is to remove the narrower entry. |
 | Other | The reason matches none of the types above. |
 
 ### 7. Apply Suggested Changes and Validate
@@ -163,7 +163,6 @@ Run validation checks (recording any check skipped for missing local deps in the
 
 ```bash
 python3 scripts/check_test_list.py --validate --check-duplicate-waives
-python3 scripts/check_test_list.py --l0 --waive
 pytest --collect-only -q <each touched test file>
 pre-commit run --files <changed files>
 ```
@@ -201,7 +200,7 @@ The following examples use the bundled eval fixtures.
 
 - **Scan finding:** `l0_dgx_b200.yml` lists `unittest/_torch/moe/test_moe_comm.py::test_nvfp4_low_precision_combine[parallelism=tp4-low_precision_combine=True]`. Tracing `moe_comm_selector.py` shows `moe_tp_size != 1` selects `AllGatherReduceScatter(..., low_precision_combine=False)`, silently dropping the claimed flag and duplicating `tp4-low_precision_combine=False`.
 - **Owner:** The action both removes the `tp4-True` list line and edits the test, so the Owner cell names the author of that `l0_dgx_b200.yml` line and the author of `test_nvfp4_low_precision_combine`. Use `@NVIDIA/trt-llm-moe-devs` only if either author is missing or inactive.
-- **Action:** Remove only the `tp4-True` entry from `l0_dgx_b200.yml` (keep `tp4-False`, `ep4-False`, and `ep4-True`), fail fast with `pytest.fail` in the test when `low_precision_combine=True` and `parallelism != "ep4"` (or comment dropped parametrize values), validate, and open a PR stating `tp4-False` covers AllGather and `ep4-True` covers `low_precision_combine`.
+- **Action:** Remove only the `tp4-True` entry from `l0_dgx_b200.yml` (keep `tp4-False`, `ep4-False`, and `ep4-True`). Remove `("tp4", True)` from the test's `@parametrize_with_ids` values with an explanatory comment, while keeping the other three parameter values and the test function. Validate, and open a PR stating `tp4-False` covers AllGather and `ep4-True` covers `low_precision_combine`.
 
 ## Validate the bundled eval cases
 
@@ -229,7 +228,6 @@ PR write-up.
 |---|---|---|
 | `test_to_stage_mapping.py` returns stages that fail at runtime | Script ignores CBTS `ranges`, `wildcards`, `orchestrator`, and `auto_trigger` | Cross-check the block `condition` directly against `jenkins/L0_Test.groovy` |
 | `CPU-*` stage skips an entire file unexpectedly | `tests/unittest/conftest.py::pytest_ignore_collect` skips files without literal `pytest.mark.cpu_only` | Verify `cpu_only` markers match `CPU-*` vs GPU `not cpu_only` stage rules |
-| `pytest --collect-only` fails locally due to missing compiled wheel | Missing bindings in dev environment | Use `python3 scripts/check_test_list.py --l0 --waive`, which uses `stubify_bindings` |
 | `gh pr create` fails in offline/sandbox mode | No network, remote fork, or GitHub auth | Print the PR title, rendered PR template body, and `gh pr create` command |
 | Test history cannot be opened | The infra dashboard requires internal access or is unavailable | Record the test-history link as `unavailable` and keep the static C1 candidate for manual review |
 

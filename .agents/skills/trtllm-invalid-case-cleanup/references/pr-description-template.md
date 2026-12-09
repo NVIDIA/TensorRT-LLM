@@ -43,7 +43,6 @@ gh pr create \
 ## Validation
 
 - [ ] `python3 scripts/check_test_list.py --validate --check-duplicate-waives`
-- [ ] `python3 scripts/check_test_list.py --l0 --waive`
 - [ ] `pytest --collect-only -q` on every touched test file (unlisted ids still collect)
 - [ ] `pre-commit run --files <changed files>`
 - Not run locally: <check and reason, or "none">
