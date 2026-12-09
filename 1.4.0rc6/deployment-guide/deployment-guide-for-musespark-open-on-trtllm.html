@@ -1,0 +1,1434 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell &#8212; TensorRT LLM</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
+    <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../_static/autodoc_pydantic.css" />
+    <link rel="stylesheet" type="text/css" href="../_static/togglebutton.css?v=9c3e77be" />
+    <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
+    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+
+
+
+    <script src="../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../_static/copybutton.js?v=65e89d2a"></script>
+    <script src="../_static/config_selector.js?v=db50c9f4"></script>
+    <script>let toggleHintShow = 'Click to show';</script>
+    <script>let toggleHintHide = 'Click to hide';</script>
+    <script>let toggleOpenOnPrint = 'true';</script>
+    <script src="../_static/togglebutton.js?v=b8b12719"></script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-musespark-open-on-trtllm';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+
+    <link rel="icon" href="../_static/favicon.png"/>
+
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html" />
+    <link rel="prev" title="Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware" href="deployment-guide-for-gpt-oss-on-trtllm.html" />
+
+
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="1.4.0rc6" />
+  
+    
+    <script src="../_static/searchtools.js"></script>
+    <script src="../_static/language_data.js"></script>
+    <script src="../searchindex.js"></script>
+  
+
+
+  </head>
+
+  <body data-default-mode="">
+
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button type="button" class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation" aria-expanded="false" aria-controls="pst-primary-sidebar-modal">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button type="button" class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page" aria-expanded="false" aria-controls="pst-secondary-sidebar-modal">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal" tabindex="-1"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a>
+
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+
+
+
+<nav class="bd-docs-nav bd-links"
+     aria-label="Table of Contents">
+  <p class="bd-links__title" role="heading" aria-level="1">Table of Contents</p>
+  <div class="bd-toc-item navbar-nav"><p aria-level="2" class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quick-start-guide.html">Quick Start Guide</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../installation/index.html">Installation</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../installation/installation-guide.html">Installation Guide</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../installation/build-from-source.html">Build from Source</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../installation/containers.html">Container Images</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../supported-hardware.html">Supported Hardware</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Deployment Guide</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../examples/llm_api_examples.html">LLM Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_inference.html">Generate text</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_inference_async.html">Generate text asynchronously</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_inference_async_streaming.html">Generate text in streaming</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_inference_distributed.html">Distributed LLM Generation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_guided_decoding.html">Generate text with guided decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_logits_processor.html">Control generated text using logits processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_multilora.html">Generate text with multiple LoRA adapters</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_sparse_attention.html">Sparse Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_speculative_decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_compression.html">KV Cache Compression</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_connector.html">KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_connector_vswa.html">KV Cache Connector under VSWA</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_offloading.html">KV Cache Offloading</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_runtime.html">Runtime Configuration Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../examples/visual_gen_examples.html">VisualGen Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../examples/api_walkthrough.html">API walkthrough</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../examples/trtllm_serve_examples.html">Online Serving Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../examples/aiperf_client.html">Aiperf Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/aiperf_client_for_multimodal.html">Aiperf Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/curl_chat_client.html">Curl Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/curl_chat_client_for_multimodal.html">Curl Chat Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/curl_completion_client.html">Curl Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/curl_responses_client.html">Curl Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/deepseek_r1_reasoning_parser.html">Deepseek R1 Reasoning Parser</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_chat_client.html">OpenAI Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_chat_client_for_multimodal.html">OpenAI Chat Client for Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_completion_client.html">OpenAI Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_completion_client_for_lora.html">Openai Completion Client For Lora</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_completion_client_json_schema.html">OpenAI Completion Client with JSON Schema</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/openai_responses_client.html">OpenAI Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/prometheus_metrics.html">Prometheus Metrics</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
+<li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Model Recipes</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Models</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../models/supported-models.html">Supported Models</a></li>
+
+
+
+<li class="toctree-l1"><a class="reference internal" href="../models/visual-generation.html">Visual Generation (Beta)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../models/adding-new-model.html">Adding a New Model</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">CLI Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../commands/trtllm-bench.html">trtllm-bench</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../commands/trtllm-eval.html">trtllm-eval</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../llm-api/index.html">LLM API Introduction</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../llm-api/reference.html">API Reference</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LLM.html">LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AsyncLLM.html">AsyncLLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/GuidedDecodingParams.html">GuidedDecodingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SamplingParams.html">SamplingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KvHintAction.html">KvHintAction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KvHintsEnvelope.html">KvHintsEnvelope</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KvHintsInput.html">KvHintsInput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DisaggregatedParams.html">DisaggregatedParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ConversationParams.html">ConversationParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DisaggScheduleStyle.html">DisaggScheduleStyle</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/BlockReuseConfig.html">BlockReuseConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KvCacheConfig.html">KvCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KVEventsConfig.html">KVEventsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MambaStateConfig.html">MambaStateConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/KvCacheRetentionConfig.html">KvCacheRetentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CudaGraphConfig.html">CudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DecodeCudaGraphConfig.html">DecodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/EncodeCudaGraphConfig.html">EncodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/EncodeExtraInputSpec.html">EncodeExtraInputSpec</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MoeConfig.html">MoeConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/EagleDecodingConfig.html">EagleDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/Eagle3DecodingConfig.html">Eagle3DecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MTPDecodingConfig.html">MTPDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SchedulerConfig.html">SchedulerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CapacitySchedulerPolicy.html">CapacitySchedulerPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CheckpointIOPolicy.html">CheckpointIOPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CheckpointFormat.html">CheckpointFormat</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/QuantConfig.html">QuantConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/QuantAlgo.html">QuantAlgo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CalibConfig.html">CalibConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestError.html">RequestError</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MpiCommSession.html">MpiCommSession</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ContextChunkingPolicy.html">ContextChunkingPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DynamicBatchConfig.html">DynamicBatchConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CacheTransceiverConfig.html">CacheTransceiverConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/NGramDecodingConfig.html">NGramDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/PARDDecodingConfig.html">PARDDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DFlashDecodingConfig.html">DFlashDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DSparkDecodingConfig.html">DSparkDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SADecodingConfig.html">SADecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SAEnhancerConfig.html">SAEnhancerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/UserProvidedDecodingConfig.html">UserProvidedDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchCompileConfig.html">TorchCompileConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DraftTargetDecodingConfig.html">DraftTargetDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/QSASparseAttentionConfig.html">QSASparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ReorderRequestPolicyConfig.html">ReorderRequestPolicyConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DeepSeekSparseAttentionConfig.html">DeepSeekSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/DeepSeekV4SparseAttentionConfig.html">DeepSeekV4SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MiniMaxM3SparseAttentionConfig.html">MiniMaxM3SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SparseKvCacheOffloadConfig.html">SparseKvCacheOffloadConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SchedulingParams.html">SchedulingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SkipSoftmaxAttentionConfig.html">SkipSoftmaxAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ColdPageQuantizationCompressionConfig.html">ColdPageQuantizationCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TriAttentionKvCacheCompressionConfig.html">TriAttentionKvCacheCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/PrometheusMetricsConfig.html">PrometheusMetricsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/PromptTokenCacheConfig.html">PromptTokenCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/PrefillCudaGraphBackend.html">PrefillCudaGraphBackend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ThinkingBudgetLogitsProcessor.html">ThinkingBudgetLogitsProcessor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/add_thinking_budget_logits_processor.html">add_thinking_budget_logits_processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalConfig.html">MultimodalConfig</a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Features</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../features/feature-combination-matrix.html">Feature Combination Matrix</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/disagg-serving.html">Disaggregated Serving</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/speculative-decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/prefix-tokenization-cache.html">Prefix-Tokenization Cache</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/overview.html">Architecture Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/multimodal.html">Multimodal Request Data</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/static-type-checking.html">Static Type Checking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/dev-containers.html">Using Dev Containers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/api-change.html">LLM API Change Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog18_Optimizing_MoE_Communication_with_One_Sided_AlltoAll_Over_NVLink.html">Optimizing MoE Communication with One-Sided AlltoAll Over NVLink</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog17_Sparse_Attention_in_TensorRT-LLM.html">Sparse Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html">Accelerating Long-Context Inference with Skip Softmax Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog15_Optimizing_DeepSeek_V32_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek-V3.2 on NVIDIA Blackwell GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog14_Scaling_Expert_Parallelism_in_TensorRT-LLM_part3.html">Scaling Expert Parallelism in TensorRT LLM (Part 3: Pushing the Performance Boundary)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html">Inference Time Compute Implementation in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog12_Combining_Guided_Decoding_and_Speculative_Decoding.html">Combining Guided Decoding and Speculative Decoding: Making CPU and GPU Cooperate Seamlessly</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog11_GPT_OSS_Eagle3.html">Running GPT-OSS-120B with Eagle3 Speculative Decoding on GB200/B200 (TensorRT LLM)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog10_ADP_Balance_Strategy.html">ADP Balance Strategy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog09_Deploying_GPT_OSS_on_TRTLLM.html">Running a High Performance GPT-OSS-120B Inference Server with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog08_Scaling_Expert_Parallelism_in_TensorRT-LLM_part2.html">Scaling Expert Parallelism in TensorRT LLM (Part 2: Performance Status and Optimization)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog07_NGram_performance_Analysis_And_Auto_Enablement.html">N-Gram Speculative Decoding in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog06_Llama4_maverick_eagle_guide.html">How to launch Llama4 Maverick + Eagle3 TensorRT LLM server</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog05_Disaggregated_Serving_in_TensorRT-LLM.html">Disaggregated Serving in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog04_Scaling_Expert_Parallelism_in_TensorRT-LLM.html">Scaling Expert Parallelism in TensorRT LLM (Part 1: Design and Implementation of Large-scale EP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog03_Optimizing_DeepSeek_R1_Throughput_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek R1 Throughput on NVIDIA Blackwell GPUs: A Deep Dive for Developers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog02_DeepSeek_R1_MTP_Implementation_and_Optimization.html">DeepSeek R1 MTP Implementation and Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs.html">Pushing Latency Boundaries: Optimizing DeepSeek-R1 Performance on NVIDIA B200 GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/Best_perf_practice_on_DeepSeek-R1_in_TensorRT-LLM.html">How to get best performance on DeepSeek-R1 in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/H200launch.html">H200 achieves nearly 12,000 tokens/sec on Llama2-13B with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/XQA-kernel.html">New XQA-kernel provides 2.4x more Llama-70B throughput within the same latency budget</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/H100vsA100.html">H100 has 4.6x A100 Performance in TensorRT LLM, achieving 10,000 tok/s at 100ms to first token</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/Falcon180B-H200.html">Falcon-180B on a single H200 GPU with INT4 AWQ, and 6.7x faster Llama-70B over A100</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/quantization-in-TRT-LLM.html">Speed up inference with SOTA quantization techniques in TRT-LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Quick Links</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/releases">Releases</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM">Github Code</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/issues?q=is%3Aissue%20state%3Aopen%20label%3Aroadmap">Roadmap</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Migration</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../legacy/tensorrt-backend-removal.html">Migration Guide: TensorRT Backend Removed</a></li>
+</ul>
+</div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+  </div>
+
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-house"></i>
+      </a>
+    </li>
+    
+    <li class="breadcrumb-item"><a href="index.html" class="nav-link">Model Recipes</a></li>
+    
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-muse-spark-open-on-tensorrt-llm-blackwell">
+<span id="deployment-guide-for-muse-spark-open-on-tensorrt-llm---blackwell"></span><h1>Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-muse-spark-open-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
+<section id="introduction">
+<h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
+<p>This deployment guide provides step-by-step instructions for running the Muse Spark Open (816B-A42B) model using TensorRT LLM on NVIDIA Blackwell GPUs. The deployment configuration in this guide was validated on NVIDIA GB300 NVL GPUs and also runs unchanged on NVIDIA B200 GPUs. It covers preparing the model weights, configuring TensorRT LLM parameters, launching the server on a single 4-GPU node, and validating inference output.</p>
+<p>Muse Spark Open is a large multimodal sparse Mixture-of-Experts (MoE) model. Its 62 decoder layers are all sparse: each MoE block routes every token to 8 of 256 experts, with no shared expert. Attention interleaves two window regimes in a repeating 3:1 pattern — three sliding-window layers (2,048-token window) followed by one full-attention layer (46 sliding-window and 16 full-attention layers in total) — with 128 query heads of head dimension 64 grouped over 16 KV heads. The model applies final logit softcapping (20.0), uses a 202,048-token vocabulary, and supports context lengths up to 1M tokens (<code class="docutils literal notranslate"><span class="pre">max_position_embeddings:</span> <span class="pre">1048576</span></code>). The published checkpoint quantizes the routed-expert weights to NVFP4 (group size 16, via ModelOpt); the attention projections, the LM head, and the first and last decoder layers stay in BF16.</p>
+<p>Beyond text, the checkpoint carries a vision tower (image and video input) and a convolutional audio tower (audio input from a 24 kHz feature extractor). In TensorRT LLM the checkpoint (<code class="docutils literal notranslate"><span class="pre">model_type:</span> <span class="pre">muse_spark</span></code>, architecture <code class="docutils literal notranslate"><span class="pre">MuseSparkForConditionalGeneration</span></code>) is loaded through the MuseSpark model path.</p>
+<p>The configuration walkthrough focuses on the validated aggregated serving deployment: <strong>TP4/EP4 on a single 4-GPU node</strong> (<code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">4</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">4</span></code>), with an FP8 KV cache, CUDA graphs, chunked prefill, and KV-cache block reuse enabled.</p>
+</section>
+<section id="prerequisites">
+<h2>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p>GPU: 4x NVIDIA Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">SM100</span></code> family) on one node. The configuration in this guide was validated on GB300 NVL GPUs (<code class="docutils literal notranslate"><span class="pre">SM103</span></code>) and B200 GPUs (<code class="docutils literal notranslate"><span class="pre">SM100</span></code>). B200 has less memory per GPU, which mainly limits the KV cache and speculative decoding (see <a class="reference internal" href="#feature-support-notes">Feature Support Notes</a>).</p></li>
+<li><p>OS: Linux</p></li>
+<li><p>Drivers: CUDA Driver 580 or later</p></li>
+<li><p>Container runtime with NVIDIA GPU support</p></li>
+<li><p>Disk/shared filesystem space for the checkpoint and the configuration file</p></li>
+</ul>
+</section>
+<section id="models">
+<h2>Models<a class="headerlink" href="#models" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p>A complete Hugging Face-format Muse Spark Open checkpoint and tokenizer, e.g. <a class="reference external" href="https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B-NVFP4"><code class="docutils literal notranslate"><span class="pre">meta-models/Muse-Spark-Open-816B-A42B-NVFP4</span></code></a> (<code class="docutils literal notranslate"><span class="pre">model_type:</span> <span class="pre">muse_spark</span></code>, architecture <code class="docutils literal notranslate"><span class="pre">MuseSparkForConditionalGeneration</span></code>). The checkpoint ships the routed-expert weights pre-quantized to NVFP4; no additional quantization step is needed.</p></li>
+</ul>
+<p>The examples below use <code class="docutils literal notranslate"><span class="pre">/path/to/musespark-open-checkpoint</span></code> — replace it with your local path or the Hub id. The Hub repository is gated: request access on its Hugging Face page and set <code class="docutils literal notranslate"><span class="pre">HF_TOKEN</span></code> before serving it by id.</p>
+</section>
+<section id="feature-support-notes">
+<h2>Feature Support Notes<a class="headerlink" href="#feature-support-notes" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><strong>Blackwell (<code class="docutils literal notranslate"><span class="pre">SM100</span></code> family) GPUs are supported.</strong> The results and constraints in this guide were validated on GB300 NVL (<code class="docutils literal notranslate"><span class="pre">SM103</span></code>). The recommended configuration below also runs unchanged on 4x B200 (<code class="docutils literal notranslate"><span class="pre">SM100</span></code>), with the same GSM8K accuracy (94.5 against 94.8 on GB300, within run-to-run variation). Two differences matter on B200:</p>
+<ul>
+<li><p><strong>KV-cache capacity.</strong> B200 has about 180 GiB per GPU, against about 280 GiB on GB300, and the weights take about 132 GiB per GPU on both. On B200 the KV cache therefore gets about 30 GiB per GPU, about 2.4 million tokens, instead of about 108 GiB. With 8,192-token prompts and 1,024-token outputs the cache is full at about 256 concurrent requests; further requests wait for KV-cache space, which raises their time to first token.</p></li>
+<li><p><strong>Kernel fusions.</strong> Two fused kernels used on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>, the MoE expert finalize fused with the tensor-parallel all-reduce and a fused layer-boundary kernel, are not used on <code class="docutils literal notranslate"><span class="pre">SM100</span></code>, which runs the unfused equivalents.</p></li>
+</ul>
+</li>
+<li><p><strong>Aggregated serving with TP4/EP4 is the validated deployment.</strong> Attention runs tensor-parallel (<code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">false</span></code>) and the 256 experts shard 4-way (<code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">4</span></code>).</p></li>
+<li><p><strong>The model runs on the KV cache manager v2</strong>, the default; setting <code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2:</span> <span class="pre">false</span></code> is refused.</p></li>
+<li><p><strong>FP8 KV cache is required with chunked prefill or KV reuse on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>.</strong> For head dimension 64 on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>, the fused paged-context FMHA kernel exists only for the FP8 KV-cache dtype. Paged-context FMHA is exercised whenever a request enters attention with a non-zero cached prefix — chunked prefill, KV-cache block reuse, or speculative draft verification — so those features require <code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code> on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>; a 16-bit KV cache in that combination is refused rather than risking silent accuracy loss. The recommended configuration below satisfies this. On <code class="docutils literal notranslate"><span class="pre">SM100</span></code> a 16-bit KV cache is not refused and works with chunked prefill and block reuse, but it holds far fewer tokens: on B200 it leaves about 6 GiB per GPU for the full-attention layers’ KV cache, about 0.4 million tokens. Keep <code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code> there as well.</p></li>
+<li><p><strong>CUDA graphs and the overlap scheduler are enabled</strong> (<code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler:</span> <span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size:</span> <span class="pre">256</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_padding:</span> <span class="pre">true</span></code>).</p></li>
+<li><p><strong>Chunked prefill is supported and enabled</strong> (<code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill:</span> <span class="pre">true</span></code>).</p></li>
+<li><p><strong>KV-cache block reuse is supported and enabled</strong> (<code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_partial_reuse:</span> <span class="pre">true</span></code>).</p></li>
+<li><p><strong>Guided decoding is supported</strong> with the <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> backend (<code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code>), including JSON-schema constrained output.</p></li>
+<li><p><strong>Speculative decoding is supported</strong> with a DFlash2 drafter and with model-free suffix-automaton (SA) drafting; see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a> below.</p></li>
+<li><p><strong>Agentic workloads</strong> (long multi-turn sessions, up to the full 1M-token context) have two curated recipes; see <a class="reference internal" href="#agentic-workloads">Agentic Workloads</a> below.</p></li>
+<li><p><strong>Disaggregated serving:</strong> the KV cache manager v2 keeps disaggregated serving on the NIXL backend with the Python transceiver runtime, which are the defaults (<code class="docutils literal notranslate"><span class="pre">cache_transceiver_config:</span> <span class="pre">{backend:</span> <span class="pre">NIXL,</span> <span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON}</span></code>); other transceiver configurations are refused at startup. Some disaggregated configurations additionally require adjusting the attention-kernel library selection with <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS=-fallback</span></code> in the server environment (this removes the fallback attention library from the default selection order). On GB300 (<code class="docutils literal notranslate"><span class="pre">SM103</span></code>, aarch64) also set <code class="docutils literal notranslate"><span class="pre">UCX_TLS=cuda_copy,cuda_ipc,sm,self,tcp</span></code> in every worker environment: with the default UCX transport list, NIXL memory registration fails at startup (<code class="docutils literal notranslate"><span class="pre">registerMem:</span> <span class="pre">registration</span> <span class="pre">failed</span> <span class="pre">for</span> <span class="pre">the</span> <span class="pre">specified</span> <span class="pre">or</span> <span class="pre">all</span> <span class="pre">potential</span> <span class="pre">backends</span></code>).</p></li>
+</ul>
+</section>
+<section id="deployment-steps">
+<h2>Deployment Steps<a class="headerlink" href="#deployment-steps" title="Link to this heading">#</a></h2>
+<section id="run-docker-container">
+<h3>Run Docker Container<a class="headerlink" href="#run-docker-container" title="Link to this heading">#</a></h3>
+<p>Run the docker container using the TensorRT LLM NVIDIA NGC image. The image is multi-arch (x86_64 and aarch64), so it runs on GB300 trays directly:</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span><span class="se">\</span>
+--ipc<span class="o">=</span>host<span class="w"> </span><span class="se">\</span>
+--gpus<span class="w"> </span>all<span class="w"> </span><span class="se">\</span>
+-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
+-v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
+--name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6<span class="w"> </span><span class="se">\</span>
+/bin/bash
+</pre></div>
+</div>
+<p>Note:</p>
+<ul class="simple">
+<li><p>The command mounts your user <code class="docutils literal notranslate"><span class="pre">.cache</span></code> directory to save the downloaded model checkpoints which are saved to <code class="docutils literal notranslate"><span class="pre">~/.cache/huggingface/hub/</span></code> by default. This prevents having to redownload the weights each time you rerun the container. If the <code class="docutils literal notranslate"><span class="pre">~/.cache</span></code> directory doesn’t exist please create it using <code class="docutils literal notranslate"><span class="pre">$</span> <span class="pre">mkdir</span> <span class="pre">~/.cache</span></code>.</p></li>
+<li><p>You can mount additional directories and paths using the <code class="docutils literal notranslate"><span class="pre">-v</span> <span class="pre">&lt;host_path&gt;:&lt;container_path&gt;</span></code> flag if needed, such as mounting the downloaded weight paths.</p></li>
+<li><p>The command also maps port <code class="docutils literal notranslate"><span class="pre">8000</span></code> from the container to your host so you can access the LLM API endpoint from your host.</p></li>
+<li><p>See the <a class="reference external" href="https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release/tags">https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release/tags</a> for all the available containers. The containers published in the main branch weekly have <code class="docutils literal notranslate"><span class="pre">rcN</span></code> suffix, while the monthly release with QA tests has no <code class="docutils literal notranslate"><span class="pre">rcN</span></code> suffix. Use a release that includes Muse Spark Open support; the <code class="docutils literal notranslate"><span class="pre">rc</span></code> releases have the latest model and feature support.</p></li>
+</ul>
+<p>If you want to use latest main branch, you can choose to build from source to install TensorRT LLM, the steps refer to <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/latest/installation/build-from-source.html">https://nvidia.github.io/TensorRT-LLM/latest/installation/build-from-source.html</a></p>
+<blockquote>
+<div><p><strong>All commands below should be run inside the Docker container.</strong></p>
+</div></blockquote>
+</section>
+<section id="recommended-performance-settings">
+<h3>Recommended Performance Settings<a class="headerlink" href="#recommended-performance-settings" title="Link to this heading">#</a></h3>
+<p><strong>Treat these as a starting point and tune the parameters for your workload.</strong></p>
+<p>Create a YAML configuration file. The settings below are the validated TP4/EP4 aggregated serving configuration. The curated recipe <code class="docutils literal notranslate"><span class="pre">examples/configs/curated/musespark-open.yaml</span></code>, which the recipe selector on the Model Recipes page also offers, has the same effective settings; it leaves out the ones that are already the defaults:</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">EXTRA_LLM_API_FILE</span><span class="o">=</span>/path/to/musespark-open-config.yml
+
+cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FILE}</span>
+<span class="s"># Muse Spark Open aggregated serving: attention tensor-parallel across 4</span>
+<span class="s"># GPUs, 256 experts sharded 4-way.</span>
+<span class="s">tensor_parallel_size: 4</span>
+<span class="s">moe_expert_parallel_size: 4</span>
+<span class="s">enable_attention_dp: false</span>
+<span class="s">max_batch_size: 256</span>
+<span class="s">max_num_tokens: 8192</span>
+<span class="s">max_seq_len: 49152</span>
+<span class="s">trust_remote_code: true</span>
+<span class="s">enable_chunked_prefill: true</span>
+<span class="s">disable_overlap_scheduler: false</span>
+<span class="s">attn_backend: TRTLLM</span>
+<span class="s">allreduce_strategy: NCCL</span>
+<span class="s">guided_decoding_backend: xgrammar</span>
+<span class="s">cuda_graph_config:</span>
+<span class="s">  max_batch_size: 256</span>
+<span class="s">  enable_padding: true</span>
+<span class="s">moe_config:</span>
+<span class="s">  backend: TRTLLM</span>
+<span class="s">kv_cache_config:</span>
+<span class="s">  dtype: fp8</span>
+<span class="s">  enable_block_reuse: true</span>
+<span class="s">  enable_partial_reuse: true</span>
+<span class="s">  free_gpu_memory_fraction: 0.8</span>
+<span class="s">EOF</span>
+</pre></div>
+</div>
+<p>Notes:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code> is required on <code class="docutils literal notranslate"><span class="pre">SM103</span></code> whenever chunked prefill or block reuse is enabled, and recommended on <code class="docutils literal notranslate"><span class="pre">SM100</span></code> for KV-cache capacity (see Feature Support Notes).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code> is the validated serving window; the model itself supports up to 1M tokens of context. Longer windows need proportionally more KV-cache memory.</p></li>
+</ul>
+</section>
+<section id="launch-the-tensorrt-llm-server">
+<h3>Launch the TensorRT LLM Server<a class="headerlink" href="#launch-the-tensorrt-llm-server" title="Link to this heading">#</a></h3>
+<p>Muse Spark Open at TP4/EP4 fits on a single 4-GPU node, so <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> can be launched directly (no multi-node launcher is needed):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">MODEL</span><span class="o">=</span>/path/to/musespark-open-checkpoint
+
+trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">MODEL</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--config<span class="w"> </span><span class="si">${</span><span class="nv">EXTRA_LLM_API_FILE</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--tool_parser<span class="w"> </span>musespark<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--reasoning_parser<span class="w"> </span>musespark
+</pre></div>
+</div>
+<p>The <code class="docutils literal notranslate"><span class="pre">--tool_parser</span></code> / <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span></code> flags enable tool-call and reasoning-content extraction on <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code>. <code class="docutils literal notranslate"><span class="pre">auto</span></code> also selects <code class="docutils literal notranslate"><span class="pre">musespark</span></code> for both when <code class="docutils literal notranslate"><span class="pre">${MODEL}</span></code> is a local checkpoint directory, because the resolution reads the checkpoint’s <code class="docutils literal notranslate"><span class="pre">config.json</span></code>; when serving by Hub id, pass <code class="docutils literal notranslate"><span class="pre">musespark</span></code> explicitly.</p>
+<p>The tokenizer and chat template are used as shipped in the checkpoint; no custom tokenizer is needed.</p>
+<p>TensorRT LLM will load weights and select kernels during startup. The server is successfully launched when the following log is shown:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>INFO:     Started server process [xxxxx]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
+</pre></div>
+</div>
+</section>
+<section id="key-yaml-options">
+<h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
+<p>These options are set within the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument. Only the MuseSpark-relevant knobs are described here; see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
+<section id="tensor-parallel-size-moe-expert-parallel-size">
+<span id="tensor_parallel_size--moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> The validated deployment uses <code class="docutils literal notranslate"><span class="pre">4</span></code> for both: attention is tensor-parallel across the 4 GPUs and the 256 routed experts shard 4-way (64 experts per rank).</p></li>
+</ul>
+</section>
+<section id="kv-cache-config">
+<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Options:</strong></p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">dtype</span></code>: <code class="docutils literal notranslate"><span class="pre">fp8</span></code>. Required on <code class="docutils literal notranslate"><span class="pre">SM103</span></code> when chunked prefill or block reuse is enabled (head-dimension-64 paged-context constraint; see Feature Support Notes).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">enable_block_reuse</span></code> / <code class="docutils literal notranslate"><span class="pre">enable_partial_reuse</span></code>: <code class="docutils literal notranslate"><span class="pre">true</span></code> in the validated configuration; repeated prefixes across requests then reuse cached KV blocks.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>: <code class="docutils literal notranslate"><span class="pre">0.8</span></code> in the validated configuration. Lower it if you hit out-of-memory errors.</p></li>
+</ul>
+</li>
+</ul>
+</section>
+<section id="cuda-graph-config">
+<span id="cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> The validated configuration captures CUDA graphs up to <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_padding:</span> <span class="pre">true</span></code>, which pads generation batches to a captured size.</p></li>
+</ul>
+</section>
+<section id="enable-chunked-prefill">
+<span id="enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">true</span></code> in the validated configuration; prompts longer than <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> are scheduled across multiple prefill steps.</p></li>
+</ul>
+</section>
+<section id="guided-decoding-backend">
+<span id="guided_decoding_backend"></span><h4><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code><a class="headerlink" href="#guided-decoding-backend" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> Set to <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> to enable guided decoding (JSON mode, JSON schema, structural tags) on the OpenAI-compatible endpoints.</p></li>
+</ul>
+</section>
+<section id="attn-backend-allreduce-strategy-moe-config-backend">
+<span id="attn_backend--allreduce_strategy--moe_configbackend"></span><h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> / <code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code><a class="headerlink" href="#attn-backend-allreduce-strategy-moe-config-backend" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> The validated configuration uses the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend, <code class="docutils literal notranslate"><span class="pre">NCCL</span></code> all-reduce, and the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> MoE backend.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code>:</strong> For this model, <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> (the default) is replaced by <code class="docutils literal notranslate"><span class="pre">NCCL</span></code>, <code class="docutils literal notranslate"><span class="pre">NCCL_SYMMETRIC</span></code> is rejected, and any other value is used as given. Its NCCL all-reduce runs with NCCL graph mixing enabled by default; setting <code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=0</span></code> is not safe with <code class="docutils literal notranslate"><span class="pre">musespark-open.yaml</span></code>, because eager prefill steps can overlap captured decode graphs on the same communicator.</p></li>
+</ul>
+</section>
+<section id="trust-remote-code">
+<span id="trust_remote_code"></span><h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">true</span></code> in the validated configuration.</p></li>
+</ul>
+</section>
+</section>
+</section>
+<section id="multimodal-inputs">
+<h2>Multimodal Inputs<a class="headerlink" href="#multimodal-inputs" title="Link to this heading">#</a></h2>
+<p>Muse Spark Open accepts image, video, and audio inputs alongside text:</p>
+<ul class="simple">
+<li><p><strong>Image and video</strong> are encoded by the checkpoint’s vision tower (14x14 patches, 2x2 spatial merge, 2-frame temporal patching). Per the checkpoint’s processor configuration, an image contributes up to 4,096 tokens and a video contributes up to 256 tokens per sampled frame (2 frames per second, up to 600 frames).</p></li>
+<li><p><strong>Audio</strong> is encoded by the convolutional audio tower from a 24 kHz feature extractor; each audio token covers 1,920 input samples (80 ms).</p></li>
+</ul>
+<p>Token budgets for multimodal items count against <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> and <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> like text tokens; size long-video requests accordingly. For text-only serving, <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> skips loading the vision and audio towers, which leaves more GPU memory for the KV cache; image, video, and audio requests are then rejected.</p>
+</section>
+<section id="speculative-decoding">
+<h2>Speculative Decoding<a class="headerlink" href="#speculative-decoding" title="Link to this heading">#</a></h2>
+<p>Muse Spark Open supports speculative decoding with a <strong>DFlash2 drafter</strong> — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is <a class="reference external" href="https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2"><code class="docutils literal notranslate"><span class="pre">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span></code></a>. <code class="docutils literal notranslate"><span class="pre">examples/musespark_open/spec_dflash.yaml</span></code> holds a typical configuration, which drafts <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">=</span> <span class="pre">7</span></code> tokens per step:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">speculative_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DFlash</span>
+<span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">7</span>
+<span class="w">  </span><span class="nt">speculative_model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span>
+</pre></div>
+</div>
+<p>The drafter keeps a context buffer, sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, for every request slot of the executor, and the executor keeps twice <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> plus one request slots. At <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code> each slot takes about 0.23 GiB per GPU, so every unit of <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At the recommended <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300, so lower <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> (or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>) when you add the drafter, and set <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code> to the same value. On B200 the buffer fits up to <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">48</span></code> at <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">49152</span></code>, which leaves about 6 GiB per GPU for the KV cache; <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">32</span></code> leaves about 12 GiB. To keep <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">64</span></code>, halve <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> to 24576, which also leaves about 12 GiB. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0.</p>
+<p>DFlash requires the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.</p>
+<p>When you add a <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> (DFlash2 or SA), also remove <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code> from the configuration unless requests need structured output. With speculative decoding the guided decoder runs on every step, even for requests without a grammar, and under heavy load (hundreds of concurrent requests) the server can stop making progress. The recommended configuration enables <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code>, so this applies to the overlay above.</p>
+<p>Draft-token acceptance is strict: an accepted token is exactly the token the target model emits at that position. At temperature 0, completions still often differ from the same server with speculation off: draft verification runs the target model through a different attention path than one-token decoding, and the resulting small numeric differences flip which of two near-tied candidate tokens wins. Near-ties are common in this model’s reasoning text, so the greedy text often diverges early in the reasoning. KV-cache prefix reuse and batch composition change temperature-0 completions in the same way; at temperature &gt; 0 the effect disappears into ordinary sampling variation.</p>
+<p>Suffix-automaton (SA) drafting — model-free speculation that drafts from the request’s own token history — is also available for low-concurrency or copy-heavy serving. Its configuration and measured trade-offs are covered in the <a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html"><span class="std std-doc">Muse Spark Open speculative-decoding guide</span></a>.</p>
+</section>
+<section id="agentic-workloads">
+<h2>Agentic Workloads<a class="headerlink" href="#agentic-workloads" title="Link to this heading">#</a></h2>
+<p>Agentic coding sessions resend their whole conversation with every request. In the AgentX runs measured below, the median request carried 88,000 to 101,000 input tokens and the 99th percentile 510,000 to 680,000, nearly all of it the context of an earlier request in the same session, and the median response was about 340 tokens. Serving this traffic is mostly a matter of keeping and reusing the KV cache of earlier turns. Two curated recipes cover it, measured on one GB300 NVL node; the recipe selector on the Model Recipes page also offers them:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Recipe</p></th>
+<th class="head"><p>Concurrent sessions</p></th>
+<th class="head"><p>Total throughput (tokens/s/GPU)</p></th>
+<th class="head"><p>Output speed per session (tokens/s, p50 / p90)</p></th>
+<th class="head"><p>TTFT (s, p50 / p90)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><a class="reference download internal" download="" href="../_downloads/f6d916b8eefbe461f261cffac6723cb5/musespark-open-agentic-max-throughput.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">musespark-open-agentic-max-throughput.yaml</span></code></span></a></p></td>
+<td><p>48</p></td>
+<td><p>26,403</p></td>
+<td><p>24.4 / 65.4</p></td>
+<td><p>1.3 / 2.6</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference download internal" download="" href="../_downloads/220707a0e612ef2dc1557519b86802a8/musespark-open-agentic-balanced.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">musespark-open-agentic-balanced.yaml</span></code></span></a></p></td>
+<td><p>24</p></td>
+<td><p>19,486</p></td>
+<td><p>42.4 / 103.6</p></td>
+<td><p>0.9 / 2.0</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Use the max-throughput recipe to serve the most sessions per node, and the balanced one when each session should get its first token and its output sooner; <a class="reference internal" href="#choosing-the-concurrency">Choosing the Concurrency</a> shows how the two points were picked. Launch either one in place of the recommended settings above:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">MODEL</span><span class="o">=</span>/path/to/musespark-open-checkpoint
+<span class="nv">TRTLLM_DIR</span><span class="o">=</span>/app/tensorrt_llm<span class="w"> </span><span class="c1"># change as needed to match your environment</span>
+
+trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">MODEL</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--config<span class="w"> </span><span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span>/examples/configs/curated/musespark-open-agentic-max-throughput.yaml<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--tool_parser<span class="w"> </span>musespark<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--reasoning_parser<span class="w"> </span>musespark
+</pre></div>
+</div>
+<p>Startup takes about 6 to 10 minutes, most of it spent capturing CUDA graphs for the decode batch sizes and the prefill token counts.</p>
+<section id="what-the-agentic-recipes-change">
+<h3>What the Agentic Recipes Change<a class="headerlink" href="#what-the-agentic-recipes-change" title="Link to this heading">#</a></h3>
+<p>Compared with the recommended settings above:</p>
+<ul class="simple">
+<li><p><strong>Full context.</strong> <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">1048576</span></code>, the model’s context window.</p></li>
+<li><p><strong>KV-cache reuse tuned for long sessions.</strong> As with the recommended settings, blocks become reusable after every prefill chunk rather than at the end of the prompt (<code class="docutils literal notranslate"><span class="pre">block_reuse_config.policy</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">all_reusable</span></code>), so requests that share a long prefix can reuse it while it is still being prefilled. On top of that, under cache pressure the sliding-window blocks that end each prompt are kept longest (<code class="docutils literal notranslate"><span class="pre">block_reuse_config.swa_endpoint_rewind_tokens:</span> <span class="pre">1024</span></code>), and the GPU KV pool is split at a fixed ratio between the sliding-window and the full-attention layers (<code class="docutils literal notranslate"><span class="pre">pool_ratio:</span> <span class="pre">[0.25,</span> <span class="pre">0.75]</span></code>, sliding-window layers first).</p></li>
+<li><p><strong>A host-memory KV tier.</strong> <code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code> gives each GPU 160 GiB of host memory for KV blocks evicted from GPU memory, so a session that comes back copies its context back instead of recomputing it. The node needs 640 GiB of host memory for this tier in addition to the server processes: in the measured runs, host memory use peaked at about 851 GiB of 950 GiB. On a host with a different amount of memory, start from a <code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code> per GPU of (host memory - 300 GiB) / 4, in bytes: on the 950 GiB host this gives about the measured 160 GiB.</p></li>
+<li><p><strong>Prefill CUDA graphs</strong> (<code class="docutils literal notranslate"><span class="pre">prefill_cuda_graph_backend:</span> <span class="pre">breakable</span></code> with <code class="docutils literal notranslate"><span class="pre">prefill_capture_num_tokens</span></code>) and the <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> capacity-scheduler policy.</p></li>
+<li><p><strong>Serving-side settings:</strong> <code class="docutils literal notranslate"><span class="pre">num_postprocess_workers:</span> <span class="pre">8</span></code>, <code class="docutils literal notranslate"><span class="pre">stream_interval:</span> <span class="pre">20</span></code> and <code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache:</span> <span class="pre">true</span></code>. Postprocess workers apply to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>; with the LLM API (for example <code class="docutils literal notranslate"><span class="pre">trtllm-eval</span></code>), leave <code class="docutils literal notranslate"><span class="pre">num_postprocess_workers</span></code> unset, or the outputs come back without text.</p></li>
+<li><p><strong>Iteration statistics.</strong> <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval:</span> <span class="pre">40</span></code> records batch, KV-cache and prefix-reuse counters every 40th step and serves them as JSON at <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>. The measured runs had them on; remove both lines if nothing reads <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>.</p></li>
+<li><p><strong>Text only.</strong> <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> skips loading the vision and audio towers, which leaves more GPU memory for the KV cache; image, video and audio requests are rejected. Remove the line to serve multimodal requests.</p></li>
+<li><p><strong>No guided decoding.</strong> The recipes leave out <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code>, so JSON-schema constrained output is not available; tool calls work without it. Adding <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code> enables it, but slows decoding even for requests that do not use it: in 20-minute runs, the p90 output speed per session fell from 152.5 to 128.8 tokens/s at 16 sessions and from 100.7 to 97.4 tokens/s at 24 sessions, with the same total throughput.</p></li>
+<li><p><strong>No speculative decoding.</strong> Currently the DFlash2 drafter does not start with these recipes. It reserves a context buffer sized for <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> in every slot of the executor’s request-slot pool: about 5 GiB per GPU per slot at 1M tokens, and proportionally less for a shorter <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With these recipes the pool has twice <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> plus one slots, so the max-throughput recipe would need 97 slots, 485 GiB per GPU, and the balanced one 49 slots, 245 GiB per GPU, more than the GPU has left after the model weights.</p></li>
+</ul>
+<p>With the same engine settings, minus the serving-side ones that <code class="docutils literal notranslate"><span class="pre">trtllm-eval</span></code> does not take, GSM8K scores 94.92 with the max-throughput recipe and 94.96 with the balanced one.</p>
+</section>
+<section id="choosing-the-concurrency">
+<h3>Choosing the Concurrency<a class="headerlink" href="#choosing-the-concurrency" title="Link to this heading">#</a></h3>
+<p>The two recipes are points of a sweep from 16 to 64 concurrent sessions, in 20-minute runs with these settings (the hour-long results below are the reference):</p>
+<ul class="simple">
+<li><p><strong>Max-throughput: 48 sessions</strong>, the knee of the sweep. 56 and 64 sessions added 2 % and 7 % throughput, while the p90 time to first token rose from 3.0 s to 8.5 s and 9.7 s.</p></li>
+<li><p><strong>Balanced: 24 sessions</strong>, the highest-throughput point whose p90 output speed per session is at least 100 tokens/s. aiperf takes its percentiles over requests, so at p90, one request in ten streams at least that fast. For a different target, pick the point from the output-speed rows below.</p></li>
+</ul>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Concurrent sessions (= <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>)</p></th>
+<th class="head"><p>16</p></th>
+<th class="head"><p>24</p></th>
+<th class="head"><p>32</p></th>
+<th class="head"><p>40</p></th>
+<th class="head"><p>48</p></th>
+<th class="head"><p>56</p></th>
+<th class="head"><p>64</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Total throughput (tokens/s/GPU)</p></td>
+<td><p>13,361</p></td>
+<td><p>16,283</p></td>
+<td><p>22,113</p></td>
+<td><p>24,512</p></td>
+<td><p>27,681</p></td>
+<td><p>28,178</p></td>
+<td><p>29,538</p></td>
+</tr>
+<tr class="row-odd"><td><p>Output speed per session (tokens/s, p50)</p></td>
+<td><p>53.1</p></td>
+<td><p>34.1</p></td>
+<td><p>30.3</p></td>
+<td><p>27.7</p></td>
+<td><p>24.6</p></td>
+<td><p>21.2</p></td>
+<td><p>18.9</p></td>
+</tr>
+<tr class="row-even"><td><p>Output speed per session (tokens/s, p90)</p></td>
+<td><p>152.5</p></td>
+<td><p>100.7</p></td>
+<td><p>83.0</p></td>
+<td><p>72.7</p></td>
+<td><p>68.7</p></td>
+<td><p>67.0</p></td>
+<td><p>65.7</p></td>
+</tr>
+<tr class="row-odd"><td><p>TTFT p90 (s)</p></td>
+<td><p>1.4</p></td>
+<td><p>3.0</p></td>
+<td><p>6.4</p></td>
+<td><p>3.5</p></td>
+<td><p>3.0</p></td>
+<td><p>8.5</p></td>
+<td><p>9.7</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Each concurrency replays a different subset of the traces, so tail latency need not rise steadily with concurrency, as the 32-session point shows. The hour-long runs below cover more of the traces (at 24 sessions, 2,250 requests with a median input of about 101,000 tokens, against 842 requests and 79,000 tokens in the sweep), which is why their results differ from the sweep’s.</p>
+</section>
+<section id="measuring-with-agentx">
+<h3>Measuring with AgentX<a class="headerlink" href="#measuring-with-agentx" title="Link to this heading">#</a></h3>
+<p>The numbers come from the AgentX scenario of SemiAnalysis’s <a class="reference external" href="https://github.com/SemiAnalysisAI/agentx-harness">agentx-harness</a> (aiperf 0.12.0), which replays the public dataset <a class="reference external" href="https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126"><code class="docutils literal notranslate"><span class="pre">semianalysisai/cc-traces-weka-062126</span></code></a> (Apache-2.0): 393 Claude Code sessions with their sub-agents, recorded as each request’s input and output length and its prefix overlap with earlier requests. The pinned harness commit installs as the <code class="docutils literal notranslate"><span class="pre">aiperf</span></code> package, version 0.12.0, so it needs no separate aiperf install; give it its own virtual environment, since it replaces any other <code class="docutils literal notranslate"><span class="pre">aiperf</span></code>. To measure a server the same way:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"git+https://github.com/SemiAnalysisAI/agentx-harness.git@104c7c8086666385fbf3962911b55f68bf08a04a"</span>
+
+aiperf<span class="w"> </span>profile<span class="w"> </span>--scenario<span class="w"> </span>agentx<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--url<span class="w"> </span>http://localhost:8000<span class="w"> </span>--endpoint<span class="w"> </span>/v1/chat/completions<span class="w"> </span>--endpoint-type<span class="w"> </span>chat<span class="w"> </span>--streaming<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--model<span class="w"> </span><span class="si">${</span><span class="nv">MODEL</span><span class="si">}</span><span class="w"> </span>--tokenizer<span class="w"> </span><span class="si">${</span><span class="nv">MODEL</span><span class="si">}</span><span class="w"> </span>--tokenizer-trust-remote-code<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--public-dataset<span class="w"> </span>semianalysis_cc_traces_weka_062126<span class="w"> </span>--num-dataset-entries<span class="w"> </span><span class="m">393</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--max-context-length<span class="w"> </span><span class="m">1048576</span><span class="w"> </span>--concurrency<span class="w"> </span><span class="m">48</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--benchmark-duration<span class="w"> </span><span class="m">3600</span><span class="w"> </span>--benchmark-grace-period<span class="w"> </span><span class="m">30</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--warmup-requests-per-lane<span class="w"> </span><span class="m">10</span><span class="w"> </span>--warmup-grace-period<span class="w"> </span><span class="m">1800</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--trace-idle-gap-cap-seconds<span class="w"> </span><span class="m">300</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--trajectory-start-min-ratio<span class="w"> </span><span class="m">0</span>.25<span class="w"> </span>--trajectory-start-max-ratio<span class="w"> </span><span class="m">0</span>.75<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--use-server-token-count<span class="w"> </span>--random-seed<span class="w"> </span><span class="m">42</span><span class="w"> </span>--failed-request-threshold<span class="w"> </span><span class="m">0</span>.10<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--stats-interval<span class="w"> </span><span class="m">30</span><span class="w"> </span>--slice-duration<span class="w"> </span><span class="m">1</span>.0<span class="w"> </span>--no-gpu-telemetry<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--output-artifact-dir<span class="w"> </span>agentx-results
+</pre></div>
+</div>
+<p>Notes on the measurement:</p>
+<ul class="simple">
+<li><p>Each replayed session starts between 25 % and 75 % of the way into its trace, and each of the concurrent sessions first replays 10 warm-up requests, so the measured hour starts with a populated cache.</p></li>
+<li><p>Total throughput counts input and output tokens; about 96 % of the input tokens are served from the prefix cache.</p></li>
+<li><p>The chat template writes the current date into each prompt, so a date change during a run invalidates every cached prefix. Start the server with a <code class="docutils literal notranslate"><span class="pre">TZ</span></code> whose date does not change during the run.</p></li>
+<li><p>With <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">musespark</span></code>, a response whose few output tokens are all reasoning has no <code class="docutils literal notranslate"><span class="pre">content</span></code>, and aiperf counts it as a failed request.</p></li>
+</ul>
+<p>Results of one measured hour per recipe (2026-11-18), on one GB300 NVL node (4 GPUs) at commit <code class="docutils literal notranslate"><span class="pre">39f06858fe</span></code> of the main branch, with the checkpoint <code class="docutils literal notranslate"><span class="pre">meta-models/Muse-Spark-Open-816B-A42B-NVFP4</span></code> (revision <code class="docutils literal notranslate"><span class="pre">4239e4db</span></code>):</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Recipe</p></th>
+<th class="head"><p>Sessions</p></th>
+<th class="head"><p>Total (tokens/s/GPU)</p></th>
+<th class="head"><p>Output (tokens/s/GPU)</p></th>
+<th class="head"><p>Output speed per session (tokens/s, p50 / p90)</p></th>
+<th class="head"><p>TTFT (s, p50 / p90 / p99)</p></th>
+<th class="head"><p>Inter-token latency p50 (ms)</p></th>
+<th class="head"><p>Prefix-cache hits</p></th>
+<th class="head"><p>Failed requests</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Max-throughput</p></td>
+<td><p>48</p></td>
+<td><p>26,403</p></td>
+<td><p>177</p></td>
+<td><p>24.4 / 65.4</p></td>
+<td><p>1.3 / 2.6 / 11.6</p></td>
+<td><p>40.7</p></td>
+<td><p>95.9 %</p></td>
+<td><p>6 of 2,997 (0.2 %)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Balanced</p></td>
+<td><p>24</p></td>
+<td><p>19,486</p></td>
+<td><p>145</p></td>
+<td><p>42.4 / 103.6</p></td>
+<td><p>0.9 / 2.0 / 7.5</p></td>
+<td><p>23.2</p></td>
+<td><p>96.6 %</p></td>
+<td><p>5 of 2,250 (0.2 %)</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</section>
+<section id="testing-api-endpoint">
+<h2>Testing API Endpoint<a class="headerlink" href="#testing-api-endpoint" title="Link to this heading">#</a></h2>
+<section id="health-check">
+<h3>Health Check<a class="headerlink" href="#health-check" title="Link to this heading">#</a></h3>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>-s<span class="w"> </span>-o<span class="w"> </span>/dev/null<span class="w"> </span>-w<span class="w"> </span><span class="s2">"Status: %{http_code}\n"</span><span class="w"> </span><span class="s2">"http://localhost:8000/health"</span>
+</pre></div>
+</div>
+<p>When the <code class="docutils literal notranslate"><span class="pre">Status:</span> <span class="pre">200</span></code> code is returned, the server is ready for queries. Note that the very first query may take longer due to initialization and compilation.</p>
+</section>
+<section id="basic-test">
+<h3>Basic Test<a class="headerlink" href="#basic-test" title="Link to this heading">#</a></h3>
+<p>After the TensorRT LLM server shows <code class="docutils literal notranslate"><span class="pre">Application</span> <span class="pre">startup</span> <span class="pre">complete</span></code>, you can send requests to the server.</p>
+<p>The checkpoint’s chat template has four reasoning efforts: <code class="docutils literal notranslate"><span class="pre">low</span></code>, <code class="docutils literal notranslate"><span class="pre">medium</span></code>, <code class="docutils literal notranslate"><span class="pre">high</span></code>, and <code class="docutils literal notranslate"><span class="pre">xhigh</span></code>, the default. Reasoning tokens count toward <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>: at the default effort, a small <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> can be spent entirely on reasoning and leave <code class="docutils literal notranslate"><span class="pre">content</span></code> empty. The examples below set <code class="docutils literal notranslate"><span class="pre">&quot;reasoning_effort&quot;:</span> <span class="pre">&quot;low&quot;</span></code>; raise the effort and <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> together for harder prompts. The server maps the other OpenAI effort values onto the template’s levels: <code class="docutils literal notranslate"><span class="pre">max</span></code> becomes <code class="docutils literal notranslate"><span class="pre">xhigh</span></code>, and <code class="docutils literal notranslate"><span class="pre">none</span></code> and <code class="docutils literal notranslate"><span class="pre">minimal</span></code> become <code class="docutils literal notranslate"><span class="pre">low</span></code>, because the template cannot turn reasoning off.</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>http://localhost:8000/v1/chat/completions<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span>-d<span class="w"> </span><span class="s1">'{</span>
+<span class="s1">    "model": "/path/to/musespark-open-checkpoint",</span>
+<span class="s1">    "messages": [</span>
+<span class="s1">        {</span>
+<span class="s1">            "role": "user",</span>
+<span class="s1">            "content": "Where is New York?"</span>
+<span class="s1">        }</span>
+<span class="s1">    ],</span>
+<span class="s1">    "max_tokens": 1024,</span>
+<span class="s1">    "temperature": 0,</span>
+<span class="s1">    "reasoning_effort": "low"</span>
+<span class="s1">}'</span><span class="w"> </span>-w<span class="w"> </span><span class="s2">"\n"</span>
+</pre></div>
+</div>
+<p>The response should contain a <code class="docutils literal notranslate"><span class="pre">choices[0].message.content</span></code> field completing the request, plus a <code class="docutils literal notranslate"><span class="pre">usage</span></code> section with the token counts. With <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">musespark</span></code>, the model’s reasoning is returned separately in <code class="docutils literal notranslate"><span class="pre">choices[0].message.reasoning_content</span></code>.</p>
+</section>
+<section id="guided-decoding-test">
+<h3>Guided Decoding Test<a class="headerlink" href="#guided-decoding-test" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code> in the configuration, constrained JSON output is available through the standard <code class="docutils literal notranslate"><span class="pre">response_format</span></code> field:</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>http://localhost:8000/v1/chat/completions<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span>-d<span class="w"> </span><span class="s1">'{</span>
+<span class="s1">    "model": "/path/to/musespark-open-checkpoint",</span>
+<span class="s1">    "messages": [{"role": "user", "content": "Give me a city and its country as JSON."}],</span>
+<span class="s1">    "max_tokens": 1024,</span>
+<span class="s1">    "reasoning_effort": "low",</span>
+<span class="s1">    "response_format": {"type": "json_object"}</span>
+<span class="s1">}'</span><span class="w"> </span>-w<span class="w"> </span><span class="s2">"\n"</span>
+</pre></div>
+</div>
+<p>With <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">musespark</span></code>, the model writes its reasoning before the constrained answer, so the reasoning tokens count toward <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> here as well; the JSON object is returned in <code class="docutils literal notranslate"><span class="pre">choices[0].message.content</span></code>.</p>
+</section>
+</section>
+<section id="benchmarking-performance">
+<h2>Benchmarking Performance<a class="headerlink" href="#benchmarking-performance" title="Link to this heading">#</a></h2>
+<p>Launch the server with the deployment YAML that you want to measure, as described in <a class="reference internal" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a>. From a machine that can reach the server, choose the input length, output length, and concurrency for your workload:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">MODEL</span><span class="o">=</span>/path/to/musespark-open-checkpoint
+<span class="nv">HOST</span><span class="o">=</span>localhost
+<span class="nv">PORT</span><span class="o">=</span><span class="m">8000</span>
+<span class="nv">ISL</span><span class="o">=</span><span class="m">8192</span>
+<span class="nv">OSL</span><span class="o">=</span><span class="m">1024</span>
+<span class="nv">CONCURRENCIES</span><span class="o">=</span><span class="s2">"1 32 256"</span>
+<span class="nv">NUM_ROUNDS</span><span class="o">=</span><span class="m">5</span>
+<span class="nv">RESULT_DIR</span><span class="o">=</span>/path/to/musespark-open-results
+
+mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RESULT_DIR</span><span class="si">}</span><span class="s2">"</span>
+
+<span class="k">for</span><span class="w"> </span>concurrency<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="si">${</span><span class="nv">CONCURRENCIES</span><span class="si">}</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">    </span>python3<span class="w"> </span>-m<span class="w"> </span>tensorrt_llm.serve.scripts.benchmark_serving<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--model<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">MODEL</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--host<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">HOST</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--port<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">PORT</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--dataset-name<span class="w"> </span>random<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--random-ids<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--tokenize-on-client<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--random-input-len<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">ISL</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--random-output-len<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">OSL</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--num-prompts<span class="w"> </span><span class="s2">"</span><span class="k">$((</span><span class="nv">concurrency</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nv">NUM_ROUNDS</span><span class="k">))</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--max-concurrency<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">concurrency</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--ignore-eos<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--trust-remote-code<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--save-result<span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--result-dir<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RESULT_DIR</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">        </span>--result-filename<span class="w"> </span><span class="s2">"concurrency_</span><span class="si">${</span><span class="nv">concurrency</span><span class="si">}</span><span class="s2">.json"</span>
+<span class="k">done</span>
+</pre></div>
+</div>
+<p>Before running the benchmark, adjust <code class="docutils literal notranslate"><span class="pre">ISL</span></code> and <code class="docutils literal notranslate"><span class="pre">OSL</span></code> for the server configuration being measured. Their sum must not exceed the server’s <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>.</p>
+<section id="key-metrics">
+<h3>Key Metrics<a class="headerlink" href="#key-metrics" title="Link to this heading">#</a></h3>
+<section id="time-to-first-token-ttft">
+<h4>Time to First Token (TTFT)<a class="headerlink" href="#time-to-first-token-ttft" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p>The typical time elapsed from when a request is sent until the first output token is generated.</p></li>
+</ul>
+</section>
+<section id="time-per-output-token-tpot-and-inter-token-latency-itl">
+<h4>Time Per Output Token (TPOT) and Inter-Token Latency (ITL)<a class="headerlink" href="#time-per-output-token-tpot-and-inter-token-latency-itl" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p>TPOT is the typical time required to generate each token <em>after</em> the first one.</p></li>
+<li><p>ITL is the typical time delay between the completion of one token and the completion of the next.</p></li>
+<li><p>Both TPOT and ITL ignore TTFT.</p></li>
+</ul>
+</section>
+<section id="end-to-end-e2e-latency">
+<h4>End-to-End (E2E) Latency<a class="headerlink" href="#end-to-end-e2e-latency" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p>The typical total time from when a request is submitted until the final token of the response is received.</p></li>
+</ul>
+</section>
+<section id="total-token-throughput">
+<h4>Total Token Throughput<a class="headerlink" href="#total-token-throughput" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p>The combined rate at which the system processes both input (prompt) tokens and output (generated) tokens.</p></li>
+</ul>
+</section>
+</section>
+</section>
+<section id="troubleshooting-tips">
+<h2>Troubleshooting Tips<a class="headerlink" href="#troubleshooting-tips" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><strong>Startup fails with a paged-context FMHA error naming head dimension 64 on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>:</strong> chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on <code class="docutils literal notranslate"><span class="pre">SM103</span></code> (<code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code>); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.</p></li>
+<li><p><strong>CUDA out-of-memory errors:</strong> Reduce <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With DFlash2 on B200, see the batch sizes in <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>.</p></li>
+<li><p><strong>The server stops making progress (0 % GPU utilization) with speculative decoding:</strong> if the configuration also sets <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code>, remove it unless requests need structured output (see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>).</p></li>
+<li><p><strong>Disaggregated serving produces attention-kernel errors:</strong> Set <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS=-fallback</span></code> in the server environment for the affected configuration.</p></li>
+<li><p><strong>Startup refuses the cache transceiver configuration:</strong> keep the defaults (<code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code>, <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.</p></li>
+<li><p><strong>Model fails to load:</strong> Make sure the checkpoint path is a complete Hugging Face-format Muse Spark Open checkpoint with its tokenizer and processor files.</p></li>
+<li><p><strong>Tool calls or reasoning content not parsed:</strong> Pass <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">musespark</span></code> and <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">musespark</span></code> on the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> command line; <code class="docutils literal notranslate"><span class="pre">auto</span></code> resolves to <code class="docutils literal notranslate"><span class="pre">musespark</span></code> only for a local checkpoint directory.</p></li>
+<li><p><strong>GPU utilization:</strong> For performance issues, check GPU utilization with <code class="docutils literal notranslate"><span class="pre">nvidia-smi</span></code> while the server is running.</p></li>
+</ul>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="deployment-guide-for-gpt-oss-on-trtllm.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+
+
+              
+                <dialog id="pst-secondary-sidebar-modal" tabindex="-1"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#introduction">Introduction</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#models">Models</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#feature-support-notes">Feature Support Notes</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deployment-steps">Deployment Steps</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#run-docker-container">Run Docker Container</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#recommended-performance-settings">Recommended Performance Settings</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#key-yaml-options">Key YAML Options</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#tensor-parallel-size-moe-expert-parallel-size"><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#kv-cache-config"><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#cuda-graph-config"><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-chunked-prefill"><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#guided-decoding-backend"><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#attn-backend-allreduce-strategy-moe-config-backend"><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> / <code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#trust-remote-code"><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code></a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-inputs">Multimodal Inputs</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#speculative-decoding">Speculative Decoding</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#agentic-workloads">Agentic Workloads</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#what-the-agentic-recipes-change">What the Agentic Recipes Change</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#choosing-the-concurrency">Choosing the Concurrency</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#measuring-with-agentx">Measuring with AgentX</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#testing-api-endpoint">Testing API Endpoint</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#health-check">Health Check</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#basic-test">Basic Test</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#guided-decoding-test">Guided Decoding Test</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#benchmarking-performance">Benchmarking Performance</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#key-metrics">Key Metrics</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#time-to-first-token-ttft">Time to First Token (TTFT)</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#time-per-output-token-tpot-and-inter-token-latency-itl">Time Per Output Token (TPOT) and Inter-Token Latency (ITL)</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#end-to-end-e2e-latency">End-to-End (E2E) Latency</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#total-token-throughput">Total Token Throughput</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#troubleshooting-tips">Troubleshooting Tips</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+<a class="footer-brand logo" href="https://www.nvidia.com">
+  <img src="../_static/nvidia-logo-horiz-rgb-1c-blk-for-screen.svg" class="logo__image only-light" alt="NVIDIA"/>
+  <img src="../_static/nvidia-logo-horiz-rgb-1c-wht-for-screen.svg" class="logo__image only-dark" alt="NVIDIA"/>
+</a></div>
+      
+        <div class="footer-item">
+
+<div class="footer-links">
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-policy/">Privacy Policy</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-center/">Your Privacy Choices</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/terms-of-service/">Terms of Service</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/accessibility/">Accessibility</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/company-policies/">Corporate Policies</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/product-security/">Product Security</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/contact/">Contact</a>
+  
+  
+  
+</div>
+</div>
+      
+        <div class="footer-item">
+
+
+
+
+  <p class="copyright">
+    
+      Copyright © 2025, NVidia.
+      <br/>
+    
+  </p>
+</div>
+      
+        <div class="footer-item">
+<div class="extra_footer">
+  
+  <p>Last updated on December 08, 2026.</p>
+  
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  
+</div></div>
+      
+    </div>
+  
+  
+  
+</div>
+
+  </footer>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+KV Cache Connector under VSWA
+=============================
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/1921d69f852a4cae110b7414739a24e1d5f8d818/examples/llm-api/llm_kv_cache_connector_vswa.py.
+
+.. literalinclude:: ../../../examples/llm-api/llm_kv_cache_connector_vswa.py
+    :lines: 1-14,18-359
+    :language: python
+    :linenos:
