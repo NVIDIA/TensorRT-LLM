@@ -3548,6 +3548,7 @@ def test_megamoe_cutedsl_mpi_bootstrap_keeps_executor_cuda_device(monkeypatch):
     moe.ep_size = 8
     mpi_comm = MagicMock()
     mpi_comm.bcast.return_value = ("10.0.0.5", 29500, False, None)
+    mpi_comm.allreduce.side_effect = lambda val: val
     local_mpi_comm = MagicMock()
     init_process_group = MagicMock()
     set_device = MagicMock()
@@ -3590,6 +3591,7 @@ def _patch_megamoe_cutedsl_bootstrap(monkeypatch, *, rank, world, bcast, allgath
 
     mpi_comm = MagicMock()
     mpi_comm.bcast.side_effect = bcast
+    mpi_comm.allreduce.side_effect = lambda val: val
     if allgather is not None:
         mpi_comm.allgather.side_effect = allgather
     init_process_group = MagicMock()
@@ -3677,7 +3679,14 @@ def _unresolvable_hostname(name):
 def test_megamoe_cutedsl_mpi_bootstrap_loopback_on_single_host(monkeypatch):
     """With an unresolvable hostname, loopback serves ranks on rank 0's host."""
     store = MagicMock(port=41234)
-    tcp_store = MagicMock(return_value=store)
+
+    def fake_tcp_store(*_args, **kwargs):
+        fd = kwargs.get("master_listen_fd")
+        if fd is not None:
+            os.close(fd)
+        return store
+
+    tcp_store = MagicMock(side_effect=fake_tcp_store)
     monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
     monkeypatch.setattr(socket, "gethostbyname", _unresolvable_hostname)
@@ -3692,24 +3701,43 @@ def test_megamoe_cutedsl_mpi_bootstrap_loopback_on_single_host(monkeypatch):
     moe._maybe_init_torch_dist_under_mpi()
 
     tcp_store.assert_called_once_with(
-        "127.0.0.1", 0, 4, is_master=True, timeout=ANY, wait_for_workers=False
+        "127.0.0.1",
+        ANY,
+        4,
+        is_master=True,
+        timeout=ANY,
+        wait_for_workers=False,
+        master_listen_fd=ANY,
     )
-    mpi_comm.bcast.assert_called_once_with(("127.0.0.1", 41234, True, None), root=0)
-    mpi_comm.allgather.assert_called_once_with("node0")
+    mpi_comm.allgather.assert_called_once_with(True)
     init_process_group.assert_called_once()
+
+
+def _reject_udp_route_probe(monkeypatch):
+    orig_socket = socket.socket
+
+    def fake_socket(family=socket.AF_INET, sock_type=socket.SOCK_STREAM, *args, **kwargs):
+        if sock_type == socket.SOCK_DGRAM:
+            raise OSError("no route")
+        return orig_socket(family, sock_type, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", fake_socket)
 
 
 @pytest.mark.cpu_only
 def test_megamoe_cutedsl_mpi_bootstrap_loopback_across_hosts_raises_on_every_rank(
     monkeypatch,
 ):
-    """Loopback cannot reach rank 0 from another host; every rank must raise.
+    """Loopback with no address reaching rank 0's listener raises on every rank.
 
     A peer on another host would otherwise dial its own loopback and wait
     alone until the store timeout while rank 0 waits in init_process_group.
     """
-    hostnames = ["node0", "node0", "node1", "node1"]
+    import psutil
+
     monkeypatch.setattr(socket, "gethostbyname", _unresolvable_hostname)
+    monkeypatch.setattr(psutil, "net_if_addrs", (lambda: {}))
+    _reject_udp_route_probe(monkeypatch)
     monkeypatch.setattr(
         dist,
         "TCPStore",
@@ -3723,41 +3751,53 @@ def test_megamoe_cutedsl_mpi_bootstrap_loopback_across_hosts_raises_on_every_ran
         return obj
 
     moe, mpi_comm, init_process_group = _patch_megamoe_cutedsl_bootstrap(
-        monkeypatch, rank=0, world=4, bcast=bcast, allgather=lambda obj: hostnames
+        monkeypatch,
+        rank=0,
+        world=4,
+        bcast=bcast,
+        allgather=lambda obj: [obj, obj, False, False],
     )
-    with pytest.raises(RuntimeError, match="span several hosts"):
+    with pytest.raises(RuntimeError, match="loopback"):
         moe._maybe_init_torch_dist_under_mpi()
     init_process_group.assert_not_called()
 
-    # A peer on the other host receives the same payload, joins the same
-    # allgather, and raises before dialing the loopback store.
+    # A peer on another host receives the same payload, cannot reach loopback,
+    # joins the same allgather, and raises before dialing the final store.
     peer_store = MagicMock()
     monkeypatch.setattr(dist, "TCPStore", peer_store)
-    monkeypatch.setattr(socket, "gethostname", (lambda: "node1"))
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        MagicMock(side_effect=ConnectionRefusedError("unreachable")),
+    )
     peer, peer_comm, peer_init = _patch_megamoe_cutedsl_bootstrap(
         monkeypatch,
         rank=2,
         world=4,
         bcast=lambda obj, root: sent[0],
-        allgather=lambda obj: hostnames,
+        allgather=lambda obj: [True, True, obj, obj],
     )
-    with pytest.raises(RuntimeError, match="span several hosts"):
+    with pytest.raises(RuntimeError, match="loopback"):
         peer._maybe_init_torch_dist_under_mpi()
-    peer_comm.allgather.assert_called_once_with("node1")
+    peer_comm.allgather.assert_called_once_with(False)
     peer_store.assert_not_called()
     peer_init.assert_not_called()
 
 
 @pytest.mark.cpu_only
 def test_megamoe_cutedsl_mpi_bootstrap_resolved_loopback_across_hosts_raises(monkeypatch):
-    """A hostname that resolves to loopback is treated like an unresolvable one.
+    """A hostname resolving to loopback with no reachable fallback raises on every rank.
 
     Debian and Ubuntu map the hostname to 127.0.1.1 in /etc/hosts, so
-    resolution succeeds, but a rank on another host still cannot reach it.
+    resolution succeeds, but without a reachable non-loopback address a rank on
+    another host still cannot reach rank 0's listener.
     """
-    hostnames = ["node0", "node0", "node1", "node1"]
+    import psutil
+
     monkeypatch.setattr(socket, "gethostbyname", (lambda name: "127.0.1.1"))
     monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
+    monkeypatch.setattr(psutil, "net_if_addrs", (lambda: {}))
+    _reject_udp_route_probe(monkeypatch)
     monkeypatch.setattr(
         dist,
         "TCPStore",
@@ -3768,12 +3808,12 @@ def test_megamoe_cutedsl_mpi_bootstrap_resolved_loopback_across_hosts_raises(mon
         rank=0,
         world=4,
         bcast=lambda obj, root: obj,
-        allgather=lambda obj: hostnames,
+        allgather=lambda obj: [obj, obj, False, False],
     )
-    with pytest.raises(RuntimeError, match=r"got loopback 127\.0\.1\.1.*span several hosts"):
+    with pytest.raises(RuntimeError, match=r"127\.0\.1\.1.*loopback"):
         moe._maybe_init_torch_dist_under_mpi()
-    mpi_comm.bcast.assert_called_once_with(("127.0.1.1", 41234, True, None), root=0)
-    mpi_comm.allgather.assert_called_once_with("node0")
+    mpi_comm.bcast.assert_called_once()
+    mpi_comm.allgather.assert_called_once_with(True)
     init_process_group.assert_not_called()
 
 
@@ -4236,43 +4276,52 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
+@pytest.mark.cpu_only
 def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
-    server, whose model runs in its own MPI world. The bootstrap must then
-    rendezvous over MPI and overwrite the stale variables.
+    server, whose model runs in its own split MPI communicator. The bootstrap
+    must rendezvous over that model communicator with a fresh TCPStore without
+    mutating the process environment and bind NCCL to the executor's selected GPU.
     """
+    import tensorrt_llm._utils as utils
+
     mpi_comm = MagicMock()
-    mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None)
+    store = MagicMock()
+    tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()
 
-    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    monkeypatch.setattr(utils, "mpi_comm", (lambda: mpi_comm))
+    monkeypatch.setattr(utils, "mpi_rank", (lambda: 1))
+    monkeypatch.setattr(utils, "mpi_world_size", (lambda: 4))
+    monkeypatch.setattr(dist, "is_available", (lambda: True))
+    monkeypatch.setattr(dist, "is_initialized", (lambda: False))
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
+    monkeypatch.setattr(torch.cuda, "is_available", (lambda: True))
+    monkeypatch.setattr(torch.cuda, "device_count", (lambda: 8))
+    monkeypatch.setattr(torch.cuda, "current_device", (lambda: 5))
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "5")
+    monkeypatch.setenv("WORLD_SIZE", "8")
 
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "model-host"
-    assert os.environ["MASTER_PORT"] == "29501"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
+    tcp_store.assert_called_once_with("model-host", 29501, 4, is_master=False, timeout=ANY)
+    assert os.environ["MASTER_ADDR"] == "outer-host"
+    assert os.environ["MASTER_PORT"] == "29400"
+    assert os.environ["RANK"] == "5"
+    assert os.environ["WORLD_SIZE"] == "8"
     init_process_group.assert_called_once_with(
         backend="nccl",
-        rank=2,
+        store=store,
+        rank=1,
         world_size=4,
-        device_id=None,
+        device_id=torch.device("cuda", 5),
     )
 
 

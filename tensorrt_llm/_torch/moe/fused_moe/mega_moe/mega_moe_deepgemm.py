@@ -626,11 +626,10 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Initialize torch.distributed from mpi4py when running under TRT-LLM's MPI executor.
 
         Safe to call collectively: every MPI rank reaches MegaMoE's
-        ``__init__`` synchronously during model build. Rank 0 picks a
-        free port and bcasts (host, port) so single- and multi-node both
-        work; the retry on RuntimeError absorbs the close()→bind() race
-        on busy hosts. ``device_id`` uses intra-node local rank because
-        ``global_rank % device_count`` is wrong on multi-node launches.
+        ``__init__`` synchronously during model build. Rank 0 hosts a fresh
+        OS-assigned ``TCPStore`` on port 0 over TRT-LLM's configured MPI
+        communicator (``mpi_comm()``) without mutating ``os.environ``, and
+        ``device_id`` binds NCCL to the CUDA device the executor selected.
         """
         from tensorrt_llm._torch.distributed.initialization import ensure_deepgemm_torch_distributed
 
