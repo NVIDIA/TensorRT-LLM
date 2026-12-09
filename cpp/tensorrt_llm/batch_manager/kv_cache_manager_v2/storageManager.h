@@ -1408,10 +1408,7 @@ public:
     {
     }
 
-    ~EvictionLock()
-    {
-        unlock();
-    }
+    ~EvictionLock() noexcept;
 
     EvictionLock(EvictionLock const&) = delete;
     EvictionLock& operator=(EvictionLock const&) = delete;

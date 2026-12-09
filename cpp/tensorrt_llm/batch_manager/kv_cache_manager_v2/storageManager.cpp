@@ -1302,7 +1302,7 @@ void StorageManager::groupColdLayout(ColdLayout& layout)
     {
         // A codec batching class (life cycles the codec treats alike) may now lie in two pool groups of this
         // layout, and a migration batch has one destination pool group: cut the classes along the pool groups.
-        // Every member of a class names the same codec behaviour, so the smallest member of each part stands for it.
+        // Every member of a class names the same codec behavior, so the smallest member of each part stands for it.
         auto const codecClasses = layout.batchingLayerGroupIds;
         for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
         {
@@ -6199,6 +6199,14 @@ TypedVec<PoolGroupIndex, float> StorageManager::constrainPoolGroupRatio(
     // have to be: _needAdjustment treats this as a prediction of the allocator's own output
     // and re-fires until the two agree.
     return normalizeToRatio(gpuStorage.allMediaBytes(slotCountList));
+}
+
+EvictionLock::~EvictionLock() noexcept
+{
+    if (!mPages.empty())
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { unlock(); });
+    }
 }
 
 void EvictionLock::lock(SharedPtr<Page> page)

@@ -221,7 +221,7 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
 //! entry), a request that needs a page back only kReturn entries, an algorithm's transfer only kAlgorithm /
 //! kBoth entries.
 //!
-//! THE RULE: a cell can be taken exactly when a behaviour defines it. The matrix is the BASE DEFAULT of the level
+//! THE RULE: a cell can be taken exactly when a behavior defines it. The matrix is the BASE DEFAULT of the level
 //! list (B1 to B4), then the cells of the configured method (LevelTransitionCell, in order). The constructor validates
 //! the result (V1 to V8) and throws std::invalid_argument with one sentence that names the pair or the level.
 //! Nothing falls back at run time.
@@ -258,7 +258,7 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
 //!       that is not read in place has at least one kReturn entry.
 //!   V6  validateLifeCycles(): no chain ends in a level where a life cycle that can fall into it has no slots.
 //!   V7  a LOW level of the GPU group has at least one kPressure / kAlgorithm / kBoth entry into it: a low GPU
-//!       level that no behaviour fills is a configuration error.
+//!       level that no behavior fills is a configuration error.
 //!   V8  when memory pressure sends the pages of level 0 into a LOW level (the kPressure / kBoth entry of row
 //!       0) that is NOT read in place, that level and every level on its chain has a kReturn entry to level 0:
 //!       a page a request still writes, and a page that is not read in place, fall along that chain and must
@@ -702,7 +702,7 @@ private:
                 level = next;
             }
         }
-        // V7: a compressed GPU level that no behaviour fills.
+        // V7: a compressed GPU level that no behavior fills.
         for (CacheLevel dst{1}; dst < mNumLevels; ++dst)
         {
             if (!mCompressedGpuLevels[dst])
@@ -720,7 +720,7 @@ private:
             {
                 throw std::invalid_argument("cache level " + std::to_string(dst.value())
                     + " is a compressed GPU level that nothing fills: no pressure or algorithm entry leads into "
-                    + "it; configure a behaviour that defines one, or do not build the level");
+                    + "it; configure a behavior that defines one, or do not build the level");
             }
         }
     }

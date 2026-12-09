@@ -4438,6 +4438,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
             }
             auto [migrationRecorder, dropRecorder] = caches.front()->_migrationRecorders();
             storage.transferPages(dstLevel, items, evictDestination, migrationRecorder, dropRecorder);
+            residentLock.unlock();
         }
     }
     catch (...)
