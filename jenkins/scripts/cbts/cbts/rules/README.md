@@ -15,13 +15,13 @@ for the overall CBTS architecture.
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
-| `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), and the exact VisualGen serve schema |
+| `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
 | `spec_dec.py` | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (each excl. docs) |
 | `modeling_v2.py` | `ModelingV2Rule` | `modelingv2only` | `tensorrt_llm/_torch/modeling_v2/**`, `cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake` (excl. docs); per target or family for changes under `models/` and `catalog/<category>/`, from paths and imports |
 | `agent_flow.py` | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) → the single `CPU-AgentFlow-UnitTest` stage; not test-db-driven |
 | `openengine.py` | `OpenEngineRule` | `openengineonly` | `tensorrt_llm/grpc/openengine/**` (excl. docs) → the `l0_cpu` block containing `unittest/grpc/openengine/` |
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
-| `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template and developer-assistant folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
+| `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
 
 ## PythonFormattingRule
 
@@ -276,7 +276,7 @@ Outcomes:
 
 ## VisualGenRule
 
-Path-only rule. Claims source files under `examples/visual_gen/`,
+Claims source files under `examples/visual_gen/`,
 `scripts/visualgen_eval/`, `tensorrt_llm/_torch/visual_gen/`,
 `tensorrt_llm/media/`, and `tensorrt_llm/visual_gen/` (excluding documentation,
 which `DocsRule` handles). It also claims the exact generated schema
@@ -290,7 +290,12 @@ used as test fixtures (e.g. `examples/visual_gen/cat_piano.png` and
 loaded by `tests/unittest/_torch/visual_gen/`), so edits to them must
 still force VG stages.
 
-Block selection — entry-pattern based only:
+A family in `_torch/visual_gen/modeling_v2/models/<family>/` with a `pipeline_registry.py` selects its routed suites under `visual_gen/modeling_v2/<family>/` and its mirrored unit tests. A family router or native family change runs the family. Changes under the Modeling V2 catalog also select the VisualGen targets that transitively import the entry.
+
+VisualGen native libraries build with `cpp/cmake/modules/modeling_v2.cmake` and link `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`. A change to either selects the native CMake test and the consumers of every VisualGen native source, together with `ModelingV2Rule`'s selection under `testsonly`. A VisualGen V2 native source in a family without `pipeline_registry.py` selects every VG entry.
+
+Changes under `_torch/visual_gen/modeling_v2/catalog/` select the mirrored operation tests, the routed targets that import the operation directly or through helpers, and the CPU operation-contract checks. Changes to a routed family or target’s `ops/` also run the CPU contract checks. Changes to the shared `OpWrapper` base select every routed VisualGen family and its catalog consumers.
+
 VisualGen has no `condition.terms.backend` of its own; VG entries
 live in `backend: pytorch` and `backend: tensorrt` blocks. A block
 "belongs to VG" iff any of its `tests:` entries lives under a dedicated
@@ -313,15 +318,16 @@ and online benchmarks. PackageSanityCheck and PerfSanity remain enabled.
 
 The CPU suite must contain runnable API stability, serve-schema, lazy-server
 import, and lazy-model-zoo validation. The serving chat/completions examples and
-config-override precedence test must also resolve to stages scheduled in the trigger mode;
-OnDemand stages and optional
-pre-merge multi-GPU stages cannot satisfy this requirement. Missing or filtered
-required validation keeps `scope=None`. Public changes therefore get a wider
+config-override precedence test must also resolve to candidate stages, including
+Post-Merge, OnDemand and multi-GPU stages. The selector checks that validation
+exists and adds it to the candidate set; Groovy applies the user's execution
+scope downstream. Missing, unmapped or filtered required validation keeps
+`scope=None`. Public changes therefore get a wider
 test set than internal VG changes without requiring all unrelated GPU tests.
 
 Outcomes:
 
-- No VG source files in the diff → rule returns `None`.
+- No VG source, imported catalog or shared native build changes → rule returns `None`.
 - VG source touched, all internal (`examples/visual_gen/**`,
   `scripts/visualgen_eval/**`, or `tensorrt_llm/_torch/visual_gen/**`)
   → `scope=visualgenonly`;
@@ -355,7 +361,7 @@ markers in `_SPEC_ENTRY_PATTERNS`:
   `test_redrafter`, `test_ngram`, `test_draft_target_model`,
   `test_ad_speculative_decoding`, `unittest/_torch/speculative/`,
   `test_spec_decoding_metrics`, `test_llmapi_speculative_decoding`,
-  `speculative_decoding_bls`, `test_mtp`.
+  `speculative_decoding_bls`, `test_kimi_k3_specdec`, `test_mtp`.
 - MTP parametrize-id markers: `mtp_nextn` (filtered — see below),
   `_mtp` (covers `throughput_mtp`, `*_mtp1`, `*_mtp3` suffixes).
 
@@ -548,12 +554,15 @@ including at the repository root or under `scripts/` and `jenkins/`.
 | `scripts/bandit.yaml`, `jenkins/license_cpp.json` | External checks |
 | `legacy-files.txt`, `ruff-legacy.toml`, `ruff-legacy-baseline.json` | Legacy lint configuration |
 | `scripts/templates/precommit-legacy-files.j2`, `scripts/templates/pyproject-format-exclude.j2`, `scripts/templates/ruff-legacy.toml.j2` | Lint configuration templates |
+| `scripts/check_mock_interfaces.py`, `tests/test_common/interface_checks.py`, `tests/test_common/interface_checks.md` | Advisory mock-interface checks and documentation |
 
 `OUT_OF_SCOPE_PREFIXES` covers the complete root directories
-`.github/ISSUE_TEMPLATE/`, `.codex/`, and `.claude/`, including new files and all
-file types. The trailing slash preserves the directory boundary: sibling paths
-such as `.github/workflows/` and `.claude-extra/`, and nested paths such as
-`nested/.codex/`, are not exempt. Markdown, reStructuredText, and Python
+`.github/ISSUE_TEMPLATE/`, `.codex/`, `.claude/`, and `skills/`, including new
+files and all file types. `skills/` holds agent skills published to the NVIDIA
+skills catalog; NVSkills CI validates and signs them instead of L0. The trailing
+slash preserves the directory boundary: sibling paths such as
+`.github/workflows/`, `.claude-extra/`, and `skills-extra/`, and nested paths
+such as `nested/.codex/` and `nested/skills/`, are not exempt. Markdown, reStructuredText, and Python
 docstrings inside exempt subtrees do not contribute a docs stage. The input
 loader leaves those Python files available for `OutOfScopeRule` to claim.
 

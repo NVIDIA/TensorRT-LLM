@@ -20,28 +20,51 @@ Uses diffusion-specific wrappers (TrtllmAttention, VanillaAttention)
 that handle metadata preparation internally for simplified usage.
 """
 
-from typing import Optional, Type
+from typing import NamedTuple, Optional, Type
 
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, BaseQuantAttentionConfig
 
 from .interface import AttentionBackend
+
+
+def get_quant_algorithm(
+    quant_attention_config: Optional[BaseQuantAttentionConfig],
+) -> Optional[str]:
+    """
+    Get the algorithm of a quantized attention config.
+
+    Args:
+        quant_attention_config: The quantized attention config, if any.
+
+    Returns:
+        The ``algorithm`` of the config, "default" for a QuantAttentionConfig recipe; None
+        without a config
+    """
+    if quant_attention_config is None:
+        return None
+    return quant_attention_config.algorithm
 
 
 def get_visual_gen_attention_backend(
     backend_name: str,
     sparse_algorithm: Optional[str] = None,
+    quant_algorithm: Optional[str] = None,
 ) -> Type[AttentionBackend]:
     """
-    Get diffusion attention backend class by name and sparse algorithm.
+    Get diffusion attention backend class by name, sparse algorithm and quantization algorithm.
 
     Args:
         backend_name: Backend identifier ("VANILLA", "TRTLLM", "CUDNN", "FLASHINFER", "CUTEDSL", "FA4")
         sparse_algorithm: ``algorithm`` of the sparse attention config, if any. VSA
             ("vsa") and SOL ("sol_attn") have their own TRTLLM and CUTEDSL classes;
             other algorithms, such as skip-softmax, run in the dense class.
+        quant_algorithm: Algorithm of the quantized attention config, if any
+            (``get_quant_algorithm``). DeCo-Attention ("deco_attention") has its own
+            CUTEDSL class; the other recipes, such as VC-Attention, run in the class of
+            their backend.
 
     Returns:
         Diffusion attention backend class
@@ -55,7 +78,8 @@ def get_visual_gen_attention_backend(
         - "FA4": Flash Attention 4; provides higher speedup on Blackwell GPUs (sm100)
                  Requires flash-attn package with cute interface
         - "CUTEDSL": CuTe DSL kernels: dense/SkipSoftmax FMHA, VSA or SOL depending on
-                     ``sparse_algorithm``.
+                     ``sparse_algorithm``. A DeCoQuantAttentionConfig as quant_attention_config
+                     selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV).
         - "CUDNN": cuDNN fused SDPA. Unquantized by default; quant_attention_config
                    selects per-tensor FP8 or block-scaled MXFP8 (Blackwell).
     """
@@ -78,6 +102,10 @@ def get_visual_gen_attention_backend(
         from .sparse.sol.backend import SOLCuTeDSLAttention
 
         return SOLCuTeDSLAttention
+    elif quant_algorithm == "deco_attention" and backend_name == "CUTEDSL":
+        from .cute_dsl import DeCoAttention
+
+        return DeCoAttention
     elif backend_name == "VANILLA":
         from .vanilla import VanillaAttention
 
@@ -107,6 +135,71 @@ def get_visual_gen_attention_backend(
         from .vanilla import VanillaAttention
 
         return VanillaAttention
+
+
+class PaddingSupport(NamedTuple):
+    """What the dense attention backend of a config takes for the padding of a sequence.
+
+    Attributes:
+        supports_mask: The backend takes ``key_padding_mask``.
+        supports_length: The backend takes ``valid_seq_len``.
+        requires_trailing: The padding must follow the tokens; also true for a backend that
+            takes only the length.
+    """
+
+    supports_mask: bool
+    supports_length: bool
+    requires_trailing: bool
+
+    @property
+    def supports_padding(self) -> bool:
+        """Whether the backend can attend a padded sequence at all."""
+        return self.supports_mask or self.supports_length
+
+
+def get_padding_support(attention_config: AttentionConfig) -> PaddingSupport:
+    """
+    Get what the dense attention backend of a config takes for the padding of a sequence.
+
+    A model hands a backend that takes a mask the mask, and one that takes only the length the
+    length; a backend that takes neither cannot attend a padded sequence.
+
+    Args:
+        attention_config: AttentionConfig that selects the backend and its quantization recipe.
+
+    Returns:
+        PaddingSupport of the backend class under that recipe
+    """
+    # A config object without the field carries no quantization recipe.
+    quant_attention_config = getattr(attention_config, "quant_attention_config", None)
+    backend_cls = get_visual_gen_attention_backend(
+        attention_config.backend, quant_algorithm=get_quant_algorithm(quant_attention_config)
+    )
+    supports_mask = backend_cls.support_key_padding_mask()
+    supports_length = backend_cls.support_valid_seq_len()
+    # The quantized recipes of these backends run on kernels without padding: FLASHINFER rejects
+    # a mask and TRTLLM the valid prefix.
+    if quant_attention_config is not None:
+        backend = attention_config.backend.upper()
+        supports_mask = supports_mask and backend != "FLASHINFER"
+        supports_length = supports_length and backend != "TRTLLM"
+    requires_trailing = backend_cls.requires_trailing_padding() or (
+        supports_length and not supports_mask
+    )
+    return PaddingSupport(supports_mask, supports_length, requires_trailing)
+
+
+def is_quant_excluded(recipe: BaseQuantAttentionConfig, module_name: Optional[str]) -> bool:
+    """Match attention quantization exclusions against qualified and relative layer paths."""
+    if not recipe.ignore:
+        return False
+    if module_name is None:
+        raise ValueError("Attention ignore requires a module_name for matching layer paths.")
+    matcher = QuantConfig(exclude_modules=recipe.ignore)
+    relative_name = module_name.split(".", 1)[1] if "." in module_name else module_name
+    return matcher.is_module_excluded_from_quantization(
+        module_name
+    ) or matcher.is_module_excluded_from_quantization(relative_name)
 
 
 def create_attention(
@@ -158,8 +251,11 @@ def create_attention(
     is_vsa = sparse_algorithm == "vsa"
     is_sol = sparse_algorithm == "sol_attn"
 
+    recipe = getattr(attention_config, "quant_attention_config", None)
     backend_name = backend.upper()
-    attn_cls = get_visual_gen_attention_backend(backend_name, sparse_algorithm)
+    attn_cls = get_visual_gen_attention_backend(
+        backend_name, sparse_algorithm, get_quant_algorithm(recipe)
+    )
 
     if is_vsa:
         sparse_params = kwargs.pop("sparse_params", None)
@@ -171,9 +267,9 @@ def create_attention(
         kwargs["sparse_params"] = sparse_config.to_sparse_params()
 
     # Forward the validated quantization recipe to TRTLLM, cuDNN, FlashInfer, or the dense CuTe DSL
-    # FMHA backend.
-    if attention_config is not None and attention_config.quant_attention_config is not None:
-        kwargs["quant_attention_config"] = attention_config.quant_attention_config
+    # FMHA or DeCo-Attention backend.
+    if recipe is not None:
+        kwargs["quant_attention_config"] = recipe
     if backend_name == "TRTLLM":
         if attention_metadata_state is None:
             raise ValueError(

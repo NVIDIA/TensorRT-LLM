@@ -6,7 +6,7 @@ import copy
 import math
 import re
 from functools import lru_cache
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -14,6 +14,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
                           PreTrainedModel)
+from transformers.image_utils import is_scaled_image as _is_scaled_image
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VisionPatchEmbed, Qwen2_5_VisionTransformerPretrainedModel)
@@ -33,7 +34,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams)
+    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -74,16 +75,59 @@ from .modeling_auto import AutoModelForCausalLM
 from .modeling_multimodal_encoder import MultimodalEncoderMixin
 from .modeling_multimodal_encoder import \
     prepare_encoder_attn_metadata as _prepare_qwen_vl_vision_attn_metadata
-from .modeling_multimodal_mixin import MultimodalModelMixin
+from .modeling_multimodal_mixin import (EncoderGroup, MultimodalModelMixin,
+                                        _encode_per_modality_tower,
+                                        _get_per_modality_tower_embeddings,
+                                        encode_multimodal_by_groups,
+                                        make_multimodal_encoder_model_config)
 from .modeling_multimodal_utils import (
     _install_processor_output_validation_filter, find_input_mm_embeds,
-    fuse_input_embeds, get_attached_multimodal_embeddings,
-    get_multimodal_embeddings)
+    fuse_input_embeds, get_attached_multimodal_embeddings)
 from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              filter_weights, register_auto_model,
                              register_vision_encoder)
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
+
+
+def _qwen_processor_for_media(processor, kwargs, images, videos):
+    """Set per-request rescaling while keeping HF's other options in their original scope."""
+    if "do_rescale" in kwargs:
+        return processor
+
+    def scaled_arrays(items):
+        # A black image or clip fits in [0, 1] even in a batch of raw pixels.
+        return isinstance(items[0], np.ndarray) and all(
+            np.issubdtype(item.dtype, np.floating) and _is_scaled_image(item)
+            for item in items if isinstance(item, np.ndarray))
+
+    rescale = {}
+    if images:
+        rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
+                                        or scaled_arrays(images))
+    if videos:
+        rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
+                                        or scaled_arrays(videos))
+    if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
+        kwargs["do_rescale"] = next(iter(rescale.values()), True)
+        return processor
+
+    local = processor
+    for name, value in rescale.items():
+        if name in kwargs:
+            kwargs[name] = {"do_rescale": value, **kwargs[name]}
+            continue
+        # Creating a modality dictionary would hide caller options such as
+        # frame sampling in Transformers 5.5. Adjust only the component default.
+        attr = "image_processor" if name == "images_kwargs" else "video_processor"
+        component = getattr(processor, attr)
+        if component.do_rescale != value:
+            if local is processor:
+                local = copy.copy(processor)
+            component = copy.copy(component)
+            component.do_rescale = value
+            setattr(local, attr, component)
+    return local
 
 
 def _prepare_qwen_vl_mrope_config(
@@ -141,6 +185,32 @@ def _prepare_qwen_vl_mrope_config(
                 0, mrope_delta_read_seq_slots).unsqueeze(1)
 
     return mrope_config
+
+
+def _pad_qwen_vl_mrope_deltas(inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Pad the MRoPE generation deltas of breakable prefill graph inputs.
+
+    `_prepare_qwen_vl_mrope_config` gives one delta per generation request.
+    Pad them to the token count so their shape does not depend on the batch.
+    Updates and returns `inputs`.
+    """
+    mrope_config = inputs.get("mrope_config")
+    if mrope_config is None or "mrope_rotary_cos_sin" not in mrope_config:
+        return inputs
+    num_tokens = inputs["inputs_embeds"].shape[0]
+    padded_deltas = torch.zeros((num_tokens, 1),
+                                dtype=torch.int32,
+                                device=inputs["inputs_embeds"].device)
+    deltas = mrope_config.get("mrope_position_deltas")
+    if deltas is not None:
+        if deltas.numel() > num_tokens:
+            raise ValueError(
+                "MRoPE generation deltas exceed the prefill token count")
+        # Generation kernels index deltas from zero, without a context-request offset.
+        padded_deltas[:deltas.numel()].copy_(deltas.reshape(-1, 1))
+    inputs["mrope_config"] = dict(mrope_config,
+                                  mrope_position_deltas=padded_deltas)
+    return inputs
 
 
 class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
@@ -441,6 +511,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                                     multimodal_data,
                                                     mm_item_order)
         if metadata is not None:
+            item_grids = {}
             for modality in ("image", "video"):
                 modality_data = multimodal_data.get(modality)
                 grid_key = "image_grid_thw" if modality == "image" else "video_grid_thw"
@@ -449,6 +520,20 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                     metadata.input_partitions[
                         modality] = _qwen_vision_input_partitions(
                             multimodal_data, modality, metadata)
+                    item_grids[modality] = [{
+                        grid_key: grid
+                    } for grid in modality_data[grid_key].tolist()]
+            if item_grids:
+                # Each item's grid, in prompt order. The standalone encoder
+                # returns it with the item's embedding: a prefill worker that
+                # gets the embedding without this encoder's mRoPE positions
+                # (for example from an embedding cache) needs the grid to
+                # build them. It is read here, on the host, because that
+                # encoder moves the grids to the GPU before its forward.
+                multimodal_data["multimodal_embedding_metadata"] = [
+                    item_grids[modality][index]
+                    for modality, index in metadata.item_refs
+                ]
         return metadata
 
     # ------------------------------------------------------------------
@@ -1215,11 +1300,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             videos = [video_data.frames for video_data in video_datas]
         else:
             videos = None
-        do_rescale = True
-        if images and isinstance(images[0], torch.Tensor):
-            do_rescale = False
-        if videos and isinstance(videos[0][0], torch.Tensor):
-            do_rescale = False
+        proc_kwargs = dict(mm_processor_kwargs)
+        processor = _qwen_processor_for_media(self.processor, proc_kwargs,
+                                              images, videos)
         # transformers 5.x's ``ProcessorMixin._merge_kwargs`` strictly
         # validates per-modality kwargs against the processor's TypedDict.
         # Processor *output* keys (``video_grid_thw``, ``pixel_values``, ...)
@@ -1229,13 +1312,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # 'video_grid_thw'``. ``_install_processor_output_validation_filter``
         # (called from ``__init__``) installs a process-wide filter that drops
         # those keys before the validator sees them.
-        return self.processor(text=[text],
-                              images=images,
-                              videos=videos,
-                              padding=True,
-                              do_rescale=do_rescale,
-                              return_tensors='pt',
-                              **mm_processor_kwargs)
+        return processor(text=[text],
+                         images=images,
+                         videos=videos,
+                         padding=True,
+                         return_tensors='pt',
+                         **proc_kwargs)
 
     def _postprocess(self, input_ids: torch.IntTensor) -> torch.IntTensor:
         # Keep image / vision / video placeholders in-vocab; the model engine
@@ -1279,29 +1361,28 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             'cpu').to(torch.int32).clone()
         return mrope_config
 
-    @staticmethod
-    def _infer_image_grid_thw(num_tokens: int,
-                              spatial_merge_size: int) -> List[int]:
-        if num_tokens <= 0:
-            raise ValueError(
-                f"Image embedding must contain at least one token, got {num_tokens}"
-            )
-        llm_grid_h = int(num_tokens**0.5)
-        while llm_grid_h > 1 and num_tokens % llm_grid_h != 0:
-            llm_grid_h -= 1
-        llm_grid_w = num_tokens // llm_grid_h
-        return [
-            1,
-            llm_grid_h * spatial_merge_size,
-            llm_grid_w * spatial_merge_size,
-        ]
-
     def _attach_multimodal_embeddings_impl(
         self,
         inputs: TextPrompt,
-        multimodal_embedding: Dict[str, List[torch.Tensor]],
+        multimodal_embedding: Dict[str, List[Any]],
         sampling_params: SamplingParams,
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        """Attach external image embeddings.
+
+        mRoPE positions depend on each image's grid, which the row count alone
+        does not give. So each image must be passed as
+        ``{"mm_embeddings": tensor, "image_grid_thw": [t, h, w]}``, with the
+        grid from the model's image processor.
+        """
+        # Check support first, so models without it (such as Qwen2-VL) raise
+        # this error instead of asking for a grid.
+        build_disagg_prefill_multimodal_inputs = getattr(
+            self, "build_disagg_prefill_multimodal_inputs", None)
+        if not callable(build_disagg_prefill_multimodal_inputs):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support external multimodal embeddings"
+            )
+
         if not isinstance(multimodal_embedding, dict):
             raise ValueError("multimodal_embedding must be a dictionary")
         if set(multimodal_embedding) != {"image"}:
@@ -1309,23 +1390,38 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 "Only image modality is supported for external multimodal embedding"
             )
 
-        image_embeddings = multimodal_embedding["image"]
-        if isinstance(image_embeddings, torch.Tensor):
-            image_embeddings = [image_embeddings]
+        image_embeddings, item_metadata = split_multimodal_embedding_items(
+            multimodal_embedding["image"])
         if not image_embeddings:
             raise ValueError("At least one image embedding is required")
+        merge_size = self.config.vision_config.spatial_merge_size
+        image_grid_thw = []
         for index, image_embedding in enumerate(image_embeddings):
             if image_embedding.dim() != 2:
                 raise ValueError(
                     f"Image embedding {index} must be rank 2, got shape {tuple(image_embedding.shape)}"
                 )
-
-        build_disagg_prefill_multimodal_inputs = getattr(
-            self, "build_disagg_prefill_multimodal_inputs", None)
-        if not callable(build_disagg_prefill_multimodal_inputs):
-            raise NotImplementedError(
-                f"{type(self).__name__} does not support external multimodal embeddings"
-            )
+            grid = item_metadata[index].get("image_grid_thw")
+            if grid is None:
+                raise ValueError(
+                    f"Image embedding {index} has no image_grid_thw, which "
+                    f"{type(self).__name__} needs for mRoPE positions. Pass "
+                    "each image as {'mm_embeddings': tensor, "
+                    "'image_grid_thw': [t, h, w]}, with the grid from the "
+                    "model's image processor.")
+            grid = torch.as_tensor(grid).flatten().tolist()
+            rows = image_embedding.shape[0]
+            # An image has t == 1. Floats are rejected, not truncated.
+            if (len(grid) != 3 or any(type(size) is not int for size in grid)
+                    or grid[0] != 1 or min(grid) <= 0 or grid[1] % merge_size
+                    or grid[2] % merge_size
+                    or math.prod(grid) != rows * merge_size**2):
+                raise ValueError(
+                    f"image_grid_thw {grid} does not match image embedding "
+                    f"{index}: it must be 3 integers [1, h, w] (t is 1 for "
+                    f"an image), h and w must be multiples of {merge_size}, "
+                    f"and h * w / {merge_size}**2 must equal its {rows} rows.")
+            image_grid_thw.append(grid)
 
         mm_handles = [{
             "tensor_size": tuple(image_embedding.shape)
@@ -1338,18 +1434,10 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # ``mrope_input_ids`` is fed to ``get_mrope_config`` as-is.
         mrope_input_ids = torch.tensor(prompt_token_ids,
                                        dtype=torch.long).unsqueeze(0)
-        spatial_merge_size = self.config.vision_config.spatial_merge_size
-        image_grid_thw = torch.tensor(
-            [
-                self._infer_image_grid_thw(image_embedding.shape[0],
-                                           spatial_merge_size)
-                for image_embedding in image_embeddings
-            ],
-            dtype=torch.long,
-        )
         attention_mask = torch.ones_like(mrope_input_ids)
-        mrope_config = self.get_mrope_config(mrope_input_ids, image_grid_thw,
-                                             None, attention_mask, None)
+        mrope_config = self.get_mrope_config(
+            mrope_input_ids, torch.tensor(image_grid_thw, dtype=torch.long),
+            None, attention_mask, None)
 
         multimodal_data = multimodal_params.multimodal_data
         multimodal_data["multimodal_embedding"] = image_embeddings
@@ -1433,6 +1521,36 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }
+
+
+def _qwen_vision_batch(
+    multimodal_params: List[MultimodalParams],
+    prepare_pixels: Optional[Callable] = None,
+) -> Dict[str, torch.Tensor]:
+    pixels = []
+    grids = []
+    for modality, pixel_key in (("image", "pixel_values"),
+                                ("video", "pixel_values_videos")):
+        for param in multimodal_params:
+            bucket = param.multimodal_data.get(modality)
+            if bucket is None:
+                continue
+            value = bucket[pixel_key]
+            if prepare_pixels is not None:
+                value = prepare_pixels(value, bucket)
+            pixels.append(value)
+            grids.append(bucket[f"{modality}_grid_thw"])
+    return {
+        "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
+        "grid_thw": grids[0] if len(grids) == 1 else torch.cat(grids),
+    }
+
+
+def _qwen_vision_groups(
+    encode: Callable,
+    build_batched_input: Callable = _qwen_vision_batch,
+) -> Tuple[EncoderGroup, ...]:
+    return (EncoderGroup(("image", "video"), encode, build_batched_input), )
 
 
 class Qwen2VisionModelBase(nn.Module):
@@ -1550,81 +1668,26 @@ class Qwen2VisionModelBase(nn.Module):
                            converted_weights,
                            params_map=pattern_mapping)
 
-    def _parse_and_batch_multimodal_data(
-        self, multimodal_params: List[MultimodalParams]
-    ) -> Tuple[Dict[str, Any], Dict[str, List[Any]]]:
+    def _encode_batched(self, pixel_values: torch.Tensor,
+                        grid_thw: torch.Tensor) -> torch.Tensor:
+        embed = self.visual(pixel_values, grid_thw=grid_thw)
+        if isinstance(embed, BaseModelOutputWithPooling):
+            embed = embed.pooler_output
+        return embed
 
-        pixel_values_list = []
-        pixel_values_videos_list = []
-        image_grid_thw_list = []
-        video_grid_thw_list = []
-
-        for multimodal_param in multimodal_params:
-            # Process images if present
-            if multimodal_param.multimodal_data.get("image") is not None:
-                pixel_values_list.append(
-                    multimodal_param.multimodal_data["image"]["pixel_values"])
-                image_grid_thw_list.append(
-                    multimodal_param.multimodal_data["image"]["image_grid_thw"])
-
-            # Process videos if present
-            if multimodal_param.multimodal_data.get("video") is not None:
-                pixel_values_videos_list.append(
-                    multimodal_param.multimodal_data["video"]
-                    ["pixel_values_videos"])
-                video_grid_thw_list.append(
-                    multimodal_param.multimodal_data["video"]["video_grid_thw"])
-
-        # Concatenate tensors
-        mm_content_dict = {}
-        if pixel_values_list:
-            mm_content_dict["pixel_values"] = torch.cat(
-                pixel_values_list,
-                dim=0) if len(pixel_values_list) > 1 else pixel_values_list[0]
-        if pixel_values_videos_list:
-            mm_content_dict["pixel_values_videos"] = torch.cat(
-                pixel_values_videos_list,
-                dim=0) if len(pixel_values_videos_list
-                              ) > 1 else pixel_values_videos_list[0]
-
-        # Prepare extra data
-        mm_extra_data = {}
-        if image_grid_thw_list:
-            mm_extra_data["image_grid_thw"] = torch.cat(
-                image_grid_thw_list, dim=0) if len(
-                    image_grid_thw_list) > 1 else image_grid_thw_list[0]
-        if video_grid_thw_list:
-            mm_extra_data["video_grid_thw"] = torch.cat(
-                video_grid_thw_list, dim=0) if len(
-                    video_grid_thw_list) > 1 else video_grid_thw_list[0]
-
-        return mm_content_dict, mm_extra_data
+    @property
+    def mm_encoder_groups(self) -> Tuple[EncoderGroup, ...]:
+        return _qwen_vision_groups(self._encode_batched)
 
     @nvtx_range("Qwen2VisionModelBase forward()")
     @torch.inference_mode()
-    def forward(self, multimodal_params: List[MultimodalParams]):
-
-        mm_content_data, mm_extra_data = self._parse_and_batch_multimodal_data(
-            multimodal_params)
-        pixel_values = mm_content_data.get("pixel_values", None)
-        pixel_values_videos = mm_content_data.get("pixel_values_videos", None)
-
-        image_grid_thw = mm_extra_data.get("image_grid_thw", None)
-        video_grid_thw = mm_extra_data.get("video_grid_thw", None)
-
-        embeds = []
-        if pixel_values is not None:
-            embed = self.visual(pixel_values, grid_thw=image_grid_thw)
-            if isinstance(embed, BaseModelOutputWithPooling):
-                embed = embed.pooler_output
-            embeds.append(embed)
-
-        if pixel_values_videos is not None:
-            embed = self.visual(pixel_values_videos, grid_thw=video_grid_thw)
-            if isinstance(embed, BaseModelOutputWithPooling):
-                embed = embed.pooler_output
-            embeds.append(embed)
-        return embeds
+    def forward(
+            self,
+            multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
+        return [
+            encode_multimodal_by_groups(self.mm_encoder_groups,
+                                        multimodal_params, self)
+        ]
 
 
 class Qwen2_5_VLVisionAttention(Attention):
@@ -1662,22 +1725,18 @@ class Qwen2_5_VLVisionAttention(Attention):
             # hidden_size; don't inherit head_dim mirrored from the text
             # sub-config onto the top-level pretrained_config.
             head_dim=config.hidden_size // config.num_heads,
+            # Vision attention runs from the outer VL wrapper (outside the
+            # compiled LM region). A registered layer would take
+            # `attn_custom_op_inplace` under torch.compile or a breakable
+            # CUDA graph, which looks `attention_metadata` up in the global
+            # `extra_attrs` -- the LM decoder's metadata, set by
+            # `DecoderRunner._model_forward` -- so vision FMHA would get the
+            # LM's S/num_contexts with vision's head_dim and dispatch fails
+            # (`FMHA kernels are not found ... D: <vision_head_dim>`).
+            # Unregistered, `forward_impl` takes the eager path that uses
+            # vision's own `attn_metadata`.
+            register_to_config=False,
         )
-        # Vision attention runs from the outer VL wrapper (outside the
-        # compiled LM region). When `set_torch_compiling(True)` is set
-        # for the LM, `forward_impl` would otherwise dispatch vision
-        # through `attn_custom_op_inplace`, which looks
-        # `attention_metadata` up in the global `extra_attrs` --
-        # that slot is populated by `DecoderRunner._model_forward` with
-        # the LM decoder's metadata, so vision FMHA receives the LM's
-        # S/num_contexts with vision's head_dim and dispatch fails
-        # (`FMHA kernels are not found ... D: <vision_head_dim>`).
-        # Unregister so `forward_impl` falls back to the eager path
-        # that uses vision's own `attn_metadata`.
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers",
-                                         {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def apply_rope(self,
                    q: torch.Tensor,
@@ -2188,6 +2247,15 @@ class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
             raise RuntimeError(
                 "Vision encoder AttentionMetadata is not initialized. "
                 "It must be set up before the encoder forward runs.")
+        # Inline encoding can batch more image and video segments than the
+        # item scheduler's startup capacity.
+        num_segments = len(seq_lens)
+        if (num_segments > attn_metadata.max_num_requests
+                and not attn_metadata.is_cuda_graph):
+            token_capacity = max(attn_metadata.max_num_tokens, sum(seq_lens))
+            attn_metadata = self.metadata_cls(max_num_requests=num_segments,
+                                              max_num_tokens=token_capacity,
+                                              kv_cache_manager=None)
         return _prepare_qwen_vl_vision_attn_metadata(seq_lens,
                                                      attn_metadata,
                                                      max_seq_len=max_seq_len)
@@ -2280,9 +2348,6 @@ class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
         return hidden_states
 
 
-_QWEN_VISION_BATCHED_FIELD = MultimodalItemPartition()
-
-
 def _qwen_vision_item_partitions(
     param: MultimodalParams,
     modality: str,
@@ -2317,9 +2382,10 @@ def _qwen_vision_input_partitions(
     else:
         patch_counts = tuple(t * h * w for t, h, w in grids.tolist())
     return {
-        pixel_key: MultimodalItemPartition(item_lengths=patch_counts),
-        grid_key: _QWEN_VISION_BATCHED_FIELD,
-        "second_per_grid_ts": _QWEN_VISION_BATCHED_FIELD,
+        pixel_key: MultimodalItemPartition.packed(patch_counts),
+        grid_key: MultimodalItemPartition.batched(),
+        "second_per_grid_ts": MultimodalItemPartition.batched(),
+        "vision_normalization": MultimodalItemPartition.shared(),
     }
 
 
@@ -2329,6 +2395,12 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
     }
 
     supports_mm_encoder_item_scheduling = True
+    supports_multimodal_breakable_cuda_graph = True
+    supports_mm_encoder_data_parallel = True
+
+    @property
+    def mm_encoder_groups(self) -> Tuple[EncoderGroup, ...]:
+        return getattr(self.mm_encoder, "mm_encoder_groups", ())
 
     def get_multimodal_item_partitions(
         self,
@@ -2348,6 +2420,13 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
         # NOTE: Setting disable_fuse_rope to True to do mrope fusion in the model engine by pre-computing rotary_cos_sin in the model engine
         disable_fuse_rope = kwargs.get('disable_fuse_rope', False)
         model_config.pretrained_config.disable_fuse_rope = disable_fuse_rope
+        # Checkpoints set tie_word_embeddings only at the top level, but the LM
+        # is built from text_config, which lacks it in transformers>=5.
+        text_config = getattr(model_config.pretrained_config, 'text_config',
+                              None)
+        if text_config is not None:
+            text_config.tie_word_embeddings = (
+                model_config.pretrained_config.tie_word_embeddings)
         # In transformers 5.x, rope_scaling is a property that reads
         # rope_parameters, which may not exist on Qwen2_5_VLConfig.
         # Use getattr to safely check and initialize.
@@ -2385,29 +2464,19 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
                             device='cuda'),
                 persistent=False)
 
-        llm_model_config = copy.deepcopy(model_config)
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         text_config = getattr(llm_model_config.pretrained_config, 'text_config',
                               None)
         if text_config is not None:
             llm_model_config.pretrained_config = text_config
         llm_model_config.pretrained_config.disable_fuse_rope = disable_fuse_rope
         llm_model_config.pretrained_config.architectures = ["Qwen2ForCausalLM"]
-        # The LM's attention modules look themselves up in the global
-        # `extra_attrs` that `DecoderRunner._model_forward` binds via
-        # `with_model_extra_attrs(self._model.extra_attrs)` -- the
-        # outer wrapper's dict. Without sharing, `llm_model_config`
-        # carries a deep-copied dict, so LM `attn_custom_op_inplace`
-        # (used under `set_torch_compiling(True)`) fails its layer
-        # lookup and the piecewise-CUDA-graph dynamo trace blows up
-        # at the LM's `o_proj` call. Vision attention unregisters
-        # itself from this dict in `Qwen2_5_VLVisionAttention.__init__`
-        # so it does not poison LM lookups.
-        llm_model_config.extra_attrs = model_config.extra_attrs
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
         # Normal worker owns encoder. MM E/P prefill worker gets attached embeddings.
         if not _is_mm_disagg():
-            mm_encoder_config = copy.deepcopy(model_config)
+            mm_encoder_config = make_multimodal_encoder_model_config(
+                model_config)
             self.mm_encoder = Qwen2VisionModelBase(
                 mm_encoder_config, kwargs.get('vision_model_class', None))
         else:
@@ -2429,6 +2498,18 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
     @property
     def mm_token_ids(self) -> torch.Tensor:
         return self._mm_token_ids
+
+    @property
+    def text_embedding_layer(self):
+        return self.llm.model.embed_tokens
+
+    @property
+    def embedding_dim(self) -> int:
+        return self.text_embedding_layer.embedding_dim
+
+    @property
+    def embedding_dtype(self) -> torch.dtype:
+        return self.text_embedding_layer.weight.dtype
 
     def init_mrope_embedding(self, model_config: ModelConfig[PretrainedConfig]):
         config = model_config.pretrained_config
@@ -2461,21 +2542,22 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
     def infer_max_seq_len(self) -> int:
         return self.llm.infer_max_seq_len()
 
+    def prepare_breakable_cuda_graph_inputs(
+            self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        return _pad_qwen_vl_mrope_deltas(
+            super().prepare_breakable_cuda_graph_inputs(inputs))
+
+    def breakable_cuda_graph_input_buffers(self) -> tuple[torch.Tensor, ...]:
+        if hasattr(self, 'mrope_rotary_cos_sin_workspace'):
+            return (self.mrope_rotary_cos_sin_workspace, )
+        return ()
+
     def encode_multimodal_inputs(self,
                                  multimodal_params: List[MultimodalParams],
                                  **encoder_kwargs: Any) -> torch.Tensor:
-        """Uniform encoder entry (``MultimodalModelMixin`` contract).
-
-        Runs the vision encoder over ``multimodal_params`` and returns the
-        embeddings as a single tensor (Qwen folds any deepstack streams into
-        the hidden dim, so the single-tensor contract holds). Used by the
-        startup memory profiler to invoke the encoder directly; the model's
-        own ``forward`` keeps its custom deepstack fusion path.
-        """
-        mm_embeds = get_multimodal_embeddings(
-            encoder_forward_fn=self.mm_encoder.forward,
-            multimodal_params=list(multimodal_params))
-        return mm_embeds[0]
+        """Encode this local batch of vision inputs."""
+        return _encode_per_modality_tower(self, self.mm_encoder.forward,
+                                          ("image", "video"), multimodal_params)
 
     def apply_llm_torch_compile(self, *, backend: Any, fullgraph: bool) -> None:
         # TODO: Move this hook to MultimodalModelMixin once multimodal models
@@ -2536,8 +2618,9 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
         if len(mm_multimodal_params) > 0:
             # Local encoder present: raw pixels/videos become embeddings here.
             if self.mm_encoder is not None:
-                mm_embeds = get_multimodal_embeddings(
-                    encoder_forward_fn=self.mm_encoder.forward,
+                mm_embeds = _get_per_modality_tower_embeddings(
+                    self,
+                    encoder_forward_fn=self._run_multimodal_encoder,
                     multimodal_params=mm_multimodal_params)
             elif not getattr(self, "support_mm_disagg", False):
                 raise NotImplementedError(

@@ -71,6 +71,31 @@ class TinyMiniMaxH3Transformer(nn.Module):
         self.norm_out.linear = nn.Linear(2, 3, bias=False)
 
 
+class TinyFlux2Transformer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        block = nn.Module()
+        block.ff = nn.Module()
+        block.ff.gate_up_proj = nn.Linear(2, 3, bias=False)
+        block.ff.down_proj = nn.Linear(2, 3, bias=False)
+        self.transformer_blocks = nn.ModuleList([block])
+        self.single_transformer_blocks = nn.ModuleList([TinyAttention()])
+        self.norm_out = nn.Module()
+        self.norm_out.linear = nn.Linear(2, 3, bias=False)
+
+
+class TinyFlux3Transformer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.image_mode_blocks = nn.ModuleList()
+        self.image_cond_mode_blocks = nn.ModuleList()
+        self.txt_mode_blocks = nn.ModuleList()
+        self.single_transformer_blocks = nn.ModuleList([TinyAttention()])
+        self.norm_out = nn.Module()
+        self.norm_out.linear = nn.Linear(2, 3, bias=False)
+        self.proj_out = nn.Linear(2, 3, bias=False)
+
+
 def _add_rank_one_lora_pair(
     tensors: dict[str, torch.Tensor],
     name: str,
@@ -241,6 +266,23 @@ def test_runtime_lora_fuses_qkv_segments(tmp_path: Path) -> None:
     )
 
 
+def test_runtime_lora_applies_transformer_name_map(tmp_path: Path) -> None:
+    class NamedAdapterTransformer(TinyTransformer):
+        @staticmethod
+        def map_runtime_lora_names(names):
+            return {source: "proj" for source, alias in names.items() if alias == "source_proj"}
+
+    model = NamedAdapterTransformer()
+    tensors = {}
+    _add_rank_one_lora_pair(tensors, "model.diffusion_model.source_proj")
+    path = tmp_path / "adapter.safetensors"
+    save_file(tensors, str(path))
+    before = model.proj.weight.detach().clone()
+    report = apply_runtime_lora(model, RuntimeLoRAConfig(path=str(path)))
+    assert report.applied_modules == ("proj",)
+    torch.testing.assert_close(model.proj.weight, before + torch.tensor([[1.0, 0.0]]))
+
+
 def test_runtime_lora_maps_minimax_h3_turbo_names(tmp_path: Path) -> None:
     model = TinyMiniMaxH3Transformer()
     with torch.no_grad():
@@ -314,6 +356,55 @@ def test_runtime_lora_does_not_map_minimax_aliases_for_other_transformers(
     )
 
     with pytest.raises(ValueError, match="Runtime LoRA skipped 3 adapter target"):
+        apply_runtime_lora(model, RuntimeLoRAConfig(path=str(lora_path)))
+
+
+def test_runtime_lora_does_not_map_flux3_aliases_for_other_transformers(
+    tmp_path: Path,
+) -> None:
+    model = TinyFlux2Transformer()
+    lora_path = tmp_path / "adapter.safetensors"
+    tensors: dict[str, torch.Tensor] = {}
+    for name in (
+        "transformer_blocks.0.ff.linear_in",
+        "transformer_blocks.0.ff.linear_out",
+        "diffusion_model.final_layer.image.adaLN_modulation.1",
+    ):
+        _add_rank_one_lora_pair(tensors, name)
+    save_file(tensors, str(lora_path))
+
+    with pytest.raises(ValueError, match="Runtime LoRA skipped 3 adapter target"):
+        apply_runtime_lora(model, RuntimeLoRAConfig(path=str(lora_path)))
+
+
+def test_runtime_lora_skips_unknown_flux3_bfl_names_as_non_targets(tmp_path: Path) -> None:
+    model = TinyFlux3Transformer()
+    lora_path = tmp_path / "adapter.safetensors"
+    tensors: dict[str, torch.Tensor] = {}
+    for name in (
+        "diffusion_model.final_layer.image.linear",
+        "diffusion_model.single_blocks.0.gate_proj",
+    ):
+        _add_rank_one_lora_pair(tensors, name)
+    save_file(tensors, str(lora_path))
+
+    report = apply_runtime_lora(model, RuntimeLoRAConfig(path=str(lora_path), strict=False))
+
+    assert report.applied_modules == ("proj_out",)
+    assert report.skipped_non_targets == 1
+
+
+def test_runtime_lora_rejects_flux3_bfl_and_diffusers_names_for_one_module(
+    tmp_path: Path,
+) -> None:
+    model = TinyFlux3Transformer()
+    lora_path = tmp_path / "adapter.safetensors"
+    tensors: dict[str, torch.Tensor] = {}
+    for name in ("diffusion_model.final_layer.image.linear", "transformer.proj_out"):
+        _add_rank_one_lora_pair(tensors, name)
+    save_file(tensors, str(lora_path))
+
+    with pytest.raises(ValueError, match="both target FLUX 3 module 'proj_out'"):
         apply_runtime_lora(model, RuntimeLoRAConfig(path=str(lora_path)))
 
 

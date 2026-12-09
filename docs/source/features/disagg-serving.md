@@ -102,6 +102,14 @@ The disaggregated server generates this ID itself as a **snowflake** — a self-
 
 Global disaggregated IDs occupy the range `[1 << 40, 2**63)`; worker-local and warm-up request IDs occupy the disjoint range `[0, 1 << 40)`, so the two never collide. If a client supplies its own positive `disagg_request_id`, that value is used verbatim and must be globally unique; when unset, the server mints a snowflake ID as above.
 
+If a request to a worker fails, the disaggregated server handles it as follows:
+
+- **Context requests** are retried under a new ID, up to `max_retries` times (up to 5 for a connection reset or server disconnect). A streaming request that a worker answers with an error status is not retried.
+- **Generation requests** are re-sent, with the same ID, only if they cannot have reached the generation server (connection refused, or reset while being written). Any later failure fails the request, because the generation server may already hold the one-shot KV-cache handoff.
+- **Streams** that fail before the first chunk get an HTTP error status for chat and completions, and an `error` event for Responses and Anthropic Messages.
+
+Set `TRTLLM_DISAGG_NO_RETRY=1` to disable retries. A context request whose frontend-affinity port refuses the connection still moves once to the shared port.
+
 ## Usage
 
 ### Dynamo
@@ -156,6 +164,26 @@ cache_transceiver_config:
 `max_tokens_in_buffer` is best left unset. It bounds how many KV transfers a generation worker admits concurrently, and the built-in default is derived from the model's maximum sequence length, so a small hand-written value only throttles the transfer path.
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
+
+Native multimodal encoder outputs can be published and consumed independently of
+serving protocols. The current path is validated for single-rank Qwen3-VL
+image encoding. `tensorrt_llm._torch.disaggregation.encoder_output` defines the
+input context, encoded-media reference, and local output ownership helpers.
+`NixlEncoderCache` in `encoder_nixl` transfers outputs across hosts using NIXL;
+the caller supplies the peer-transfer callback. Consumers validate the original
+input and model identity before preparing native `MultimodalParams`.
+A claimed output is single-use. Unclaimed outputs can be released idempotently;
+uncertain transfers quarantine their buffers until process exit; normal close
+does not reclaim them.
+Receive quotas bound in-flight and quarantined transfers, not tensors retained
+by successfully admitted generation requests.
+
+Single-rank context workers keep polling pending native sends during shutdown.
+Ordinary idle workers retain their configured polling interval.
+With the C++ transceiver, setting `kv_transfer_timeout_ms: null` removes the
+transfer deadline; an orphaned send can then keep shutdown waiting indefinitely.
+The sender-future polling interval does not impose an overall deadline. Use a
+finite transfer timeout when a bounded transfer wait is required.
 
 ```{warning}
 The C++ cache transceiver (`transceiver_runtime: CPP`, or `null`) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with `backend: NIXL` and KV cache manager V2 on both the context and the generation worker.
@@ -269,9 +297,10 @@ The disaggregated server also serves `/v1/responses`, with both `context_first` 
 - A request with `previous_response_id` is rejected with a 400, because a stored response lives in one worker's memory and a later request may reach another worker. Send the earlier turns in `input` instead.
 - `store` is ignored: nothing is persisted, and the server logs a warning once when a client asks for it.
 
-One limitation applies to `/v1/responses` on every server, disaggregated or not:
+Two limitations apply to `/v1/responses` on every server, disaggregated or not:
 
-- `parallel_tool_calls: false`, and a `tool_choice` other than `auto` or `none` on non-Harmony models, are accepted but not enforced. The server logs a warning once.
+- A `tool_choice` other than `auto` or `none` on non-Harmony models is accepted but not enforced. The server logs a warning once.
+- `parallel_tool_calls: false` ends generation after the first tool call only when the tool parser declares the text that ends one call, as the DeepSeek DSML parsers (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`) do. With other tool parsers, and on Harmony models, it is accepted but not enforced, and the server logs a warning once.
 
 #### Launching disaggregated servers on SLURM clusters
 
@@ -392,6 +421,45 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
+
+### DeepSeek-V4.1 DSpark context KV
+
+For ordinary native KV transfer, enable the same DSpark configuration on both
+context and generation workers, with KV cache manager V2 and the Python/NIXL
+transceiver:
+
+```yaml
+context_servers:
+  speculative_config: &dspark
+    decoding_type: DSpark
+    max_draft_len: 5
+  cache_transceiver_config: &transceiver
+    backend: NIXL
+    transceiver_runtime: PYTHON
+generation_servers:
+  speculative_config: *dspark
+  cache_transceiver_config: *transceiver
+```
+
+The context worker computes draft KV, and generation reads those pages directly
+from the target's KV cache manager after transfer. With decoder bounded replay,
+the pages are request-private and context rebuilds the retained draft window
+after a prefix hit. With decoder bounded replay disabled, the draft pages
+can participate in prefix reuse.
+
+Launch context ranks with `--server_role context`, or set
+`TRTLLM_DISAGG_ROLE=context` before creating a context worker in Python or when
+launching the ranks separately. Without an MoE load balancer
+(`moe_config.load_balancer`), context workers omit the draft head and MoE weights.
+Context workers skip DSpark confidence scheduling. Generation workers can enable
+it with a cost table calibrated for their topology and CUDA graph sizes.
+
+With `bounded_replay_on_generation: false` (the default), a generation-only
+DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
+the mismatched layout at handoff. To migrate, enable the same DSpark configuration
+on both roles or disable it on both, and run the same TensorRT-LLM release on every
+worker. Restart generation workers after updating the context workers because
+generation caches the failed handshake per context endpoint.
 
 ### DeepSeek-V4.1 context decoder weights
 
@@ -535,6 +603,20 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 * `TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT`: Set to `1` to request [PACT protection](#kv-transfer-lifecycle-enforcement-pact) for a supported Python/NIXL profile. Unset or `0` leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
+
+* `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
+  (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
+  KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`
+  runs one stage per entry, and `C/N` sets a fill target `C` with a request budget `N`
+  (`0 < C <= N`, default `N = C`); unlike scalar `8`, `8/8` is a one-stage schedule with a budget.
+  Fill targets are clamped to the executor's admission capacity. Each stage gates its initial fill
+  once and advances after its budget is admitted and all requests have drained, so the client must
+  send exactly the declared requests in order; a request that fails before reaching the generation
+  worker shifts later stages, and a stage left short of its fill target ends the worker after
+  `TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC`. A schedule requires `n=1` requests and one generation
+  worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
+  transitions are logged as `[BENCH-STAGE]`. Under Slurm, set it inside the container (`env
+  TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128 ...`); `srun --export` splits comma-separated values.
 
 * `TRTLLM_NIXL_KVCACHE_BACKEND`: Selects the transport NIXL itself uses. Valid values are `UCX` (default) and `LIBFABRIC`; an unsupported value logs a warning and falls back to `UCX`. `LIBFABRIC` additionally requires a NIXL build carrying the libfabric plugin — see the [disaggregated serving examples](source:examples/disaggregated/README.md).
 
@@ -726,3 +808,54 @@ export LD_LIBRARY_PATH=$(python3 -c "import importlib.util, pathlib; print(pathl
 ```
 
 Because a node can be broken in isolation, a NIXL failure that appears on only one of several otherwise identical nodes is worth checking here first, before spending a full weight load on an environment change.
+
+
+### Native NIXL agent recovery
+
+Agent recovery is automatic for the Python transceiver with C++ NIXL over UCX,
+bounce buffers disabled, and ownership enforcement disabled. Multi-rank recovery uses
+the MPI executor containment path; other launchers retain their existing path.
+It requires bindings that
+expose `TransferStatus.release`; older bindings log
+`NIXL agent recovery requires rebuilt request-release bindings` and retain the
+legacy path. Released terminal peer errors remain request scoped; an unretirable
+native handle fences the local agent and starts recovery. If replaying a peer's
+metadata fails, healthy peers remain available. The sender retains the failed
+descriptor and retries it on a later request, at most once per second per peer,
+without requiring the receiver to send a new registration message. After three
+consecutive failures for one peer, the sender rebuilds its local agent and replays
+every retained descriptor, because a failed load can leave state that blocks
+later loads of the same peer on that agent.
+
+The fence closes new send and receive admission. Pending GEN admissions remain
+queued and return speculative allocations while the agent recovers. New CTX
+prefills also wait; the existing idle poll keeps admission state progressing. Existing
+transfer outcome exchanges propagate failed request IDs and agent availability
+across the ranks sharing a request. Failure cancellation uses the existing
+session cancellation protocol; request resources remain held until every
+participating rank reports physical retirement. Internal failures remain errors,
+including when a user cancellation arrives during retirement.
+
+An interrupted `IN_PROGRESS` handle is not retired by destroying its agent.
+Recovery polls it to a terminal native result before teardown. If the configured
+KV transfer timeout expires, the existing retirement fatal handler retains the
+unresolved memory roots and terminates the executor. Multi-rank MPI recovery requires
+an MPI executor communicator with `MPI_THREAD_MULTIPLE`; startup validates this
+on every rank and warns that MPI/launcher termination can affect other executors
+sharing the job.
+
+The recovery loop checks the deadline between teardown, construction and memory
+registration stages and does not publish a replacement that completed late.
+These checks do not interrupt a blocked native call; there is no additional
+watchdog thread.
+
+Scheduler admission failure consensus is batched every 64 scheduling passes for
+model-parallel replicas, adding at most 63 passes after local stall detection.
+Rank-local attention-DP requests do not add a TP vote. Requests whose transfers
+still hold memory remain visible to the scheduler's capacity-stall hold probe.
+Each stall window selects one newest eligible KV holder (or one newest pending
+context if none holds KV), including starved contexts. After three agreed
+failure rounds without a successful model forward on a real request, the executor escalates
+through its existing event-loop failure containment instead of rejecting new
+requests indefinitely. A successful real-request forward resets that round count;
+rejected candidates, empty batches, padding dummies and warmup do not.

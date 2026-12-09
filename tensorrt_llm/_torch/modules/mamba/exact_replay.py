@@ -35,6 +35,8 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
+import triton
+import triton.language as tl
 from einops import rearrange
 
 from tensorrt_llm._utils import prefer_pinned
@@ -111,6 +113,45 @@ def pin_ssd_autotune_configs() -> None:
     _pinned = True
 
 
+@triton.jit
+def _commit_decode_boundaries(
+    final,
+    cache,
+    slots,
+    positions,
+    has_boundary,
+    chunk_size: tl.constexpr,
+    nheads: tl.constexpr,
+    head_dim: tl.constexpr,
+    dstate: tl.constexpr,
+    stride_slot,
+    stride_head,
+    stride_dim,
+    stride_state,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(1)
+    fold = tl.load(positions + row) == chunk_size - 1
+    if not fold and tl.load(has_boundary + row):
+        return
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    elements = nheads * head_dim * dstate
+    live = offsets < elements
+    if fold:
+        # State passing writes a dense FP32 final state only on this branch.
+        values = tl.load(final + row * elements + offsets, mask=live, other=0.0)
+    else:
+        values = tl.full((BLOCK,), 0, tl.float32)
+    slot = tl.load(slots + row).to(tl.int64)
+    address = (
+        slot * stride_slot
+        + offsets // (head_dim * dstate) * stride_head
+        + (offsets // dstate % head_dim) * stride_dim
+        + offsets % dstate * stride_state
+    )
+    tl.store(cache + address, values, mask=live)
+
+
 def replay_ssd(
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -123,6 +164,7 @@ def replay_ssd(
     initial_states: torch.Tensor | None,
     dt_softplus: bool,
     out: torch.Tensor,
+    decode_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked scan of dense rows that start at their boundary states.
 
@@ -139,6 +181,8 @@ def replay_ssd(
             for zero states.
         dt_softplus: Whether ``dt`` goes through softplus.
         out: Output rows, (b, L, H, P), written in place.
+        decode_positions: For single-chunk decode, only this row of each
+            output and the final states of completed chunks are consumed.
 
     Returns:
         ``(states, final_states)``: ``states[:, c]`` is the FP32 state at the
@@ -149,7 +193,7 @@ def replay_ssd(
     dA_cumsum, dt = _chunk_cumsum_fwd(
         dt, A, chunk_size, dt_bias=dt_bias, dt_softplus=dt_softplus, dt_limit=(0.0, float("inf"))
     )
-    chunk_states = _chunk_state_fwd(B, x, dt, dA_cumsum, states_in_fp32=True)
+    chunk_states = _chunk_state_fwd(B, x, dt, dA_cumsum, boundary_positions=decode_positions)
     states, final_states = _state_passing_fwd(
         rearrange(chunk_states, "... p n -> ... (p n)"),
         dA_cumsum,
@@ -160,13 +204,16 @@ def replay_ssd(
         ),
         chunk_size=chunk_size,
         out_dtype=torch.float32,
+        decode_positions=decode_positions,
     )
     del chunk_states
     states, final_states = (
         rearrange(t, "... (p n) -> ... p n", n=dstate) for t in (states, final_states)
     )
     CB = _bmm_chunk_fwd(C, B, chunk_size, output_dtype=torch.float32)
-    _chunk_scan_fwd(CB, x, dt, dA_cumsum, C, states, D=D, out=out)
+    _chunk_scan_fwd(
+        CB, x, dt, dA_cumsum, C, states, D=D, out=out, output_positions=decode_positions
+    )
     return states, final_states
 
 
@@ -459,8 +506,8 @@ def exact_replay_forward_core(
         for buffer, value in zip(buffers, new):
             buffer[slots, pos] = value
             dense.append(buffer.index_select(0, slots))
-        C_dense = torch.zeros_like(dense[2])
-        C_dense[ar, pos] = C_all[tokens]
+        # Each output row uses only its own C. Decode reads just the row at pos.
+        C_dense = C_all[tokens, None].expand(-1, chunk_size, -1, -1)
         # A row without a boundary starts from the zero state; its slot holds
         # nothing to keep until the row's first chunk folds.
         initial = ssm_states.index_select(0, slots)
@@ -480,8 +527,24 @@ def exact_replay_forward_core(
             initial,
             mixer.delta_softplus,
             out_dense,
+            decode_positions=pos,
         )
         out_all[tokens].copy_(out_dense[ar, pos])
-        # The new token completes the chunk: its end state is the new boundary.
-        fold = (pos == chunk_size - 1)[:, None, None, None]
-        ssm_states.index_copy_(0, slots, torch.where(fold, final, initial, out=final))
+        # Existing boundaries stay in the slot until this row folds. A slot
+        # without a boundary must still clear a previous owner's state.
+        nheads, head_dim, dstate = final.shape[1:]
+        block = 4096
+        grid = (triton.cdiv(nheads * head_dim * dstate, block), len(slots))
+        _commit_decode_boundaries[grid](
+            final,
+            ssm_states,
+            slots,
+            pos,
+            mamba_metadata.replay_has_boundary[rows],
+            chunk_size,
+            nheads,
+            head_dim,
+            dstate,
+            *ssm_states.stride(),
+            BLOCK=block,
+        )

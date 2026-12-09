@@ -242,6 +242,7 @@ def _chunk_state_fwd_kernel(
     dt_ptr,
     dA_cumsum_ptr,
     seq_idx_ptr,
+    boundary_positions_ptr,
     # Matrix dimensions
     hdim,
     dstate,
@@ -312,6 +313,10 @@ def _chunk_state_fwd_kernel(
         seq_idx_ptrs = seq_idx_ptr + offs_k * stride_seq_idx_seqlen
 
     chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
+    if boundary_positions_ptr is not None:
+        # Only a completed decode chunk contributes a new boundary state.
+        if tl.load(boundary_positions_ptr + pid_b) != chunk_size - 1:
+            return
     if HAS_SEQ_IDX:
         seq_idx_last = tl.load(seq_idx_ptr +
                                (chunk_size_limit - 1) * stride_seq_idx_seqlen)
@@ -689,7 +694,8 @@ def _chunk_state_fwd(B,
                      dA_cumsum,
                      seq_idx=None,
                      states=None,
-                     states_in_fp32=True):
+                     states_in_fp32=True,
+                     boundary_positions=None):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     _, _, ngroups, dstate = B.shape
@@ -699,6 +705,9 @@ def _chunk_state_fwd(B,
     assert dA_cumsum.shape == dt.shape
     if seq_idx is not None:
         assert seq_idx.shape == (batch, seqlen)
+    if boundary_positions is not None:
+        assert nchunks == 1 and seq_idx is None
+        assert boundary_positions.shape == (batch,) and boundary_positions.is_contiguous()
     if states is not None:
         assert states.shape == (batch, nchunks, nheads, headdim, dstate)
     else:
@@ -722,6 +731,7 @@ def _chunk_state_fwd(B,
             dt,
             dA_cumsum,
             seq_idx,
+            boundary_positions,
             headdim,
             dstate,
             chunk_size,

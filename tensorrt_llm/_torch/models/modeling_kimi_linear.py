@@ -107,7 +107,6 @@ from typing import (
 )
 
 import torch
-from safetensors import safe_open
 from torch import nn
 
 from ..._utils import get_sm_version, is_sm_100f
@@ -146,7 +145,9 @@ from ..moe.fused_moe import ConfigurableMoE, SiTuActivation, TRTLLMGenFusedMoE, 
 from ..moe.fused_moe.interface import MoESchedulerKind
 from ..moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
 from ..nccl_window_tensor_scope import nccl_window_tensor_scoped_module
+from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
 from ..utils import AuxStreamType, Fp4QuantizedTensor
+from .checkpoints.hf.pinned_safetensors import PinnedSafetensorsFile
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import DecoderModel, register_auto_model, run_concurrently
 
@@ -1654,6 +1655,8 @@ class KimiK3MoERuntime(nn.Module):
 
     # SMs the shared expert's GEMMs keep to beside the routed experts (0: all; set in __init__).
     _shared_sms: int = 0
+    # The routed experts run under per-layer dynamic EPLB (set in __init__).
+    _per_layer_dynamic_eplb: bool = False
 
     def __init__(
         self,
@@ -1777,10 +1780,24 @@ class KimiK3MoERuntime(nn.Module):
             raise RuntimeError(
                 "Kimi K3 requires ConfigurableMoE; ENABLE_CONFIGURABLE_MOE must not be disabled."
             )
-        if self.routed_experts.layer_load_balancer is not None:
+        # Per-layer dynamic EPLB keeps the static resident experts that the checkpoint streams
+        # into and plans its helper slots on the GPU in every forward.
+        self._per_layer_dynamic_eplb = self.routed_experts._load_balancer_uses_replica_plan()
+        backend = self.routed_experts.backend
+        if (
+            self._per_layer_dynamic_eplb
+            and backend.replica_plan_fuses_route_quant
+            and backend.takes_router_logit_partials()
+        ):
+            # forward() writes the latent in the route's overlap; this launch would read it before.
+            raise NotImplementedError(
+                "Kimi K3 under per-layer dynamic EPLB does not support a routed backend that "
+                "quantizes its input in the routing launch."
+            )
+        if self.routed_experts.layer_load_balancer is not None and not self._per_layer_dynamic_eplb:
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "dynamic EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         local_expert_ids = list(self.routed_experts.backend.initial_local_expert_ids)
         if local_expert_ids != list(
@@ -1902,6 +1919,14 @@ class KimiK3MoERuntime(nn.Module):
         return torch.ops.trtllm.dsv3_fused_a_gemm_op(
             hidden_states, projection.weight.t(), None, None
         )
+
+    def _latent_down_into(self, hidden_states: torch.Tensor, latent: torch.Tensor) -> None:
+        """latent_down of ``hidden_states`` written into the preallocated ``latent``."""
+        down = self.routed_expert_down_proj
+        if isinstance(down, nn.Linear):
+            torch.mm(hidden_states, down.weight.t(), out=latent)
+        else:
+            latent.copy_(down(hidden_states))
 
     def _can_fuse_router_down(self, hidden_states: torch.Tensor) -> bool:
         """Whether one fused GEMM can produce the router logits and the latent
@@ -2076,10 +2101,11 @@ class KimiK3MoERuntime(nn.Module):
                 "CUTEDSL, CUTEDSL_FC12, MEGAMOE_DEEPGEMM, and MEGAMOE_CUTEDSL backends; "
                 f"got {model_config.moe_backend!r}."
             )
-        if model_config.moe_load_balancer is not None:
+        load_balancer = model_config.moe_load_balancer
+        if load_balancer is not None and load_balancer.mode != "per_layer_dynamic":
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         mapping = model_config.mapping
         if getattr(mapping, "_dwdp_size", 0) > 1:
@@ -2326,6 +2352,13 @@ class KimiK3MoERuntime(nn.Module):
                 router_logits = self.gate.compute_logits(hidden_states)
             if plan is not None and plan.shared_first:
                 shared_partial = self._issue_shared_gemms(identity)
+        # Per-layer dynamic EPLB: latent_down runs in the route's overlap (below), into this tensor.
+        # The routed experts read their input only after the route.
+        deferred_latent = (
+            hidden_states.new_empty((hidden_states.shape[0], self.moe_hidden_size))
+            if self._per_layer_dynamic_eplb and projected_input is None
+            else None
+        )
         moe_all_reduce = self.routed_experts.all_reduce if self._reduce_routed_output else None
         overlap_shared_allreduce = (
             self._defer_shared_allreduce
@@ -2358,6 +2391,8 @@ class KimiK3MoERuntime(nn.Module):
                         else self.moe_shared_gemm_event
                     )
                 }
+            elif deferred_latent is not None:
+                routed_in = deferred_latent
             else:
                 routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
             if isinstance(routed_in, Fp4QuantizedTensor):
@@ -2412,7 +2447,23 @@ class KimiK3MoERuntime(nn.Module):
         # MegaMoE). The final join includes the shared all-reduce, so it
         # precedes the routed all-reduce: concurrent collectives on different
         # streams can corrupt SYMM_MEM all-reduce state.
-        if shared_partial is not None:
+        if self._per_layer_dynamic_eplb:
+            # The route submits HALO-Q and the helper-weight copy on the copy stream and then
+            # calls ``_overlap``, so latent_down and the shared expert run beside them; MegaMoE
+            # follows without a host wait.
+            shared_box = []
+
+            def _overlap():
+                if deferred_latent is not None:
+                    self._latent_down_into(hidden_states, deferred_latent)
+                shared_box.append(_shared_output())
+
+            with self.routed_experts.load_balancer_overlap(_overlap):
+                routed_out = _routed_output()
+            if not shared_box:
+                raise RuntimeError("Kimi K3 routed experts did not run the load-balancer overlap")
+            shared_out = shared_box[0]
+        elif shared_partial is not None:
             routed_out = _routed_output()
             with torch.cuda.stream(self.shared_expert_stream):
                 shared_out = shared_partial
@@ -3725,6 +3776,25 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         """
         return "PYTHON"
 
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> RecurrentStateSpec:
+        """Declare the KDA state of the linear-attention layers."""
+        from ..modules.kimi_kda.cache_manager import get_kimi_cache_params
+
+        params = get_kimi_cache_params(pretrained_config, quant_config=quant_config)
+        return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the KDA state beside the MLA cache."""
+        from ..modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+
+        return KimiK3HybridCacheManager
+
     # ------------------------------------------------------------------
     # Weight loading (streams the 1.5TB checkpoint; only the rank-local
     # expert slice of each MoE layer is kept: whole experts under MoE EP,
@@ -4047,6 +4117,14 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
             # Lazy source mappings are load-scoped; finish nonblocking H2D
             # work before the caller can release the weights container.
             torch.cuda.synchronize(device)
+            # With the copies done, return the expert stream's cached pinned
+            # blocks to the OS so the rank does not keep its peak page-locked
+            # footprint after load.
+            hec = getattr(torch.cuda, "host_empty_cache", None) or getattr(
+                torch._C, "_host_emptyCache", None
+            )
+            if hec is not None:
+                hec()
 
     def _validate_checkpoint_keys(
         self, weights: Dict[str, torch.Tensor], expected_keys: Set[str], prefix: str
@@ -4396,7 +4474,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         # cgroup and OOM-kills the step (observed repeatedly on GB300
         # trays). Instead, group the rank-local expert tensors by shard file
         # and stream each file through a short-lived handle:
-        # open -> copy -> close (unmap) -> fadvise(DONTNEED).
+        # open -> read -> copy -> close -> fadvise(DONTNEED).
         # The lazy loader records the directory it opened; prefer it over
         # ``_name_or_path``, which transformers no longer populates (it is
         # empty on transformers 5.x, which silently sent the whole load down
@@ -4457,7 +4535,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                 if device.type == "cuda":
                     torch.cuda.set_device(device)
                 path = os.path.join(ckpt_dir, file_name)
-                with safe_open(path, framework="pt", device="cpu") as fh:
+                with PinnedSafetensorsFile(path) as fh:
                     # A job lands here only when every key it needs -- optional
                     # ones included, see the grouping above -- is in this file,
                     # so presence in this file is the whole question.
@@ -4475,7 +4553,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                                 else None
                             ),
                         )
-                # Handle closed -> pages unmapped -> the drop takes effect.
+                # Drop this shard's page cache now that all of its reads are done.
                 drop_file_pages(file_name)
 
             def load_split_file_expert(job, files):
@@ -4484,9 +4562,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                 with ExitStack() as stack:
                     handles = {
                         file_name: stack.enter_context(
-                            safe_open(
-                                os.path.join(ckpt_dir, file_name), framework="pt", device="cpu"
-                            )
+                            PinnedSafetensorsFile(os.path.join(ckpt_dir, file_name))
                         )
                         for file_name in files
                     }

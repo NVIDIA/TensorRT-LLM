@@ -675,7 +675,8 @@
     },
     {
       "allowed_values": [
-        "nvfp4"
+        "nvfp4",
+        "turboquant"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -687,6 +688,11 @@
       "path": "kv_cache_compression_config.skip_rope_quantization"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_compression_config.turboquant_bits"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.attention_dp_events_gather_period_ms"
@@ -695,6 +701,11 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "kv_cache_config.avg_seq_len"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.block_reuse_config.drop_extended_turns"
     },
     {
       "capture_policy": "bool",
@@ -1202,6 +1213,36 @@
       "path": "max_stats_len"
     },
     {
+      "allowed_values": [
+        "off",
+        "oom",
+        "full"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "memory_monitor_config.mode"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "memory_monitor_config.oom_report_interval_s"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "memory_monitor_config.periodic_report_interval_s"
+    },
+    {
+      "capture_policy": "list[int]|none",
+      "kind": "value",
+      "path": "memory_monitor_config.ranks"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "memory_monitor_config.record_stacks"
+    },
+    {
       "capture_policy": "float",
       "kind": "value",
       "path": "mla_skip_correction_threshold"
@@ -1287,6 +1328,15 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "moe_config.load_balancer.num_slots"
+    },
+    {
+      "allowed_values": [
+        "halo_q",
+        "halo_r"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.planner"
     },
     {
       "capture_policy": "int",
@@ -1381,6 +1431,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "multimodal_config.encoder_cache_max_bytes"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "multimodal_config.encoder_data_parallel_size"
     },
     {
       "allowed_values": [
@@ -2437,6 +2492,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "watermark_config.allow_target_only_watermarking"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "watermark_config.alpha"
     },
     {
       "capture_policy": "int",

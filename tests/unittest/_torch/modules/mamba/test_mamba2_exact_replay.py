@@ -578,7 +578,14 @@ def test_exact_replay_state_declares_slot_buffers_and_binds_their_views():
     state.shutdown()
 
 
-def _build_manager(monkeypatch, switch="FORCE_DETERMINISTIC", **manager_kwargs):
+def _build_manager(
+    monkeypatch,
+    switch="FORCE_DETERMINISTIC",
+    *,
+    model_dtype=torch.bfloat16,
+    ssm_dtype=torch.float32,
+    **manager_kwargs,
+):
     """A real Nemotron cache manager (one Mamba2 layer, one attention layer).
 
     ``switch`` names the environment variable that asks for the deterministic
@@ -589,17 +596,10 @@ def _build_manager(monkeypatch, switch="FORCE_DETERMINISTIC", **manager_kwargs):
     if switch is not None:
         monkeypatch.setenv(switch, "1")
     monkeypatch.setattr(mamba2_cache_manager, "get_sm_version", lambda: 100)
+    config = _nemotron_config(model_dtype, ssm_dtype)
     kwargs = dict(
-        mamba_d_state=DSTATE,
-        mamba_d_conv=4,
-        mamba_num_heads=HEADS,
-        mamba_n_groups=GROUPS,
-        mamba_head_dim=HEAD_DIM,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
-        mamba_chunk_size=CHUNK,
+        model_config=SimpleNamespace(pretrained_config=config, quant_config=None),
+        mamba_params=extract_mamba_kv_cache_params(config),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096,
             enable_block_reuse=True,
@@ -608,7 +608,6 @@ def _build_manager(monkeypatch, switch="FORCE_DETERMINISTIC", **manager_kwargs):
             mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_start=[160]),
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -617,7 +616,6 @@ def _build_manager(monkeypatch, switch="FORCE_DETERMINISTIC", **manager_kwargs):
         max_batch_size=4,
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         spec_config=None,
-        layer_mask=[False, True],
         vocab_size=4096,
         dtype=DataType.HALF,
     )
@@ -754,8 +752,8 @@ def test_building_the_manager_pins_the_tiles(monkeypatch):
     "switch, override",
     [
         ("FORCE_DETERMINISTIC", {"is_disagg": True}),
-        ("FORCE_DETERMINISTIC", {"mamba_ssm_cache_dtype": torch.bfloat16}),
-        ("FORCE_DETERMINISTIC", {"mamba_cache_dtype": torch.float16}),
+        ("FORCE_DETERMINISTIC", {"ssm_dtype": torch.bfloat16}),
+        ("FORCE_DETERMINISTIC", {"model_dtype": torch.float16}),
         (None, {}),
     ],
     ids=["disaggregated", "bf16_state", "float16_model", "switch_unset"],
@@ -805,9 +803,10 @@ def test_the_flashinfer_ssd_switch_is_reported_as_unused(monkeypatch, value, war
         manager.shutdown()
 
 
-def _nemotron_config():
+def _nemotron_config(model_dtype=torch.bfloat16, ssm_dtype=torch.float32):
     """The fields of a Nemotron-H config that the cache geometry is read from."""
     return SimpleNamespace(
+        architectures=["NemotronHForCausalLM"],
         hybrid_override_pattern="M*",
         ssm_state_size=DSTATE,
         conv_kernel=4,
@@ -815,7 +814,8 @@ def _nemotron_config():
         n_groups=GROUPS,
         mamba_head_dim=HEAD_DIM,
         chunk_size=CHUNK,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=model_dtype,
+        mamba_ssm_cache_dtype=ssm_dtype,
         hidden_size=256,
         num_attention_heads=4,
         num_key_value_heads=4,
@@ -824,16 +824,20 @@ def _nemotron_config():
     )
 
 
-def test_the_cache_parameters_carry_the_chunk_size_of_the_config():
+def test_the_estimator_reads_the_chunk_size_of_the_model(monkeypatch):
     config = _nemotron_config()
-    assert extract_mamba_kv_cache_params(config).mamba_chunk_size == CHUNK
-    # Without it the manager keeps the default kernels and logs the reason.
+    model_config = SimpleNamespace(pretrained_config=config, quant_config=None)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    monkeypatch.setattr(mamba2_cache_manager, "get_sm_version", lambda: 100)
+    estimate = NemotronHybridCacheManager._extra_state_bytes_per_rank
+    expected_bytes = CHUNK * (HEADS * HEAD_DIM + HEADS + GROUPS * DSTATE) * 2
+    assert estimate(model_config, Mapping()) == expected_bytes
     del config.chunk_size
-    assert extract_mamba_kv_cache_params(config).mamba_chunk_size is None
+    assert estimate(model_config, Mapping()) == 0
 
 
-def test_the_factory_passes_the_chunk_size_to_the_nemotron_manager_only(monkeypatch):
-    """`_create_kv_cache_manager` is the one place that hands a model's chunk size to its manager."""
+def test_the_factory_passes_the_model_config_to_v2_and_warns_for_legacy(monkeypatch):
+    """V2 reads its chunk size from the model config; the legacy manager cannot replay."""
     captured = {}
 
     class RecordingNemotronManager(NemotronHybridCacheManager):
@@ -866,7 +870,7 @@ def test_the_factory_passes_the_chunk_size_to_the_nemotron_manager_only(monkeypa
             model_config=SimpleNamespace(pretrained_config=_nemotron_config(), quant_config=None),
             dtype=torch.bfloat16,
         )
-    assert captured["nemotron"]["mamba_chunk_size"] == CHUNK
+    assert captured["nemotron"]["model_config"].pretrained_config.chunk_size == CHUNK
     # A manager without exact replay does not take the argument; the reason is logged.
     assert "mamba_chunk_size" not in captured["cpp"]
     assert any("not the Python V2 hybrid cache manager" in message for message in warnings)
@@ -1169,3 +1173,77 @@ def test_metadata_sets_the_rows_from_the_cached_tokens_and_advances_them():
     manager.mamba_exact_replay_chunk_size = None
     metadata.prepare_steady_gen_step(decode_metadata)
     assert metadata.replay_pos[:3].tolist() == [0, 2, 2]
+
+
+def test_graph_decode_across_three_chunks_matches_single_shot_prefill():
+    torch.manual_seed(31)
+    layer = _make_layer()
+    slots, prefixes = [2, 0, 1], [1, CHUNK - 1, CHUNK + 7]
+    steps = 3 * CHUNK + 1
+    streams = [_randn(prefix + steps, WIDTH) for prefix in prefixes]
+    original = _Cache(3)
+    expected_cache, graph_cache = original.clone(), original.clone()
+    expected, boundaries = [], {}
+    for values, prefix, slot in zip(streams, prefixes, slots):
+        full = _run(layer, expected_cache, values, [len(values)], 1, [slot], [False])
+        expected.append(full[prefix:])
+        for stop in range((prefix // CHUNK + 1) * CHUNK, len(values) + 1, CHUNK):
+            ref = original.clone()
+            _run(layer, ref, values[:stop], [stop], 1, [slot], [False])
+            boundaries[slot, stop] = ref.temporal[slot].clone()
+        _run(layer, graph_cache, values[:prefix], [prefix], 1, [slot], [False])
+
+    values = torch.stack([stream[prefix:] for stream, prefix in zip(streams, prefixes)], dim=1)
+    lengths = [1] * len(slots)
+    projected = torch.empty_like(values[0])
+    output = torch.empty(len(slots), D_INNER, device="cuda", dtype=torch.bfloat16)
+    measured = torch.empty(steps, *output.shape, device=output.device, dtype=output.dtype)
+    projected.copy_(values[0])
+    _run(layer, graph_cache.clone(), projected, lengths, 0, slots, [True] * len(slots))
+    torch.cuda.synchronize()
+    metadata = _metadata(len(slots))
+    attn = _attn(graph_cache, lengths, 0)
+    _prepare(metadata, graph_cache, lengths, 0, slots, [True] * len(slots))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        layer.forward_core(projected, attn, metadata, None, output)
+    for step in range(steps):
+        if step:
+            projected.copy_(values[step])
+            _prepare(metadata, graph_cache, lengths, 0, slots, [True] * len(slots))
+        graph.replay()
+        measured[step].copy_(output)
+        for prefix, slot in zip(prefixes, slots):
+            stop = prefix + step + 1
+            if stop % CHUNK == 0:
+                torch.testing.assert_close(
+                    graph_cache.temporal[slot], boundaries[slot, stop], rtol=0, atol=0
+                )
+    torch.testing.assert_close(measured, torch.stack(expected, dim=1), rtol=0, atol=0)
+    graph_cache.assert_equal(expected_cache, slots)
+
+
+def test_decode_boundary_commit_preserves_unmodified_and_strided_slots():
+    slots = torch.tensor([3, 0, 4, 1], dtype=torch.int64, device="cuda")
+    positions = torch.tensor([CHUNK - 1, 5, 52, CHUNK - 1], dtype=torch.int32, device="cuda")
+    has_boundary = torch.tensor([False, True, False, True], device="cuda")
+    cache = _randn(6, 2, 5, 3, dtype=torch.float32).transpose(-2, -1)
+    expected = cache.clone()
+    final = _randn(4, 2, 3, 5, dtype=torch.float32)
+    final[1:3].fill_(float("nan"))
+    cache[4].fill_(float("nan"))
+    expected[3].copy_(final[0])
+    expected[4].zero_()
+    expected[1].copy_(final[3])
+    exact_replay._commit_decode_boundaries[(1, len(slots))](
+        final,
+        cache,
+        slots,
+        positions,
+        has_boundary,
+        CHUNK,
+        *final.shape[1:],
+        *cache.stride(),
+        BLOCK=64,
+    )
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
