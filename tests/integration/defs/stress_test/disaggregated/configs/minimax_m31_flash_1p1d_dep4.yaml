@@ -54,8 +54,13 @@ worker_config:
     enable_block_reuse: false
   cuda_graph_config: null
 
-context_config: {}
-generation_config: {}
+context_config:
+  max_num_tokens: 8192
+generation_config:
+  disable_overlap_scheduler: false
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 64
 
 env:
   OMPI_ALLOW_RUN_AS_ROOT: "1"

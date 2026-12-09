@@ -461,7 +461,11 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
                 "LmEvalEvaluator",
                 task.create_evaluator(
                     config.request_count,
-                    dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
+                    dict(
+                        num_fewshot=5,
+                        log_samples=True,
+                        output_path=str(cluster.artifacts / "gsm8k"),
+                    ),
                 ),
             )
             assert evaluator.num_samples == config.request_count
