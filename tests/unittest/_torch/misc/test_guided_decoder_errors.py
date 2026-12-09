@@ -377,6 +377,10 @@ def test_each_loop_fails_a_nonfinite_logits_request_once_its_batch_is_synchroniz
         PyExecutor._handle_executed_batch(executor, executed_batch)
 
     _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
+    if loop == "overlap":
+        # In-flight sampling of the next batch may still use the failed
+        # request's sampler resources.
+        _between(log, ("fail", (7,), False), after=("sample", 2), before=("responses", 1))
 
 
 def test_overlap_loop_withholds_the_first_token_of_a_failed_request(monkeypatch):
