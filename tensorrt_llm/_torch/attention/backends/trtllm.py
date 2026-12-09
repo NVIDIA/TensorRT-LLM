@@ -1179,17 +1179,27 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             num_tokens = len(helix_position_offsets)
             self.helix_position_offsets_cpu[:num_tokens].copy_(
                 torch.tensor(helix_position_offsets, dtype=torch.int))
-            step_inputs.copy_metadata_(
-                self.helix_position_offsets[:num_tokens],
-                self.helix_position_offsets_cpu[:num_tokens])
+            if device_copy.current() is not None:
+                device_copy.copy(CopySite.ATTN_HELIX_POSITION_OFFSETS,
+                                 self.helix_position_offsets[:num_tokens],
+                                 self.helix_position_offsets_cpu[:num_tokens])
+            else:
+                step_inputs.copy_metadata_(
+                    self.helix_position_offsets[:num_tokens],
+                    self.helix_position_offsets_cpu[:num_tokens])
 
         if helix_is_inactive_rank is not None and self.helix_is_inactive_rank is not None:
             batch_size = len(helix_is_inactive_rank)
             self.helix_is_inactive_rank_cpu[:batch_size].copy_(
                 torch.tensor(helix_is_inactive_rank, dtype=torch.bool))
-            step_inputs.copy_metadata_(
-                self.helix_is_inactive_rank[:batch_size],
-                self.helix_is_inactive_rank_cpu[:batch_size])
+            if device_copy.current() is not None:
+                device_copy.copy(CopySite.ATTN_HELIX_IS_INACTIVE_RANK,
+                                 self.helix_is_inactive_rank[:batch_size],
+                                 self.helix_is_inactive_rank_cpu[:batch_size])
+            else:
+                step_inputs.copy_metadata_(
+                    self.helix_is_inactive_rank[:batch_size],
+                    self.helix_is_inactive_rank_cpu[:batch_size])
 
         self._helix_spec_tokens_valid = False
         if helix_owned_new_tokens is not None:
@@ -1208,9 +1218,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             torch.add(self.helix_position_offsets_cpu[:num_generations],
                       1,
                       out=self.helix_global_kv_lens_cpu[:num_generations])
-            step_inputs.copy_metadata_(
-                self.helix_global_kv_lens[:num_generations],
-                self.helix_global_kv_lens_cpu[:num_generations])
+            if device_copy.current() is not None:
+                device_copy.copy(
+                    CopySite.ATTN_HELIX_GLOBAL_KV_LENS,
+                    self.helix_global_kv_lens[:num_generations],
+                    self.helix_global_kv_lens_cpu[:num_generations])
+            else:
+                step_inputs.copy_metadata_(
+                    self.helix_global_kv_lens[:num_generations],
+                    self.helix_global_kv_lens_cpu[:num_generations])
 
     def _prepare_helix_context_slots(
             self, cached_token_lens: Optional[torch.Tensor]) -> None:
