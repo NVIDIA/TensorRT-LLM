@@ -46,9 +46,10 @@ these batches an item can receive a new key even when its pixels match its
 standalone output.
 
 Qwen3-VL and Cosmos3 can also change which frames they select when another
-clip is present. Temporal padding can give both selections the same grid and
-cache key. For clips already sampled by the caller, set
-`mm_processor_kwargs={"do_sample_frames": False}` or submit them separately.
+clip is present. The cache key of a clip includes the frames that the sampler
+selected, so a different selection gets a different key even when temporal
+padding gives it the same grid. For clips already sampled by the caller, set
+`mm_processor_kwargs={"do_sample_frames": False}`.
 
 Kimi K2.5 matches the items of a request with a video to the markers in its
 prompt. The prompt marks every image and video, or none of them. An image has
