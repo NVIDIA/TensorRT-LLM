@@ -1033,6 +1033,9 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         trust_remote_code: Whether to allow custom code from the model repo.
     """
 
+    # `__call__` decodes encoded clips with `_decode_video`.
+    decodes_video_bytes = True
+
     def __init__(
         self,
         model_path: str,
