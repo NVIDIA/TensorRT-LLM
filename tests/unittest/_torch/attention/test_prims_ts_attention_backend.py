@@ -2081,6 +2081,7 @@ def test_prims_ts_cache_free_fp8_recipes(
     covering both float/tensor and tensor/tensor global-scale combinations.
     """
     from tensorrt_llm._torch.attention.backends.prims_ts.context import BatchPrefillTSWrapper
+    from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import vc_qk8_dtype
     from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VCQuantAttentionConfig
 
     recipe = (
@@ -2145,7 +2146,14 @@ def test_prims_ts_cache_free_fp8_recipes(
     fp8, bf16 = torch.float8_e4m3fn, torch.bfloat16
     (plan_kwargs,) = plans
     (run_kwargs,) = runs
-    expected_dtypes = (fp8, fp8, fp8) if qk_dtype == "fp8" else (bf16, bf16, fp8)
+    qk_expected = (
+        vc_qk8_dtype(out.device)
+        if vc_attention and not vc_repair_budget and qk_dtype == "fp8"
+        else fp8
+        if qk_dtype == "fp8"
+        else bf16
+    )
+    expected_dtypes = (qk_expected, qk_expected, fp8)
     assert (
         plan_kwargs["q_dtype"],
         plan_kwargs["k_dtype"],
