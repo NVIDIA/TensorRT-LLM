@@ -743,6 +743,7 @@ class ConversationManager:
             not getattr(request, "multimodal_hashes", None)
             and not getattr(request, "multimodal_positions", None)
             and not getattr(request, "multimodal_lengths", None)
+            and getattr(request, "py_prompt_embeds", None) is None
         )
         full_prefix_key: Optional[bytes] = (
             None if not is_text_only else (b"" if prefix_length == 0 else prefix_hash)
