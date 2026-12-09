@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from .attention import PADDED_ATTENTION
+from .attention import PADDED_ATTENTION, H3PaddingDelivery
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -106,26 +106,28 @@ def _pad_rotary_emb(
 def shard_refiner_inputs(
     hidden_states: torch.Tensor,
     sharder: H3SequenceSharder,
-    backend: str,
-    supports_key_padding_mask: bool,
+    padding_delivery: H3PaddingDelivery,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int | None]:
     seq_len = hidden_states.shape[1]
     pad = _padding_to_multiple(seq_len, sharder.size)
     key_padding_mask = None
+    valid_seq_len = None
     if pad:
-        if not supports_key_padding_mask:
+        if padding_delivery is H3PaddingDelivery.NONE:
             raise NotImplementedError(
                 "Padded token-refiner sequences require key_padding_mask support; "
                 f"use {PADDED_ATTENTION}."
             )
-        if backend != "TRTLLM":
+        if padding_delivery is H3PaddingDelivery.HOST_PREFIX:
+            valid_seq_len = seq_len
+        else:
             # Attention caches use the mask version to detect changes.
             with torch.inference_mode(False):
                 valid = hidden_states.new_ones((hidden_states.shape[0], seq_len), dtype=torch.bool)
                 key_padding_mask = _pad_tensor_dim(valid, 1, pad, False)
         hidden_states = _pad_tensor_dim(hidden_states, 1, pad)
     hidden_states = sharder.shard(hidden_states, dim=1)
-    return hidden_states, key_padding_mask, seq_len if pad else None
+    return hidden_states, key_padding_mask, valid_seq_len
 
 
 def shard_dit_inputs(
@@ -135,8 +137,7 @@ def shard_dit_inputs(
     token_tags: torch.Tensor,
     rotary_emb: tuple[torch.Tensor, torch.Tensor],
     sharder: H3SequenceSharder,
-    backend: str,
-    supports_key_padding_mask: bool,
+    padding_delivery: H3PaddingDelivery,
     requires_trailing_padding: bool,
     *,
     has_existing_padding: bool | None = None,
@@ -158,7 +159,7 @@ def shard_dit_inputs(
     if has_existing_padding is None:
         has_existing_padding = bool((token_tags < 0).any())
     valid_seq_len = None
-    if backend == "TRTLLM" and (pad or has_existing_padding):
+    if padding_delivery is H3PaddingDelivery.HOST_PREFIX and (pad or has_existing_padding):
         valid_seq_len = sequence_length
         if has_existing_padding:
             valid_seq_len = (
@@ -176,11 +177,10 @@ def shard_dit_inputs(
 
     key_padding_mask = None
     if pad or has_existing_padding:
-        if not supports_key_padding_mask:
+        if padding_delivery is H3PaddingDelivery.NONE:
             raise NotImplementedError(
                 "Padded packed sequences (negative token_tags) need an attention "
-                "backend that honours key_padding_mask; the "
-                f"{backend} backend cannot express it under this configuration. Use "
+                "configuration that honours key_padding_mask. Use "
                 f"{PADDED_ATTENTION}."
             )
         # Ulysses appends trailing padding only, so interior padding depends only on the unpadded tags.
@@ -192,10 +192,10 @@ def shard_dit_inputs(
             )
             if interior:
                 raise NotImplementedError(
-                    f"{backend} requires trailing packed-row padding; use VANILLA or unquantized "
-                    "FLASHINFER for interior padding."
+                    "This attention configuration requires trailing packed-row padding; "
+                    "use VANILLA or unquantized FLASHINFER for interior padding."
                 )
-        if backend != "TRTLLM":
+        if padding_delivery is H3PaddingDelivery.MASK:
             # Attention caches use the mask version to detect changes.
             with torch.inference_mode(False):
                 key_padding_mask = (

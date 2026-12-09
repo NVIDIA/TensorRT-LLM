@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Uncached dense, skip-softmax, and key-smoothed Sage TRTLLM context attention for H3."""
+"""TRTLLM context attention adapter backed by ``catalog/attention/trtllm_context_attention.py``."""
 
 from __future__ import annotations
 
@@ -36,6 +36,9 @@ from .trtllm_common import (
 
 class H3TrtllmContextAttention(H3TrtllmAttentionBase):
     """Full self-attention on NHD activations via ``trtllm_context_attention``."""
+
+    accepted_inputs = frozenset({"valid_seq_len", "discard_padded_queries", "timestep"})
+    padded_config_description = "TRTLLM without a quantized recipe or skip-softmax"
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
@@ -119,6 +122,12 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         self.skip_softmax = isinstance(sparse_params, H3SkipSoftmax)
         self.skip_stats: torch.Tensor | None = None
         self.print_stats = os.getenv("TRTLLM_PRINT_SKIP_SOFTMAX_STAT") == "1"
+        inputs: set[str] = set()
+        if self.recipe is None and self.sparse is None:
+            inputs.update(("valid_seq_len", "discard_padded_queries"))
+        if self.skip_softmax:
+            inputs.add("timestep")
+        self.accepted_inputs = frozenset(inputs)
 
     def support_fused_qkv(self) -> bool:
         return self.recipe is None
@@ -180,13 +189,9 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         seq_len_kv: int | None = None,
         valid_seq_len: int | None = None,
         discard_padded_queries: bool = False,
-        key_padding_mask: torch.Tensor | None = None,
         timestep: torch.Tensor | None = None,
-        routes: object = None,
         attention_mask: str = "full",
-        **kwargs: object,
     ) -> torch.Tensor:
-        del kwargs
         allow_padding = self.recipe is None and self.sparse is None
         validate_trtllm_self_attention(
             seq_len=seq_len,
@@ -194,16 +199,9 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             attention_mask=attention_mask,
             discard_padded_queries=discard_padded_queries,
             valid_seq_len=valid_seq_len,
-            key_padding_mask=key_padding_mask,
             allow_padding=allow_padding,
-            routes=routes,
-            allow_routes=False,
         )
-        if (
-            allow_padding
-            and discard_padded_queries
-            and (valid_seq_len is not None or key_padding_mask is not None)
-        ):
+        if allow_padding and discard_padded_queries and valid_seq_len is not None:
             trimmed = trim_host_prefix(
                 q,
                 k,

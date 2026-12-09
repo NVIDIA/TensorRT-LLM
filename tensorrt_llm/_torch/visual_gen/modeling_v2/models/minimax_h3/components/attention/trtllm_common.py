@@ -10,6 +10,11 @@ from collections.abc import Callable
 import torch
 from torch.nn import functional as F
 
+from tensorrt_llm.visual_gen.args import AttentionConfig
+
+from .....catalog.attention import KeyPadding
+from .base import H3AdapterBase, H3PaddingDelivery
+
 
 @torch.compile
 def pack_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -17,12 +22,18 @@ def pack_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return torch.cat((q.flatten(2), k.flatten(2), v.flatten(2)), dim=-1).flatten(0, 1)
 
 
+def _compact_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.ndim >= 2 and tensor.shape[0] == 1 and tensor.stride(0) != tensor.numel():
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor.contiguous()
+
+
 @torch.compile
 def compact_qkv(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return contiguous views of separate Q, K and V tensors."""
-    return q.contiguous(), k.contiguous(), v.contiguous()
+    """Return contiguous views with compact outer strides for separate Q, K and V tensors."""
+    return _compact_tensor(q), _compact_tensor(k), _compact_tensor(v)
 
 
 def validate_trtllm_self_attention(
@@ -32,10 +43,7 @@ def validate_trtllm_self_attention(
     attention_mask: str,
     discard_padded_queries: bool = False,
     valid_seq_len: int | None = None,
-    key_padding_mask: torch.Tensor | None = None,
     allow_padding: bool = False,
-    routes: object = None,
-    allow_routes: bool = False,
 ) -> None:
     """Validate common TRTLLM self-attention call preconditions.
 
@@ -45,20 +53,11 @@ def validate_trtllm_self_attention(
         attention_mask: Attention mask mode; only ``"full"`` is accepted.
         discard_padded_queries: Whether the caller discards padded trailing query rows.
         valid_seq_len: Optional host count of leading valid tokens.
-        key_padding_mask: Optional device padding mask tensor.
         allow_padding: Whether this adapter accepts host-prefix padded inputs.
-        routes: Optional block-sparse routes passed by the caller.
-        allow_routes: Whether this adapter consumes block-sparse routes.
     """
     if seq_len_kv not in (None, seq_len) or attention_mask != "full":
         raise ValueError("H3 TRTLLM attention requires full self-attention.")
-    if not allow_routes and routes is not None:
-        raise ValueError("This H3 TRTLLM attention adapter does not support block-sparse routes.")
-    if (
-        not allow_padding
-        and discard_padded_queries
-        and (valid_seq_len is not None or key_padding_mask is not None)
-    ):
+    if not allow_padding and discard_padded_queries and valid_seq_len is not None:
         raise ValueError(
             "TRTLLM padding requires dense self-attention with discarded padded queries."
         )
@@ -110,19 +109,24 @@ def trim_host_prefix(
     if valid_seq_len == 0:
         return q.new_zeros((batch_size, seq_len, out_dim))
     out = run_trimmed(
-        q[:, :valid_seq_len].contiguous(),
-        k[:, :valid_seq_len].contiguous() if k is not None else None,
-        v[:, :valid_seq_len].contiguous() if v is not None else None,
+        _compact_tensor(q[:, :valid_seq_len]),
+        _compact_tensor(k[:, :valid_seq_len]) if k is not None else None,
+        _compact_tensor(v[:, :valid_seq_len]) if v is not None else None,
         valid_seq_len,
     )
     return F.pad(out, (0, 0, 0, seq_len - valid_seq_len))
 
 
-class H3TrtllmAttentionBase:
-    """Shared head geometry and metadata state for TRTLLM attention adapters."""
+class H3TrtllmAttentionBase(H3AdapterBase):
+    """Shared head geometry, metadata state, and host-prefix padding delivery for TRTLLM adapters."""
 
-    heads_first = False
-    takes_token_tags = False
+    needs_metadata_state = True
+
+    @classmethod
+    def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery:
+        if cls.key_padding(attention_config) is KeyPadding.NONE:
+            return H3PaddingDelivery.NONE
+        return H3PaddingDelivery.HOST_PREFIX
 
     def __init__(
         self,
@@ -142,13 +146,9 @@ class H3TrtllmAttentionBase:
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
         """
+        super().__init__(num_heads=num_heads, head_dim=head_dim)
         if attention_metadata_state is None:
             raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
-        self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads or num_heads
-        self.head_dim = head_dim
         self.layer_idx = layer_idx
         self.metadata_state = attention_metadata_state
-
-    def support_fused_qkv(self) -> bool:
-        return False

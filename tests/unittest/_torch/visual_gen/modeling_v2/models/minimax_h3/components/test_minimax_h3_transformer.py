@@ -39,7 +39,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     transformer as h3,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    H3BlockSparseAttention,
     H3DeCoAttention,
+    H3PaddingDelivery,
     H3PrimsRoutedAttention,
     QKVMode,
 )
@@ -336,6 +338,20 @@ def test_vsa_direct_construction_validates_quant_exclusions() -> None:
         module_name="transformer_blocks.0.attn",
     )
     assert isinstance(attention.attn, H3PrimsRoutedAttention)
+
+    cute_vsa_config = _make_model_config()
+    cute_vsa_config.skip_create_weights_in_init = True
+    cute_vsa_config.attention = AttentionConfig(backend="CUTEDSL")
+    cute_vsa = attention_module.MiniMaxH3VSAAttention(
+        model_config=cute_vsa_config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(cute_vsa.attn, H3BlockSparseAttention)
 
     for excluded in (
         sage.model_copy(update={"ignore": ["transformer_blocks.0.attn"]}),
@@ -1232,8 +1248,7 @@ def test_forward_rejects_padded_rows_on_backend_that_ignores_the_mask() -> None:
     # The VANILLA model honours the mask, so it runs.
     model(**inputs)
 
-    model._supports_key_padding_mask = False
-    model._attn_backend = "CUTEDSL"
+    model._padding_delivery = H3PaddingDelivery.NONE
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         model(**inputs)
 
@@ -1661,21 +1676,26 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
 
         class MaskedBlock(nn.Module):
             def forward(self, tensor, key_padding_mask, valid_seq_len):
-                assert valid_seq_len == (
-                    sequence_length if padded_length != sequence_length else None
-                )
-                if backend == "TRTLLM" or padded_length == sequence_length:
+                if backend == "TRTLLM":
+                    assert valid_seq_len == (
+                        sequence_length if padded_length != sequence_length else None
+                    )
                     assert key_padding_mask is None
                 else:
-                    torch.testing.assert_close(key_padding_mask, expected_mask)
-                    assert not key_padding_mask.is_inference()
-                    assert key_padding_mask._version >= 0
+                    assert valid_seq_len is None
+                    if padded_length == sequence_length:
+                        assert key_padding_mask is None
+                    else:
+                        torch.testing.assert_close(key_padding_mask, expected_mask)
+                        assert not key_padding_mask.is_inference()
+                        assert key_padding_mask._version >= 0
                 return tensor + 1
 
         refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
         nn.Module.__init__(refiner)
-        refiner._attn_backend = backend
-        refiner._supports_key_padding_mask = True
+        refiner._padding_delivery = (
+            H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
+        )
         refiner.sharder = RankSharder()
         refiner.refiner_blocks = nn.ModuleList([MaskedBlock()])
         refiner.final_norm = nn.Identity()
@@ -1775,7 +1795,9 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
         def check_norm_indices(module, args):
             torch.testing.assert_close(args[2], full_timesteps.chunk(world_size)[rank])
 
-        model._attn_backend = backend
+        model._padding_delivery = (
+            H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
+        )
         model.sharder = RankSharder()
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
@@ -1789,8 +1811,7 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
 def test_refiner_rejects_padding_without_mask_support() -> None:
     refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
     nn.Module.__init__(refiner)
-    refiner._attn_backend = "CUTEDSL"
-    refiner._supports_key_padding_mask = False
+    refiner._padding_delivery = H3PaddingDelivery.NONE
     refiner.sharder = SimpleNamespace(size=2)
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         refiner(torch.zeros(1, 3, 4))

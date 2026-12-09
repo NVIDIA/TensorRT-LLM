@@ -10,8 +10,8 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     H3PrimsDenseAttention,
     H3PrimsRoutedAttention,
+    H3ScheduledSparseAttention,
     H3TrtllmContextAttention,
-    H3TrtllmSolAttention,
     create_h3_attention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
@@ -272,15 +272,17 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     attention = create_h3_attention(
         config, num_heads=2, head_dim=128, layer_idx=1, module_name="attn"
     )
-    assert isinstance(attention, H3TrtllmSolAttention)
-    assert isinstance(attention._dense, H3TrtllmContextAttention)
+    assert isinstance(attention, H3ScheduledSparseAttention)
+    assert isinstance(attention.dense, H3TrtllmContextAttention)
+    assert isinstance(attention.sparse, H3PrimsRoutedAttention)
     rng = torch.Generator(device="cuda").manual_seed(39)
     q, k, v = [
         (torch.randint(-16, 17, (1, 321, 2, 128), device="cuda", generator=rng) / 16).bfloat16()
         for _ in range(3)
     ]
-    assert attention._sol_routes(q, k, v, 0.6) is None
-    routes = attention._sol_routes(q, k, v, 0.5)
+    assert attention._use_dense_by_step(0.6)
+    assert not attention._use_dense_by_step(0.5)
+    routes = attention.sparse._predict_sol_routes(q, k, v)
     expected = sol_predictor.reference(q, k, v, tau=0.5, sm_scale=128**-0.5, thresh_type="exact")
     for actual, reference in zip(
         (routes["exact_block_bits"], routes["k_summary"], routes["v_summary"]),
@@ -357,16 +359,20 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
         layer_idx=1,
         module_name="attn",
     )
-    assert isinstance(fp8_sol, H3TrtllmSolAttention)
-    assert isinstance(fp8_sol._dense, H3PrimsDenseAttention)
+    assert isinstance(fp8_sol, H3ScheduledSparseAttention)
+    assert isinstance(fp8_sol.dense, H3PrimsDenseAttention)
+    assert isinstance(fp8_sol.sparse, H3PrimsRoutedAttention)
     fp8_dense = fp8_sol.forward(q, k, v, batch_size=1, seq_len=321, timestep=0.6)
     torch.testing.assert_close(
-        fp8_dense, fp8_sol._dense.forward(q, k, v, batch_size=1, seq_len=321), atol=0, rtol=0
+        fp8_dense, fp8_sol.dense.forward(q, k, v, batch_size=1, seq_len=321), atol=0, rtol=0
     )
     fp8_sparse = fp8_sol.forward(q, k, v, batch_size=1, seq_len=321, timestep=0.5)
+    fp8_routed_ref = H3PrimsRoutedAttention(
+        num_heads=2, head_dim=128, recipe=fp8, attention_metadata_state={}
+    )
     torch.testing.assert_close(
         fp8_sparse,
-        fp8_sol._routed.forward(q, k, v, batch_size=1, seq_len=321, routes=routes),
+        fp8_routed_ref.forward(q, k, v, batch_size=1, seq_len=321, routes=routes),
         atol=0,
         rtol=0,
     )
@@ -388,7 +394,9 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
         layer_idx=1,
         module_name="attn",
     )
-    assert isinstance(cute_sol, H3SolAttention)
+    assert isinstance(cute_sol, H3ScheduledSparseAttention)
+    assert isinstance(cute_sol.dense, H3CuteFMHAAttention)
+    assert isinstance(cute_sol.sparse, H3SolAttention)
     cute_dense = H3CuteFMHAAttention(None, num_heads=2, head_dim=128)
     cute_dense_out = cute_sol.forward(q, k, v, timestep=0.6)
     torch.testing.assert_close(cute_dense_out, cute_dense.forward(q, k, v), atol=0, rtol=0)

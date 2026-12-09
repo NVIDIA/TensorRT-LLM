@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared contract, padding delivery enum, and base class for H3 catalog attention adapters."""
+
+from __future__ import annotations
+
+import math
+from enum import Enum
+from typing import Any, ClassVar, Protocol
+
+import torch
+
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig
+
+from .....catalog.attention import KeyPadding
+
+_BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries"})
+
+
+class H3PaddingDelivery(str, Enum):
+    """How H3's sequence sharder delivers padded-row boundaries to an attention adapter."""
+
+    NONE = "none"
+    MASK = "mask"
+    HOST_PREFIX = "host_prefix"
+
+
+class H3AttentionAdapter(Protocol):
+    """Contract shared by MiniMax-H3's per-catalog-entry attention adapters."""
+
+    heads_first: bool
+    accepted_inputs: frozenset[str]
+    needs_metadata_state: bool
+    padded_config_description: str | None
+
+    @staticmethod
+    def claims(attention_config: AttentionConfig) -> bool: ...
+
+    @staticmethod
+    def key_padding(attention_config: AttentionConfig) -> KeyPadding: ...
+
+    @classmethod
+    def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery: ...
+
+    @staticmethod
+    def check_device_support(device: torch.device | str) -> None: ...
+
+    @classmethod
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3AttentionAdapter: ...
+
+    def support_fused_qkv(self) -> bool: ...
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: Any = None,
+        v: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor: ...
+
+
+class H3AdapterBase:
+    """Shared layout, capability defaults, and geometry for H3 attention adapters."""
+
+    heads_first: ClassVar[bool] = False
+    accepted_inputs: ClassVar[frozenset[str]] = frozenset()
+    needs_metadata_state: ClassVar[bool] = False
+    padded_config_description: ClassVar[str | None] = None
+
+    @staticmethod
+    def key_padding(attention_config: AttentionConfig) -> KeyPadding:
+        del attention_config
+        return KeyPadding.NONE
+
+    @classmethod
+    def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery:
+        if cls.key_padding(attention_config) is KeyPadding.NONE:
+            return H3PaddingDelivery.NONE
+        return H3PaddingDelivery.MASK
+
+    @staticmethod
+    def check_device_support(device: torch.device | str) -> None:
+        del device
+
+    def __init__(self, *, num_heads: int, head_dim: int) -> None:
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.scale = 1.0 / math.sqrt(head_dim)
+
+    def support_fused_qkv(self) -> bool:
+        return False
+
+
+def filter_adapter_inputs(
+    adapter: object,
+    inputs: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate optional layer inputs against ``adapter.accepted_inputs`` and drop unused ones.
+
+    Active (non-``None``) inputs not declared in ``adapter.accepted_inputs`` raise ``ValueError``,
+    except layer-broadcast context (``timestep`` and ``discard_padded_queries``), which is omitted
+    for adapters that do not consume it.
+    """
+    accepted = getattr(adapter, "accepted_inputs", None)
+    if accepted is None:
+        return dict(inputs)
+    filtered: dict[str, Any] = {}
+    for name, value in inputs.items():
+        if value is None:
+            continue
+        if name in accepted:
+            filtered[name] = value
+        elif name in _BROADCAST_INPUTS:
+            continue
+        else:
+            raise ValueError(
+                f"{type(adapter).__name__} does not accept input {name!r} "
+                f"(accepted: {sorted(accepted)})."
+            )
+    return filtered

@@ -1,85 +1,63 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Adapter protocol, registry and single-point config dispatch for MiniMax-H3 attention."""
+"""Registry and single-point config dispatch for MiniMax-H3 catalog attention adapters."""
 
 from __future__ import annotations
-
-from typing import Any, Protocol
-
-import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .....catalog.attention import KeyPadding
-from .cute_dsl import H3CuteFMHAAttention, H3DeCoAttention, H3SolAttention
-from .dense import H3CudnnAttention, H3FA4Attention, H3FlashInferAttention, H3VanillaAttention
+from .base import H3AttentionAdapter, H3PaddingDelivery
+from .block_sparse import H3BlockSparseAttention
+from .cudnn import H3CudnnAttention
+from .cute_fmha import H3CuteFMHAAttention
+from .deco import H3DeCoAttention
+from .fa4 import H3FA4Attention
+from .flashinfer import H3FlashInferAttention
 from .prims_dense import H3PrimsDenseAttention
-from .prims_routed import H3PrimsRoutedAttention, H3TrtllmSolAttention
+from .prims_routed import H3PrimsRoutedAttention
+from .scheduled_sparse import H3ScheduledSparseAttention
+from .skip_softmax_threshold import normalize_sol_params
+from .sol import H3SolAttention
 from .trtllm_context import H3TrtllmContextAttention
+from .vanilla import H3VanillaAttention
 
-PADDED_ATTENTION = (
-    "VANILLA, FA4, unquantized FLASHINFER, TRTLLM without a quantized recipe or skip-softmax, "
-    "or CUTEDSL with deco_attention"
-)
-
-
-class H3AttentionAdapter(Protocol):
-    """Contract shared by MiniMax-H3's per-backend attention adapters."""
-
-    heads_first: bool
-    takes_token_tags: bool
-
-    @staticmethod
-    def claims(attention_config: AttentionConfig) -> bool: ...
-
-    @staticmethod
-    def key_padding(attention_config: AttentionConfig) -> KeyPadding: ...
-
-    def support_fused_qkv(self) -> bool: ...
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: Any = None,
-        v: Any = None,
-        **kwargs: Any,
-    ) -> torch.Tensor: ...
-
-
-class _H3LeafAttentionAdapter(H3AttentionAdapter, Protocol):
-    @classmethod
-    def build(
-        cls,
-        config: DiffusionModelConfig,
-        *,
-        num_heads: int,
-        head_dim: int,
-        layer_idx: int,
-        module_name: str,
-    ) -> H3AttentionAdapter: ...
-
-
-H3AttentionAdapterClass = type[_H3LeafAttentionAdapter] | type[H3TrtllmSolAttention]
+H3AttentionAdapterClass = type[H3AttentionAdapter]
 
 
 def h3_attention_classes() -> tuple[H3AttentionAdapterClass, ...]:
-    """Return every H3 attention adapter class registered for config dispatch."""
+    """Return every H3 catalog attention adapter class registered for config dispatch."""
     return (
         H3VanillaAttention,
         H3FA4Attention,
         H3FlashInferAttention,
         H3CudnnAttention,
         H3DeCoAttention,
-        H3SolAttention,
         H3CuteFMHAAttention,
-        H3TrtllmSolAttention,
+        H3SolAttention,
+        H3BlockSparseAttention,
+        H3TrtllmContextAttention,
         H3PrimsDenseAttention,
         H3PrimsRoutedAttention,
-        H3TrtllmContextAttention,
     )
+
+
+def padded_attention_summary() -> str:
+    """Build a human-readable list of padding-capable H3 attention configurations."""
+    entries = [
+        cls.padded_config_description
+        for cls in h3_attention_classes()
+        if cls.padded_config_description is not None
+    ]
+    if len(entries) <= 1:
+        return entries[0] if entries else ""
+    return ", ".join(entries[:-1]) + f", or {entries[-1]}"
+
+
+PADDED_ATTENTION = padded_attention_summary()
 
 
 def resolve_h3_attention_cls(
@@ -101,10 +79,25 @@ def key_padding(attention_config: AttentionConfig) -> KeyPadding:
     return cls.key_padding(attention_config) if cls is not None else KeyPadding.NONE
 
 
+def padding_delivery(attention_config: AttentionConfig) -> H3PaddingDelivery:
+    """How H3's sharder delivers padded-row boundaries for ``attention_config``."""
+    cls = resolve_h3_attention_cls(attention_config)
+    return cls.padding_delivery(attention_config) if cls is not None else H3PaddingDelivery.NONE
+
+
 def takes_token_tags(attention_config: AttentionConfig) -> bool:
     """Whether the H3 attention adapter for ``attention_config`` consumes packed ``token_tags``."""
     cls = resolve_h3_attention_cls(attention_config)
-    return bool(cls is not None and cls.takes_token_tags)
+    return bool(cls is not None and "token_tags" in cls.accepted_inputs)
+
+
+def _scheduled_sparse_spec(
+    sparse: object,
+) -> tuple[tuple[int, ...], float | None] | None:
+    if isinstance(sparse, SolAttentionConfig):
+        normalized = normalize_sol_params(sparse)
+        return tuple(normalized.dense_layers or ()), normalized.disabled_until_timestep
+    return None
 
 
 def create_h3_attention(
@@ -114,7 +107,7 @@ def create_h3_attention(
     head_dim: int,
     layer_idx: int,
     module_name: str,
-) -> H3AttentionAdapter:
+) -> H3AttentionAdapter | H3ScheduledSparseAttention:
     """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
 
     Args:
@@ -140,14 +133,11 @@ def create_h3_attention(
             f"quant={type(recipe).__name__ if recipe is not None else None}, "
             f"sparse={sparse.algorithm if sparse is not None else None!r}"
         )
-    if issubclass(cls, H3TrtllmSolAttention):
-        sparse = attention.sparse_attention_config
-        assert isinstance(sparse, SolAttentionConfig)
-        needs_dense = sparse.disabled_until_timestep is not None or layer_idx in (
-            sparse.dense_layers or ()
-        )
-        dense_child = None
-        if needs_dense:
+    schedule = _scheduled_sparse_spec(attention.sparse_attention_config)
+    if schedule is not None:
+        dense_layers, disabled_until = schedule
+        dense_only = layer_idx in dense_layers
+        if dense_only or disabled_until is not None:
             dense_config = config.model_copy(
                 deep=False,
                 update={
@@ -161,14 +151,21 @@ def create_h3_attention(
                 layer_idx=layer_idx,
                 module_name=module_name,
             )
-        return cls.build(
-            config,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            layer_idx=layer_idx,
-            module_name=module_name,
-            dense_attention=dense_child,
-        )
+            if dense_only:
+                return dense_child
+            assert disabled_until is not None
+            sparse_child = cls.build(
+                config,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                layer_idx=layer_idx,
+                module_name=module_name,
+            )
+            return H3ScheduledSparseAttention(
+                dense=dense_child,
+                sparse=sparse_child,
+                disabled_until_timestep=disabled_until,
+            )
     return cls.build(
         config,
         num_heads=num_heads,

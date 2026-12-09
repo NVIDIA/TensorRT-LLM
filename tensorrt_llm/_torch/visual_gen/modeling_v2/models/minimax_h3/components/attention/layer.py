@@ -30,6 +30,7 @@ from ...ops.vsa import H3VSAMetadata, h3_vsa_attention
 from ..linear import Linear, shard_bounds
 from ..norm import PerHeadRMSNorm
 from ..ulysses_attention import wrap_parallel_attention
+from .base import filter_adapter_inputs
 from .dispatch import create_h3_attention
 
 
@@ -209,8 +210,9 @@ class MiniMaxH3Attention(nn.Module):
         heads_first = self.attn.heads_first
         if heads_first:
             q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        filtered = filter_adapter_inputs(getattr(self.attn, "inner", self.attn), kwargs)
         out = self.attn.forward(
-            q=q, k=k, v=v, batch_size=batch, seq_len=seq, seq_len_kv=seq, **kwargs
+            q=q, k=k, v=v, batch_size=batch, seq_len=seq, seq_len_kv=seq, **filtered
         )
         if heads_first:
             out = out.transpose(1, 2)
@@ -362,15 +364,21 @@ class MiniMaxH3Attention(nn.Module):
                 batch_size, sequence_length, self.local_num_key_value_heads, head_dim
             )
 
+        filtered = filter_adapter_inputs(
+            getattr(self.attn, "inner", self.attn),
+            {
+                "key_padding_mask": key_padding_mask,
+                "discard_padded_queries": True,
+                "valid_seq_len": valid_seq_len,
+                "timestep": timestep,
+                "token_tags": token_tags,
+            },
+        )
         out_4d = self.attn.forward_async(
             compute_q,
             compute_k,
             compute_v,
-            key_padding_mask=key_padding_mask,
-            discard_padded_queries=True,
-            valid_seq_len=valid_seq_len,
-            timestep=timestep,
-            token_tags=token_tags,
+            **filtered,
         )
         batch_size, local_seq_len = out_4d.shape[:2]
         return self.to_out[0](out_4d.reshape(batch_size, local_seq_len, -1))
@@ -385,9 +393,6 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
         mapping = model_config.visual_gen_mapping or model_config.mapping
         if mapping.world_size != 1:
             raise ValueError("MiniMax-H3 VSA currently supports a single GPU.")
-        backend = model_config.attention.backend
-        if backend not in ("TRTLLM", "CUTEDSL"):
-            raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
         super().__init__(
             model_config=model_config,
             hidden_size=hidden_size,
@@ -395,7 +400,6 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             attention_head_dim=attention_head_dim,
             **kwargs,
         )
-        self._vsa_backend = backend
         self.to_gate_compress = Linear(
             hidden_size,
             num_attention_heads * attention_head_dim,
@@ -439,6 +443,5 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             gate,
             vsa_metadata,
             self._attn_impl,
-            backend=self._vsa_backend,
         )
         return self.to_out[0](out.flatten(2))

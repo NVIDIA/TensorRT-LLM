@@ -15,7 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import torch
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionPipelineConfig,
@@ -26,7 +25,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..checkpoint import load_fasth3_manifest
-from ..components.attention import MiniMaxH3VSAAttention
+from ..components.attention import MiniMaxH3VSAAttention, resolve_h3_attention_cls
 from ..components.transformer import MiniMaxH3Transformer3DModel
 from ..pipeline import H3PipelineBase
 from .schedule import set_dmd_timesteps
@@ -43,37 +42,27 @@ def configure_checkpoint(config: DiffusionPipelineConfig, manifest: dict) -> Non
     backend = attention.backend
     if backend == "VANILLA" and "backend" not in attention.model_fields_set:
         backend = "TRTLLM"
-    if backend not in ("TRTLLM", "CUTEDSL"):
-        raise ValueError("FastH3 requires VSA with the TRTLLM or CUTEDSL attention backend.")
     sparse = attention.sparse_attention_config
     if sparse is None:
         sparse = VideoSparseAttentionConfig(vsa_sparsity=manifest.get("vsa_sparsity", 0.8))
     elif sparse.algorithm != "vsa":
         raise ValueError("FastH3 requires the vsa sparse attention algorithm.")
-    if torch.device(config.device).type == "cuda" and torch.cuda.is_available():
-        if backend == "TRTLLM" and torch.cuda.get_device_capability(config.device) not in (
-            (10, 0),
-            (10, 3),
-        ):
-            raise NotImplementedError("FastH3 TRTLLM attention requires SM100 or SM103.")
-        if backend == "CUTEDSL":
-            from ....catalog.attention.block_sparse_attention import (
-                is_block_sparse_attention_supported,
-            )
-
-            if not is_block_sparse_attention_supported(config.device):
-                raise NotImplementedError(
-                    "FastH3 CUTEDSL attention requires CuTe DSL on SM100, SM103, or SM107."
-                )
+    candidate = AttentionConfig.model_construct(
+        **{**attention.model_dump(), "backend": backend, "sparse_attention_config": sparse}
+    )
+    adapter_cls = resolve_h3_attention_cls(candidate)
+    if adapter_cls is None or "routes" not in adapter_cls.accepted_inputs:
+        raise ValueError("FastH3 requires VSA with the TRTLLM or CUTEDSL attention backend.")
+    adapter_cls.check_device_support(config.device)
     config.attention = AttentionConfig.model_validate(
         {**attention.model_dump(), "backend": backend, "sparse_attention_config": sparse}
     )
     # Resolve defaults before constructing the transformer and loading its trained gate.
-    if backend == "TRTLLM" and config.attention_metadata_state is None:
+    if adapter_cls.needs_metadata_state and config.attention_metadata_state is None:
         config.attention_metadata_state = create_attention_metadata_state()
     for model_config in config.model_configs.values():
         model_config.attention = config.attention.model_copy(deep=True)
-        if backend == "TRTLLM" and model_config.attention_metadata_state is None:
+        if adapter_cls.needs_metadata_state and model_config.attention_metadata_state is None:
             model_config.attention_metadata_state = create_attention_metadata_state()
     config.primary_pretrained_config._fasth3_manifest = manifest
 

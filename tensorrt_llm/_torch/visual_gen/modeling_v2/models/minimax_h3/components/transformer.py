@@ -40,10 +40,12 @@ from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
+    H3PaddingDelivery,
     MiniMaxH3Attention,
     MiniMaxH3RotaryPosEmbed,
     MiniMaxH3VSAAttention,
     key_padding,
+    padding_delivery,
     takes_token_tags,
 )
 from .attention.layer import _dense_attention_model_config
@@ -442,8 +444,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         fuse_bf16_gate_up_swiglu: bool = False,
     ) -> None:
         super().__init__()
-        self._attn_backend = model_config.attention.backend.upper()
-        self._supports_key_padding_mask = takes_key_padding_mask(
+        self._padding_delivery = padding_delivery(
             _dense_attention_model_config(model_config).attention
         )
         self.sharder = H3SequenceSharder(
@@ -473,10 +474,14 @@ class MiniMaxH3TokenRefiner(nn.Module):
             has_weights=True,
         )
 
+    @property
+    def _supports_key_padding_mask(self) -> bool:
+        return self._padding_delivery is not H3PaddingDelivery.NONE
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
-            hidden_states, self.sharder, self._attn_backend, self._supports_key_padding_mask
+            hidden_states, self.sharder, self._padding_delivery
         )
         for block in self.refiner_blocks:
             hidden_states = block(
@@ -707,6 +712,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
 
+    @property
+    def _supports_key_padding_mask(self) -> bool:
+        return self._padding_delivery is not H3PaddingDelivery.NONE
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -714,9 +723,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         attention_cls: type[MiniMaxH3Attention] | None = None,
     ) -> None:
         super().__init__(model_config)
-        self._attn_backend = model_config.attention.backend
         padding = key_padding(model_config.attention)
-        self._supports_key_padding_mask = padding is not KeyPadding.NONE
+        self._padding_delivery = padding_delivery(model_config.attention)
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
         self._takes_token_tags = takes_token_tags(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
@@ -1299,8 +1307,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             token_tags,
             rotary_emb,
             self.sharder,
-            self._attn_backend,
-            self._supports_key_padding_mask,
+            self._padding_delivery,
             self._requires_trailing_padding,
             has_existing_padding=(
                 layout_info.has_existing_padding if layout_info is not None else None

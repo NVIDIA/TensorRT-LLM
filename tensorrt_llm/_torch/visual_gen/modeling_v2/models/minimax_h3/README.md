@@ -3,11 +3,11 @@
 
 # Developing MiniMax-H3 with Modeling V2
 
-Base H3 and FastH3 run on Modeling V2 through the standard VisualGen API, CLI and checkpoint names. [VisualGen Modeling V2 developer guide](../../README.md)
+Base H3 and FastH3 follow the [VisualGen Modeling V2 developer guide](../../README.md).
 
 ## Run a target
 
-Set `H3_CHECKPOINT` to the checkpoint directory and run from the repository root.
+Set `H3_CHECKPOINT` to the checkpoint directory and run from the repository root:
 
 ```bash
 python examples/visual_gen/models/minimax_h3.py \
@@ -20,23 +20,28 @@ python examples/visual_gen/models/minimax_h3.py \
 | Base H3 | [h3_pipeline/](h3_pipeline/) supports BF16, FP8, block-scaled FP8 and NVFP4. | The default 50 sigma points include zero and give 49 updates. |
 | FastH3 | [fasth3/](fasth3/) uses the checkpoint's learned compression gate and video sparse attention. | The released eight-step checkpoint supplies nine sigma points. |
 
-The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`. The selected pipeline builds the transformer.
+The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`.
 
 ## Attention and parallelism
 
-The [H3 attention component](components/attention/layer.py) owns the projections and normalization weights. Its [Q/K norm and RoPE op](ops/rope.py) takes projected Q/K, weights and rotation tables. The [op test](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_rope.py) compares Q and K with a PyTorch reference. Changing which channels rotate changes that reference. Tuning the [Triton kernel](kernels/fused_rope.py) for the same rotation uses the existing reference.
+The [H3 attention layer](components/attention/layer.py) owns projections, normalization, RoPE, and layer-boundary input validation against each adapter's `accepted_inputs`. Under [components/attention/](components/attention/), each adapter module mirrors one [catalog/attention/](../../catalog/attention/) entry, recipes and thresholds are modes of that class, [dispatch.py](components/attention/dispatch.py) resolves the claiming class once at load via `claims()` and `build()`, and model-level facts (`key_padding`, `padding_delivery`, `accepted_inputs`, `padded_config_description`) live on the adapter classes rather than backend-name branches.
+
+Known H3 exceptions:
+
+- `vanilla.py` (`H3VanillaAttention`) wraps PyTorch SDPA directly and has no `catalog/attention/` entry.
+- Unquantized TRTLLM context and TRTLLM SOL trim trailing padding via a host `valid_seq_len` prefix (`H3PaddingDelivery.HOST_PREFIX`) even though the underlying TRTLLM catalog ops declare `KeyPadding.NONE`.
+- Scheduled sparse attention ([scheduled_sparse.py](components/attention/scheduled_sparse.py)) switches between dense and sparse children by `dense_layers`, `disabled_until_timestep`, and CUDA-graph `sparse_attn_phase`, and `sol.py` retains a dense fallback when `sol_attention` reports a runtime ineligibility reason.
 
 ```text
 TP       project local heads -> attention on those heads -> output projection and sum
 Ulysses  local tokens -> exchange Q/K/V -> attention on all tokens for local heads -> return exchange
 ```
 
-For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention. Its async path starts transfers as each projection becomes ready.
+For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention; its async path starts transfers as each projection becomes ready.
 
-The family also decides which layers and denoising steps use a sparse prediction. The [catalog SOL op](../../catalog/attention/sol_predictor.py) takes prepared Q/K/V and calls the [existing predictor](../../../attention/backends/sparse/sol/kernels.py). Apply the same [V1 dependency review](../../README.md#allowed-dependencies) to new providers.
+## Key verification paths
 
-## Test a change
-
-H3 [unit tests](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/) and [checkpoint quality tests](../../../../../../tests/integration/defs/visual_gen/modeling_v2/minimax_h3/) mirror family and target ownership. Use the [catalog tests](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/catalog/) for model-independent ops. Record shared backend imports in the [dependency test](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py). Map native dependencies that CI cannot infer in the [VisualGen CI rule](../../../../../../jenkins/scripts/cbts/cbts/rules/visual_gen.py).
-
-A generation run can verify that the requested parallel or attention path produced the expected media. A lifecycle feature needs its own check. The [base H3 sleep/wake test](../../../../../../tests/integration/defs/visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py) checks request admission, memory release and restored video and audio. For a loading fix, check the weights against the checkpoint and repeat the original request.
+- Unit tests: [tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/)
+- Quality and lifecycle tests: [tests/integration/defs/visual_gen/modeling_v2/minimax_h3/](../../../../../../tests/integration/defs/visual_gen/modeling_v2/minimax_h3/) (including [test_minimax_h3_sleep.py](../../../../../../tests/integration/defs/visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py))
+- Import allowlist: [test_dependencies.py](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py)
+- CBTS native dependency rules: [jenkins/scripts/cbts/cbts/rules/visual_gen.py](../../../../../../jenkins/scripts/cbts/cbts/rules/visual_gen.py)

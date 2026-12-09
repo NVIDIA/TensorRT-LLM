@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dense PrimTS FP8 and VC-Attention adapter for H3."""
+"""Dense PrimTS FP8 and VC-Attention adapter backed by ``catalog/attention/prims_dense_attention.py``."""
 
 from __future__ import annotations
 
@@ -195,24 +195,14 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         batch_size: int,
         seq_len: int,
         seq_len_kv: int | None = None,
-        valid_seq_len: int | None = None,
-        discard_padded_queries: bool = False,
-        key_padding_mask: torch.Tensor | None = None,
-        routes: object = None,
         attention_mask: str = "full",
-        **kwargs: object,
     ) -> torch.Tensor:
-        del batch_size, kwargs
+        del batch_size
         validate_trtllm_self_attention(
             seq_len=seq_len,
             seq_len_kv=seq_len_kv,
             attention_mask=attention_mask,
-            discard_padded_queries=discard_padded_queries,
-            valid_seq_len=valid_seq_len,
-            key_padding_mask=key_padding_mask,
             allow_padding=False,
-            routes=routes,
-            allow_routes=False,
         )
         q, k, v = require_separate_qkv(q, k, v)
         return self._run_dense(q, k, v).flatten(2)
