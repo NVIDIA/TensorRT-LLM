@@ -831,7 +831,7 @@ def test_cache_keeps_state_only_for_the_specs_a_warmup_ran():
     assert cache.mock_calls == [call.close()]
     cache.reset_mock()
     pipe._close_rollout(cache, other)
-    assert cache.mock_calls == [call.close(), call.release(other)]
+    assert cache.mock_calls == [call.close(), call.drop_spec_metadata(other)]
 
 
 def test_warmup_sizes_the_pool_from_the_measured_peak(monkeypatch):

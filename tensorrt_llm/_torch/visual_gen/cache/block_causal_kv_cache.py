@@ -158,9 +158,9 @@ class _CausalBlockLayout:
 @dataclass
 class _SpecState:
     """Device state a spec's forwards read, allocated the first time that spec is
-    opened and kept at the same addresses until the cache shuts down or the spec is
-    released, so a CUDA graph captured over it stays valid when the spec is opened
-    again.
+    opened and kept at the same addresses until the cache shuts down or the spec's
+    metadata is dropped, so a CUDA graph captured over it stays valid when the spec is
+    opened again.
     Every per-layout tensor is a view into one of two packed buffers, rewritten in
     place on the device by ``commit``."""
 
@@ -195,10 +195,11 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
     A pipeline drives the rollout through ``RolloutKVCacheInterface`` (``open``,
     ``plan``, ``commit``, ``close``, ``shutdown``) and puts the prompt in with
     ``write_range(layer_idx, 0, k, v)`` on every layer followed by ``commit`` of its
-    length. ``release`` frees what the cache keeps for a closed spec that will not be
-    replayed. The other members are the paged layout's own and serve its attention
-    backends, tests and benchmark: ``write_staged``, ``write_range`` past the fixed
-    region, ``zero_values``, ``kv_buffer``, ``table``/``page_table``,
+    length. ``drop_spec_metadata`` frees what the cache keeps for a closed spec that
+    will not be replayed; the pool is untouched. The other members are the paged
+    layout's own and serve its attention backends, tests and benchmark:
+    ``write_staged``, ``write_range`` past the fixed region, ``zero_values``,
+    ``kv_buffer``, ``table``/``page_table``,
     ``causal_block_pages``/``causal_block_lengths``/``causal_block_offsets``,
     ``cached_tokens``, ``staging_offset``, ``history_tokens``, ``capacity`` and the
     pool sizing helpers.
@@ -280,24 +281,19 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         return max(0, resident_pages * tokens_per_page - fixed)
 
     @staticmethod
-    def bytes_per_token(
-        *, num_layers: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
-    ) -> int:
-        """K and V bytes one token holds across every layer, before the pool allocator
-        rounds a pool up to whole physical chunks."""
-        return (
-            num_layers * 2 * num_kv_heads * head_dim * torch.tensor([], dtype=dtype).element_size()
-        )
-
-    @staticmethod
     def bytes_for_pool_tokens(
         pool_tokens: int, *, num_layers: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
     ) -> int:
         """Device bytes a pool of ``pool_tokens`` takes from the GPU: K and V of every
         token in every layer, rounded up to the pool allocator's physical chunk size,
         since the pool is mapped in whole chunks."""
-        raw = pool_tokens * BlockCausalKVCacheManager.bytes_per_token(
-            num_layers=num_layers, num_kv_heads=num_kv_heads, head_dim=head_dim, dtype=dtype
+        raw = (
+            pool_tokens
+            * num_layers
+            * 2
+            * num_kv_heads
+            * head_dim
+            * torch.tensor([], dtype=dtype).element_size()
         )
         return ceil_div(raw, _gpu_alloc_granularity(raw)) * _gpu_alloc_granularity(raw)
 
@@ -482,8 +478,8 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
                 the excess is pinned.
 
         Device state is allocated per spec the first time it is opened and kept until
-        ``release`` or ``shutdown``, so graphs captured over a spec replay after it is
-        opened again, whatever ``pin_tokens`` the reopen takes.
+        ``drop_spec_metadata`` or ``shutdown``, so graphs captured over a spec replay
+        after it is opened again, whatever ``pin_tokens`` the reopen takes.
         """
         if self._kv_cache is not None:
             raise RuntimeError("cache already open; call close() first")
@@ -614,13 +610,15 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         self._offsets_causal_block_size = None
         self._remove_kv_cache(_ROLLOUT_REQUEST_ID)
 
-    def release(self, spec: RolloutSpec) -> None:
-        """Free the device state and the attention metadata kept for ``spec``; opening
-        it again allocates them anew. The cache must be closed. A CUDA graph captured
-        over ``spec`` reads that state by address, so release only a spec no graph was
-        captured over. A spec the cache keeps nothing for is left alone."""
+    def drop_spec_metadata(self, spec: RolloutSpec) -> None:
+        """Free what the cache keeps for ``spec`` besides K/V: the device state its
+        forwards read (index tables, offsets, copy lists) and the attention metadata
+        built over it. The pool and its K/V bytes are untouched; opening the spec again
+        allocates the state anew. The cache must be closed. A CUDA graph captured over
+        ``spec`` reads that state by address, so drop only a spec no graph was captured
+        over. A spec the cache keeps nothing for is left alone."""
         if self._kv_cache is not None:
-            raise RuntimeError("cache is open; call close() before release()")
+            raise RuntimeError("cache is open; call close() before drop_spec_metadata()")
         # Attention backends key their metadata by tuples that name the spec.
         for key in [key for key in self.attention_metadata if spec in key]:
             del self.attention_metadata[key]

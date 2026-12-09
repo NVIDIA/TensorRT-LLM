@@ -1271,7 +1271,11 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         maps whole physical chunks of at most 32 MiB, so the mapped size may exceed the
         budget by less than one chunk; a budget that is a fraction below 1 of the free
         memory leaves far more than that."""
-        bytes_per_token = BlockCausalKVCacheManager.bytes_per_token(**self._kv_geometry())
+        g = self._kv_geometry()
+        # K and V of one token in every layer.
+        bytes_per_token = (
+            g["num_layers"] * 2 * g["num_kv_heads"] * g["head_dim"] * g["dtype"].itemsize
+        )
         return budget_bytes // (KV_TOKENS_PER_PAGE * bytes_per_token) * KV_TOKENS_PER_PAGE
 
     def pool_tokens_for_history(self, history_frames: int, tokens_per_frame: int) -> int:
@@ -1494,7 +1498,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         keeps for any other spec is freed here."""
         kv_cache.close()
         if self._warmed_up_shapes and spec not in self._warmed_specs:
-            kv_cache.release(spec)
+            kv_cache.drop_spec_metadata(spec)
 
     def _rollout_chunk(
         self,

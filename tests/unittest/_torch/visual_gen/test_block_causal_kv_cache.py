@@ -835,9 +835,9 @@ def test_each_spec_keeps_its_device_state(cache):
     assert len(set(cache.page_table())) == cache.num_pages
 
 
-def test_release_frees_what_a_closed_spec_kept(cache):
-    """``release`` frees the device state of one closed spec and leaves the others'
-    where they are; the released spec opens again on new state and holds a rollout as
+def test_drop_spec_metadata_frees_what_a_closed_spec_kept(cache):
+    """``drop_spec_metadata`` frees the device state of one closed spec and leaves the
+    others' where they are; that spec opens again on new state and holds a rollout as
     before. An open cache refuses, and a spec the cache keeps nothing for is left
     alone."""
     tpb = cache.tokens_per_page
@@ -851,9 +851,9 @@ def test_release_frees_what_a_closed_spec_kept(cache):
     size = min(cache.test_spec.causal_block_sizes)
     pages_ptr = cache.causal_block_pages(size).data_ptr()
     with pytest.raises(RuntimeError, match="close"):
-        cache.release(cache.test_spec)
+        cache.drop_spec_metadata(cache.test_spec)
     cache.close()
-    cache.release(narrow)  # never opened
+    cache.drop_spec_metadata(narrow)  # never opened
 
     cache.open(narrow, pin_tokens=5)
     cache.commit(5)
@@ -861,7 +861,7 @@ def test_release_frees_what_a_closed_spec_kept(cache):
     cache.close()
     state = weakref.ref(cache._states[narrow].packed_i32)
     assert state() is not None
-    cache.release(narrow)
+    cache.drop_spec_metadata(narrow)
     gc.collect()
     assert narrow not in cache._states and state() is None, "the spec's tensors are still held"
 

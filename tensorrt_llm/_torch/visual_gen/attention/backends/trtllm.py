@@ -297,8 +297,8 @@ class TrtllmAttentionMetadata:
 
         One object per (spec, causal block count and size), stored on the cache
         (``kv_cache.attention_metadata``) and shared by every layer that attends over it;
-        ``BlockCausalKVCacheManager.shutdown`` drops it, and ``release`` the objects of
-        one spec. It is built once, eagerly, and
+        ``BlockCausalKVCacheManager.shutdown`` drops it, and ``drop_spec_metadata`` the
+        objects of one spec. It is built once, eagerly, and
         then bound to the cache's own device tensors: the page offsets and the
         per-causal-block key counts read by kernel are owned by the cache, rewritten in place by
         ``commit``. So nothing here changes after a commit, and a CUDA graph captured

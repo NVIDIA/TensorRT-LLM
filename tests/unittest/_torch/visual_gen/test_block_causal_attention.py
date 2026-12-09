@@ -923,8 +923,8 @@ def test_trtllm_reads_fused_qkv_slices_without_a_copy(cache, monkeypatch, pad):
 def test_trtllm_metadata_lives_on_the_cache():
     """The TRTLLM backend keeps the metadata it builds over a cache on that cache and
     holds no reference to the cache itself. A closed cache keeps its metadata, since
-    graphs captured over it still read it; release() drops that of one spec and
-    shutdown() all of it. A cache dropped without shutdown() is reclaimed by the cyclic
+    graphs captured over it still read it; drop_spec_metadata() drops that of one spec
+    and shutdown() all of it. A cache dropped without shutdown() is reclaimed by the cyclic
     garbage collector."""
     attn = make_backend("trtllm")
     cache = make_cache(32)
@@ -940,9 +940,9 @@ def test_trtllm_metadata_lives_on_the_cache():
         assert attn.metadata.prepare_with_kv_cache(cache, 4, CHUNK // 4) is four
         spec = cache.spec
         cache.close()
-        cache.release(replace(spec, window_tokens=spec.window_tokens + 1))
+        cache.drop_spec_metadata(replace(spec, window_tokens=spec.window_tokens + 1))
         assert len(cache.attention_metadata) == 2, "another spec's metadata was dropped"
-        cache.release(spec)
+        cache.drop_spec_metadata(spec)
         assert cache.attention_metadata == {}
         open_with_prompt(cache, 9)
         rebuilt = attn.metadata.prepare_with_kv_cache(cache, 1, CHUNK)
