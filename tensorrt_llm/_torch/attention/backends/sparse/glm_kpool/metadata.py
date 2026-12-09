@@ -31,6 +31,7 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
         self.glm_block_tables: torch.Tensor | None = None
         self._glm_block_tables_cpu: torch.Tensor | None = None
+        self._glm_staging_ring: list[torch.Tensor] = []
         self._glm_staging_slot: int = 0
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
@@ -42,13 +43,17 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             self.glm_block_tables = torch.zeros(
                 self.max_batch_size, width, dtype=torch.long, device="cuda"
             )
+            pinned = prefer_pinned()
             self._glm_block_tables_cpu = torch.zeros(
-                _GLM_STAGING_RING_SIZE,
-                self.max_batch_size,
-                width,
-                dtype=torch.long,
-                pin_memory=prefer_pinned(),
+                self.max_batch_size, width, dtype=torch.long, pin_memory=pinned
             )
+            self._glm_staging_ring = [
+                self._glm_block_tables_cpu,
+                *(
+                    torch.zeros(self.max_batch_size, width, dtype=torch.long, pin_memory=pinned)
+                    for _ in range(_GLM_STAGING_RING_SIZE - 1)
+                ),
+            ]
             self._glm_staging_slot = 0
         elif self.glm_block_tables.shape[1] < width:
             raise RuntimeError(
@@ -58,13 +63,13 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             )
 
     def _glm_next_staging(self) -> torch.Tensor:
-        buf = self._glm_block_tables_cpu
-        assert buf is not None
-        if buf.ndim == 2:
-            return buf
+        ring = getattr(self, "_glm_staging_ring", None)
+        if not ring:
+            assert self._glm_block_tables_cpu is not None
+            return self._glm_block_tables_cpu
         slot = getattr(self, "_glm_staging_slot", 0)
-        self._glm_staging_slot = (slot + 1) % buf.shape[0]
-        return buf[slot]
+        self._glm_staging_slot = (slot + 1) % len(ring)
+        return ring[slot]
 
     def prepare(self, attn_metadata) -> None:
         manager = attn_metadata.kv_cache_manager

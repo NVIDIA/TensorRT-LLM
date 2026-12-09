@@ -460,9 +460,22 @@ def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
     slots = {7: [20, 21], 9: [30]}
     manager = _slot_table_manager(slots)
     prepared = object.__new__(Glm5NextMamba2Metadata)
-    prepared.glm_block_tables = torch.zeros(4, 8, dtype=torch.long)
-    prepared._glm_block_tables_cpu = torch.zeros(3, 4, 8, dtype=torch.long)
-    prepared._glm_staging_slot = 0
+    prepared.max_batch_size = 4
+    prepared.glm_block_tables = None
+    orig_zeros = torch.zeros
+    with (
+        patch.object(glm_metadata, "prefer_pinned", return_value=False),
+        patch.object(
+            torch,
+            "zeros",
+            side_effect=lambda *args, **kwargs: orig_zeros(*args, **{**kwargs, "device": "cpu"}),
+        ),
+    ):
+        prepared._glm_ensure_tables(8)
+    # _glm_block_tables_cpu must stay 2D [max_batch_size, width] for subclasses.
+    assert prepared._glm_block_tables_cpu.shape == (4, 8)
+    assert len(prepared._glm_staging_ring) == 3
+    assert prepared._glm_staging_ring[0] is prepared._glm_block_tables_cpu
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[40, 31]),
