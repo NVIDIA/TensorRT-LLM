@@ -43,6 +43,7 @@ from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
@@ -85,7 +86,7 @@ def prepare_chat_request(request: "ChatCompletionRequest", res: RenderResources)
 
     ensure_request_chat_template_allowed(request, res.allow_request_chat_template)
     extension = res.extension
-    extension.apply_chat_extensions(request)
+    extension.apply_chat_extensions_with_resources(request, res)
     if request.tool_choice == "required" and extension.required_tool_choice_mode() is None:
         # Schema-accepting "required" everywhere but enforcing it only for models
         # whose extension allows it would silently degrade to "auto" elsewhere;
@@ -336,7 +337,8 @@ async def render_conversation_with_media(
     those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
-        rendered, media = await asyncio.gather(
+        # A render failure cancels the media loads still running.
+        rendered, media = await gather_or_cancel(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media

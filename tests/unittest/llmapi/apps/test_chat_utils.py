@@ -5,9 +5,11 @@ import asyncio
 import inspect
 import json
 import os
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import torch
 
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO
@@ -1370,3 +1372,439 @@ class TestRequestLocalMediaPaths:
         with pytest.raises(ValueError, match="Local media paths are not accepted") as excinfo:
             await self._load(str(media_dirs[0] / "img.png"))
         assert str(missing) not in str(excinfo.value)
+
+
+def _b64_tensor(tensor: torch.Tensor) -> str:
+    import base64
+    import io
+
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(tensor, buffer)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+class TestEmbedsParts:
+    """image_embeds / video_embeds parts: metadata, validation and byte limits."""
+
+    @pytest.fixture
+    def mm_tracker(self):
+        return MultimodalDataTracker(model_type="dummy")
+
+    @pytest.mark.asyncio
+    async def test_video_embeds_carry_grid_and_timing(self, mm_tracker):
+        import torch
+
+        embedding = torch.randn(8, 4, dtype=torch.bfloat16)
+        part = {
+            "type": "video_embeds",
+            "video_embeds": {
+                "data": _b64_tensor(embedding),
+                "video_grid_thw": [2, 4, 4],
+                "fps": 2.0,
+                "frames_indices": [0, 1, 2, 3],
+            },
+        }
+        result = parse_chat_message_content_part(part, mm_tracker)
+        assert result["modality"] == "video" and result["is_embedding"]
+        item = await result["data"]
+        assert torch.equal(item.pop("mm_embeddings"), embedding)
+        assert item == {"video_grid_thw": [2, 4, 4], "fps": 2.0, "frames_indices": [0, 1, 2, 3]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("part_type", "metadata", "key"),
+        [
+            ("image_embeds", {}, "image_grid_thw"),
+            ("video_embeds", {"video_grid_thw": [2, 4, 4]}, "fps"),
+        ],
+    )
+    async def test_null_metadata_is_absent(self, mm_tracker, part_type, metadata, key):
+        import torch
+
+        data = _b64_tensor(torch.randn(8, 4))
+        items = []
+        for content in ({**metadata}, {**metadata, key: None}):
+            part = {"type": part_type, part_type: {"data": data, **content}}
+            items.append(await parse_chat_message_content_part(part, mm_tracker)["data"])
+        missing, null = items
+        # The model rejects None values, so a null key must reach it as absent.
+        if isinstance(missing, dict):
+            assert torch.equal(null.pop("mm_embeddings"), missing.pop("mm_embeddings"))
+            assert null == missing
+        else:
+            assert torch.equal(null, missing)
+
+    @pytest.mark.parametrize(
+        ("part", "match"),
+        [
+            (
+                {"type": "video_embeds", "video_embeds": {"data": "AA==", "pixel_values": 1}},
+                "Unsupported",
+            ),
+            ({"type": "image_embeds", "image_embeds": {"data": "AA==", "fps": 1.0}}, "Unsupported"),
+            ({"type": "video_embeds", "video_embeds": {"data": 3}}, "base64 'data'"),
+            ({"type": "video_embeds", "video_embeds": "AA=="}, "must be an object"),
+            ({"type": "video_embeds"}, "must be an object"),
+            ({"type": "image_embeds", "image_embeds": None}, "must be an object"),
+        ],
+    )
+    def test_malformed_parts_are_rejected_before_decode(self, mm_tracker, part, match):
+        with pytest.raises(ValueError, match=match):
+            parse_chat_message_content_part(part, mm_tracker)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        # 1032 is the next bfloat16 value above 1024.
+        [(torch.float32, v) for v in (float("nan"), float("inf"), 3.4e38, 1025.0, -1025.0)]
+        + [(torch.bfloat16, 1032.0), (torch.bfloat16, -1032.0)],
+    )
+    async def test_non_finite_or_out_of_range_values_are_rejected(
+        self, mm_tracker, part_type, dtype, value
+    ):
+        embedding = torch.zeros(4, 8, dtype=dtype)
+        embedding[1, 2] = value
+        part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
+        load = parse_chat_message_content_part(part, mm_tracker)["data"]
+        with pytest.raises(ValueError, match="NaN, Inf or values outside"):
+            await load
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [(dtype, 1024.0) for dtype in (torch.float32, torch.float16, torch.bfloat16)],
+    )
+    async def test_values_at_the_bound_load(self, mm_tracker, part_type, sign, dtype, value):
+        embedding = torch.zeros(4, 8, dtype=dtype)
+        embedding[1, 2] = sign * value
+        part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
+        loaded = await parse_chat_message_content_part(part, mm_tracker)["data"]
+        assert torch.equal(loaded, embedding)
+
+    @pytest.mark.asyncio
+    async def test_integer_embeddings_are_rejected(self, mm_tracker):
+        import torch
+
+        result = parse_chat_message_content_part(
+            {
+                "type": "image_embeds",
+                "image_embeds": {"data": _b64_tensor(torch.ones(2, 2, dtype=torch.int32))},
+            },
+            mm_tracker,
+        )
+        with pytest.raises(ValueError, match="unsupported dtype"):
+            await result["data"]
+
+    @pytest.mark.asyncio
+    async def test_payload_that_is_not_a_tensor_is_rejected(self, mm_tracker):
+        import torch
+
+        result = parse_chat_message_content_part(
+            {"type": "image_embeds", "image_embeds": {"data": _b64_tensor({"x": torch.ones(1)})}},
+            mm_tracker,
+        )
+        with pytest.raises(ValueError, match="unsupported pickle opcode"):
+            await result["data"]
+
+    def test_request_byte_limit_spans_parts(self, mm_tracker, monkeypatch):
+        import torch
+
+        data = _b64_tensor(torch.zeros(16, 16))
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(min_part * 3 // 2))
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        first = parse_chat_message_content_part(part, mm_tracker)
+        first["data"].close()
+        with pytest.raises(
+            ValueError, match=f"exceed the .* set by {_chat_utils.MM_EMBEDS_MAX_BYTES_ENV}"
+        ):
+            parse_chat_message_content_part(part, mm_tracker)
+
+    def test_each_part_is_charged_at_least_the_minimum(self, mm_tracker, monkeypatch):
+        import torch
+
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
+        tiny = {"type": "image_embeds", "image_embeds": {"data": _b64_tensor(torch.zeros(1, 1))}}
+        for _ in range(4):
+            parse_chat_message_content_part(tiny, mm_tracker)["data"].close()
+        with pytest.raises(ValueError, match=f"exceed the .*at least {min_part} bytes"):
+            parse_chat_message_content_part(tiny, mm_tracker)
+
+    def test_part_above_the_minimum_is_charged_its_length(self, mm_tracker, monkeypatch):
+        import torch
+
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
+        data = _b64_tensor(torch.zeros(128, 256))
+        assert len(data) > 2 * min_part * 4 // 3
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        parse_chat_message_content_part(part, mm_tracker)["data"].close()
+        with pytest.raises(ValueError, match="exceed the"):
+            parse_chat_message_content_part(part, mm_tracker)
+
+    @pytest.mark.asyncio
+    async def test_at_most_eight_parts_of_a_request_decode_at_once(self, mm_tracker, monkeypatch):
+        import torch
+
+        in_flight = 0
+        peak = 0
+
+        async def counting_decoder(data, **kwargs):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0)
+            in_flight -= 1
+            return data
+
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", counting_decoder)
+        payloads = [_b64_tensor(torch.full((1, 1), float(i))) for i in range(20)]
+        loads = [
+            parse_chat_message_content_part(
+                {"type": "image_embeds", "image_embeds": {"data": data}}, mm_tracker
+            )["data"]
+            for data in payloads
+        ]
+        assert await asyncio.wait_for(asyncio.gather(*loads), timeout=10) == payloads
+        assert peak == 8
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resolve_media", [True, False])
+    async def test_byte_limit_applies_only_to_decoded_media(self, monkeypatch, resolve_media):
+        import gc
+        import warnings
+
+        import torch
+
+        data = _b64_tensor(torch.zeros(16, 16))
+        monkeypatch.setenv(
+            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(_chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        )
+        decoder = AsyncMock()
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        messages = [{"role": "user", "content": [part, part]}]
+
+        def parse():
+            return parse_chat_messages_coroutines(
+                messages,
+                MagicMock(),
+                None,
+                model_type_override="qwen2_vl",
+                resolve_media=resolve_media,
+            )
+
+        if resolve_media:
+            with pytest.raises(ValueError, match="exceed the"):
+                parse()
+            return
+        # A generation-only worker discards the parts without decoding them.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert await parse()[1] == (None, None)
+            gc.collect()
+        decoder.assert_not_called()
+        assert not [w for w in caught if "never awaited" in str(w.message)]
+
+    @pytest.mark.parametrize(
+        ("failure", "match"),
+        [
+            ("limit_same_message", "exceed the"),
+            ("limit_next_message", "exceed the"),
+            ("limit_after_text_message", "exceed the"),
+            ("tool_call", "must be valid JSON"),
+            ("registration", "does not accept video input"),
+        ],
+    )
+    def test_failed_parse_closes_parked_decoders(self, monkeypatch, failure, match):
+        import gc
+        import inspect
+        import warnings
+
+        import torch
+
+        data = _b64_tensor(torch.zeros(16, 16))
+        parts = 3 if failure == "registration" else 1
+        monkeypatch.setenv(
+            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(parts * _chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        )
+        decoder = AsyncMock()
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
+        loads = []
+        parse_embeds_part = _chat_utils._parse_embeds_part
+
+        def recording_parse(*args, **kwargs):
+            loads.append(parse_embeds_part(*args, **kwargs))
+            return loads[-1]
+
+        monkeypatch.setattr(_chat_utils, "_parse_embeds_part", recording_parse)
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        model_type = "qwen2_vl"
+        if failure == "limit_same_message":
+            messages = [{"role": "user", "content": [part, part]}]
+        elif failure == "limit_next_message":
+            messages = [{"role": "user", "content": [part]}] * 2
+        elif failure == "limit_after_text_message":
+            # Only the tracker still holds the first message's load.
+            text = {"role": "user", "content": "and then"}
+            messages = [
+                {"role": "user", "content": [part]},
+                text,
+                {"role": "user", "content": [part]},
+            ]
+        elif failure == "tool_call":
+            tool_call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{"}}
+            messages = [{"role": "assistant", "content": [part], "tool_calls": [tool_call]}]
+        else:
+            # The image registers; the image-only model then rejects the video.
+            video = {"type": "video_embeds", "video_embeds": {"data": data}}
+            messages = [{"role": "user", "content": [part, video, part]}]
+            model_type = "llava_next"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises((ValueError, TypeError), match=match):
+                parse_chat_messages_coroutines(
+                    messages, MagicMock(), None, model_type_override=model_type
+                )
+            gc.collect()
+        assert loads
+        assert all(inspect.getcoroutinestate(load) == inspect.CORO_CLOSED for load in loads)
+        decoder.assert_not_called()
+        assert not [w for w in caught if "never awaited" in str(w.message)]
+
+    @pytest.mark.asyncio
+    async def test_mixed_embeds_keep_send_order(self, monkeypatch):
+        import torch
+
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        data = _b64_tensor(torch.zeros(4, 8))
+
+        def video():
+            return {
+                "type": "video_embeds",
+                "video_embeds": {"data": data, "video_grid_thw": [1, 4, 4]},
+            }
+
+        image = {
+            "type": "image_embeds",
+            "image_embeds": {"data": data, "image_grid_thw": [1, 4, 4]},
+        }
+        messages = [
+            {
+                "role": "user",
+                "content": [video(), image, video(), {"type": "text", "text": "In order?"}],
+            }
+        ]
+        conversation, mm_coroutines, _, _ = parse_chat_messages_coroutines(
+            messages, MagicMock(), None, model_type_override=_MM_MODEL_TYPE
+        )
+        await mm_coroutines
+        content = conversation[0]["content"]
+        found = sorted(
+            (match.start(), placeholder)
+            for placeholder in (_IMG_PLACEHOLDER, _VIDEO_PLACEHOLDER)
+            for match in re.finditer(re.escape(placeholder), content)
+        )
+        assert [placeholder for _, placeholder in found] == [
+            _VIDEO_PLACEHOLDER,
+            _IMG_PLACEHOLDER,
+            _VIDEO_PLACEHOLDER,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_message_keeps_its_own_placeholders(self, monkeypatch):
+        import torch
+
+        # This model's template ranks image before video across the request.
+        model_type = "NemotronH_Nano_VL_V2"
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        data = _b64_tensor(torch.zeros(4, 8))
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "video_embeds", "video_embeds": {"data": data}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "image_embeds", "image_embeds": {"data": data}}],
+            },
+        ]
+        conversation, mm_coroutines, _, _ = parse_chat_messages_coroutines(
+            messages, MagicMock(), None, model_type_override=model_type
+        )
+        await mm_coroutines
+        # The parse registered the model.
+        assert MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(model_type) == (
+            "image",
+            "video",
+            "audio",
+        )
+        placeholders = {
+            modality: MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(model_type, modality)
+            for modality in ("image", "video")
+        }
+        pattern = "|".join(re.escape(p) for p in placeholders.values())
+        for message, modality in zip(conversation, ("video", "image")):
+            assert re.findall(pattern, message["content"]) == [placeholders[modality]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slow_is_embedding", [False, True])
+    async def test_failed_load_cancels_loads_still_running(self, slow_is_embedding):
+        import asyncio
+
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def slow_load():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async def failing_load():
+            await started.wait()
+            raise ValueError("bad payload")
+
+        tracker = MultimodalDataTracker(model_type="qwen2_vl")
+        tracker.add_data("image", slow_load(), is_embedding=slow_is_embedding)
+        tracker.add_data("image", failing_load(), is_embedding=True)
+        with pytest.raises(ValueError, match="bad payload"):
+            await asyncio.wait_for(tracker.retrieve_all_async(), timeout=30)
+        assert cancelled.is_set()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    @pytest.mark.asyncio
+    async def test_failed_render_cancels_loads_still_running(self, monkeypatch):
+        import asyncio
+
+        from tensorrt_llm.serve.render import chat as render_chat
+
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def slow_load():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async def failing_render(*args, **kwargs):
+            await started.wait()
+            raise ValueError("bad template")
+
+        monkeypatch.setattr(render_chat, "render_conversation", failing_render)
+        monkeypatch.setattr(render_chat, "renders_from_loaded_media", lambda model_type: False)
+        with pytest.raises(ValueError, match="bad template"):
+            await asyncio.wait_for(
+                render_chat.render_conversation_with_media(MagicMock(), slow_load()), timeout=30
+            )
+        assert cancelled.is_set()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
