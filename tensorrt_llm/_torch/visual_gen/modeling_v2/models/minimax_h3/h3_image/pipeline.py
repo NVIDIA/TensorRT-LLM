@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from PIL import Image
-from transformers import Qwen2TokenizerFast
+from transformers import Qwen2Tokenizer
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -91,7 +91,7 @@ class MiniMaxH3ImagePipeline(BasePipeline):
     def load_standard_components(self, checkpoint_dir, device, skip_components=None, **kwargs):
         skip = set(skip_components or ())
         if "tokenizer" not in skip:
-            self.tokenizer = Qwen2TokenizerFast.from_pretrained(
+            self.tokenizer = Qwen2Tokenizer.from_pretrained(
                 Path(checkpoint_dir) / "tokenizer", local_files_only=True
             )
         if "text_encoder" not in skip:

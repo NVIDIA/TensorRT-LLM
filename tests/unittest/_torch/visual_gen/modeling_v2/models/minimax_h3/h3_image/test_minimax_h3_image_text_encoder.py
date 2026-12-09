@@ -60,7 +60,10 @@ def test_image_text_encoder_matches_hf_layer50(tokens):
         },
     )
     config._attn_implementation = "sdpa"
-    reference = Qwen3VLTextModel(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    # HF's auto_docstring wrapper confuses Pyrefly's constructor binding.
+    # pyrefly: ignore [missing-argument]
+    reference = Qwen3VLTextModel(config)
+    reference = reference.to(device="cuda", dtype=torch.bfloat16).eval()
     # Casting the randomly initialized model also rounds nonpersistent RoPE
     # frequencies; keep them in FP32 as in pretrained checkpoint loading.
     reference.rotary_emb = Qwen3VLTextRotaryEmbedding(config, device="cuda")
