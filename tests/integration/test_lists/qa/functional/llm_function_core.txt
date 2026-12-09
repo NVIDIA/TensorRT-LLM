@@ -578,6 +578,7 @@ disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-False-Qwen3-8B-FP8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-True-Qwen3-8B-FP8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_batch_slot_limit[False-Qwen3-8B-eagle3-Qwen3-8B]
+disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_logprobs[Qwen3-8B-eagle3-Qwen3-8B]
 disaggregated/test_workers.py::test_workers_conditional_disaggregation
 disaggregated/test_workers.py::test_workers_conversation_router
 disaggregated/test_workers.py::test_workers_kv_cache_aware_router

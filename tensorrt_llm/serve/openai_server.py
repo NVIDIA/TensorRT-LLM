@@ -1389,6 +1389,15 @@ class OpenAIServer(_VideoRoutesMixin):
             chat_template_kwargs,
         }
 
+    def _one_model_spec_dec_enabled(self) -> bool:
+        """Whether requests run one-model speculative decoding, which scores only the sampled token's logprob.
+
+        The other speculative modes keep the TorchSampler, which returns top logprobs.
+        """
+        spec_config = getattr(self.generator.args, "speculative_config", None)
+        return (spec_config is not None
+                and spec_config.spec_dec_mode.use_one_engine())
+
     def _logit_bias_vocab_size(self) -> int:
         for config in (self.model_config,
                        getattr(self.model_config, "text_config", None)):
@@ -2687,7 +2696,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits,
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
+                materialize_logit_bias=not self._takes_request_data(),
+                sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
             if required_tool_grammar:
                 try:
                     _validate_required_tool_grammar_request(
@@ -3831,7 +3841,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 materialize_logit_bias=not self._takes_request_data(),
                 # The generator that takes request data is the external-engine
                 # facade (ServeEngineLLM).
-                external_engine=self._takes_request_data())
+                external_engine=self._takes_request_data(),
+                sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,
