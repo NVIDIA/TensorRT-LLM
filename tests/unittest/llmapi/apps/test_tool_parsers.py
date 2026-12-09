@@ -2259,6 +2259,41 @@ class TestQwen3CoderStrictAndForcedTools:
             "days": 3
         }
 
+    @pytest.mark.parametrize("value, accepted", [
+        ("hello", True),
+        ("\nhello\n", True),
+        (" hello ", False),
+        ("\n hello \n", False),
+    ])
+    def test_strict_grammar_value_matches_extracted_value(
+            self, compiler, value, accepted):
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="greet",
+                                         parameters={
+                                             "type": "object",
+                                             "properties": {
+                                                 "x": {
+                                                     "type": "string",
+                                                     "enum": ["hello"]
+                                                 }
+                                             },
+                                             "required": ["x"],
+                                             "additionalProperties": False
+                                         },
+                                         strict=True))
+        ]
+        parser = Qwen3CoderToolParser()
+        compiled = self._compile(
+            compiler, parser.build_strict_structural_tag_format(tools))
+        output = self._call("greet", f"<parameter=x>{value}</parameter>\n")
+        assert self._accepts(compiled, output) == accepted
+        if accepted:
+            parser.grammar_constrained = True
+            calls = parser.detect_and_parse(output, tools).calls
+            assert json.loads(calls[0].parameters) == {"x": "hello"}
+
     def test_forced_unknown_function_raises(self):
         with pytest.raises(ValueError, match="not present in `tools`"):
             Qwen3CoderToolParser().build_forced_structural_tag_format(
