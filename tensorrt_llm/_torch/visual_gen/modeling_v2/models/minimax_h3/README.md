@@ -24,13 +24,12 @@ The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fast
 
 ## Attention and parallelism
 
-[components/attention/](components/attention/) wraps one [catalog/attention/](../../catalog/attention/) entry per adapter module, selected once at load in [dispatch.py](components/attention/dispatch.py), with model-facing capabilities declared on the adapter classes.
+[components/attention/](components/attention/) wraps one [catalog/attention/](../../catalog/attention/) entry per adapter module, selected once at load in [dispatch.py](components/attention/dispatch.py), with model-facing capabilities declared on the adapter classes; [scheduled_sparse.py](components/attention/scheduled_sparse.py) composes dense and sparse adapters across layers and denoising steps.
 
-H3 exceptions:
+H3-specific deviations from catalog defaults:
 
-- `vanilla.py` wraps PyTorch SDPA directly with no catalog entry.
-- Unquantized TRTLLM context and TRTLLM SOL trim trailing padding via a host `valid_seq_len` prefix while their catalog ops declare `KeyPadding.NONE`.
-- [scheduled_sparse.py](components/attention/scheduled_sparse.py) switches between dense and sparse adapters across layers and denoising steps, and `sol.py` falls back to dense attention when the CuTe SOL kernel is ineligible for the runtime shape.
+- `vanilla.py` calls PyTorch SDPA directly with no catalog entry, and `sol.py` falls back to `cute_fmha` or SDPA when `sol_attention` is ineligible for the runtime shape.
+- Unquantized TRTLLM context and TRTLLM SOL provide `KeyPadding.PREFIX` by trimming trailing padding via a host `valid_seq_len` prefix inside the H3 adapter, whereas their catalog ops declare `KeyPadding.NONE`.
 
 ```text
 TP       project local heads -> attention on those heads -> output projection and sum
