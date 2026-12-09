@@ -101,6 +101,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_native_loader.py
   - unittest/_torch/modeling_v2/test_modeling_v2_package_location.py
   - unittest/_torch/modeling_v2/comm/test_modeling_v2_rank_job.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_weights.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_routing.py
   # Kimi K3 kernels: source parity with V1 / the reference.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_situ/test_k3r_situ.py
@@ -510,7 +511,6 @@ l0_cpu:
   # Qwen3.8-27B routing, checkpoint mapping, state-pool geometry, cache manager and admission hook
   # use synthetic configs and tensors on the CPU.
   - unittest/_torch/modeling_v2/models/qwen3_5/test_routing.py
-  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_weights.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
