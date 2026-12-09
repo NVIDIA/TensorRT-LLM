@@ -67,6 +67,8 @@ never copies credentials, parses native state configuration or chooses storage l
 leaves sandbox/approval policy to the native CLI, never silently upgrades the runtime on PATH,
 and surfaces startup errors to the workflow's recovery logic. Configure permissions before
 launching; an unattended capability probe must complete without interactive approval.
+Each task turn starts its own native session. Remove `--no-primers` from existing launch commands;
+there is no separate briefing session. Python callers can call `workflow.run(task)` directly.
 
 **Compute.** `environment.kind: local` runs every job on the orchestrator's own host and devices.
 `session_spool` runs GPU jobs through compute sessions: processes on GPU nodes, each running the
@@ -126,7 +128,7 @@ its structure and fast kernel paths while leaving sibling files untouched
 ## Design
 
 1. **Specify and prepare:** derive or validate `task.yaml`, check the environment and agent access,
-   survey available operators, and compile a contract of required checks. A unit is core or a
+   and compile a contract of required checks. A unit is core or a
    feature; a member is a parallel configuration. One check of any kind covers a feature. The
    checks are the run's tests at each member (`<feature>:<test>@<member>`): the flow derives an
    `e2e` test per feature (the boot prompts, the benchmark and, on a speculator, its acceptance,
@@ -145,7 +147,8 @@ its structure and fast kernel paths while leaving sibling files untouched
    (`tests/integration/defs/accuracy/modeling_v2/<family>/<target>/test_e2e.py` and
    `e2e_cases.yaml`, run by `_e2e.py` beside them); the run's checks and CI run that same test,
    and benchmarks are judged by `accuracy_core` against their references rows.
-2. **Plan and execute:** the planner proposes a dependency graph; Python admits and schedules it.
+2. **Plan and execute:** the planner chooses the work and its dependencies, including whether a
+   separate operator survey or kernel task is needed. Python validates and schedules the graph.
    Workers use separate worktrees. Kernel tasks certify or add operators; assemblers build the
    target. Commits are audited and integrated. What a change to shared code does to other
    models is the pull request's CI to show, not the run's. A kernel task on a shared
@@ -178,15 +181,45 @@ its structure and fast kernel paths while leaving sibling files untouched
    adopting another attempt's answer. Compute sessions own resource allocation and safe cancellation;
    you or the launching agent handle cluster allocations and session renewal.
 
+## Accept a target integrated by an external agent
+
+On one local GPU, verify a clean, committed TP1 target without launching a planner or any
+worker. Use `trtllm-modeling-v2 accept --task <task.yaml> --workspace <new-evidence-dir>`.
+The evidence directory must be outside the checkout. Keep the checkout, native build, weights
+and input files fixed while it runs. The command runs the contract on commit snapshots and
+runs the delivered tests. A zero exit and the final `delivered` verdict indicate acceptance;
+`gate --tree` output, a single passed check, or a partial ledger do not. This is a cold,
+single-writer operation, not a resume command. On interruption, retain the directory and
+reconcile outstanding work before starting another attempt. Use the existing graph workflow
+for multi-rank, multi-node and disaggregated deployments.
+
+## Reading progress
+
+`trtllm-modeling-v2 metrics --workspace <ws>` and the closing journal summary report
+cells (`unit@member`) from the published `contract.yaml` and the latest gate verdicts.
+`cells.holding` is now the sorted list **currently** holding, not every cell that once held.
+`cells.states` lists every cell with required checks: `holding` if all passed, `failed`
+if any latest applicable verdict failed or was void, otherwise `missing`. This is a
+workspace report, not a probe of HEAD: a failure is reported where measured, and a
+standing pass need not have measured the final tree. Delivery still requires final-tree
+confirmation. See `milestones` for the recorded bring-up and correctness commits.
+
+`uncovered_features` lists requested units and variants with **no required check**, not
+checks waiting to pass. It is `null` without the task or compiled contract; without a
+contract `cells.states` is `null` and `cells.holding` is empty. No `coverage.yaml` is needed.
+`cells.best` is `null` on new runs: gate rows do not record which commit held the most
+cells at each progress update. Old `cells.json` best records (including `ref`) remain
+readable; neither the file nor an existing `-best` branch is updated on resume.
+
 ## Code map
 
 | Location | Responsibility |
 |---|---|
 | `cli.py`, `spec/` | Entry point; task schema, derivation and configuration variants |
-| `agents/` | Role/model routing, turns, slots, decision protocols, prompts and entry skill |
-| `operators/` | Inventory and operator coverage (`vocabulary.yaml`) |
+| `agents/` | Role/model routing, turns, decision protocols, prompts and entry skill |
+| `operators/` | Operator coverage (`vocabulary.yaml`) and checkout anchors |
 | `run/workflow.py`, `orchestrator.py`, `graph.py`, `inbox.py` | Lifecycle; scheduling; graph rules; operator input |
-| `run/startup/` | Bootstrap, preflight, agent probes and role primers |
+| `run/startup/` | Bootstrap, preflight, agent access probes |
 | `run/execution/` | Task dispatch, kernel-specific preparation and decision/receipt handoffs |
 | `run/validation/` | Contract, check runner, test jobs, completion and coverage |
 | `run/workspace/`, `run/records/` | Worktrees/snapshots; recovery state, journal and metrics |

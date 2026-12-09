@@ -11,7 +11,7 @@ description: Load before implementing, modifying or certifying a TensorRT-LLM Mo
 ## When to load
 
 Load before entry work, including **verification without code changes**. In a
-workflow, this means a `kernel` task (onboard, verify). A primer may preload it. Model
+workflow, this means a `kernel` task (onboard, verify). Model
 assembly, survey and serving-only work do not require it.
 
 Read `tensorrt_llm/_torch/modeling_v2/README.md`,

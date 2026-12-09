@@ -5,27 +5,23 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
-import threading
 import time
 import tomllib
 from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import anyio
 import pytest
 import yaml
 from jinja2 import StrictUndefined, UndefinedError
 
-from agent_flow.backends import claude_code
 from agent_flow.logger import get_logger
-from agent_flow.types import AgentTextEvent, SessionInitEvent, ThinkingEvent, ToolCallEvent
-from agent_flow.workflows.trtllm_modeling_v2.agents import prompts, roles, slots
+from agent_flow.types import SessionInitEvent
+from agent_flow.workflows.trtllm_modeling_v2.agents import prompts, roles
 from agent_flow.workflows.trtllm_modeling_v2.agents.decisions import names
 from agent_flow.workflows.trtllm_modeling_v2.agents.prompts import _common, _render, kernel, survey
 from agent_flow.workflows.trtllm_modeling_v2.agents.prompts.tags import (
@@ -34,10 +30,8 @@ from agent_flow.workflows.trtllm_modeling_v2.agents.prompts.tags import (
     task_tags,
 )
 from agent_flow.workflows.trtllm_modeling_v2.agents.prompts.worker import WORKER_BASE
-from agent_flow.workflows.trtllm_modeling_v2.agents.slots import AgentGate, Priority
 from agent_flow.workflows.trtllm_modeling_v2.agents.turns import (
     InProcessTurnExecutor,
-    TurnOutcome,
     TurnRequest,
     TurnTimeout,
 )
@@ -52,8 +46,8 @@ from agent_flow.workflows.trtllm_modeling_v2.run.execution.handoff import (
     read_decision,
 )
 from agent_flow.workflows.trtllm_modeling_v2.run.execution.tasks import ExecutionStage
-from agent_flow.workflows.trtllm_modeling_v2.run.graph import WORKER_TAGS, Graph, Task
-from agent_flow.workflows.trtllm_modeling_v2.run.startup import agent_probe, bootstrap, primers
+from agent_flow.workflows.trtllm_modeling_v2.run.graph import KINDS, WORKER_TAGS, Graph, Task
+from agent_flow.workflows.trtllm_modeling_v2.run.startup import agent_probe, bootstrap
 from agent_flow.workflows.trtllm_modeling_v2.run.startup.agent_probe import (
     AGENT_PROBE_RECORD,
     AGENT_PROBE_SKIP_ENV,
@@ -62,11 +56,8 @@ from agent_flow.workflows.trtllm_modeling_v2.run.startup.agent_probe import (
 from ._helpers import _workflow
 
 
-def test_a_claude_role_keeps_its_stop_hook_and_a_codex_role_gets_none(tmp_path):
-    """The hook refuses a turn that wrote nothing; the file is validated when read.
-
-    Codex refuses per-client Claude SDK hooks, so a Stop hook would fail the turn.
-    """
+def test_roles_pin_backend_configuration_without_requiring_a_tool_call(tmp_path):
+    """Both backends report through the decision file; neither has to use a particular tool."""
     workflow = _workflow(tmp_path)
     kb = {"kb": {"type": "http", "url": "https://kb.test/mcp"}}
     workflow.task_data = {
@@ -89,7 +80,7 @@ def test_a_claude_role_keeps_its_stop_hook_and_a_codex_role_gets_none(tmp_path):
         "claude-test-model",
         "high",
     )
-    assert backend.hooks and backend.hooks["Stop"]
+    assert backend.hooks is None
     assert backend.cwd == workflow.workspace
     assert layer.config.required_tools == ()
 
@@ -106,6 +97,36 @@ def test_a_claude_role_keeps_its_stop_hook_and_a_codex_role_gets_none(tmp_path):
     assert backend.disabled_skills == ("imagegen", "cluster-jobs")
 
 
+@pytest.mark.parametrize("limit", [1, 3])
+def test_agent_capacity_is_shared_at_one_and_reserves_a_planner_slot_otherwise(
+    tmp_path, monkeypatch, limit
+):
+    workflow = _workflow(tmp_path, max_parallel_tasks=limit)
+    workflow.task_data = {"agents": {"defaults": {"model": "test-model"}}}
+    slots = workflow._worker_slots
+
+    def run(request):
+        # The turn owns a worker permit, unless this is the planner's reserved slot.
+        available = slots.acquire(blocking=False)
+        if available:
+            slots.release()
+        return available
+
+    occupied = max(0, limit - 2)
+    for _ in range(occupied):
+        assert slots.acquire(blocking=False)
+    monkeypatch.setattr(workflow._turns, "run", run)
+    try:
+        for role in ("planner", "assembler"):
+            available = workflow._run_turn(
+                role, role, "work", decision_file=tmp_path / "decision", work=role
+            )
+            assert available is (role == "planner" and limit > 1)
+    finally:
+        for _ in range(occupied):
+            slots.release()
+
+
 def test_a_role_whose_model_the_spec_does_not_state_is_refused():
     """Nothing is inherited from the launching session or the environment."""
     spec = {"agents": {"defaults": {"model": "m"}, "roles": {"planner": {"backend": "codex"}}}}
@@ -117,59 +138,6 @@ def test_a_role_whose_model_the_spec_does_not_state_is_refused():
     agents = roles.resolve_role_agents(spec)
     assert (agents["planner"].backend, agents["planner"].model) == ("codex", "codex-m")
     assert (agents["assembler"].backend, agents["assembler"].model) == ("claude-code", "m")
-
-
-@pytest.fixture
-def _quick_polls(monkeypatch):
-    """Side turns look again every 0.1s here, not every 5s."""
-    monkeypatch.setattr(slots, "_SIDE_POLL_S", 0.1)
-
-
-class _Turns:
-    """Turns that hold their slot until released, started one thread each."""
-
-    def __init__(self, gate: AgentGate) -> None:
-        self.gate = gate
-        self.release = threading.Event()
-        self.admitted: list[str] = []
-        self._lock = threading.Lock()
-
-    def start(self, name: str, priority: Priority) -> None:
-        def hold():
-            with self.gate.slot(priority):
-                with self._lock:
-                    self.admitted.append(name)
-                self.release.wait()
-
-        threading.Thread(target=hold, daemon=True).start()
-
-    def settle(self) -> None:
-        time.sleep(0.2)
-
-
-@pytest.mark.usefixtures("_quick_polls")
-def test_the_planner_owns_the_reserved_slot_and_takes_no_other():
-    turns = _Turns(AgentGate(8))
-    for i in range(8):
-        turns.start(f"task{i}", Priority.REQUIRED)
-    turns.settle()
-    assert len(turns.admitted) == 7  # the eighth task turn waits: the last slot is the planner's
-    turns.start("critic", Priority.SIDE)
-    turns.settle()
-    assert "critic" not in turns.admitted
-    turns.start("planner", Priority.PLANNER)
-    turns.settle()
-    assert "planner" in turns.admitted and len(turns.admitted) == 8
-    turns.release.set()
-    # Arriving first, the planner still leaves every task slot to the tasks.
-    first = _Turns(AgentGate(4))
-    first.start("planner", Priority.PLANNER)
-    first.settle()
-    for i in range(3):
-        first.start(f"task{i}", Priority.REQUIRED)
-    first.settle()
-    assert len(first.admitted) == 4
-    first.release.set()
 
 
 @pytest.fixture
@@ -195,7 +163,9 @@ class SayingLayer:
 @pytest.mark.usefixtures("_probe_runs")
 def test_a_failed_probe_stops_the_run_before_any_planner_turn(tmp_path, task_file, monkeypatch):
     said = "Bash failed: Error: connect EPERM /tmp/claude/srt-mux-9.sock"
-    monkeypatch.setattr(agent_probe, "make_probe_layer", lambda a, w: SayingLayer(a, w, said))
+    monkeypatch.setattr(
+        agent_probe, "make_probe_layer", lambda a, w, activity: SayingLayer(a, w, said)
+    )
     shells: list[str] = []
     workflow = _workflow(
         tmp_path,
@@ -213,48 +183,24 @@ def test_a_failed_probe_stops_the_run_before_any_planner_turn(tmp_path, task_fil
     assert shells == []
 
 
-@dataclasses.dataclass(frozen=True)
-class _Config:
-    """The parts of ``AgentLayerConfig`` the executor touches."""
-
-    on_activity: Any = None
-
-
 class StreamingLayer:
-    """An ``AgentLayer`` as the executor sees it: a config with an observer, and ``aforward``.
+    """A native turn that reports its actual session, then waits to be cancelled."""
 
-    Each turn streams its session, a tool call, a thinking block and its text
-    through the config's observer, as ``AgentLayer._execute`` does, and writes
-    ``stderr`` as the CLI's stderr reader would. ``hold`` keeps a turn open until set.
-    """
-
-    def __init__(self, *, stderr: str = "", hold: threading.Event | None = None) -> None:
-        self.config = _Config()
-        self.stderr = stderr
-        self.hold = hold
+    def __init__(self):
         self.cancelled = False
 
-    def _observe(self, kind: str, event: Any) -> None:
-        if self.config.on_activity is not None:
-            self.config.on_activity(kind, event)
-
-    async def aforward(self, prompt: str) -> str:
-        session = SessionInitEvent(
-            backend="codex", model="resolved-model", reasoning_effort="medium", session_id="s1"
+    async def aforward(self, prompt):
+        self.activity(
+            "session",
+            SessionInitEvent(
+                backend="codex", model="resolved-model", reasoning_effort="medium", session_id="s1"
+            ),
         )
-        self._observe("session", session)
-        self._observe("tool", ToolCallEvent(name="Bash", input={"command": f"echo {prompt}"}))
-        self._observe("thinking", ThinkingEvent(text="first line\nsecond line"))
-        if self.stderr:
-            claude_code._forward_stderr(self.stderr)
         try:
-            while self.hold is not None and not self.hold.is_set():
-                await anyio.sleep(0.01)
+            await anyio.sleep_forever()
         except anyio.get_cancelled_exc_class():
             self.cancelled = True
             raise
-        self._observe("text", AgentTextEvent(text=f"done with {prompt}"))
-        return f"answer to {prompt}"
 
 
 def _request(role: str = "kernel_writer", what: str = "k12", prompt: str = "go") -> TurnRequest:
@@ -272,8 +218,13 @@ def test_a_turn_past_its_bound_is_stopped_and_retried_as_an_infrastructure_failu
     # Imported here: importing the orchestrator first walks into the stages' import cycle.
     from agent_flow.workflows.trtllm_modeling_v2.run.orchestrator import _not_the_task
 
-    layer = StreamingLayer(hold=threading.Event())
-    executor = InProcessTurnExecutor(lambda r: layer, timeout_s=0.2, records=tmp_path)
+    layer = StreamingLayer()
+
+    def create(request, activity):
+        layer.activity = activity
+        return layer
+
+    executor = InProcessTurnExecutor(create, timeout_s=0.2, records=tmp_path)
     started = time.monotonic()
     with pytest.raises(
         TurnTimeout, match=r"001-kernel_writer: no answer within 0.2s \(the kernel_writer turn"
@@ -284,6 +235,7 @@ def test_a_turn_past_its_bound_is_stopped_and_retried_as_an_infrastructure_failu
     assert layer.cancelled
     done = json.loads((tmp_path / "001-kernel_writer.done").read_text())
     assert done["outcome"] == "timed out" and "001-kernel_writer.activity.log" in done["error"]
+    assert done["sessions"][0]["session_id"] == "s1"
     # What an unanswered turn raises: the orchestrator retries it as the run's failure.
     assert _not_the_task(f"raised {type(raised.value).__name__}: {raised.value}")
 
@@ -303,7 +255,7 @@ def _completed(workspace, *, task="core-tp", attempt=2):
             return "UNIT_READY"
 
     records = workspace / "turns"
-    original = InProcessTurnExecutor(lambda request: Answer(), records=records)
+    original = InProcessTurnExecutor(lambda request, activity: Answer(), records=records)
     original.run(
         TurnRequest(
             role="assembler", what=task, work=task, prompt="assemble", decision_file=str(decision)
@@ -313,7 +265,7 @@ def _completed(workspace, *, task="core-tp", attempt=2):
 
 
 def _resumed(workspace):
-    def unexpected(request):
+    def unexpected(request, activity):
         raise AssertionError("a completed worker turn must not start an agent")
 
     return InProcessTurnExecutor(unexpected, records=workspace / "turns")
@@ -342,92 +294,6 @@ def test_a_relaunch_adopts_without_another_agent_call_or_decision_copy(tmp_path)
     assert [p.name for p in (workspace / "decisions").glob("*.yaml")] == [answer.name]
     assert result.data["decision"] == "UNIT_READY"
     assert "decision adopted on resume" in workflow.journal_path.read_text()
-
-
-class _Executor:
-    """Answers each turn, and records its prompt and the layer it was bound to."""
-
-    def __init__(self):
-        self.layers = []
-        self.prompts = []
-
-    def bound(self, layer):
-        self.layers.append(layer)
-        return SimpleNamespace(run=self.run)
-
-    def run(self, request):
-        self.prompts.append(request.prompt)
-        return TurnOutcome(role=request.role, text="ok")
-
-
-class _Layer:
-    def __init__(self, fork_from=None):
-        self.fork_from = fork_from
-        self.closed = False
-
-    def __exit__(self, *args):
-        self.closed = True
-
-
-def _primed(tmp_path, monkeypatch, primer):
-    """A workflow whose kernel_writer has ``primer`` ready, its executor, and the forks it made."""
-    executor, made = _Executor(), []
-    workflow = _workflow(tmp_path, primers=True)
-    workflow.task_data = {"agents": {"defaults": {"model": "claude-test-model"}}}
-    workflow._turns = executor
-    workflow._primers["kernel_writer"] = primer
-    workflow._primer_ready["kernel_writer"] = threading.Event()
-    workflow._primer_ready["kernel_writer"].set()
-
-    def make_agent(*args, fork_from=None, **kwargs):
-        made.append(fork_from)
-        return _Layer(fork_from)
-
-    monkeypatch.setattr(workflow, "_make_agent", make_agent)
-    return workflow, executor, made
-
-
-def test_a_codex_role_keeps_its_primer_thread_for_later_forks(tmp_path, monkeypatch):
-    executor = _Executor()
-    workflow = _workflow(tmp_path, primers=True)
-    workflow._turns = executor
-    workflow.task_data = {"agents": {"defaults": {"backend": "codex", "model": "codex-test-model"}}}
-
-    def make_agent(name, system_prompt, *, requires_decision=True, session_mode="stateless",
-                   fork_from=None):  # fmt: skip
-        layer = _Layer(fork_from)
-        layer.session_id = "thread-1"
-        return layer
-
-    monkeypatch.setattr(workflow, "_make_agent", make_agent)
-    ready = threading.Event()
-    workflow._primer_ready["kernel_writer"] = ready
-    workflow._build_primer("kernel_writer", "v", ready)
-    assert ready.is_set()
-    assert "your session is copied to start every later kernel_writer turn" in executor.prompts[-1]
-    assert workflow._primers["kernel_writer"].session_id == "thread-1"
-    start = workflow._turn_start("kernel_writer", "implement")
-    assert start.forked and start.layer.fork_from == "thread-1"
-    assert primers.load(workflow.workspace)["kernel_writer"].session_id == "thread-1"
-
-
-def test_a_failed_fork_keeps_the_summary_fallback_across_restart(tmp_path, monkeypatch):
-    summary = tmp_path / "briefing.md"
-    summary.write_text("saved source reading")
-    primer = primers.Primer("kernel_writer", "old-thread", "a" * 40, "v", str(summary))
-    workflow, executor, _ = _primed(tmp_path, monkeypatch, primer)
-    original = executor.run
-
-    def run(request):
-        if request.prompt.startswith("**You are now working your own turn"):
-            raise RuntimeError("thread/fork failed before the turn started")
-        return original(request)
-
-    monkeypatch.setattr(executor, "run", run)
-    assert workflow._run_turn("kernel_writer", "verify", "do the entry") == "ok"
-    assert str(summary) in executor.prompts[-1]
-    kept = primers.load(workflow.workspace)["kernel_writer"]
-    assert kept.session_id == "" and kept.summary == str(summary)
 
 
 def _write(workspace: Path, agent: str, iteration: int, payload: dict) -> Path:
@@ -485,12 +351,13 @@ def test_decision_file_extra_keys_scope_and_role_endings() -> None:
         for decision in names(role):
             assert decision in prompt
         assert "SPDX-License-Identifier" not in prompt
-    assert task_tags("feature", ("investigate", "assemble")) == (
-        "assemble",
-        "feature",
-        "investigate",
-    )
-    assert tuple(TAG_PROMPTS) == WORKER_TAGS == tuple(TAG_SUMMARIES)
+    assert task_tags("feature", ("investigate", "feature")) == ("feature", "investigate")
+    assert task_tags("assemble", ()) == ("assemble",)
+    assert "assemble" not in TAG_PROMPTS
+    for kind in KINDS:
+        assert f"`{kind}`" in prompts.DEFAULT_PROMPTS.planner
+    assert tuple(TAG_SUMMARIES) == WORKER_TAGS
+    assert set(TAG_PROMPTS) == set(WORKER_TAGS) - {"assemble"}
     for tag, text in TAG_PROMPTS.items():
         assert text.startswith(f"## Tag `{tag}`")
 
@@ -507,6 +374,14 @@ def test_workers_wait_for_results_and_write_decisions_before_ending() -> None:
     assert "static metadata and routing" in layout
     assert "tests that require a GPU" in layout
     assert "do not treat that glob as a CPU-only test suite" in layout
+    docs = [
+        *asdict(prompts.DEFAULT_PROMPTS).values(),
+        *TAG_PROMPTS.values(),
+        *(p.read_text(encoding="utf-8") for p in roles.PACKAGED_SKILLS_DIR.rglob("*.md")),
+    ]
+    for doc in docs:
+        for removed in ("surface.md", "prior_art.md", "tree_map.md"):
+            assert removed not in doc
 
 
 @pytest.fixture

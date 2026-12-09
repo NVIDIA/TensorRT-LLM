@@ -93,11 +93,20 @@ def assess(
 
 
 def run_deliver_phase(
-    workflow, state: WorkflowState, log, assessment: Callable[[Sequence[str]], Completion]
+    workflow,
+    state: WorkflowState,
+    log,
+    assessment: Callable[[Sequence[str]], Completion],
+    *,
+    require_tests: bool = False,
 ) -> bool:
     """Run delivered tests, then re-read the same completion policy on the final tree."""
     print_rule("[bold magenta]deliver[/bold magenta]", log)
     report = delivery_report(workflow, run_tests=True)
+    if require_tests and not any(c.name == "tests" for c in report.checks):
+        report = DeliveryReport(
+            (*report.checks, DeliveryCheck("tests", False, "no delivered tests measured at HEAD"))
+        )
     workflow.journal.section("delivery checks", f"```\n{report.render()}\n```")
     coverage = requirements_mod.feature_checks(workflow.task_data, workflow._contract)
     workflow.journal.section(

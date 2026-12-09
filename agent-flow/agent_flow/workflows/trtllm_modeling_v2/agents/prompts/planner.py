@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-from ...operators.coverage import CATALOG_TESTS_DIR, MODELING_V2_PACKAGE
-from ...run.graph import CHECK_KIND, MAX_GOAL_CHARS, WORKER_TAGS
-from ..decisions import ending_section
+from ...run.graph import CHECK_KIND, WORKER_TAGS
 from ._common import tidy
 from ._render import render_template
 from .tags import TAG_SUMMARIES
@@ -18,15 +16,6 @@ _KIND_ROWS = "\n".join(
     + [f"- `{CHECK_KIND}`: {_CHECK_SUMMARY}"]
 )
 
-SYSTEM_PROMPT = tidy(
-    render_template(
-        "planner.md.j2",
-        MODELING_V2_PACKAGE=MODELING_V2_PACKAGE,
-        CATALOG_TESTS_DIR=CATALOG_TESTS_DIR,
-        MAX_GOAL_CHARS=MAX_GOAL_CHARS,
-        kind_rows=_KIND_ROWS,
-        ending=ending_section("planner", heading="Your decision"),
-    )
-)
+SYSTEM_PROMPT = tidy(render_template("planner.md.j2", kind_rows=_KIND_ROWS))
 
 __all__ = ["SYSTEM_PROMPT"]

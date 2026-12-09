@@ -83,10 +83,9 @@ TIER_DESCRIPTION: dict[int, str] = {
     TIER_TRTLLM_OP: "an op the engine already exports as torch.ops.trtllm.*",
     TIER_INTREE_CALLABLE: (
         "a callable already in this repository: the engine's modules, its attention "
-        "backends (sparse ones included), custom ops and kernels (`tree_map.md` in the "
-        "workspace says where each is in this checkout), or another modeling_v2 "
-        "target's `ops/` (reused by copying it into this target's own `ops/`); the kernel plane is "
-        "reused, not rewritten"
+        "backends (sparse ones included), custom ops and kernels in the checkout, or "
+        "another modeling_v2 target's `ops/` (reused by copying it into this target's "
+        "own `ops/`); the kernel plane is reused, not rewritten"
     ),
     TIER_KERNEL_LIBRARY: (
         "a kernel from a library the engine already pins (FlashInfer), called through "
@@ -234,9 +233,7 @@ class QueueItem:
     note: str = ""
     #: Which rung of the sourcing ladder supplies this entry.
     tier: int = TIER_TRTLLM_OP
-    #: The first assembly unit that needs this entry. It decides what a
-    #: failed dispatch blocks, not when the dispatch runs
-    #: (`run/orchestrator._add_kernel_tasks`).
+    #: The first assembly unit that needs this entry.
     unit: str = UNIT_CORE
     #: The call site a shared entry's local variant is named for; ``r<n>``
     #: when the row names none (:attr:`variant`).
@@ -252,14 +249,6 @@ class QueueItem:
         if not _is_shared(self.target):
             return None
         return variant_target(self.target, self.site or f"r{self.n}")
-
-    @property
-    def writes_implementation(self) -> bool:
-        """True when this dispatch must *write* the kernel, not wrap one.
-
-        Tiers 1-3 wrap something that exists; 4-5 do not.
-        """
-        return self.tier > HIGHEST_REUSING_TIER
 
 
 def _require_mapping(value: Any, what: str) -> dict[str, Any]:
@@ -533,8 +522,8 @@ def parse_vocabulary(
             if missing:
                 errors.append(
                     f"`ceiling.exhausted` says nothing about tier(s) {missing}. "
-                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API, which the "
-                    f"op inventory cannot see; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
+                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API outside "
+                    f"`torch.ops.trtllm`; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
                     f"this run writing the implementation itself. Declaring a ceiling "
                     f"without ruling them out claims more than was established."
                 )

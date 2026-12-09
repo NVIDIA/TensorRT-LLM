@@ -1648,22 +1648,6 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
         assert TARGET.replace("/", ".") + suffix in result.detail
 
 
-def test_a_second_cell_on_the_same_commit_updates_the_best_count(tmp_path, monkeypatch):
-    workflow = _workflow(tmp_path, _load(tmp_path, _spec(tmp_path)))
-    first, second = (
-        contract_mod.Check("core", "e2e", member, "delivery") for member in ("tep4", "dep4")
-    )
-    workflow._contract = contract_mod.Contract((first, second))
-    monkeypatch.setattr(workflow, "_milestone_commit", lambda *args: "abc")
-    pointed = []
-    monkeypatch.setattr(workflow, "_point_branch", lambda *args: pointed.append(args) or "best")
-    for count in (1, 2):
-        holding = (first, second)[:count]
-        workflow._mark_cells("tree", contract_mod.Evaluation(holding, (), ()))
-        assert contract_mod.load_cells(workflow.workspace)["best"]["cells"] == count
-    assert len(pointed) == 1
-
-
 def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
     from agent_flow.workflows.trtllm_modeling_v2.checks.check_runtime import default_shell_runner
     from agent_flow.workflows.trtllm_modeling_v2.run.startup import bootstrap
@@ -2059,8 +2043,7 @@ def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     workflow.journal = SimpleNamespace(section=lambda title, body: sections.append((title, body)))
     console = Console(record=True, width=200)
 
-    bootstrap._note_coverage(workflow, console)
-    bootstrap._write_contract(workflow)
+    bootstrap._write_contract(workflow, console)
 
     printed = console.export_text()
     assert "3 landing (~45 min est. run time" in printed

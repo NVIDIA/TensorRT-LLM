@@ -45,7 +45,9 @@ work and write.
   generated `test_e2e.py` (the flow writes it and its `e2e_cases.yaml` from the
   spec; do not edit either), as CI does; `--datasets` runs a part of one. The
   checks you name run when your work lands: do not run them first only to see
-  them pass. When they do not fit what the user asked for (a
+  them pass. To debug, run the cheapest datasets that show what you are
+  debugging: `--datasets generate` for a load or an answer, the benchmark only
+  for a score. When they do not fit what the user asked for (a
   benchmark subset, another benchmark or scoring, a check suited to this
   model), or do not reach a path your work changes, write a check of your
   own. Commit it with your work, and say in your summary what it checks, the
@@ -76,8 +78,8 @@ work and write.
   configuration reaches, how serving is measured. When something fails, and
   before you write a launcher, server, transport, harness or benchmark of your
   own, find the test that already does it and start from its configuration.
-  `tree_map.md` in the workspace says where each kind is in this checkout,
-  and what finds it if the tree has moved:
+  Search the checkout directly (`git grep` by feature, family or symbol) for
+  each kind:
   - unit tests, by area (attention, executor, modeling_v2, multimodal,
     speculative, disaggregation, the LLM API): one op, cache behaviour,
     transfer or API path;
@@ -94,4 +96,12 @@ work and write.
   through the spool. They show what works; this run's checks still give its
   verdicts. When nothing in the tree covers what you need, say so in your
   report before you build it.
+- **A task that registers the target's tests in CI** adds the generated e2e
+  test to `tests/integration/test_lists/` by case ID
+  (`test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`); the whole file
+  only when `e2e_cases.yaml` has at most two cases. Spread the cases as the
+  existing `modeling_v2` targets in `test-db/` do: one or two flagship cases
+  pre-merge, the other supported layouts and features post-merge, and cases
+  no list's hardware can run (or very heavy benchmarks) under `qa/` or in the
+  file only.
 - Follow the repository's `AGENTS.md`.

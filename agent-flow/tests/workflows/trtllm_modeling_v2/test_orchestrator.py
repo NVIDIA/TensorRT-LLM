@@ -890,15 +890,13 @@ def test_an_attempt_whose_worktree_was_never_prepared_does_not_spend_a_worker_ru
     assert _orchestrator_orchestrator(tmp_path, services).not_started_attempts == {
         "core": [1, 2, 3]
     }
-    # The run sets how many worker runs a task gets; a long goal is adopted, and said.
+    # The run sets how many worker runs a task gets.
     failed = g.Graph(tasks=[_task("core", "assemble", _KEYS)])
     failed.tasks[0].status, failed.tasks[0].attempts = "failed", 3
     retry = g.Graph(tasks=[_task("core", "assemble", _KEYS)])
-    retry.tasks[0].goal = "x" * (g.MAX_GOAL_CHARS + 1)
     assert "failed on attempt 3 of 3" in g.apply_revision(failed, retry, "retry")[1][0]
     adopted, refused = g.apply_revision(failed, retry, "retry", max_attempts=4)
     assert not refused and adopted.tasks[0].attempts == 4
-    assert "it was adopted" in g.long_goals(failed, retry)[0]
 
 
 def test_an_attempt_the_environment_ended_does_not_spend_a_worker_run(tmp_path, monkeypatch):

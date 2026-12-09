@@ -21,9 +21,6 @@ TAG_SUMMARIES: dict[str, str] = {
     "investigate": "find the root cause of a failing check; writes a diagnosis, never the target",
 }
 
-#: Tags another tag brings with it: a feature is work on the target.
-IMPLIED: dict[str, tuple[str, ...]] = {"feature": ("assemble",)}
-
 _LADDER = "\n".join(f"{tier}. {text}" for tier, text in sorted(TIER_DESCRIPTION.items()))
 
 _SURVEY = render_template(
@@ -33,7 +30,6 @@ _SURVEY = render_template(
     MAX_ROW_CELLS=MAX_ROW_CELLS,
 )
 _KERNEL = render_template("tags/kernel.md.j2")
-_ASSEMBLE = render_template("tags/assemble.md.j2")
 _FEATURE = render_template("tags/feature.md.j2")
 _INTEGRATE = render_template("tags/integrate.md.j2")
 _INVESTIGATE = render_template("tags/investigate.md.j2")
@@ -42,7 +38,6 @@ _INVESTIGATE = render_template("tags/investigate.md.j2")
 TAG_PROMPTS: dict[str, str] = {
     "survey": _SURVEY,
     "kernel": _KERNEL,
-    "assemble": _ASSEMBLE,
     "feature": _FEATURE,
     "integrate": _INTEGRATE,
     "investigate": _INVESTIGATE,
@@ -50,18 +45,8 @@ TAG_PROMPTS: dict[str, str] = {
 
 
 def task_tags(kind: str, tags: Iterable[str] = ()) -> tuple[str, ...]:
-    """A task's tags in briefing order: each tag after those it brings with it, none twice."""
-    ordered: list[str] = []
-
-    def add(tag: str) -> None:
-        for implied in IMPLIED.get(tag, ()):
-            add(implied)
-        if tag in TAG_PROMPTS and tag not in ordered:
-            ordered.append(tag)
-
-    for tag in (kind, *tags):
-        add(tag)
-    return tuple(ordered)
+    """The task kind and its extra tags, in order, without repeating a tag."""
+    return tuple(dict.fromkeys(tag for tag in (kind, *tags) if tag in TAG_SUMMARIES))
 
 
 def tag_section(tags: Iterable[str]) -> str:
@@ -70,7 +55,6 @@ def tag_section(tags: Iterable[str]) -> str:
 
 
 __all__ = [
-    "IMPLIED",
     "TAG_PROMPTS",
     "TAG_SUMMARIES",
     "tag_section",

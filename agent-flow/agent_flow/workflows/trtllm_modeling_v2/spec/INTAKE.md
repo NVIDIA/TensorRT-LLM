@@ -72,7 +72,7 @@ goal words cannot say.
 large checkpoint. Landing results can be reused across repairs. A delivery result can be reused
 on a changed tree when its measured inputs still match. Prove each requested feature **once**, at the member
 the request validates fully. One check of any kind covers a feature; the delivery report lists
-the checks behind each (`coverage.yaml`):
+the checks behind each, from the requested features and `contract.yaml`:
 
 - A storage or scheduling variant (a KV dtype, `chunked`, `reuse`) takes `gates: [accuracy]`:
   its `e2e` test judges the variant's score against its unit's. No check reads the dtype, the
@@ -330,9 +330,9 @@ what the roles need while they work:
 - **Architecture** — layer pattern, attention kinds with head dims, sparse/indexer configuration,
   MoE (experts, top-k, clamps, router), norm and residual dtypes, towers.
 - **Prior art in this tree worth surveying** — the leads you know (attention backends, custom
-  ops, other targets' `ops/`, catalog entries), one line each named by its `<dir>/<file>.py`: what
-  it offers, or why it does not fit. The run writes its own list, with the engine's limits for
-  this checkpoint, into `prior_art.md` when it starts.
+  ops, same-family targets and `ops/`, catalog entries), one line each named by its
+  `<dir>/<file>.py`: what it offers, or why it does not fit. Roles search the checkout and
+  same-family prior art on demand.
 - **Engine constraints** — those you know, and the design they imply.
 - **Scope decisions** — what is gated where, what is checked outside the flow, and why.
 - **References outside the tree** — where you know them: another engine's implementation of

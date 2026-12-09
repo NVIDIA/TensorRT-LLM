@@ -95,8 +95,7 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             "DRAFT_READY",
             "both files are written and coherent; `summary` names what you wrote and the "
             "counts by state",
-            "the survey is done: the orchestrator adds a kernel task per queue row, and the "
-            "planner wires them",
+            "the planner reads the proposed rows and decides the next work",
             True,
         ),
         Decision(
