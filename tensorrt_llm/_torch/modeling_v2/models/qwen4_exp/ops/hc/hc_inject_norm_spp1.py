@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Bitwise-exact CuTe `SPP=1` (`grid=(HC, rows)`) `hc_inject_norm` (`1026593`: 6.668 -> 5.988 us/site, bm=0!)
-with early `griddepcontrol_launch_dependents()` at TOP so `HC1` prefetches weights concurrently!"""
-
+with early `griddepcontrol_launch_dependents()` at TOP so `HC1` prefetches weights concurrently!
+Extended in Track 3 P1v3 with `WITH_SHARED=True` (`routed + sigmoid(gate) * shared`, exact fp32->bf16
+rounding matching `_stock_hc_inject_norm`) so all 103/103 HC sites take the fast SPP=1 PDL path."""
 from __future__ import annotations
 
 import cuda.bindings.driver as cuda
@@ -41,21 +42,25 @@ def _ld_bf16_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
     )
 
 
+@_du
+def _ld_bf16_f32_coh(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Coherent (non-.nc) load with side effects so ptxas/LLVM cannot hoist above griddepcontrol_wait()."""
+    return Float32(
+        _lv.inline_asm(
+            _TT.f32(), [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; ld.global.u16 h, [$1]; cvt.f32.bf16 $0, h; }", "=f,l",
+            has_side_effects=True, is_align_stack=False, asm_dialect=_lv.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        )
+    )
+
+
 @cute.kernel
 def _hc_inj_spp1_k(
-    hc_b: Int64,
-    blk_b: Int64,
-    inj_b: Int64,
-    w_b: Int64,
-    hco_b: Int64,
-    nrm_b: Int64,
-    s_hc: Int32,
-    s_blk: Int32,
-    s_inj: Int32,
-    eps: Float32,
-    N: cutlass.Constexpr[int],
-    HC: cutlass.Constexpr[int],
-    PDL: cutlass.Constexpr[bool],
+    hc_b: Int64, blk_b: Int64, inj_b: Int64, sh_b: Int64, gate_b: Int64,
+    w_b: Int64, hco_b: Int64, nrm_b: Int64,
+    s_hc: Int32, s_blk: Int32, s_inj: Int32, s_sh: Int32, s_gate: Int32, eps: Float32,
+    N: cutlass.Constexpr[int], HC: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    WITH_SHARED: cutlass.Constexpr[bool],
 ):
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
@@ -69,7 +74,7 @@ def _hc_inj_spp1_k(
     pb = cutlass.Array(Float32, 2 * n_b, space=cutlass.AddressSpace.smem, alignment=16)
     red = cutlass.Array(Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
 
-    # Load hc, norm weight & inject BEFORE PDL wait (all ready before producer GEMM!)
+    # Load hc, norm weight & inject BEFORE PDL wait (all ready before producer!)
     xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
     ww = _hn._ldg_v4(w_b + (Int64(s_idx) * Int64(N) + col) * 2, one)
     g = _ld_bf16_f32(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
@@ -77,6 +82,10 @@ def _hc_inj_spp1_k(
         cute.arch.griddepcontrol_wait()
 
     bv = _hn._vals(_hn._ldg_v4(blk_b + (row64 * Int64(s_blk) + col) * 2, one))
+    if cutlass.const_expr(WITH_SHARED):
+        sg = _hn._sigmoid(_ld_bf16_f32_coh(gate_b + row64 * Int64(s_gate) * 2))
+        shv = _hn._vals(_hn._ldg_v4(sh_b + (row64 * Int64(s_sh) + col) * 2, one))
+        bv = [_hn._round_bf16(_hn._fma(sg, shv[e], bv[e])) for e in range(_VEC)]
     xv = _hn._vals(xw)
     ra = [_hn._round_bf16(_hn._fma(g, bv[e], xv[e])) for e in range(_VEC)]
     _hn._stg_v4(
@@ -125,28 +134,36 @@ def _hc_inj_spp1_k(
 
 @cute.jit
 def _hc_inj_spp1_e(
-    hcb: Int64,
-    blkb: Int64,
-    injb: Int64,
-    wb: Int64,
-    hcob: Int64,
-    nrmb: Int64,
-    shc: Int32,
-    sblk: Int32,
-    sinj: Int32,
-    eps: Float32,
-    rows: Int32,
-    st: cuda.CUstream,
-    N: cutlass.Constexpr[int],
-    HC: cutlass.Constexpr[int],
-    PDL: cutlass.Constexpr[bool],
+    hcb: Int64, blkb: Int64, injb: Int64, shb: Int64, gateb: Int64, wb: Int64, hcob: Int64, nrmb: Int64,
+    shc: Int32, sblk: Int32, sinj: Int32, ssh: Int32, sgate: Int32, eps: Float32, rows: Int32, st: cuda.CUstream,
+    N: cutlass.Constexpr[int], HC: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    WITH_SHARED: cutlass.Constexpr[bool],
 ):
-    _hc_inj_spp1_k(hcb, blkb, injb, wb, hcob, nrmb, shc, sblk, sinj, eps, N, HC, PDL).launch(
+    _hc_inj_spp1_k(
+        hcb, blkb, injb, shb, gateb, wb, hcob, nrmb,
+        shc, sblk, sinj, ssh, sgate, eps, N, HC, PDL, WITH_SHARED,
+    ).launch(
         grid=(HC, rows, 1), block=(N // _VEC, 1, 1), stream=st, use_pdl=PDL
     )
 
 
 _CACHE: dict = {}
+
+
+def _get_fn(dev_idx: int, n: int, hc_count: int, pdl: bool, with_shared: bool, device):
+    key = (dev_idx, n, hc_count, pdl, with_shared)
+    fn = _CACHE.get(key)
+    if fn is None:
+        cutlass.cuda.initialize_cuda_context(dev_idx)
+        st0 = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        fn = cute.compile(
+            _hc_inj_spp1_e, *([Int64(1 << 20)] * 8),
+            Int32(hc_count * n), Int32(n), Int32(hc_count), Int32(n), Int32(1),
+            Float32(1e-6), Int32(32), st0, n, hc_count, pdl, with_shared,
+            options="--enable-tvm-ffi",
+        )
+        _CACHE[key] = fn
+    return fn
 
 
 def hc_inject_norm_spp1(
@@ -156,46 +173,27 @@ def hc_inject_norm_spp1(
     w: torch.Tensor,
     eps: float,
     hc_count: int,
+    shared: torch.Tensor | None = None,
+    gate: torch.Tensor | None = None,
 ):
-    rows = int(hc.shape[0])
-    n = int(hc.shape[1]) // int(hc_count)
-    hc_out = torch.empty_like(hc)
-    normed = torch.empty_like(hc)
-    dev_idx = hc.device.index
-    pdl = bool(get_env_enable_pdl())
-    key = (dev_idx, n, int(hc_count), pdl)
-    fn = _CACHE.get(key)
-    if fn is None:
-        cutlass.cuda.initialize_cuda_context(dev_idx)
-        st0 = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
-        fn = cute.compile(
-            _hc_inj_spp1_e,
-            *([Int64(1 << 20)] * 6),
-            Int32(hc_count * n),
-            Int32(n),
-            Int32(hc_count),
-            Float32(1e-6),
-            Int32(rows),
-            st0,
-            n,
-            int(hc_count),
-            pdl,
-            options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = fn
+    rows = int(hc.shape[0]); n = int(hc.shape[1]) // int(hc_count)
+    with_shared = shared is not None and gate is not None
+    dev_idx = hc.device.index; pdl = bool(get_env_enable_pdl())
+    # Precompile both variants during eager warmup so graph capture never JIT-compiles.
+    if not torch.cuda.is_current_stream_capturing():
+        _get_fn(dev_idx, n, int(hc_count), pdl, False, hc.device)
+        _get_fn(dev_idx, n, int(hc_count), pdl, True, hc.device)
+    fn = _get_fn(dev_idx, n, int(hc_count), pdl, with_shared, hc.device)
+    hc_out = torch.empty_like(hc); normed = torch.empty_like(hc)
     st = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
+    sh_p = shared.data_ptr() if with_shared else blk.data_ptr()
+    gt_p = gate.data_ptr() if with_shared else inj.data_ptr()
+    s_sh = int(shared.stride(0)) if with_shared else int(blk.stride(0))
+    s_gt = int(gate.stride(0)) if with_shared else int(inj.stride(0))
     fn(
-        hc.data_ptr(),
-        blk.data_ptr(),
-        inj.data_ptr(),
-        w.data_ptr(),
-        hc_out.data_ptr(),
-        normed.data_ptr(),
-        int(hc.stride(0)),
-        int(blk.stride(0)),
-        int(inj.stride(0)),
-        float(eps),
-        rows,
-        st,
+        hc.data_ptr(), blk.data_ptr(), inj.data_ptr(), sh_p, gt_p, w.data_ptr(),
+        hc_out.data_ptr(), normed.data_ptr(),
+        int(hc.stride(0)), int(blk.stride(0)), int(inj.stride(0)), s_sh, s_gt,
+        float(eps), rows, st,
     )
     return hc_out, normed

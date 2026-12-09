@@ -178,6 +178,19 @@ def _attn_decode_prologue_kernel(
     coords,
     s_c_row,
     s_c_axis,
+    tail_k,
+    tk_s0,
+    tk_s1,
+    tk_s2,
+    tail_pos,
+    tp_s0,
+    tp_s1,
+    tp_s2,
+    state_indices,
+    verify_raw_k,
+    vk_s0,
+    layer_ord,
+    cos_sin_rows,
     HQ: tl.constexpr,
     HK: tl.constexpr,
     D: tl.constexpr,
@@ -195,6 +208,8 @@ def _attn_decode_prologue_kernel(
     IN_LAUNCH_GROUPS: tl.constexpr,
     ANCHOR_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
+    COMPACT_C1: tl.constexpr = False,
+    STAGE_VERIFY: tl.constexpr = False,
 ):
     token = tl.program_id(0).to(tl.int64)
     program = tl.program_id(1)
@@ -265,14 +280,10 @@ def _attn_decode_prologue_kernel(
         axes = tl.arange(0, 4)
         coordinate = tl.load(coords + token * s_c_row + axes * s_c_axis, mask=axes < 3, other=0)
         dims = tl.arange(0, ID)
-        group_end = live & ((logical + 1) % CR == 0)
+        r_in_group = logical % CR
+        group_end = live & (r_in_group == CR - 1)
         offsets = tl.arange(0, CR)
         members = logical - (CR - 1) + offsets
-        member_pages = tl.load(
-            block_table + request * s_bt_req + (tl.maximum(members, 0) // TPB) * s_bt_col,
-            mask=group_end,
-            other=0,
-        ).to(tl.int64)
         earlier = group_end & (offsets < CR - 1)
         if IN_LAUNCH_GROUPS:
             # A request's rows come consecutive at consecutive positions: the earlier
@@ -291,27 +302,55 @@ def _attn_decode_prologue_kernel(
             )
         else:
             in_launch = offsets < 0
-        group = tl.load(
-            index_cache
-            + member_pages[:, None] * s_ic_page
-            + (tl.maximum(members, 0) % TPB)[:, None] * s_ic_slot
-            + dims[None, :],
-            mask=(earlier & ~in_launch)[:, None],
-            other=0.0,
-        )
-        first = tl.maximum(logical - (CR - 1), 0)
-        first_page = tl.load(
-            block_table + request * s_bt_req + (first // TPB) * s_bt_col, mask=group_end, other=0
-        ).to(tl.int64)
-        first_base = position_cache + first_page * s_pc_page + (first % TPB) * s_pc_slot
-        if IN_LAUNCH_GROUPS:
-            # A first member written by this launch has its coordinates in its row.
-            first_in_launch = tl.sum(tl.where(offsets == 0, in_launch, False).to(tl.int32)) > 0
-            cached = group_end & ~first_in_launch
-            pos_t = tl.load(coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0)
-            pos_t = tl.where(cached, tl.load(first_base, mask=cached, other=0), pos_t)
+        if COMPACT_C1:
+            slot_req = tl.load(state_indices + request, mask=live, other=-1).to(tl.int64)
+            slot_ok = live & (slot_req >= 0)
+            safe_off = tl.minimum(offsets, CR - 2)
+            group = tl.load(
+                tail_k
+                + slot_req * tk_s0
+                + layer_ord * tk_s1
+                + safe_off[:, None] * tk_s2
+                + dims[None, :],
+                mask=(earlier & ~in_launch & slot_ok)[:, None],
+                other=0.0,
+            )
+            p_tail_base = tail_pos + slot_req * tp_s0 + layer_ord * tp_s1
+            if IN_LAUNCH_GROUPS:
+                first_in_launch = tl.sum(tl.where(offsets == 0, in_launch, False).to(tl.int32)) > 0
+                cached = group_end & ~first_in_launch & slot_ok
+                pos_t = tl.load(coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0)
+                pos_t = tl.where(cached, tl.load(p_tail_base, mask=cached, other=0), pos_t)
+            else:
+                pos_t = tl.load(p_tail_base, mask=group_end & slot_ok, other=0)
+            pos_t = tl.minimum(tl.maximum(pos_t, 0), cos_sin_rows - 1)
         else:
-            pos_t = tl.load(first_base, mask=group_end, other=0)
+            member_pages = tl.load(
+                block_table + request * s_bt_req + (tl.maximum(members, 0) // TPB) * s_bt_col,
+                mask=group_end,
+                other=0,
+            ).to(tl.int64)
+            group = tl.load(
+                index_cache
+                + member_pages[:, None] * s_ic_page
+                + (tl.maximum(members, 0) % TPB)[:, None] * s_ic_slot
+                + dims[None, :],
+                mask=(earlier & ~in_launch)[:, None],
+                other=0.0,
+            )
+            first = tl.maximum(logical - (CR - 1), 0)
+            first_page = tl.load(
+                block_table + request * s_bt_req + (first // TPB) * s_bt_col, mask=group_end, other=0
+            ).to(tl.int64)
+            first_base = position_cache + first_page * s_pc_page + (first % TPB) * s_pc_slot
+            if IN_LAUNCH_GROUPS:
+                # A first member written by this launch has its coordinates in its row.
+                first_in_launch = tl.sum(tl.where(offsets == 0, in_launch, False).to(tl.int32)) > 0
+                cached = group_end & ~first_in_launch
+                pos_t = tl.load(coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0)
+                pos_t = tl.where(cached, tl.load(first_base, mask=cached, other=0), pos_t)
+            else:
+                pos_t = tl.load(first_base, mask=group_end, other=0)
         # The compressed key rotates on the first token's coordinate 0 (QSA's plain rope).
         pairs = tl.arange(0, ROTARY_PAIRS)
         cs_row = cos_sin + pos_t.to(tl.int64) * stride_cs
@@ -321,47 +360,101 @@ def _attn_decode_prologue_kernel(
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
         if live:
-            # The coordinates, as the index store writes them.
-            tl.store(
-                position_cache + page * s_pc_page + slot * s_pc_slot + axes * s_pc_axis,
-                coordinate.to(position_cache.dtype.element_ty),
-                mask=axes < 3,
-            )
-            # The raw index key -- or, at a group's last token, the group compressed in
-            # its place (the compression kernel overwrites the same slot).
             current_k = tl.load(row + IQ_COL + IH * ID + dims)
-            stored_k = current_k.to(index_cache.dtype.element_ty)
-            if (logical + 1) % CR == 0:
-                if IN_LAUNCH_GROUPS:
-                    launch_k = tl.load(
-                        proj
-                        + member_rows[:, None] * stride_proj
-                        + IQ_COL
-                        + IH * ID
-                        + dims[None, :],
-                        mask=in_launch[:, None],
-                        other=0.0,
-                    )
+            if COMPACT_C1:
+                if STAGE_VERIFY:
+                    tl.store(verify_raw_k + token * vk_s0 + dims, current_k.to(tl.bfloat16))
+                else:
+                    if slot_ok:
+                        p_tail_base = tail_pos + slot_req * tp_s0 + layer_ord * tp_s1
+                        if r_in_group < CR - 1:
+                            tl.store(
+                                tail_k
+                                + slot_req * tk_s0
+                                + layer_ord * tk_s1
+                                + r_in_group * tk_s2
+                                + dims,
+                                current_k.to(tail_k.dtype.element_ty),
+                            )
+                            if r_in_group == 0:
+                                tl.store(
+                                    p_tail_base + axes * tp_s2,
+                                    coordinate.to(tail_pos.dtype.element_ty),
+                                    mask=axes < 3,
+                                )
+                            tl.store(p_tail_base + 3 * tp_s2, (r_in_group + 1).to(tl.int32))
+                        else:
+                            tl.store(p_tail_base + 3 * tp_s2, 0)
+                if group_end:
+                    stored_k = current_k.to(tl.bfloat16)
+                    if IN_LAUNCH_GROUPS:
+                        launch_k = tl.load(
+                            proj
+                            + member_rows[:, None] * stride_proj
+                            + IQ_COL
+                            + IH * ID
+                            + dims[None, :],
+                            mask=in_launch[:, None],
+                            other=0.0,
+                        )
+                        group = tl.where(
+                            in_launch[:, None], launch_k.to(tl.bfloat16), group.to(tl.bfloat16)
+                        )
                     group = tl.where(
-                        in_launch[:, None], launch_k.to(index_cache.dtype.element_ty), group
+                        offsets[:, None] == CR - 1, stored_k[None, :], group.to(tl.bfloat16)
                     )
-                group = tl.where(offsets[:, None] == CR - 1, stored_k[None, :], group)
-                pooled = (tl.sum(group.to(tl.float32), axis=0) / CR).to(tl.bfloat16)
-                stored_k = tl.reshape(
-                    _compress_norm_rope(
-                        pooled[None, :], key_weight, cosine, sine, eps, ID, ROTARY_PAIRS
-                    ),
-                    (ID,),
-                )
-                if ANCHOR_FP8:
+                    pooled = (tl.sum(group.to(tl.float32), axis=0) / CR).to(tl.bfloat16)
+                    compressed_bf16 = tl.reshape(
+                        _compress_norm_rope(
+                            pooled[None, :], key_weight, cosine, sine, eps, ID, ROTARY_PAIRS
+                        ),
+                        (ID,),
+                    )
                     tl.store(
-                        index_cache8 + page * s_ic8_page + slot * s_ic8_slot + dims,
-                        stored_k.to(tl.float8e4nv),
+                        index_cache8 + page * s_ic8_page + (slot // CR) * s_ic8_slot + dims,
+                        compressed_bf16.to(tl.float8e4nv),
                     )
+            else:
+                # The coordinates, as the index store writes them.
+                tl.store(
+                    position_cache + page * s_pc_page + slot * s_pc_slot + axes * s_pc_axis,
+                    coordinate.to(position_cache.dtype.element_ty),
+                    mask=axes < 3,
+                )
+                # The raw index key -- or, at a group's last token, the group compressed in
+                # its place (the compression kernel overwrites the same slot).
+                stored_k = current_k.to(index_cache.dtype.element_ty)
+                if (logical + 1) % CR == 0:
+                    if IN_LAUNCH_GROUPS:
+                        launch_k = tl.load(
+                            proj
+                            + member_rows[:, None] * stride_proj
+                            + IQ_COL
+                            + IH * ID
+                            + dims[None, :],
+                            mask=in_launch[:, None],
+                            other=0.0,
+                        )
+                        group = tl.where(
+                            in_launch[:, None], launch_k.to(index_cache.dtype.element_ty), group
+                        )
+                    group = tl.where(offsets[:, None] == CR - 1, stored_k[None, :], group)
+                    pooled = (tl.sum(group.to(tl.float32), axis=0) / CR).to(tl.bfloat16)
+                    stored_k = tl.reshape(
+                        _compress_norm_rope(
+                            pooled[None, :], key_weight, cosine, sine, eps, ID, ROTARY_PAIRS
+                        ),
+                        (ID,),
+                    )
+                    if ANCHOR_FP8:
+                        tl.store(
+                            index_cache8 + page * s_ic8_page + slot * s_ic8_slot + dims,
+                            stored_k.to(tl.float8e4nv),
+                        )
+                    else:
+                        tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
                 else:
                     tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
-            else:
-                tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
 
 
 def _launch(num_tokens: int) -> Tuple[int, int]:
@@ -548,10 +641,41 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         mrope_section2: int,
         rows_per_request: int = 1,
         anchor_fp8: bool = False,
+        tail_k: torch.Tensor | None = None,
+        tail_pos: torch.Tensor | None = None,
+        state_indices: torch.Tensor | None = None,
+        layer_ord: int = 0,
+        verify_raw_k: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         num_tokens = proj.shape[0]
         if num_tokens == 0:
             return out, index_q
+        compact_c1 = tail_k is not None
+        if compact_c1:
+            assert tail_pos is not None and state_indices is not None
+            assert index_cache.dtype == torch.float8_e4m3fn
+            ic_arg = proj
+            ic_s0 = ic_s1 = 0
+            ic8_arg = index_cache
+            ic8_s0, ic8_s1 = index_cache.stride(0), index_cache.stride(1)
+            pc_arg = coords
+            pc_s0 = pc_s1 = pc_s2 = 0
+            tk_arg, tp_arg, si_arg = tail_k, tail_pos, state_indices
+            tk_s0, tk_s1, tk_s2 = tail_k.stride(0), tail_k.stride(1), tail_k.stride(2)
+            tp_s0, tp_s1, tp_s2 = tail_pos.stride(0), tail_pos.stride(1), tail_pos.stride(2)
+            stage_verify = verify_raw_k is not None
+            vk_arg = verify_raw_k if stage_verify else proj
+            vk_s0 = verify_raw_k.stride(0) if stage_verify else 0
+        else:
+            ic_arg = index_cache
+            ic_s0, ic_s1 = index_cache.stride(0), index_cache.stride(1)
+            ic8_arg = index_cache.view(torch.float8_e4m3fn)
+            ic8_s0, ic8_s1 = ic8_arg.stride(0), ic8_arg.stride(1)
+            pc_arg = position_cache
+            pc_s0, pc_s1, pc_s2 = position_cache.stride(0), position_cache.stride(1), position_cache.stride(2)
+            tk_arg, tp_arg, si_arg, vk_arg = proj, coords, request_indices, proj
+            tk_s0 = tk_s1 = tk_s2 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = 0
+            stage_verify = False
         hpb, warps = _launch(num_tokens)
         main_programs = triton.cdiv(num_heads_q + num_heads_k, hpb)
         pdl = get_env_enable_pdl()
@@ -588,19 +712,32 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             block_table.shape[0],
             block_table.shape[1],
             k_cache.shape[0],
-            index_cache,
-            index_cache.view(torch.float8_e4m3fn),
-            index_cache.stride(0),
-            index_cache.stride(1),
-            index_cache.view(torch.float8_e4m3fn).stride(0),
-            index_cache.view(torch.float8_e4m3fn).stride(1),
-            position_cache,
-            position_cache.stride(0),
-            position_cache.stride(1),
-            position_cache.stride(2),
+            ic_arg,
+            ic8_arg,
+            ic_s0,
+            ic_s1,
+            ic8_s0,
+            ic8_s1,
+            pc_arg,
+            pc_s0,
+            pc_s1,
+            pc_s2,
             coords,
             coords.stride(0),
             coords.stride(1),
+            tk_arg,
+            tk_s0,
+            tk_s1,
+            tk_s2,
+            tp_arg,
+            tp_s0,
+            tp_s1,
+            tp_s2,
+            si_arg,
+            vk_arg,
+            vk_s0,
+            int(layer_ord),
+            cos_sin.shape[0],
             HQ=num_heads_q,
             HK=num_heads_k,
             D=head_dim,
@@ -618,6 +755,8 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             IN_LAUNCH_GROUPS=rows_per_request > 1,
             ANCHOR_FP8=bool(anchor_fp8),
             USE_PDL=pdl,
+            COMPACT_C1=compact_c1,
+            STAGE_VERIFY=stage_verify,
             num_warps=warps,
             launch_pdl=pdl,
         )

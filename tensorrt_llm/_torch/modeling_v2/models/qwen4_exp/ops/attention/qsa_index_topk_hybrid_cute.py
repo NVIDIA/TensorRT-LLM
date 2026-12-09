@@ -24,6 +24,8 @@ the default `sort_topk=False`, the selected set is identical and `topk_indices` 
 
 from __future__ import annotations
 
+import os
+
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
@@ -172,10 +174,12 @@ class _IndexTableAndGmaxKernel:
         compress_ratio=4,
         chunk_tiles=16,
         load_warps=4,
+        compact_cache=False,
     ):
         assert tokens_per_block % compress_ratio == 0
         self.tpb = tokens_per_block
         self.cr = compress_ratio
+        self.compact_cache = bool(compact_cache)
         self.kpp = tokens_per_block // compress_ratio
         assert self.kpp == KEYS_PER_PAGE
         assert load_warps in (2, 4)
@@ -593,7 +597,11 @@ class _IndexTableAndGmaxKernel:
         kq = (lt // 8) % KEYS_PER_PAGE
         pgrp = lt // 64
         pstep: cutlass.Constexpr = self.load_warps // 2
-        toff = (kq * self.cr + self.cr - 1) * cache_stride_token + chunk * 16
+        toff = (
+            kq * cache_stride_token + chunk * 16
+            if cutlass.const_expr(self.compact_cache)
+            else (kq * self.cr + self.cr - 1) * cache_stride_token + chunk * 16
+        )
         ring = Int32(0)
         ring_phase = Int32(1)
         q_phase = Int32(1)
@@ -1725,8 +1733,8 @@ _SMS: dict = {}
 _INDEX = {torch.int32: Int32, torch.int64: Int64}
 
 
-def _compile_k1(tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, scores_t):
-    key = (tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype)
+def _compile_k1(tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, scores_t, compact_cache=False):
+    key = (tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, bool(compact_cache))
     fn = _C_K1.get(key)
     if fn is None:
         gm = cute.AddressSpace.gmem
@@ -1736,6 +1744,7 @@ def _compile_k1(tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, scores_t
                 compress_ratio=cr,
                 chunk_tiles=chunk_tiles,
                 load_warps=load_warps,
+                compact_cache=bool(compact_cache),
             ),
             make_ptr(E4M3, 16 * 1024, gm, assumed_align=16),
             make_ptr(E4M3, 16 * 1024, gm, assumed_align=16),
@@ -1822,7 +1831,19 @@ def qsa_index_topk_hybrid_cute_supports(
         return False
     if index_cache.ndim != 4 or index_cache.shape[2] != 1 or index_cache.shape[3] != DIM:
         return False
-    if index_cache.dtype != torch.bfloat16 or index_cache.stride(3) != 1:
+    is_stock = index_cache.dtype == torch.bfloat16 and index_cache.shape[1] == tokens_per_block
+    is_compact = (
+        index_cache.dtype == torch.float8_e4m3fn
+        and index_cache.shape[1] == tokens_per_block // compress_ratio
+    )
+    if not (is_stock or is_compact) or index_cache.stride(3) != 1:
+        return False
+    elem_bytes = index_cache.element_size()
+    if (
+        index_cache.data_ptr() % 16 != 0
+        or (index_cache.stride(0) * elem_bytes) % 16 != 0
+        or (index_cache.stride(1) * elem_bytes) % 16 != 0
+    ):
         return False
     if block_table.ndim != 2 or block_table.dtype != torch.int32 or block_table.stride(1) != 1:
         return False
@@ -1832,6 +1853,49 @@ def qsa_index_topk_hybrid_cute_supports(
         return False
     cap = torch.cuda.get_device_capability(q.device)
     return cap[0] == 10
+
+
+_WORKSPACE: dict[int, dict[str, torch.Tensor]] = {}
+_DEFAULT_TILE_ROWS = 4096
+
+
+def _get_tile_rows() -> int:
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_CTX_INDEX_TILE_ROWS", "").strip()
+    if not raw:
+        return _DEFAULT_TILE_ROWS
+    val = int(raw)
+    if val <= 0:
+        return 0
+    return max(64, (val // 64) * 64)
+
+
+def _get_workspace(
+    dev: int,
+    device: torch.device,
+    scores_elems: int,
+    gmax_elems: int,
+    lo_elems: int,
+    q8_elems: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reusable per-device flat workspaces eliminating variable-stride 5.9 GiB allocator sawtooth."""
+    ws = _WORKSPACE.setdefault(dev, {})
+    s_buf = ws.get("scores")
+    if s_buf is None or s_buf.numel() < scores_elems:
+        s_buf = torch.empty((scores_elems,), dtype=torch.float32, device=device)
+        ws["scores"] = s_buf
+    g_buf = ws.get("gmax")
+    if g_buf is None or g_buf.numel() < gmax_elems:
+        g_buf = torch.empty((gmax_elems,), dtype=torch.int32, device=device)
+        ws["gmax"] = g_buf
+    l_buf = ws.get("lo")
+    if l_buf is None or l_buf.numel() < lo_elems:
+        l_buf = torch.empty((lo_elems,), dtype=torch.int32, device=device)
+        ws["lo"] = l_buf
+    q_buf = ws.get("q8")
+    if q_buf is None or q_buf.numel() < q8_elems:
+        q_buf = torch.empty((q8_elems,), dtype=torch.float8_e4m3fn, device=device)
+        ws["q8"] = q_buf
+    return s_buf, g_buf, l_buf, q_buf
 
 
 def qsa_index_topk_hybrid_cute(
@@ -1853,7 +1917,12 @@ def qsa_index_topk_hybrid_cute(
     cand_cap: int = SMEM_CAND_CAP,
     sort_topk: bool = False,
 ) -> None:
-    """Fused 1-sweep CuTe DSL context index scoring + top-512 selection + 4x token expansion."""
+    """Fused 1-sweep CuTe DSL context index scoring + top-512 selection + 4x token expansion.
+
+    Row-tiled in fixed-workspace chunks (default 4096 rows, ~1.0 GiB max workspace at 258k seq)
+    to eliminate the up-to-24 GiB CachingAllocator sawtooth from variable-stride 5.9 GiB scores
+    allocations; every row is independent so results are bitwise identical.
+    """
     rows = q.shape[0]
     if rows == 0:
         return
@@ -1862,68 +1931,118 @@ def qsa_index_topk_hybrid_cute(
     if chunk_tiles == 16 and width <= 8192:
         chunk_tiles = 4
     s_stride = ((width + 3) // 4) * 4
+    max_s_stride = ((max_blocks + 3) // 4) * 4
     nch = max(1, -(-width // (BM * chunk_tiles)))
     gcols = nch * BM
+    max_gcols = max(gcols, max(1, -(-max_blocks // (BM * 16))) * BM)
 
-    q8 = q.to(torch.float8_e4m3fn).contiguous()
-    cache8 = index_cache.view(torch.float8_e4m3fn)
+    compact = (
+        index_cache.dtype == torch.float8_e4m3fn
+        and index_cache.shape[1] == tokens_per_block // compress_ratio
+    )
+    cache8 = index_cache if compact else index_cache.view(torch.float8_e4m3fn)
     pos_c = query_positions.contiguous()
     req_c = request_indices.contiguous()
     vis_c = visible_blocks.contiguous()
     seq_c = seq_lens_q.contiguous()
-    scores = torch.empty((rows, s_stride), dtype=torch.float32, device=q.device)
-    gmax = torch.empty((rows, gcols), dtype=torch.int32, device=q.device)
-    lo = torch.empty((rows,), dtype=torch.int32, device=q.device)
 
     dev = q.device.index if q.device.index is not None else 0
     sms = _SMS.get(dev)
     if sms is None:
         sms = _SMS[dev] = torch.cuda.get_device_properties(dev).multi_processor_count
 
-    fn1 = _compile_k1(
-        tokens_per_block, compress_ratio, chunk_tiles, load_warps, pos_c.dtype, req_c.dtype, scores
-    )
-    items = -(-rows // 64) * nch
-    fn1(
-        q8.data_ptr(),
-        cache8.data_ptr(),
-        block_table.data_ptr(),
-        pos_c.data_ptr(),
-        req_c.data_ptr(),
-        scores,
-        gmax.data_ptr(),
-        rows,
-        width,
-        q8.stride(0),
-        cache8.stride(0),
-        cache8.stride(1),
-        block_table.stride(0),
-        scores.stride(0),
-        gmax.stride(0),
-        float(q.shape[2] ** -0.5),
-        max(1, min(items, sms)),
-    )
-    fn2 = _compile_k2(chunk_tiles, lo)
-    fn2(gmax.data_ptr(), vis_c.data_ptr(), lo, rows, gmax.stride(0))
-    del gmax
-    fn3 = _compile_k3(
-        compress_ratio,
-        selected_tokens.shape[1],
-        pos_c.dtype,
-        seq_c.dtype,
-        topk_indices,
-        cand_cap,
-        sort_topk,
-    )
-    fn3(
-        scores.data_ptr(),
-        lo.data_ptr(),
-        vis_c.data_ptr(),
-        pos_c.data_ptr(),
-        seq_c.data_ptr(),
-        topk_indices,
-        selected_tokens.data_ptr(),
-        rows,
-        scores.stride(0),
-        selected_tokens.stride(0),
-    )
+    tile_rows = _get_tile_rows()
+    step_rows = rows if tile_rows <= 0 else min(rows, tile_rows)
+    capturing = torch.cuda.is_current_stream_capturing()
+
+    if not capturing and tile_rows > 0:
+        cap_rows = tile_rows
+        s_buf, g_buf, l_buf, q_buf = _get_workspace(
+            dev,
+            q.device,
+            cap_rows * max_s_stride,
+            cap_rows * max_gcols,
+            cap_rows,
+            cap_rows * HEADS * DIM,
+        )
+    else:
+        s_buf = g_buf = l_buf = q_buf = None
+
+    scale = float(q.shape[2] ** -0.5)
+    for r0 in range(0, rows, step_rows):
+        r1 = min(r0 + step_rows, rows)
+        rc = r1 - r0
+        if s_buf is not None:
+            q8 = q_buf[: rc * HEADS * DIM].view(rc, HEADS, DIM)
+            q8.copy_(q[r0:r1])
+            scores = s_buf[: rc * s_stride].view(rc, s_stride)
+            gmax = g_buf[: rc * gcols].view(rc, gcols)
+            lo = l_buf[:rc]
+        else:
+            q8 = q[r0:r1].to(torch.float8_e4m3fn).contiguous()
+            scores = torch.empty((rc, s_stride), dtype=torch.float32, device=q.device)
+            gmax = torch.empty((rc, gcols), dtype=torch.int32, device=q.device)
+            lo = torch.empty((rc,), dtype=torch.int32, device=q.device)
+
+        pos_s = pos_c[r0:r1]
+        req_s = req_c[r0:r1]
+        vis_s = vis_c[r0:r1]
+        seq_s = seq_c[r0:r1]
+        topk_s = topk_indices[r0:r1]
+        sel_s = selected_tokens[r0:r1]
+
+        fn1 = _compile_k1(
+            tokens_per_block,
+            compress_ratio,
+            chunk_tiles,
+            load_warps,
+            pos_s.dtype,
+            req_s.dtype,
+            scores,
+            compact_cache=compact,
+        )
+        items = -(-rc // 64) * nch
+        fn1(
+            q8.data_ptr(),
+            cache8.data_ptr(),
+            block_table.data_ptr(),
+            pos_s.data_ptr(),
+            req_s.data_ptr(),
+            scores,
+            gmax.data_ptr(),
+            rc,
+            width,
+            q8.stride(0),
+            cache8.stride(0),
+            cache8.stride(1),
+            block_table.stride(0),
+            scores.stride(0),
+            gmax.stride(0),
+            scale,
+            max(1, min(items, sms)),
+        )
+        fn2 = _compile_k2(chunk_tiles, lo)
+        fn2(gmax.data_ptr(), vis_s.data_ptr(), lo, rc, gmax.stride(0))
+        if s_buf is None:
+            del gmax
+        fn3 = _compile_k3(
+            compress_ratio,
+            sel_s.shape[1],
+            pos_s.dtype,
+            seq_s.dtype,
+            topk_s,
+            cand_cap,
+            sort_topk,
+        )
+        fn3(
+            scores.data_ptr(),
+            lo.data_ptr(),
+            vis_s.data_ptr(),
+            pos_s.data_ptr(),
+            seq_s.data_ptr(),
+            topk_s,
+            sel_s.data_ptr(),
+            rc,
+            scores.stride(0),
+            sel_s.stride(0),
+        )

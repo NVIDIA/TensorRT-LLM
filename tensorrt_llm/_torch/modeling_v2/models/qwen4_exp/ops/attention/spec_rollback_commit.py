@@ -115,6 +115,23 @@ def _commit_kernel(
     num_planes,
     rows,
     channels,
+    tail_k,
+    tk_s0,
+    tk_s1,
+    tk_s2,
+    tk_s3,
+    tail_pos,
+    tp_s0,
+    tp_s1,
+    tp_s2,
+    verify_raw_k,
+    vk_s0,
+    vk_s1,
+    verify_coords,
+    vc_s0,
+    vc_s1,
+    logical_positions,
+    n_tail_layers,
     P: tl.constexpr,
     P_BLOCK: tl.constexpr,
     CTX: tl.constexpr,
@@ -124,6 +141,8 @@ def _commit_kernel(
     BLOCK_C: tl.constexpr,
     ROW: tl.constexpr,
     PREV_IN_POOL: tl.constexpr = False,
+    COMPACT: tl.constexpr = False,
+    CR: tl.constexpr = 4,
 ):
     i = tl.program_id(0)
     cb = tl.program_id(1)
@@ -160,24 +179,76 @@ def _commit_kernel(
     )
 
     # The rows of ordinal >= a get back the plane values gathered before the trunk wrote
-    # them: index-K plane `cb` here, the position plane in block 0.
+    # them: index-K plane `cb` here, the position plane in block 0 (legacy only).
     o = tl.arange(0, P_BLOCK)
     r = i64 * P + o
     rejected = (o < P) & (o >= a)
     if cb < num_planes:
-        page = tl.load(pages + r, mask=rejected, other=0)
+        page = tl.load(pages + r, mask=rejected, other=-1)
         tok = tl.load(within + r, mask=rejected, other=0)
         e = tl.arange(0, ROW)
-        base = tl.load(plane_ptrs + cb).to(tl.pointer_type(tl.bfloat16))
         stride = tl.load(plane_strides + cb)
-        vals = tl.load(
-            index_old + (cb * rows + r[:, None]) * ROW + e[None, :], mask=rejected[:, None]
-        )
-        tl.store(
-            base + page[:, None] * stride + tok[:, None] * ROW + e[None, :],
-            vals,
-            mask=rejected[:, None],
-        )
+        if COMPACT:
+            rmask = rejected & (page >= 0) & ((tok % CR) == (CR - 1))
+            base = tl.load(plane_ptrs + cb).to(tl.pointer_type(tl.float8e4nv))
+            vals = tl.load(
+                index_old + (cb.to(tl.int64) * rows + r[:, None]) * ROW + e[None, :],
+                mask=rmask[:, None],
+                other=0.0,
+            )
+            tl.store(
+                base + page[:, None] * stride + (tok // CR)[:, None] * ROW + e[None, :],
+                vals,
+                mask=rmask[:, None],
+            )
+        else:
+            base = tl.load(plane_ptrs + cb).to(tl.pointer_type(tl.bfloat16))
+            vals = tl.load(
+                index_old + (cb.to(tl.int64) * rows + r[:, None]) * ROW + e[None, :],
+                mask=rejected[:, None],
+            )
+            tl.store(
+                base + page[:, None] * stride + tok[:, None] * ROW + e[None, :],
+                vals,
+                mask=rejected[:, None],
+            )
+
+    # C1 compact mode: commit PG1 QSA_INDEX_TAIL_K and per-layer QSA_INDEX_TAIL_POS
+    # for layer `cb` to `l_new = pos0 + a` (general across any 1 <= a <= P).
+    if COMPACT:
+        if cb < n_tail_layers and slot >= 0:
+            pos0 = tl.load(logical_positions + i64 * P).to(tl.int64)
+            a64 = a.to(tl.int64)
+            cb64 = cb.to(tl.int64)
+            pw = tail_pos + slot * tp_s0 + cb64 * tp_s1
+            if pos0 < 0:
+                tl.store(pw + 3 * tp_s2, 0)
+            elif a64 > 0:
+                p64 = tl.full([], P, dtype=tl.int64)
+                a64 = tl.minimum(a64, p64)
+                l_new = pos0 + a64
+                rem_new = l_new % CR
+                group_start = l_new - rem_new
+                if rem_new == 0:
+                    tl.store(pw + 3 * tp_s2, 0)
+                else:
+                    e = tl.arange(0, ROW)
+                    for tm in tl.static_range(0, CR - 1):
+                        if tm < rem_new:
+                            tok_pos = group_start + tm
+                            if tok_pos >= pos0 and (tok_pos - pos0) < P:
+                                src_r = i64 * P + (tok_pos - pos0)
+                                kv = tl.load(verify_raw_k + cb64 * vk_s0 + src_r * vk_s1 + e)
+                                tl.store(
+                                    tail_k + slot * tk_s0 + cb64 * tk_s1 + tm * tk_s2 + e * tk_s3,
+                                    kv.to(tail_k.dtype.element_ty),
+                                )
+                    if group_start >= pos0 and (group_start - pos0) < P:
+                        gs_r = i64 * P + (group_start - pos0)
+                        tl.store(pw + 0 * tp_s2, tl.load(verify_coords + gs_r * vc_s0 + 0 * vc_s1))
+                        tl.store(pw + 1 * tp_s2, tl.load(verify_coords + gs_r * vc_s0 + 1 * vc_s1))
+                        tl.store(pw + 2 * tp_s2, tl.load(verify_coords + gs_r * vc_s0 + 2 * vc_s1))
+                    tl.store(pw + 3 * tp_s2, rem_new.to(tl.int32))
 
     if cb == 0:
         # n-gram row: the id window after row `a - 1` (a negative row wraps, as torch
@@ -188,16 +259,17 @@ def _commit_kernel(
         hist = tl.load(stream + i64 * (CTX + P) + t + 1 + k, mask=k < CTX)
         tl.store(ngram_pool + slot * ngram_stride + k, hist, mask=k < CTX)
 
-        page = tl.load(pages + r, mask=rejected, other=0)
-        tok = tl.load(within + r, mask=rejected, other=0)
-        ax = tl.arange(0, 4)
-        pm = rejected[:, None] & (ax < 3)[None, :]
-        old_pos = tl.load(position_old + r[:, None] * 3 + ax[None, :], mask=pm)
-        tl.store(
-            position + page[:, None] * pos_s0 + tok[:, None] * pos_s1 + ax[None, :] * pos_s2,
-            old_pos,
-            mask=pm,
-        )
+        if not COMPACT:
+            page = tl.load(pages + r, mask=rejected, other=0)
+            tok = tl.load(within + r, mask=rejected, other=0)
+            ax = tl.arange(0, 4)
+            pm = rejected[:, None] & (ax < 3)[None, :]
+            old_pos = tl.load(position_old + r[:, None] * 3 + ax[None, :], mask=pm)
+            tl.store(
+                position + page[:, None] * pos_s0 + tok[:, None] * pos_s1 + ax[None, :] * pos_s2,
+                old_pos,
+                mask=pm,
+            )
 
 
 def _pow2(n: int) -> int:
@@ -349,17 +421,52 @@ class SpecRollbackCommit(OpWrapper):
         plane_ptrs,
         plane_strides,
         index_old,
+        *,
+        compact: bool = False,
+        tail_k=None,
+        tail_pos=None,
+        verify_raw_k=None,
+        verify_coords=None,
+        logical_positions=None,
+        n_tail_layers: int = 0,
     ) -> None:
         n, p, channels = conv_x.shape
         state = conv_pool.shape[2]
         ctx = ngram_pool.shape[1]
         if not n:
             return
-        blocks = max(triton.cdiv(channels, _BLOCK_C), index_old.shape[0])
+        is_compact = bool(compact) or index_old.dtype == torch.float8_e4m3fn
+        blocks = max(triton.cdiv(channels, _BLOCK_C), index_old.shape[0], int(n_tail_layers))
         # `conv_prev` None: the conv pool rows still hold the pre-step state (read in place).
         prev_in_pool = conv_prev is None
         if prev_in_pool:
             conv_prev = conv_pool
+        if is_compact:
+            pos_arg = accepted
+            pos_old_arg = accepted
+            pos_s0 = pos_s1 = pos_s2 = 0
+            tk_arg = tail_k if tail_k is not None else conv_pool
+            tp_arg = tail_pos if tail_pos is not None else accepted
+            vk_arg = verify_raw_k if verify_raw_k is not None else conv_pool
+            vc_arg = verify_coords if verify_coords is not None else accepted
+            lp_arg = logical_positions if logical_positions is not None else pages
+            tk_s0 = tail_k.stride(0) if tail_k is not None else 0
+            tk_s1 = tail_k.stride(1) if tail_k is not None else 0
+            tk_s2 = tail_k.stride(2) if tail_k is not None else 0
+            tk_s3 = tail_k.stride(3) if tail_k is not None else 0
+            tp_s0 = tail_pos.stride(0) if tail_pos is not None else 0
+            tp_s1 = tail_pos.stride(1) if tail_pos is not None else 0
+            tp_s2 = tail_pos.stride(2) if tail_pos is not None else 0
+            vk_s0 = verify_raw_k.stride(0) if verify_raw_k is not None else 0
+            vk_s1 = verify_raw_k.stride(1) if verify_raw_k is not None else 0
+            vc_s0 = verify_coords.stride(0) if verify_coords is not None else 0
+            vc_s1 = verify_coords.stride(1) if verify_coords is not None else 0
+        else:
+            pos_arg = position
+            pos_old_arg = position_old
+            pos_s0, pos_s1, pos_s2 = position.stride(0), position.stride(1), position.stride(2)
+            tk_arg = tp_arg = vk_arg = vc_arg = lp_arg = accepted
+            tk_s0 = tk_s1 = tk_s2 = tk_s3 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = vk_s1 = vc_s0 = vc_s1 = 0
         _commit_kernel[(n, blocks)](
             accepted,
             slots,
@@ -375,11 +482,11 @@ class SpecRollbackCommit(OpWrapper):
             conv_x.stride(0),
             conv_x.stride(1),
             conv_x.stride(2),
-            position,
-            position.stride(0),
-            position.stride(1),
-            position.stride(2),
-            position_old,
+            pos_arg,
+            pos_s0,
+            pos_s1,
+            pos_s2,
+            pos_old_arg,
             pages,
             within,
             plane_ptrs,
@@ -388,6 +495,23 @@ class SpecRollbackCommit(OpWrapper):
             index_old.shape[0],
             index_old.shape[1],
             channels,
+            tk_arg,
+            tk_s0,
+            tk_s1,
+            tk_s2,
+            tk_s3,
+            tp_arg,
+            tp_s0,
+            tp_s1,
+            tp_s2,
+            vk_arg,
+            vk_s0,
+            vk_s1,
+            vc_arg,
+            vc_s0,
+            vc_s1,
+            lp_arg,
+            int(n_tail_layers),
             P=p,
             P_BLOCK=_pow2(p),
             CTX=ctx,
@@ -397,6 +521,8 @@ class SpecRollbackCommit(OpWrapper):
             BLOCK_C=_BLOCK_C,
             ROW=ROW,
             PREV_IN_POOL=prev_in_pool,
+            COMPACT=is_compact,
+            CR=4,
             num_warps=4,
         )
 

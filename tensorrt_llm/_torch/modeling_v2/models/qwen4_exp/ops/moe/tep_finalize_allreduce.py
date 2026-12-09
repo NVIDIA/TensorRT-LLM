@@ -78,17 +78,53 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 HIDDEN = 2560
 TOP_K = 10
 WORLD = 4
-#: Rows a launch serves: 1..4 requests of four verify rows.
-MAX_ROWS = 16
-#: Rows a launch built with `build(max_rows=...)` may serve at most: 1..8 requests of four
-#: verify rows (the plain sum's slots, `TP_SUM_MAX_ROWS`).
-WIDE_MAX_ROWS = 32
+#: Rows a launch serves: 1..32 requests of four verify rows.
+MAX_ROWS = 128
+WIDE_MAX_ROWS = MAX_ROWS
 SLOTS = 3
 CHUNK = 512
+CHUNK_MID = 1280
 CHUNKS = (256, 512, 1280)
+#: Disjoint symmetric buffer regions per (slot, src_rank) to guarantee 100% <= 1 CTA/SM single-wave
+#: residency AND zero cross-regime slot/counter collision across arbitrary mixed row sequences:
+#:   Regime 0 (rows 1..28,   chunk=512,  <=140 CTAs): rows [0..27]
+#:   Regime 1 (rows 29..64,  chunk=1280, <=128 CTAs): rows [28..91]  (64 rows)
+#:   Regime 2 (rows 65..128, Two-Shot,   <=80  CTAs): RS [92..123] (32 rows), AG [124..155] (32 rows)
+_SMALL_MAX_ROWS = 28
+_MID_ROW_BASE = 28
+_MID_MAX_ROWS = 64
+_TS_RS_BASE = 92
+_TS_AG_BASE = 124
+_TOTAL_BUF_ROWS = 160
+#: Poll spin limit (~67M spins, aligned with 08__poll_helpers.py) before trapping on a broken peer.
+_SPIN_LIMIT = 1 << 26
 #: Two bf16 -0.0 lanes (the not-ready marker) as one 32-bit word, and one as a 16-bit word.
 _SENTINEL_WORD = -2147450880  # 0x80008000
 _NEG_ZERO_BF16_I16 = -32768  # 0x8000
+
+
+def _resolve_regimes(chunk: int, sms: int, world: int) -> tuple[int, int, int, int]:
+    """Compute hardware-safe <= 1 CTA/SM row thresholds for `(small_max, mid_max, ts_min, ts_chunk)`.
+    Guarantees every launch has CTAs <= safe_ctas (= max(5, sms - 4) < sms), making collective
+    co-residency deadlock mathematically impossible even at 255 regs/thread."""
+    import os as _os_gr
+
+    safe_ctas = int(sms) - 4
+    ctas_small = HIDDEN // int(chunk)
+    ctas_mid = HIDDEN // CHUNK_MID
+    ts_chunk = CHUNK if (world == 8 and (16 * (HIDDEN // CHUNK)) <= safe_ctas) else CHUNK_MID
+    max_ts_ctas = ((MAX_ROWS + world - 1) // world) * (HIDDEN // ts_chunk)
+    if safe_ctas < ctas_small or max_ts_ctas > safe_ctas:
+        raise RuntimeError(
+            f"tep_finalize_allreduce: insufficient SMs ({sms}) for <=1 CTA/SM residency "
+            f"(need > {max(ctas_small, max_ts_ctas) + 4} for world={world}, chunk={chunk})"
+        )
+    small_max = min(_SMALL_MAX_ROWS, safe_ctas // ctas_small)
+    mid_max = min(_MID_MAX_ROWS, max(small_max, safe_ctas // ctas_mid))
+    raw_ts = _os_gr.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_TWOSHOT_MIN_ROWS", "").strip()
+    ts_min = int(raw_ts) if raw_ts else (mid_max + 1)
+    ts_min = max(1, min(ts_min, mid_max + 1))
+    return small_max, mid_max, ts_min, ts_chunk
 
 
 # ---------------------------------------------------------------------------- inline PTX ---
@@ -185,24 +221,65 @@ def _st_v4_volatile(
 
 
 @dsl_user_op
-def _poll3(a0: Int64, a1: Int64, a2: Int64, *, loc=None, ip=None):
+def _st_v4_pred(
+    addr: Int64, row: Int32, num_rows: Int32, a: Int32, b: Int32, c: Int32, d: Int32,
+    *, loc=None, ip=None,
+) -> None:
+    """Predicated 16-byte store: writes only when `row < num_rows` (zero branch divergence)."""
+    _asm(
+        None,
+        [_v(addr, loc, ip), _v(row, loc, ip), _v(num_rows, loc, ip)]
+        + [_v(x, loc, ip) for x in (a, b, c, d)],
+        "{\n.reg .pred p;\nsetp.lt.s32 p, $1, $2;\n"
+        "@p st.global.v4.b32 [$0], {$3, $4, $5, $6};\n}\n",
+        "l,r,r,r,r,r,r",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _clamp_row(row: Int32, num_rows: Int32, *, loc=None, ip=None) -> Int32:
+    """`row` when `row < num_rows`, else 0 (branch-free guard for ragged Two-Shot tail)."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_v(row, loc, ip), _v(num_rows, loc, ip)],
+            "{\n.reg .pred p;\nsetp.lt.s32 p, $1, $2;\nselp.b32 $0, $1, 0, p;\n}\n",
+            "=r,r,r",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _poll3(a0: Int64, a1: Int64, a2: Int64, *, tag: str = "1S", loc=None, ip=None):
     """Spin until the three 16-byte vectors at a0 / a1 / a2 hold no marker (the high bf16 lane
     of every 32-bit word is checked: 32-bit stores are single-copy atomic and a written lane is
-    never -0.0). Returns the 12 words."""
+    never -0.0). Returns the 12 words. Uses 3-way parallel predicate tree + `_SPIN_LIMIT` trap."""
+    lbl = f"TEPFINAR_POLL3_{tag}"
     loads = "".join(
         f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, "
         f"[${12 + i}];\n"
         for i in range(3)
     )
-    checks = "".join(
-        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\n"
-        "selp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
-        for w in range(12)
-    )
+    checks = []
+    for g in range(3):
+        w0 = 4 * g
+        checks.append(f"and.b32 t, ${w0}, 0xFFFF0000;\nsetp.eq.u32 p{g}, t, 0x80000000;\n")
+        for off in range(1, 4):
+            checks.append(
+                f"and.b32 t, ${w0 + off}, 0xFFFF0000;\nsetp.eq.or.u32 p{g}, t, 0x80000000, p{g};\n"
+            )
+    checks.append("or.pred p0, p0, p1;\nor.pred p0, p0, p2;\n")
     text = (
-        "{\n.reg .pred p;\n.reg .b32 t, d;\n"
-        "TEPFINAR_POLL:\nmov.b32 d, 0;\n" + loads + checks + "setp.ne.u32 p, d, 0;\n"
-        "@p bra TEPFINAR_POLL;\n}\n"
+        "{\n.reg .pred p0, p1, p2, pt;\n.reg .b32 t;\n.reg .u32 sp;\n"
+        "mov.u32 sp, 0;\n"
+        f"{lbl}:\n" + loads + "".join(checks) +
+        f"@!p0 bra {lbl}_DONE;\n"
+        f"add.u32 sp, sp, 1;\nsetp.gt.u32 pt, sp, {_SPIN_LIMIT};\n@pt trap;\n"
+        f"bra {lbl};\n{lbl}_DONE:\n}}\n"
     )
     res = _asm(
         _struct(12, T.i32()),
@@ -217,32 +294,34 @@ def _poll3(a0: Int64, a1: Int64, a2: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _poll7(
-    a0: Int64,
-    a1: Int64,
-    a2: Int64,
-    a3: Int64,
-    a4: Int64,
-    a5: Int64,
-    a6: Int64,
-    *,
-    loc=None,
-    ip=None,
+    a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64,
+    *, tag: str = "1S", loc=None, ip=None,
 ):
-    """Spin until the seven 16-byte vectors at a0..a6 hold no marker. Returns the 28 words."""
+    """Spin until the seven 16-byte vectors at a0..a6 hold no marker. Returns the 28 words.
+    Uses 4-way independent predicate tree (4x shorter dependency chain) + `_SPIN_LIMIT` trap."""
+    lbl = f"TEPFINAR_POLL7_{tag}"
     loads = "".join(
         f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, "
         f"[${28 + i}];\n"
         for i in range(7)
     )
-    checks = "".join(
-        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\n"
-        "selp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
-        for w in range(28)
-    )
+    checks = []
+    # Split 28 words across 4 independent predicates (7 words each) to minimize serial latency
+    for g in range(4):
+        w0 = 7 * g
+        checks.append(f"and.b32 t, ${w0}, 0xFFFF0000;\nsetp.eq.u32 p{g}, t, 0x80000000;\n")
+        for off in range(1, 7):
+            checks.append(
+                f"and.b32 t, ${w0 + off}, 0xFFFF0000;\nsetp.eq.or.u32 p{g}, t, 0x80000000, p{g};\n"
+            )
+    checks.append("or.pred p0, p0, p1;\nor.pred p2, p2, p3;\nor.pred p0, p0, p2;\n")
     text = (
-        "{\n.reg .pred p;\n.reg .b32 t, d;\n"
-        "TEPFINAR_POLL7:\nmov.b32 d, 0;\n" + loads + checks + "setp.ne.u32 p, d, 0;\n"
-        "@p bra TEPFINAR_POLL7;\n}\n"
+        "{\n.reg .pred p0, p1, p2, p3, pt;\n.reg .b32 t;\n.reg .u32 sp;\n"
+        "mov.u32 sp, 0;\n"
+        f"{lbl}:\n" + loads + "".join(checks) +
+        f"@!p0 bra {lbl}_DONE;\n"
+        f"add.u32 sp, sp, 1;\nsetp.gt.u32 pt, sp, {_SPIN_LIMIT};\n@pt trap;\n"
+        f"bra {lbl};\n{lbl}_DONE:\n}}\n"
     )
     res = _asm(
         _struct(28, T.i32()),
@@ -373,6 +452,150 @@ def _bits_f32(word: Int32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _mul(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(T.f32(), [_v(a, loc, ip), _v(b, loc, ip)], "mul.rn.f32 $0, $1, $2;", "=f,f,f", loc, ip)
+    )
+
+
+@dsl_user_op
+def _round_bf16(a: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [_v(a, loc, ip)],
+            "{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; cvt.f32.bf16 $0, h; }",
+            "=f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_f32_pred(addr: Int64, r_idx: Int32, num_rows: Int32, val: Float32, *, loc=None, ip=None):
+    """Store 1 fp32 iff r_idx < num_rows (unsigned, branch-free)."""
+    _asm(
+        None,
+        [_v(addr, loc, ip), _v(r_idx, loc, ip), _v(num_rows, loc, ip), _v(val, loc, ip)],
+        "{ .reg .pred p; setp.lt.u32 p, $1, $2; @p st.global.f32 [$0], $3; }",
+        "l,r,r,f",
+        loc,
+        ip,
+    )
+
+
+def _ss_units(chunk: int) -> int:
+    """Partial-sum slots per (row, stream) for deferred-rstd `hc_first_ss` (multiple of 4)."""
+    ctas = HIDDEN // int(chunk)
+    return ((ctas + 3) // 4) * 4
+
+
+@cute.jit
+def _ss_write_lane0(lane: Int32, idx: Int32, ps: Float32, sm_ss):
+    if lane == Int32(0):
+        sm_ss[idx] = ps
+
+
+@cute.jit
+def _ss_reduce_store(
+    tidx: Int32,
+    cta: Int32,
+    r_out: Int32,
+    r64: Int64,
+    num_rows: Int32,
+    sm_ss,
+    ss_out: Int64,
+    nwarps: cutlass.Constexpr[int],
+    ctas: cutlass.Constexpr[int],
+    units: cutlass.Constexpr[int],
+):
+    cute.arch.sync_threads()
+    if tidx < Int32(4):
+        base_idx = tidx * Int32(nwarps)
+        tot = sm_ss[base_idx]
+        for wi in cutlass.range_constexpr(1, nwarps):
+            tot = _add(tot, sm_ss[base_idx + Int32(wi)])
+        ss_base = ss_out + (r64 * Int64(4 * units) + Int64(tidx) * Int64(units)) * Int64(4)
+        _st_f32_pred(ss_base + Int64(cta) * Int64(4), r_out, num_rows, tot)
+        if cta == Int32(0):
+            for pu in cutlass.range_constexpr(ctas, units):
+                _st_f32_pred(ss_base + Int64(pu) * Int64(4), r_out, num_rows, Float32(0.0))
+    cute.arch.sync_threads()
+
+
+def _hc_store_row(
+    k,
+    packed4,
+    r_out,
+    num_rows,
+    col,
+    tidx,
+    cta,
+    sm_ss,
+    hc_in,
+    inj,
+    norm_w,
+    hc_out,
+    y_out,
+    ss_out,
+    shared,
+    gate,
+    gate_row_bytes,
+):
+    """Fused HC inject + pre-rstd rescale + partial sum-of-squares epilogue for one output row.
+    Eliminates the standalone `hc_inject_norm` launch and the `[rows, 2560]` block_out HBM roundtrip."""
+    r_safe = _clamp_row(r_out, num_rows)
+    r64 = Int64(r_safe)
+    b = []
+    for j in range(4):
+        lo, hi = _unpack_bf16x2(packed4[j])
+        b.append(lo)
+        b.append(hi)
+    if k.ext_shared:
+        g_sh = _sigmoid(_ld_bf16_f32(gate + r64 * gate_row_bytes))
+        shw = _ld_v4(shared + (r64 * Int64(k.hidden) + Int64(col)) * Int64(2))
+        sh = []
+        for j in range(4):
+            slo, shi = _unpack_bf16x2(shw[j])
+            sh.append(slo)
+            sh.append(shi)
+        b = [_round_bf16(_fma(g_sh, sh[e], b[e])) for e in range(8)]
+    nwarps = k.threads // 32
+    ctas = k.hidden // k.chunk
+    units = _ss_units(k.chunk)
+    warp = tidx // Int32(32)
+    lane = tidx % Int32(32)
+    for s in range(4):
+        g = _ld_bf16_f32(inj + (r64 * Int64(4) + Int64(s)) * Int64(2))
+        hc_off = (r64 * Int64(4 * k.hidden) + Int64(s * k.hidden) + Int64(col)) * Int64(2)
+        xw = _ld_v4(hc_in + hc_off)
+        ww = _ld_v4(norm_w + (Int64(s * k.hidden) + Int64(col)) * Int64(2))
+        xv = []
+        wv = []
+        for j in range(4):
+            xlo, xhi = _unpack_bf16x2(xw[j])
+            wlo, whi = _unpack_bf16x2(ww[j])
+            xv.append(xlo)
+            xv.append(xhi)
+            wv.append(wlo)
+            wv.append(whi)
+        ra = [_round_bf16(_fma(g, b[e], xv[e])) for e in range(8)]
+        hco = [_pack_bf16x2(ra[2 * j], ra[2 * j + 1]) for j in range(4)]
+        _st_v4_pred(hc_out + hc_off, r_out, num_rows, hco[0], hco[1], hco[2], hco[3])
+        yn = [_round_bf16(_mul(ra[e], _add(wv[e], Float32(1.0)))) for e in range(8)]
+        yo = [_pack_bf16x2(yn[2 * j], yn[2 * j + 1]) for j in range(4)]
+        _st_v4_pred(y_out + hc_off, r_out, num_rows, yo[0], yo[1], yo[2], yo[3])
+        p0 = _add(_fma(ra[0], ra[0], _mul(ra[2], ra[2])), _fma(ra[4], ra[4], _mul(ra[6], ra[6])))
+        p1 = _add(_fma(ra[1], ra[1], _mul(ra[3], ra[3])), _fma(ra[5], ra[5], _mul(ra[7], ra[7])))
+        ps = _add(p0, p1)
+        for off in (16, 8, 4, 2, 1):
+            ps = _add(ps, cute.arch.shuffle_sync_bfly(ps, offset=off))
+        _ss_write_lane0(lane, Int32(s * nwarps) + warp, ps, sm_ss)
+    _ss_reduce_store(tidx, cta, r_out, r64, num_rows, sm_ss, ss_out, nwarps, ctas, units)
+
+
+@dsl_user_op
 def _perm_check(index: Int32, rows: Int32, *, loc=None, ip=None):
     """`(valid, safe_index)`: valid = 0 <= index < rows; safe_index = index when valid, else 0."""
     res = _asm(
@@ -431,25 +654,48 @@ def _plain_partial(k, x, x_row_bytes, row, col):
     return [_sanitize(w[j]) for j in range(4)]
 
 
-def _offset(k, slot, src_rank: int, row, col):
+def _offset(k, slot, src_rank: int, buf_row, col):
     return (
-        (Int64(slot) * Int64(k.world) + Int64(src_rank)) * Int64(k.max_rows * k.hidden * 2)
-        + Int64(row) * Int64(k.hidden * 2)
+        (Int64(slot) * Int64(k.world) + Int64(src_rank)) * Int64(k.buf_rows * k.hidden * 2)
+        + Int64(buf_row) * Int64(k.hidden * 2)
         + Int64(col) * Int64(2)
     )
 
 
 def _publish(k, local, bufs, slot, row, col):
-    off = _offset(k, slot, k.rank, row, col)
+    buf_row = row + Int32(k.row_base) if k.row_base else row
+    off = _offset(k, slot, k.rank, buf_row, col)
     for p in range(k.world):
         if p != k.rank:
             _st_v4_volatile(bufs[p] + off, local[0], local[1], local[2], local[3])
 
 
-def _reduce_store_clean(k, local, bufs, slot, row, col, out):
+def _reduce_store_clean(
+    k,
+    local,
+    bufs,
+    slot,
+    row,
+    col,
+    out,
+    num_rows=None,
+    tidx=None,
+    cta=None,
+    sm_ss=None,
+    hc_in=0,
+    inj=0,
+    norm_w=0,
+    hc_out=0,
+    y_out=0,
+    ss_out=0,
+    shared=0,
+    gate=0,
+    gate_row_bytes=0,
+):
     own = bufs[k.rank]
     peers = [p for p in range(k.world) if p != k.rank]
-    addrs = [own + _offset(k, slot, p, row, col) for p in peers]
+    buf_row = row + Int32(k.row_base) if k.row_base else row
+    addrs = [own + _offset(k, slot, p, buf_row, col) for p in peers]
     got = _poll3(*addrs) if k.world == 4 else _poll7(*addrs)
     words = {k.rank: list(local)}
     for i, p in enumerate(peers):
@@ -461,15 +707,37 @@ def _reduce_store_clean(k, local, bufs, slot, row, col, out):
             red[2 * j] = _add(red[2 * j], v_lo)
             red[2 * j + 1] = _add(red[2 * j + 1], v_hi)
     o = [_pack_bf16x2(red[2 * j], red[2 * j + 1]) for j in range(4)]
-    _st_v4(out + Int64(row) * Int64(k.hidden * 2) + Int64(col) * Int64(2), o[0], o[1], o[2], o[3])
     s = Int32(_SENTINEL_WORD)
     for a in addrs:  # self-clean: this thread is the one reader of these peer vectors
         _st_v4_volatile(a, s, s, s, s)
+    if k.fuse_hc:
+        _hc_store_row(
+            k,
+            o,
+            row,
+            num_rows,
+            col,
+            tidx,
+            cta,
+            sm_ss,
+            hc_in,
+            inj,
+            norm_w,
+            hc_out,
+            y_out,
+            ss_out,
+            shared,
+            gate,
+            gate_row_bytes,
+        )
+    else:
+        _st_v4(out + Int64(row) * Int64(k.hidden * 2) + Int64(col) * Int64(2), o[0], o[1], o[2], o[3])
 
 
 class _Kernel:
     """Compile-time shape of one launch: the rank, the columns a CTA, PDL and its release
-    point, and whether a gated fp32 shared addend joins the local sum."""
+    point, whether a gated fp32 shared addend joins the local sum, and its disjoint `row_base`
+    inside the `[SLOTS, world, buf_rows * HIDDEN]` symmetric workspace."""
 
     def __init__(
         self,
@@ -479,25 +747,31 @@ class _Kernel:
         early: bool,
         has_shared: bool,
         plain: bool = False,
-        max_rows: int = MAX_ROWS,
+        buf_rows: int = _TOTAL_BUF_ROWS,
         world: int = WORLD,
+        row_base: int = 0,
+        fuse_hc: bool = False,
+        ext_shared: bool = False,
     ):
         assert HIDDEN % chunk == 0 and chunk % 8 == 0
         assert world in (4, 8), world
         assert not (plain and has_shared), "the plain sum takes no shared addend"
+        assert not (has_shared and ext_shared), "quarter and external shared are mutually exclusive"
+        assert not (ext_shared and not fuse_hc), "ext_shared requires fuse_hc"
         self.rank = int(rank)
         self.world = int(world)
         self.hidden = HIDDEN
         self.top_k = TOP_K
-        # Rows a slot holds (the workspace layout); `plain`: `fc2` is the rank's bf16 partial
-        # `[rows, HIDDEN]` at row pitch `fc2_row_bytes`, summed as it is (no finalize).
-        self.max_rows = int(max_rows)
+        self.buf_rows = int(buf_rows)
+        self.row_base = int(row_base)
         self.plain = bool(plain)
         self.chunk = int(chunk)
         self.threads = self.chunk // 8
         self.use_pdl = bool(use_pdl)
         self.early = bool(use_pdl) and bool(early)
         self.has_shared = bool(has_shared)
+        self.fuse_hc = bool(fuse_hc)
+        self.ext_shared = bool(ext_shared)
 
     @cute.jit
     def __call__(
@@ -523,6 +797,13 @@ class _Kernel:
         counters: Int64,
         state: cute.Tensor,
         num_rows: Int32,
+        grid_rows: Int32,
+        hc_in: Int64,
+        inj: Int64,
+        norm_w: Int64,
+        hc_out: Int64,
+        y_out: Int64,
+        ss_out: Int64,
         stream: CUstream,
     ):
         # `state` (an unused int32 tensor) lets the TVM-FFI launcher bind the caller's stream.
@@ -548,8 +829,15 @@ class _Kernel:
             counters,
             state,
             num_rows,
+            grid_rows,
+            hc_in,
+            inj,
+            norm_w,
+            hc_out,
+            y_out,
+            ss_out,
         ).launch(
-            grid=[self.hidden // self.chunk, num_rows, 1],
+            grid=[self.hidden // self.chunk, grid_rows, 1],
             block=[self.threads, 1, 1],
             stream=stream,
             use_pdl=self.use_pdl,
@@ -579,22 +867,34 @@ class _Kernel:
         counters: Int64,
         state_tensor: cute.Tensor,
         num_rows: Int32,
+        grid_rows: Int32,
+        hc_in: Int64,
+        inj: Int64,
+        norm_w: Int64,
+        hc_out: Int64,
+        y_out: Int64,
+        ss_out: Int64,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        cta, row, _ = cute.arch.block_idx()
+        cta, by, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.early):
             cute.arch.griddepcontrol_launch_dependents()
+        sm_ss = None
+        if cutlass.const_expr(self.fuse_hc):
+            sm_ss = cutlass.Array(
+                Float32, 4 * (self.threads // 32), space=cutlass.AddressSpace.smem, alignment=16
+            )
         col = (cta * Int32(self.threads) + tidx) * Int32(8)
         bufs = [b0, b1, b2, b3] if self.world == 4 else [b0, b1, b2, b3, b4, b5, b6, b7]
+        row = by
         if cutlass.const_expr(self.plain):
-            # This CTA's region's slot, from its device counter (the host `slot` is unused): read
-            # after the PDL wait, so the last launch that touched the region has completed.
             counter = counters + Int64(row * Int32(self.hidden // self.chunk) + cta) * Int64(4)
-            slot = _ld_b32_volatile(counter)
+            cur_slot = _ld_b32_volatile(counter)
             local = _plain_partial(self, fc2, fc2_row_bytes, row, col)
         else:
+            cur_slot = slot
             local = _local_partial(
                 self,
                 fc2,
@@ -608,14 +908,370 @@ class _Kernel:
                 row,
                 col,
             )
-        _publish(self, local, bufs, slot, row, col)
+        _publish(self, local, bufs, cur_slot, row, col)
         if cutlass.const_expr(self.use_pdl and not self.early):
             cute.arch.griddepcontrol_launch_dependents()
-        _reduce_store_clean(self, local, bufs, slot, row, col, out)
+        _reduce_store_clean(
+            self,
+            local,
+            bufs,
+            cur_slot,
+            row,
+            col,
+            out,
+            num_rows=num_rows,
+            tidx=tidx,
+            cta=cta,
+            sm_ss=sm_ss,
+            hc_in=hc_in,
+            inj=inj,
+            norm_w=norm_w,
+            hc_out=hc_out,
+            y_out=y_out,
+            ss_out=ss_out,
+            shared=shared,
+            gate=gate,
+            gate_row_bytes=gate_row_bytes,
+        )
         if cutlass.const_expr(self.plain):
-            # Every thread of the CTA has read the counter before thread 0 advances it.
             cute.arch.sync_threads()
-            _st_next_slot(counter, slot, tidx)
+            _st_next_slot(counter, cur_slot, tidx)
+
+
+def _twoshot_run(
+    k,
+    fc2,
+    fc2_row_bytes,
+    fc2_rows,
+    wts,
+    perm,
+    shared,
+    gate,
+    gate_row_bytes,
+    out,
+    bufs,
+    cur_slot,
+    lr,
+    col,
+    num_rows,
+    rpr,
+    tidx=None,
+    cta=None,
+    sm_ss=None,
+    hc_in=0,
+    inj=0,
+    norm_w=0,
+    hc_out=0,
+    y_out=0,
+    ss_out=0,
+):
+    """Trace-time Two-Shot Lamport RS+AG helper: publishes all peer slices first (overlapping
+    NVLink flight with local slice computation), polls & reduces own slice in rank order,
+    then broadcasts own reduced slice and gathers peers' reduced slices."""
+    own = bufs[k.rank]
+    peers = [p for p in range(k.world) if p != k.rank]
+
+    def _compute_slice(p_idx: int):
+        r = Int32(p_idx) * rpr + lr
+        safe_r = _clamp_row(r, num_rows)
+        if k.plain:
+            return _plain_partial(k, fc2, fc2_row_bytes, safe_r, col)
+        return _local_partial(
+            k, fc2, fc2_row_bytes, fc2_rows, wts, perm, shared, gate, gate_row_bytes, safe_r, col
+        )
+
+    # ---- Phase 1: Reduce-Scatter (publish peers FIRST so NVLink transfers overlap own compute) ----
+    rs_row = Int32(_TS_RS_BASE) + lr
+    rs_pub_off = _offset(k, cur_slot, k.rank, rs_row, col)
+    for p in peers:
+        loc = _compute_slice(p)
+        _st_v4_volatile(bufs[p] + rs_pub_off, loc[0], loc[1], loc[2], loc[3])
+    own_local = _compute_slice(k.rank)
+
+    if k.use_pdl and not k.early:
+        cute.arch.griddepcontrol_launch_dependents()
+
+    rs_addrs = [own + _offset(k, cur_slot, p, rs_row, col) for p in peers]
+    got_rs = _poll3(*rs_addrs, tag="RS") if k.world == 4 else _poll7(*rs_addrs, tag="RS")
+    words = {k.rank: list(own_local)}
+    for i, p in enumerate(peers):
+        words[p] = [got_rs[4 * i + j] for j in range(4)]
+    red = [Float32(0.0)] * 8
+    for r_idx in range(k.world):
+        for j in range(4):
+            v_lo, v_hi = _unpack_bf16x2(words[r_idx][j])
+            red[2 * j] = _add(red[2 * j], v_lo)
+            red[2 * j + 1] = _add(red[2 * j + 1], v_hi)
+    reduced = [_sanitize(_pack_bf16x2(red[2 * j], red[2 * j + 1])) for j in range(4)]
+    s = Int32(_SENTINEL_WORD)
+    for a in rs_addrs:
+        _st_v4_volatile(a, s, s, s, s)
+
+    # ---- Phase 2: All-Gather (publish reduced slice, store own slice while AG is in flight, poll) ----
+    ag_row = Int32(_TS_AG_BASE) + lr
+    ag_pub_off = _offset(k, cur_slot, k.rank, ag_row, col)
+    for p in peers:
+        _st_v4_volatile(bufs[p] + ag_pub_off, reduced[0], reduced[1], reduced[2], reduced[3])
+
+    my_row = Int32(k.rank) * rpr + lr
+    if k.fuse_hc:
+        _hc_store_row(
+            k,
+            reduced,
+            my_row,
+            num_rows,
+            col,
+            tidx,
+            cta,
+            sm_ss,
+            hc_in,
+            inj,
+            norm_w,
+            hc_out,
+            y_out,
+            ss_out,
+            shared,
+            gate,
+            gate_row_bytes,
+        )
+    else:
+        _st_v4_pred(
+            out + Int64(_clamp_row(my_row, num_rows)) * Int64(k.hidden * 2) + Int64(col) * Int64(2),
+            my_row,
+            num_rows,
+            reduced[0],
+            reduced[1],
+            reduced[2],
+            reduced[3],
+        )
+
+    ag_addrs = [own + _offset(k, cur_slot, p, ag_row, col) for p in peers]
+    got_ag = _poll3(*ag_addrs, tag="AG") if k.world == 4 else _poll7(*ag_addrs, tag="AG")
+    for a in ag_addrs:
+        _st_v4_volatile(a, s, s, s, s)
+    for i, p in enumerate(peers):
+        pr = Int32(p) * rpr + lr
+        if k.fuse_hc:
+            _hc_store_row(
+                k,
+                [got_ag[4 * i], got_ag[4 * i + 1], got_ag[4 * i + 2], got_ag[4 * i + 3]],
+                pr,
+                num_rows,
+                col,
+                tidx,
+                cta,
+                sm_ss,
+                hc_in,
+                inj,
+                norm_w,
+                hc_out,
+                y_out,
+                ss_out,
+                shared,
+                gate,
+                gate_row_bytes,
+            )
+        else:
+            _st_v4_pred(
+                out + Int64(_clamp_row(pr, num_rows)) * Int64(k.hidden * 2) + Int64(col) * Int64(2),
+                pr,
+                num_rows,
+                got_ag[4 * i],
+                got_ag[4 * i + 1],
+                got_ag[4 * i + 2],
+                got_ag[4 * i + 3],
+            )
+
+
+class _TwoShotKernel:
+    """Single-kernel Two-Shot Lamport Reduce-Scatter + All-Gather for larger decode batches
+    (rows <= 128 on world=4 or 8). Uses disjoint rows [_TS_RS_BASE.._TS_AG_BASE-1] for RS and
+    [_TS_AG_BASE.._TOTAL_BUF_ROWS-1] for AG. Grid: [HIDDEN // chunk, rpr, 1] -> <=80 CTAs on
+    world=8 (chunk=512) and <=64 CTAs on world=4 (chunk=1280), strictly <= 1 CTA/SM."""
+
+    def __init__(
+        self,
+        rank: int,
+        chunk: int,
+        use_pdl: bool,
+        early: bool,
+        has_shared: bool,
+        plain: bool = False,
+        buf_rows: int = _TOTAL_BUF_ROWS,
+        world: int = WORLD,
+        fuse_hc: bool = False,
+        ext_shared: bool = False,
+    ):
+        assert HIDDEN % chunk == 0 and chunk % 8 == 0
+        assert world in (4, 8), world
+        assert buf_rows >= _TOTAL_BUF_ROWS, buf_rows
+        assert not (plain and has_shared), "the plain sum takes no shared addend"
+        assert not (has_shared and ext_shared), "quarter and external shared are mutually exclusive"
+        assert not (ext_shared and not fuse_hc), "ext_shared requires fuse_hc"
+        self.rank = int(rank)
+        self.world = int(world)
+        self.hidden = HIDDEN
+        self.top_k = TOP_K
+        self.buf_rows = int(buf_rows)
+        self.row_base = 0
+        self.plain = bool(plain)
+        self.chunk = int(chunk)
+        self.threads = self.chunk // 8
+        self.use_pdl = bool(use_pdl)
+        self.early = bool(use_pdl) and bool(early)
+        self.has_shared = bool(has_shared)
+        self.fuse_hc = bool(fuse_hc)
+        self.ext_shared = bool(ext_shared)
+
+    @cute.jit
+    def __call__(
+        self,
+        fc2: Int64,
+        fc2_row_bytes: Int64,
+        fc2_rows: Int32,
+        wts: Int64,
+        perm: Int64,
+        shared: Int64,
+        gate: Int64,
+        gate_row_bytes: Int64,
+        out: Int64,
+        b0: Int64,
+        b1: Int64,
+        b2: Int64,
+        b3: Int64,
+        b4: Int64,
+        b5: Int64,
+        b6: Int64,
+        b7: Int64,
+        slot: Int32,
+        counters: Int64,
+        state: cute.Tensor,
+        num_rows: Int32,
+        rpr: Int32,
+        hc_in: Int64,
+        inj: Int64,
+        norm_w: Int64,
+        hc_out: Int64,
+        y_out: Int64,
+        ss_out: Int64,
+        stream: CUstream,
+    ):
+        self.kernel(
+            fc2,
+            fc2_row_bytes,
+            fc2_rows,
+            wts,
+            perm,
+            shared,
+            gate,
+            gate_row_bytes,
+            out,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            slot,
+            counters,
+            state,
+            num_rows,
+            rpr,
+            hc_in,
+            inj,
+            norm_w,
+            hc_out,
+            y_out,
+            ss_out,
+        ).launch(
+            grid=[self.hidden // self.chunk, rpr, 1],
+            block=[self.threads, 1, 1],
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        fc2: Int64,
+        fc2_row_bytes: Int64,
+        fc2_rows: Int32,
+        wts: Int64,
+        perm: Int64,
+        shared: Int64,
+        gate: Int64,
+        gate_row_bytes: Int64,
+        out: Int64,
+        b0: Int64,
+        b1: Int64,
+        b2: Int64,
+        b3: Int64,
+        b4: Int64,
+        b5: Int64,
+        b6: Int64,
+        b7: Int64,
+        slot: Int32,
+        counters: Int64,
+        state_tensor: cute.Tensor,
+        num_rows: Int32,
+        rpr: Int32,
+        hc_in: Int64,
+        inj: Int64,
+        norm_w: Int64,
+        hc_out: Int64,
+        y_out: Int64,
+        ss_out: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        cta, lr, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.early):
+            cute.arch.griddepcontrol_launch_dependents()
+        sm_ss = None
+        if cutlass.const_expr(self.fuse_hc):
+            sm_ss = cutlass.Array(
+                Float32, 4 * (self.threads // 32), space=cutlass.AddressSpace.smem, alignment=16
+            )
+        col = (cta * Int32(self.threads) + tidx) * Int32(8)
+        bufs = [b0, b1, b2, b3] if self.world == 4 else [b0, b1, b2, b3, b4, b5, b6, b7]
+        if cutlass.const_expr(self.plain):
+            counter = counters + Int64(lr * Int32(self.hidden // self.chunk) + cta) * Int64(4)
+            cur_slot = _ld_b32_volatile(counter)
+        else:
+            cur_slot = slot
+        _twoshot_run(
+            self,
+            fc2,
+            fc2_row_bytes,
+            fc2_rows,
+            wts,
+            perm,
+            shared,
+            gate,
+            gate_row_bytes,
+            out,
+            bufs,
+            cur_slot,
+            lr,
+            col,
+            num_rows,
+            rpr,
+            tidx=tidx,
+            cta=cta,
+            sm_ss=sm_ss,
+            hc_in=hc_in,
+            inj=inj,
+            norm_w=norm_w,
+            hc_out=hc_out,
+            y_out=y_out,
+            ss_out=ss_out,
+        )
+        if cutlass.const_expr(self.plain):
+            cute.arch.sync_threads()
+            _st_next_slot(counter, cur_slot, tidx)
 
 
 _COMPILED: dict = {}
@@ -628,8 +1284,12 @@ def _compile(
     early: bool,
     has_shared: bool = False,
     plain: bool = False,
-    max_rows: int = MAX_ROWS,
+    buf_rows: int = _TOTAL_BUF_ROWS,
     world: int = WORLD,
+    two_shot: bool = False,
+    row_base: int = 0,
+    fuse_hc: bool = False,
+    ext_shared: bool = False,
 ):
     """The compiled launch of one shape, once a process."""
     key = (
@@ -639,14 +1299,27 @@ def _compile(
         bool(use_pdl) and bool(early),
         bool(has_shared),
         bool(plain),
-        int(max_rows),
+        int(buf_rows),
         int(world),
+        bool(two_shot),
+        int(row_base),
+        bool(fuse_hc),
+        bool(ext_shared),
     )
     fn = _COMPILED.get(key)
     if fn is None:
         from cutlass.cute import runtime as cute_runtime
 
-        kern = _Kernel(rank, chunk, use_pdl, early, has_shared, plain, max_rows, world)
+        if two_shot:
+            kern = _TwoShotKernel(
+                rank, chunk, use_pdl, early, has_shared, plain, buf_rows, world,
+                fuse_hc=fuse_hc, ext_shared=ext_shared,
+            )
+        else:
+            kern = _Kernel(
+                rank, chunk, use_pdl, early, has_shared, plain, buf_rows, world, row_base,
+                fuse_hc=fuse_hc, ext_shared=ext_shared,
+            )
         z64, z32 = Int64(0), Int32(0)
         state_fake = cute_runtime.make_fake_compact_tensor(
             Int32, (4,), stride_order=(0,), assumed_align=16
@@ -655,7 +1328,8 @@ def _compile(
             kern,
             z64, z64, z32, z64, z64, z64, z64, z64, z64,
             z64, z64, z64, z64, z64, z64, z64, z64,
-            z32, z64, state_fake, z32,
+            z32, z64, state_fake, z32, z32,
+            z64, z64, z64, z64, z64, z64,
             stream=cute_runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )  # fmt: skip
@@ -665,9 +1339,10 @@ def _compile(
 
 @dataclass
 class TepFinar:
-    """One rank's workspace and compiled launches: `buffer` this rank's `[3, world, 16 * 2560]` bf16
-    symmetric slots, `peers` the ranks' slot base addresses in rank order, `fn_shared` the
-    launch with the gated shared addend (None unless built `with_shared`)."""
+    """One rank's workspace and compiled launches across 3 strictly <= 1 CTA/SM disjoint regimes:
+      - rows 1..small_max_rows : One-Shot chunk=512  (rows [0..27],   <=140 CTAs)
+      - rows ..mid_max_rows    : One-Shot chunk=1280 (rows [28..91],  <=128 CTAs)
+      - rows >=twoshot_min_rows: Two-Shot RS+AG      (rows [92..155], <=80 CTAs)"""
 
     rank: int
     chunk: int
@@ -678,17 +1353,141 @@ class TepFinar:
     peers: tuple
     state: torch.Tensor
     fn: object
-    #: `[1, 2560]` bf16 zeros: the FC2 operand of a rank whose window is empty.
     empty_fc2: torch.Tensor | None = None
     fn_shared: object = None
     #: Rows a slot holds and a launch serves (`MAX_ROWS`, or up to `WIDE_MAX_ROWS` when built so).
     max_rows: int = MAX_ROWS
     world: int = WORLD
     mnnvl_mem: object = None
+    fn_mid: object = None
+    fn_shared_mid: object = None
+    fn_2shot: object = None
+    fn_shared_2shot: object = None
+    small_max_rows: int = _SMALL_MAX_ROWS
+    mid_max_rows: int = _MID_MAX_ROWS
+    twoshot_min_rows: int = _MID_MAX_ROWS + 1
+    ts_chunk: int = CHUNK
+    fn_hc: object = None
+    fn_hc_mid: object = None
+    fn_hc_2shot: object = None
+    fn_hc_sh: object = None
+    fn_hc_sh_mid: object = None
+    fn_hc_sh_2shot: object = None
+    fn_hc_ext: object = None
+    fn_hc_ext_mid: object = None
+    fn_hc_ext_2shot: object = None
+
+    def ss_units(self, rows: int) -> int:
+        r = int(rows)
+        if r >= self.twoshot_min_rows:
+            return _ss_units(self.ts_chunk)
+        if r <= self.small_max_rows:
+            return _ss_units(self.chunk)
+        return _ss_units(CHUNK_MID)
+
+    def ensure_hc_compiled(self, with_shared: bool = False, with_ext_shared: bool = True) -> None:
+        if self.fn_hc is None:
+            self.fn_hc = _compile(self.rank, self.chunk, self.use_pdl, self.early, world=self.world, row_base=0, fuse_hc=True)
+            self.fn_hc_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
+            self.fn_hc_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, world=self.world, two_shot=True, fuse_hc=True)
+        if with_shared and self.fn_hc_sh is None:
+            self.fn_hc_sh = _compile(self.rank, self.chunk, self.use_pdl, self.early, True, world=self.world, row_base=0, fuse_hc=True)
+            self.fn_hc_sh_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, True, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
+            self.fn_hc_sh_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, True, world=self.world, two_shot=True, fuse_hc=True)
+        if with_ext_shared and self.fn_hc_ext is None:
+            self.fn_hc_ext = _compile(self.rank, self.chunk, self.use_pdl, self.early, False, world=self.world, row_base=0, fuse_hc=True, ext_shared=True)
+            self.fn_hc_ext_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, False, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True, ext_shared=True)
+            self.fn_hc_ext_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, False, world=self.world, two_shot=True, fuse_hc=True, ext_shared=True)
+
+    def fused_hc(
+        self, fc2, wts, perm, rows: int, slot: int, hc_in, inj, norm_w,
+        shared=None, gate=None, ext_shared: bool = False,
+    ):
+        has_q = shared is not None and not ext_shared
+        has_e = shared is not None and ext_shared
+        if not (
+            self.takes(fc2, wts, perm, rows)
+            and 0 <= slot < SLOTS
+            and hc_in.dtype == torch.bfloat16
+            and tuple(hc_in.shape) == (rows, 4 * HIDDEN)
+            and hc_in.is_contiguous()
+            and hc_in.data_ptr() % 16 == 0
+            and inj.dtype == torch.bfloat16
+            and tuple(inj.shape) == (rows, 4)
+            and inj.is_contiguous()
+            and inj.data_ptr() % 2 == 0
+            and norm_w.dtype == torch.bfloat16
+            and norm_w.numel() == 4 * HIDDEN
+            and norm_w.is_contiguous()
+            and norm_w.data_ptr() % 16 == 0
+            and (not has_q or self.takes_shared(shared, gate, rows))
+            and (
+                not has_e
+                or (
+                    gate is not None
+                    and shared.dtype == torch.bfloat16
+                    and tuple(shared.shape) == (rows, HIDDEN)
+                    and shared.is_contiguous()
+                    and shared.data_ptr() % 16 == 0
+                    and gate.dtype == torch.bfloat16
+                    and gate.shape[0] == rows
+                    and gate.data_ptr() % 2 == 0
+                )
+            )
+        ):
+            raise RuntimeError(f"tep_finar fused_hc: invalid operands at rows={rows}, slot={slot}")
+        if fc2.shape[0] == 0:
+            if self.empty_fc2 is None or self.empty_fc2.device != fc2.device:
+                self.empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+            fc2 = self.empty_fc2
+        if wts.data_ptr() % 4:
+            wts = wts.clone()
+        r = int(rows)
+        units = self.ss_units(r)
+        hc_out = torch.empty_like(hc_in)
+        y_out = torch.empty_like(hc_in)
+        ss_out = torch.empty((r, 4, units), dtype=torch.float32, device=fc2.device)
+        p8 = self.peers + (0,) * (8 - len(self.peers))
+        has_q = shared is not None and not ext_shared
+        has_e = shared is not None and ext_shared
+        if r >= self.twoshot_min_rows:
+            grid_rows = (r + self.world - 1) // self.world
+            launch_fn = self.fn_hc_sh_2shot if has_q else (self.fn_hc_ext_2shot if has_e else self.fn_hc_2shot)
+        elif r <= self.small_max_rows:
+            grid_rows = r
+            launch_fn = self.fn_hc_sh if has_q else (self.fn_hc_ext if has_e else self.fn_hc)
+        else:
+            grid_rows = r
+            launch_fn = self.fn_hc_sh_mid if has_q else (self.fn_hc_ext_mid if has_e else self.fn_hc_mid)
+        launch_fn(
+            fc2.data_ptr(), fc2.stride(0) * 2, fc2.shape[0],
+            wts.data_ptr(), perm.data_ptr(),
+            shared.data_ptr() if (has_q or has_e) else 0,
+            gate.data_ptr() if (has_q or has_e) else 0,
+            gate.stride(0) * 2 if (has_q or has_e) else 0,
+            0,
+            p8[0], p8[1], p8[2], p8[3], p8[4], p8[5], p8[6], p8[7],
+            int(slot), 0, self.state, r, int(grid_rows),
+            hc_in.data_ptr(), inj.data_ptr(), norm_w.data_ptr(),
+            hc_out.data_ptr(), y_out.data_ptr(), ss_out.data_ptr(),
+        )
+        return hc_out, y_out, ss_out
+
+    @property
+    def max_grid_rows(self) -> int:
+        return self.mid_max_rows
 
     @property
     def workspace_bytes(self) -> int:
         return self.buffer.numel() * self.buffer.element_size()
+
+    def launch_ctas(self, rows: int) -> int:
+        r = int(rows)
+        if r >= self.twoshot_min_rows:
+            return (HIDDEN // self.ts_chunk) * ((r + self.world - 1) // self.world)
+        if r <= self.small_max_rows:
+            return (HIDDEN // self.chunk) * r
+        return (HIDDEN // CHUNK_MID) * r
 
     def takes(self, fc2: torch.Tensor, wts: torch.Tensor, perm: torch.Tensor, rows: int) -> bool:
         """Whether the launch takes these operands (host values every rank shares at a step)."""
@@ -744,8 +1543,6 @@ class TepFinar:
                 )
             )
         if fc2.shape[0] == 0:
-            # No FC2 row to read: every slot is -1, the partial is 0, and the rank still
-            # publishes and reduces with its peers.
             if self.empty_fc2 is None or self.empty_fc2.device != fc2.device:
                 self.empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
             fc2 = self.empty_fc2
@@ -753,7 +1550,17 @@ class TepFinar:
             wts = wts.clone()  # the kernel loads the weights in 32-bit pairs
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
         p8 = self.peers + (0,) * (8 - len(self.peers))
-        (self.fn_shared if with_shared else self.fn)(
+        r = int(rows)
+        if r >= self.twoshot_min_rows:
+            grid_rows = (r + self.world - 1) // self.world
+            launch_fn = self.fn_shared_2shot if with_shared else self.fn_2shot
+        elif r <= self.small_max_rows:
+            grid_rows = r
+            launch_fn = self.fn_shared if with_shared else self.fn
+        else:
+            grid_rows = r
+            launch_fn = self.fn_shared_mid if with_shared else self.fn_mid
+        launch_fn(
             fc2.data_ptr(),
             fc2.stride(0) * 2,
             fc2.shape[0],
@@ -774,7 +1581,14 @@ class TepFinar:
             int(slot),
             0,
             self.state,
-            int(rows),
+            r,
+            int(grid_rows),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
         )
         return out
 
@@ -812,6 +1626,16 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
     return buffer, peer_buffers, peers, None
 
 
+def _check_rank_config_agreement(cfg_tuple, world: int, label: str) -> None:
+    """Fail fast if any rank disagrees on chunk / residency regime / twoshot configuration."""
+    import torch.distributed as dist
+
+    gathered = [None] * world
+    dist.all_gather_object(gathered, cfg_tuple)
+    if len(set(gathered)) != 1:
+        raise RuntimeError(f"{label}: rank config mismatch across TP group: {gathered}")
+
+
 def build(
     rank: int,
     use_pdl: bool,
@@ -822,9 +1646,8 @@ def build(
     world: int = WORLD,
     mapping=None,
 ) -> TepFinar:
-    """Pin the three slots over the torch/MNNVL TP group (4 or 8 ranks of one NVLink domain)
-    and compile the launch (and with `with_shared` the shared-addend launch, which shares the
-    slots). Collective: every rank calls it with the same arguments."""
+    """Pin the three disjoint-regime slots over the torch/MNNVL TP group (4 or 8 ranks of one
+    NVLink domain) and compile strictly <= 1 CTA/SM launches. Collective."""
     import os as _os_tf
 
     import torch.distributed as dist
@@ -833,32 +1656,49 @@ def build(
     if _env_c:
         chunk = int(_env_c)
     assert chunk in CHUNKS, chunk
-    assert MAX_ROWS <= max_rows <= WIDE_MAX_ROWS, max_rows
+    assert 1 <= max_rows <= WIDE_MAX_ROWS, max_rows
     assert world in (4, 8), world
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
     dev = torch.device("cuda", torch.cuda.current_device())
-    shape = (SLOTS, world, max_rows * HIDDEN)
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    small_max, mid_max, ts_min, ts_chunk = _resolve_regimes(chunk, sms, world)
+    _check_rank_config_agreement(
+        (chunk, small_max, mid_max, ts_min, ts_chunk, sms), world, "tep_finar"
+    )
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
     err = None
     state = None
     empty_fc2 = None
-    fn = None
-    fn_shared = None
+    fn = fn_mid = fn_2shot = None
+    fn_shared = fn_shared_mid = fn_shared_2shot = None
     try:
         state = torch.zeros(4, dtype=torch.int32, device=dev)
         empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
-        fn = _compile(rank, chunk, use_pdl, early, max_rows=max_rows, world=world)
+        fn = _compile(rank, chunk, use_pdl, early, world=world, row_base=0)
+        fn_mid = _compile(rank, CHUNK_MID, use_pdl, early, world=world, row_base=_MID_ROW_BASE)
+        fn_2shot = _compile(rank, ts_chunk, use_pdl, early, world=world, two_shot=True)
         fn_shared = (
-            _compile(rank, chunk, use_pdl, early, True, max_rows=max_rows, world=world)
+            _compile(rank, chunk, use_pdl, early, True, world=world, row_base=0)
+            if with_shared
+            else None
+        )
+        fn_shared_mid = (
+            _compile(rank, CHUNK_MID, use_pdl, early, True, world=world, row_base=_MID_ROW_BASE)
+            if with_shared
+            else None
+        )
+        fn_shared_2shot = (
+            _compile(rank, ts_chunk, use_pdl, early, True, world=world, two_shot=True)
             if with_shared
             else None
         )
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
         err = exc
-    # Every rank holds its buffers and the launch before any of them exchanges a row.
-    ok = torch.tensor([int(err is None)], dtype=torch.int32, device=dev)
+        ok.zero_()
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if err is not None:
@@ -882,21 +1722,28 @@ def build(
         max_rows=int(max_rows),
         world=world,
         mnnvl_mem=mnnvl_mem,
+        fn_mid=fn_mid,
+        fn_shared_mid=fn_shared_mid,
+        fn_2shot=fn_2shot,
+        fn_shared_2shot=fn_shared_2shot,
+        small_max_rows=small_max,
+        mid_max_rows=mid_max,
+        twoshot_min_rows=ts_min,
+        ts_chunk=ts_chunk,
     )
 
 
-#: Rows the plain sum serves (`build_tp_sum`): 1..8 requests of four verify rows.
-TP_SUM_MAX_ROWS = 32
-#: Columns a CTA of the plain sum: 5 CTAs of 64 threads a row, as the finalize launch.
+#: Rows the plain sum serves (`build_tp_sum`): 1..32 requests of four verify rows.
+TP_SUM_MAX_ROWS = 128
+#: Columns a CTA of the plain sum (small regime): 5 CTAs of 64 threads a row.
 TP_SUM_CHUNK = CHUNK
 
 
 @dataclass
 class TepTpSum:
-    """`build_tp_sum`'s workspace: this rank's `[3, world, 32 * 2560]` bf16 symmetric slots (its own,
-    not the finalize launch's), the peers' slot base addresses in rank order, the plain launch,
-    and `counters`, one int32 slot counter a CTA region (`[TP_SUM_MAX_ROWS, 2560 / chunk]`, the
-    slots each launch takes; the module docstring)."""
+    """`build_tp_sum`'s workspace across 3 strictly <= 1 CTA/SM disjoint regimes with independent
+    device slot counters (`counters`, `counters_mid`, `counters_2shot`) so arbitrary interleaved
+    row counts in eager or CUDA-graph replay never collide."""
 
     rank: int
     use_pdl: bool
@@ -909,10 +1756,89 @@ class TepTpSum:
     counters: torch.Tensor
     world: int = WORLD
     mnnvl_mem: object = None
+    fn_mid: object = None
+    counters_mid: torch.Tensor | None = None
+    fn_2shot: object = None
+    counters_2shot: torch.Tensor | None = None
+    small_max_rows: int = _SMALL_MAX_ROWS
+    mid_max_rows: int = _MID_MAX_ROWS
+    twoshot_min_rows: int = _MID_MAX_ROWS + 1
+    chunk: int = TP_SUM_CHUNK
+    ts_chunk: int = CHUNK
+    fn_hc: object = None
+    fn_hc_mid: object = None
+    fn_hc_2shot: object = None
+
+    def ss_units(self, rows: int) -> int:
+        r = int(rows)
+        if r >= self.twoshot_min_rows:
+            return _ss_units(self.ts_chunk)
+        if r <= self.small_max_rows:
+            return _ss_units(self.chunk)
+        return _ss_units(CHUNK_MID)
+
+    def ensure_hc_compiled(self) -> None:
+        if self.fn_hc is None:
+            self.fn_hc = _compile(self.rank, self.chunk, self.use_pdl, self.early, plain=True, world=self.world, row_base=0, fuse_hc=True)
+            self.fn_hc_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, plain=True, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
+            self.fn_hc_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, plain=True, world=self.world, two_shot=True, fuse_hc=True)
+
+    def fused_hc(self, x: torch.Tensor, hc_in: torch.Tensor, inj: torch.Tensor, norm_w: torch.Tensor):
+        rows = int(x.shape[0])
+        if not (
+            self.takes(x)
+            and hc_in.dtype == torch.bfloat16
+            and tuple(hc_in.shape) == (rows, 4 * HIDDEN)
+            and hc_in.is_contiguous()
+            and hc_in.data_ptr() % 16 == 0
+            and inj.dtype == torch.bfloat16
+            and tuple(inj.shape) == (rows, 4)
+            and inj.is_contiguous()
+            and inj.data_ptr() % 2 == 0
+            and norm_w.dtype == torch.bfloat16
+            and norm_w.numel() == 4 * HIDDEN
+            and norm_w.is_contiguous()
+            and norm_w.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(f"tep_tpsum fused_hc: invalid operands at rows={rows}")
+        units = self.ss_units(rows)
+        hc_out = torch.empty_like(hc_in)
+        y_out = torch.empty_like(hc_in)
+        ss_out = torch.empty((rows, 4, units), dtype=torch.float32, device=x.device)
+        p8 = self.peers + (0,) * (8 - len(self.peers))
+        if rows >= self.twoshot_min_rows:
+            grid_rows = (rows + self.world - 1) // self.world
+            launch_fn = self.fn_hc_2shot
+            ctr_ptr = self.counters_2shot.data_ptr()
+        elif rows <= self.small_max_rows:
+            grid_rows = rows
+            launch_fn = self.fn_hc
+            ctr_ptr = self.counters.data_ptr()
+        else:
+            grid_rows = rows
+            launch_fn = self.fn_hc_mid
+            ctr_ptr = self.counters_mid.data_ptr()
+        launch_fn(
+            x.data_ptr(), x.stride(0) * 2, rows,
+            0, 0, 0, 0, 0, 0,
+            p8[0], p8[1], p8[2], p8[3], p8[4], p8[5], p8[6], p8[7],
+            0, ctr_ptr, self.state, rows, int(grid_rows),
+            hc_in.data_ptr(), inj.data_ptr(), norm_w.data_ptr(),
+            hc_out.data_ptr(), y_out.data_ptr(), ss_out.data_ptr(),
+        )
+        return hc_out, y_out, ss_out
 
     @property
     def workspace_bytes(self) -> int:
         return self.buffer.numel() * self.buffer.element_size()
+
+    def launch_ctas(self, rows: int) -> int:
+        r = int(rows)
+        if r >= self.twoshot_min_rows:
+            return (HIDDEN // self.ts_chunk) * ((r + self.world - 1) // self.world)
+        if r <= self.small_max_rows:
+            return (HIDDEN // self.chunk) * r
+        return (HIDDEN // CHUNK_MID) * r
 
     @staticmethod
     def takes(x: torch.Tensor) -> bool:
@@ -929,17 +1855,28 @@ class TepTpSum:
 
     def __call__(self, x: torch.Tensor, _slot=None) -> torch.Tensor:
         """`x`'s sum over the group. Collective: every rank calls it at the same point with the
-        same rows; the slots come from the device counters, so a call may be captured, replayed
-        or eager in any mix."""
+        same rows; the slots come from per-regime device counters, safe in eager or graph replay."""
         if not self.takes(x):
             raise RuntimeError(
                 f"tep tp_sum: operand outside the compiled layout: {x.dtype} {tuple(x.shape)} "
                 f"strides {tuple(x.stride())}"
             )
-        rows = x.shape[0]
+        rows = int(x.shape[0])
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
         p8 = self.peers + (0,) * (8 - len(self.peers))
-        self.fn(
+        if rows >= self.twoshot_min_rows:
+            grid_rows = (rows + self.world - 1) // self.world
+            launch_fn = self.fn_2shot
+            ctr_ptr = self.counters_2shot.data_ptr()
+        elif rows <= self.small_max_rows:
+            grid_rows = rows
+            launch_fn = self.fn
+            ctr_ptr = self.counters.data_ptr()
+        else:
+            grid_rows = rows
+            launch_fn = self.fn_mid
+            ctr_ptr = self.counters_mid.data_ptr()
+        launch_fn(
             x.data_ptr(),
             x.stride(0) * 2,
             rows,
@@ -958,9 +1895,16 @@ class TepTpSum:
             p8[6],
             p8[7],
             0,
-            self.counters.data_ptr(),
+            ctr_ptr,
             self.state,
-            int(rows),
+            rows,
+            int(grid_rows),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
         )
         return out
 
@@ -979,24 +1923,33 @@ def build_tp_sum(
     chunk = int(_env_c) if _env_c else TP_SUM_CHUNK
     assert chunk in CHUNKS, chunk
     dev = torch.device("cuda", torch.cuda.current_device())
-    shape = (SLOTS, world, TP_SUM_MAX_ROWS * HIDDEN)
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    small_max, mid_max, ts_min, ts_chunk = _resolve_regimes(chunk, sms, world)
+    _check_rank_config_agreement((chunk, small_max, mid_max, ts_min, ts_chunk, sms), world, "tep_tpsum")
+    shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     err = None
     state = None
-    counters = None
-    fn = None
+    counters = counters_mid = counters_2shot = None
+    fn = fn_mid = fn_2shot = None
     try:
         state = torch.zeros(4, dtype=torch.int32, device=dev)
-        # Every region starts at slot 0 on every rank.
-        counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
-        fn = _compile(
-            rank, chunk, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS, world=world
+        counters = torch.zeros((_SMALL_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
+        counters_mid = torch.zeros(
+            (_MID_MAX_ROWS, HIDDEN // CHUNK_MID), dtype=torch.int32, device=dev
         )
+        counters_2shot = torch.zeros((32, HIDDEN // ts_chunk), dtype=torch.int32, device=dev)
+        fn = _compile(rank, chunk, use_pdl, early, plain=True, world=world, row_base=0)
+        fn_mid = _compile(
+            rank, CHUNK_MID, use_pdl, early, plain=True, world=world, row_base=_MID_ROW_BASE
+        )
+        fn_2shot = _compile(rank, ts_chunk, use_pdl, early, plain=True, world=world, two_shot=True)
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
         err = exc
-    ok = torch.tensor([int(err is None)], dtype=torch.int32, device=dev)
+        ok.zero_()
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if err is not None:
@@ -1016,6 +1969,15 @@ def build_tp_sum(
         counters,
         world=world,
         mnnvl_mem=mnnvl_mem,
+        fn_mid=fn_mid,
+        counters_mid=counters_mid,
+        fn_2shot=fn_2shot,
+        counters_2shot=counters_2shot,
+        small_max_rows=small_max,
+        mid_max_rows=mid_max,
+        twoshot_min_rows=ts_min,
+        chunk=chunk,
+        ts_chunk=ts_chunk,
     )
 
 

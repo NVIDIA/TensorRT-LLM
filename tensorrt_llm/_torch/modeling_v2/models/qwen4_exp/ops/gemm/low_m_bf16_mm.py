@@ -106,19 +106,17 @@ _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 # bf16 only) and its up projection [10240, 320] (K=320 tiles neither kernel).
 
 
-#: Rows a caller may move off cuBLAS on request (`wide`), past `_TABLE`'s bounds: a tep4 rank's
-#: decode projections at 9-16 rows (three or four requests of four verify rows), on split-K with
-#: the tactic measured at 16 rows (GB300, graph replay, PDL on; micro, -0.08 ms a step at
-#: 3-4 requests with the rest of its set). Same precision as every branch; asked for because those
-#: rows ran on cuBLAS before (another summation order).
-WIDE_MAX_ROWS = 16
+#: Rows a caller may move off cuBLAS on request (`wide`), past `_TABLE`'s bounds: a tep4/tep8 rank's
+#: decode projections at 9-32 rows (3-8 requests of four verify rows), on FlashInfer split-K with
+#: PDL. Same precision as every branch (another summation order).
+WIDE_MAX_ROWS = 32
 _WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
-    (4120, 2560): ((16, _s(64, 16, 2, 9)),),  # GDN in_proj at a tp4/tep4 rank
-    (4352, 2560): ((16, _s(64, 16, 2, 9)),),  # attention input at a tp4/tep4 rank
-    (2560, 1536): ((16, _s(64, 16, 2, 8)),),  # attention o / GDN out at a tp4/tep4 rank
-    (2064, 2560): ((16, _s(64, 16, 4, 9)),),  # GDN in_proj at a tp8/tep8 rank (padded to 16B)
-    (2816, 2560): ((16, _s(64, 16, 4, 9)),),  # attention input at a tp8/tep8 rank
-    (2560, 768): ((16, _s(64, 16, 2, 8)),),  # attention o / GDN out at a tp8/tep8 rank
+    (4120, 2560): ((16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 8))),  # GDN in_proj at a tp4/tep4 rank
+    (4352, 2560): ((16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 8))),  # attention input at a tp4/tep4 rank
+    (2560, 1536): ((16, _s(64, 16, 2, 8)), (32, _s(64, 32, 2, 8))),  # attention o / GDN out at a tp4/tep4 rank
+    (2064, 2560): ((16, _s(64, 16, 4, 9)), (32, _s(64, 32, 2, 8))),  # GDN in_proj at a tp8/tep8 rank (padded to 16B)
+    (2816, 2560): ((16, _s(64, 16, 4, 9)), (32, _s(64, 32, 2, 8))),  # attention input at a tp8/tep8 rank
+    (2560, 768): ((16, _s(64, 16, 2, 8)), (32, _s(64, 32, 2, 8))),   # attention o / GDN out at a tp8/tep8 rank
 }
 
 
@@ -157,8 +155,16 @@ def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
     if wide and m <= WIDE_MAX_ROWS:
         for bound, choice in _WIDE.get((n, k), ()):
             if m <= bound:
-                _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
-                return _Plan("splitk", tuple(choice[1:]))
+                try:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+                except Exception:  # noqa: BLE001 — fallback to split-K default or cuBLAS
+                    try:
+                        t = _fi_splitk.default_tactic(m, n, k)
+                        _fi_splitk.validate_tactic(t, m, n, k)
+                        return _Plan("splitk", t)
+                    except Exception:
+                        return _Plan("cublas")
         if wide == 2 and (n, k) not in _WIDE:
             try:
                 t = _fi_splitk.default_tactic(m, n, k)

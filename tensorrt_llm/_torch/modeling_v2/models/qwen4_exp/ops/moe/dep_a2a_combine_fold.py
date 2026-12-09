@@ -1768,10 +1768,7 @@ class A2aFold:
         close_cpp=True,
     ):
         import os as _os2k
-
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
-            slots >= 64 or self.world > 16
-        ):
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (slots >= 24 or self.world > 16):
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", str(self.world - 1)))
             return run_2k(
                 self,
@@ -2016,8 +2013,6 @@ def _a2a_fold_push_kernel(
     col = cutlass.Int64(tidx * _VEC)
     rowb = cutlass.Int64(N * 2)
     MP: cutlass.Constexpr = (W - 1 + C_PUSH - 1) // C_PUSH
-    if cutlass.const_expr(PDL):
-        cute.arch.griddepcontrol_launch_dependents()
     s_m = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
     s_sl = cutlass.Array(cutlass.Int32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_sw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
@@ -2055,6 +2050,7 @@ def _a2a_fold_push_kernel(
                 cute.arch.sync_threads()
                 if cutlass.const_expr(PDL):
                     cute.arch.griddepcontrol_wait()
+                    cute.arch.griddepcontrol_launch_dependents()
                 ci = s_cn[0]
                 a0 = cutlass.Float32(0.0)
                 a1 = cutlass.Float32(0.0)
@@ -2089,6 +2085,7 @@ def _a2a_fold_push_kernel(
             else:
                 if cutlass.const_expr(PDL):
                     cute.arch.griddepcontrol_wait()
+                    cute.arch.griddepcontrol_launch_dependents()
                 gg0 = cutlass.Int64(src0) * T64 + t64
                 v = _hn._ldg_v4(src_base + (gg0 * N + col) * 2, one)
                 land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
@@ -2103,9 +2100,11 @@ def _a2a_fold_push_kernel(
         else:
             if cutlass.const_expr(PDL):
                 cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
     else:
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         NS_P: cutlass.Constexpr = MP * TOPK if FIN else 0
         if cutlass.const_expr(FIN):
             if tidx < NS_P:

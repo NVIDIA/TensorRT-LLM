@@ -188,17 +188,7 @@ def _mma_e4m3_m16n8k32(
 class IdxFp8CuteFlatV2:
     """High-occupancy Flat-Grid CuTe DSL FP8 Index Scorer (`p1216_bn64_s3_w2_cg1` + early PDL L2 prefetch)."""
 
-    def __init__(
-        self,
-        bn: int = 64,
-        stages: int = 2,
-        warps: int = 2,
-        programs: int = 1216,
-        pf_tiles: int = 0,
-        tpb: int = 32,
-        cr: int = 4,
-        pdl: bool = True,
-    ):
+    def __init__(self, bn: int = 64, stages: int = 2, warps: int = 2, programs: int = 1216, pf_tiles: int = 0, tpb: int = 32, cr: int = 4, pdl: bool = True, compact_cache: bool = False):
         assert bn in (64, 128) and tpb % cr == 0
         self.bn = bn
         self.stages = stages
@@ -208,6 +198,7 @@ class IdxFp8CuteFlatV2:
         self.pf_tiles = pf_tiles
         self.tpb = tpb
         self.cr = cr
+        self.compact_cache = bool(compact_cache)
         self.b_per_page = tpb // cr
         self.pages_per_tile = bn // self.b_per_page
         self.pdl = pdl
@@ -299,12 +290,8 @@ class IdxFp8CuteFlatV2:
             pg = _lds1(s_pg + (k // b_per_page) * 4)
             ok = (pg >= 0) & (k < rem)
             nb = Int32(cutlass.select_(ok, Int32(16), Int32(0)))
-            tok = (k * cr + cr - 1) % tpb
-            src = (
-                cache_base
-                + Int64(cutlass.max(pg, 0)) * page_stride_bytes
-                + Int64(tok) * tok_stride_bytes
-            )
+            tok = (k % b_per_page) if const_expr(self.compact_cache) else ((k * cr + cr - 1) % tpb)
+            src = cache_base + Int64(cutlass.max(pg, 0)) * page_stride_bytes + Int64(tok) * tok_stride_bytes
             swz = k & 7
             c0 = q4
             c1 = q4 + 4
@@ -405,12 +392,8 @@ class IdxFp8CuteFlatV2:
                             if lp < bt_width:
                                 pg = _ldg1(bt_base + (sreq_p * Int64(bt_width) + Int64(lp)) * 4)
                                 if pg >= 0:
-                                    tok = (tidx * self.cr + self.cr - 1) % self.tpb
-                                    _pf_l2(
-                                        cache_base
-                                        + Int64(pg) * page_stride_bytes
-                                        + Int64(tok) * tok_stride_bytes
-                                    )
+                                    tok = (tidx % self.b_per_page) if const_expr(self.compact_cache) else ((tidx * self.cr + self.cr - 1) % self.tpb)
+                                    _pf_l2(cache_base + Int64(pg) * page_stride_bytes + Int64(tok) * tok_stride_bytes)
 
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
@@ -611,7 +594,11 @@ def qsa_index_scores_fp8_cute_flat(
     max_blocks = (bt_width * tokens_per_block) // compress_ratio
     if out is None:
         out = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
-    cache8 = index_cache.view(torch.float8_e4m3fn)
+    compact = (
+        index_cache.dtype == torch.float8_e4m3fn
+        and index_cache.shape[1] == tokens_per_block // compress_ratio
+    )
+    cache8 = index_cache if compact else index_cache.view(torch.float8_e4m3fn)
     sm_cnt = torch.cuda.get_device_properties(q.device).multi_processor_count
     ctas_per_sm = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_CTAS_PER_SM", "4"))
     progs = ctas_per_sm * sm_cnt
@@ -619,19 +606,10 @@ def qsa_index_scores_fp8_cute_flat(
     use_pdl = (use_pdl_env not in ("0", "false", "off", "no")) if use_pdl_env else bool(early)
     pf_t = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF", "0")) if use_pdl else 0
     stg = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_STAGES", "3"))
-    key = (tokens_per_block, progs, pf_t, stg, bool(use_pdl))
+    key = (tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
     fn = _COMPILED_FLAT.get(key)
     if fn is None:
-        kern = IdxFp8CuteFlatV2(
-            bn=64,
-            stages=stg,
-            warps=2,
-            programs=progs,
-            pf_tiles=pf_t,
-            tpb=tokens_per_block,
-            cr=compress_ratio,
-            pdl=bool(use_pdl),
-        )
+        kern = IdxFp8CuteFlatV2(bn=64, stages=stg, warps=2, programs=progs, pf_tiles=pf_t, tpb=tokens_per_block, cr=compress_ratio, pdl=bool(use_pdl), compact_cache=bool(compact))
         fn = cute.compile(
             kern,
             Int64(q.data_ptr()),

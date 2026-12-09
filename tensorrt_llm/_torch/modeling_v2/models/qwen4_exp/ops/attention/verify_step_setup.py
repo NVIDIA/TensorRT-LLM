@@ -35,9 +35,23 @@ _BLOCK_S = 512
 
 
 @triton.jit
-def _slot(req_idx, logical, block_table, bt_stride, bt_cols, rows, tpb):
+def _slot(
+    req_idx, logical, block_table, bt_stride, bt_rows, bt_cols, rows, tpb, COMPACT: tl.constexpr = False
+):
     req = tl.load(req_idx + rows).to(tl.int64)
     pos = tl.load(logical + rows).to(tl.int64)
+    if COMPACT:
+        valid = (req >= 0) & (req < bt_rows) & (pos >= 0)
+        req_safe = tl.where(valid, req, 0)
+        pos_safe = tl.maximum(pos, 0)
+        q = pos_safe // tpb
+        r = pos_safe % tpb
+        in_cols = valid & (q < bt_cols)
+        q_safe = tl.where(in_cols, q, 0)
+        page = tl.load(block_table + req_safe * bt_stride + q_safe, mask=in_cols, other=-1).to(
+            tl.int64
+        )
+        return tl.where(in_cols, page, -1), tl.where(in_cols, r, 0)
     q = pos // tpb
     r = pos % tpb
     neg = (r != 0) & (pos < 0)
@@ -58,6 +72,7 @@ def _setup_kernel(
     logical,
     block_table,
     bt_stride,
+    bt_rows,
     bt_cols,
     plane_ptrs,
     plane_strides,
@@ -73,13 +88,16 @@ def _setup_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_S: tl.constexpr,
     ROW: tl.constexpr,
+    COMPACT: tl.constexpr = False,
 ):
     who = tl.program_id(0)
     tb = tl.program_id(1)
     t = tb * BLOCK_T + tl.arange(0, BLOCK_T)
     tm = t < num_rows
     tt = tl.where(tm, t, 0)
-    page, within = _slot(req_idx, logical, block_table, bt_stride, bt_cols, tt, tpb)
+    page, within = _slot(
+        req_idx, logical, block_table, bt_stride, bt_rows, bt_cols, tt, tpb, COMPACT=COMPACT
+    )
     if who == 0:
         tl.store(pages_out + t, page, mask=tm)
         tl.store(within_out + t, within, mask=tm)
@@ -95,17 +113,31 @@ def _setup_kernel(
             tl.store(slots_out + s, tl.load(slots + s, mask=sm).to(tl.int64), mask=sm)
     else:
         plane = who - 1
-        base = tl.load(plane_ptrs + plane).to(tl.pointer_type(tl.bfloat16))
         stride = tl.load(plane_strides + plane)
         e = tl.arange(0, ROW)
-        vals = tl.load(
-            base + page[:, None] * stride + within[:, None] * ROW + e[None, :], mask=tm[:, None]
-        )
-        tl.store(
-            index_out + (plane.to(tl.int64) * num_rows + t[:, None]) * ROW + e[None, :],
-            vals,
-            mask=tm[:, None],
-        )
+        if COMPACT:
+            base = tl.load(plane_ptrs + plane).to(tl.pointer_type(tl.float8e4nv))
+            gmask = tm & (page >= 0) & ((within % 4) == 3)
+            vals = tl.load(
+                base + page[:, None] * stride + (within // 4)[:, None] * ROW + e[None, :],
+                mask=gmask[:, None],
+                other=0.0,
+            )
+            tl.store(
+                index_out + (plane.to(tl.int64) * num_rows + t[:, None]) * ROW + e[None, :],
+                vals,
+                mask=tm[:, None],
+            )
+        else:
+            base = tl.load(plane_ptrs + plane).to(tl.pointer_type(tl.bfloat16))
+            vals = tl.load(
+                base + page[:, None] * stride + within[:, None] * ROW + e[None, :], mask=tm[:, None]
+            )
+            tl.store(
+                index_out + (plane.to(tl.int64) * num_rows + t[:, None]) * ROW + e[None, :],
+                vals,
+                mask=tm[:, None],
+            )
 
 
 class VerifyStepSetup(OpWrapper):
@@ -146,6 +178,7 @@ class VerifyStepSetup(OpWrapper):
         plane_ptrs,
         plane_strides,
         num_planes: int,
+        compact: bool = False,
     ):
         pos2 = torch.reshape(position_ids, [3, -1])
         rows = pos2.shape[1]
@@ -156,7 +189,8 @@ class VerifyStepSetup(OpWrapper):
         slots_out = torch.empty(batch, dtype=torch.int64, device=dev)
         pages = torch.empty(rows, dtype=torch.int64, device=dev)
         within = torch.empty(rows, dtype=torch.int64, device=dev)
-        index_old = torch.empty([num_planes, rows, ROW], dtype=torch.bfloat16, device=dev)
+        dt = torch.float8_e4m3fn if compact else torch.bfloat16
+        index_old = torch.empty([num_planes, rows, ROW], dtype=dt, device=dev)
         if rows:
             _setup_kernel[(1 + num_planes, triton.cdiv(rows, _BLOCK_T))](
                 pos2,
@@ -167,6 +201,7 @@ class VerifyStepSetup(OpWrapper):
                 logical_positions,
                 block_table,
                 block_table.stride(0),
+                block_table.shape[0],
                 block_table.shape[1],
                 plane_ptrs,
                 plane_strides,
@@ -182,6 +217,7 @@ class VerifyStepSetup(OpWrapper):
                 BLOCK_T=_BLOCK_T,
                 BLOCK_S=_BLOCK_S,
                 ROW=ROW,
+                COMPACT=bool(compact),
                 num_warps=4,
             )
         return pos3, cu_seqlens, slots_out, pages, within, index_old

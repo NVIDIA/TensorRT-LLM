@@ -241,7 +241,7 @@ class HcUpGateMeanKernel:
         # trigger sits in the TMA and normed warps, before their waits, as in the default form,
         # and the epilogue reads `rstd` behind the accumulator (after the TMA warp's wait).
         self.ss = bool(ss)
-        assert not (self.ss and (fp4 or wide)), "ss: the plain bf16 kernel"
+        assert not (self.ss and wide), "ss: 4-warp kernel (bf16 or fp4)"
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
         assert tm in (64, 128) and not (tm == 64 and (wide or fp4)), "64-row tiles: bf16, 4 warps"
         self.tm = tm
@@ -965,8 +965,10 @@ def hc_up_gate_mean(
     return mixed
 
 
-def precompile(hc_count: int, hidden: int, rank: int, device, variants, ss: bool = False) -> None:
-    """Compile the bf16 kernel's `(release_early, tm)` variants in `variants` for this
+def precompile(
+    hc_count: int, hidden: int, rank: int, device, variants, ss: bool = False, fp4: bool = False
+) -> None:
+    """Compile the bf16 (or fp4) kernel's `(release_early, tm)` variants in `variants` for this
     geometry now, without launching: a variant first met by a serving step or a graph
     capture would stall it for the compile. Placeholder operands (the compile reads only
     their addresses and the `mixed` layout). `ss`: the deferred-rstd form of each."""
@@ -983,6 +985,7 @@ def precompile(hc_count: int, hidden: int, rank: int, device, variants, ss: bool
             hidden,
             rank,
             (*ptrs, mixed, *unused, mixed.data_ptr()),
+            fp4=fp4,
             release_early=release_early,
             tm=tm,
             ss=ss,
@@ -996,6 +999,9 @@ def hc_up_gate_mean_fp4(
     hc_count: int,
     global_scale: torch.Tensor,
     block_h: int,
+    release_early: bool = False,
+    tm: int = 128,
+    rstd: torch.Tensor | None = None,
 ):
     """`hc_up_gate_mean` plus the NVFP4 of `mixed` in the same epilogue.
     Returns `(mixed [T, H], xq [T, H/2] uint8, xsf [T*H/16] uint8)`."""
@@ -1007,10 +1013,19 @@ def hc_up_gate_mean_fp4(
     xsf = torch.empty((rows * (hidden // 16),), dtype=torch.uint8, device=dev)
     if rows > 0:
         ptrs = (low.data_ptr(), up.data_ptr(), normed.data_ptr())
-        qptrs = (xq.data_ptr(), xsf.data_ptr(), global_scale.data_ptr(), mixed.data_ptr())
-        _launcher(block_h, hc_count, hidden, rank, (*ptrs, mixed, *qptrs), fp4=True)(
-            rows, *ptrs, mixed, *qptrs
-        )
+        rp = mixed.data_ptr() if rstd is None else rstd.data_ptr()
+        qptrs = (xq.data_ptr(), xsf.data_ptr(), global_scale.data_ptr(), rp)
+        _launcher(
+            block_h,
+            hc_count,
+            hidden,
+            rank,
+            (*ptrs, mixed, *qptrs),
+            fp4=True,
+            release_early=release_early,
+            tm=tm,
+            ss=rstd is not None,
+        )(rows, *ptrs, mixed, *qptrs)
     return mixed, xq, xsf
 
 

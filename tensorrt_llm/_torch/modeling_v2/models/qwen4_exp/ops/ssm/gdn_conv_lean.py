@@ -123,44 +123,15 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     if n == 0:
         return out
-    if (
-        os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0"
-        and x.dtype == torch.bfloat16
-        and c % 512 == 0
-        and int(seqlen) == 4
-        and x.stride(1) == 1
-        and x.stride(0) % 8 == 0
-        and conv_state.stride(0) % 8 == 0
-        and conv_state.stride(1) == 3
-        and conv_state.stride(2) == 1
-        and x.data_ptr() % 16 == 0
-        and conv_state.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-        and xsave.data_ptr() % 16 == 0
-    ):
-        return _conv_lean_v4_dispatch(
-            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
-        )
-    if (
-        os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
-        and x.dtype == torch.bfloat16
-        and c % 1024 == 0
-        and x.stride(1) == 1
-        and x.stride(0) % 8 == 0
-        and conv_state.stride(0) % 8 == 0
-        and conv_state.stride(1) == 3
-        and conv_state.stride(2) == 1
-        and x.data_ptr() % 16 == 0
-        and conv_state.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-        and xsave.data_ptr() % 16 == 0
-    ):
-        return _conv_lean_vec_dispatch(
-            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
-        )
-    _conv_lean_kernel[(n, c // block_n)](
+    if os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0" and x.dtype == torch.bfloat16 and c % 256 == 0 and int(seqlen) == 4 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
+        return _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
+    if os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1" and x.dtype == torch.bfloat16 and c % 1024 == 0 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
+        return _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
+    bn = block_n if c % block_n == 0 else (256 if c % 256 == 0 else block_n)
+    assert c % bn == 0, f"gdn_conv_lean: c={c} is not divisible by bn={bn}"
+    _conv_lean_kernel[(n, c // bn)](
         x, weight, conv_state, slots, xrows, out, xsave, x.stride(0), conv_state.stride(0),
-        pad_slot_id=pad_slot_id, C=c, T=seqlen, BLOCK=block_n, WAIT=wait, RELEASE=release,
+        pad_slot_id=pad_slot_id, C=c, T=seqlen, BLOCK=bn, WAIT=wait, RELEASE=release,
         num_warps=num_warps, **({"launch_pdl": True} if wait else {}),
     )  # fmt: skip
     return out
@@ -316,9 +287,9 @@ class GdnConvLean(OpWrapper):
             1,
         ), f"conv_state must be [slots, {c}, 3] with strides (s, 3, 1)"
         # No channel mask: a remainder would read and write past the row.
-        assert c % block_n == 0 and x.stride(1) == 1 and x.shape[1] >= c, (
-            f"{c} channels must be a multiple of block_n {block_n}, x's columns unit-strided and "
-            "at least C wide"
+        assert (c % block_n == 0 or c % 256 == 0) and x.stride(1) == 1 and x.shape[1] >= c, (
+            f"{c} channels must be a multiple of block_n {block_n} (or 256), x's columns "
+            "unit-strided and at least C wide"
         )
         assert xsave.is_contiguous() and tuple(xsave.shape[1:]) == (seqlen, c), (
             f"xsave must be a contiguous [max_batch, {seqlen}, {c}] layer view; got "
@@ -1269,22 +1240,15 @@ def _conv_lean_v4_dispatch(
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     dev_idx = x.device.index
     pdl = bool(wait or release)
-    key = (dev_idx, c, int(seqlen), 64, pdl)
+    th = 64 if c % 512 == 0 else 32
+    key = (dev_idx, c, int(seqlen), th, pdl)
     fn = _CONV_V4_COMPILED.get(key)
     if fn is None:
         _cl_v4.cuda.initialize_cuda_context(dev_idx)
         st0 = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
         fn = _ct_v4.compile(
-            _cv4._conv_v4_entry,
-            *([_cl_v4.Int64(1 << 20)] * 9),
-            _cl_v4.Int32(-1),
-            _cl_v4.Int32(n),
-            st0,
-            c,
-            int(seqlen),
-            64,
-            pdl,
-            options="--enable-tvm-ffi",
+            _cv4._conv_v4_entry, *([_cl_v4.Int64(1 << 20)] * 9), _cl_v4.Int32(-1), _cl_v4.Int32(n), st0,
+            c, int(seqlen), th, pdl, options="--enable-tvm-ffi",
         )
         _CONV_V4_COMPILED[key] = fn
     st = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)

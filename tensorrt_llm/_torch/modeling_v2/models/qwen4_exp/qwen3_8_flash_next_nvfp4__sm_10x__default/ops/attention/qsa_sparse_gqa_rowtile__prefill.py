@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -1200,6 +1201,589 @@ def rows_per_group(group_size: int) -> int:
     return rows
 
 
+@dsl_user_op
+def _bgpv2_ldg_v4_i32(addr, *, loc=None, ip=None):
+    ty = T.i32()
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([ty] * 4),
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return [cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def _bgpv2_stg_v4_i32(addr, a, b, c, d, *, loc=None, ip=None):
+    llvm.inline_asm(
+        T.i32(),
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [cutlass.Int32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
+        "{ st.global.v4.b32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0; }",
+        "=r,l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class _BlockGroupPlanV2Kernel:
+    """10-warp (1 warp per row) single-pass block-level GroupPlan over `topk_indices [rows, 512]`.
+    Replaces 2x 201 MB reads of `selected_tokens` with 1x 50 MB coalesced v4 read into registers,
+    4x smaller SMEM block-union, private per-row `pk`, and v4 `slots` stores (bitwise exact)."""
+
+    def __init__(self, block_topk, cr, tpb, table_width, rows_per_tile, packed_words):
+        assert cr == 4 and tpb % cr == 0 and 256 % tpb == 0 and block_topk % 128 == 0
+        self.block_topk = block_topk
+        self.cr = cr
+        self.topk = block_topk * cr + cr - 1
+        self.tpb = tpb
+        self.width = table_width
+        self.b_per_page = tpb // cr
+        self.total_blocks = table_width * self.b_per_page
+        self.num_bwords = (self.total_blocks + 63) // 64
+        self.ppw = 64 // self.b_per_page
+        self.rpt = rows_per_tile
+        self.nt = 32 * rows_per_tile
+        self.nwarps = rows_per_tile
+        self.packed_words = packed_words
+        self.bchunk = (self.num_bwords + self.nt - 1) // self.nt
+        self.pk_w_per_lane = (packed_words + 31) // 32
+        masks = [((1 << self.b_per_page) - 1) << (p * self.b_per_page) for p in range(self.ppw)]
+        self.page_masks = [m - (1 << 64) if m >= (1 << 63) else m for m in masks]
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ptr: cute.Pointer, qp: cute.Pointer, req: cute.Pointer, seq: cute.Pointer,
+        table: cute.Pointer, slots: cute.Pointer, packed: cute.Pointer, plan: cute.Pointer,
+        info: cute.Pointer, lone: cute.Pointer, lone_count: cute.Pointer,
+        rows: cutlass.Int32, num_groups: cutlass.Int32, num_requests: cutlass.Int32,
+        num_pages: cutlass.Int32, topk_stride: cutlass.Int32,
+        table_stride_request: cutlass.Int32, table_stride_page: cutlass.Int32,
+        slots_stride: cutlass.Int32, packed_stride: cutlass.Int32,
+        stream,
+    ):
+        self.kernel(
+            topk_ptr, qp, req, seq, table, slots, packed, plan, info, lone, lone_count,
+            rows, num_requests, num_pages, topk_stride, table_stride_request, table_stride_page,
+            slots_stride, packed_stride,
+        ).launch(grid=[num_groups, 1, 1], block=[self.nt, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ptr: cute.Pointer, qp: cute.Pointer, req: cute.Pointer, seq: cute.Pointer,
+        table: cute.Pointer, slots: cute.Pointer, packed: cute.Pointer, plan: cute.Pointer,
+        info: cute.Pointer, lone: cute.Pointer, lone_count: cute.Pointer,
+        rows: cutlass.Int32, num_requests: cutlass.Int32, num_pages: cutlass.Int32,
+        topk_stride: cutlass.Int32, table_stride_request: cutlass.Int32,
+        table_stride_page: cutlass.Int32, slots_stride: cutlass.Int32,
+        packed_stride: cutlass.Int32,
+    ):
+        Int32, Int64 = cutlass.Int32, cutlass.Int64
+        R = self.rpt
+        K = self.block_topk
+        NT = self.nt
+        tidx, _, _ = cute.arch.thread_idx()
+        warp = tidx >> 5
+        lane = tidx & 31
+        group, _, _ = cute.arch.block_idx()
+
+        @cute.struct
+        class SharedStorage:
+            bwords: cute.struct.Align[cute.struct.MemRange[Int64, self.num_bwords], 16]
+            bpref: cute.struct.Align[cute.struct.MemRange[Int32, self.num_bwords], 16]
+            pk: cute.struct.Align[cute.struct.MemRange[Int64, R * self.packed_words], 16]
+            rq_s: cute.struct.MemRange[Int32, R]
+            cols_s: cute.struct.MemRange[Int32, R]
+            selb_s: cute.struct.MemRange[Int32, R]
+            tblk_s: cute.struct.MemRange[Int32, R]
+            tmsk_s: cute.struct.MemRange[Int32, R]
+            wt: cute.struct.MemRange[Int32, self.nwarps]
+            t_union_blk: cute.struct.MemRange[Int32, R]
+            t_union_msk: cute.struct.MemRange[Int32, R]
+            t_union_rank: cute.struct.MemRange[Int32, R]
+            t_union_cnt: cute.struct.MemRange[Int32, 1]
+
+        smem = cutlass.memory.SmemAllocator()
+        st = smem.allocate(SharedStorage)
+        bwords = cute.make_tensor(st.bwords.data_ptr(), cute.make_layout((self.num_bwords,)))
+        bpref = cute.make_tensor(st.bpref.data_ptr(), cute.make_layout((self.num_bwords,)))
+        pk = cute.make_tensor(st.pk.data_ptr(), cute.make_layout((R * self.packed_words,)))
+        rq_s = cute.make_tensor(st.rq_s.data_ptr(), cute.make_layout((R,)))
+        cols_s = cute.make_tensor(st.cols_s.data_ptr(), cute.make_layout((R,)))
+        selb_s = cute.make_tensor(st.selb_s.data_ptr(), cute.make_layout((R,)))
+        tblk_s = cute.make_tensor(st.tblk_s.data_ptr(), cute.make_layout((R,)))
+        tmsk_s = cute.make_tensor(st.tmsk_s.data_ptr(), cute.make_layout((R,)))
+        wt = cute.make_tensor(st.wt.data_ptr(), cute.make_layout((self.nwarps,)))
+        t_ublk = cute.make_tensor(st.t_union_blk.data_ptr(), cute.make_layout((R,)))
+        t_umsk = cute.make_tensor(st.t_union_msk.data_ptr(), cute.make_layout((R,)))
+        t_urnk = cute.make_tensor(st.t_union_rank.data_ptr(), cute.make_layout((R,)))
+        t_ucnt = cute.make_tensor(st.t_union_cnt.data_ptr(), cute.make_layout((1,)))
+        bwords_base = Int32(st.bwords.data_ptr().toint())
+        pk_base = Int32(st.pk.data_ptr().toint())
+
+        mQp = cute.make_tensor(qp, cute.make_layout((1 << 30,)))
+        mReq = cute.make_tensor(req, cute.make_layout((1 << 30,)))
+        mSeq = cute.make_tensor(seq, cute.make_layout((1 << 30,)))
+        first = group * R
+
+        for i in cutlass.range_constexpr(self.bchunk):
+            w = tidx + i * NT
+            if w < self.num_bwords:
+                bwords[w] = Int64(0)
+        my_row = first + warp
+        my_sb = Int32(0)
+        my_tb = Int32(-1)
+        my_tm = Int32(0)
+        my_cols = Int32(0)
+        my_hi = Int32(-1)
+        if my_row < rows:
+            vis = Int32(mQp[my_row]) + Int32(1)
+            my_sb = cutlass.min(vis // self.cr, Int32(K))
+            tc = vis - (vis // self.cr) * self.cr
+            valid = my_sb * self.cr + tc
+            bounded = cutlass.min(valid, Int32(self.topk))
+            cols = cutlass.min(
+                (bounded + _BOUND_TILE - 1) // _BOUND_TILE * _BOUND_TILE, Int32(self.topk)
+            )
+            my_cols = cutlass.max(cols, Int32(0))
+            tb = vis // self.cr
+            sl = Int32(mSeq[my_row])
+            if tc > 0 and tb < self.total_blocks:
+                avail = cutlass.min(tc, cutlass.max(sl - tb * self.cr, Int32(0)))
+                if avail > 0:
+                    my_tb = tb
+                    my_tm = (Int32(1) << avail) - Int32(1)
+                    my_hi = tb * self.cr + avail - Int32(1)
+        if lane == 0:
+            rq_s[warp] = Int32(0)
+            cols_s[warp] = my_cols
+            selb_s[warp] = my_sb
+            tblk_s[warp] = my_tb
+            tmsk_s[warp] = my_tm
+            if my_row < rows:
+                rq = Int64(mReq[my_row])
+                rq_s[warp] = Int32(-1)
+                if rq >= Int64(0) and rq < Int64(num_requests):
+                    rq_s[warp] = Int32(rq)
+        reg_b = cute.make_rmem_tensor((16,), Int32)
+        row_base_bytes = topk_ptr.toint() + Int64(my_row) * Int64(topk_stride) * Int64(4)
+        for v in cutlass.range_constexpr(4):
+            c0 = v * 128 + lane * 4
+            if my_row < rows and c0 + 3 < my_sb:
+                vals = _bgpv2_ldg_v4_i32(row_base_bytes + Int64(c0) * Int64(4))
+                for k in cutlass.range_constexpr(4):
+                    reg_b[v * 4 + k] = vals[k]
+            else:
+                mRow = cute.make_tensor(
+                    topk_ptr + Int64(my_row) * Int64(topk_stride), cute.make_layout((1 << 30,))
+                )
+                for k in cutlass.range_constexpr(4):
+                    b_v = Int32(-1)
+                    if my_row < rows and c0 + k < my_sb:
+                        b_v = mRow[c0 + k]
+                    reg_b[v * 4 + k] = b_v
+        cute.arch.sync_threads()
+
+        lowest = Int32(0x7FFFFFFF)
+        highest_request = Int32(-1)
+        live_rows = Int32(0)
+        own_tiles = Int32(0)
+        for j in cutlass.range_constexpr(R):
+            if first + j < rows:
+                rq = rq_s[j]
+                lowest = cutlass.min(lowest, rq)
+                highest_request = cutlass.max(highest_request, rq)
+                live_rows = live_rows + 1
+                own_tiles = own_tiles + (cols_s[j] + BLOCK_N - 1) // BLOCK_N
+        one = Int32(0)
+        request = Int32(0)
+        if lowest == highest_request and lowest >= 0 and lowest < num_requests:
+            one = Int32(1)
+            request = lowest
+        mT = cute.make_tensor(
+            table + Int64(request) * Int64(table_stride_request), cute.make_layout((1 << 30,))
+        )
+
+        if my_row < rows:
+            cur_w = Int32(-1)
+            cur_m = Int64(0)
+            for k in cutlass.range_constexpr(16):
+                b = reg_b[k]
+                if b >= 0 and b < self.total_blocks:
+                    my_hi = cutlass.max(my_hi, b * self.cr + Int32(3))
+                    w = b >> 6
+                    if w != cur_w:
+                        if cur_w >= 0:
+                            _red_or_shared(bwords_base + cur_w * 8, cur_m)
+                        cur_w = w
+                        cur_m = Int64(0)
+                    cur_m = cur_m | (Int64(1) << Int64(b & 63))
+            if cur_w >= 0:
+                _red_or_shared(bwords_base + cur_w * 8, cur_m)
+            for off in cutlass.range_constexpr(5):
+                my_hi = cutlass.max(my_hi, cute.arch.shuffle_sync_bfly(my_hi, offset=1 << off))
+            if lane == 0:
+                mInfo = cute.make_tensor(info, cute.make_layout((1 << 30,)))
+                mInfo[my_row * 2] = my_hi
+                mInfo[my_row * 2 + 1] = my_cols
+        cute.arch.sync_threads()
+
+        for i in cutlass.range_constexpr(self.bchunk):
+            w = tidx + i * NT
+            if w < self.num_bwords:
+                m = bwords[w]
+                if one == 0:
+                    m = Int64(0)
+                elif m != Int64(0):
+                    keep = Int64(0)
+                    for p in cutlass.range_constexpr(self.ppw):
+                        if (m & Int64(self.page_masks[p])) != Int64(0):
+                            lp = w * self.ppw + p
+                            if lp < self.width:
+                                page = mT[lp * table_stride_page]
+                                if page >= 0 and page < num_pages:
+                                    keep = keep | Int64(self.page_masks[p])
+                    m = m & keep
+                bwords[w] = m
+                bpref[w] = Int32(cute.arch.popc(m)) * self.cr
+        cute.arch.sync_threads()
+
+        if tidx == 0:
+            ntu = Int32(0)
+            if one != 0:
+                for j in cutlass.range_constexpr(R):
+                    tb = tblk_s[j]
+                    tm = tmsk_s[j]
+                    if tb >= 0 and tm != 0:
+                        bw = bwords[tb >> 6]
+                        if (bw & (Int64(1) << Int64(tb & 63))) == Int64(0):
+                            lp = tb // self.b_per_page
+                            if lp < self.width:
+                                pg = mT[lp * table_stride_page]
+                                if pg >= 0 and pg < num_pages:
+                                    found = Int32(-1)
+                                    for u in cutlass.range(0, ntu, 1, unroll=1):
+                                        if t_ublk[u] == tb:
+                                            found = u
+                                    if found >= 0:
+                                        t_umsk[found] = t_umsk[found] | tm
+                                    else:
+                                        t_ublk[ntu] = tb
+                                        t_umsk[ntu] = tm
+                                        ntu = ntu + 1
+                for a in cutlass.range(1, ntu, 1, unroll=1):
+                    kb = t_ublk[a]
+                    km = t_umsk[a]
+                    pos = a
+                    while pos > 0 and t_ublk[pos - 1] > kb:
+                        t_ublk[pos] = t_ublk[pos - 1]
+                        t_umsk[pos] = t_umsk[pos - 1]
+                        pos = pos - 1
+                    t_ublk[pos] = kb
+                    t_umsk[pos] = km
+                for u in cutlass.range(0, ntu, 1, unroll=1):
+                    w_u = t_ublk[u] >> 6
+                    bpref[w_u] = bpref[w_u] + Int32(cute.arch.popc(Int32(t_umsk[u])))
+            t_ucnt[0] = ntu
+        cute.arch.sync_threads()
+
+        local = Int32(0)
+        for i in cutlass.range_constexpr(self.bchunk):
+            w = tidx * self.bchunk + i
+            if w < self.num_bwords:
+                cnt = bpref[w]
+                bpref[w] = local
+                local = local + cnt
+        incl = local
+        for off in cutlass.range_constexpr(5):
+            up = cute.arch.shuffle_sync_up(incl, offset=1 << off)
+            if lane >= (1 << off):
+                incl = incl + up
+        if lane == 31:
+            wt[warp] = incl
+        cute.arch.sync_threads()
+        base = incl - local
+        listed = Int32(0)
+        for wi in cutlass.range_constexpr(self.nwarps):
+            if wi < warp:
+                base = base + wt[wi]
+            listed = listed + wt[wi]
+        for i in cutlass.range_constexpr(self.bchunk):
+            w = tidx * self.bchunk + i
+            if w < self.num_bwords:
+                bpref[w] = bpref[w] + base
+        used = (listed + 63) // 64
+        pk_row_off = warp * self.packed_words
+        if one != 0 and my_row < rows:
+            for i in cutlass.range_constexpr(self.pk_w_per_lane):
+                pw = lane + i * 32
+                if pw < used:
+                    pk[pk_row_off + pw] = Int64(0)
+        cute.arch.sync_threads()
+
+        ntu = t_ucnt[0]
+        slots_row_bytes = slots.toint() + Int64(group) * Int64(slots_stride) * Int64(4)
+        mSlots = cute.make_tensor(
+            slots + Int64(group) * Int64(slots_stride), cute.make_layout((1 << 30,))
+        )
+        if one != 0:
+            for i in cutlass.range_constexpr(self.bchunk):
+                w = tidx + i * NT
+                if w < self.num_bwords:
+                    m = bwords[w]
+                    if ntu == 0:
+                        if m != Int64(0):
+                            rank = bpref[w]
+                            while m != Int64(0):
+                                low_bit = m & (Int64(0) - m)
+                                b = w * 64 + Int32(cute.arch.popc(low_bit - Int64(1)))
+                                page = mT[(b // self.b_per_page) * table_stride_page]
+                                bs = page * self.tpb + (b % self.b_per_page) * self.cr
+                                _bgpv2_stg_v4_i32(
+                                    slots_row_bytes + Int64(rank) * Int64(4),
+                                    bs, bs + 1, bs + 2, bs + 3,
+                                )
+                                rank = rank + 4
+                                m = m ^ low_bit
+                    else:
+                        has_tu = Int32(0)
+                        for u in cutlass.range(0, ntu, 1, unroll=1):
+                            if (t_ublk[u] >> 6) == w:
+                                has_tu = Int32(1)
+                        if m != Int64(0) or has_tu != 0:
+                            rank = bpref[w]
+                            tu_idx = Int32(0)
+                            while tu_idx < ntu and (t_ublk[tu_idx] >> 6) < w:
+                                tu_idx = tu_idx + 1
+                            while m != Int64(0) or (tu_idx < ntu and (t_ublk[tu_idx] >> 6) == w):
+                                next_full = Int32(0x7FFFFFFF)
+                                low_bit = Int64(0)
+                                if m != Int64(0):
+                                    low_bit = m & (Int64(0) - m)
+                                    next_full = w * 64 + Int32(cute.arch.popc(low_bit - Int64(1)))
+                                next_tu = Int32(0x7FFFFFFF)
+                                if tu_idx < ntu and (t_ublk[tu_idx] >> 6) == w:
+                                    next_tu = t_ublk[tu_idx]
+                                if next_full < next_tu:
+                                    b = next_full
+                                    page = mT[(b // self.b_per_page) * table_stride_page]
+                                    bs = page * self.tpb + (b % self.b_per_page) * self.cr
+                                    mSlots[rank] = bs
+                                    mSlots[rank + 1] = bs + 1
+                                    mSlots[rank + 2] = bs + 2
+                                    mSlots[rank + 3] = bs + 3
+                                    rank = rank + 4
+                                    m = m ^ low_bit
+                                else:
+                                    b = next_tu
+                                    msk = t_umsk[tu_idx]
+                                    t_urnk[tu_idx] = rank
+                                    page = mT[(b // self.b_per_page) * table_stride_page]
+                                    bs = page * self.tpb + (b % self.b_per_page) * self.cr
+                                    for k in cutlass.range_constexpr(4):
+                                        if (msk & (Int32(1) << k)) != 0:
+                                            mSlots[rank] = bs + k
+                                            rank = rank + 1
+                                    tu_idx = tu_idx + 1
+            if ntu > 0:
+                cute.arch.sync_threads()
+
+            if my_row < rows:
+                pk_my_base = pk_base + pk_row_off * 8
+                cur_pw = Int32(-1)
+                cur_pm = Int64(0)
+                for k in cutlass.range_constexpr(16):
+                    b = reg_b[k]
+                    if b >= 0 and b < self.total_blocks:
+                        w = b >> 6
+                        bw = bwords[w]
+                        bit = Int64(1) << Int64(b & 63)
+                        if (bw & bit) != Int64(0):
+                            rank = bpref[w] + Int32(cute.arch.popc(bw & (bit - Int64(1)))) * self.cr
+                            if ntu > 0:
+                                for u in cutlass.range(0, ntu, 1, unroll=1):
+                                    if (t_ublk[u] >> 6) == w and t_ublk[u] < b:
+                                        rank = rank + Int32(cute.arch.popc(Int32(t_umsk[u])))
+                            pw = rank >> 6
+                            sh = rank & 63
+                            if sh <= 60:
+                                if pw != cur_pw:
+                                    if cur_pw >= 0:
+                                        _red_or_shared(pk_my_base + cur_pw * 8, cur_pm)
+                                    cur_pw = pw
+                                    cur_pm = Int64(0)
+                                cur_pm = cur_pm | (Int64(15) << Int64(sh))
+                            else:
+                                if cur_pw >= 0:
+                                    _red_or_shared(pk_my_base + cur_pw * 8, cur_pm)
+                                    cur_pw = Int32(-1)
+                                    cur_pm = Int64(0)
+                                _red_or_shared(pk_my_base + pw * 8, Int64(15) << Int64(sh))
+                                _red_or_shared(pk_my_base + (pw + 1) * 8, Int64(15) >> Int64(64 - sh))
+                if cur_pw >= 0:
+                    _red_or_shared(pk_my_base + cur_pw * 8, cur_pm)
+                if lane == 0 and my_tb >= 0 and my_tm != 0:
+                    w = my_tb >> 6
+                    bw = bwords[w]
+                    bit = Int64(1) << Int64(my_tb & 63)
+                    if (bw & bit) != Int64(0):
+                        rank = bpref[w] + Int32(cute.arch.popc(bw & (bit - Int64(1)))) * self.cr
+                        if ntu > 0:
+                            for u in cutlass.range(0, ntu, 1, unroll=1):
+                                if (t_ublk[u] >> 6) == w and t_ublk[u] < my_tb:
+                                    rank = rank + Int32(cute.arch.popc(Int32(t_umsk[u])))
+                        for k in cutlass.range_constexpr(4):
+                            if (my_tm & (Int32(1) << k)) != 0:
+                                rk = rank + k
+                                _red_or_shared(pk_my_base + (rk >> 6) * 8, Int64(1) << Int64(rk & 63))
+                    else:
+                        for u in cutlass.range(0, ntu, 1, unroll=1):
+                            if t_ublk[u] == my_tb:
+                                um = t_umsk[u]
+                                rk = t_urnk[u]
+                                for k in cutlass.range_constexpr(4):
+                                    if (um & (Int32(1) << k)) != 0:
+                                        if (my_tm & (Int32(1) << k)) != 0:
+                                            _red_or_shared(pk_my_base + (rk >> 6) * 8, Int64(1) << Int64(rk & 63))
+                                        rk = rk + 1
+                cute.arch.sync_warp()
+                mPacked = cute.make_tensor(
+                    packed + Int64(my_row) * Int64(packed_stride), cute.make_layout((1 << 30,))
+                )
+                for i in cutlass.range_constexpr(self.pk_w_per_lane):
+                    pw = lane + i * 32
+                    if pw < used:
+                        mPacked[pw] = pk[pk_row_off + pw]
+
+        if tidx == 0:
+            mPlan = cute.make_tensor(plan, cute.make_layout((1 << 30,)))
+            tiles = (listed + BLOCK_N - 1) // BLOCK_N
+            mPlan[group * 2 + 1] = listed
+            if one != 0 and tiles * _SHARED_TILE_COST <= own_tiles * 4:
+                mPlan[group * 2] = tiles
+            else:
+                mPlan[group * 2] = Int32(-1)
+                mLone = cute.make_tensor(lone, cute.make_layout((1 << 30,)))
+                at0 = cute.arch.atomic_add(lone_count, live_rows)
+                for j in cutlass.range_constexpr(R):
+                    if first + j < rows:
+                        mLone[at0 + j] = first + j
+
+
+@functools.lru_cache(maxsize=None)
+def _bgpv2_compiled(block_topk, cr, tpb, table_width, rpt, packed_words, qp64, req64, seq64):
+    kern = _BlockGroupPlanV2Kernel(block_topk, cr, tpb, table_width, rpt, packed_words)
+    gm = cute.AddressSpace.gmem
+    i32, i64 = cutlass.Int32, cutlass.Int64
+    fake = lambda dt, al: make_ptr(dt, 16 * 1024, gm, assumed_align=al)
+    args = (
+        fake(i32, 4), fake(i64 if qp64 else i32, 4), fake(i64 if req64 else i32, 4),
+        fake(i64 if seq64 else i32, 4), fake(i32, 4),
+        fake(i32, 4), fake(i64, 8), fake(i32, 4), fake(i32, 4), fake(i32, 4), fake(i32, 4),
+        1, 1, 1, 1, 1, 1, 1, 1, 1, cuda_drv.CUstream(0),
+    )
+    return cute.compile(kern, *args)
+
+
+def _bgpv2_fits(
+    topk_indices, seq_lens_q, query_positions, request_indices, block_table,
+    compress_ratio, tokens_per_block, rows_per_tile, packed_words, rows,
+    selected_width: int | None = None,
+) -> bool:
+    if os.environ.get("TRTLLM_QWEN4_EXP_CTX_BGP_V2", "1") == "0":
+        return False
+    if topk_indices is None or seq_lens_q is None:
+        return False
+    if compress_ratio != 4 or tokens_per_block not in (8, 16, 32, 64) or rows_per_tile > 16:
+        return False
+    if (
+        topk_indices.ndim != 2
+        or topk_indices.shape[0] != rows
+        or topk_indices.shape[1] != 512
+        or topk_indices.dtype != torch.int32
+        or topk_indices.stride(1) != 1
+        or topk_indices.data_ptr() % 16 != 0
+        or topk_indices.stride(0) % 4 != 0
+    ):
+        return False
+    if selected_width is not None and selected_width != topk_indices.shape[1] * compress_ratio + compress_ratio - 1:
+        return False
+    dev = block_table.device
+    if (
+        topk_indices.device != dev
+        or seq_lens_q.device != dev
+        or query_positions.device != dev
+        or request_indices.device != dev
+    ):
+        return False
+    if (
+        seq_lens_q.ndim != 1
+        or seq_lens_q.shape[0] != rows
+        or not seq_lens_q.is_contiguous()
+        or seq_lens_q.dtype not in _INTEGER_DTYPES
+    ):
+        return False
+    if not (query_positions.is_contiguous() and request_indices.is_contiguous()):
+        return False
+    num_bwords = (block_table.shape[1] * (tokens_per_block // 4) + 63) // 64
+    smem_est = num_bwords * 12 + rows_per_tile * packed_words * 8 + 1024
+    return smem_est <= 100 * 1024
+
+
+def _run_bgpv2(
+    topk_indices, query_positions, request_indices, seq_lens_q, block_table,
+    compress_ratio, tokens_per_block, num_cache_pages, rows_per_tile,
+    slots, packed_bits, group_plan, lone_rows, lone_count,
+):
+    rows, block_topk = topk_indices.shape
+    device = topk_indices.device
+    row_info = torch.empty((rows, 2), dtype=torch.int32, device=device)
+    fn = _bgpv2_compiled(
+        block_topk, compress_ratio, tokens_per_block, block_table.shape[1],
+        rows_per_tile, packed_bits.shape[1],
+        query_positions.dtype == torch.int64,
+        request_indices.dtype == torch.int64,
+        seq_lens_q.dtype == torch.int64,
+    )
+    gm = cute.AddressSpace.gmem
+    i32, i64 = cutlass.Int32, cutlass.Int64
+    p = lambda t, dt, al: make_ptr(dt, t.data_ptr(), gm, assumed_align=al)
+    fn(
+        p(topk_indices, i32, 4),
+        p(query_positions, i64 if query_positions.dtype == torch.int64 else i32, 4),
+        p(request_indices, i64 if request_indices.dtype == torch.int64 else i32, 4),
+        p(seq_lens_q, i64 if seq_lens_q.dtype == torch.int64 else i32, 4),
+        p(block_table, i32, 4),
+        p(slots, i32, 4),
+        p(packed_bits, i64, 8),
+        p(group_plan, i32, 4),
+        p(row_info, i32, 4),
+        p(lone_rows, i32, 4),
+        p(lone_count, i32, 4),
+        rows,
+        group_plan.shape[0],
+        block_table.shape[0],
+        num_cache_pages,
+        topk_indices.stride(0),
+        block_table.stride(0),
+        block_table.stride(1),
+        slots.stride(0),
+        packed_bits.stride(0),
+        cuda_drv.CUstream(torch.cuda.current_stream(device).cuda_stream),
+    )
+    return row_info
+
+
 def qsa_rowtile_sparse_gqa(
     *,
     q: torch.Tensor,
@@ -1213,6 +1797,8 @@ def qsa_rowtile_sparse_gqa(
     query_positions: torch.Tensor,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    topk_indices: torch.Tensor | None = None,
+    seq_lens_q: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Group plan (or bitmap pass and plan pass), lone-row pass, row-tile pass
     (`qsa_rowtile_attention_cute`); returns `[rows, Hq, D]` contiguous: `out` when given (q's
@@ -1273,20 +1859,35 @@ def qsa_rowtile_sparse_gqa(
     # far below the table's tokens at a deep position.
     listed_cap = min(num_words * 64, rows_per_tile * selected_tokens.shape[1])
     packed_words = triton.cdiv(listed_cap, 64)
-    group_planned = _group_plan_fits(
+    use_bgpv2 = _bgpv2_fits(
+        topk_indices, seq_lens_q, query_positions, request_indices, block_table,
+        compress_ratio, tokens_per_block, rows_per_tile, packed_words, rows,
+        selected_width=selected_tokens.shape[1],
+    )
+    group_planned = False if use_bgpv2 else _group_plan_fits(
         selected_tokens, query_positions, request_indices, block_table, tokens_per_block,
         rows_per_tile, packed_words,
     )  # fmt: skip
     global last_plan
-    last_plan = "group plan" if group_planned else "two passes"
+    last_plan = "block group plan v2" if use_bgpv2 else ("group plan" if group_planned else "two passes")
     slots = torch.empty((num_groups, packed_words * 64), dtype=torch.int32, device=q.device)
-    packed_bits = torch.zeros((rows, packed_words), dtype=torch.int64, device=q.device)
+    packed_bits = (
+        torch.empty((rows, packed_words), dtype=torch.int64, device=q.device)
+        if use_bgpv2
+        else torch.zeros((rows, packed_words), dtype=torch.int64, device=q.device)
+    )
     group_plan = torch.empty((num_groups, 2), dtype=torch.int32, device=q.device)
     lone_rows = torch.empty((rows,), dtype=torch.int32, device=q.device)
     # [0]: the lone list's length; [1]: the row-tile pass's work-ticket counter.
     counters = torch.zeros((2,), dtype=torch.int32, device=q.device)
     lone_count = counters[:1]
-    if group_planned:
+    if use_bgpv2:
+        row_info = _run_bgpv2(
+            topk_indices, query_positions, request_indices, seq_lens_q, block_table,
+            compress_ratio, tokens_per_block, k_cache.shape[0], rows_per_tile,
+            slots, packed_bits, group_plan, lone_rows, lone_count,
+        )
+    elif group_planned:
         row_info = _group_plan(
             selected_tokens, query_positions, request_indices, block_table, compress_ratio,
             tokens_per_block, k_cache.shape[0], rows_per_tile, slots, packed_bits, group_plan,
@@ -1499,6 +2100,8 @@ class QsaSparseGqaRowtile(OpWrapper):
         query_positions: torch.Tensor,
         compress_ratio: int,
         out: torch.Tensor | None = None,
+        topk_indices: torch.Tensor | None = None,
+        seq_lens_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return qsa_rowtile_sparse_gqa(
             q=q,
@@ -1512,6 +2115,8 @@ class QsaSparseGqaRowtile(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             out=out,
+            topk_indices=topk_indices,
+            seq_lens_q=seq_lens_q,
         )
 
     def reference(

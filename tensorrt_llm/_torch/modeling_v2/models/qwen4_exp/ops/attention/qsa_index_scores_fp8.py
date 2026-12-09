@@ -112,8 +112,15 @@ def _anchors_to_fp8_kernel(
 
 
 def _fp8_view(index_cache: torch.Tensor) -> torch.Tensor:
-    """The plane as e4m3 bytes: `[pages, tokens, 1, 2 * dim]`."""
-    return index_cache.view(torch.float8_e4m3fn)
+    """The plane as e4m3 bytes: stock `[pages, tokens, 1, 2 * dim]` or compact C1 `[pages, 8, 1, dim]`."""
+    return index_cache if index_cache.dtype == torch.float8_e4m3fn else index_cache.view(torch.float8_e4m3fn)
+
+
+def _is_compact_index_cache(index_cache: torch.Tensor, tokens_per_block: int, compress_ratio: int) -> bool:
+    return (
+        index_cache.dtype == torch.float8_e4m3fn
+        and index_cache.shape[1] == tokens_per_block // compress_ratio
+    )
 
 
 def index_anchors_to_fp8(
@@ -180,6 +187,7 @@ def _qsa_index_scores_fp8_kernel(
     BLOCK_G: tl.constexpr,
     BLOCK_N: tl.constexpr,
     TILES_PER_PROGRAM: tl.constexpr,
+    COMPACT_CACHE: tl.constexpr = False,
 ):
     """The request-group kernel over e4m3 keys and an e4m3 query: a run of GROUP_ROWS rows a
     program; when the run names one request one key gather feeds every row's heads, otherwise
@@ -219,9 +227,14 @@ def _qsa_index_scores_fp8_kernel(
     for tile in tl.range(first_tile, last_tile):
         block_columns = tile * BLOCK_N + block_offsets
         valid_blocks = (block_columns < MAX_COMPRESSED_BLOCKS) & (block_columns < max_visible)
-        anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
-        logical_pages = anchor_positions // TOKENS_PER_BLOCK
-        token_in_page = anchor_positions % TOKENS_PER_BLOCK
+        if COMPACT_CACHE:
+            GROUPS_PER_PAGE: tl.constexpr = TOKENS_PER_BLOCK // COMPRESS_RATIO
+            logical_pages = block_columns // GROUPS_PER_PAGE
+            token_in_page = block_columns % GROUPS_PER_PAGE
+        else:
+            anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
+            logical_pages = anchor_positions // TOKENS_PER_BLOCK
+            token_in_page = anchor_positions % TOKENS_PER_BLOCK
         if shared:
             physical_pages = tl.load(
                 block_table + lead * block_table_stride_request + logical_pages,
@@ -339,6 +352,7 @@ def _qsa_index_scores_fp8(
         BLOCK_G=max(triton.next_power_of_2(group_rows), 16 // num_index_heads, 1),
         BLOCK_N=_GROUP_BLOCK_N,
         TILES_PER_PROGRAM=tiles,
+        COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
         num_warps=4,
     )
     return output
@@ -368,6 +382,7 @@ def _qsa_index_scores_fp8_ctx_tile_kernel(
     TILE_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     TILES_PER_PROGRAM: tl.constexpr,
+    COMPACT_CACHE: tl.constexpr = False,
 ):
     """Context rows over e4m3 keys and an e4m3 query. Program (t, c) takes row tile t (rows
     `t * TILE_ROWS ..`, up to TILE_ROWS consecutive rows) and the column tiles
@@ -420,9 +435,14 @@ def _qsa_index_scores_fp8_ctx_tile_kernel(
         for tile in tl.range(first_tile, last_tile):
             block_columns = tile * BLOCK_N + block_offsets
             valid_blocks = block_columns < group_visible
-            anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
-            logical_pages = anchor_positions // TOKENS_PER_BLOCK
-            token_in_page = anchor_positions % TOKENS_PER_BLOCK
+            if COMPACT_CACHE:
+                GROUPS_PER_PAGE: tl.constexpr = TOKENS_PER_BLOCK // COMPRESS_RATIO
+                logical_pages = block_columns // GROUPS_PER_PAGE
+                token_in_page = block_columns % GROUPS_PER_PAGE
+            else:
+                anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
+                logical_pages = anchor_positions // TOKENS_PER_BLOCK
+                token_in_page = anchor_positions % TOKENS_PER_BLOCK
             physical_pages = tl.load(
                 block_table + request * block_table_stride_request + logical_pages,
                 mask=valid_blocks,
@@ -497,6 +517,7 @@ def _qsa_index_scores_fp8_ctx_tile(
         TILE_ROWS=_CTX_TILE_ROWS,
         BLOCK_N=_CTX_TILE_BLOCK_N,
         TILES_PER_PROGRAM=_CTX_TILE_TILES,
+        COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
         num_warps=_CTX_TILE_WARPS,
         num_stages=_CTX_TILE_STAGES,
     )
@@ -611,6 +632,7 @@ def _qsa_index_scores_flat_kernel(
     ROW_BY_ROW: tl.constexpr,
     EARLY: tl.constexpr,
     PF_TILES: tl.constexpr,
+    COMPACT_CACHE: tl.constexpr = False,
 ):
     """e4m3 keys (the first INDEX_HEAD_DIM bytes of each anchor slot) x the bf16 query rounded
     to e4m3 here. Program `pid` takes tiles [pid * chunk, (pid + 1) * chunk) of the runs' tiles
@@ -666,9 +688,16 @@ def _qsa_index_scores_flat_kernel(
                 req = tl.load(request_indices + gk * GROUP_ROWS).to(tl.int64)
                 bc = (gt - before) * BLOCK_N + block_offsets
                 vb = bc < mv
-                ap = bc * COMPRESS_RATIO + COMPRESS_RATIO - 1
+                if COMPACT_CACHE:
+                    GROUPS_PER_PAGE: tl.constexpr = TOKENS_PER_BLOCK // COMPRESS_RATIO
+                    lp_pf = bc // GROUPS_PER_PAGE
+                    tok_pf = (bc % GROUPS_PER_PAGE).to(tl.int64)
+                else:
+                    ap = bc * COMPRESS_RATIO + COMPRESS_RATIO - 1
+                    lp_pf = ap // TOKENS_PER_BLOCK
+                    tok_pf = (ap % TOKENS_PER_BLOCK).to(tl.int64)
                 pp = tl.load(
-                    block_table + req * block_table_stride_request + ap // TOKENS_PER_BLOCK,
+                    block_table + req * block_table_stride_request + lp_pf,
                     mask=vb,
                     other=0,
                 ).to(tl.int64)
@@ -676,7 +705,7 @@ def _qsa_index_scores_flat_kernel(
                     cache8
                     + (
                         pp * cache_stride_page16
-                        + (ap % TOKENS_PER_BLOCK).to(tl.int64) * cache_stride_token16
+                        + tok_pf * cache_stride_token16
                     )
                     * 16
                 )
@@ -739,9 +768,14 @@ def _qsa_index_scores_flat_kernel(
             for tile in tl.range(first_tile, last_tile):
                 block_columns = tile * BLOCK_N + block_offsets
                 valid_blocks = block_columns < bound
-                anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
-                logical_pages = anchor_positions // TOKENS_PER_BLOCK
-                token_in_page = (anchor_positions % TOKENS_PER_BLOCK).to(tl.int64)
+                if COMPACT_CACHE:
+                    GROUPS_PER_PAGE: tl.constexpr = TOKENS_PER_BLOCK // COMPRESS_RATIO
+                    logical_pages = block_columns // GROUPS_PER_PAGE
+                    token_in_page = (block_columns % GROUPS_PER_PAGE).to(tl.int64)
+                else:
+                    anchor_positions = block_columns * COMPRESS_RATIO + COMPRESS_RATIO - 1
+                    logical_pages = anchor_positions // TOKENS_PER_BLOCK
+                    token_in_page = (anchor_positions % TOKENS_PER_BLOCK).to(tl.int64)
                 physical_pages = tl.load(
                     block_table + request * block_table_stride_request + logical_pages,
                     mask=valid_blocks,
@@ -806,20 +840,31 @@ def _flat_refusal(
         return f"{runs} runs of {rows_per_request} rows (serves up to {_FLAT_MAX_RUNS})"
     if q.dtype != torch.bfloat16 or q.stride(2) != 1 or q.data_ptr() % 16:
         return f"query {q.dtype}, strides {tuple(q.stride())}, address % 16 = {q.data_ptr() % 16}"
-    if (
-        index_cache.ndim != 4
-        or index_cache.shape[2] != 1
-        or index_cache.shape[3] != dim
-        or index_cache.dtype != torch.bfloat16
-        or index_cache.stride(3) != 1
-    ):
+    is_stock_ic = (
+        index_cache.ndim == 4
+        and index_cache.shape[2] == 1
+        and index_cache.shape[3] == dim
+        and index_cache.dtype == torch.bfloat16
+        and index_cache.stride(3) == 1
+    )
+    is_compact_ic = (
+        index_cache.ndim == 4
+        and index_cache.shape[2] == 1
+        and index_cache.shape[3] == dim
+        and index_cache.dtype == torch.float8_e4m3fn
+        and index_cache.shape[1] == tokens_per_block // compress_ratio
+        and index_cache.stride(3) == 1
+    )
+    if not (is_stock_ic or is_compact_ic):
         return (
             f"index plane {tuple(index_cache.shape)} {index_cache.dtype}, strides "
-            f"{tuple(index_cache.stride())} (serves a bf16-sized [pages, tokens, 1, {dim}])"
+            f"{tuple(index_cache.stride())} (serves a bf16 [pages, tokens, 1, {dim}] or "
+            f"compact e4m3 [pages, {tokens_per_block // compress_ratio}, 1, {dim}])"
         )
+    elem_bytes = index_cache.element_size()
     if (
-        (index_cache.stride(0) * 2) % 16
-        or (index_cache.stride(1) * 2) % 16
+        (index_cache.stride(0) * elem_bytes) % 16
+        or (index_cache.stride(1) * elem_bytes) % 16
         or index_cache.data_ptr() % 16
     ):
         return (
@@ -930,6 +975,7 @@ def _qsa_index_scores_flat(
         ),
         EARLY=bool(early),
         PF_TILES=_EARLY_PF_TILES if early and not 0 < _EARLY_PF_ROWS < rows else 0,
+        COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
         num_warps=_FLAT_WARPS,
         launch_pdl=bool(early),
     )
@@ -956,8 +1002,13 @@ def _check_operands(q, index_cache, block_table) -> None:
     if block_table.ndim != 2 or block_table.dtype != torch.int32 or block_table.stride(1) != 1:
         raise ValueError("QSA index scoring requires a two-dimensional int32 block table")
     rows, num_index_heads, index_head_dim = q.shape
-    if index_cache.shape[3] != index_head_dim or index_cache.dtype != torch.bfloat16:
-        raise ValueError("fp8 index keys need a bf16-sized index plane of the query's dimension")
+    if index_cache.shape[3] != index_head_dim or index_cache.dtype not in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ):
+        raise ValueError(
+            "fp8 index keys need a bf16 or compact e4m3 index plane of the query's dimension"
+        )
     if index_cache.stride(3) != 1:
         raise ValueError("fp8 index scoring reads each key with a unit dimension stride")
     if num_index_heads not in (2, 4, 8):
@@ -1152,13 +1203,20 @@ class QsaIndexScoresFp8(OpWrapper):
         out = torch.full((rows, blocks), float("-inf"), dtype=torch.float64, device=q.device)
         q8 = q.to(torch.float8_e4m3fn).double()
         cache8 = _fp8_view(index_cache)
+        compact = _is_compact_index_cache(index_cache, tokens_per_block, compress_ratio)
+        gpp = tokens_per_block // compress_ratio
         for r in range(rows):
             visible = (int(query_positions[r]) + 1) // compress_ratio
             if visible <= 0:
                 continue
-            anchors = torch.arange(visible, device=q.device) * compress_ratio + compress_ratio - 1
-            pages = block_table[int(request_indices[r]), anchors // tokens_per_block].long()
-            keys = cache8[pages, anchors % tokens_per_block, 0, :dim].double()
+            cols = torch.arange(visible, device=q.device)
+            if compact:
+                pages = block_table[int(request_indices[r]), cols // gpp].long()
+                keys = cache8[pages, cols % gpp, 0, :dim].double()
+            else:
+                anchors = cols * compress_ratio + compress_ratio - 1
+                pages = block_table[int(request_indices[r]), anchors // tokens_per_block].long()
+                keys = cache8[pages, anchors % tokens_per_block, 0, :dim].double()
             per_head = torch.relu(keys @ q8[r].T)
             out[r, :visible] = per_head.sum(dim=1) * dim**-0.5
         return out
@@ -1179,7 +1237,7 @@ class QsaIndexScoresFp8(OpWrapper):
     ) -> None:
         assert q.dtype == torch.bfloat16 and q.dim() == 3 and q.shape[1] in (2, 4, 8)
         assert index_cache.dim() == 4 and index_cache.shape[2] == 1
-        assert index_cache.dtype == torch.bfloat16 and index_cache.shape[3] == q.shape[2]
+        assert index_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn) and index_cache.shape[3] == q.shape[2]
         assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
         assert query_positions.shape == (q.shape[0],) and request_indices.shape == (q.shape[0],)
         assert 1 <= int(rows_per_request) <= 8
