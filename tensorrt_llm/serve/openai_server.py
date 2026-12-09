@@ -174,8 +174,10 @@ from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
 from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
+                                                 params_for_log,
                                                  parse_visual_gen_params,
                                                  path_response_is_disabled,
+                                                 request_decodes_inline_media,
                                                  request_reads_files)
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
@@ -4528,7 +4530,7 @@ class OpenAIServer(_VideoRoutesMixin):
             try:
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Generating image: {image_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating image: {image_id} with params: {params_for_log(params)} and prompt: {request.prompt}"
                 )
                 image_gen_start = time.perf_counter()
                 # Offload the blocking resolve/enqueue off the event loop but
@@ -4705,12 +4707,14 @@ class OpenAIServer(_VideoRoutesMixin):
         """Translate a VisualGen request with `parse_visual_gen_params`.
 
         A request that reads files (a ``format='path'`` reference or an
-        upload) is parsed on the media-load pool, which bounds how many
-        requests read at once; a read keeps its worker until it finishes,
-        even after its request is cancelled. Any other request is parsed
-        inline.
+        upload) or base64-decodes media in its ``extra_params`` (see
+        `request_decodes_inline_media`) is parsed on the media-load pool,
+        which bounds how many requests read or decode at once; a parse keeps
+        its worker until it finishes, even after its request is cancelled.
+        Any other request is parsed inline.
         """
-        if not request_reads_files(request):
+        if not (request_reads_files(request) or request_decodes_inline_media(
+                request, self.generator.extra_param_specs)):
             return parse_visual_gen_params(request, self.generator)
         return await asyncio.get_running_loop().run_in_executor(
             self._media_load_executor, parse_visual_gen_params, request,
@@ -4803,7 +4807,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     return path_error
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
+                    f"Editing image: {image_id} with params: {params_for_log(params)} and prompt: {request.prompt}"
                 )
                 image_edit_start = time.perf_counter()
 
