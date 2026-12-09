@@ -157,7 +157,7 @@ from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
-from .request_delivery import ResponseChannel
+from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
@@ -4975,9 +4975,7 @@ class PyExecutor:
         # work below. If wait_on_pp_send_handles hangs (e.g. after a
         # crash leaves PP send handles in a bad state), the await loop
         # must not hang with it.
-        with self._response_channel.response_cv:
-            self.is_shutdown = True
-            self._response_channel.response_cv.notify_all()
+        mark_shutdown(self, self._response_channel)
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
         self.shutdown_event.set()
@@ -11416,7 +11414,9 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
-                self.is_shutdown = True
+                # Response waiters wait for a response or for shutdown, and an
+                # empty response batch does not wake them, so wake them here.
+                mark_shutdown(self, getattr(self, "_response_channel", None))
                 break
             elif req_item.is_canceled_request:
                 if req_item.cancel_context_client_id is None:
@@ -13969,7 +13969,8 @@ class PyExecutor:
         if is_fatal:
             if self._fatal_error is None:
                 self._fatal_error = RuntimeError(f"Fatal error: {error_msg}")
-            self.is_shutdown = True
+            # Wake the response waiters, as a shutdown request does.
+            mark_shutdown(self, getattr(self, "_response_channel", None))
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
@@ -14885,7 +14886,10 @@ class PyExecutor:
                 f'after gather, rank = {self.dist.rank}, responses = {responses}'
             )
 
-        if self.dist.rank == 0 or self.gather_all_responses:
+        # Every response waiter waits for a response or for shutdown, and
+        # shutdown wakes the waiters itself, so an empty batch is neither
+        # routed nor delivered: delivering it would only wake them.
+        if responses and (self.dist.rank == 0 or self.gather_all_responses):
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
             routed = self._response_channel.route(responses)
@@ -15242,8 +15246,15 @@ class PyExecutor:
             id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
-            mark_error_delivered=self._event_loop_error_delivered.set)
+            # The shutdown wake can reach a waiter before the loop records its
+            # error, or before a fatal error's responses are published.
+            read_error=lambda: self.execution_error,
+            mark_error_delivered=self._mark_loop_error_delivered)
+
+    def _mark_loop_error_delivered(self, error: BaseException) -> None:
+        # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
+        if error is self._event_loop_error:
+            self._event_loop_error_delivered.set()
 
     def _terminate_requests(
             self, requests_to_terminate: Iterable[LlmRequest]) -> None:
