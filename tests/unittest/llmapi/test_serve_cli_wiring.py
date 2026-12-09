@@ -23,6 +23,7 @@ import inspect
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import click
 import pytest
 
 from tensorrt_llm.commands.serve import (
@@ -255,6 +256,28 @@ def test_serve_routes_visual_gen_to_its_launcher(
     wiring.expect("visual_gen_args", None, same_object=True)
     wiring.expect("metadata_server_cfg", _METADATA_SERVER_CFG, same_object=True)
     wiring.expect("middleware", ("m.mw_b",))
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["enable_visual_gen", "diffusion_model"])
+def test_serve_refuses_prompt_embeds_with_visual_gen(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, explicit: bool
+) -> None:
+    http_recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+    visual_recorder = _record(
+        monkeypatch, "serve", "launch_visual_gen_server", launch_visual_gen_server
+    )
+    if not explicit:
+        monkeypatch.setattr(
+            _lookup_module("serve"), "get_is_diffusion_only_model", lambda model: True
+        )
+    args = ["serve", "org/model-x", "--enable_prompt_embeds"]
+    if explicit:
+        args.append("--enable_visual_gen")
+
+    with pytest.raises(click.UsageError, match="--enable_prompt_embeds"):
+        main(args=args, standalone_mode=False)
+
+    assert http_recorder.calls == [] and visual_recorder.calls == []
 
 
 def test_mm_embedding_serve_wiring(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace) -> None:
