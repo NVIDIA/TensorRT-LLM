@@ -147,9 +147,11 @@ public:
     //! Backward-compatible overload when both directions share the same path.
     [[nodiscard]] PageIndexLocation pageIndexLocation() const noexcept
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(mOffload.useKernel == mOnboard.useKernel,
-            "Asymmetric copy paths require BatchedPageCopier::pageIndexLocation(CopyDirection)");
-        return kernelEnabled() ? PageIndexLocation::kDevice : PageIndexLocation::kHost;
+        if (mOffload.useKernel != mOnboard.useKernel)
+        {
+            return PageIndexLocation::kBadLocation;
+        }
+        return mOffload.useKernel ? PageIndexLocation::kDevice : PageIndexLocation::kHost;
     }
 
     //! Test hook to exercise asymmetric D2H/H2D kernel vs copy-engine dispatch on any hardware.

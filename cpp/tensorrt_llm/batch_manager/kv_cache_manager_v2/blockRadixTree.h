@@ -445,10 +445,6 @@ public:
         return mBlockIndex.size();
     }
 
-    //! Internal hooks maintained by attachBlock() and NodeBase::detachNext().
-    void indexBlock(Block& block);
-    void unindexBlock(Block const& block) noexcept;
-
     // Propose removal of an empty root block. Deferred to avoid destroying
     // objects during destructor chains. Drained by addOrGetExisting() and clear() only.
     void proposeToEraseEmptyRoot(BlockKey const& key)
@@ -457,6 +453,12 @@ public:
     }
 
 private:
+    friend struct NodeBase;
+    friend void attachBlock(NodeBase* prev, SharedPtr<Block> const& block);
+
+    void indexBlock(Block& block);
+    void unindexBlock(Block const& block) noexcept;
+
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     std::vector<MatchResult> matchTokenPath(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest,
         bool enablePartialMatch, TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>>* optionalEndpointRanges) const;

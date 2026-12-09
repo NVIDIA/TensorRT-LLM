@@ -1363,7 +1363,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("replay_from", &kv::CompactEventSink::replayFrom, nb::arg("from_seq_no"),
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("stats", &kv::CompactEventSink::getStats, nb::call_guard<nb::gil_scoped_release>())
-        .def_prop_ro("config", &kv::CompactEventSink::config);
+        .def_prop_ro("config", [](kv::CompactEventSink const& self) { return self.config(); });
 
     nb::class_<kv::EventManager, kv::EventSink>(m, "KVCacheEventManager")
         .def(
@@ -2573,6 +2573,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro(
             "pool_group_index", [](kv::ResidentPageLeaseEntry const& self) { return self.poolGroupIndex.value(); })
         .def_prop_ro("slot_id", [](kv::ResidentPageLeaseEntry const& self) { return self.slotId.value(); })
+        .def_ro("num_tokens_in_block", &kv::ResidentPageLeaseEntry::numTokensInBlock)
+        .def_ro("block_tokens", &kv::ResidentPageLeaseEntry::blockTokens)
         .def_ro("is_cold", &kv::ResidentPageLeaseEntry::isCold)
         .def_ro("is_cold_shadow", &kv::ResidentPageLeaseEntry::isColdShadow);
 
@@ -2726,7 +2728,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("reuse_scope") = nb::none(), nb::arg("parent_key") = nb::none(), nb::arg("block_key") = nb::none(),
             nb::arg("tokens") = nb::none(), nb::arg("cache_group") = 0, nb::arg("num_tokens_in_block") = 0,
-            nb::arg("priority") = kv::kPriorityDefault);
+            nb::arg("priority") = kv::kPriorityDefault)
+        .def_ro("reuse_scope", &kv::ColdOverflowCommitSpec::reuseScope)
+        .def_prop_ro("parent_key", [](kv::ColdOverflowCommitSpec const& self) { return digestBytes(self.parentKey); })
+        .def_prop_ro("block_key", [](kv::ColdOverflowCommitSpec const& self) { return digestBytes(self.blockKey); })
+        .def_prop_ro("cache_group", [](kv::ColdOverflowCommitSpec const& self) { return self.cacheGroup.value(); })
+        .def_ro("num_tokens_in_block", &kv::ColdOverflowCommitSpec::numTokensInBlock)
+        .def_ro("priority", &kv::ColdOverflowCommitSpec::priority);
 
     nb::class_<kv::ColdOverflowCommitResult>(m, "ColdOverflowCommitResult")
         .def_ro("committed", &kv::ColdOverflowCommitResult::committed)

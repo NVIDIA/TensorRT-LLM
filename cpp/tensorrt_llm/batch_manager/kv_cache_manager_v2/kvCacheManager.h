@@ -913,6 +913,7 @@ private:
     CountsByLevel mIterCachedTokensByLevel;
     int64_t mIterConnectorCachedTokens{0};
     uint64_t mBootId = 0;
+    bool mLeftStorageToProcess = false;
     PageLeases mPageLeases{*this};
 };
 

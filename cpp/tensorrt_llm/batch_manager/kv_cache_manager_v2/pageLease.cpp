@@ -113,14 +113,18 @@ bool covers(std::vector<TokenRange> const& ranges, CacheGroupId cacheGroup, int 
 
 bool coversSsmCheckpoint(std::vector<TokenRange> const& ranges, CacheGroupId cacheGroup, int position)
 {
+    if (position == 0)
+    {
+        return true;
+    }
     for (auto const& range : ranges)
     {
-        if (range.cacheGroup == cacheGroup && range.begin == position && range.end == position)
+        if (range.cacheGroup == cacheGroup && range.end == position && (range.begin == position || range.begin == 0))
         {
             return true;
         }
     }
-    return position == 0 || covers(ranges, cacheGroup, 0, position);
+    return false;
 }
 
 std::vector<ContiguousSlotSpan> buildContiguousSpans(std::vector<ResidentPageLeaseEntry> const& entries)
@@ -211,13 +215,31 @@ bool PageLeases::admits(KvCache const& cache, bool exclusive) const noexcept
 
 Page* PageLeases::leasablePage(KvCache const& cache, PageRun const& run, std::size_t index, bool exclusive)
 {
-    int const pageIndex = run.pageIndices[index];
-    if (cache.mManager->lifeCycles().isSsm(run.cacheGroup))
+    if (cache.mBeamWidth != BeamIndex{1})
     {
-        // E7: Support both frozen immutable SSM checkpoints in committed tree blocks and live SSM state slots.
+        return nullptr;
+    }
+    if (exclusive && cache.mBatch != nullptr)
+    {
+        // A seated Batch member must never receive out-of-band external writes.
+        return nullptr;
+    }
+    int const pageIndex = run.pageIndices[index];
+    auto const& lifeCycles = cache.mManager->lifeCycles();
+    if (lifeCycles.isSsm(run.cacheGroup))
+    {
+        auto const* ssm = std::get_if<SsmLifeCycle>(&lifeCycles[run.cacheGroup]);
+        if (ssm != nullptr && ssm->regionIndex.has_value())
+        {
+            // Request-private RegionConfig workspaces are never leased.
+            return nullptr;
+        }
+        // E7: Exclusive leases target the live uncommitted SSM state slot (firstBlock == 0, len == 1);
+        // shared read leases target ONLY frozen immutable CommittedPage SSM checkpoints (never mutable
+        // live uncommitted slots that can be overwritten in place by subsequent decode steps).
         if (exclusive)
         {
-            if (index != 0 || run.pageIndices.size() != 1)
+            if (run.firstBlock != BlockOrdinal{0} || index != 0 || run.pageIndices.size() != 1)
             {
                 return nullptr;
             }
@@ -234,16 +256,26 @@ Page* PageLeases::leasablePage(KvCache const& cache, PageRun const& run, std::si
                 if (ssmCheckpoint != nullptr && ssmCheckpoint->cacheLevel == kHotLevel
                     && slotIdToPageIndexValue(ssmCheckpoint->slotId()) == pageIndex)
                 {
-                    return ssmCheckpoint;
+                    int const checkpointEnd = ordinal.value() * cache.mTokensPerBlock + ssmCheckpoint->numTokensInBlock;
+                    if (checkpointEnd <= cache.mHistoryLength)
+                    {
+                        return ssmCheckpoint;
+                    }
                 }
             }
         }
         if (run.firstBlock == BlockOrdinal{0} && run.pageIndices.size() == 1 && cache.mHistoryLength > 0)
         {
             Page* const livePage = mappedPage(cache.mSsmBlocks[kDefaultBeamIndex][run.cacheGroup], pageIndex);
-            if (livePage != nullptr && (livePage->isCommitted() || cache._publishesNoMore()))
+            if (livePage != nullptr && livePage->isCommitted())
             {
-                return livePage;
+                auto const* cp = static_cast<CommittedPage const*>(livePage);
+                if (cp->block != nullptr
+                    && cp->block->ordinal().value() * cache.mTokensPerBlock + cp->numTokensInBlock
+                        <= cache.mHistoryLength)
+                {
+                    return livePage;
+                }
             }
         }
         return nullptr;
@@ -259,12 +291,32 @@ Page* PageLeases::leasablePage(KvCache const& cache, PageRun const& run, std::si
     if (exclusive)
     {
         bool const behindWindow
-            = cache._getStaleRange(cache.mHistoryLength, cache.mManager->lifeCycles()[run.cacheGroup])
-                  .contains(ordinal);
+            = cache._getStaleRange(cache.mHistoryLength, lifeCycles[run.cacheGroup]).contains(ordinal);
         return !page->isCommitted() && !behindWindow ? page : nullptr;
     }
     bool const written = ordinal.value() * cache.mTokensPerBlock < cache.mHistoryLength;
-    return written && (page->isCommitted() || cache._publishesNoMore()) ? page : nullptr;
+    if (!written || !(page->isCommitted() || cache._publishesNoMore()))
+    {
+        return nullptr;
+    }
+    // E7: For sparse pools on a seated Batch member, refuse shared read leases (and written()
+    // reports) on blocks whose units have not yet been written back to host memory via
+    // Batch::flushSparseUnits() (rounding down to complete units when partial units are excluded).
+    if (cache.mBatch != nullptr && cache.mBatchRow.has_value()
+        && cache.mManager->sparseCacheMaxUnits(run.cacheGroup) > 0)
+    {
+        int const flushed = cache.mBatch->flushedHistory(*cache.mBatchRow);
+        int const unitTokens = cache.mManager->sparseCacheUnitTokens(run.cacheGroup);
+        int const effectiveFlushed = cache.mManager->sparseCacheIncludesPartialUnits(run.cacheGroup)
+            ? flushed
+            : (flushed / unitTokens) * unitTokens;
+        int const blockEnd = std::min((ordinal.value() + 1) * cache.mTokensPerBlock, cache.mHistoryLength);
+        if (blockEnd > effectiveFlushed)
+        {
+            return nullptr;
+        }
+    }
+    return page;
 }
 
 CacheInstanceId PageLeases::nameOf(KvCache& cache)
@@ -292,7 +344,9 @@ std::optional<PageLeaseId> PageLeases::lease(
     CacheInstanceId cacheName, std::vector<PageRun> const& runs, bool exclusive)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mManager.cudaContext());
     auto const apiLock = mManager.lockExclusive();
+    TLLM_CHECK_WITH_INFO(mManager.isMemoryReady(), "PageLeases::lease: cache manager is not active");
     for (auto const& run : runs)
     {
         checkRun(run);
@@ -305,33 +359,6 @@ std::optional<PageLeaseId> PageLeases::lease(
     if (!admits(*cache, exclusive))
     {
         return std::nullopt;
-    }
-    // E7: Respect Batch::waitPublished() barrier before inspecting/mutating any seated Batch member.
-    if (cache->mBatch != nullptr && cache->mBatch->_publishInFlight())
-    {
-        cache->mBatch->waitPublished();
-    }
-    // E7: For shared read leases on sparse pools of a seated Batch member, verify all dirty units in
-    // the GPU sparse arena up through the leased blocks have been flushed via Batch::flushSparseUnits().
-    if (!exclusive && cache->mBatch != nullptr && cache->mBatchRow.has_value())
-    {
-        int const flushed = cache->mBatch->flushedHistory(*cache->mBatchRow);
-        for (auto const& run : runs)
-        {
-            if (mManager.sparseCacheMaxUnits(run.cacheGroup) > 0)
-            {
-                for (std::size_t index = 0; index < run.pageIndices.size(); ++index)
-                {
-                    BlockOrdinal const ordinal = run.firstBlock + static_cast<int>(index);
-                    int const blockEnd
-                        = std::min((ordinal.value() + 1) * cache->mTokensPerBlock, cache->mHistoryLength);
-                    if (blockEnd > flushed)
-                    {
-                        return std::nullopt;
-                    }
-                }
-            }
-        }
     }
     std::vector<Page*> pages;
     for (auto const& run : runs)
@@ -350,11 +377,22 @@ std::optional<PageLeaseId> PageLeases::lease(
     {
         return std::nullopt;
     }
+    bool pausedPublishing = false;
     if (exclusive && cache->mCommitState == KvCache::CommitState::ALLOWED)
     {
         cache->_pausePublishing();
+        pausedPublishing = true;
     }
     Lease lease{.cache = cache, .exclusive = exclusive, .locks = {}, .coldPins = {}};
+    auto rollbackGuard = FuncGuard(
+        [&]()
+        {
+            releaseLocks(lease.locks);
+            if (pausedPublishing && !hasLease(*cache, /*exclusive=*/true))
+            {
+                cache->_resumePublishing();
+            }
+        });
     lease.locks.reserve(pages.size());
     for (Page* page : pages)
     {
@@ -362,6 +400,7 @@ std::optional<PageLeaseId> PageLeases::lease(
     }
     PageLeaseId const id = nextLeaseId();
     mLeases.emplace(id, std::move(lease));
+    rollbackGuard.cancel();
     return id;
 }
 
@@ -369,7 +408,9 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
     std::vector<CacheGroupId> const& groups, bool allowColdLevel, bool preferColdShadow)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mManager.cudaContext());
     auto const apiLock = mManager.lockExclusive();
+    TLLM_CHECK_WITH_INFO(mManager.isMemoryReady(), "PageLeases::tryLeaseByResident: cache manager is not active");
 
     ResidentLeaseResult result{};
     result.bootId = mManager.bootId();
@@ -402,77 +443,24 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
         return result;
     }
 
-    // E7: Enforce Batch::waitPublished() barrier and detect any sparse pages whose seated Batch
-    // member still holds unflushed dirty units in the GPU sparse arena.
-    bool anySparseTarget = false;
-    for (CacheGroupId const group : targetGroups)
-    {
-        if (mManager.sparseCacheMaxUnits(group) > 0)
-        {
-            anySparseTarget = true;
-            break;
-        }
-    }
-    std::unordered_set<Page const*> unflushedSparsePages;
-    for (Batch* batch : mManager.livingBatches())
-    {
-        if (batch == nullptr)
-        {
-            continue;
-        }
-        if (batch->_publishInFlight())
-        {
-            batch->waitPublished();
-        }
-        if (!anySparseTarget)
-        {
-            continue;
-        }
-        for (int r = 0; r < batch->maxBatchSize(); ++r)
-        {
-            BatchRow const row{r};
-            KvCache* const member = batch->kvCacheAt(row);
-            if (member == nullptr)
-            {
-                continue;
-            }
-            int const flushed = batch->flushedHistory(row);
-            if (flushed >= member->historyLength())
-            {
-                continue;
-            }
-            int const tpb = member->tokensPerBlock();
-            auto const& blocks = member->blocks();
-            for (BlockOrdinal ord{flushed / tpb}; ord < blocks.size(); ++ord)
-            {
-                int const blockEnd = std::min((ord.value() + 1) * tpb, member->historyLength());
-                if (blockEnd <= flushed)
-                {
-                    continue;
-                }
-                for (CacheGroupId const group : targetGroups)
-                {
-                    if (mManager.sparseCacheMaxUnits(group) == 0)
-                    {
-                        continue;
-                    }
-                    Page const* p = blockPageGetPage(blocks[ord].pages[kDefaultBeamIndex][group]).get();
-                    if (p != nullptr)
-                    {
-                        unflushedSparsePages.insert(p);
-                    }
-                }
-            }
-        }
-    }
-
     auto& storage = mManager.storage();
     auto const hostLevelOpt = storage.findHostCacheLevel();
 
     Lease lease{.cache = nullptr, .exclusive = false, .locks = {}, .coldPins = {}};
+    auto rollbackGuard = FuncGuard(
+        [&]()
+        {
+            releaseLocks(lease.locks);
+            for (auto& coldPin : lease.coldPins)
+            {
+                storage.unpinColdSlot(coldPin);
+            }
+            lease.coldPins.clear();
+        });
     for (size_t keyIdx = 0; keyIdx < blockKeys.size(); ++keyIdx)
     {
         Block* const block = mManager.radixTree().findBlock(blockKeys[keyIdx]);
+        int const blkTokens = (block != nullptr && !block->isOrphan()) ? static_cast<int>(block->tokens.size()) : 0;
         for (CacheGroupId const group : targetGroups)
         {
             if (block == nullptr || block->isOrphan())
@@ -481,12 +469,7 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
                 continue;
             }
             CommittedPage* const page = block->getPage(group);
-            if (page == nullptr || !page->hasValidSlot())
-            {
-                result.missed.emplace_back(keyIdx, group);
-                continue;
-            }
-            if (!unflushedSparsePages.empty() && unflushedSparsePages.count(page) != 0)
+            if (page == nullptr || !page->hasValidSlot() || page->numTokensInBlock != blkTokens)
             {
                 result.missed.emplace_back(keyIdx, group);
                 continue;
@@ -499,19 +482,27 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
                 {
                     if (auto shadowPin = storage.pinRetainedColdShadow(*page, *hostLevelOpt))
                     {
+                        auto const lvl = shadowPin->level;
+                        auto const pgIdx = shadowPin->pgIdx;
+                        auto const sId = shadowPin->slotId;
+                        lease.coldPins.push_back(std::move(shadowPin));
                         result.entries.push_back(ResidentPageLeaseEntry{
                             .blockKey = blockKeys[keyIdx],
                             .cacheGroup = group,
-                            .cacheLevel = shadowPin->level,
-                            .poolGroupIndex = shadowPin->pgIdx,
-                            .slotId = shadowPin->slotId,
+                            .cacheLevel = lvl,
+                            .poolGroupIndex = pgIdx,
+                            .slotId = sId,
+                            .numTokensInBlock = page->numTokensInBlock,
+                            .blockTokens = blkTokens,
                             .isCold = true,
                             .isColdShadow = true,
                         });
-                        lease.coldPins.push_back(std::move(shadowPin));
                         continue;
                     }
                 }
+                // Synchronize any in-flight prefill/H2D/sparse write-back before exposing the hot
+                // VRAM_SEG / host-backed sparse slot to an external RDMA/NIXL reader.
+                page->readyEvent.synchronize();
                 lease.locks.push_back(lockInPlace(*page));
                 result.entries.push_back(ResidentPageLeaseEntry{
                     .blockKey = blockKeys[keyIdx],
@@ -519,6 +510,8 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
                     .cacheLevel = kHotLevel,
                     .poolGroupIndex = storage.getPoolGroupIndex(kHotLevel, page->lifeCycle),
                     .slotId = page->slotId(),
+                    .numTokensInBlock = page->numTokensInBlock,
+                    .blockTokens = blkTokens,
                     .isCold = false,
                     .isColdShadow = false,
                 });
@@ -527,16 +520,21 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
             {
                 // E2: Pin directly in HOST_MEM without promoting back to GPU.
                 auto pin = storage.pinColdSlot(*page);
+                auto const lvl = pin->level;
+                auto const pgIdx = pin->pgIdx;
+                auto const sId = pin->slotId;
+                lease.coldPins.push_back(std::move(pin));
                 result.entries.push_back(ResidentPageLeaseEntry{
                     .blockKey = blockKeys[keyIdx],
                     .cacheGroup = group,
-                    .cacheLevel = pin->level,
-                    .poolGroupIndex = pin->pgIdx,
-                    .slotId = pin->slotId,
+                    .cacheLevel = lvl,
+                    .poolGroupIndex = pgIdx,
+                    .slotId = sId,
+                    .numTokensInBlock = page->numTokensInBlock,
+                    .blockTokens = blkTokens,
                     .isCold = true,
                     .isColdShadow = false,
                 });
-                lease.coldPins.push_back(std::move(pin));
             }
             else
             {
@@ -547,11 +545,12 @@ ResidentLeaseResult PageLeases::tryLeaseByResident(uint64_t expectedBootId, std:
 
     if (!result.entries.empty())
     {
+        result.contiguousSpans = buildContiguousSpans(result.entries);
         PageLeaseId const id = nextLeaseId();
         mLeases.emplace(id, std::move(lease));
         result.leaseId = id;
-        result.contiguousSpans = buildContiguousSpans(result.entries);
     }
+    rollbackGuard.cancel();
     return result;
 }
 
@@ -572,28 +571,33 @@ std::vector<bool> PageLeases::giveBack(std::vector<PageLeaseId> const& leases)
         }
         Lease lease = std::move(it->second);
         mLeases.erase(it);
-        if (lease.cache != nullptr && lease.cache->mBatch != nullptr && lease.cache->mBatch->_publishInFlight())
-        {
-            lease.cache->mBatch->waitPublished();
-        }
-        for (auto const& lock : lease.locks)
-        {
-            if (Page& page = *lock->page(); !page.isCommitted())
+        auto cleanupLease = FuncGuard(
+            [&]()
             {
-                auto& own = static_cast<UncommittedPage&>(page);
-                if (own.kvCache != nullptr && !mapsPage(*own.kvCache, own))
+                for (auto const& lock : lease.locks)
                 {
-                    own.kvCache = nullptr;
+                    if (Page& page = *lock->page(); !page.isCommitted())
+                    {
+                        auto& own = static_cast<UncommittedPage&>(page);
+                        if (own.kvCache != nullptr && !mapsPage(*own.kvCache, own))
+                        {
+                            own.kvCache = nullptr;
+                        }
+                    }
                 }
-            }
-        }
-        releaseLocks(lease.locks);
-        for (auto& coldPin : lease.coldPins)
-        {
-            mManager.storage().unpinColdSlot(coldPin);
-        }
-        lease.coldPins.clear();
-        if (lease.exclusive && lease.cache != nullptr)
+                releaseLocks(lease.locks);
+                for (auto& coldPin : lease.coldPins)
+                {
+                    if (coldPin)
+                    {
+                        mManager.storage().unpinColdSlot(coldPin);
+                        coldPin.reset();
+                    }
+                }
+                lease.coldPins.clear();
+            });
+        cleanupLease.run();
+        if (lease.cache != nullptr && lease.exclusive && !hasLease(*lease.cache, /*exclusive=*/true))
         {
             lease.cache->_resumePublishing();
         }
@@ -659,8 +663,10 @@ std::vector<TokenRange> PageLeases::written(CacheInstanceId cacheName, std::vect
                     if (readablePage->isCommitted())
                     {
                         auto const* cp = static_cast<CommittedPage const*>(readablePage);
-                        endpoint = (run.firstBlock.value() + static_cast<int>(index)) * tokensPerBlock
-                            + cp->numTokensInBlock;
+                        if (cp->block != nullptr)
+                        {
+                            endpoint = cp->block->ordinal().value() * tokensPerBlock + cp->numTokensInBlock;
+                        }
                     }
                     result.push_back(TokenRange{.cacheGroup = run.cacheGroup, .begin = endpoint, .end = endpoint});
                 }
@@ -701,14 +707,17 @@ bool PageLeases::bringsAllBelow(
     {
         if (lifeCycles.isSsm(cacheGroup))
         {
-            // E7: Verify live uncommitted SSM state page was leased and arrived for `position`.
             auto const* ssm = std::get_if<SsmLifeCycle>(&lifeCycle);
+            if (position == 0 || (ssm != nullptr && (ssm->regionIndex.has_value() || isPrivateLifeCycle(*ssm))))
+            {
+                continue;
+            }
             Page const* const page = blockPageGetPage(cache.mSsmBlocks[kDefaultBeamIndex][cacheGroup]).get();
             if (page != nullptr && page->isCommitted())
             {
                 continue;
             }
-            if (ssm != nullptr && ssm->reusePolicy == ReusePolicy::OPTIONAL && position == 0)
+            if (ssm != nullptr && ssm->reusePolicy == ReusePolicy::OPTIONAL && cache._recoversGroup(cacheGroup))
             {
                 continue;
             }
@@ -755,7 +764,7 @@ std::optional<bool> PageLeases::takeContent(
         return std::nullopt;
     }
     KvCache* const cache = it->second.cache;
-    if (cache == nullptr)
+    if (cache == nullptr || cache->mBeamWidth != BeamIndex{1})
     {
         return false;
     }

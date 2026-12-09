@@ -43,6 +43,9 @@ public:
         return false;
     }
 
+    //! Notify the sink of the owning KvCacheManager's process-unique boot ID (E6).
+    virtual void setBootId(uint64_t /*bootId*/) noexcept {}
+
     virtual void addStoredBlock(Block const& block) = 0;
     virtual void addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle) = 0;
     virtual void addRemovedBlock(Digest const& blockKey) = 0;

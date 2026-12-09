@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -106,6 +107,7 @@ struct CompactEventBatchHeader
     uint64_t transientSlots = 0;
 };
 
+static_assert(sizeof(CompactEventBatchHeader) == 72, "CompactEventBatchHeader must be exactly 72 bytes");
 static_assert(std::is_trivially_copyable_v<CompactEventBatchHeader>);
 
 //! One sequenced batch of 40-byte CompactKvEvents (empty `events` = watermark heartbeat).
@@ -180,6 +182,12 @@ public:
         return true;
     }
 
+    void setBootId(uint64_t bootId) noexcept override
+    {
+        uint64_t expected = 0;
+        mBootId.compare_exchange_strong(expected, bootId, std::memory_order_acq_rel);
+    }
+
     void addStoredBlock(Block const& block) override;
     void addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle) override;
     void addRemovedBlock(Digest const& blockKey) override;
@@ -214,17 +222,19 @@ public:
 private:
     void pushEvent(CompactKvEvent const& ev) noexcept;
     void appendReplayUnlocked(CompactEventBatch const& batch);
-    CompactEventWatermark sampleWatermark() const;
     void backgroundLoop();
 
     CompactEventSinkConfig mConfig;
+    std::atomic<uint64_t> mBootId{0};
     size_t mMask = 0;
     std::vector<CompactKvEvent> mRing;
+    alignas(64) std::atomic_flag mProducerLock = ATOMIC_FLAG_INIT;
     alignas(64) std::atomic<uint64_t> mWritePos{0};
     alignas(64) std::atomic<uint64_t> mReadPos{0};
     std::atomic<uint64_t> mEmittedEvents{0};
     std::atomic<uint64_t> mDroppedEvents{0};
 
+    std::mutex mDrainMutex;
     mutable std::mutex mConsumerMutex;
     uint64_t mNextSeqNo = 1;
     uint64_t mBatchesPublished = 0;
@@ -233,6 +243,9 @@ private:
     std::deque<CompactEventBatch> mReplayRing;
     WatermarkProvider mWatermarkProvider;
 
+    std::mutex mPublisherLifecycleMutex;
+    std::mutex mStopMutex;
+    std::condition_variable mStopCv;
     std::atomic<bool> mStopRequested{false};
     std::atomic<bool> mPublisherRunning{false};
     BatchCallback mBatchCallback;

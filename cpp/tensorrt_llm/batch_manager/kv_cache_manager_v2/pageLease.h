@@ -66,6 +66,8 @@ struct ResidentPageLeaseEntry
     CacheLevel cacheLevel{kHotLevel};
     PoolGroupIndex poolGroupIndex{0};
     SlotId slotId{0};
+    int numTokensInBlock = 0;
+    int blockTokens = 0;
     bool isCold = false;
     bool isColdShadow = false;
 };

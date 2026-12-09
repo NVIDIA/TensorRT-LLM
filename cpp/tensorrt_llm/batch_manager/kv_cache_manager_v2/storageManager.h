@@ -575,6 +575,7 @@ public:
 
     [[nodiscard]] std::optional<ColdOverflowLeaseDesc> allocateColdOverflowLease(
         PoolGroupIndex pgIdx, SlotCount count, ColdOverflowQuota const& quota = {});
+    [[nodiscard]] ColdOverflowLease const* peekColdOverflowLease(ColdOverflowLeaseId leaseId) const noexcept;
     [[nodiscard]] std::optional<ColdOverflowLease> takeColdOverflowLease(ColdOverflowLeaseId leaseId);
     bool abortColdOverflowLease(ColdOverflowLeaseId leaseId, bool quiesced = true);
 
@@ -925,7 +926,7 @@ private:
 
     // E2: Active ColdPagePin handles while attached to a cold page, plus detached PinnedColdSlot shadows.
     std::unordered_map<Page const*, SharedPtr<ColdSlotPin>> mColdPinsByPage;
-    std::map<std::pair<Page const*, CacheLevel>, SharedPtr<ColdSlotPin>> mShadowPinsByPage;
+    std::map<std::pair<Page const*, CacheLevel>, std::vector<SharedPtr<ColdSlotPin>>> mShadowPinsByPage;
     size_t mNumActiveColdPins = 0;
 
     // E5: Active and quarantined cold overflow write leases.

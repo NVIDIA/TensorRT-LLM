@@ -1704,7 +1704,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
 // ---------------------------------------------------------------------------
 
 void KvCache::_snapshotSsmToTreeBlock(
-    SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens, bool move, bool fromPending)
+    SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens, bool move, bool fromPending, bool emitEvent)
 {
     if (isPrivateLifeCycle(mManager->lifeCycles()[ssmLcId]))
     {
@@ -1729,7 +1729,7 @@ void KvCache::_snapshotSsmToTreeBlock(
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
         mManager->storage().scheduleForEviction(*committed);
-        if (treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
+        if (emitEvent && treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
         {
             treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
         }
@@ -1749,15 +1749,15 @@ void KvCache::_snapshotSsmToTreeBlock(
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
         mManager->storage().scheduleForEviction(*committed);
-        if (treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
+        if (emitEvent && treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
         {
             treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
         }
         return;
     }
 
-    if (_copyPageToTreeBlock(treeBlock, ssmLcId, srcPage, numTokensInBlock) != nullptr && treeBlock->eventSink
-        && treeBlock->eventSink->emitsSsmSnapshotEvents())
+    if (_copyPageToTreeBlock(treeBlock, ssmLcId, srcPage, numTokensInBlock) != nullptr && emitEvent
+        && treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
     {
         treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
     }
@@ -1865,6 +1865,19 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
         {
             continue;
         }
+        // Do not publish a partial sparse page into BlockRadixTree if its host memory has not yet
+        // been written back from the GPU sparse arena via Batch::flushSparseUnits().
+        if (mBatch != nullptr && mBatchRow.has_value() && mManager->sparseCacheMaxUnits(lcIdx) > 0)
+        {
+            int const flushed = mBatch->flushedHistory(*mBatchRow);
+            int const unitTokens = mManager->sparseCacheUnitTokens(lcIdx);
+            int const effectiveFlushed
+                = mManager->sparseCacheIncludesPartialUnits(lcIdx) ? flushed : (flushed / unitTokens) * unitTokens;
+            if (start + numTokens > effectiveFlushed)
+            {
+                continue;
+            }
+        }
         auto& bp = beamBlock[lcIdx];
         if (blockPageIsNull(bp) || treeBlock->pageCoverage(lcIdx) >= numTokens)
         {
@@ -1877,8 +1890,11 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     }
     if (commitSsm)
     {
+        // When `isNew` is true, addStoredBlock(*treeBlock) below announces all attached lifecycles
+        // including SSM; suppress per-lifecycle emission here to avoid duplicate kBlockStored events.
         for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
-            _snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending);
+            _snapshotSsmToTreeBlock(
+                treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending, /*emitEvent=*/!isNew);
     }
     if (treeBlock->eventSink)
     {
@@ -2386,6 +2402,8 @@ void KvCache::_decreaseCapacity(BlockOrdinal newNumBlocks)
 void KvCache::setBeamWidth(BeamIndex beamWidth)
 {
     KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mManager->pageLeases().lentFrom(*this),
+        "Cannot change beam width while pages of this KV cache are lent under a PageLease");
     if (beamWidth < BeamIndex{1})
         throw std::invalid_argument("beam_width must be positive");
     if (beamWidth == mBeamWidth)

@@ -18,6 +18,7 @@
 #include "kv_cache_manager_v2/compactEventSink.h"
 #include "kv_cache_manager_v2/page.h"
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <chrono>
@@ -75,6 +76,7 @@ std::vector<uint8_t> CompactEventBatch::serialize() const
 
 CompactEventSink::CompactEventSink(CompactEventSinkConfig config)
     : mConfig(config)
+    , mBootId(config.bootId)
 {
     TLLM_CHECK_WITH_INFO(mConfig.ringCapacity > 0, "CompactEventSink: ringCapacity must be positive");
     TLLM_CHECK_WITH_INFO(mConfig.maxBatchEvents > 0, "CompactEventSink: maxBatchEvents must be positive");
@@ -98,20 +100,44 @@ void CompactEventSink::setWatermarkProvider(WatermarkProvider provider)
 void CompactEventSink::startBackgroundPublisher(BatchCallback callback)
 {
     TLLM_CHECK_WITH_INFO(static_cast<bool>(callback), "CompactEventSink: batch callback must not be empty");
-    stopBackgroundPublisher();
+    std::lock_guard<std::mutex> lifecycleLock(mPublisherLifecycleMutex);
+    if (mPublisherThread.joinable())
+    {
+        {
+            std::lock_guard<std::mutex> stopLock(mStopMutex);
+            mStopRequested.store(true, std::memory_order_release);
+        }
+        mStopCv.notify_all();
+        mPublisherThread.join();
+    }
     mBatchCallback = std::move(callback);
     mStopRequested.store(false, std::memory_order_release);
     mPublisherRunning.store(true, std::memory_order_release);
-    mPublisherThread = std::thread([this]() { backgroundLoop(); });
+    try
+    {
+        mPublisherThread = std::thread([this]() { backgroundLoop(); });
+    }
+    catch (...)
+    {
+        mPublisherRunning.store(false, std::memory_order_release);
+        mBatchCallback = nullptr;
+        throw;
+    }
 }
 
 void CompactEventSink::stopBackgroundPublisher()
 {
+    std::lock_guard<std::mutex> lifecycleLock(mPublisherLifecycleMutex);
     if (mPublisherThread.joinable())
     {
-        mStopRequested.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mStopMutex);
+            mStopRequested.store(true, std::memory_order_release);
+        }
+        mStopCv.notify_all();
         mPublisherThread.join();
     }
+    mBatchCallback = nullptr;
     mPublisherRunning.store(false, std::memory_order_release);
 }
 
@@ -122,22 +148,35 @@ bool CompactEventSink::backgroundPublisherRunning() const noexcept
 
 void CompactEventSink::pushEvent(CompactKvEvent const& ev) noexcept
 {
+    while (mProducerLock.test_and_set(std::memory_order_acquire))
+    {
+    }
     uint64_t const w = mWritePos.load(std::memory_order_relaxed);
     uint64_t const r = mReadPos.load(std::memory_order_acquire);
     if (w - r >= mConfig.ringCapacity)
     {
         mDroppedEvents.fetch_add(1, std::memory_order_relaxed);
+        mProducerLock.clear(std::memory_order_release);
         return;
     }
     mRing[w & mMask] = ev;
     mWritePos.store(w + 1, std::memory_order_release);
     mEmittedEvents.fetch_add(1, std::memory_order_relaxed);
+    mProducerLock.clear(std::memory_order_release);
 }
 
 void CompactEventSink::addStoredBlock(Block const& block)
 {
+    if (block.isOrphan())
+    {
+        return;
+    }
     for (LifeCycleId lc{0}; lc < block.storage.size(); ++lc)
     {
+        if (lc.value() >= kAllGroupsSentinel)
+        {
+            break;
+        }
         CommittedPage const* const page = block.getPage(lc);
         if (page == nullptr)
         {
@@ -156,7 +195,8 @@ void CompactEventSink::addStoredBlock(Block const& block)
 
 void CompactEventSink::addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle)
 {
-    if (lifeCycle.value() < 0 || lifeCycle >= block.storage.size())
+    if (block.isOrphan() || lifeCycle.value() < 0 || lifeCycle.value() >= kAllGroupsSentinel
+        || lifeCycle >= block.storage.size())
     {
         return;
     }
@@ -189,6 +229,10 @@ void CompactEventSink::addRemovedBlock(Digest const& blockKey)
 
 void CompactEventSink::addRemovedLifeCycle(Digest const& blockKey, LifeCycleId lifeCycle)
 {
+    if (lifeCycle.value() < 0 || lifeCycle.value() >= kAllGroupsSentinel)
+    {
+        return;
+    }
     CompactKvEvent ev{};
     ev.setBlockKey(blockKey);
     ev.op = static_cast<uint8_t>(CompactEventOp::kBlockRemoved);
@@ -202,6 +246,10 @@ void CompactEventSink::addRemovedLifeCycle(Digest const& blockKey, LifeCycleId l
 void CompactEventSink::addCacheLevelUpdated(
     Digest const& blockKey, CacheLevel oldLevel, CacheLevel newLevel, LifeCycleId lifeCycle)
 {
+    if (lifeCycle.value() < 0 || lifeCycle.value() >= kAllGroupsSentinel)
+    {
+        return;
+    }
     CompactKvEvent ev{};
     ev.setBlockKey(blockKey);
     ev.op = static_cast<uint8_t>(CompactEventOp::kCacheLevelUpdated);
@@ -215,6 +263,10 @@ void CompactEventSink::addCacheLevelUpdated(
 void CompactEventSink::addPriorityUpdated(
     Digest const& blockKey, Priority oldPriority, Priority newPriority, LifeCycleId lifeCycle)
 {
+    if (lifeCycle.value() < 0 || lifeCycle.value() >= kAllGroupsSentinel)
+    {
+        return;
+    }
     CompactKvEvent ev{};
     ev.setBlockKey(blockKey);
     ev.op = static_cast<uint8_t>(CompactEventOp::kPriorityUpdated);
@@ -260,15 +312,6 @@ std::vector<uint8_t> CompactEventSink::drainRawBytes(size_t maxEvents)
     return raw;
 }
 
-CompactEventWatermark CompactEventSink::sampleWatermark() const
-{
-    if (mWatermarkProvider)
-    {
-        return mWatermarkProvider();
-    }
-    return CompactEventWatermark{};
-}
-
 void CompactEventSink::appendReplayUnlocked(CompactEventBatch const& batch)
 {
     if (mConfig.maxReplayBytes == 0)
@@ -278,6 +321,9 @@ void CompactEventSink::appendReplayUnlocked(CompactEventBatch const& batch)
     size_t const batchBytes = sizeof(CompactEventBatchHeader) + batch.events.size() * sizeof(CompactKvEvent);
     if (batchBytes > mConfig.maxReplayBytes)
     {
+        // Clear prior history so mReplayRing never retains a non-contiguous seqNo hole.
+        mReplayRing.clear();
+        mReplayBytes = 0;
         return;
     }
     while (!mReplayRing.empty() && mReplayBytes + batchBytes > mConfig.maxReplayBytes)
@@ -293,26 +339,52 @@ void CompactEventSink::appendReplayUnlocked(CompactEventBatch const& batch)
 
 std::optional<CompactEventBatch> CompactEventSink::drainBatch(bool emitEmptyHeartbeat)
 {
-    std::lock_guard<std::mutex> lock(mConsumerMutex);
-    uint64_t const r = mReadPos.load(std::memory_order_relaxed);
-    uint64_t const w = mWritePos.load(std::memory_order_acquire);
-    size_t const avail = static_cast<size_t>(w - r);
-    size_t const take = std::min<size_t>(avail, static_cast<size_t>(mConfig.maxBatchEvents));
-    if (take == 0 && !emitEmptyHeartbeat)
-    {
-        return std::nullopt;
-    }
+    // Serialize drainBatch callers across ring read -> watermark sample -> seqNo/replay commit
+    // so concurrent drainers can never invert causal seqNo ordering, while keeping mConsumerMutex
+    // unlocked during provider() so callbacks can safely query getStats() / replayFrom().
+    std::lock_guard<std::mutex> drainLock(mDrainMutex);
+    WatermarkProvider provider;
     CompactEventBatch batch{};
-    batch.events.resize(take);
-    for (size_t i = 0; i < take; ++i)
+    size_t take = 0;
     {
-        batch.events[i] = mRing[(r + i) & mMask];
+        std::lock_guard<std::mutex> lock(mConsumerMutex);
+        uint64_t const r = mReadPos.load(std::memory_order_relaxed);
+        uint64_t const w = mWritePos.load(std::memory_order_acquire);
+        size_t const avail = static_cast<size_t>(w - r);
+        take = std::min<size_t>(avail, static_cast<size_t>(mConfig.maxBatchEvents));
+        if (take == 0 && !emitEmptyHeartbeat)
+        {
+            return std::nullopt;
+        }
+        batch.events.resize(take);
+        for (size_t i = 0; i < take; ++i)
+        {
+            batch.events[i] = mRing[(r + i) & mMask];
+        }
+        mReadPos.store(r + take, std::memory_order_release);
+        provider = mWatermarkProvider;
     }
-    mReadPos.store(r + take, std::memory_order_release);
 
-    CompactEventWatermark const wm = sampleWatermark();
+    CompactEventWatermark wm{};
+    if (provider)
+    {
+        try
+        {
+            wm = provider();
+        }
+        catch (std::exception const& e)
+        {
+            TLLM_LOG_ERROR("CompactEventSink watermark provider threw: %s", e.what());
+        }
+        catch (...)
+        {
+            TLLM_LOG_ERROR("CompactEventSink watermark provider threw an unknown exception");
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mConsumerMutex);
     batch.header.workerId = mConfig.workerId;
-    batch.header.bootId = mConfig.bootId;
+    batch.header.bootId = mBootId.load(std::memory_order_acquire);
     batch.header.seqNo = mNextSeqNo++;
     batch.header.dpRank = mConfig.dpRank;
     batch.header.role = mConfig.role;
@@ -371,34 +443,83 @@ void CompactEventSink::backgroundLoop()
     auto const flushPeriod = std::chrono::microseconds(std::max<uint32_t>(1, mConfig.flushIntervalUs));
     auto const heartbeatPeriod = std::chrono::milliseconds(std::max<uint32_t>(1, mConfig.heartbeatIntervalMs));
     auto lastHeartbeat = std::chrono::steady_clock::now();
-
-    while (!mStopRequested.load(std::memory_order_acquire))
+    auto const safeInvoke = [this](CompactEventBatch const& batch)
     {
-        bool drainedAny = false;
-        while (auto batch = drainBatch(/*emitEmptyHeartbeat=*/false))
+        try
         {
-            drainedAny = true;
-            mBatchCallback(*batch);
+            mBatchCallback(batch);
         }
-        auto const now = std::chrono::steady_clock::now();
-        if (mConfig.heartbeatIntervalMs > 0 && now - lastHeartbeat >= heartbeatPeriod)
+        catch (std::exception const& e)
         {
-            lastHeartbeat = now;
-            if (auto hb = drainBatch(/*emitEmptyHeartbeat=*/true))
+            TLLM_LOG_ERROR("CompactEventSink batch callback threw: %s", e.what());
+        }
+        catch (...)
+        {
+            TLLM_LOG_ERROR("CompactEventSink batch callback threw an unknown exception");
+        }
+    };
+
+    try
+    {
+        while (!mStopRequested.load(std::memory_order_acquire))
+        {
+            bool drainedAny = false;
+            while (!mStopRequested.load(std::memory_order_acquire))
             {
-                mBatchCallback(*hb);
+                auto batch = drainBatch(/*emitEmptyHeartbeat=*/false);
+                if (!batch.has_value())
+                {
+                    break;
+                }
+                drainedAny = true;
+                safeInvoke(*batch);
+                auto const now = std::chrono::steady_clock::now();
+                if (mConfig.heartbeatIntervalMs > 0 && now - lastHeartbeat >= heartbeatPeriod)
+                {
+                    lastHeartbeat = now;
+                }
+            }
+            auto const now = std::chrono::steady_clock::now();
+            if (mConfig.heartbeatIntervalMs > 0 && now - lastHeartbeat >= heartbeatPeriod)
+            {
+                lastHeartbeat = now;
+                if (auto hb = drainBatch(/*emitEmptyHeartbeat=*/true))
+                {
+                    safeInvoke(*hb);
+                }
+            }
+            if (!drainedAny)
+            {
+                auto waitDur = std::chrono::duration_cast<std::chrono::nanoseconds>(flushPeriod);
+                if (mConfig.heartbeatIntervalMs > 0)
+                {
+                    auto const elapsed = std::chrono::steady_clock::now() - lastHeartbeat;
+                    auto const rem = std::chrono::duration_cast<std::chrono::nanoseconds>(heartbeatPeriod - elapsed);
+                    if (rem.count() > 0 && rem < waitDur)
+                    {
+                        waitDur = rem;
+                    }
+                }
+                std::unique_lock<std::mutex> stopLock(mStopMutex);
+                mStopCv.wait_for(
+                    stopLock, waitDur, [this]() { return mStopRequested.load(std::memory_order_acquire); });
             }
         }
-        if (!drainedAny)
+        // Final drain on shutdown so no trailing events are lost.
+        while (auto batch = drainBatch(/*emitEmptyHeartbeat=*/false))
         {
-            std::this_thread::sleep_for(flushPeriod);
+            safeInvoke(*batch);
         }
     }
-    // Final drain on shutdown so no trailing events are lost.
-    while (auto batch = drainBatch(/*emitEmptyHeartbeat=*/false))
+    catch (std::exception const& e)
     {
-        mBatchCallback(*batch);
+        TLLM_LOG_ERROR("CompactEventSink backgroundLoop terminated with exception: %s", e.what());
     }
+    catch (...)
+    {
+        TLLM_LOG_ERROR("CompactEventSink backgroundLoop terminated with unknown exception");
+    }
+    mPublisherRunning.store(false, std::memory_order_release);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

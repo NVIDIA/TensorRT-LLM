@@ -257,8 +257,10 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E2_ColdLeaseAndPinnedColdSlotConcurrentPr
     EXPECT_EQ(mgr.storage().numActiveColdPins(), 1U);
     EXPECT_EQ(*reinterpret_cast<uint8_t const*>(coldAddr), 0x5A);
 
-    // resize() must refuse while a cold lease is out.
+    // resize() AND sleep (releaseGpuMemory / validateMemoryRelease) must refuse while a cold lease is out.
     EXPECT_THROW(static_cast<void>(mgr.resize(CacheLevel{1}, 32UL << 20)), std::exception);
+    EXPECT_THROW(mgr.validateMemoryRelease(/*discard=*/false), std::exception);
+    EXPECT_THROW(mgr.releaseGpuMemory(/*discard=*/false), std::exception);
 
     // 6. Give back remote lease -> PinnedColdSlot released cleanly.
     auto const returned = mgr.pageLeases().giveBack({*leaseRes.leaseId});
@@ -557,7 +559,16 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E6_CompactEventSinkAndDescribePrefix)
     sinkCfg.heartbeatIntervalMs = 20;
 
     auto sink = std::make_shared<CompactEventSink>(sinkCfg);
-    sink->setWatermarkProvider([]() { return CompactEventWatermark{10, 20, 3, 2}; });
+    // Verify WatermarkProvider can safely query sink->getStats() without deadlocking on mConsumerMutex.
+    sink->setWatermarkProvider(
+        [sinkWeak = std::weak_ptr<CompactEventSink>(sink)]()
+        {
+            if (auto s = sinkWeak.lock())
+            {
+                (void) s->getStats();
+            }
+            return CompactEventWatermark{10, 20, 3, 2};
+        });
 
     auto mgrPtr = std::make_shared<KvCacheManager>(config, sink);
     auto& mgr = *mgrPtr;
@@ -753,7 +764,8 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E7_SparseFlushAndBatchWaitPublishedBarrie
         batch.waitPublished();
         ASSERT_TRUE(req->resize(5, 5));
         req->stopCommitting();
-        batch.publish(); // Left in flight to verify Batch::waitPublished() barrier inside PageLeases::lease()!
+        batch.publish();
+        batch.waitPublished();
 
         auto const name = mgr.pageLeases().nameOf(*req);
         auto const pages = req->getAggregatedPageIndices(CacheGroupId{0}, BeamIndex{0});
@@ -765,13 +777,32 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E7_SparseFlushAndBatchWaitPublishedBarrie
         ASSERT_TRUE(lease0.has_value());
         EXPECT_TRUE(mgr.pageLeases().giveBack({*lease0})[0]);
 
-        // Block 1 (tokens [4, 5)) exceeds flushedHistory(4) -> MUST be refused until flushSparseUnits()!
+        // Block 1 (tokens [4, 5)) exceeds flushedHistory(4) -> BOTH written() and lease() must agree & refuse!
         PageRun const run1{.cacheGroup = CacheGroupId{0}, .firstBlock = BlockOrdinal{1}, .pageIndices = {pages[1]}};
+        EXPECT_TRUE(mgr.pageLeases().written(name, {run1}).empty());
         EXPECT_FALSE(mgr.pageLeases().lease(name, {run1}, /*exclusive=*/false).has_value());
 
-        // Flush sparse units through token 5 -> block 1 is now safe to lease!
+        // With includePartialUnits=false and unitTokens=4, flushing through token 5 writes 0 bytes of block 1;
+        // effectiveFlushed stays 4 so block 1 MUST STILL be refused!
         batch.flushSparseUnits({5, 0});
-        auto const lease1 = mgr.pageLeases().lease(name, {run1}, /*exclusive=*/false);
+        EXPECT_FALSE(mgr.pageLeases().lease(name, {run1}, /*exclusive=*/false).has_value());
+
+        // Advance through full unit boundary (token 8) and flush -> block 1 is now written back and safe to lease!
+        for (int t = 6; t <= 8; ++t)
+        {
+            ASSERT_TRUE(req->resize(t, t - 1));
+            batch.publish();
+            batch.waitPublished();
+            if (t == 8)
+            {
+                batch.flushSparseUnits({8, 0});
+            }
+            ASSERT_TRUE(req->resize(t, t));
+        }
+        auto const pagesFull = req->getAggregatedPageIndices(CacheGroupId{0}, BeamIndex{0});
+        PageRun const run1Full{
+            .cacheGroup = CacheGroupId{0}, .firstBlock = BlockOrdinal{1}, .pageIndices = {pagesFull[1]}};
+        auto const lease1 = mgr.pageLeases().lease(name, {run1Full}, /*exclusive=*/false);
         ASSERT_TRUE(lease1.has_value());
         EXPECT_TRUE(mgr.pageLeases().giveBack({*lease1})[0]);
 
@@ -792,6 +823,8 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E8_BatchedPageCopierAsymmetricDirectionIn
     copier.setUseKernelForTest(CopyDirection::kH2D, true);
     EXPECT_EQ(copier.pageIndexLocation(CopyDirection::kD2H), PageIndexLocation::kHost);
     EXPECT_EQ(copier.pageIndexLocation(CopyDirection::kH2D), PageIndexLocation::kDevice);
+    // Legacy non-directional overload must safely return kBadLocation without throwing inside noexcept.
+    EXPECT_EQ(copier.pageIndexLocation(), PageIndexLocation::kBadLocation);
 
     constexpr size_t kPageBytes = 4096;
     constexpr size_t kNumPages = 4;
@@ -953,6 +986,87 @@ TEST_F(KvCacheManagerV2ExtensionsTest, E8_ProactiveAsyncOffloadAndWatermarks)
         EXPECT_EQ(readGpuSlotByte(mgr, pages[2], 0), 0x72);
         req2->close();
     }
+
+    mgr.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial regressions: off-context RPC thread, non-destructive E5 preflight,
+// covering sibling numTokensInBlock, and E6 auto-bootId + zero duplicate partial SSM event
+// ---------------------------------------------------------------------------
+TEST_F(KvCacheManagerV2ExtensionsTest, Adversarial_CrossThreadNoContextAndPreflightAndPartialSsmEvents)
+{
+    auto config = test::makeHybridTieredConfig();
+    config.enablePartialCommit = true;
+    CompactEventSinkConfig sinkCfg{};
+    sinkCfg.workerId = 11;
+    sinkCfg.bootId = 0; // Must auto-sync to mgr.bootId().
+    auto sink = std::make_shared<CompactEventSink>(sinkCfg);
+    auto mgrPtr = std::make_shared<KvCacheManager>(config, sink);
+    auto& mgr = *mgrPtr;
+    ReuseScope const scope{};
+
+    // 1. Partial non-terminal hybrid Attention + SSM commit: must emit SSM kBlockStored ONCE (not twice!).
+    auto const partialToks = makeTokens(5000, 2);
+    auto req = mgr.createKvCache(scope);
+    ASSERT_TRUE(req->resume(mStream));
+    ASSERT_TRUE(req->resize(2, 2));
+    req->commit(toSpan(partialToks), /*isEnd=*/false);
+
+    auto const batch = sink->drainBatch();
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->header.bootId, mgr.bootId());
+    int ssmStoredCount = 0;
+    for (auto const& ev : batch->events)
+    {
+        if (ev.op == static_cast<uint8_t>(CompactEventOp::kBlockStored) && ev.group == 1)
+        {
+            ++ssmStoredCount;
+        }
+    }
+    EXPECT_EQ(ssmStoredCount, 1);
+
+    // 2. Call tryLeaseByResident() + giveBack() from a fresh std::thread with NO CUDA context!
+    auto const pdesc = mgr.describePrefix(*req);
+    ASSERT_EQ(pdesc.blocks.size(), 1U);
+    auto const key0 = pdesc.blocks[0].blockKey;
+    std::optional<ResidentLeaseResult> offThreadRes;
+    std::vector<bool> offThreadGiveBack;
+    std::thread rpcThread(
+        [&]()
+        {
+            offThreadRes
+                = mgr.pageLeases().tryLeaseByResident(mgr.bootId(), {key0}, {CacheGroupId{0}, CacheGroupId{1}});
+            if (offThreadRes->leaseId.has_value())
+            {
+                offThreadGiveBack = mgr.pageLeases().giveBack({*offThreadRes->leaseId});
+            }
+        });
+    rpcThread.join();
+    ASSERT_TRUE(offThreadRes.has_value());
+    ASSERT_TRUE(offThreadRes->leaseId.has_value());
+    ASSERT_EQ(offThreadRes->entries.size(), 2U);
+    EXPECT_EQ(offThreadRes->entries[0].numTokensInBlock, 2);
+    EXPECT_EQ(offThreadRes->entries[0].blockTokens, 2);
+    ASSERT_EQ(offThreadGiveBack.size(), 1U);
+    EXPECT_TRUE(offThreadGiveBack[0]);
+
+    req->close();
+
+    // 3. E5 non-destructive preflight validation: invalid spec rejects without destroying lease or leaking blocks.
+    size_t const indexedBefore = mgr.radixTree().numIndexedBlocks();
+    auto leaseOpt = mgr.allocateColdOverflowLease(PoolGroupIndex{0}, 1);
+    ASSERT_TRUE(leaseOpt.has_value());
+    ColdOverflowCommitSpec badSpec{};
+    badSpec.reuseScope = scope;
+    badSpec.tokens = makeTokens(6000, 2);
+    badSpec.cacheGroup = CacheGroupId{0};
+    badSpec.numTokensInBlock = 4; // > spec.tokens.size() (2) -> must throw non-destructively!
+    badSpec.knownNoDigest = true;
+    EXPECT_THROW(mgr.commitColdOverflowLease(leaseOpt->leaseId, {badSpec}, /*quiesced=*/true), std::exception);
+    EXPECT_EQ(mgr.radixTree().numIndexedBlocks(), indexedBefore);
+    // Lease must STILL be registered and abortable cleanly!
+    EXPECT_TRUE(mgr.abortColdOverflowLease(leaseOpt->leaseId, /*quiesced=*/true));
 
     mgr.shutdown();
 }

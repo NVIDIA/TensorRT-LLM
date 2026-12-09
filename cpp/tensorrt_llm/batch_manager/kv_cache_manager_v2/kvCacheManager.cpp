@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -121,14 +122,33 @@ std::vector<int> PageIndexConverter::operator()(int baseIndex) const
 // KvCacheManager
 // ---------------------------------------------------------------------------
 
+static uint64_t splitMix64(uint64_t x) noexcept
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31U);
+}
+
 static uint64_t nextBootId() noexcept
 {
     static std::atomic<uint64_t> sCounter{0};
     uint64_t const seq = ++sCounter;
-    uint64_t const now = static_cast<uint64_t>(
+    uint64_t seed = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    seed ^= static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    uint64_t const id = (now << 16U) ^ seq;
+    try
+    {
+        std::random_device rd;
+        seed ^= (static_cast<uint64_t>(rd()) << 32U) ^ static_cast<uint64_t>(rd());
+    }
+    catch (...)
+    {
+    }
+    uint64_t const id = splitMix64(seed ^ splitMix64(seq));
     return id != 0 ? id : seq;
 }
 
@@ -150,6 +170,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     , mBootId(nextBootId())
 {
     mConfig.validate();
+    if (mEventSink)
+    {
+        mEventSink->setBootId(mBootId);
+    }
 
     mRadixTree = std::make_shared<BlockRadixTree>(mLifeCycles, mConfig.tokensPerBlock, mEventSink);
 
@@ -180,6 +204,11 @@ KvCacheManager::~KvCacheManager()
 {
     if (mShutDown)
     {
+        if (mPageLeases.anyOut()
+            || (mStorage && (mStorage->hasActiveColdOverflowLeases() || mStorage->numActiveColdPins() > 0)))
+        {
+            _leaveStorageToProcess();
+        }
         mPageLeases.leakAll();
         if (mStorage)
         {
@@ -503,6 +532,9 @@ void KvCacheManager::_checkNoPageLeases(char const* api) const
         "%s with %zu page lease(s) still out: it would relocate pages a borrower is reading or writing; "
         "give every lease back first",
         api, mPageLeases.numOut());
+    TLLM_CHECK_WITH_INFO(!mStorage || mStorage->numActiveColdPins() == 0,
+        "%s with %zu cold page pin(s) still active; release them first", api,
+        mStorage ? mStorage->numActiveColdPins() : 0);
     TLLM_CHECK_WITH_INFO(!mStorage || !mStorage->hasActiveColdOverflowLeases(),
         "%s with %zu cold overflow lease(s) still active or quarantined; commit or abort them first", api,
         mStorage ? mStorage->numActiveColdOverflowLeases() : 0);
@@ -510,10 +542,16 @@ void KvCacheManager::_checkNoPageLeases(char const* api) const
 
 void KvCacheManager::_leaveStorageToProcess() noexcept
 {
+    if (mLeftStorageToProcess)
+    {
+        return;
+    }
+    mLeftStorageToProcess = true;
     TLLM_LOG_ERROR(
-        "KVCacheManagerV2 is shut down with %zu page lease(s) and %zu cold overflow lease(s) still out. "
-        "A borrower may still access those pages, so storage is left to the process until exit.",
-        mPageLeases.numOut(), mStorage ? mStorage->numActiveColdOverflowLeases() : 0);
+        "KVCacheManagerV2 is shut down with %zu page lease(s), %zu cold pin(s), and %zu cold overflow lease(s) "
+        "still out. A borrower may still access those pages, so storage is left to the process until exit.",
+        mPageLeases.numOut(), mStorage ? mStorage->numActiveColdPins() : 0,
+        mStorage ? mStorage->numActiveColdOverflowLeases() : 0);
     auto* const tree = new (std::nothrow) std::shared_ptr<BlockRadixTree>(mRadixTree);
     auto* const storage = new (std::nothrow) std::shared_ptr<StorageManager>(mStorage);
     if (tree == nullptr || storage == nullptr)
@@ -538,15 +576,21 @@ void KvCacheManager::shutdown()
     // The latch is read under the lock because it is normally set by a thread holding it: a read
     // taken before blocking would only say the cache was intact before this call started waiting.
     auto const apiLock = lockExclusive();
+    bool const hasExternalLeases = mPageLeases.anyOut()
+        || (mStorage && (mStorage->hasActiveColdOverflowLeases() || mStorage->numActiveColdPins() > 0));
     if (Poison::poisoned() || mShutDown)
     {
+        if (hasExternalLeases)
+        {
+            _leaveStorageToProcess();
+        }
         // Recorded on the poisoned path too: nothing will be released later either way, and the
         // destructor should not then report a missing shutdown() to a caller who made it.
         mShutDown = true;
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
-    if (mPageLeases.anyOut() || (mStorage && mStorage->hasActiveColdOverflowLeases()))
+    if (hasExternalLeases)
     {
         _leaveStorageToProcess();
         mShutDown = true;
@@ -624,6 +668,7 @@ void KvCacheManager::validateMemoryRelease(bool discard, std::vector<std::shared
 void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring) const
 {
     TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "KV cache sleep with multiple locality domains is not supported");
+    _checkNoPageLeases("releaseGpuMemory()");
     std::set<Page const*> requiredPages;
 
     struct References
@@ -1359,6 +1404,8 @@ size_t KvCacheManager::updateBlockPriorities(std::vector<BlockKey> const& keys, 
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(
+        !mShutDown && mMemoryState == MemoryState::kActive, "updateBlockPriorities: cache manager is not active");
+    TLLM_CHECK_WITH_INFO(
         kPriorityMin <= newPriority && newPriority <= kPriorityMax, "Retention priority must be between 0 and 100");
     std::vector<CacheGroupId> targetGroups = groups;
     if (targetGroups.empty())
@@ -1389,7 +1436,7 @@ size_t KvCacheManager::updateBlockPriorities(std::vector<BlockKey> const& keys, 
         for (CacheGroupId const group : targetGroups)
         {
             CommittedPage* const page = block->getPage(group);
-            if (page == nullptr)
+            if (page == nullptr || mStorage->remoteLevelFailed(page->cacheLevel))
             {
                 continue;
             }
@@ -1397,9 +1444,12 @@ size_t KvCacheManager::updateBlockPriorities(std::vector<BlockKey> const& keys, 
             {
                 continue;
             }
-            if (page->priority() != newPriority)
+            // Use claimRetention(..., std::nullopt) to cancel any armed request retention expiry
+            // timer so refreshRetention() cannot later resurrect a P=0 page back to kPriorityDefault.
+            bool const changed = (page->priority() != newPriority);
+            page->claimRetention(changed ? std::optional<Priority>{newPriority} : std::nullopt, std::nullopt);
+            if (changed)
             {
-                mStorage->updatePriority(*page, newPriority);
                 ++updated;
             }
         }
@@ -1411,9 +1461,10 @@ std::optional<ColdOverflowLeaseDesc> KvCacheManager::allocateColdOverflowLease(
     PoolGroupIndex pgIdx, SlotCount count, ColdOverflowQuota const& quota)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mCudaContext);
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(
-        mMemoryState == MemoryState::kActive, "Cache memory is not ready for cold overflow allocation");
+        !mShutDown && mMemoryState == MemoryState::kActive, "Cache memory is not ready for cold overflow allocation");
     return mStorage->allocateColdOverflowLease(pgIdx, count, quota);
 }
 
@@ -1421,12 +1472,49 @@ ColdOverflowCommitResult KvCacheManager::commitColdOverflowLease(
     ColdOverflowLeaseId leaseId, std::vector<ColdOverflowCommitSpec> const& specs, bool quiesced)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mCudaContext);
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(
+        !mShutDown && mMemoryState == MemoryState::kActive, "Cache memory is not ready for cold overflow commit");
+    TLLM_CHECK_WITH_INFO(
         quiesced, "commitColdOverflowLease requires quiesced=true (all remote writers must have completed)");
-    auto leaseOpt = mStorage->takeColdOverflowLease(leaseId);
-    TLLM_CHECK_WITH_INFO(leaseOpt.has_value(), "commitColdOverflowLease: unknown or quarantined lease %llu",
+    // Preflight-validate all specs non-destructively while the lease is still registered.
+    auto const* peeked = mStorage->peekColdOverflowLease(leaseId);
+    TLLM_CHECK_WITH_INFO(peeked != nullptr, "commitColdOverflowLease: unknown or quarantined lease %llu",
         static_cast<unsigned long long>(leaseId));
+    TLLM_CHECK_WITH_INFO(specs.size() == peeked->slots.size(),
+        "commitColdOverflowLease: spec count (%zu) must match leased slot count (%zu)", specs.size(),
+        peeked->slots.size());
+    for (auto const& spec : specs)
+    {
+        TLLM_CHECK_WITH_INFO(spec.cacheGroup >= CacheGroupId{0} && spec.cacheGroup < numLifeCycles(),
+            "commitColdOverflowLease: cache group %d out of range", spec.cacheGroup.value());
+        TLLM_CHECK_WITH_INFO(!isPrivateLifeCycle(mLifeCycles[spec.cacheGroup]),
+            "commitColdOverflowLease: cache group %d is PRIVATE and cannot be published to the radix tree",
+            spec.cacheGroup.value());
+        TLLM_CHECK_WITH_INFO(mStorage->getPoolGroupIndex(peeked->cacheLevel, spec.cacheGroup) == peeked->pgIdx,
+            "commitColdOverflowLease: cache group %d does not belong to cold pool group %d", spec.cacheGroup.value(),
+            peeked->pgIdx.value());
+        TLLM_CHECK_WITH_INFO(kPriorityMin <= spec.priority && spec.priority <= kPriorityMax,
+            "commitColdOverflowLease: priority must be between 0 and 100");
+        TLLM_CHECK_WITH_INFO(spec.tokens.size() <= static_cast<size_t>(mConfig.tokensPerBlock),
+            "commitColdOverflowLease: spec token count (%zu) exceeds tokensPerBlock (%d)", spec.tokens.size(),
+            mConfig.tokensPerBlock);
+        TLLM_CHECK_WITH_INFO(spec.numTokensInBlock >= 0 && spec.numTokensInBlock <= mConfig.tokensPerBlock,
+            "commitColdOverflowLease: numTokensInBlock (%d) out of range [0, %d]", spec.numTokensInBlock,
+            mConfig.tokensPerBlock);
+        if (!spec.tokens.empty())
+        {
+            TLLM_CHECK_WITH_INFO(!(mConfig.textOnly && !spec.knownNoDigest),
+                "commitColdOverflowLease: multimodal digest tokens rejected in text_only mode");
+            TLLM_CHECK_WITH_INFO(spec.numTokensInBlock <= static_cast<int>(spec.tokens.size()),
+                "commitColdOverflowLease: numTokensInBlock (%d) exceeds spec token count (%zu)", spec.numTokensInBlock,
+                spec.tokens.size());
+        }
+    }
+
+    auto leaseOpt = mStorage->takeColdOverflowLease(leaseId);
+    TLLM_CHECK_DEBUG(leaseOpt.has_value());
     auto& lease = *leaseOpt;
     auto releaseLeftovers = FuncGuard(
         [&]()
@@ -1440,52 +1528,54 @@ ColdOverflowCommitResult KvCacheManager::commitColdOverflowLease(
                 }
             }
         });
-    TLLM_CHECK_WITH_INFO(specs.size() == lease.slots.size(),
-        "commitColdOverflowLease: spec count (%zu) must match leased slot count (%zu)", specs.size(),
-        lease.slots.size());
 
     ColdOverflowCommitResult result{};
     auto& pg = mStorage->mLevels.at(lease.cacheLevel).storage->poolGroup(lease.pgIdx);
     for (size_t i = 0; i < specs.size(); ++i)
     {
         auto const& spec = specs[i];
-        TLLM_CHECK_WITH_INFO(spec.cacheGroup >= CacheGroupId{0} && spec.cacheGroup < numLifeCycles(),
-            "commitColdOverflowLease: cache group %d out of range", spec.cacheGroup.value());
-        TLLM_CHECK_WITH_INFO(mStorage->getPoolGroupIndex(lease.cacheLevel, spec.cacheGroup) == lease.pgIdx,
-            "commitColdOverflowLease: cache group %d does not belong to cold pool group %d", spec.cacheGroup.value(),
-            lease.pgIdx.value());
-        TLLM_CHECK_WITH_INFO(kPriorityMin <= spec.priority && spec.priority <= kPriorityMax,
-            "commitColdOverflowLease: priority must be between 0 and 100");
-
+        bool isNewBlock = false;
         SharedPtr<Block> blk;
+        int numTokens = 0;
+
         if (!spec.tokens.empty())
         {
-            NodeBase* prev = nullptr;
             BlockKey const rootKey = RootBlock::makeKey(spec.reuseScope);
-            if (spec.parentKey == BlockKey{} || spec.parentKey == rootKey)
+            bool const attachToRoot = (spec.parentKey == BlockKey{} || spec.parentKey == rootKey);
+            Block* parent = nullptr;
+            BlockKey prevKey = rootKey;
+            if (!attachToRoot)
             {
-                prev = &mRadixTree->addOrGetExisting(spec.reuseScope);
-            }
-            else
-            {
-                Block* const parent = mRadixTree->findBlock(spec.parentKey);
-                if (parent == nullptr || parent->isOrphan() || !parent->isFull())
+                parent = mRadixTree->findBlock(spec.parentKey);
+                if (parent == nullptr || parent->isOrphan() || !parent->isFull() || parent->root == nullptr
+                    || parent->root->reuseScope != spec.reuseScope)
                 {
                     pg.release(std::move(lease.slots[i]));
                     ++result.failed;
                     continue;
                 }
-                prev = parent;
+                prevKey = parent->key;
             }
+            // Validate computed block key and token coverage BEFORE creating any RootBlock or Block!
             BlockKey const computedKey
-                = Block::makeKey(prev->key, spec.tokens.data(), spec.tokens.size(), spec.knownNoDigest);
+                = Block::makeKey(prevKey, spec.tokens.data(), spec.tokens.size(), spec.knownNoDigest);
             if (spec.blockKey != BlockKey{} && spec.blockKey != computedKey)
             {
                 pg.release(std::move(lease.slots[i]));
                 ++result.failed;
                 continue;
             }
-            blk = addOrGetExistingBlock(prev, spec.tokens, spec.knownNoDigest);
+            int const specTokens = static_cast<int>(spec.tokens.size());
+            numTokens = spec.numTokensInBlock > 0 ? spec.numTokensInBlock : specTokens;
+            if (numTokens <= 0 || numTokens > specTokens)
+            {
+                pg.release(std::move(lease.slots[i]));
+                ++result.failed;
+                continue;
+            }
+            NodeBase* const prev
+                = attachToRoot ? static_cast<NodeBase*>(&mRadixTree->addOrGetExisting(spec.reuseScope)) : parent;
+            blk = addOrGetExistingBlock(prev, spec.tokens, spec.knownNoDigest, &isNewBlock);
         }
         else
         {
@@ -1496,10 +1586,17 @@ ColdOverflowCommitResult KvCacheManager::commitColdOverflowLease(
                 ++result.failed;
                 continue;
             }
+            int const blockTokens = static_cast<int>(existing->tokens.size());
+            numTokens = spec.numTokensInBlock > 0 ? spec.numTokensInBlock : blockTokens;
+            if (numTokens <= 0 || numTokens > blockTokens)
+            {
+                pg.release(std::move(lease.slots[i]));
+                ++result.failed;
+                continue;
+            }
             blk = existing->sharedFromThis();
         }
 
-        int const numTokens = spec.numTokensInBlock > 0 ? spec.numTokensInBlock : static_cast<int>(blk->tokens.size());
         if (!blk->canReplacePage(spec.cacheGroup, numTokens))
         {
             pg.release(std::move(lease.slots[i]));
@@ -1516,7 +1613,19 @@ ColdOverflowCommitResult KvCacheManager::commitColdOverflowLease(
         mStorage->scheduleForEviction(*committed);
         if (mEventSink)
         {
-            mEventSink->addStoredLifeCycle(*blk, spec.cacheGroup);
+            bool const isSsm = mLifeCycles.isSsm(spec.cacheGroup);
+            if (isNewBlock)
+            {
+                if (blk->isFull() || mEventSink->emitsSsmSnapshotEvents())
+                {
+                    mEventSink->addStoredBlock(*blk);
+                }
+            }
+            else if ((!isSsm || mEventSink->emitsSsmSnapshotEvents())
+                && (blk->isFull() || mEventSink->emitsSsmSnapshotEvents()))
+            {
+                mEventSink->addStoredLifeCycle(*blk, spec.cacheGroup);
+            }
         }
         ++result.committed;
     }
@@ -1527,6 +1636,7 @@ ColdOverflowCommitResult KvCacheManager::commitColdOverflowLease(
 bool KvCacheManager::abortColdOverflowLease(ColdOverflowLeaseId leaseId, bool quiesced)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mCudaContext);
     auto const apiLock = lockExclusive();
     return mStorage->abortColdOverflowLease(leaseId, quiesced);
 }
@@ -1540,7 +1650,11 @@ KvCacheManager::PrefixDescriptor KvCacheManager::describePrefix(KvCache const& k
 
     int const tpb = mConfig.tokensPerBlock;
     auto const& tokens = kvCache.committedTokens();
-    int const totalCommitted = static_cast<int>(tokens.size());
+    int totalCommitted = static_cast<int>(tokens.size());
+    if (kvCache._publishesNoMore() && kvCache.numCommittedBlocks() * tpb < totalCommitted)
+    {
+        totalCommitted = std::min(totalCommitted, kvCache.numCommittedBlocks() * tpb);
+    }
     int const limit = uptoTokens < 0 ? totalCommitted : std::min(uptoTokens, totalCommitted);
 
     PrefixDescriptor desc{};
@@ -1573,12 +1687,24 @@ KvCacheManager::PrefixDescriptor KvCacheManager::describePrefix(KvCache const& k
         blkDesc.isFull = (blkDesc.tokenEnd - blkDesc.tokenBegin) == tpb;
 
         Block const* treeBlk = nullptr;
+        int const neededInBlock = blkDesc.tokenEnd - blkDesc.tokenBegin;
         if (BlockOrdinal{ordIdx} < cacheBlocks.size() && cacheBlocks[BlockOrdinal{ordIdx}].treeBlock != nullptr
-            && cacheBlocks[BlockOrdinal{ordIdx}].treeBlock->key == step->key)
+            && !cacheBlocks[BlockOrdinal{ordIdx}].treeBlock->isOrphan())
         {
-            treeBlk = cacheBlocks[BlockOrdinal{ordIdx}].treeBlock.get();
+            auto const* cand = cacheBlocks[BlockOrdinal{ordIdx}].treeBlock.get();
+            if (cand->key == step->key
+                || (static_cast<int>(cand->tokens.size()) >= neededInBlock
+                    && std::equal(
+                        tokens.data() + blkDesc.tokenBegin, tokens.data() + blkDesc.tokenEnd, cand->tokens.begin())))
+            {
+                treeBlk = cand;
+                if (cand->key != step->key)
+                {
+                    blkDesc.blockKey = cand->key;
+                }
+            }
         }
-        else
+        if (treeBlk == nullptr)
         {
             treeBlk = mRadixTree->findBlock(step->key);
         }
@@ -1588,7 +1714,7 @@ KvCacheManager::PrefixDescriptor KvCacheManager::describePrefix(KvCache const& k
             for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
             {
                 CommittedPage const* const page = treeBlk->getPage(lc);
-                if (page != nullptr)
+                if (page != nullptr && !mStorage->remoteLevelFailed(page->cacheLevel))
                 {
                     blkDesc.groupCoverage.emplace_back(lc, page->numTokensInBlock);
                     blkDesc.groupLevels.emplace_back(lc, page->cacheLevel);
@@ -1596,26 +1722,72 @@ KvCacheManager::PrefixDescriptor KvCacheManager::describePrefix(KvCache const& k
             }
         }
 
-        bool legal = true;
-        int const neededInBlock = blkDesc.tokenEnd - blkDesc.tokenBegin;
-        if (treeBlk == nullptr || treeBlk->isOrphan())
+        auto const liveCoverage = [&](LifeCycleId lc) -> int
+        {
+            auto const covIt = std::find_if(blkDesc.groupCoverage.begin(), blkDesc.groupCoverage.end(),
+                [lc](auto const& pair) { return pair.first == lc; });
+            return covIt != blkDesc.groupCoverage.end() ? covIt->second : 0;
+        };
+
+        int candidateInBlock = neededInBlock;
+        bool legal = (treeBlk != nullptr && !treeBlk->isOrphan());
+        if (legal && requiredSsmLc.has_value())
+        {
+            int const ssmCov = liveCoverage(*requiredSsmLc);
+            if (ssmCov <= 0 || ssmCov > neededInBlock)
+            {
+                legal = false;
+            }
+            else
+            {
+                candidateInBlock = ssmCov;
+            }
+        }
+        int const candidateEnd = blkDesc.tokenBegin + candidateInBlock;
+        if (legal && mConfig.reuseMatchAlignment > 1 && (candidateEnd % mConfig.reuseMatchAlignment) != 0)
         {
             legal = false;
         }
-        else
+        if (legal)
         {
             for (auto const& [lc, attn] : mLifeCycles.attentionLifeCycles())
             {
+                if (attn->reusePolicy == ReusePolicy::SINK_REQUIRED_ONLY)
+                {
+                    int const sinkBlocks = attn->numSinkBlocks;
+                    if (ordIdx < sinkBlocks && liveCoverage(lc) < candidateInBlock)
+                    {
+                        legal = false;
+                        break;
+                    }
+                    int const requiredPrevSinks = std::min(ordIdx, sinkBlocks);
+                    for (int prevOrd = 0; prevOrd < requiredPrevSinks; ++prevOrd)
+                    {
+                        auto const& prevDesc = desc.blocks[static_cast<size_t>(prevOrd)];
+                        auto const covIt = std::find_if(prevDesc.groupCoverage.begin(), prevDesc.groupCoverage.end(),
+                            [lc](auto const& pair) { return pair.first == lc; });
+                        if (covIt == prevDesc.groupCoverage.end() || covIt->second < tpb)
+                        {
+                            legal = false;
+                            break;
+                        }
+                    }
+                    if (!legal)
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if (!requiresPrefixCoverage(*attn))
                 {
                     continue;
                 }
-                if (treeBlk->pageCoverage(lc) < neededInBlock)
+                auto const staleRange = attn->getStaleRange(candidateEnd, tpb);
+                if (!staleRange.contains(BlockOrdinal{ordIdx}) && liveCoverage(lc) < candidateInBlock)
                 {
                     legal = false;
                     break;
                 }
-                auto const staleRange = attn->getStaleRange(blkDesc.tokenEnd, tpb);
                 for (int prevOrd = 0; prevOrd < ordIdx; ++prevOrd)
                 {
                     if (staleRange.contains(BlockOrdinal{prevOrd}))
@@ -1636,18 +1808,10 @@ KvCacheManager::PrefixDescriptor KvCacheManager::describePrefix(KvCache const& k
                     break;
                 }
             }
-            if (legal && requiredSsmLc.has_value())
-            {
-                CommittedPage const* const ssmPage = treeBlk->getPage(*requiredSsmLc);
-                if (ssmPage == nullptr || ssmPage->numTokensInBlock != neededInBlock)
-                {
-                    legal = false;
-                }
-            }
         }
         if (legal)
         {
-            desc.legalRecoveryPoints.push_back(blkDesc.tokenEnd);
+            desc.legalRecoveryPoints.push_back(candidateEnd);
         }
 
         parentKey = step->key;
@@ -1661,14 +1825,17 @@ void KvCacheManager::setQueuedDemandSlots(CacheLevel level, PoolGroupIndex pgIdx
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "setQueuedDemandSlots: KV cache manager is shut down");
     mStorage->setQueuedDemandSlots(level, pgIdx, count);
 }
 
 size_t KvCacheManager::offloadToColdAsync(PoolGroupIndex hotPgIdx, SlotCount maxPages, size_t chunkSize)
 {
     KVCM2_API_GUARD();
+    CudaContextScope const context(mCudaContext);
     auto const apiLock = lockExclusive();
-    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for async offload");
+    TLLM_CHECK_WITH_INFO(
+        !mShutDown && mMemoryState == MemoryState::kActive, "Cache memory is not ready for async offload");
     return mStorage->offloadEvictableAsync(hotPgIdx, maxPages, chunkSize);
 }
 
@@ -2426,7 +2593,7 @@ bool KvCacheManager::needAdjustment() const
     double now = nowSeconds();
     if (now - mLastAdjustmentTime < mConfig.poolRebalance.cooldownSecs)
         return false;
-    if (mPageLeases.anyOut() || mStorage->hasActiveColdOverflowLeases())
+    if (mPageLeases.anyOut() || mStorage->hasActiveColdOverflowLeases() || mStorage->numActiveColdPins() > 0)
         return false;
     CacheLevel lastLevel = mStorage->numCacheLevels() - 1;
     return _needAdjustment(kHotLevel) || _needAdjustment(lastLevel);

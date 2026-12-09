@@ -601,12 +601,25 @@ void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
     block->root
         = prev->type() == NodeBase::Type::kROOT_BLOCK ? static_cast<RootBlock*>(prev) : static_cast<Block*>(prev)->root;
     TLLM_CHECK_DEBUG(block->root != nullptr);
-    // Keep the parent attached while covered children are replaced. Adding the replacement
-    // first prevents detachNext() from pruning an emptied RootBlock out of the tree.
-    prevNext[block->key] = block;
-    if (block->root->tree != nullptr)
+    // Keep the parent attached while covered children are replaced. Index first so an allocation
+    // failure in mBlockIndex leaves the tree unmodified; inserting the replacement before detaching
+    // prevents detachNext() from pruning an emptied RootBlock out of the tree.
+    bool const indexed = block->root != nullptr && block->root->tree != nullptr;
+    if (indexed)
     {
         block->root->tree->indexBlock(*block);
+    }
+    try
+    {
+        prevNext[block->key] = block;
+    }
+    catch (...)
+    {
+        if (indexed)
+        {
+            block->root->tree->unindexBlock(*block);
+        }
+        throw;
     }
 
     for (auto const& k : toRemove)

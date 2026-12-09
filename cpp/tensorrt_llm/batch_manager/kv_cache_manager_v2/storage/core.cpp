@@ -161,11 +161,12 @@ Slot SlotAllocator::allocate()
     {
         throw OutOfPagesError("SlotAllocator: no free slots");
     }
-    // Promote any completed pending slots before deciding between ready, fresh, or pending slots,
-    // so a slow head event never blocks ready slots released behind it (no HoL blocking).
+    // Promote up to 1 completed pending slot before deciding between ready, fresh, or pending slots,
+    // so a slow head event never blocks ready slots released behind it (no HoL blocking) without
+    // scanning the entire queue unnecessarily.
     if (mReadySlots.empty() && !mPendingSlots.empty())
     {
-        scrubEvents();
+        scrubEvents(SlotCount{1});
     }
     return takeFreeSlot();
 }
@@ -210,7 +211,7 @@ std::vector<Slot> SlotAllocator::allocateMultiple(SlotCount numSlots)
     // Slots released together share one event, so one readiness scan serves the whole batch.
     if (slotCountValueFromSize(mReadySlots.size()) < numSlots && !mPendingSlots.empty())
     {
-        scrubEvents();
+        scrubEvents(numSlots);
     }
     for (SlotCount slotCount{0}; slotCount < numSlots; ++slotCount)
     {
@@ -387,38 +388,61 @@ bool SlotAllocator::check() const noexcept
     return true;
 }
 
-void SlotAllocator::scrubEvents()
+void SlotAllocator::scrubEvents(SlotCount targetReady)
 {
-    if (mPendingSlots.empty())
+    if (mPendingSlots.empty() || slotCountValueFromSize(mReadySlots.size()) >= targetReady)
     {
         return;
     }
-    // Scan every pending slot without breaking at the first unfinished event, moving completed
-    // slots into mReadySlots while preserving relative order in both queues. Remember the last
-    // not-ready event handle to skip redundant cuEventQuery calls across slots sharing one batch event.
+    // Scan pending slots in-place without breaking at the first unfinished event, moving completed
+    // slots into mReadySlots until `targetReady` slots are ready (preserving relative order in both
+    // queues). Remember the last not-ready event handle to skip redundant cuEventQuery calls across
+    // slots sharing one batch event. Compact tail on exit so no slot is lost even if queryReady() throws.
     CUevent lastNotReadyHandle = nullptr;
-    decltype(mPendingSlots) stillPending;
-    while (!mPendingSlots.empty())
-    {
-        Slot slot = std::move(mPendingSlots.front());
-        mPendingSlots.pop_front();
-        CUevent const evHandle = slot.readyEvent.handle();
-        if (evHandle != nullptr && evHandle == lastNotReadyHandle)
+    size_t writeIdx = 0;
+    size_t readIdx = 0;
+    size_t const total = mPendingSlots.size();
+    auto compactTail = FuncGuard(
+        [&]()
         {
-            stillPending.push_back(std::move(slot));
-            continue;
+            while (readIdx < total)
+            {
+                if (writeIdx != readIdx)
+                {
+                    mPendingSlots[writeIdx] = std::move(mPendingSlots[readIdx]);
+                }
+                ++writeIdx;
+                ++readIdx;
+            }
+            mPendingSlots.resize(writeIdx);
+        });
+    for (; readIdx < total && slotCountValueFromSize(mReadySlots.size()) < targetReady; ++readIdx)
+    {
+        Slot& slot = mPendingSlots[readIdx];
+        CUevent const evHandle = slot.readyEvent.handle();
+        bool ready = false;
+        if (evHandle == nullptr || evHandle != lastNotReadyHandle)
+        {
+            ready = slot.queryReady();
+            if (!ready)
+            {
+                lastNotReadyHandle = evHandle;
+            }
         }
-        if (slot.queryReady())
+        if (ready)
         {
             mReadySlots.push_back(std::move(slot));
         }
         else
         {
-            lastNotReadyHandle = evHandle;
-            stillPending.push_back(std::move(slot));
+            if (writeIdx != readIdx)
+            {
+                mPendingSlots[writeIdx] = std::move(slot);
+            }
+            ++writeIdx;
         }
     }
-    mPendingSlots = std::move(stillPending);
+    compactTail.run();
 }
 
 // ---------------------------------------------------------------------------

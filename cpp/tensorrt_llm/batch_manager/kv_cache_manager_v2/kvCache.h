@@ -773,7 +773,7 @@ private:
     // which is moved into the tree; a pending page that the tree block does not take
     // (it already covers `numTokens`) stays pending.
     void _snapshotSsmToTreeBlock(SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens,
-        bool move = false, bool fromPending = false);
+        bool move = false, bool fromPending = false, bool emitEvent = true);
 
     // Snapshot a partial (non-full) final block at `ordinal` into the radix tree,
     // copying partial attention pages and optionally the SSM snapshot (from the

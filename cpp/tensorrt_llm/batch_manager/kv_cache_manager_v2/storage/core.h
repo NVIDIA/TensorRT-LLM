@@ -253,7 +253,7 @@ public:
     void synchronize();
 
 private:
-    void scrubEvents();
+    void scrubEvents(SlotCount targetReady = std::numeric_limits<SlotCount>::max());
     // Takes one free slot, preferring ready recycled ones; the caller has scanned readiness.
     Slot takeFreeSlot();
     [[nodiscard]] bool check() const noexcept;

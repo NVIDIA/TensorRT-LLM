@@ -363,7 +363,8 @@ UniqPageLock::~UniqPageLock()
     KVCM2_POISON_ON_EXCEPT(
         [this]
         {
-            Page& p = *page();
+            SharedPtr<Page> const keepAlive = page();
+            Page& p = *keepAlive;
             TLLM_CHECK_DEBUG(p.cacheLevel == kHotLevel && !p.scheduledForEviction());
             // Set readyEvent to the merged finish events of all readers. For committed (read-only)
             // pages, this means the next reader will wait for prior reads to complete, which is
@@ -537,10 +538,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     for (auto const& target : targets)
     {
         auto const& page = target.page;
-        // A cold page pinned only by remote ColdPagePin readers may still be promoted to kHotLevel:
-        // _batchedMigrate() preserves the source cold slot as a refcounted PinnedColdSlot until
-        // the last ColdPagePin returns, keeping the single CommittedPage invariant intact.
-        if (page->status() == PageStatus::LOCKED && page->cacheLevel != kHotLevel && page->coldPinCount() == 0)
+        if (page->status() == PageStatus::LOCKED && page->cacheLevel != kHotLevel)
             throw LogicError("Cannot migrate a page locked by another owner");
         if (page->visitStamp != visit)
         {

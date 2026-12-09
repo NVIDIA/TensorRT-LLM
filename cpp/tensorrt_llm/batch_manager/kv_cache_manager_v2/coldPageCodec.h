@@ -54,6 +54,8 @@ struct ColdSubPoolOffset
     PoolIndex hotPoolIndex{0};
     size_t coldPageOffset = 0;
     size_t hotPageBytes = 0;
+
+    [[nodiscard]] bool operator==(ColdSubPoolOffset const& other) const noexcept = default;
 };
 
 //! Describes the cold-slot byte stride and interleaved sub-pool layout for a lifecycle group.

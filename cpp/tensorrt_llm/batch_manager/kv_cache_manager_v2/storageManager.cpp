@@ -714,6 +714,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         cuCheck(cuCtxGetStreamPriorityRange(&leastPriority, &greatestPriority));
         cuCheck(cuStreamCreateWithPriority(&mOffloadD2HStream, CU_STREAM_NON_BLOCKING, leastPriority));
     }
+    auto offloadStreamGuard = FuncGuard(
+        [this]()
+        {
+            if (mOffloadD2HStream != nullptr)
+            {
+                cuStreamDestroy(mOffloadD2HStream);
+                mOffloadD2HStream = nullptr;
+            }
+        });
     // E4: Retained copies are supported on both HOST_MEM and DISK tiers; write-through remains disk-only.
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
@@ -764,6 +773,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]));
         }
     }
+    offloadStreamGuard.cancel();
 }
 
 SharedPtr<RemoteMemClient> StorageManager::remoteClientFor(CacheTierConfig const& tier)
@@ -1654,12 +1664,21 @@ std::optional<StorageManager::RetainedCopyList::iterator> StorageManager::findRe
 void StorageManager::addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
     std::shared_ptr<BackgroundDiskWrites const> write, bool countCreated)
 {
-    // Keep at most one retained copy per (page, level); distinct cold tiers (e.g. HOST_MEM + DISK) may coexist.
-    if (auto existing = findRetainedCopy(&page, level); existing.has_value())
+    // Keep at most one retained copy per (page, CacheTier): HOST_MEM and DISK may coexist on the
+    // same page, while multiple DISK tiers keep only the newest copy (preserving origin/main semantics).
+    CacheTier const targetTier = cacheTier(level);
+    if (auto it = mRetainedByPage.find(&page); it != mRetainedByPage.end())
     {
-        CacheLevel const existingLevel = (*existing)->level;
-        eraseRetainedCopy(*existing);
-        ++mRetainedCopyCounters.at(existingLevel).reclaimed;
+        auto iters = it->second;
+        for (auto listIt : iters)
+        {
+            if (listIt->level == level || cacheTier(listIt->level) == targetTier)
+            {
+                CacheLevel const existingLevel = listIt->level;
+                eraseRetainedCopy(listIt);
+                ++mRetainedCopyCounters.at(existingLevel).reclaimed;
+            }
+        }
     }
     mRetainedCopies.push_back(RetainedCopy{&page, level, pgIdx, std::move(slot), false, std::move(write)});
     auto const inserted = std::prev(mRetainedCopies.end());
@@ -1782,13 +1801,11 @@ void StorageManager::eraseRetainedCopy(RetainedCopyList::iterator iter)
     if (mDiskWriteThrough && cacheTier(iter->level) == CacheTier::DISK)
     {
         Page& page = *iter->page;
-        if (page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM)
+        if (page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM
+            && !iter->slot.readyEvent.isClosed())
         {
-            if (auto pending = pendingDiskWrite(page); !pending.isClosed())
-            {
-                std::vector<CachedCudaEvent> events{page.readyEvent, std::move(pending)};
-                page.readyEvent = mergeEvents(events);
-            }
+            std::vector<CachedCudaEvent> events{page.readyEvent, iter->slot.readyEvent};
+            page.readyEvent = mergeEvents(events);
         }
     }
     mLevels.at(iter->level).storage->release(iter->pgIdx, std::move(iter->slot));
@@ -1874,17 +1891,28 @@ void StorageManager::onPageDestroyed(Page& page) noexcept
 CachedCudaEvent StorageManager::pendingDiskWrite(Page const& page) const
 {
     auto it = mRetainedByPage.find(&page);
-    if (it != mRetainedByPage.end())
+    if (it == mRetainedByPage.end())
     {
-        for (auto const& listIt : it->second)
+        return CachedCudaEvent::makeNull();
+    }
+    std::vector<CachedCudaEvent> pending;
+    for (auto const& listIt : it->second)
+    {
+        if (cacheTier(listIt->level) == CacheTier::DISK && promoteIfPending(*listIt)
+            && !listIt->slot.readyEvent.isClosed())
         {
-            if (cacheTier(listIt->level) == CacheTier::DISK && promoteIfPending(*listIt))
-            {
-                return listIt->slot.readyEvent;
-            }
+            pending.push_back(listIt->slot.readyEvent);
         }
     }
-    return CachedCudaEvent::makeNull();
+    if (pending.empty())
+    {
+        return CachedCudaEvent::makeNull();
+    }
+    if (pending.size() == 1)
+    {
+        return std::move(pending[0]);
+    }
+    return mergeEvents(pending);
 }
 
 void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages)
@@ -1976,6 +2004,9 @@ SharedPtr<ColdSlotPin> StorageManager::pinColdSlot(Page& page)
 {
     TLLM_CHECK_WITH_INFO(page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM,
         "pinColdSlot requires a page currently resident at a HOST_MEM cold level");
+    // Ensure any in-flight D2H copy populating this HOST_MEM slot has completed before exposing
+    // its DRAM_SEG address to an external RDMA/NIXL reader that cannot wait on a local CUDA event.
+    page.readyEvent.synchronize();
     if (auto it = mColdPinsByPage.find(&page); it != mColdPinsByPage.end())
     {
         ++it->second->pinCount;
@@ -1994,8 +2025,8 @@ SharedPtr<ColdSlotPin> StorageManager::pinColdSlot(Page& page)
     {
         excludeFromEviction(page);
     }
-    ++page.mColdPinCount;
     mColdPinsByPage.emplace(&page, pin);
+    ++page.mColdPinCount;
     ++mNumActiveColdPins;
     return pin;
 }
@@ -2007,10 +2038,11 @@ SharedPtr<ColdSlotPin> StorageManager::pinRetainedColdShadow(Page& page, CacheLe
         return nullptr;
     }
     auto const shadowKey = std::make_pair(static_cast<Page const*>(&page), coldLevel);
-    if (auto it = mShadowPinsByPage.find(shadowKey); it != mShadowPinsByPage.end())
+    if (auto it = mShadowPinsByPage.find(shadowKey); it != mShadowPinsByPage.end() && !it->second.empty())
     {
-        ++it->second->pinCount;
-        return it->second;
+        auto& existingPin = it->second.back();
+        ++existingPin->pinCount;
+        return existingPin;
     }
     auto found = findRetainedCopy(&page, coldLevel);
     if (!found.has_value() || (*found)->reserved)
@@ -2023,16 +2055,30 @@ SharedPtr<ColdSlotPin> StorageManager::pinRetainedColdShadow(Page& page, CacheLe
     {
         return nullptr;
     }
+    auto slotRollback = FuncGuard(
+        [&]()
+        {
+            if (slot.has_value() && slot->hasValidSlot())
+            {
+                mLevels.at(coldLevel).storage->release(pgIdx, std::move(*slot));
+                ++mRetainedCopyCounters.at(coldLevel).reclaimed;
+            }
+        });
+    // Promote any pending disk write-through reading this host slot before synchronizing.
+    static_cast<void>(pendingDiskWrite(page));
+    slot->readyEvent.synchronize();
     auto pin = makeShared<ColdSlotPin>();
     pin->page = nullptr;
     pin->weakPage = page.sharedFromThis();
     pin->level = coldLevel;
     pin->pgIdx = pgIdx;
     pin->slotId = slot->slotId();
-    pin->pinnedSlot = std::move(*slot);
     pin->pinCount = 1;
     pin->fromRetainedCopy = true;
-    mShadowPinsByPage.emplace(shadowKey, pin);
+    mShadowPinsByPage[shadowKey].push_back(pin);
+    pin->pinnedSlot = std::move(*slot);
+    slot.reset();
+    slotRollback.cancel();
     ++mNumActiveColdPins;
     return pin;
 }
@@ -2054,15 +2100,28 @@ void StorageManager::unpinColdSlot(SharedPtr<ColdSlotPin> const& pin)
     if (pin->pinnedSlot.has_value())
     {
         auto livePage = pin->weakPage.lock();
+        auto removePinFromVec = [&pin](auto& vec) {
+            vec.erase(
+                std::remove_if(vec.begin(), vec.end(), [&](auto const& p) { return p.get() == pin.get(); }), vec.end());
+        };
         if (livePage)
         {
-            mShadowPinsByPage.erase({livePage.get(), pin->level});
+            auto shadowIt = mShadowPinsByPage.find({livePage.get(), pin->level});
+            if (shadowIt != mShadowPinsByPage.end())
+            {
+                removePinFromVec(shadowIt->second);
+                if (shadowIt->second.empty())
+                {
+                    mShadowPinsByPage.erase(shadowIt);
+                }
+            }
         }
         else
         {
             for (auto it = mShadowPinsByPage.begin(); it != mShadowPinsByPage.end();)
             {
-                if (it->second.get() == pin.get())
+                removePinFromVec(it->second);
+                if (it->second.empty())
                 {
                     it = mShadowPinsByPage.erase(it);
                 }
@@ -2077,16 +2136,23 @@ void StorageManager::unpinColdSlot(SharedPtr<ColdSlotPin> const& pin)
             && !findRetainedCopy(livePage.get(), pin->level).has_value();
         if (restoreRetained)
         {
-            addRetainedCopy(*livePage, pin->level, pin->pgIdx, std::move(*pin->pinnedSlot), nullptr,
-                /*countCreated=*/!pin->fromRetainedCopy);
+            addRetainedCopy(*livePage, pin->level, pin->pgIdx, std::move(*pin->pinnedSlot),
+                /*write=*/nullptr, /*countCreated=*/!pin->fromRetainedCopy);
         }
         else
         {
-            mLevels.at(pin->level).storage->release(pin->pgIdx, std::move(*pin->pinnedSlot));
             if (pin->fromRetainedCopy)
             {
-                ++mRetainedCopyCounters.at(pin->level).dropped;
+                if (livePage)
+                {
+                    ++mRetainedCopyCounters.at(pin->level).reclaimed;
+                }
+                else
+                {
+                    ++mRetainedCopyCounters.at(pin->level).dropped;
+                }
             }
+            mLevels.at(pin->level).storage->release(pin->pgIdx, std::move(*pin->pinnedSlot));
         }
         pin->pinnedSlot.reset();
         return;
@@ -2135,31 +2201,35 @@ std::optional<ColdOverflowLeaseDesc> StorageManager::allocateColdOverflowLease(
     TLLM_CHECK_WITH_INFO(pgIdx >= PoolGroupIndex{0} && pgIdx < numPoolGroups(hostLevel),
         "allocateColdOverflowLease: pool group %d out of range", pgIdx.value());
 
+    TLLM_CHECK_WITH_INFO(quota.maxBorrowedSlots >= 0, "ColdOverflowQuota::maxBorrowedSlots must be non-negative");
+    TLLM_CHECK_WITH_INFO(0.0F <= quota.maxGpuUtilization && quota.maxGpuUtilization <= 1.0F,
+        "ColdOverflowQuota::maxGpuUtilization must be in [0.0, 1.0]");
+    TLLM_CHECK_WITH_INFO(0.0F <= quota.maxHostUtilization && quota.maxHostUtilization <= 1.0F,
+        "ColdOverflowQuota::maxHostUtilization must be in [0.0, 1.0]");
     if (quota.maxConcurrentLeases > 0 && mColdOverflowLeases.size() >= quota.maxConcurrentLeases)
     {
         return std::nullopt;
     }
-    if (quota.maxBorrowedSlots > 0 && mActiveBorrowedColdSlots.at(pgIdx) + count > quota.maxBorrowedSlots)
+    auto const hostStats = getStatistics(hostLevel, pgIdx);
+    if (hostStats.total <= 0 || hostStats.available() < count)
+    {
+        return std::nullopt;
+    }
+    if (quota.maxBorrowedSlots > 0
+        && static_cast<int64_t>(mActiveBorrowedColdSlots.at(pgIdx)) + static_cast<int64_t>(count)
+            > static_cast<int64_t>(quota.maxBorrowedSlots))
     {
         return std::nullopt;
     }
     // Backpressure guards: never jeopardize local Decode GPU TPOT or saturate local Host tier.
-    if (quota.maxGpuUtilization > 0.0F && getOverallUtilization(kHotLevel) > quota.maxGpuUtilization)
-    {
-        return std::nullopt;
-    }
-    auto const hostStats = getStatistics(hostLevel, pgIdx);
-    if (hostStats.total <= 0)
+    if (getOverallUtilization(kHotLevel) > quota.maxGpuUtilization)
     {
         return std::nullopt;
     }
     float const projectedHostUtil
-        = static_cast<float>(hostStats.unavailable() + count) / static_cast<float>(hostStats.total);
-    if (quota.maxHostUtilization > 0.0F && projectedHostUtil > quota.maxHostUtilization)
-    {
-        return std::nullopt;
-    }
-    if (hostStats.available() < count)
+        = static_cast<float>(static_cast<int64_t>(hostStats.unavailable()) + static_cast<int64_t>(count))
+        / static_cast<float>(hostStats.total);
+    if (projectedHostUtil > quota.maxHostUtilization)
     {
         return std::nullopt;
     }
@@ -2173,6 +2243,18 @@ std::optional<ColdOverflowLeaseDesc> StorageManager::allocateColdOverflowLease(
     {
         return std::nullopt;
     }
+    auto slotRollback = FuncGuard(
+        [&]()
+        {
+            auto& pg = poolGroup(hostLevel, pgIdx);
+            for (auto& slot : slots)
+            {
+                if (slot.hasValidSlot())
+                {
+                    pg.release(std::move(slot));
+                }
+            }
+        });
 
     // Ensure every allocated host slot has completed any prior GPU transfer before handing
     // its DRAM_SEG address to an external one-sided RDMA writer.
@@ -2200,10 +2282,22 @@ std::optional<ColdOverflowLeaseDesc> StorageManager::allocateColdOverflowLease(
         desc.slotAddresses.push_back(baseAddr + coldBytes * toSizeT(slot.slotId()));
     }
 
-    mActiveBorrowedColdSlots.at(pgIdx) += count;
     mColdOverflowLeases.emplace(
         leaseId, ColdOverflowLease{leaseId, hostLevel, pgIdx, std::move(slots), /*quarantined=*/false});
+    slotRollback.cancel();
+    mActiveBorrowedColdSlots.at(pgIdx) += count;
     return desc;
+}
+
+StorageManager::ColdOverflowLease const* StorageManager::peekColdOverflowLease(
+    ColdOverflowLeaseId leaseId) const noexcept
+{
+    auto const it = mColdOverflowLeases.find(leaseId);
+    if (it == mColdOverflowLeases.end() || it->second.quarantined)
+    {
+        return nullptr;
+    }
+    return &it->second;
 }
 
 std::optional<StorageManager::ColdOverflowLease> StorageManager::takeColdOverflowLease(ColdOverflowLeaseId leaseId)
@@ -2261,6 +2355,7 @@ void StorageManager::leakColdOverflowLeases() noexcept
         }
     }
     mColdOverflowLeases.clear();
+    std::fill(mActiveBorrowedColdSlots.begin(), mActiveBorrowedColdSlots.end(), SlotCount{0});
 }
 
 // ---------------------------------------------------------------------------
@@ -2276,11 +2371,14 @@ void StorageManager::setQueuedDemandSlots(CacheLevel level, PoolGroupIndex pgIdx
 size_t StorageManager::offloadEvictableAsync(PoolGroupIndex hotPgIdx, SlotCount maxPages, size_t chunkSize)
 {
     TLLM_CHECK_WITH_INFO(chunkSize > 0, "offloadEvictableAsync: chunkSize must be positive");
+    TLLM_CHECK_WITH_INFO(hotPgIdx >= PoolGroupIndex{0} && hotPgIdx < numPoolGroups(kHotLevel),
+        "offloadEvictableAsync: hot pool group %d out of range", hotPgIdx.value());
     auto const hostLevelOpt = findHostCacheLevel();
     if (!hostLevelOpt.has_value() || maxPages <= 0)
     {
         return 0;
     }
+    refreshRetention();
     CacheLevel const hostLevel = *hostLevelOpt;
     auto& hotCtrl = mLevels.at(kHotLevel).controller;
     std::vector<SharedPtr<Page>> candidates;
@@ -2355,9 +2453,40 @@ size_t StorageManager::offloadEvictableAsync(PoolGroupIndex hotPgIdx, SlotCount 
                 }
             });
 
-        TypedVec<PoolGroupIndex, SlotCount> req(numPoolGroups(hostLevel), 0);
-        req[hostPgIdx] = slotCountValueFromSize(detached.size());
-        prepareFreeSlots(hostLevel, req);
+        // Reserve any existing E4 Host RetainedCopy slots belonging to `detached` pages before
+        // preparing fresh cold slots so prepareFreeSlots never reclaims a copy we are about to reuse.
+        std::vector<Page const*> reservedCopies;
+        reservedCopies.reserve(detached.size());
+        auto unreserveGuard = FuncGuard(
+            [&]()
+            {
+                for (Page const* p : reservedCopies)
+                {
+                    reserveRetainedCopy(*p, hostLevel, false);
+                }
+            });
+        for (auto const& page : detached)
+        {
+            if (validateRetainedCopy(*page, hostLevel) && reserveRetainedCopy(*page, hostLevel, true))
+            {
+                reservedCopies.push_back(page.get());
+            }
+        }
+        SlotCount const neededFresh
+            = slotCountValueFromSize(detached.size()) - slotCountValueFromSize(reservedCopies.size());
+        if (neededFresh > 0)
+        {
+            TypedVec<PoolGroupIndex, SlotCount> req(numPoolGroups(hostLevel), 0);
+            req[hostPgIdx] = neededFresh;
+            try
+            {
+                prepareFreeSlots(hostLevel, req);
+            }
+            catch (OutOfPagesError const&)
+            {
+                continue;
+            }
+        }
 
         for (size_t offset = 0; offset < detached.size(); offset += chunkSize)
         {
@@ -2366,8 +2495,17 @@ size_t StorageManager::offloadEvictableAsync(PoolGroupIndex hotPgIdx, SlotCount 
                 detached.begin() + static_cast<std::ptrdiff_t>(offset + len));
             _batchedMigrate(hostLevel, kHotLevel, chunk, /*updateSrc=*/true, MigrationRecorder{}, /*defrag=*/false,
                 /*dstLocalityDomainId=*/std::nullopt, mOffloadD2HStream);
+            if (mDiskWriteThrough)
+            {
+                writeThroughToDisk(hostLevel, chunk);
+            }
             for (auto const& page : chunk)
             {
+                if (page->status() == PageStatus::DROPPABLE)
+                {
+                    // End any hot-tier retention interval now that the page left kHotLevel.
+                    page->claimRetention(std::nullopt, std::nullopt);
+                }
                 if (!page->scheduledForEviction() && isEvictable(*page))
                 {
                     scheduleForEviction(*page);
@@ -2428,7 +2566,7 @@ void StorageManager::initializeColdSlot(LifeCycleId lc, CacheLevel level, Slot& 
 
 bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> level) const noexcept
 {
-    if (hasActiveColdPin(page))
+    if (hasActiveColdPin(page) && (!level.has_value() || *level == page.cacheLevel))
     {
         return false;
     }
@@ -3193,8 +3331,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     }
 
     if (updateSrc && !defrag
-        && std::any_of(srcPages.begin(), srcPages.end(),
-            [](auto const& page) { return page->status() == PageStatus::LOCKED && page->coldPinCount() == 0; }))
+        && std::any_of(
+            srcPages.begin(), srcPages.end(), [](auto const& page) { return page->status() == PageStatus::LOCKED; }))
         throw LogicError("Cannot migrate a locked page between storage levels");
 
     SlotCount const numSlots = slotCountValueFromSize(srcPages.size());
@@ -3348,6 +3486,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             = updateSrc && !defrag && srcLevel != dstLevel && static_cast<bool>(mEventSink);
         // Source slot event merged with a pending write-through, per (source event, pending write).
         std::vector<std::pair<std::pair<CUevent, CUevent>, CachedCudaEvent>> mergedPendingWrites;
+        std::vector<SharedPtr<PageHolder>> deferredPinHolders;
         for (std::size_t i = 0; i < srcPages.size(); ++i)
         {
             if (updateSrc)
@@ -3392,9 +3531,9 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     pin->pinnedSlot = std::move(srcSlot);
                     pin->page = nullptr;
                     srcPages.at(i)->mColdPinCount = 0;
-                    pin->pageHolder.reset();
-                    mShadowPinsByPage.emplace(
-                        std::make_pair(static_cast<Page const*>(srcPages.at(i).get()), srcLevel), std::move(pin));
+                    deferredPinHolders.push_back(std::move(pin->pageHolder));
+                    mShadowPinsByPage[std::make_pair(static_cast<Page const*>(srcPages.at(i).get()), srcLevel)]
+                        .push_back(std::move(pin));
                 }
                 else if (retainSrcCopy && hasFinalContent(*srcPages.at(i)))
                 {
@@ -3483,7 +3622,10 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         {
             for (auto const& page : scheduled)
             {
-                scheduleForEviction(*page);
+                if (!page->scheduledForEviction() && isEvictable(*page))
+                {
+                    scheduleForEviction(*page);
+                }
             }
             scheduled.clear();
         });
@@ -3657,6 +3799,9 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> StorageManager::poolGroupDescs(CacheLeve
     auto const& mapping = poolGroupMapping(level);
     for (PoolGroupIndex pgIdx{0}; pgIdx < descList.size(); ++pgIdx)
     {
+        // Wait for progressive HostMem background fill so exported mappedRanges are PROT_READ|PROT_WRITE
+        // and safe for immediate RDMA/NIXL DRAM_SEG registration.
+        mLevels.at(level).storage->poolGroup(pgIdx).waitUsable();
         auto const& slotSizeList = slotSize(level, pgIdx);
         TypedVec<PoolIndex, PoolDesc> pools;
         pools.reserve(slotSizeList.size());
@@ -3670,9 +3815,22 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> StorageManager::poolGroupDescs(CacheLeve
         auto const lcs = mapping.lifeCycles(pgIdx);
         if (lcs.size() > 0)
         {
-            if (auto const layout = coldPageLayout(lcs[0]); layout.has_value())
+            if (auto const firstLayout = coldPageLayout(lcs[0]); firstLayout.has_value())
             {
-                subOffsets = layout->subPoolOffsets;
+                bool uniform = true;
+                for (int i = 1; i < lcs.size(); ++i)
+                {
+                    auto const other = coldPageLayout(lcs[i]);
+                    if (!other.has_value() || other->subPoolOffsets != firstLayout->subPoolOffsets)
+                    {
+                        uniform = false;
+                        break;
+                    }
+                }
+                if (uniform)
+                {
+                    subOffsets = firstLayout->subPoolOffsets;
+                }
             }
         }
         result.push_back(PoolGroupDesc{pgIdx, hostStorage.slotIndexUpperBound(pgIdx), descList.at(pgIdx),

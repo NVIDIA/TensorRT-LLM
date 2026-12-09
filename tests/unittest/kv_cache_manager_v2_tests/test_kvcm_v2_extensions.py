@@ -22,27 +22,50 @@ import unittest
 import torch
 from cuda.bindings import driver as cuda_driver
 
-from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttentionLayerConfig,
-    Batch,
-    BufferConfig,
-    CacheTier,
-    ColdOverflowCommitSpec,
-    ColdOverflowQuota,
-    CompactEventOp,
-    CompactEventSink,
-    CompactEventSinkConfig,
-    GpuCacheTierConfig,
-    HostCacheTierConfig,
-    KVCacheManager,
-    KVCacheManagerConfig,
-    PageRun,
-    ReuseScope,
-    SparseCacheConfig,
-    SsmLayerConfig,
-    _cpp_introspection,
-    sequence_to_blockchain_keys,
-)
+try:
+    from kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        Batch,
+        BufferConfig,
+        CacheTier,
+        ColdOverflowCommitSpec,
+        ColdOverflowQuota,
+        CompactEventOp,
+        CompactEventSink,
+        CompactEventSinkConfig,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        KVCacheManager,
+        KVCacheManagerConfig,
+        PageRun,
+        ReuseScope,
+        SparseCacheConfig,
+        SsmLayerConfig,
+        _cpp_introspection,
+        sequence_to_blockchain_keys,
+    )
+except ImportError:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        Batch,
+        BufferConfig,
+        CacheTier,
+        ColdOverflowCommitSpec,
+        ColdOverflowQuota,
+        CompactEventOp,
+        CompactEventSink,
+        CompactEventSinkConfig,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        KVCacheManager,
+        KVCacheManagerConfig,
+        PageRun,
+        ReuseScope,
+        SparseCacheConfig,
+        SsmLayerConfig,
+        _cpp_introspection,
+        sequence_to_blockchain_keys,
+    )
 
 
 def _ensure_cuda_context():
@@ -365,6 +388,12 @@ class TestKVCacheManagerV2Extensions(unittest.TestCase):
             self.assertEqual(len(pdesc.blocks), 2)
             self.assertEqual(pdesc.legal_recovery_points[-1], 8)
 
+            # Verify sink.config returns an isolated copy (mutations do not corrupt internal ring config).
+            cfg_copy = sink.config
+            orig_cap = cfg_copy.ring_capacity
+            cfg_copy.ring_capacity = 9999999
+            self.assertEqual(sink.config.ring_capacity, orig_cap)
+
             batch = sink.drain_batch()
             self.assertIsNotNone(batch)
             self.assertEqual(batch.header.seq_no, 1)
@@ -412,6 +441,7 @@ class TestKVCacheManagerV2Extensions(unittest.TestCase):
             self.assertTrue(req.resize(5, 5))
             req.stop_committing()
             batch.publish()
+            batch.wait_published()
 
             name = mgr.page_leases.name_of(req)
             pages = req.get_aggregated_page_indices(0, 0)
@@ -420,8 +450,18 @@ class TestKVCacheManagerV2Extensions(unittest.TestCase):
             self.assertEqual(mgr.page_leases.give_back([lease0]), [True])
 
             self.assertIsNone(mgr.page_leases.lease(name, [PageRun(0, 1, [pages[1]])], False))
+            # include_partial_units=False & unit_tokens=4 -> flushing 5 leaves partial unit unflushed.
             batch.flush_sparse_units([5, 0])
-            lease1 = mgr.page_leases.lease(name, [PageRun(0, 1, [pages[1]])], False)
+            self.assertIsNone(mgr.page_leases.lease(name, [PageRun(0, 1, [pages[1]])], False))
+            for t in (6, 7, 8):
+                self.assertTrue(req.resize(t, t - 1))
+                batch.publish()
+                batch.wait_published()
+                if t == 8:
+                    batch.flush_sparse_units([8, 0])
+                self.assertTrue(req.resize(t, t))
+            pages_full = req.get_aggregated_page_indices(0, 0)
+            lease1 = mgr.page_leases.lease(name, [PageRun(0, 1, [pages_full[1]])], False)
             self.assertIsNotNone(lease1)
             self.assertEqual(mgr.page_leases.give_back([lease1]), [True])
 
