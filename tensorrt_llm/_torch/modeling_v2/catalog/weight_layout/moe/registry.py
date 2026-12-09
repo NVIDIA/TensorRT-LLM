@@ -296,14 +296,16 @@ def build_moe_weight_layout(
             FC12 NVFP4 use SM107. Other architecture-dependent recipes,
             including generic triton_mxfp4, default to SM100.
         is_gated: Whether FC1 holds two projections.
-        with_bias: Include the kernel's bias packing when it changes the layout.
+        with_bias: Include the kernel's bias packing. For gated TRTLLM-Gen NVFP4,
+            ``fc31_alpha`` is the gate bias divisor. Pass ``fc31_up_alpha`` when the
+            up projection uses a different dequant scale.
         num_experts: Number of local experts in batched layout transforms.
         w4a16: B12x uses normalized block scales for W4A16.
         wint4_custom: Select W4A8_CUSTOM checkpoint weights and scales.
-        fused_gate_up: Use the DeepSeek fused loader's gate-first scale order.
+        fused_gate_up: Describe FC1 scales prepared from a fused DeepSeek gate/up checkpoint.
         fp8_qdq_cutlass: Use the CUTLASS FP8 QDQ slot alignment.
         act_dtype: Activation dtype for BF16/FP16 conversion and requantization.
-        mxfp8_scale_dtype: Input dtype to the MXFP8 numeric uint8 conversion.
+        mxfp8_scale_dtype: Checkpoint representation of the UE8M0 MXFP8 scale bytes.
         triton_swizzle: Enable the Triton MXFP4 hardware-specific layout.
         triton_num_warps: Select the Hopper Triton MXFP4 scale layout.
     """

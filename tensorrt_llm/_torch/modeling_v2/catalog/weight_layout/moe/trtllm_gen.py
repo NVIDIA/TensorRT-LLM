@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -130,7 +129,10 @@ def _trtllm_gen_nvfp4_padded_alignments(hidden_size: int, inter_part: int) -> Mo
 
 
 def _trtllm_gen_nvfp4(
-    params: _LayoutParams, *, variant: Literal["padded", "base", "w4a8"] = "padded"
+    params: _LayoutParams,
+    *,
+    variant: Literal["padded", "base", "w4a8"] = "padded",
+    situ: bool = False,
 ) -> MoEWeightLayout:
     if variant != "padded" and not params.is_gated:
         raise ValueError("Unpadded TRTLLM-Gen NVFP4 requires a gated FC1")
@@ -172,7 +174,39 @@ def _trtllm_gen_nvfp4(
         bias_dtype,
         scale_cols=scale_cols,
         padded_params=params if variant == "padded" else None,
+        situ=situ,
     )
+
+
+@dataclass(frozen=True)
+class _GatedFc1BiasScale:
+    """Normalize logical [up; gate] bias before permuting the channels."""
+
+    situ: bool
+
+    def apply(
+        self, x: torch.Tensor, ctx: Mapping[str, float | torch.Tensor] | None = None
+    ) -> torch.Tensor:
+        gate_scale = wt.AffineScale("fc31_alpha", "div", factor_axis=-2)
+        if ctx is None or "fc31_up_alpha" not in ctx:
+            return gate_scale.apply(x, ctx)
+        if self.situ:
+            # SiTu dequantizes both nonlinear branches with the gate scale.
+            gate_alpha = torch.as_tensor(ctx["fc31_alpha"], device=x.device).flatten()
+            up_alpha = torch.as_tensor(ctx["fc31_up_alpha"], device=x.device).flatten()
+            if not torch.all(gate_alpha == up_alpha):
+                raise ValueError("TRTLLM-Gen SiTu needs equal gate and up dequant scales")
+        up, gate = x.chunk(2, dim=-1)
+        up_scale = wt.AffineScale("fc31_up_alpha", "div", factor_axis=-2)
+        return torch.cat((up_scale.apply(up, ctx), gate_scale.apply(gate, ctx)), dim=-1)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "op": "GatedFc1BiasScale",
+            "gate": "fc31_alpha",
+            "up": "fc31_up_alpha",
+            "require_equal_scales": self.situ,
+        }
 
 
 def _trtllm_gen_nvfp4_storage(
@@ -184,6 +218,7 @@ def _trtllm_gen_nvfp4_storage(
     scale_cols: tuple[int, int] | None = None,
     padded_params: _LayoutParams | None = None,
     launch_shape: tuple[int, int] | None = None,
+    situ: bool = False,
 ) -> MoEWeightLayout:
     interleave = (wt.interleave_rows(1),) if half_order == "up_gate" else ()
     bias1 = bias2 = None
@@ -195,13 +230,16 @@ def _trtllm_gen_nvfp4_storage(
             rows = wt.round_up(padded_params.inter_part, alignments.fc1_n) * (
                 2 if interleave else 1
             )
-            fc1_prepare = (wt.Pad(exact_sizes=((-1, rows),)), wt.CastValue(_FP32))
+            fc1_prepare = (wt.Pad(exact_sizes=((-1, rows),)),)
         bias1 = _transform(
             fc1_bias_dtype,
+            wt.CastValue(fc1_bias_dtype),
+            _GatedFc1BiasScale(situ)
+            if interleave
+            else wt.AffineScale("fc31_alpha", "div", factor_axis=-2),
             *bias_interleave,
             *fc1_prepare,
             _BIAS_SHUFFLE,
-            wt.AffineScale("fc31_alpha", "div", factor_axis=-2),
             input_dtype_aliases=(_BF16, _FP16) if padded_params is not None else (),
         )
     if fc2_bias_dtype is not None:
@@ -312,16 +350,15 @@ def prepare_trtllm_gen_nvfp4_tp_shard(
     tp_size: int,
     tp_rank: int,
 ) -> torch.Tensor:
-    """Prepare a padded V1 NVFP4 checkpoint operand before the packing recipe.
+    """Prepare a TP shard for the padded TRTLLM-Gen NVFP4 layout.
 
     Pass one unpadded FC1 half (up or gate) or FC2 tensor, with optional leading
     expert dimensions. ``uint8`` carries two FP4 codes per byte; E4M3FN carries
     one scale per 16 K values, including a partial tail group.
     ``intermediate_size`` is the global width.
     Concatenate the two prepared gated FC1 halves in layout order before packing.
-    In the V1 FC2 fallback, the loader computes shard boundaries independently
-    for weights and scales. For I=720, TP=2, rank 1 starts at weight byte 192
-    (channel 384) and scale column 23. This helper reproduces those offsets.
+    Preserve logical TP boundaries when they contain whole 16-value groups.
+    Otherwise split at padded channel boundaries for both weights and scales.
     """
     if not 0 <= tp_rank < tp_size:
         raise ValueError(f"Invalid TP rank {tp_rank} for size {tp_size}")
@@ -344,47 +381,24 @@ def prepare_trtllm_gen_nvfp4_tp_shard(
     if not logical_inter:
         raise ValueError("The TP size must leave a positive intermediate width on each rank")
     align = _trtllm_gen_nvfp4_padded_alignments(hidden_size, logical_inter)
+    padded_inter = wt.round_up(logical_inter, align.fc1_n)
     local_rows, local_cols = (
-        (wt.round_up(logical_inter, align.fc1_n), wt.round_up(hidden_size, align.fc1_k) // group)
+        (padded_inter, wt.round_up(hidden_size, align.fc1_k) // group)
         if projection == "fc1"
         else (
             wt.round_up(hidden_size, align.fc2_n),
-            wt.round_up(logical_inter, align.fc2_k) // group,
+            padded_inter // group,
         )
     )
-    axis_group = 1 if projection == "fc1" else group
+    if padded_inter * tp_size < intermediate_size:
+        raise ValueError("NVFP4 intermediate channels do not fit the padded TP slots")
+    shard_channels = padded_inter
+    if intermediate_size % tp_size == 0 and logical_inter % _NVFP4_SF_GROUP == 0:
+        shard_channels = logical_inter
+    width = shard_channels if projection == "fc1" else shard_channels // group
     extent = tensor.size(axis)
-    if tp_size == 1:
-        width = extent
-    elif (
-        intermediate_size % tp_size == 0
-        and logical_inter % _NVFP4_SF_GROUP == 0
-        and logical_inter % align.fc1_n != 0
-    ):
-        width = logical_inter // axis_group
-    else:
-        # V1's FC2 scale fallback computes the alignment from scale columns,
-        # not from the weight's unpacked channel extent.
-        basis = (
-            (extent if tensor.dtype == _FP8 else extent * group)
-            if projection == "fc2"
-            else intermediate_size
-        )
-        alignment = math.lcm(align.fc1_n, _NVFP4_SF_GROUP, tp_size)
-        initial_width = wt.round_up(basis, alignment) // tp_size
-        if initial_width % align.fc1_n:
-            alignment = wt.round_up(initial_width, align.fc1_n) * tp_size
-        padded_extent = wt.round_up(extent, alignment // axis_group)
-        width = (padded_extent + tp_size - 1) // tp_size
-
-    if projection == "fc1" and width > local_rows:
-        raise ValueError(f"Legacy NVFP4 {projection} TP shard does not fit the padded layout")
-    # Only materialize the selected rank's shard, even if its logical end
-    # falls in the global zero-padding region. FC2 crops overwide shards
-    # to the destination after selecting the legacy rank boundary.
     begin = min(tp_rank * width, extent)
-    length = min(width, local_rows if projection == "fc1" else local_cols, extent - begin)
-    shard = tensor.narrow(axis, begin, length)
+    shard = tensor.narrow(axis, begin, min(width, extent - begin))
     return wt.Pad(exact_sizes=((-2, local_rows), (-1, local_cols))).apply(shard).contiguous()
 
 
@@ -423,7 +437,12 @@ def build_trtllm_gen_nvfp4_weight_layout(
     act_dtype: torch.dtype = _BF16,
     tp_size: int = 1,
 ) -> MoEWeightLayout:
-    """Build the ``MoEWeightLayout`` for TRTLLM-Gen NVFP4 weights and block scales."""
+    """Build the TRTLLM-Gen NVFP4 weight and block-scale reference.
+
+    For SwiGLU FC1 bias, pass the up projection's per-expert dequant scale as
+    ``fc31_up_alpha`` when it differs from the gate's ``fc31_alpha``. Omitting it
+    denotes a shared scale. SiTu requires a shared gate/up scale.
+    """
     if hidden_size <= 0 or inter_part <= 0 or tp_size <= 0:
         raise ValueError("hidden_size, inter_part, and tp_size must be positive")
     gen_act = _resolve_trtllm_gen_act(act_type)
@@ -448,7 +467,9 @@ def build_trtllm_gen_nvfp4_weight_layout(
         triton_num_warps=4,
         tp_size=tp_size,
     )
-    return _trtllm_gen_nvfp4(params, variant="padded" if use_padded else "base")
+    return _trtllm_gen_nvfp4(
+        params, variant="padded" if use_padded else "base", situ=gen_act == ActType_TrtllmGen.SiTu
+    )
 
 
 def build_trtllm_gen_nvfp4_launch_layout(
@@ -466,7 +487,9 @@ def build_trtllm_gen_nvfp4_launch_layout(
             bundle's logical hidden size may be smaller.
         inter_part: Intermediate size per partition, passed to the launcher as is.
         act_type: ``ActType_TrtllmGen`` value (0=SwiGlu, 1=Relu2, 2=Silu, 3=SiTu).
-        with_fc1_bias: Describe the optional FC1 bias, which is always FP32.
+        with_fc1_bias: Include the FP32 FC1 bias. SwiGLU accepts separate
+            ``fc31_up_alpha`` and ``fc31_alpha`` dequant scales, defaulting the up
+            scale to the gate scale. SiTu requires equal scales.
         with_fc2_bias: Describe the optional FC2 bias, which is always FP32.
 
     V1 checkpoint padding is a separate storage contract.
@@ -489,6 +512,7 @@ def build_trtllm_gen_nvfp4_launch_layout(
         _FP32 if with_fc1_bias else None,
         _FP32 if with_fc2_bias else None,
         launch_shape=(hidden_size, inter_part),
+        situ=gen_act == ActType_TrtllmGen.SiTu,
     )
 
 

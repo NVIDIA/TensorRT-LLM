@@ -608,6 +608,16 @@ def test_deepgemm_fp8_resmooth_and_one_packed_column_preserve_tma_stride() -> No
         layout.apply_fc2(weight)
 
 
+@pytest.mark.parametrize("sm", [100, 120])
+def test_deepgemm_fp8_resmooth_rejects_mixed_projection_block(sm: int) -> None:
+    # The 192 merged rows have two 128-row scale blocks, just like the two
+    # per-projection scales. The first block straddles up and gate at row 96.
+    with pytest.raises(ValueError, match="128-row aligned FC1 projection boundary"):
+        build_moe_weight_layout(
+            "DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm", sm=sm, inter_part=96, fused_gate_up=True
+        )
+
+
 @pytest.mark.parametrize(
     "scale_shape",
     [pytest.param((1, 1, 5), id="excess-k"), pytest.param((1, 2, 4), id="excess-m")],
@@ -716,6 +726,7 @@ def test_sm89_wint4_mixed_gemm_applies_register_order_and_signed_bias() -> None:
         (89, False, _BF16),
         (89, True, _BF16),
         (90, False, _BF16),
+        (90, False, torch.float16),
         (90, True, torch.float16),
     ],
 )
@@ -750,18 +761,18 @@ def test_wint4_scale_storage_and_normalization(
             with pytest.raises(KeyError, match=factor_name):
                 scale.apply(raw)
         packed = scale.apply(raw, {factor_name: divisors[:, None]} if not custom else None)
-        source_dtype = torch.float16 if sm == 89 else _BF16
-        expected = raw.to(source_dtype).view(act_dtype)
+        kernel_dtype = torch.float16 if sm == 89 else _BF16
+        expected = raw.to(kernel_dtype)
         if not custom:
-            expected = (expected.float() / divisors.to(act_dtype).float()[:, None, None]).to(
-                act_dtype
-            )
+            rounded_divisors = divisors.to(act_dtype).float()
+            expected = (expected.float() / rounded_divisors[:, None, None]).to(kernel_dtype)
         # A tile contains consecutive K groups for row 0, then row 1, etc.
         expected = torch.stack(
             [expected[..., start : start + tile].flatten(1) for start in range(0, groups, tile)],
             dim=1,
         )
-        _assert_bytes(packed, expected)
+        assert packed.dtype == act_dtype
+        _assert_bytes(packed.view(kernel_dtype), expected)
         assert packed.stride() == expected.stride()
 
 
@@ -794,18 +805,17 @@ def test_int8_woq_uses_sm80_byte_order_on_later_architectures() -> None:
     assert torch.all(packed_scale[:, 352:] == 1.0)
 
 
-def test_mxfp8_scale_cast_uses_numeric_values_before_swizzle() -> None:
-    e8m0 = torch.float8_e8m0fnu
-    layout = build_moe_weight_layout("MXFP8CutlassFusedMoEMethod", mxfp8_scale_dtype=e8m0)
+@pytest.mark.parametrize("dtype", [_U8, torch.float8_e8m0fnu])
+def test_mxfp8_scale_swizzle_preserves_exponent_bytes(dtype: torch.dtype) -> None:
+    layout = build_moe_weight_layout("MXFP8CutlassFusedMoEMethod", mxfp8_scale_dtype=dtype)
     assert layout.fc1_scale is not None
-    exponent_codes = torch.tensor([125, 126, 127, 128], dtype=_U8).expand(128, 4).contiguous()
-    packed = layout.fc1_scale.apply(exponent_codes.view(e8m0)).view(_U8)
+    codes = (torch.arange(128)[:, None] + torch.arange(4)[None, :] + 64).to(_U8)
+    packed = layout.fc1_scale.apply(codes.view(dtype))
 
-    # These E8M0 codes denote 0.25, 0.5, 1 and 2. Casting truncates the first
-    # two values. Treating the same input as bytes would keep the exponent codes.
-    assert packed[0].tolist() == [0, 0, 1, 2]
-    assert packed.shape == exponent_codes.shape
-    assert not torch.equal(packed, exponent_codes)
+    # Each group of four packed rows takes one row from each of the four 32-row groups.
+    row = torch.arange(128)
+    expected = codes[(row % 4) * 32 + row // 4]
+    _assert_bytes(packed, expected.view(_I32))
 
 
 def test_mxfp8_cutedsl_requires_512_element_fc1_k_alignment() -> None:
@@ -872,6 +882,33 @@ def test_layout_lookup_rejects_unknown_method_and_unsupported_wint4_sm() -> None
         build_moe_weight_layout("unknown_method")
     with pytest.raises(ValueError, match="does not support SM80"):
         build_moe_weight_layout("WInt4AFP8FusedMoEMethod", sm=80, wint4_custom=True)
+
+
+@pytest.mark.parametrize(("inter", "gated"), [(176, True), (180, True), (180, False)])
+def test_cutlass_fp8_qdq_fc1_projection_padding(inter: int, gated: bool) -> None:
+    hidden = 32
+    layout = build_moe_weight_layout(
+        "cutlass_fp8_qdq", hidden_size=hidden, inter_part=inter, is_gated=gated, with_bias=True
+    )
+    values = [1, 2] if gated else [1]
+    bias = torch.cat([torch.full((inter,), value, dtype=_BF16) for value in values])
+    weight = bias[:, None].expand(-1, hidden).to(_FP8)
+    packed, _, packed_bias = layout.apply_fc1(
+        weight, bias=bias, ctx={"half_scale": 1.0, "max_half_scale": 1.0}
+    )
+    down = layout.fc2_weight.apply(torch.ones((hidden, inter), dtype=_FP8))
+    assert down.shape == (hidden, 192)
+    assert packed_bias is not None
+    expected_bias = torch.zeros(len(values), 192, dtype=_BF16)
+    for expected_half, value in zip(expected_bias, values, strict=True):
+        expected_half[:inter] = value
+    _assert_bytes(packed_bias, expected_bias.flatten())
+    _assert_bytes(packed, expected_bias.reshape(-1, 1).expand(-1, hidden).to(_FP8))
+
+
+def test_cutlass_fp8_qdq_requires_aligned_hidden_size() -> None:
+    with pytest.raises(ValueError, match="hidden_size divisible by 32"):
+        build_moe_weight_layout("cutlass_fp8_qdq", hidden_size=528)
 
 
 def test_fp8_qdq_requantizes_fc1_halves_to_the_common_scale() -> None:

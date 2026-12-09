@@ -30,42 +30,64 @@ __all__ = [
 
 
 def prepare_deepseek_fused_fc1_scale(
-    fused_scale: torch.Tensor, *, tp_size: int = 1, tp_rank: int = 0
+    fused_scale: torch.Tensor,
+    *,
+    intermediate_size: int | None = None,
+    tp_size: int = 1,
+    tp_rank: int = 0,
 ) -> torch.Tensor:
-    """Prepare the FC1 block scales read by the legacy fused checkpoint loader.
+    """Shard gate and up block scales on the same channel boundaries as their FC1 weights.
 
     Args:
-        fused_scale: FP32 checkpoint tensor with shape ``[..., K_blocks, 2 * N_blocks]``.
-            Gate blocks precede up blocks in its last dimension.
-        tp_size: Number of ranks sharing the merged output block axis.
-        tp_rank: Index of the rank within that axis.
+        fused_scale: FP32 checkpoint grid shaped ``[..., K_blocks, 2 * N_blocks]``,
+            with gate blocks before up blocks.
+        intermediate_size: Global channels per projection. Defaults to the width of fully
+            occupied 128-row blocks. Supply the actual width for a partial final block.
+        tp_size: Number of ranks sharing each projection.
+        tp_rank: Index of the rank within the TP group.
 
     Returns:
-        The TP-local FP32 scale grid in ``[..., N_local_blocks, K_blocks]`` order.
+        The local per-projection scale grid in ``[up; gate]`` order. A kernel packing the
+        projections on one block axis also requires a block-aligned projection boundary.
     """
-    if fused_scale.ndim < 2 or fused_scale.size(-1) % 2:
-        raise ValueError("Fused DeepSeek FC1 scales require equal gate and up block counts")
-    if fused_scale.dtype != _FP32:
-        raise TypeError("Fused DeepSeek FC1 scales must be FP32")
+    block_size = 128
     if not 0 <= tp_rank < tp_size:
         raise ValueError(f"Expected 0 <= tp_rank < tp_size, got {tp_rank}, {tp_size}")
-    # The loader shards the merged axis, while the destination allocates whole
-    # blocks for each local projection. A one-row shard broadcasts into both halves.
-    merged_blocks = fused_scale.size(-1)
-    shard_blocks = ceil_div(merged_blocks, tp_size)
-    start = tp_rank * shard_blocks
-    shard = fused_scale[..., start : start + shard_blocks].transpose(-2, -1)
-    local_blocks = 2 * ceil_div(merged_blocks // 2, tp_size)
-    if shard.size(-2) not in (1, local_blocks):
-        raise ValueError(f"Cannot copy {shard.size(-2)} merged scale rows into {local_blocks} rows")
-    return shard.expand(*shard.shape[:-2], local_blocks, shard.size(-1)).contiguous()
+    if fused_scale.ndim < 2 or fused_scale.size(-1) == 0 or fused_scale.size(-1) % 2:
+        raise ValueError("Fused FC1 scales require equal, nonempty gate and up block counts")
+    if fused_scale.dtype != _FP32:
+        raise TypeError("Fused DeepSeek FC1 scales must be FP32")
+
+    blocks = fused_scale.size(-1) // 2
+    if intermediate_size is None:
+        intermediate_size = blocks * block_size
+    if intermediate_size <= 0 or ceil_div(intermediate_size, block_size) != blocks:
+        raise ValueError("FC1 scale grid must have one block per 128 channels in each projection")
+    width = ceil_div(intermediate_size, tp_size)
+    start = tp_rank * width
+    end = min(start + width, intermediate_size)
+    if start >= end:
+        raise ValueError("FC1 TP shard contains no channels")
+
+    scales = fused_scale.unflatten(-1, (2, blocks))
+    first_block, last_block = start // block_size, (end - 1) // block_size
+    # A local block starting mid-checkpoint-block can span two checkpoint scales.
+    if start % block_size and first_block != last_block:
+        left = scales[..., first_block:last_block]
+        right = scales[..., first_block + 1 : last_block + 1]
+        if not torch.equal(left, right):
+            raise ValueError(
+                "A local FC1 scale block overlaps checkpoint blocks with different scales"
+            )
+    local_blocks = ceil_div(end - start, block_size)
+    gate, up = scales[..., first_block : first_block + local_blocks].unbind(-2)
+    return torch.cat((up, gate), dim=-1).transpose(-2, -1).contiguous()
 
 
 def _deepseek_fp8_block_scales(params: _LayoutParams) -> MoEWeightLayout:
     if not params.is_gated:
         raise ValueError("DeepSeek FP8 block scales require a gated FC1")
     weight, scale = _transform(_FP8, ROW_MAJOR_2D), _transform(_FP32, ROW_MAJOR_2D)
-    # FUSED_GATE_UP_PROJ leaves the merged block scales gate-first.
     return MoEWeightLayout(
         params.up_gate,
         MoEAlignments(),
@@ -73,7 +95,7 @@ def _deepseek_fp8_block_scales(params: _LayoutParams) -> MoEWeightLayout:
         weight,
         scale,
         scale,
-        fc1_scale_half_order=params.gate_up if params.fused_gate_up else None,
+        fc1_scale_half_order=params.up_gate if params.fused_gate_up else None,
     )
 
 
@@ -81,6 +103,11 @@ def _deepgemm_fp8_block_scales(params: _LayoutParams) -> MoEWeightLayout:
     layout = _deepseek_fp8_block_scales(params)
     if params.sm is not None and not (is_sm_100f(params.sm) or is_sm_120f(params.sm)):
         return layout
+    # Resmoothing groups the merged [up; gate] weights in contiguous 128-row blocks.
+    if params.inter_part % 128:
+        raise ValueError(
+            "DeepGEMM FP8 resmoothing requires a 128-row aligned FC1 projection boundary"
+        )
     scale = deepgemm_tma_ue8m0_scale_transform()
     return MoEWeightLayout(
         layout.fc1_half_order,

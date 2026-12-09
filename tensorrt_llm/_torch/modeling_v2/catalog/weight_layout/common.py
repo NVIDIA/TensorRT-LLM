@@ -122,11 +122,15 @@ def mxfp8_block_scale_sf_transform(
     *,
     row_steps: tuple[wt.TransformPrimitive, ...] = (),
 ) -> wt.WeightTransform:
-    """Pack UE8M0 MXFP8 block scales into R128c4 swizzled int32 storage."""
+    """Pack raw or typed UE8M0 block scales into R128c4 swizzled int32 storage."""
+    scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
+    if scale_dtype not in scale_dtypes:
+        raise TypeError(f"MXFP8 block scales must use uint8 or float8_e8m0fnu, got {scale_dtype}")
     return wt.WeightTransform(
         scale_dtype,
-        (wt.CastValue(_U8), *row_steps, SWIZZLE_128X4, wt.DtypeView(_I32)),
+        (wt.DtypeView(_U8), *row_steps, SWIZZLE_128X4, wt.DtypeView(_I32)),
         _I32,
+        input_dtype_aliases=tuple(dtype for dtype in scale_dtypes if dtype != scale_dtype),
     )
 
 

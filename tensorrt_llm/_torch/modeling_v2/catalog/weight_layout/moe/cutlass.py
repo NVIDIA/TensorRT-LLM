@@ -53,15 +53,12 @@ from .spec import (
 )
 
 
-def _cutlass_identity_bias(params: _LayoutParams) -> wt.WeightTransform | None:
+def _cutlass_identity_bias(
+    params: _LayoutParams, *steps: wt.TransformPrimitive
+) -> wt.WeightTransform | None:
     if not params.with_bias:
         return None
-    aliases = tuple(
-        dtype
-        for dtype in (_FP16, _BF16)
-        if dtype != params.act_dtype and dtype.itemsize == params.act_dtype.itemsize
-    )
-    return _transform(params.act_dtype, wt.DtypeView(params.act_dtype), input_dtype_aliases=aliases)
+    return _transform(params.act_dtype, wt.DtypeView(params.act_dtype), *steps)
 
 
 def _cutlass_unquantized(params: _LayoutParams) -> MoEWeightLayout:
@@ -73,24 +70,39 @@ def _cutlass_unquantized(params: _LayoutParams) -> MoEWeightLayout:
 
 
 def _cutlass_fp8_qdq(params: _LayoutParams) -> MoEWeightLayout:
-    fc1_pad = fc2_pad = ()
+    fc1_pad: tuple[wt.TransformPrimitive, ...] = ()
+    fc2_pad: tuple[wt.TransformPrimitive, ...] = ()
+    bias_pad: tuple[wt.TransformPrimitive, ...] = ()
     if params.fp8_qdq_cutlass:
-        fc1_pad = (wt.Pad(aligns=((-2, 32), (-1, 16))),)
-        fc2_pad = (wt.Pad(aligns=((-2, 32), (-1, 32))),)
+        if params.hidden_size % 32:
+            raise ValueError("CUTLASS FP8 QDQ requires hidden_size divisible by 32")
+        # The kernel takes its gate offset from FC2 K. Keep one padded FC2-width
+        # slot per FC1 projection, including its bias.
+        rows = wt.Pad(aligns=((-2, 32),))
+        if params.is_gated:
+            fc1_pad = (
+                wt.ReshapePermute(((2, -1), (-1,)), (0, 1, 2), out_groups=((0,), (1,), (2,))),
+                rows,
+                wt.ReshapePermute(((2,), (-1,), (-1,)), (0, 1, 2), out_groups=((0, 1), (2,))),
+            )
+            bias_pad = _pad_each_half(32)
+        else:
+            fc1_pad = (rows,)
+            bias_pad = (wt.Pad(aligns=((-1, 32),)),)
+        fc2_pad = (wt.Pad(aligns=((-1, 32),)),)
     requant = Fp8FusedShardRequant(
         params.act_dtype,
         num_shards=2 if params.is_gated else 1,
         tag=params.up_gate,
         preserve_odd_tail=not params.is_gated,
     )
-    bias = _cutlass_identity_bias(params)
     return MoEWeightLayout(
         params.up_gate,
         MoEAlignments(),
         _transform(_FP8, requant, *fc1_pad, ROW_MAJOR_2D),
         _transform(_FP8, *fc2_pad, ROW_MAJOR_2D),
-        fc1_bias=bias,
-        fc2_bias=bias,
+        fc1_bias=_cutlass_identity_bias(params, *bias_pad),
+        fc2_bias=_cutlass_identity_bias(params),
     )
 
 
@@ -139,26 +151,31 @@ def _cutlass_int8_woq(params: _LayoutParams) -> MoEWeightLayout:
 
 @dataclass(frozen=True)
 class _WInt4ScaleNormalization:
-    """Divide the activation-dtype group scales by the expert's rounded weight_scale_2."""
+    """Normalize kernel-dtype group scales with the divisor rounded as it is for alpha."""
 
     factor: str
+    divisor_dtype: torch.dtype
 
     def apply(
         self, x: torch.Tensor, ctx: Mapping[str, torch.Tensor | float] | None = None
     ) -> torch.Tensor:
         if ctx is None or self.factor not in ctx:
             raise KeyError(f"Missing WInt4 scale divisor {self.factor!r}")
-        divisor = torch.as_tensor(ctx[self.factor], dtype=x.dtype, device=x.device)
+        divisor = torch.as_tensor(ctx[self.factor], dtype=self.divisor_dtype, device=x.device)
         if divisor.numel() == 1:
             divisor = divisor.reshape(())
         elif x.ndim == 3 and divisor.size(0) == x.size(0) and divisor.numel() == x.size(0):
             divisor = divisor.reshape(-1, 1, 1)
         else:
             raise ValueError(f"{self.factor} must be a scalar or have one value per expert")
-        return x.to(torch.float32, copy=True).div_(divisor.float()).to(x.dtype)
+        return (x.float() / divisor.float()).to(x.dtype)
 
     def to_dict(self) -> dict[str, object]:
-        return {"op": "WInt4ScaleNormalization", "factor": self.factor}
+        return {
+            "op": "WInt4ScaleNormalization",
+            "factor": self.factor,
+            "divisor_dtype": str(self.divisor_dtype).removeprefix("torch."),
+        }
 
 
 def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
@@ -190,13 +207,15 @@ def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
                 tile = 4
             elif cols % 256 == 0:
                 tile = 2
-        normalize = () if params.wint4_custom else (_WInt4ScaleNormalization(factor),)
+        normalize = (
+            () if params.wint4_custom else (_WInt4ScaleNormalization(factor, params.act_dtype),)
+        )
         return _transform(
             params.act_dtype,
             wt.CastValue(_FP16 if sm == 89 else _BF16),
-            wt.DtypeView(params.act_dtype),
             *normalize,
             group_scale_interleave(tile),
+            wt.DtypeView(params.act_dtype),
             input_dtype_aliases=_scale_input_aliases(params.act_dtype),
         )
 
@@ -235,10 +254,9 @@ def prepare_wfp4_a16_tp_shard(
     """Prepare one checkpoint operand for the SM90 WFP4A16 layout.
 
     Supply one FC1 half or the full FC2 tensor, optionally batched over experts.
-    Concatenate prepared FC1 halves in layout order before packing. Each rank
-    starts at the ceil-divided checkpoint offset in stored elements and fills
-    a slot sized from the padded local intermediate width in unpacked channels.
-    FC2 bias is replicated across TP ranks.
+    Concatenate prepared FC1 halves in layout order before packing. All operands
+    use the same interval in intermediate channels, starting on a 32-value
+    scale group. FC2 bias is replicated across TP ranks.
     """
     if not 0 <= tp_rank < tp_size or min(hidden_size, intermediate_size // tp_size) <= 0:
         raise ValueError("Expected positive WFP4A16 dimensions and a valid TP rank")
@@ -254,36 +272,21 @@ def prepare_wfp4_a16_tp_shard(
     if tensor.shape[-len(shape) :] != shape:
         raise ValueError(f"Expected WFP4A16 {projection} {component} trailing shape {shape}")
     padded_hidden = wt.round_up(hidden_size, 128)
+    padded_inter = wt.round_up(intermediate_size // tp_size, 128)
+    shard_channels = wt.round_up(ceil_div(intermediate_size, tp_size), 32)
+    if shard_channels > padded_inter:
+        raise ValueError("WFP4A16 intermediate channels do not fit the padded TP slots")
     if bias and not fc1:
         return wt.Pad(exact_sizes=((-1, padded_hidden),)).apply(tensor)
 
-    padded_inter = wt.round_up(intermediate_size // tp_size, 128)
     local_rows, local_cols = (padded_inter, padded_hidden) if fc1 else (padded_hidden, padded_inter)
     target = (local_rows,) if bias else (local_rows, local_cols // group)
     axis = -2 if fc1 and not bias else -1
+    width = shard_channels if fc1 else shard_channels // group
     extent = tensor.size(axis)
-    width = ceil_div(extent, tp_size)
-    # The V1 loader replicates singleton axes. Its pad crops a shard that exceeds the slot.
-    start = 0 if extent == 1 else min(tp_rank * width, extent)
-    shard = tensor.narrow(axis, start, min(width, extent - start, target[axis]))
+    start = min(tp_rank * width, extent)
+    shard = tensor.narrow(axis, start, min(width, extent - start))
     return wt.Pad(exact_sizes=tuple(enumerate(target, -len(target)))).apply(shard)
-
-
-def prepare_wfp4_a16_fc2_scale(
-    down_scale: torch.Tensor, *, tp_size: int = 1, tp_rank: int = 0
-) -> torch.Tensor:
-    """Prepare FC2 checkpoint scales shaped [..., hidden, intermediate / 32]."""
-    if down_scale.ndim < 2:
-        raise ValueError("Expected WFP4A16 FC2 scales with hidden and group axes")
-    return prepare_wfp4_a16_tp_shard(
-        down_scale,
-        projection="fc2",
-        component="scale",
-        hidden_size=down_scale.size(-2),
-        intermediate_size=down_scale.size(-1) * 32,
-        tp_size=tp_size,
-        tp_rank=tp_rank,
-    )
 
 
 def _cutlass_wfp4_a16(params: _LayoutParams) -> MoEWeightLayout:

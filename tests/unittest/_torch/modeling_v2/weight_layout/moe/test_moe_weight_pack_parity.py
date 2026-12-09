@@ -13,7 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare the independent layouts with existing MoE weight preparation."""
+"""Check MoE packing against V1 loaders and independent checkpoint coordinates.
+
+For uneven TP shards, compare decoded values with their global checkpoint
+channels so that a shared loader and reference error cannot pass by parity.
+"""
 
 from functools import partial
 from types import SimpleNamespace
@@ -422,22 +426,33 @@ def test_sm90_wint4_vanilla_checkpoint_scales_match_legacy(monkeypatch: pytest.M
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(("tp_size", "tp_rank"), [(1, 0), (2, 0), (2, 1)])
-def test_deepseek_fp8_fused_checkpoint_scale_order_matches_legacy(
+def test_deepseek_fused_fp8_scale_sharding_matches_per_projection(
     tp_size: int, tp_rank: int
 ) -> None:
     layout = build_moe_weight_layout("DeepSeekFP8BlockScalesFusedMoEMethod", fused_gate_up=True)
+    assert layout.fc1_half_order == layout.fc1_scale_half_order == "up_gate"
     assert layout.fc1_scale is not None and layout.fc2_scale is not None
     gate_scale = torch.tensor([[0.5, 0.25], [0.125, 0.0625]])
     up_scale = torch.tensor([[2.0, 4.0], [8.0, 16.0]])
     down_scale = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    fused = torch.cat((gate_scale, up_scale)).T.unsqueeze(0)
+    logical_fc1 = prepare_deepseek_fused_fc1_scale(
+        fused, intermediate_size=256, tp_size=tp_size, tp_rank=tp_rank
+    )
+    packed_fc1 = layout.fc1_scale.apply(logical_fc1)
+    expected_up = up_scale.chunk(tp_size, dim=0)[tp_rank]
+    expected_gate = gate_scale.chunk(tp_size, dim=0)[tp_rank]
+    _assert_bit_equal(packed_fc1[0], torch.cat((expected_up, expected_gate)))
+
     weights = {
-        "gate_up_proj_weight_scale": torch.cat((gate_scale, up_scale)).T.unsqueeze(0),
-        "down_proj_weight_scale": down_scale.T.unsqueeze(0),
+        "0.w1.weight_scale_inv": gate_scale,
+        "0.w3.weight_scale_inv": up_scale,
+        "0.w2.weight_scale_inv": down_scale,
     }
     module = nn.Module()
     module.tp_size = tp_size
     module.tp_rank = tp_rank
-    module.weight_loading_mode = legacy.MoEWeightLoadingMode.FUSED_GATE_UP_PROJ
+    module.weight_loading_mode = legacy.MoEWeightLoadingMode.VANILLA
     module.hidden_size = 256
     module.intermediate_size_per_partition = 256 // tp_size
     module.expert_size_per_partition = 1
@@ -449,54 +464,33 @@ def test_deepseek_fp8_fused_checkpoint_scale_order_matches_legacy(
     method.load_expert_all_weight_scale_fp8_block_scale(
         module, weights, [0], actual_fc1, actual_fc2, device=torch.device("cpu")
     )
-    logical_fc1 = prepare_deepseek_fused_fc1_scale(
-        weights["gate_up_proj_weight_scale"], tp_size=tp_size, tp_rank=tp_rank
-    )
+    _assert_bit_equal(actual_fc1, packed_fc1)
     logical_fc2 = prepare_logical_fc2(down_scale, tp_size=tp_size, tp_rank=tp_rank)
-    _assert_bit_equal(actual_fc1, layout.fc1_scale.apply(logical_fc1))
     _assert_bit_equal(actual_fc2[0], layout.fc2_scale.apply(logical_fc2))
-    assert layout.fc1_half_order == "up_gate"
-    # At TP1 the wrong order swaps halves. At TP2 even the right half order
-    # gives the wrong rank ownership if gate and up are sharded separately.
-    wrong_half_order = (
-        layout.fc1_half_order
-        if tp_size == 1
-        else layout.fc1_scale_half_order or layout.fc1_half_order
-    )
-    wrong_fc1 = prepare_logical_fc1(
-        up_scale, gate_scale, half_order=wrong_half_order, tp_size=tp_size, tp_rank=tp_rank
-    )
-    assert wrong_fc1.shape == actual_fc1[0].shape
-    assert not torch.equal(actual_fc1[0], wrong_fc1)
 
 
 @pytest.mark.cpu_only
-def test_deepseek_fused_scale_broadcasts_a_tp_shard_into_both_local_blocks() -> None:
-    module = nn.Module()
-    module.weight_loading_mode = legacy.MoEWeightLoadingMode.FUSED_GATE_UP_PROJ
-    module.hidden_size = 512
-    module.intermediate_size_per_partition = 64
-    module.expert_size_per_partition = 1
-    module.tp_size = 2
-    module.bias = False
-    method = legacy.DeepSeekFP8BlockScalesFusedMoEMethod()
-    method.create_weights(module)
-    # Each projection has one global 128-row block. Each rank receives one row
-    # of the merged scale grid and stores it in both 64-row projections.
-    fused = torch.arange(1, 9, dtype=torch.float32).reshape(1, 4, 2)
-    for rank in range(module.tp_size):
-        module.tp_rank = rank
-        method.load_expert_all_weight_scale_fp8_block_scale(
-            module,
-            {"gate_up_proj_weight_scale": fused},
-            [0],
-            module.w3_w1_weight_scaling_factor,
-            module.w2_weight_scaling_factor,
-            device=torch.device("cpu"),
-        )
-        packed = prepare_deepseek_fused_fc1_scale(fused, tp_size=2, tp_rank=rank)
-        _assert_bit_equal(packed, module.w3_w1_weight_scaling_factor)
-        _assert_bit_equal(packed, fused[..., rank].unsqueeze(1).expand(1, 2, 4))
+def test_deepseek_fused_fp8_scales_for_partial_blocks() -> None:
+    # Both ranks own half of global block 0 in each projection.
+    fused = torch.tensor([[1.0, 4.0]])
+    for rank in range(2):
+        shard = prepare_deepseek_fused_fc1_scale(fused, tp_size=2, tp_rank=rank)
+        _assert_bit_equal(shard, torch.tensor([[4.0], [1.0]]))
+
+    fused = torch.tensor([[1.0, 2.0, 4.0, 8.0]])
+    # TP1 keeps the partial second block. At TP2, rank 1 owns channels [96, 192),
+    # which span two checkpoint blocks but share one local scale per projection.
+    shard = prepare_deepseek_fused_fc1_scale(fused, intermediate_size=192)
+    _assert_bit_equal(shard, torch.tensor([[4.0], [8.0], [1.0], [2.0]]))
+    with pytest.raises(ValueError, match="overlaps checkpoint blocks with different scales"):
+        prepare_deepseek_fused_fc1_scale(fused, intermediate_size=192, tp_size=2, tp_rank=1)
+    equal_blocks = torch.tensor([[1.0, 1.0, 4.0, 4.0]])
+    shard = prepare_deepseek_fused_fc1_scale(
+        equal_blocks, intermediate_size=192, tp_size=2, tp_rank=1
+    )
+    _assert_bit_equal(shard, torch.tensor([[4.0], [1.0]]))
+    with pytest.raises(ValueError, match="one block per 128 channels"):
+        prepare_deepseek_fused_fc1_scale(equal_blocks, intermediate_size=128)
 
 
 @pytest.mark.cpu_only
@@ -557,14 +551,67 @@ def test_cutlass_mxfp4_bias_pack_matches_legacy(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("tp_size", "tp_rank", "padded_inter"), [(4, 1, 768), (7, 6, 512)])
-def test_wfp4_a16_uneven_checkpoint_shards_match_legacy(
-    tp_size: int,
-    tp_rank: int,
-    padded_inter: int,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # TP4 splits only the FC2 group scales unevenly. TP7 also splits FC1 rows and FC2 weight bytes unevenly.
+@pytest.mark.parametrize(("tp_size", "shard_channels"), [(4, 736), (7, 416), (8, 384)])
+def test_wfp4_a16_shards_share_checkpoint_channels(tp_size: int, shard_channels: int) -> None:
+    hidden, inter = 32, 2880
+    # FP4 0x2 is +1.0. Vary the sign by channel to identify the weight bytes;
+    # vary the scale by group so a misaligned scale changes the decoded value.
+    codes = (torch.arange(inter) % 5 == 0).to(torch.uint8) * 8 + 2
+    down = (codes[::2] | (codes[1::2] << 4)).expand(hidden, -1)
+    exponents = (torch.arange(inter // 32) % 7 + 124).to(torch.uint8).expand(hidden, -1)
+    row_ids = torch.arange(inter)
+    fc1_bias = row_ids.float()
+    fc1_weights = (row_ids % 251).byte()[:, None].expand(-1, hidden // 2)
+    fc1_scales = (row_ids % 193).byte()[:, None]
+
+    def dequantize(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+        nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten()
+        magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        values = magnitudes[(nibbles & 7).long()] * torch.where(nibbles < 8, 1.0, -1.0)
+        return values * torch.exp2(scales.float() - 127).repeat_interleave(32)
+
+    expected = dequantize(down[0], exponents[0])
+    decoded = []
+    for rank in range(tp_size):
+        prepare = partial(
+            prepare_wfp4_a16_tp_shard,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            tp_size=tp_size,
+            tp_rank=rank,
+        )
+        start = rank * shard_channels
+        end = min(start + shard_channels, inter)
+        count = end - start
+        actual_bias = prepare(fc1_bias, projection="fc1", component="bias")
+        assert torch.equal(actual_bias[:count], fc1_bias[start:end])
+        assert torch.count_nonzero(actual_bias[count:]) == 0
+        for component, operand in (("weight", fc1_weights), ("scale", fc1_scales)):
+            shard = prepare(operand, projection="fc1", component=component)
+            assert torch.equal(shard[:count, : operand.shape[1]], operand[start:end])
+        weight = prepare(down, projection="fc2", component="weight")
+        scale = prepare(exponents, projection="fc2", component="scale")
+        decoded.append(dequantize(weight[0], scale[0])[:count])
+    assert torch.equal(torch.cat(decoded), expected)
+
+
+@pytest.mark.cpu_only
+def test_wfp4_a16_rejects_insufficient_tp_storage() -> None:
+    with pytest.raises(ValueError, match="do not fit"):
+        prepare_wfp4_a16_tp_shard(
+            torch.zeros(32, 9, dtype=torch.uint8),
+            projection="fc2",
+            component="scale",
+            hidden_size=32,
+            intermediate_size=257,
+            tp_size=2,
+            tp_rank=0,
+        )
+
+
+@pytest.mark.cpu_only
+def test_wfp4_a16_group_aligned_shard_matches_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    tp_size, tp_rank, padded_inter = 2, 1, 1536
     hidden, inter = 96, 2880
     module = nn.Module()
     module.hidden_size = 128
@@ -643,7 +690,7 @@ def test_cutlass_identity_bias_matches_legacy(method: type) -> None:
     )
     producer = method()
     module = SimpleNamespace(tp_size=1, tp_rank=0)
-    raw = torch.arange(256, dtype=torch.float16)
+    raw = torch.arange(256, dtype=torch.bfloat16)
     up, gate = raw[::2], raw[1::2]
     actual_fc1 = torch.empty(256, dtype=torch.bfloat16)
     actual_fc2 = torch.empty(128, dtype=torch.bfloat16)
@@ -659,14 +706,14 @@ def test_cutlass_identity_bias_matches_legacy(method: type) -> None:
         ),
         (layout.apply_fc2, (128, 128), layout.fc2_weight.input_dtype, up, actual_fc2),
     ):
-        _, _, packed_bias = apply(
-            torch.zeros(shape, dtype=dtype),
-            bias=bias,
-            ctx={"half_scale": 1.0, "max_half_scale": 1.0},
-        )
+        weight = torch.zeros(shape, dtype=dtype)
+        ctx = {"half_scale": 1.0, "max_half_scale": 1.0}
+        _, _, packed_bias = apply(weight, bias=bias, ctx=ctx)
         assert packed_bias is not None
         _assert_bit_equal(packed_bias, expected)
         assert packed_bias.stride() == expected.stride()
+        with pytest.raises(TypeError, match="Expected input dtype"):
+            apply(weight, bias=bias.to(torch.float16), ctx=ctx)
 
 
 @pytest.mark.cpu_only

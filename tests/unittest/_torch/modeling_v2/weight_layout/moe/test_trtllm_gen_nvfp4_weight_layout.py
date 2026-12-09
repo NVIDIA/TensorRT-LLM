@@ -276,6 +276,37 @@ def test_launch_validation_rejects_wrong_bundle_type_and_bad_geometry() -> None:
         _validate_launch_bundle(bad_quant_scale, act_type=0)
 
 
+@pytest.mark.parametrize("launch", [False, True], ids=["checkpoint", "launch"])
+def test_nvfp4_gated_bias_uses_each_projections_dequant_scale(launch: bool) -> None:
+    layout = (
+        build_trtllm_gen_nvfp4_launch_layout(512, 128, with_fc1_bias=True)
+        if launch
+        else build_trtllm_gen_nvfp4_weight_layout(512, 128, with_bias=True, padded=True)
+    )
+    assert layout.fc1_bias is not None
+    # [up; gate], two experts with opposite scale ratios.
+    logical = torch.cat((torch.full((2, 128), 6.0), torch.full((2, 128), 10.0)), dim=1)
+    ctx = {"fc31_alpha": torch.tensor([2.0, 4.0]), "fc31_up_alpha": torch.tensor([4.0, 2.0])}
+    packed = layout.fc1_bias.apply(logical, ctx)
+    indices = get_reorder_rows_for_gated_act_gemm_row_indices(logical[0])[
+        get_shuffle_matrix_a_row_indices(logical[0], epilogue_tile_m=128)
+    ]
+    normalized = torch.empty_like(logical)
+    normalized[:, indices] = packed
+    up, gate = normalized.chunk(2, dim=1)
+    assert torch.equal(up * ctx["fc31_up_alpha"][:, None], logical[:, :128])
+    assert torch.equal(gate * ctx["fc31_alpha"][:, None], logical[:, 128:])
+
+
+def test_nvfp4_situ_bias_requires_one_dequant_scale() -> None:
+    layout = build_trtllm_gen_nvfp4_launch_layout(
+        512, 128, act_type=ActType_TrtllmGen.SiTu, with_fc1_bias=True
+    )
+    assert layout.fc1_bias is not None
+    with pytest.raises(ValueError, match="SiTu needs equal gate and up"):
+        layout.fc1_bias.apply(torch.ones(256), {"fc31_alpha": 2.0, "fc31_up_alpha": 4.0})
+
+
 @pytest.mark.parametrize(
     ("method", "fc1_factor", "fc2_factor"),
     [
@@ -306,21 +337,20 @@ def test_trtllm_gen_bias_divisors_scale_each_expert(
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize(
-    ("global_inter", "stored_inter", "fc1_shard_rows", "fc2_weight_cols", "fc2_scale_cols"),
+    ("global_inter", "stored_inter", "shard_channels"),
     [
-        pytest.param(200, 128, 128, 64, 8, id="partial-checkpoint-scale-group"),
-        pytest.param(208, 128, 128, 64, 8, id="split-scale-group"),
-        pytest.param(224, 128, 112, 56, 7, id="whole-groups"),
-        pytest.param(720, 384, 384, 192, 23, id="scale-column-fallback"),
-        pytest.param(2512, 1280, 1280, 640, 84, id="crop-overwide-scale-shard"),
+        pytest.param(200, 128, 128, id="partial-checkpoint-scale-group"),
+        pytest.param(208, 128, 128, id="split-scale-group"),
+        pytest.param(224, 128, 112, id="whole-groups"),
+        pytest.param(720, 384, 384, id="pad-before-sharding"),
+        pytest.param(2512, 1280, 1280, id="padded-shard-with-a-tail"),
+        pytest.param(2560, 1280, 1280, id="whole-groups-without-padding"),
     ],
 )
 def test_padded_nvfp4_tp_storage_offsets(
     global_inter: int,
     stored_inter: int,
-    fc1_shard_rows: int,
-    fc2_weight_cols: int,
-    fc2_scale_cols: int,
+    shard_channels: int,
     rank: int,
 ) -> None:
     hidden = 512
@@ -333,11 +363,11 @@ def test_padded_nvfp4_tp_storage_offsets(
         actual_fc2 = prepare_trtllm_gen_nvfp4_tp_shard(fc2, projection="fc2", **tp)
         expected_fc1 = torch.zeros((2, stored_inter, hidden // group), dtype=torch.uint8)
         expected_fc2 = torch.zeros((2, hidden, stored_inter // group), dtype=torch.uint8)
-        fc1_start = rank * fc1_shard_rows
-        fc1_source = fc1[:, fc1_start : fc1_start + fc1_shard_rows, :].view(torch.uint8)
-        fc2_cols = fc2_weight_cols if dtype == torch.uint8 else fc2_scale_cols
+        fc1_start = rank * shard_channels
+        fc1_source = fc1[:, fc1_start : fc1_start + shard_channels, :].view(torch.uint8)
+        fc2_cols = shard_channels // group
         fc2_start = rank * fc2_cols
-        fc2_end = fc2_start + min(fc2_cols, stored_inter // group)
+        fc2_end = fc2_start + fc2_cols
         fc2_source = fc2[..., fc2_start:fc2_end].view(torch.uint8)
         expected_fc1[:, : fc1_source.shape[-2], :].copy_(fc1_source)
         expected_fc2[..., : fc2_source.shape[-1]].copy_(fc2_source)
@@ -353,6 +383,15 @@ def test_padded_nvfp4_tp_preparation_checks_inputs() -> None:
         prepare_trtllm_gen_nvfp4_tp_shard(operand, projection="fc1", tp_rank=2, **dims)
     with pytest.raises(ValueError, match="trailing shape"):
         prepare_trtllm_gen_nvfp4_tp_shard(operand.T, projection="fc1", tp_rank=1, **dims)
+    with pytest.raises(ValueError, match="do not fit"):
+        prepare_trtllm_gen_nvfp4_tp_shard(
+            torch.empty(512, 161, dtype=_FP8),
+            projection="fc2",
+            hidden_size=512,
+            intermediate_size=2561,
+            tp_size=2,
+            tp_rank=0,
+        )
 
 
 def test_launch_validation_takes_hidden_from_the_packed_width() -> None:
