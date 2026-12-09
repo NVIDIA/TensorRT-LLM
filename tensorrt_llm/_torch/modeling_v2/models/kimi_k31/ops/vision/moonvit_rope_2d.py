@@ -54,8 +54,12 @@ class MoonViTRope2d(OpWrapper):
             spec=dict(grids=((1, 64, 64),), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
-            why="a two-frame 4x2 portrait grid followed by two landscape images",
-            spec=dict(grids=((2, 4, 2), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
+            why="a two-frame portrait grid, both axis limits and a landscape image",
+            spec=dict(
+                grids=((2, 4, 2), (1, TABLE_SIDE, 1), (1, 2, TABLE_SIDE), (1, 20, 34)),
+                heads=HEADS,
+                head_dim=HEAD_DIM,
+            ),
         ),
         Cell(
             why="the table's far corner: a 512x512 grid",
