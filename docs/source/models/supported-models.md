@@ -45,7 +45,10 @@ The following is a table of supported models for the PyTorch backend:
 | `MllamaForConditionalGeneration`     | Llama 3.2                          | `meta-llama/Llama-3.2-11B-Vision`            |
 | `MuseSparkForConditionalGeneration` [^25] | Muse Spark Open                 | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`        |
 | `NemotronForCausalLM`                | Nemotron-3, Nemotron-4, Minitron   | `nvidia/Minitron-8B-Base`                    |
-| `NemotronHForCausalLM`               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra | `nvidia/nvidia-nemotron-v3`                  |
+| `NemotronHForCausalLM`               | Nemotron-3-Nano, Nemotron-3-Super, Nemotron-3-Ultra, Nemotron-3.5-Lightning | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`, `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` |
+| `NemotronH_Nano_VL_V2`              | Nemotron-Nano-12B-v2-VL            | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16` |
+| `NemotronH_Nano_Omni_Reasoning_V3`  | Nemotron-3-Nano-Omni               | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` |
+| `NemotronH_Omni_Reasoning_V3` [^34] | Nemotron-3.5-Super-VL              | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16`, `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `NemotronNASForCausalLM`             | NemotronNAS                        | `nvidia/Llama-3_3-Nemotron-Super-49B-v1`     |
 | `Phi3ForCausalLM` [^26]              | Phi-4                              | `microsoft/Phi-4`                            |
 | `PplxDeciderForDecision` [^23]       | pplx-decider                       | `perplexity-ai/pplx-decider-v1.1-27b`        |
@@ -147,6 +150,7 @@ statuses for the same architecture in the two matrices.
 [^29]: Validated with `guided_decoding_backend: xgrammar` for tool calls constrained with structural tags (`tool_choice` `required`, named, or `auto` with `strict` tools) and for `response_format` JSON output (`json_object`, and `json_schema` strict or not).
 [^32]: Mistral Large 4 runs only on NVIDIA GB300 (`SM103`) from the NVFP4 checkpoint in the Mistral format (`checkpoint_format: mistral`); the FP8 checkpoint and the Hugging Face format are not supported. The architecture name is the one TensorRT LLM assigns when it reads the checkpoint's `params.json`. It is served by three modeling_v2 targets, tensor-parallel attention with expert-parallel experts, attention data parallelism with expert-parallel experts, and tensor parallelism, each on 4 GPUs or on 8 GPUs over two nodes, with contexts of up to 1,048,576 tokens. Speculative decoding uses the DSpark draft in the checkpoint (3 draft tokens). See the [Mistral Large 4 deployment guide](../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.md).
 [^33]: Validated for one TEP4 context server and one TEP4 generation server at a 32K-token context, without speculative decoding.
+[^34]: Nemotron 3.5 Super VL accepts text, images, and video and generates text. It does not accept audio despite the `Omni` architecture name. See the [TensorRT-LLM deployment cookbook](https://github.com/NVIDIA-NeMo/Nemotron/blob/main/usage-cookbook/Nemotron-3.5-Super-VL/trtllm_cookbook.ipynb) for configuration and inference examples.
 
 # Encoder-Decoder Feature Support Matrix (PyTorch Backend)
 
