@@ -1438,9 +1438,13 @@ class NemotronHMultimodalInputProcessor(
         image = (self._img_start_token_ids,), (self._img_end_token_ids,)
         framing = {"image": image, "video": image}
         if self._sound_start_token_id is not None:
+            # One token per sound marker, as the special token IDs above assume.
             sound = ([self._sound_start_token_id],), ([self._sound_end_token_id],)
             # A video whose audio the processor includes ends with the sound closing.
             framing.update(audio=sound, video=(image[0], image[1] + sound[1]))
+        if self.video_pruning_rate > 0:
+            # With EVS only the first framed part of a video holds embedding slots.
+            del framing["video"]
         return framing
 
     def get_mm_token_ids(self):

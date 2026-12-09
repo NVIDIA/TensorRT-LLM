@@ -137,36 +137,57 @@ two hooks and `mm_processor_kwargs`.
 
 `get_mm_framing_token_ids()` returns the token ID sequences that open and that
 close one item of each modality, as `{modality: (openings, closings)}`. The
-item search reads them only where two items touch in a request with more than
-one modality and it cannot tell the modalities' tokens apart, as for
-Nemotron-H. It cuts the two items there only when the tokens between them are
-exactly one closing of the first and one opening of the second. Nemotron-H
-declares `<img>` and `</img>` for images and videos and `<so_start>` and
-`<so_end>` for audio; a video whose audio the processor includes ends with
-`<so_end>`. The default declares none.
+item search reads it for a prompt that holds multimodal special tokens when
+the processor gave no run counts. An item of a declared modality then runs
+from one opening directly before its first embedding slot to one closing
+directly after its last one, also where it touches another declared item. A
+framing token outside the bounds, such as one that the caller typed into the
+text, stays text and is not a part of the item. A declaration must meet four
+conditions, which the search does not check. Every declared token is also in
+`get_mm_special_token_ids()`. Each sequence is non-empty. No item starts or
+ends with a framed part that holds no embedding slot. The item order and the
+lengths that the processor publishes describe the items in the order it
+expanded them. An item is not placed when no declared opening stands directly
+before its first slot or no declared closing directly after its last one, or
+when declared sequences of different lengths match on one side. One image
+whose bounds enclose a run of framing tokens without an embedding slot is
+still not placed. Nemotron-H declares `<img>` and `</img>` for images and
+videos and `<so_start>` and `<so_end>` for audio; a video whose audio the
+processor includes ends with `<so_end>`. With EVS only the first framed part
+of a video (a frame, or a group of `video_temporal_patch_size` frames) holds
+embedding slots in the prompt, so Nemotron-H then declares no video bounds.
+The default declares none.
 
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available
-markers and output lengths cannot identify every item. An item is placeable
-when the search can tell its modality's token from the others, or when the item
-metadata gives the prompt order and exact output embedding lengths. The search
+markers and output lengths cannot identify every item. An item can be placed
+only when the search can tell its modality's token from the others, or when the
+item metadata gives the prompt order and exact output embedding lengths, and
+only when the prompt agrees with them. The search
 reads a modality's token only from `config.<modality>_token_id` or
 `config.<modality>_token_index`. Phi-4-MM has one token per modality that its
 config does not name this way, so its processor declares the order and the
 lengths of its items instead. Items that share one token
-group are cut in item order by those lengths. One item owns every placeholder
-of the prompt and needs no length. Two items of such a group that touch in a
-request with more than one modality are cut where the framing declaration
-above matches and are not placed otherwise.
-A request is rejected with a `ValueError`
+group are cut in item order by those lengths, or one token each when the group
+holds exactly one token per item. One item owns every placeholder
+of the prompt and needs no length; a length that the metadata gives must still
+match. Run counts that the processor gives place its items by their runs;
+without them, items with a framing declaration are bounded by it as described
+above.
+With item identity on, a request is rejected with a `ValueError`
 that names the processor and the items when its items cannot be placed: several
-items that share a token group without declared lengths, mixed modalities that
-share a token group without an item order, an order or lengths that disagree
-with the prompt, or one image next to a framing token that stands apart from
-its placeholders, such as one typed into the text. A processor that runs
-without item identity, such as Whisper or one whose first hashing attempt
-failed, skips this placement check. A request whose processor returns no
-multimodal data for its media is always rejected. The item order comes from
+items that share a token group without declared lengths, unless the group holds
+exactly one token per item, mixed modalities that share a token group without
+an item order, an order, lengths or run counts that disagree with the prompt, a
+declared item without its bounds when the processor gave no run counts, or,
+without a framing declaration, one image next to a framing token that stands
+apart from its placeholders, such as one typed into the text. Item identity,
+and with it this placement check, is off for a processor that does not derive from
+`BaseMultimodalInputProcessor`, such as Whisper, for one whose first hashing
+attempt failed, and for a request with a modality outside image, video and
+audio. A `BaseMultimodalInputProcessor` that returns no multimodal data for the
+image, video or audio items of a request is rejected with item identity on or
+off. The item order comes from
 the request's `mm_item_order` or from the `item_refs` of the item metadata.
 
 Processors implement
