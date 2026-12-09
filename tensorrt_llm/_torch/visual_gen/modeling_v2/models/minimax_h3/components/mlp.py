@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from torch import nn
 
 from tensorrt_llm._utils import get_sm_version
@@ -8,6 +9,7 @@ from tensorrt_llm._utils import get_sm_version
 from ....catalog.activation.swiglu import swiglu
 from ....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
+from ..ops.quantized_gemm import h3_nvfp4_gate_up_swiglu_nvfp4, tunable_fp4_quantize
 from .linear import Linear, projection_shard_bounds
 
 
@@ -69,6 +71,18 @@ class GatedMLP(nn.Module):
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
 
+    def refresh_quantization_fusions(self) -> None:
+        self.fuse_bf16_gate_up_swiglu = bool(
+            not self.gate_up_proj.has_any_quant
+            and not self.down_proj.has_fp8_block_scales
+            and not self.down_proj.has_fp8_qdq
+            and h3_gate_up_swiglu.available()
+        )
+        self._fuse_gate_up_swiglu_static = (
+            self.fuse_bf16_gate_up_swiglu
+            and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
+        )
+
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
             enabled=self._fuse_gate_up_swiglu_static and self.fuse_bf16_gate_up_swiglu,
@@ -76,8 +90,38 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
+    def prequant_nvfp4_input_scale(self) -> torch.Tensor | None:
+        """Return static NVFP4 input_scale when this MLP accepts pre-quantized NVFP4 input."""
+        proj = self.gate_up_proj
+        if proj.has_nvfp4 and proj.input_scale is not None and not proj.force_dynamic_quantization:
+            return proj.input_scale
+        return None
+
     def forward(self, x):
-        if self._can_fuse_gate_up_swiglu_bf16(x):
+        if h3_nvfp4_gate_up_swiglu_nvfp4.can_use_module(
+            gate_up_proj=self.gate_up_proj,
+            down_proj=self.down_proj,
+            x=x,
+        ):
+            if isinstance(x, tuple):
+                qx, sfx = x
+                orig_batch = qx.shape[:-1]
+                qx2 = qx.reshape(-1, qx.shape[-1])
+            else:
+                orig_batch = x.shape[:-1]
+                x2 = x.reshape(-1, x.shape[-1]).contiguous()
+                qx2, sfx = tunable_fp4_quantize(x2, self.gate_up_proj.input_scale, 16)
+            q_mid, sf_mid = h3_nvfp4_gate_up_swiglu_nvfp4(
+                qx2,
+                sfx,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight_scale,
+                self.gate_up_proj.alpha,
+                self.down_proj.input_scale,
+            )
+            out = self.down_proj((q_mid, sf_mid))
+            return out.reshape(*orig_batch, out.shape[-1])
+        if not isinstance(x, tuple) and self._can_fuse_gate_up_swiglu_bf16(x):
             h = h3_gate_up_swiglu(x.reshape(-1, x.shape[-1]), self.gate_up_proj.weight)
             return self.down_proj(h.reshape(*x.shape[:-1], h.shape[-1]))
         h = self.gate_up_proj(x)

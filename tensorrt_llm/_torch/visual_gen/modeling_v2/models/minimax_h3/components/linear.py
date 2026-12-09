@@ -13,7 +13,6 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
 from tensorrt_llm._torch.distributed import AllReduce
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.gemm.bf16_gemm_quack import bf16_gemm_quack
@@ -36,7 +35,13 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
-from ..ops.quantized_gemm import fp8_block_gemm, fp8_scaled_gemm, low_m_limit, tunable_fp4_quantize
+from ..ops.quantized_gemm import (
+    fp8_block_gemm,
+    fp8_scaled_gemm,
+    h3_nvfp4_gemm,
+    low_m_limit,
+    tunable_fp4_quantize,
+)
 from .projection_weights import load_projection
 
 
@@ -200,6 +205,7 @@ class Linear(nn.Module):
         self.use_quack_bf16_gemm = self._quack_bf16_gemm_eligible()
         self._weights_created = False
         self._weights_transformed = False
+        self.register_buffer("_kf_staged_sfb", None, persistent=False)
         if not skip_create_weights_in_init:
             self.create_weights()
 
@@ -236,6 +242,7 @@ class Linear(nn.Module):
             return
         self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
         self.use_fused_gemm_allreduce = False
+        self._kf_staged_sfb = None
         self.use_quack_bf16_gemm = self._quack_bf16_gemm_eligible()
         if self._weights_created:
             self._parameters.clear()
@@ -329,6 +336,7 @@ class Linear(nn.Module):
             pad_n, pad_k = (-self.weight.size(0)) % 32, (-self.weight.size(1)) % 16
             if pad_n or pad_k:
                 self.weight.data = F.pad(self.weight, (0, pad_k, 0, pad_n))
+            self._kf_staged_sfb = h3_nvfp4_gemm.prepare_staged_sfb(self)
         self._weights_transformed = True
 
     def _output_allocation(self):
@@ -387,12 +395,22 @@ class Linear(nn.Module):
         return output + bias if bias is not None else output
 
     def _nvfp4(self, x, bias):
-        orig = x.shape
-        x = x.reshape(-1, orig[-1])
-        amax = x.abs().amax().float()
-        scale = (448.0 * 6.0) / amax
-        alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
-        q, sf = tunable_fp4_quantize(x, scale, 16)
+        if isinstance(x, tuple):
+            q, sf = x
+            orig = q.shape
+            q = q.reshape(-1, orig[-1])
+            alpha = self.alpha
+        else:
+            orig = x.shape
+            x = x.reshape(-1, orig[-1])
+            if self.input_scale is None or self.force_dynamic_quantization:
+                amax = x.abs().amax().float()
+                scale = (448.0 * 6.0) / amax
+                alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+            else:
+                scale = self.input_scale
+                alpha = self.alpha
+            q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(
                 q,
@@ -411,7 +429,7 @@ class Linear(nn.Module):
                 and kind == int(BufferKind.DEFAULT)
                 and self.weight.shape[0] == self.out_features
             )
-            output = nvfp4_gemm(
+            output = h3_nvfp4_gemm(
                 q,
                 self.weight,
                 sf,
@@ -422,6 +440,7 @@ class Linear(nn.Module):
                 self.nvfp4_backends,
                 group,
                 bias if fuse_bias else None,
+                self._kf_staged_sfb,
             )
             if fuse_bias:
                 bias = None
