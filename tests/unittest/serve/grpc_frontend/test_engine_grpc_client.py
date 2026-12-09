@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import collections
 import contextlib
 import json
 import struct
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -45,8 +47,11 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
+    _MAX_CONTINUATION_ENTRIES,
+    _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
     DecodedRow,
     FrameDecoder,
+    decode_prompt_logprobs_proto,
     finish_reason_to_str,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
@@ -3213,3 +3218,676 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     loop_thread.join(timeout=5.0)
     assert not loop_thread.is_alive()
     assert looped._loop is None and looped._thread is None
+
+
+def test_prompt_logprobs_bounds_and_strict_column_validation() -> None:
+    """Reject oversized start/count/topk, trailing column bytes, and payload_ref."""
+    # Oversized start with count=0 (e.g. 0xFFFFFFFF) must be rejected before allocation.
+    plp_huge_start = pb.output_pb2.PromptLogprobs(start=0xFFFFFFFF, count=0, has_more=False)
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_start)
+
+    # Oversized count must be rejected before unpacking inline bytes.
+    plp_huge_count = pb.output_pb2.PromptLogprobs(
+        start=0, count=_MAX_CONTINUATION_ENTRIES + 1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_count)
+
+    # start + count exceeding limit across valid pieces is rejected before unpacking.
+    plp_range_overflow = pb.output_pb2.PromptLogprobs(
+        start=_MAX_CONTINUATION_ENTRIES, count=1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_range_overflow)
+
+    # Topk candidate count exceeding limit is rejected before unpacking topk columns.
+    plp_huge_topk = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES + 1),
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decode_prompt_logprobs_proto(plp_huge_topk)
+
+    # Cumulative topk count across continuation fragments is bounded in FrameDecoder.
+    decoder = FrameDecoder()
+    frag1 = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.1),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 10, 11),
+        topk_logprobs=struct.pack("<2f", -0.1, -0.2),
+        has_more=True,
+    )
+    frag2 = pb.output_pb2.PromptLogprobs(
+        start=1,
+        count=1,
+        ids=struct.pack("<i", 12),
+        sampled=struct.pack("<f", -0.3),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 12, 13),
+        topk_logprobs=struct.pack("<2f", -0.3, -0.4),
+        has_more=False,
+    )
+    frame1 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[1],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag1)
+                ),
+            )
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(frame1)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 2
+    # Simulate an almost-full cumulative topk budget so frag2 overflows the remaining cap.
+    st.prompt_logprobs_topk_entries = _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES - 1
+    frame2 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[2],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag2)
+                ),
+            )
+        ],
+        frame_seq=2,
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decoder.decode(frame2)
+    assert decoder.get_state(10, 0) is None
+
+    # count=0 with non-empty inline column bytes must raise EngineProtocolError.
+    plp_zero_trailing = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, ids=struct.pack("<i", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="must be empty when count=0"):
+        decode_prompt_logprobs_proto(plp_zero_trailing)
+
+    # payload_ref (shm / blob) must be rejected inside decode_prompt_logprobs_proto even when count=0.
+    plp_shm = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=0,
+        shm=pb.common_pb2.ShmLocation(name="trtllm_se_test", byte_size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=shm"):
+        decode_prompt_logprobs_proto(plp_shm)
+
+    plp_blob = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        blob=pb.common_pb2.BlobLocation(blob_id=1, byte_size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=blob"):
+        decode_prompt_logprobs_proto(plp_blob)
+
+    # topk_offsets=[0, 0] with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_zero_total_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 0),
+        topk_ids=struct.pack("<i", 99),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_ids"):
+        decode_prompt_logprobs_proto(plp_zero_total_trailing)
+
+    # Absent topk_offsets with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_no_offsets_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_logprobs=struct.pack("<f", -0.5),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets is absent"):
+        decode_prompt_logprobs_proto(plp_no_offsets_trailing)
+
+    # Column length mismatch raises EngineProtocolError (not raw ValueError).
+    plp_bad_len = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=2,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<2f", -0.5, -0.4),
+    )
+    with pytest.raises(EngineProtocolError, match="prompt_logprobs.ids"):
+        decode_prompt_logprobs_proto(plp_bad_len)
+
+
+def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
+    """Detect unfinished sibling continuations on REQUEST_DONE and clean up on errors."""
+    decoder = FrameDecoder()
+
+    # seq=0 starts a PromptLogprobs continuation (has_more=True), then seq=1 arrives with
+    # REQUEST_DONE -> must raise EngineProtocolError and clear all sequence states for the handle.
+    partial_plp = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.2),
+        has_more=True,
+    )
+    f_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=partial_plp)
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[6],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            ),
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(f_start)
+    assert decoder.get_state(20, 0) is not None
+    assert decoder.get_state(20, 1) is not None
+
+    f_done_on_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[7],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=2,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete PromptLogprobs.*seq=0"):
+        decoder.decode(f_done_on_sibling)
+    assert decoder.get_state(20, 0) is None
+    assert decoder.get_state(20, 1) is None
+
+    # Same check for sibling TimeBreakdown continuation when REQUEST_DONE arrives on another seq.
+    partial_tb = pb.output_pb2.TimeBreakdown(has_more=True)
+    f_tb_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(time_breakdown=partial_tb)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
+    decoder.decode(f_tb_start)
+    f_tb_done_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=1,
+                tokens=[8],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=4,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete TimeBreakdown.*seq=0"):
+        decoder.decode(f_tb_done_sibling)
+    assert decoder.get_state(21, 0) is None
+    assert decoder.get_state(21, 1) is None
+
+    # FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE must still clear handle state.
+    f_err_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22, seq=0, tokens=[1], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=22, seq=1, tokens=[2], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=5,
+    )
+    decoder.decode(f_err_start)
+    assert decoder.get_state(22, 0) is not None
+    assert decoder.get_state(22, 1) is not None
+
+    f_err_no_done = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="boom"
+                    )
+                ),
+            )
+        ],
+        frame_seq=6,
+    )
+    err_rows = decoder.decode(f_err_no_done)
+    assert len(err_rows) == 1
+    assert err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert decoder.get_state(22, 0) is None
+    assert decoder.get_state(22, 1) is None
+
+    # Decode exception inside _apply_row cleans up handle state without leaking _states.
+    f_bad_row = wire_codec.encode_frame(
+        [wire_codec.FrameRow(handle=23, seq=0, tokens=[9], replace_from=0)],
+        frame_seq=7,
+    )
+    with pytest.raises(EngineProtocolError, match="replace_from"):
+        decoder.decode(f_bad_row)
+    assert decoder.get_state(23, 0) is None
+
+
+def test_redact_addresses_hardening_and_error_info_field() -> None:
+    """Redact multi-target ipv4/ipv6, IPv4-mapped/zone/[::1], JSON delimiters, and ErrorInfo.field."""
+    # Multi-target ipv4: and ipv6: redact both the full target and each bare host.
+    assert (
+        redact_addresses(
+            "backend 10.0.0.1 and 10.0.0.2 overloaded",
+            "ipv4:10.0.0.1:50051,10.0.0.2:50052",
+        )
+        == "backend <engine> and <engine> overloaded"
+    )
+    assert (
+        redact_addresses(
+            "peer [fd00::1] and fd00::2 unreachable",
+            "ipv6:[fd00::1]:50051,[fd00::2]:50052",
+        )
+        == "peer <engine> and <engine> unreachable"
+    )
+    assert (
+        redact_addresses("peers ipv4:10.0.0.1:50051,10.0.0.2:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("peers ipv6:[fd00::1]:50051,[fd00::2]:50052 failed")
+        == "peers <engine> failed"
+    )
+
+    # IPv4-mapped IPv6, zone IDs, and short [::1] forms are redacted.
+    assert redact_addresses("peer [::ffff:10.0.0.1]:50051 refused") == "peer <engine> refused"
+    assert redact_addresses("peer [fe80::1%eth0]:50051 refused") == "peer <engine> refused"
+    assert (
+        redact_addresses("peer [::1] and ::1 refused", "[::1]:50051")
+        == "peer <engine> and <engine> refused"
+    )
+
+    # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
+    assert (
+        redact_addresses('{"target":"ipv4:10.0.0.1:50051","errno":111}')
+        == '{"target":"<engine>","errno":111}'
+    )
+    assert redact_addresses("(unix:///tmp/a.sock), retry") == "(<engine>), retry"
+
+    # Relative unix: and unix-abstract: names are token-anchored so normal words stay intact.
+    assert (
+        redact_addresses("request unsupported on engine", "unix-abstract:port")
+        == "request unsupported on engine"
+    )
+    assert (
+        redact_addresses("failed on port (unix-abstract:port)", "unix-abstract:port")
+        == "failed on <engine> (<engine>)"
+    )
+    assert (
+        redact_addresses("request unsupported on engine", "unix:port")
+        == "request unsupported on engine"
+    )
+
+    # ErrorInfo.field is also redacted.
+    err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            message="bad backend 10.0.0.1",
+            field="route[10.0.0.2:50052]",
+        ),
+        target="ipv4:10.0.0.1:50051,10.0.0.2:50052",
+    )
+    assert err.field == "route[<engine>]"
+    assert "10.0.0.1" not in str(err)
+    assert "10.0.0.2" not in str(err)
+
+
+def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
+    """Oversized single-request rejection in _writer_loop must not advance _last_reported_frame_seq."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+
+        class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=91,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=100,
+                                progress_interval_ms=60_000,
+                                session_stall_timeout_ms=120_000,
+                            ),
+                        )
+                    )
+                )
+                async for _msg in request_iterator:
+                    pass
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_AcceptOnlySvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        try:
+            sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+            await sess.open(timeout=5.0)
+            assert sess.state is not None
+
+            # Record unreported frame consumption while keeping standalone progress below threshold.
+            sess._local_consumed_frame_seq = 5
+            sess._last_reported_frame_seq = 0
+            sess._unreported_frame_bytes = 512
+
+            # Submit two requests that pass submit() checks, then tighten max_submit_bytes before
+            # the writer loop runs so the shrink loop drops to 1 and fails the single-request guard.
+            req1 = pb.request_pb2.Request(
+                prompt_tokens=[1] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            req2 = pb.request_pb2.Request(
+                prompt_tokens=[2] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            s1 = sess.submit(req1, validate=False)
+            s2 = sess.submit(req2, validate=False)
+
+            tight_limit = req1.ByteSize() // 2
+            sess.state.limits.max_submit_bytes = tight_limit
+
+            with pytest.raises(EngineRequestError) as exc1:
+                await asyncio.wait_for(s1.wait_accepted(), timeout=5.0)
+            assert exc1.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            with pytest.raises(EngineRequestError) as exc2:
+                await asyncio.wait_for(s2.wait_accepted(), timeout=5.0)
+            assert exc2.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+            # Nothing was written to the wire, so progress state must remain unreported.
+            assert sess.reported_frame_seq == 0
+            assert sess._unreported_frame_bytes == 512
+
+            # Exercise the post-shrink single-request guard directly: make batch_reqs reach the
+            # shrink loop with a request that passes the initial single_sb check, then exceeds
+            # max_submit_bytes after shrinking (when the guard checks final_msg before write).
+            req3 = pb.request_pb2.Request(
+                prompt_tokens=[3] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_with_small_seq = pb.session_pb2.SubmitBatch(
+                requests=[req3], consumed_frame_seq=5
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_with_small_seq
+            sess._local_consumed_frame_seq = 5
+            sess._last_reported_frame_seq = 0
+            sess._unreported_frame_bytes = 256
+            s3 = RequestStream(sess, 999, pb.common_pb2.PHASE_AGGREGATED)
+            req3.handle = 999
+            sess._inflight[999] = s3
+            # Grow consumed_frame_seq so the varint pushes SubmitBatch over max_submit_bytes.
+            sess._local_consumed_frame_seq = 1 << 40
+            sess._pending_submits.append((req3, s3))
+            sess._schedule_flush()
+
+            with pytest.raises(EngineRequestError) as exc3:
+                await asyncio.wait_for(s3.wait_accepted(), timeout=5.0)
+            assert exc3.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert sess.reported_frame_seq == 0
+            assert sess._unreported_frame_bytes == 256
+
+            # Directly trigger the post-shrink single-request guard (after the initial single_sb
+            # check passes) by bumping _local_consumed_frame_seq when req4 is popped from
+            # _pending_submits so the shrink/final size check sees a larger consumed_frame_seq
+            # varint and fails without writing.
+            req4 = pb.request_pb2.Request(
+                handle=1000,
+                prompt_tokens=[4] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req4 = pb.session_pb2.SubmitBatch(
+                requests=[req4], consumed_frame_seq=5
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req4
+            sess._local_consumed_frame_seq = 5
+            sess._last_reported_frame_seq = 0
+            sess._unreported_frame_bytes = 384
+            s4 = RequestStream(sess, 1000, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1000] = s4
+            orig_pending = sess._pending_submits
+
+            class _BumpConsumedDeque(collections.deque[tuple[ProtoMessage, RequestStream]]):
+                def __init__(self, target_sess: SessionClient) -> None:
+                    super().__init__()
+                    self._target_sess = target_sess
+                    self._bumped = False
+
+                def popleft(self) -> tuple[ProtoMessage, RequestStream]:
+                    item = super().popleft()
+                    if not self._bumped:
+                        self._bumped = True
+                        self._target_sess._local_consumed_frame_seq = 1 << 40
+                    return item
+
+            bump_queue = _BumpConsumedDeque(sess)
+            bump_queue.append((req4, s4))
+            sess._pending_submits = bump_queue
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc4:
+                    await asyncio.wait_for(s4.wait_accepted(), timeout=5.0)
+                assert exc4.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                # Progress must remain unconsumed because req4 was never written to the wire.
+                assert sess.reported_frame_seq == 0
+                assert sess._unreported_frame_bytes == 384
+            finally:
+                sess._pending_submits = orig_pending
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
+    """SessionClient.reconnect() must fail immediately on fatal EngineStartupError or EngineProtocolError."""
+
+    async def _run() -> None:
+        attempts = 0
+        mode = "fatal_precondition"
+
+        class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                nonlocal attempts
+                attempts += 1
+                await request_iterator.__anext__()
+                if mode == "fatal_precondition":
+                    await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "bad major")
+                elif mode == "bad_major":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            accepted=pb.session_pb2.SessionAccepted(
+                                version=pb.common_pb2.ProtocolVersion(
+                                    major=pb.PROTOCOL_MAJOR + 99, minor=0
+                                ),
+                                session_id=1,
+                            )
+                        )
+                    )
+                elif mode == "protocol_err":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            submit_ack=pb.common_pb2.SubmitAck(batch_seq=1)
+                        )
+                    )
+                elif mode == "transient":
+                    await context.abort(grpc.StatusCode.UNAVAILABLE, "try again")
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_HandshakeFailSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+        try:
+            # 1. FAILED_PRECONDITION -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "fatal_precondition"
+            with pytest.raises(EngineStartupError) as exc_fp:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_fp.value.fatal is True
+            assert attempts == 1
+
+            # 2. Protocol major mismatch -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "bad_major"
+            with pytest.raises(EngineStartupError) as exc_maj:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_maj.value.fatal is True
+            assert attempts == 1
+
+            # 3. Non-accepted first ServerMessage -> EngineProtocolError, 1 attempt only.
+            attempts = 0
+            mode = "protocol_err"
+            with pytest.raises(EngineProtocolError):
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert attempts == 1
+
+            # 4. Transient UNAVAILABLE -> EngineStartupError(fatal=False), retried max_attempts times.
+            attempts = 0
+            mode = "transient"
+            with pytest.raises(EngineStartupError) as exc_tr:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_tr.value.fatal is False
+            assert attempts == 3
+        finally:
+            await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches() -> None:
+    """SubmitAck(batch_seq=0) rejecting a later batch's handle must not pop/accept batch 0."""
+
+    async def _run() -> None:
+        channel = grpc.aio.insecure_channel("127.0.0.1:1")
+        sess = SessionClient(channel, endpoint="127.0.0.1:1")
+        try:
+            s1 = RequestStream(sess, 1, pb.common_pb2.PHASE_AGGREGATED)
+            s2 = RequestStream(sess, 2, pb.common_pb2.PHASE_AGGREGATED)
+            s3 = RequestStream(sess, 3, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1] = s1
+            sess._inflight[2] = s2
+            sess._inflight[3] = s3
+            sess._pending_batches.append((1, [1]))
+            sess._pending_batches.append((2, [2, 3]))
+
+            # Unsolicited batch_seq=0 rejection targeting handle 2 (in batch 2, not batch 1).
+            ack_later = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=2,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_OVERLOADED, message="later rejected"
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack_later)
+
+            # Handle 2 is rejected, while batch 1 (handle 1) remains pending and NOT accepted.
+            assert s2.done is True
+            assert isinstance(s2._terminal_error, EngineRequestError)
+            assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert 2 not in sess._inflight
+            assert s1.accepted is False
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(1, [1]), (2, [2, 3])]
+
+            # A genuine batch_seq=0 ack with rejected handle belonging to batch 1 pops batch 1.
+            ack_first = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=1,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, message="bad req 1"
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack_first)
+            assert s1.done is True
+            assert isinstance(s1._terminal_error, EngineRequestError)
+            assert list(sess._pending_batches) == [(2, [2, 3])]
+
+            # Empty batch_seq=0 ack now pops batch 2 and accepts remaining handle 3.
+            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            assert s3.accepted is True
+            assert not sess._pending_batches
+        finally:
+            await channel.close()
+
+    asyncio.run(_run())

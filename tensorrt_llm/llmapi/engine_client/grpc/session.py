@@ -544,6 +544,14 @@ class SessionClient:
             for attempt in range(max(1, max_attempts)):
                 try:
                     return await self._open_locked(timeout=timeout)
+                except EngineProtocolError:
+                    raise
+                except EngineStartupError as exc:
+                    if exc.fatal:
+                        raise
+                    last_exc = exc
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(backoff_s * (attempt + 1))
                 except Exception as exc:
                     last_exc = exc
                     if attempt + 1 < max_attempts:
@@ -1026,26 +1034,6 @@ class SessionClient:
                         consumed_frame_seq=peek_consumed,
                     )
                     sb_size = sb.ByteSize()
-                    msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
-                    while len(batch_reqs) > 1 and (
-                        (max_submit_bytes > 0 and sb_size > max_submit_bytes)
-                        or msg_size > max_msg_bytes
-                    ):
-                        extra_req = batch_reqs.pop()
-                        extra_h = batch_handles.pop()
-                        extra_stream = self._inflight.get(extra_h)
-                        if extra_stream is not None:
-                            self._pending_submits.appendleft((extra_req, extra_stream))
-                        sb = pb.session_pb2.SubmitBatch(
-                            requests=batch_reqs,
-                            consumed_frame_seq=peek_consumed,
-                        )
-                        sb_size = sb.ByteSize()
-                        msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
-                    consumed = self._take_consumed_seq_for_piggyback()
-                    if consumed != peek_consumed:
-                        sb.consumed_frame_seq = consumed
-                    sb_size = sb.ByteSize()
                     final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
                     msg_size = final_msg.ByteSize()
                     while len(batch_reqs) > 1 and (
@@ -1059,7 +1047,7 @@ class SessionClient:
                             self._pending_submits.appendleft((extra_req, extra_stream))
                         sb = pb.session_pb2.SubmitBatch(
                             requests=batch_reqs,
-                            consumed_frame_seq=consumed,
+                            consumed_frame_seq=peek_consumed,
                         )
                         sb_size = sb.ByteSize()
                         final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
@@ -1087,6 +1075,12 @@ class SessionClient:
                                 err_msg,
                             )
                         continue
+
+                    # All size checks passed; commit piggybacked progress immediately before write.
+                    consumed = self._take_consumed_seq_for_piggyback()
+                    if consumed != peek_consumed:
+                        sb.consumed_frame_seq = consumed
+                        final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
@@ -1194,9 +1188,13 @@ class SessionClient:
         batch_handles: list[int] | None = None
         if self._pending_batches:
             expected_seq, handles = self._pending_batches[0]
-            if ack.batch_seq == expected_seq or ack.batch_seq == 0:
+            if ack.batch_seq == expected_seq:
                 self._pending_batches.popleft()
                 batch_handles = handles
+            elif ack.batch_seq == 0:
+                if not rejected_by_handle or set(rejected_by_handle).issubset(handles):
+                    self._pending_batches.popleft()
+                    batch_handles = handles
             elif ack.batch_seq > expected_seq:
                 for idx, (bseq, bhandles) in enumerate(self._pending_batches):
                     if bseq == ack.batch_seq:

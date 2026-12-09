@@ -32,10 +32,13 @@ __all__ = [
     "redact_addresses",
 ]
 
+_IPV6_LITERAL_PAT = r"[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?"
 _GRPC_ADDRESS_RE = re.compile(
-    r"(?:\b(?:ipv4|ipv6|unix|unix-abstract|dns|vsock):\S+"
-    r"|(?<!\w)\[\s*[0-9a-fA-F:]+\s*\]:\d+\b"
-    r"|\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b)"
+    rf"(?:\b(?:ipv4|ipv6):(?:(?:\[{_IPV6_LITERAL_PAT}\]:\d+|(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+)"
+    rf"(?:,(?:\[{_IPV6_LITERAL_PAT}\]:\d+|(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+))*|[^\s\"'<>()\[\]{{}},;]+)"
+    rf"|\b(?:unix|unix-abstract|dns|vsock):[^\s\"'<>()\[\]{{}},;]+"
+    rf"|(?<!\w)\[\s*{_IPV6_LITERAL_PAT}\s*\]:\d+\b"
+    rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
 
 # Mapping from trtllm.engine.v1 ErrorCode to native-compatible HTTPStatus.
@@ -84,20 +87,53 @@ _CLIENT_FAULT_CODES: frozenset[int] = frozenset(
 )
 
 
+def _append_host_variants(
+    host_port: str,
+    exact_variants: list[str],
+    anchored_variants: list[str],
+) -> None:
+    if not host_port or host_port.startswith("/") or "://" in host_port:
+        return
+    host_part, sep, port_part = host_port.rpartition(":")
+    if not (sep and host_part and port_part.isdigit()):
+        return
+    if host_part.startswith("[") and host_part.endswith("]"):
+        stripped_host = host_part[1:-1].strip()
+        if stripped_host:
+            exact_variants.append(host_part)
+            # Bracketed IPv6 literals (including short forms like [::1]) and zone-less
+            # forms are always unambiguous addresses.
+            if ":" in stripped_host:
+                anchored_variants.append(stripped_host)
+                base_v6, _, _zone = stripped_host.partition("%")
+                if base_v6 and base_v6 != stripped_host:
+                    anchored_variants.append(base_v6)
+                    exact_variants.append(f"[{base_v6}]")
+        return
+    if len(host_part) >= 4:
+        anchored_variants.append(host_part)
+
+
 def redact_addresses(text: str, target: str = "") -> str:
     """Replace engine endpoint, bare UDS/host forms, and gRPC peer addresses with '<engine>'."""
     if target:
         exact_variants: list[str] = [target]
-        bare_host_variants: list[str] = []
+        anchored_variants: list[str] = []
 
         if target.startswith("unix:///"):
             exact_variants.append(target[len("unix://") :])
         elif target.startswith("unix://"):
             exact_variants.append(target[len("unix://") :])
         elif target.startswith("unix:"):
-            exact_variants.append(target[len("unix:") :])
+            uds_rest = target[len("unix:") :]
+            if uds_rest.startswith("/"):
+                exact_variants.append(uds_rest)
+            elif uds_rest:
+                anchored_variants.append(uds_rest)
         elif target.startswith("unix-abstract:"):
-            exact_variants.append(target[len("unix-abstract:") :])
+            abstract_name = target[len("unix-abstract:") :]
+            if abstract_name:
+                anchored_variants.append(abstract_name)
         elif target.startswith("dns://"):
             # RFC/gRPC dns target: dns://[authority]/host[:port]
             rest = target[len("dns://") :]
@@ -106,33 +142,41 @@ def redact_addresses(text: str, target: str = "") -> str:
                 if ":" in authority:
                     exact_variants.append(authority)
                 elif len(authority) >= 4:
-                    bare_host_variants.append(authority)
+                    anchored_variants.append(authority)
             if slash and path_target:
                 exact_variants.append(path_target)
-        elif target.startswith(("dns:", "ipv4:", "ipv6:")):
-            exact_variants.append(target.split(":", 1)[1].lstrip("/"))
+        elif target.startswith("dns:"):
+            exact_variants.append(target[len("dns:") :].lstrip("/"))
+        elif target.startswith(("ipv4:", "ipv6:")):
+            addr_list = target.split(":", 1)[1].lstrip("/")
+            if addr_list:
+                exact_variants.append(addr_list)
+                for item in addr_list.split(","):
+                    entry = item.strip()
+                    if entry:
+                        exact_variants.append(entry)
+
+        # Preserve exact scheme-prefixed targets (e.g. UDS paths with parentheses) before
+        # generic regex redaction, then run _GRPC_ADDRESS_RE before bare host:port / host
+        # variants so forms like "ipv4:10.0.0.1:9000" are replaced as a single unit when
+        # target is "10.0.0.1:9000".
+        if target.startswith(("unix:", "unix-abstract:", "dns:", "ipv4:", "ipv6:", "vsock:")):
+            text = re.sub(re.escape(target), "<engine>", text, flags=re.IGNORECASE)
+        text = _GRPC_ADDRESS_RE.sub("<engine>", text)
+        text = re.sub(re.escape(target), "<engine>", text, flags=re.IGNORECASE)
 
         for v in list(exact_variants):
-            # Only inspect host:port forms, not filesystem paths or scheme prefixes.
-            if v.startswith("/") or "://" in v:
-                continue
-            host_part, sep, port_part = v.rpartition(":")
-            if sep and host_part and port_part.isdigit():
-                stripped_host = host_part.strip("[]")
-                if len(stripped_host) >= 4:
-                    if host_part != stripped_host:
-                        exact_variants.append(host_part)
-                    bare_host_variants.append(stripped_host)
+            _append_host_variants(v, exact_variants, anchored_variants)
 
         # Pair each variant with whether it needs token-boundary anchoring.
-        # Exact target / scheme / path / host:port / [ipv6] forms take precedence by length,
-        # while bare hostnames are anchored so short names like "port" never corrupt words
-        # such as "unsupported".
+        # Exact target / scheme / absolute path / host:port / [ipv6] forms take precedence
+        # by length, while bare hostnames and relative/abstract UDS names are anchored so
+        # short tokens like "port" never corrupt words such as "unsupported".
         candidates: dict[str, bool] = {}
         for variant in exact_variants:
-            if variant:
+            if variant and variant != target:
                 candidates[variant] = False
-        for host in bare_host_variants:
+        for host in anchored_variants:
             if host and host not in candidates:
                 candidates[host] = True
 
@@ -140,8 +184,16 @@ def redact_addresses(text: str, target: str = "") -> str:
             candidates.items(), key=lambda kv: len(kv[0]), reverse=True
         ):
             escaped = re.escape(variant)
-            pattern = f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])" if anchor_host else escaped
+            if anchor_host:
+                pattern = (
+                    f"(?<![A-Za-z0-9_.:-]){escaped}(?![A-Za-z0-9_.:-])"
+                    if ":" in variant
+                    else f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])"
+                )
+            else:
+                pattern = escaped
             text = re.sub(pattern, "<engine>", text, flags=re.IGNORECASE)
+        return text
     return _GRPC_ADDRESS_RE.sub("<engine>", text)
 
 
@@ -267,11 +319,12 @@ def error_info_to_exception(
         retry_scope = pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
 
     has_field_fn = getattr(error_info, "HasField", None)
-    field_name = (
+    raw_field_name = (
         str(getattr(error_info, "field"))
         if callable(has_field_fn) and has_field_fn("field")
         else None
     )
+    field_name = redact_addresses(raw_field_name, target) if raw_field_name is not None else None
     msg = redact_addresses(str(getattr(error_info, "message", "")), target)
     return EngineRequestError(
         code=code,
