@@ -81,6 +81,33 @@ def _warn_if_set_with_no_semantic(
         )
 
 
+def _reject_seconds_for_frame_counted_request(
+    extra_params: Optional[Dict[str, Any]],
+    extra_param_specs: Optional[Dict[str, Any]],
+) -> None:
+    """Raise when ``seconds`` cannot give the length of a request.
+
+    Call it for a request that gave its length as ``seconds`` without
+    ``num_frames``. It raises when the request sets a parameter declared
+    ``requires_num_frames``: the pipeline picks such a request's frame rate
+    itself, so the frame count derived from ``seconds`` at the default rate would
+    be the wrong length. ``extra_params`` is the merged mapping, pipeline defaults
+    included.
+    """
+    if not extra_params or not extra_param_specs:
+        return
+    triggered = sorted(
+        key
+        for key, spec in extra_param_specs.items()
+        if getattr(spec, "requires_num_frames", False) and extra_params.get(key) is not None
+    )
+    if triggered:
+        raise ValueError(
+            f"'seconds' cannot give the length of a request that sets {', '.join(triggered)}: "
+            "its frame rate is chosen by the model. Pass 'num_frames' instead."
+        )
+
+
 def _merge_extra_params(
     params: VisualGenParams,
     request_extras: Optional[Dict[str, Any]],
@@ -592,6 +619,12 @@ def parse_visual_gen_params(
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)
     _merge_extra_params(params, request.extra_params, generator.extra_param_specs)
+    if (
+        isinstance(request, VideoGenerationRequest)
+        and request.num_frames is None
+        and request.seconds is not None
+    ):
+        _reject_seconds_for_frame_counted_request(params.extra_params, generator.extra_param_specs)
 
     return params
 

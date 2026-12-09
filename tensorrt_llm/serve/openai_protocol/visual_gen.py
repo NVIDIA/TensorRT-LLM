@@ -23,7 +23,7 @@ from fastapi import UploadFile
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
 from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
-from tensorrt_llm.visual_gen.params import MediaRole
+from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES, MediaRole
 
 
 class ImageGenerationRequest(OpenAIBaseModel):
@@ -310,7 +310,7 @@ class VideoGenerationRequest(OpenAIBaseModel):
     # The numbers are generous (a minute of video at 120 fps) so common
     # workloads pass; clients that need larger budgets can lift the cap
     # at deployment time.
-    num_frames: Optional[int] = Field(default=None, gt=0, le=7200)
+    num_frames: Optional[int] = Field(default=None, gt=0, le=MAX_NUM_FRAMES)
     seconds: Optional[float] = Field(default=None, gt=0, le=60.0)
     frame_rate: Optional[float] = Field(default=None,
                                         alias="fps",

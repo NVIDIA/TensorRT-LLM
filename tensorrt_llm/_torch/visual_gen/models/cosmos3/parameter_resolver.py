@@ -26,7 +26,9 @@ orders them, and every resolved value remembers which one it came from.
 * per request, ``request()`` turns a :class:`RequestParameters` (the caller's values,
   ``None`` = unset) into the same object with every field the mode uses filled: the
   caller's value, else an override, else the checkpoint (the distilled schedule, the
-  policy block), else the tables of the checkpoint's row and the embodiment presets.
+  policy block), else the tables of the checkpoint's row and the embodiment presets. An
+  action request's length and frame size are decided here too, from the request's
+  ``num_frames``, ``action_chunk_size``, action rows and first frame.
 
 A setting the mode needs and nothing provides is an error, not a guess; the optional
 ones (``OPTIONAL_FIELDS``) stay ``None``.
@@ -43,8 +45,9 @@ from enum import Enum
 from typing import Any, Literal, NamedTuple, Optional, TypeVar
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
 
-from .action import ACTION_MODE_POLICY
+from .action import ACTION_MODE_POLICY, resolve_action_content_size, resolve_action_size
 from .defaults import (
     COSMOS3_DEFAULTS,
     EMBODIMENT_TO_DOMAIN_ID,
@@ -828,7 +831,20 @@ class RequestParameters:
     caller with the values the request set (``None`` = unset);
     :meth:`ParameterResolver.request` returns a copy with every field this mode uses
     filled. Fields another mode owns (the action fields outside action mode, the
-    canvas and the prompt sentences inside it) stay ``None``."""
+    prompt sentences inside it) stay ``None``.
+
+    An action request is ``num_frames`` frames long and has ``action_chunk_size`` action
+    rows; a request states either, both or neither:
+
+    * ``num_frames`` alone: ``num_frames - 1`` rows;
+    * both: the rows are ``action_chunk_size`` when that is ``num_frames - 1`` or (without
+      a state row) ``num_frames``; any other ``action_chunk_size`` is replaced by
+      ``num_frames - 1`` with a warning;
+    * ``action_chunk_size`` alone: ``action_chunk_size + 1`` frames;
+    * neither: the rows are ``action_rows`` when set, else the policy block's, else the
+      embodiment preset's, and the frames one more.
+
+    A resolved ``num_frames`` above ``MAX_NUM_FRAMES`` is an error in every mode."""
 
     mode: OutputMode = "video"
     """``"video"`` or ``"image"``; the action table is used instead when ``action_mode`` is set."""
@@ -843,6 +859,9 @@ class RequestParameters:
 
     height: Optional[int] = None
     width: Optional[int] = None
+    """The frame size. An action request with a ``reference_size`` comes back with the
+    request's own value where set, else the size of the ``action_resolution`` bucket
+    closest in aspect ratio to the reference; without one both stay as given."""
     num_frames: Optional[int] = None
     frame_rate: Optional[float] = None
     num_inference_steps: Optional[int] = None
@@ -861,6 +880,16 @@ class RequestParameters:
     action_fps: Optional[float] = None
     use_state: Optional[bool] = None
 
+    reference_size: Optional[tuple[int, int]] = None
+    """``(height, width)`` in pixels of an action request's first frame or reference clip."""
+    action_rows: Optional[int] = None
+    """Rows of the action trajectory a forward-dynamics request sent."""
+
+    action_content_height: Optional[int] = None
+    action_content_width: Optional[int] = None
+    """Set by the resolver for an action request with a ``reference_size``: the size of
+    the reference once scaled down to fit ``height`` x ``width`` (never up, aspect ratio
+    kept), before it is padded to that size."""
     policy_active: bool = False
     """Set by the resolver: the checkpoint's policy block applied to this request."""
     preset_key: Optional[str] = None
@@ -877,8 +906,9 @@ ACTION_FIELDS = (
 """Fields only an action request resolves; ``None`` otherwise."""
 
 CANVAS_FIELDS = ("height", "width")
-"""Fields only a video or image request resolves; an action request's canvas is the
-resolution bucket (``action_resolution``), so they stay ``None`` there."""
+"""The frame size. The tables provide it for a video or image request; an action
+request's follows from its reference and ``action_resolution``, and stays as given
+when the request states no ``reference_size``."""
 
 PROMPT_TEMPLATE_FIELDS = ("use_duration_template", "use_resolution_template")
 """Fields only a video or image request resolves; an action request's prompt takes no
@@ -1135,8 +1165,35 @@ class ParameterResolver:
             candidates["raw_action_dim"] = Candidates(
                 p.raw_action_dim, declared_width, recommended=known_width
             )
+            candidates["use_state"] = Candidates(
+                p.use_state, policy.get("use_state"), fallback=False
+            )
+            requested_rows = p.action_chunk_size
+            if p.num_frames is not None and p.num_frames < 2:
+                raise ValueError(
+                    f"Cosmos3 action request needs num_frames >= 2, got {p.num_frames}: "
+                    "the first frame is the reference and every later frame takes one "
+                    "action row."
+                )
+            if p.num_frames is not None:
+                # A state row sits on frame 0, so the action rows cannot start there.
+                fits = {p.num_frames - 1}
+                if not candidates["use_state"].pick().value:
+                    fits.add(p.num_frames)
+                if requested_rows is not None and requested_rows not in fits:
+                    warnings.append(
+                        f"Cosmos3 action_chunk_size={requested_rows} does not fit "
+                        f"num_frames={p.num_frames}, which takes "
+                        f"{' or '.join(str(n) for n in sorted(fits))} action rows; using "
+                        f"action_chunk_size={p.num_frames - 1}."
+                    )
+                    requested_rows = None
+                if requested_rows is None:
+                    requested_rows = p.num_frames - 1
+            elif requested_rows is None:
+                requested_rows = p.action_rows
             candidates["action_chunk_size"] = Candidates(
-                p.action_chunk_size,
+                requested_rows,
                 policy.get("action_chunk_size"),
                 recommended=preset.get("action_chunk_size"),
                 fallback=tables("action_chunk_size"),
@@ -1158,9 +1215,6 @@ class ParameterResolver:
                 p.action_fps,
                 policy.get("action_fps"),
                 fallback=None if frame_rate is None else frame_rate.value,
-            )
-            candidates["use_state"] = Candidates(
-                p.use_state, policy.get("use_state"), fallback=False
             )
             chunk = candidates["action_chunk_size"].pick()
             candidates["num_frames"] = Candidates(
@@ -1184,8 +1238,13 @@ class ParameterResolver:
         picked["use_system_prompt"] = select(
             p.use_system_prompt, checkpoint_prompt, override=override, where=where
         )
-        unused = (*CANVAS_FIELDS, *PROMPT_TEMPLATE_FIELDS) if in_action else ACTION_FIELDS
-        picked.update({name: None for name in unused})
+        if in_action:
+            unused: tuple[str, ...] = (*CANVAS_FIELDS, *PROMPT_TEMPLATE_FIELDS)
+            picked.update({name: select(getattr(p, name)) for name in CANVAS_FIELDS})
+            picked.update({name: None for name in PROMPT_TEMPLATE_FIELDS})
+        else:
+            unused = ACTION_FIELDS
+            picked.update({name: None for name in unused})
 
         values: dict[str, Any] = {}
         origins: dict[str, str] = {}
@@ -1237,5 +1296,23 @@ class ParameterResolver:
             for name in ("action_chunk_size", "frame_rate", "action_fps"):
                 if float(values[name]) <= 0.0:
                     raise ValueError(f"Cosmos3 {name} must be positive, got {values[name]}.")
+            if p.reference_size is not None:
+                source_h, source_w = p.reference_size
+                values["height"], values["width"] = resolve_action_size(
+                    p.height, p.width, source_h, source_w, values["action_resolution"]
+                )
+                for name in CANVAS_FIELDS:
+                    if origins[name] == UNSET:
+                        origins[name] = DEFAULT
+                values["action_content_height"], values["action_content_width"] = (
+                    resolve_action_content_size(
+                        source_h, source_w, values["height"], values["width"]
+                    )
+                )
+        if int(values["num_frames"]) > MAX_NUM_FRAMES:
+            raise ValueError(
+                f"Cosmos3 request resolves to {values['num_frames']} frames; at most "
+                f"{MAX_NUM_FRAMES} are generated per request."
+            )
         resolved = replace(p, policy_active=policy_active, preset_key=preset_key, **values)
         return resolved, warnings, origins
