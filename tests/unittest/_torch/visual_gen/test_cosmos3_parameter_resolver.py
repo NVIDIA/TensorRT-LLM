@@ -635,19 +635,16 @@ class TestCheckpointRow:
         ):
             _resolver(backbone="no-such-backbone")
 
-    def test_sim_row_is_the_base_row_but_for_the_prompt_sentences(self):
+    def test_sim_row_is_the_base_row_but_for_the_prompt_sentences_and_the_frame_rate(self):
         base, sim = COSMOS3_DEFAULTS["base"], COSMOS3_DEFAULTS["sim"]
-        differing = {
-            (workflow, key)
-            for workflow in base
-            for key in base[workflow]
-            if sim[workflow][key] != base[workflow][key]
-        }
         assert set(sim) == set(base)
-        assert differing == {
-            ("prompt", "use_duration_template"),
-            ("prompt", "use_resolution_template"),
+        assert sim["prompt"] == {"use_duration_template": False, "use_resolution_template": False}
+        assert sim["video"] == {**base["video"], "frame_rate": 15.0}
+        assert sim["action"] == {
+            name: {**preset, "frame_rate": 15.0} for name, preset in base["action"].items()
         }
+        for workflow in set(base) - {"prompt", "video", "action"}:
+            assert sim[workflow] == base[workflow], workflow
         assert COSMOS3_OVERRIDES["sim"] == COSMOS3_OVERRIDES["base"]
 
 
@@ -827,6 +824,22 @@ class TestRequest:
             RequestParameters(mode=mode, use_duration_template=True, use_resolution_template=True)
         )
         assert (on.use_duration_template, on.use_resolution_template) == (True, True)
+
+    def test_sim_request_without_a_frame_rate_gets_the_sim_row_rate(self, tmp_path):
+        """A Sim request that sends no frame rate gets the Sim row's, with or without an
+        action stream and whatever the embodiment; the request's own value wins. Nano
+        and Super keep the video table's rate and the embodiment's."""
+        sim, base = _sim_resolver(tmp_path), _resolver()
+        prompt_only, _, origins = sim._resolve(RequestParameters(mode="video"))
+        assert prompt_only.frame_rate == 15.0 and origins["frame_rate"] == DEFAULT
+        assert base.request(RequestParameters(mode="video")).frame_rate == 24.0
+        for domain_name in ("agibotworld", "bridge_orig_lerobot"):
+            action = RequestParameters(action_mode="forward_dynamics", domain_name=domain_name)
+            resolved = sim.request(action)
+            assert (resolved.frame_rate, resolved.action_fps) == (15.0, 15.0), domain_name
+            assert sim.request(replace(action, frame_rate=30.0)).frame_rate == 30.0
+        agibot = RequestParameters(action_mode="forward_dynamics", domain_name="agibotworld")
+        assert base.request(agibot).frame_rate == 10.0
 
     @pytest.mark.parametrize("backbone", ["qwen3", "nemotron_dense"])
     def test_transfer_prompt_is_taken_as_given(self, backbone):

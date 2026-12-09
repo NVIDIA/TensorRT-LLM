@@ -349,6 +349,8 @@ _BASE_DEFAULTS: dict[str, Any] = {
     "transfer": _TRANSFER_DEFAULTS,
 }
 
+_SIM_FRAME_RATE = 15.0
+
 # The row of ``COSMOS3_DEFAULTS`` and ``COSMOS3_OVERRIDES`` a checkpoint takes, by two
 # facts its files declare: the architecture recipe name of the transformer config, and
 # whether the transformer config carries a rollout block (a Sim checkpoint).
@@ -410,10 +412,17 @@ COSMOS3_DEFAULTS: dict[str, dict[str, Any]] = {
         "policy": _POLICY_DEFAULTS,
         "transfer": _TRANSFER_DEFAULTS,
     },
-    # Nano Sim is the base row, except that a request without an action stream takes
-    # its prompt as given: no metadata sentence is appended.
+    # Nano Sim is the base row, with two exceptions. A request without an action stream
+    # takes its prompt as given: no metadata sentence is appended. A request that sends
+    # no frame rate gets the one the reference vLLM-Omni Sim pipeline gives it, with or
+    # without an action stream and for every embodiment.
     "sim": {
         **_BASE_DEFAULTS,
+        "video": {**_BASE_DEFAULTS["video"], "frame_rate": _SIM_FRAME_RATE},
+        "action": {
+            name: {**preset, "frame_rate": _SIM_FRAME_RATE}
+            for name, preset in _ACTION_DEFAULTS.items()
+        },
         "prompt": {"use_duration_template": False, "use_resolution_template": False},
     },
 }
