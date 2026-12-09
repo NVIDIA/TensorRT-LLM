@@ -697,7 +697,28 @@ def test_statistic_allreduce_event_orders_changed_data_on_replay(
 
 @pytest.mark.cpu_only
 class TestHostMoeTensorSharer(unittest.TestCase):
-    """Tests for HostMoeTensorSharer functionality"""
+    r"""Test host tensor sharing for 2D and 3D expert weights.
+
+    CPU CI runs these tests with one MPI rank. To check that each rank can
+    read the other rank's tensors, run this class on one host from the repo root:
+
+        mpirun -np 2 python -m pytest -q \
+            tests/unittest/_torch/moe/features/test_moe_load_balancer.py::TestHostMoeTensorSharer
+    """
+
+    def setUp(self):
+        comm = MPI.COMM_WORLD
+        # Expert ownership is local to ranks sharing memory on the same node.
+        self.shared_comm = comm.Split_type(split_type=MPI.COMM_TYPE_SHARED)
+        self.addCleanup(self.shared_comm.Free)
+        self.local_rank = self.shared_comm.Get_rank()
+        self.local_size = self.shared_comm.Get_size()
+
+        # Use the largest node so every rank makes the same skip decision.
+        max_ranks = 8
+        if comm.allreduce(self.local_size, op=MPI.MAX) > max_ranks:
+            self.skipTest(
+                f"This test supports up to {max_ranks} MPI processes per node")
 
     def verify_tensor_data(self, tensor_data, expert_id, tensor_shape):
         """Verify tensor data matches the expected pattern for the given expert ID.
@@ -763,26 +784,13 @@ class TestHostMoeTensorSharer(unittest.TestCase):
         # Get MPI communication information
         comm = MPI.COMM_WORLD
         rank = comm.Get_rank()
+        shared_comm = self.shared_comm
         layer_id = 0
-
-        # The sharer splits the experts among the processes of one node, so
-        # expert ownership follows the shared-memory communicator. Its rank and
-        # size differ from COMM_WORLD's once the ranks span nodes.
-        shared_comm = comm.Split_type(split_type=MPI.COMM_TYPE_SHARED)
-        local_rank = shared_comm.Get_rank()
-        local_size = shared_comm.Get_size()
 
         # Test tensor parameters
         experts_per_rank = 2  # Each rank is responsible for 2 consecutive experts
-        expert_count = local_size * experts_per_rank
+        expert_count = self.local_size * experts_per_rank
         tensor_shape = (16, 32)  # Use 2D tensor for testing
-
-        # Maximum supported processes per node (can adjust as needed), decided
-        # on the largest node so that every rank skips or none does.
-        max_ranks = 8
-        if comm.allreduce(local_size, op=MPI.MAX) > max_ranks:
-            self.skipTest(
-                f"This test supports up to {max_ranks} MPI processes per node")
 
         # Initialize HostMoeTensorSharer
         sharer = HostMoeTensorSharer(layer_id, expert_count, shared_comm)
@@ -792,12 +800,9 @@ class TestHostMoeTensorSharer(unittest.TestCase):
         sharer.set_shared_memory_base_name(shared_memory_base_name)
 
         # Calculate the range of experts this rank is responsible for
-        start_expert_id = local_rank * experts_per_rank
+        start_expert_id = self.local_rank * experts_per_rank
         end_expert_id = start_expert_id + experts_per_rank
         my_expert_ids = list(range(start_expert_id, end_expert_id))
-
-        # Initialize empty list to store host tensor shapes
-        sharer.host_tensor_shapes = []
 
         # Dictionary to store all retrieved tensors
         all_tensors = {}
@@ -903,16 +908,10 @@ class TestHostMoeTensorSharer(unittest.TestCase):
         """Share 3D expert tensors, e.g. TRTLLM-Gen BlockMajorK weights."""
         comm = MPI.COMM_WORLD
         rank = comm.Get_rank()
-        # Expert ownership follows the shared-memory communicator the sharer
-        # splits the experts over, not COMM_WORLD (see the basic test).
-        shared_comm = comm.Split_type(split_type=MPI.COMM_TYPE_SHARED)
-        local_rank = shared_comm.Get_rank()
-        local_size = shared_comm.Get_size()
-        if comm.allreduce(local_size, op=MPI.MAX) > 8:
-            self.skipTest("This test supports up to 8 MPI processes per node")
+        shared_comm = self.shared_comm
 
         experts_per_rank = 2
-        expert_count = local_size * experts_per_rank
+        expert_count = self.local_size * experts_per_rank
         tensor_shape = (4, 8, 64)  # [K / block_k, Mn, block_k]
         numel = 4 * 8 * 64
 
@@ -923,8 +922,8 @@ class TestHostMoeTensorSharer(unittest.TestCase):
         sharer = HostMoeTensorSharer(0, expert_count, shared_comm)
         sharer.set_shared_memory_base_name("test_host_sharer_3d")
 
-        my_expert_ids = range(local_rank * experts_per_rank,
-                              (local_rank + 1) * experts_per_rank)
+        my_expert_ids = range(self.local_rank * experts_per_rank,
+                              (self.local_rank + 1) * experts_per_rank)
         for expert_id in range(expert_count):
             if expert_id in my_expert_ids:
                 sharer.share_host_tensor_with_shape(expert_id, "weight",
