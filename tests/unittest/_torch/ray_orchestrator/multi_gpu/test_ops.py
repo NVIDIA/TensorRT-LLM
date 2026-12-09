@@ -67,7 +67,8 @@ def _wait_for_gpus(min_gpus: int, timeout: float = 30.0) -> None:
     )
 
 
-def _start_workers(actor_cls: Any, worker_args: list[tuple[Any, ...]]) -> list[Any]:
+def _start_workers(actor_cls: Any, worker_args: list[tuple[Any,
+                                                           ...]]) -> list[Any]:
     runtime_env = _worker_runtime_env()
     workers = [
         actor_cls.options(runtime_env=runtime_env).remote(*args)
@@ -76,7 +77,8 @@ def _start_workers(actor_cls: Any, worker_args: list[tuple[Any, ...]]) -> list[A
     try:
         ray.get([worker.__ray_ready__.remote() for worker in workers])
         port = ray.get(workers[0].setup_tcp_store.remote())
-        ray.get([worker.setup_distributed_env.remote(port) for worker in workers])
+        ray.get(
+            [worker.setup_distributed_env.remote(port) for worker in workers])
     except Exception:
         _stop_workers(workers, len(worker_args))
         raise
@@ -115,7 +117,8 @@ def ray_cluster() -> Generator[int, None, None]:
         try:
             ray.init(address="local", **ray_init_args)
             break
-        except (ray.exceptions.RayError, ConnectionError, RuntimeError, TimeoutError):
+        except (ray.exceptions.RayError, ConnectionError, RuntimeError,
+                TimeoutError):
             if ray.is_initialized():
                 ray.shutdown()
             if attempt == max_retries - 1:
@@ -146,9 +149,9 @@ class _DistributedRayWorkerBase:
         local_gpu = RayWorkerWrapper.physical_to_local_id(self.gpu)
         torch.cuda.set_device(local_gpu)
 
-    def _create_tcp_store(
-        self, port: int | None = None
-    ) -> torch.distributed.TCPStore:
+    def _create_tcp_store(self,
+                          port: int | None = None
+                          ) -> torch.distributed.TCPStore:
         actual_port = port if port is not None else 0
         return torch.distributed.TCPStore(
             host_name=self.master_address,
@@ -212,13 +215,13 @@ class PgOpTest(_DistributedRayWorkerBase):
             additional_kwargs.update({"pg": self.mapping.tp_group_pg.boxed()})
         else:
             additional_kwargs.update(
-                {"process_group": self.mapping.tp_group_pg.boxed()}
-            )
+                {"process_group": self.mapping.tp_group_pg.boxed()})
         test_tensor = test_tensor.cuda()
         expected_result = expected_result.cuda()
         pg_op_func = attrgetter(f"ops.trtllm.{pg_op_name}")(torch)
         output = pg_op_func(test_tensor, **additional_kwargs)
-        result_tensor = output[0] if isinstance(output, (list, tuple)) else output
+        result_tensor = output[0] if isinstance(output,
+                                                (list, tuple)) else output
         torch.testing.assert_close(
             result_tensor,
             expected_result,
@@ -234,7 +237,8 @@ class PgOpTest(_DistributedRayWorkerBase):
         expected_result: torch.Tensor | list[torch.Tensor],
         sizes: list[int] | None = None,
     ) -> bool:
-        from tensorrt_llm._torch.distributed import AllReduce, allgather, reducescatter
+        from tensorrt_llm._torch.distributed import (AllReduce, allgather,
+                                                     reducescatter)
 
         assert self.mapping is not None
         assert self.mapping.tp_group_name
@@ -252,16 +256,10 @@ class PgOpTest(_DistributedRayWorkerBase):
 
         torch._dynamo.reset()
         compiled = torch.compile(run, backend="eager", fullgraph=True)
-        test_input = (
-            [value.cuda() for value in test_tensor]
-            if isinstance(test_tensor, list)
-            else test_tensor.cuda()
-        )
-        expected = (
-            [value.cuda() for value in expected_result]
-            if isinstance(expected_result, list)
-            else expected_result.cuda()
-        )
+        test_input = ([value.cuda() for value in test_tensor] if isinstance(
+            test_tensor, list) else test_tensor.cuda())
+        expected = ([value.cuda() for value in expected_result] if isinstance(
+            expected_result, list) else expected_result.cuda())
         output = compiled(test_input)
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         return True
@@ -271,9 +269,8 @@ class PgOpTest(_DistributedRayWorkerBase):
 class CpBroadcastTest(_DistributedRayWorkerBase):
     """Test worker for cp_broadcast operations with context parallelism."""
 
-    def __init__(
-        self, rank: int, world_size: int, tp_size: int, cp_size: int
-    ) -> None:
+    def __init__(self, rank: int, world_size: int, tp_size: int,
+                 cp_size: int) -> None:
         super().__init__(rank, world_size)
         self.tp_size = tp_size
         self.cp_size = cp_size
@@ -291,9 +288,9 @@ class CpBroadcastTest(_DistributedRayWorkerBase):
         )
         self.dist = TorchDist(self.mapping)
 
-    def run_tensor_broadcast(
-        self, root_tensor: torch.Tensor, root: int = 0
-    ) -> bool:
+    def run_tensor_broadcast(self,
+                             root_tensor: torch.Tensor,
+                             root: int = 0) -> bool:
         """Test broadcasting a tensor via cp_broadcast."""
         assert self.mapping is not None and self.dist is not None
         cp_rank = self.mapping.cp_rank
@@ -346,9 +343,8 @@ class CpBroadcastTest(_DistributedRayWorkerBase):
         )
         torch._dynamo.reset()
         output = torch.compile(run, backend="eager", fullgraph=True)(local)
-        expected = torch.cat([
-            torch.full_like(local, rank) for rank in range(mapping.cp_size)
-        ])
+        expected = torch.cat(
+            [torch.full_like(local, rank) for rank in range(mapping.cp_size)])
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         return True
 
@@ -367,10 +363,10 @@ class TestPgOps:
         finally:
             _stop_workers(workers, world_size)
 
-    @pytest.mark.parametrize(
-        "var_len", [True, False], ids=lambda x: f"var_len:{x}"
-    )
-    def test_allgather_pg_op(self, pg_workers: list[Any], var_len: bool) -> None:
+    @pytest.mark.parametrize("var_len", [True, False],
+                             ids=lambda x: f"var_len:{x}")
+    def test_allgather_pg_op(self, pg_workers: list[Any],
+                             var_len: bool) -> None:
         torch.manual_seed(42)
         dtype = torch.bfloat16
         world_size = len(pg_workers)
@@ -402,17 +398,14 @@ class TestPgOps:
                         test_tensor,
                         expected_result,
                         sizes=None,
-                    )
-                    for worker in pg_workers
+                    ) for worker in pg_workers
                 ])
             assert all(r is True for r in results)
 
-    @pytest.mark.parametrize(
-        "var_len", [True, False], ids=lambda x: f"var_len:{x}"
-    )
-    def test_reducescatter_pg_op(
-        self, pg_workers: list[Any], var_len: bool
-    ) -> None:
+    @pytest.mark.parametrize("var_len", [True, False],
+                             ids=lambda x: f"var_len:{x}")
+    def test_reducescatter_pg_op(self, pg_workers: list[Any],
+                                 var_len: bool) -> None:
         torch.manual_seed(42)
         dtype = torch.bfloat16
         world_size = len(pg_workers)
@@ -422,20 +415,17 @@ class TestPgOps:
                     seq_len * (i + 1) for i in range(world_size)
                 ]
                 total_seq_len = sum(sizes)
-                test_tensor = torch.randn(
-                    (total_seq_len, hidden_size), dtype=dtype
-                )
+                test_tensor = torch.randn((total_seq_len, hidden_size),
+                                          dtype=dtype)
                 expected_result_list = []
                 offset = 0
                 for size in sizes:
                     expected_result_list.append(
-                        test_tensor[offset:offset + size] * world_size
-                    )
+                        test_tensor[offset:offset + size] * world_size)
                     offset += size
             else:
-                test_tensor = torch.randn(
-                    (seq_len * world_size, hidden_size), dtype=dtype
-                )
+                test_tensor = torch.randn((seq_len * world_size, hidden_size),
+                                          dtype=dtype)
                 expected_result_list = [
                     test_tensor[i * seq_len:(i + 1) * seq_len] * world_size
                     for i in range(world_size)
@@ -448,10 +438,8 @@ class TestPgOps:
                     test_tensor,
                     expected_result,
                     sizes=sizes,
-                )
-                for worker, expected_result in zip(
-                    pg_workers, expected_result_list
-                )
+                ) for worker, expected_result in zip(pg_workers,
+                                                     expected_result_list)
             ])
             assert all(r is True for r in results)
 
@@ -477,8 +465,7 @@ class TestPgOps:
                     eps=1e-5,
                     trigger_completion_at_end=True,
                     rank=i,
-                )
-                for i, worker in enumerate(pg_workers)
+                ) for i, worker in enumerate(pg_workers)
             ])
             assert all(r is True for r in results)
 
@@ -506,11 +493,8 @@ class TestPgOps:
         world_size = len(pg_workers)
         seq_len = 8
         hidden_size = 16
-        sizes = (
-            [seq_len * (rank + 1) for rank in range(world_size)]
-            if var_len
-            else None
-        )
+        sizes = ([seq_len * (rank + 1)
+                  for rank in range(world_size)] if var_len else None)
 
         if op_name == "allreduce":
             inputs: list[Any] = [
@@ -522,27 +506,26 @@ class TestPgOps:
         elif op_name == "allgather":
             if sizes is None:
                 inputs = [
-                    torch.full(
-                        (seq_len, hidden_size), rank, dtype=torch.bfloat16
-                    )
+                    torch.full((seq_len, hidden_size),
+                               rank,
+                               dtype=torch.bfloat16)
                     for rank in range(world_size)
                 ]
             else:
                 inputs = [
-                    torch.full(
-                        (sizes[rank], hidden_size), rank, dtype=torch.bfloat16
-                    )
+                    torch.full((sizes[rank], hidden_size),
+                               rank,
+                               dtype=torch.bfloat16)
                     for rank in range(world_size)
                 ]
             expected = torch.cat(inputs, dim=0)
             expected_results = [expected] * world_size
         else:
-            total_seq_len = (
-                sum(sizes) if sizes is not None else seq_len * world_size
-            )
-            value = torch.arange(
-                total_seq_len * hidden_size, dtype=torch.bfloat16
-            ).reshape(total_seq_len, hidden_size)
+            total_seq_len = (sum(sizes) if sizes is not None else seq_len *
+                             world_size)
+            value = torch.arange(total_seq_len * hidden_size,
+                                 dtype=torch.bfloat16).reshape(
+                                     total_seq_len, hidden_size)
             inputs = [value] * world_size
             split_sizes = sizes or [seq_len] * world_size
             expected_results = [
@@ -552,17 +535,13 @@ class TestPgOps:
         if as_list:
             inputs = [[value, value + 10] for value in inputs]
             output_shift = 10 if op_name == "allgather" else 10 * world_size
-            expected_results = [
-                [value, value + output_shift] for value in expected_results
-            ]
+            expected_results = [[value, value + output_shift]
+                                for value in expected_results]
 
         results = ray.get([
-            worker.run_compiled_collective.remote(
-                op_name, value, expected, sizes
-            )
-            for worker, value, expected in zip(
-                pg_workers, inputs, expected_results
-            )
+            worker.run_compiled_collective.remote(op_name, value, expected,
+                                                  sizes) for worker, value,
+            expected in zip(pg_workers, inputs, expected_results)
         ])
         assert all(results)
 
@@ -576,10 +555,8 @@ class TestCpBroadcastOps:
         cp_size = 2
         workers = _start_workers(
             CpBroadcastTest,
-            [
-                (rank, world_size, tp_size, cp_size)
-                for rank in range(world_size)
-            ],
+            [(rank, world_size, tp_size, cp_size)
+             for rank in range(world_size)],
         )
         try:
             yield workers
@@ -602,9 +579,9 @@ class TestCpBroadcastOps:
 
     def test_compiled_cp_allgather(self, cp_workers: list[Any]) -> None:
         """Test cp_allgather under full-graph compilation."""
-        results = ray.get(
-            [worker.run_compiled_cp_allgather.remote() for worker in cp_workers]
-        )
+        results = ray.get([
+            worker.run_compiled_cp_allgather.remote() for worker in cp_workers
+        ])
         assert all(r is True for r in results), "Compiled CP all-gather failed"
 
     @pytest.mark.parametrize(
@@ -615,9 +592,8 @@ class TestCpBroadcastOps:
         ],
         ids=["cp_broadcast", "tp_cp_broadcast"],
     )
-    def test_cp_tp_broadcast_object(
-        self, cp_workers: list[Any], broadcast_method: str
-    ) -> None:
+    def test_cp_tp_broadcast_object(self, cp_workers: list[Any],
+                                    broadcast_method: str) -> None:
         """Test TorchDist.cp_broadcast and tp_cp_broadcast with non-tensor objects.
 
         This tests both cp_broadcast (for context parallelism only) and tp_cp_broadcast
