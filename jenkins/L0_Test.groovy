@@ -729,7 +729,7 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
     // junit() uses local XML files already downloaded by the final progress snapshot.
     def hasLocalResults = sh(script: "ls ${stageName}/results*.xml 2>/dev/null | wc -l", returnStdout: true).trim().toInteger() > 0
     if (hasLocalResults && !suppressTestReporting) {
-        junit(allowEmptyResults: true, testResults: "${stageName}/results*.xml")
+        junit(allowEmptyResults: true, testResults: "${stageName}/results*.xml", keepProperties: true)
     } else if (suppressTestReporting) {
         echo "[INFRA-RETRY] ${stageName}${postTag}: suppressing junit() because a retry is still planned"
     }
@@ -2220,13 +2220,18 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 
 // Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
 // package, so that a step can make them before code from a wheel runs on the node: the merged
-// waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
-// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+// waives and initial TOT snapshot, the CBTS test-db archive when CBTS narrowed the run, and the
+// archives of the stage's earlier attempts when postTag names a retry. Returns them for
+// fetchOrUsePrefetched.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
     pipeline.sh "mkdir -p '${dir}'"
     prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
+    if (env.gitlabCommit) {
+        prefetchBuildArtifact(pipeline, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
+    }
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
@@ -2338,6 +2343,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
+    // Rendered test list, kept only when the job runs it unsplit: the TOT waive
+    // refresh needs it to prove that every test ran.
+    String unsplitTestListLocal = null
     String llmSrcLocal = ""
     // What submitFatBuilderEarly reported. It outlives a frontend failover, which reruns the
     // closure below, so that the rerun does not send a netrc to a builder that already has one.
@@ -2517,6 +2525,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
                 String clusterNameForDurations = useClusterDurations ? partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_') : null
                 def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson, clusterNameForDurations)
+                if (splits.toString() == "1") {
+                    unsplitTestListLocal = testListPathLocal
+                }
                 def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
                 // Replace the test lists atomically. A retry that reuses a still-active job
                 // uploads them again while that job may be reading them via --test-list; an
@@ -3108,7 +3119,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
             }
 
-            stage("[${stageName}] Run Pytest") {
+            runPytestStage(stageName) {
                 // Submit the Slurm job. Submit/metadata/track all run on the one
                 // frontend the enclosing withSlurmFrontendFailover pinned, so they
                 // share the job workspace (slurm_job_id.txt, scripts) on that login
@@ -3316,7 +3327,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def slurmAccountMatch = (partition.additionalArgs =~ /(?:^|\s)-A\s+(\S+)/)
                 def srunAccountArg = slurmAccountMatch.find() ? "-A ${slurmAccountMatch.group(1)} " : ""
                 def sshStatCmd = Utils.sshUserCmd(remote, "\"srun --overlap ${srunAccountArg}--quiet --jobid='${slurmJobId}' --ntasks=1 stat -c %Y '${remoteWorkspaceTrk}/results.xml' || echo 0\"")
-                def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/results*.xml", "${stageName}/")
+                def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/*results*.xml", "${stageName}/")
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
@@ -3492,6 +3503,38 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             "${classified.detectedPattern}: " +
                             classified.message
                         throw classified
+                    }
+                    // Require the actual selected lists to detect unexecuted tests, plus
+                    // single-task/no-perf-failure evidence from slurm_run.sh.
+                    // Direct pytest jobs use the unsplit rendered list.
+                    def testFailureExits = useRunTests ? ["1", "4"] : ["1"]
+                    if (slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && unsplitTestListLocal) {
+                        def eligiblePath = "${WORKSPACE}/${stageName}/tot_waive_eligible.txt"
+                        int copied = Utils.exec(pipeline,
+                            script: scpFromRemoteCmd(remote, "${jobWorkspace}/tot_waive_eligible.txt", eligiblePath),
+                            returnStatus: true, retryOnFail: false)
+                        def expectedTestLists = [unsplitTestListLocal]
+                        if (copied == 0 && useRunTests) {
+                            expectedTestLists = ["regular", "isolate"].collect { kind ->
+                                def localList = "${WORKSPACE}/${stageName}/waive_${kind}.txt"
+                                copied += Utils.exec(pipeline,
+                                    script: scpFromRemoteCmd(remote, "${jobWorkspace}/${testList}_${kind}.txt", localList),
+                                    returnStatus: true, retryOnFail: false)
+                                return localList
+                            }
+                        }
+                        if (copied == 0) {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                                throw jobFailure
+                            }
+                            generateTimeoutTestResultXml(pipeline, stageName)
+                            if (refreshFailedTestWaives(llmSrcLocal, stageName, [
+                                smVersionFile: eligiblePath,
+                                expectedTestLists: expectedTestLists,
+                            ])) {
+                                return
+                            }
+                        }
                     }
                     echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobId} state=${slurmState ?: 'unknown'}, exit=${jobExit ?: 'unknown'}; deferring to classifier."
                     throw jobFailure
@@ -4478,9 +4521,8 @@ def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, no
             if (stageIsFailed && !suppressTestReporting) {
                 if (stageIsInterrupted) {
                     echo "Stage is interrupted, skip to generate terminated unexpectedly test result."
-                } else if (collectTimeoutResult) {
-                    // Regenerate authoritatively after all regular, rerun, and
-                    // isolated test work; an earlier snapshot may be stale.
+                } else if (collectTimeoutResult && !fileExists("${stageName}/waive_refresh/report.json")) {
+                    // A completed waive review already used the final timeout XML.
                     generateTimeoutTestResultXml(pipeline, stageName)
                 }
                 // Generate stage fail test result xml if the stage failed and there is no result*.xml
@@ -4527,7 +4569,11 @@ def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, no
                 deleteProgressArtifact(pipeline, stageName, postTag, "jnlp")
             }
             if (!suppressTestReporting) {
-                junit(testResults: "${stageName}/results*.xml")
+                if (fileExists("${stageName}/waive_refresh")) {
+                    junit(testResults: "${stageName}/results*.xml", keepProperties: true)
+                } else {
+                    junit(testResults: "${stageName}/results*.xml")
+                }
             }
             }
         }
@@ -5482,6 +5528,48 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     }
 }
 
+// Python handles waive rules and report formatting; Jenkins owns stage marking and interruptions.
+boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [:], Map prefetched = null) {
+    if (isInfraDryRun() || !env.gitlabCommit) {
+        return false
+    }
+    def status = null
+    try {
+        def auditDir = "${WORKSPACE}/${stageName}/waive_refresh"
+        def initialWaives = "${auditDir}/initial_tot_waives.txt"
+        sh "mkdir -p ${auditDir}"
+        fetchOrUsePrefetched(this, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", initialWaives)
+        withEnv([
+            "WAIVE_REFRESH_SCRIPT=${llmSrc}/jenkins/scripts/refresh_test_waives.py",
+            "WAIVE_REFRESH_STAGE=${stageName}",
+            "WAIVE_REFRESH_OPTIONS=${JsonOutput.toJson(options)}",
+        ]) {
+            status = sh(label: 'Check failed tests against latest TOT waives', returnStatus: true,
+                script: 'python3 "$WAIVE_REFRESH_SCRIPT" --jenkins')
+        }
+        if (!(status in [0, 1])) {
+            echo "TOT waive refresh unavailable for ${stageName} (exit ${status}); keeping the original failure."
+            return false
+        }
+        def report = readJSON(file: "${auditDir}/report.json", returnPojo: true).jenkins
+        stage("[${stageName}] TOT Waive Result: ${report.summary}") {
+            report.messages.each { message -> echo message }
+            if (status == 1) {
+                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                    error "Some test failures remain after the TOT waive check; keeping the original failure."
+                }
+            }
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "TOT waive refresh details unavailable for ${stageName}: ${e.message}"
+    }
+    // Exit 0 means the XML reports were already rewritten, even if displaying details failed.
+    return status == 0
+}
+
 /**
  * Append passes that previously succeeded for this commit + stage to the
  * stage's waives.txt as SKIPs, so the upcoming pytest run skips them.
@@ -5884,6 +5972,20 @@ def priorAttemptTags(String postTag) {
     return priors
 }
 
+// Preserve the final exception for the outer classifier and retry boundary.
+def runPytestStage(String stageName, Closure body) {
+    stage("[${stageName}] Run Pytest") {
+        try {
+            body()
+        } catch (Throwable e) {
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                throw e
+            }
+            throw e
+        }
+    }
+}
+
 def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
@@ -6053,7 +6155,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
     }
 
-    stage ("[${stageName}] Run Pytest")
+    runPytestStage(stageName)
     {
         def runTestsExitCode = 0
         def runTestsError = null
@@ -6278,21 +6380,25 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 runTestsInfraFailure = classified
             }
         }
+        if (runTestsInfraFailure != null) {
+            throw runTestsInfraFailure
+        }
+
+        def unfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
+        if (runTestsExitCode in [RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN] &&
+                refreshFailedTestWaives(llmSrc, stageName, [testDbList: testDBList], prefetchedReads)) {
+            return
+        }
+
         if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_FAILED) {
-            if (runTestsInfraFailure != null) {
-                throw runTestsInfraFailure
-            }
             error "Some tests still failed after rerun attempts, please check the test report."
         }
 
-        if (generateTimeoutTestResultXml(pipeline, stageName) || fileExists("${stageName}/results-timeout.xml")) {
+        if (unfinishedTests) {
             error "Some tests terminated unexpectedly, please check the test report."
         }
 
         if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_NOT_RERUN) {
-            if (runTestsInfraFailure != null) {
-                throw runTestsInfraFailure
-            }
             error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
         }
 
