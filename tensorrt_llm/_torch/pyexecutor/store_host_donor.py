@@ -1082,6 +1082,12 @@ class StoreHostDonor:
         kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
+        if auto and obtainable is None:
+            # An optional AUTO allocation needs the socket's room established.
+            raise _NoRoom(
+                f"{LOG_TAG}: NUMA node {node} memory is unreadable; deferring an optional "
+                "AUTO allocation that could not keep its socket headroom"
+            )
         if obtainable is not None and obtainable < need + kept:
             raise _NoRoom(
                 f"{LOG_TAG}: NUMA node {node} has {obtainable / _GIB:.1f} GiB free or "
@@ -1206,10 +1212,9 @@ class StoreHostDonor:
         assert auto is not None and record is not None, "late AUTO share fitted before sizing"
         node = reg.share.numa_node
         buffer = self.local_buffer_size if client else 0
-        fits = []
         obtainable, socket_room = self._socket_room(node, buffer)
-        if socket_room is not None:
-            fits.append(socket_room)
+        # An unreadable socket cannot keep its headroom checked: lend nothing.
+        fits = [0 if socket_room is None else socket_room]
         bound = _job_bound(self._job_memory(), auto.job_memory_limit)
         if bound.limited:
             if bound.room is None:
@@ -1219,8 +1224,6 @@ class StoreHostDonor:
             else:
                 # Keep the peak-process reserve the planned size was computed with.
                 fits.append(bound.room - self._late_process_reserve() - buffer)
-        if not fits:
-            return True
         # Mooncake bills whole slabs, so a share is sized by its rounded charge.
         fit = largest_granule_multiple(min(fits), auto.granularity)
         if fit >= reg.bytes:
@@ -1499,7 +1502,7 @@ class StoreHostDonor:
         granule = smallest_share(auto.granularity)
         short = []
         _, socket_room = self._socket_room(node, self.local_buffer_size)
-        if socket_room is not None and socket_room < granule:
+        if socket_room is None or socket_room < granule:
             short.append(f"NUMA node {node}")
         bound = _job_bound(self._job_memory(), auto.job_memory_limit)
         if bound.limited:

@@ -1337,6 +1337,47 @@ def test_auto_late_final_check_keeps_the_socket_margin(logs, late_mode):
     assert donor.close()
 
 
+@pytest.mark.parametrize("late_mode", ["auto", "same_client", "new_client"])
+@pytest.mark.parametrize("unknown", ["startup", "fit", "check"])
+def test_auto_late_defers_on_an_unreadable_socket(logs, late_mode, unknown):
+    # Socket 0's MemFree cannot be read: at startup (the optional client),
+    # at the late fit, or at the late pre-allocation check (the second of
+    # each attempt's two readings). The job bound has ample room, but it
+    # gives no per-socket headroom, so nothing is set up or mounted there.
+    late = {"phase": False, "reads": 0}
+
+    def meminfo(node):
+        if node == 0:
+            if not late["phase"]:
+                if unknown == "startup":
+                    return {}
+            else:
+                late["reads"] += 1
+                check = late["reads"] % 2 == 0
+                if unknown == "fit" or (unknown == "check" and check):
+                    return {}
+        return plenty(node)
+
+    donor = auto_donor(head=False, late_mode=late_mode, meminfo=meminfo)
+    donor.start_startup()
+    donor.wait_startup()
+    startup_clients = len(FakeStore.instances)
+    assert startup_clients == (0 if unknown == "startup" or late_mode == "new_client" else 1)
+    late["phase"] = True
+    donor.register_late()
+    registered = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    native = [c[0] for store in FakeStore.instances for c in store.calls if c[0] == "mount"]
+    if unknown == "startup":
+        # The deferred share is considered normally once the socket reads again.
+        assert [(r["numa_node"], r["bytes"], r["client"]) for r in registered] == [
+            (0, 37 * GIB, "new")
+        ]
+    else:
+        assert registered == [] and native == []
+        assert len(FakeStore.instances) == startup_clients
+    assert donor.close()
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "same_client"])
 def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
     # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB
