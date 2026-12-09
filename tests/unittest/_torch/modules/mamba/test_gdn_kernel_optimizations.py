@@ -948,13 +948,14 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
         assert kwargs["old_u"] == "old_x"
 
 
-def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
+@pytest.mark.parametrize("tokens", [1, 2, 4])
+def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch, tokens):
     """GDN MTP replay reads the checkpoint and Conv state at the state slots, the
     history at the replay slots, and hands the kernel per-request [T, C] raw rows."""
     from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
     from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
-    num_decodes, tokens, heads, channels = 3, 4, 2, 24
+    num_decodes, capacity, heads, channels = 3, 4, 2, 24
     layer = gdn_mixer.Qwen3NextGatedDeltaNet.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
     torch.nn.Module.__init__(layer)
     layer.A_log = torch.zeros(heads)
@@ -967,7 +968,7 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
     calls = {}
     monkeypatch.setattr(gdn_mixer, "gdn_mtp_replay", lambda **kwargs: calls.update(kwargs))
     history_len = torch.tensor([0, 3, 9, 13, 5, 7], dtype=torch.int32)
-    candidates = torch.zeros(8, tokens, channels)
+    candidates = torch.zeros(8, capacity, channels)
     layer_cache = SimpleNamespace(
         prev_num_accepted_tokens=history_len,
         old_x="history_u",
@@ -990,7 +991,7 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
         replay_indices=torch.tensor([4, 2, 0, 1], dtype=torch.int32),
         num_decodes=num_decodes,
         draft_token_num=tokens,
-        replay_metadata=ReplayStateUpdateMetadata(history_len, None, tokens, 16),
+        replay_metadata=ReplayStateUpdateMetadata(history_len, None, capacity, 16),
         layer_cache=layer_cache,
         is_dummy=is_dummy,
     )
@@ -1005,7 +1006,9 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
     assert torch.equal(calls["raw_x"], raw_x.reshape(num_decodes, tokens, channels))
     assert calls["raw_x"].stride() == (tokens * 40, 40, 1)
     assert output.shape == (num_decodes, tokens, heads, 8)
-    with pytest.raises(AssertionError, match="dynamic draft length"):
+    assert calls["history_window"] == 16
+    assert calls["candidate_x"].stride(0) == capacity * channels
+    with pytest.raises(AssertionError, match="exceeds allocated capacity"):
         layer._replay_verify(
             raw_x=raw_x,
             b="beta",
@@ -1015,8 +1018,8 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
             state_indices=torch.tensor([3, 1, 5], dtype=torch.int32),
             replay_indices=torch.tensor([4, 2, 0], dtype=torch.int32),
             num_decodes=num_decodes,
-            draft_token_num=tokens - 1,
-            replay_metadata=ReplayStateUpdateMetadata(history_len, None, tokens, 16),
+            draft_token_num=capacity + 1,
+            replay_metadata=ReplayStateUpdateMetadata(history_len, None, capacity, 16),
             layer_cache=layer_cache,
             is_dummy=is_dummy,
         )
@@ -1661,3 +1664,70 @@ def test_fused_gdn_post_conv_linear_gate():
     torch.testing.assert_close(g_lin, torch.exp(g_log), rtol=1e-6, atol=1e-7)
     assert bool((g_log <= 0).all())
     assert bool((g_lin > 0).all()) and bool((g_lin <= 1.0).all())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend", ["cached", "ring", "mtp"])
+def test_gdn_schedule_requires_variable_width_replay(backend):
+    """Decline fixed-width replay backends before a scheduled generation step."""
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNMtpReplayState, GDNReplayState
+
+    state = (
+        GDNMtpReplayState(4)
+        if backend == "mtp"
+        else GDNReplayState(4, use_flashinfer_ring=backend == "ring")
+    )
+    layout = SimpleNamespace(
+        spec_config=SimpleNamespace(draft_len_schedule={1: 3, 2: 1, 3: 0}),
+        mamba_pp_layers=[0],
+        n_groups_per_rank=1,
+    )
+    if backend == "mtp":
+        state.validate(layout)
+    else:
+        with pytest.raises(ValueError, match="schedules require the BF16 GDN MTP replay backend"):
+            state.validate(layout)
+    # Fixed-width deployments retain their existing backend choices.
+    layout.spec_config.draft_len_schedule = None
+    state.validate(layout)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("replay", [False, True])
+def test_gdn_mtp_zero_draft_step_commits_target_state(replay):
+    """Zero drafts still advance GDN replay history and the Conv checkpoint."""
+    from tensorrt_llm._torch.modules.fla.cache_manager import (
+        GDNIntermediateState,
+        GDNMtpReplayState,
+        Qwen35HybridCacheManager,
+    )
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+
+    class Manager(Qwen35HybridCacheManager):
+        accepted_counts: torch.Tensor | None = None
+
+        def update_mamba_states(self, **kwargs):
+            self.accepted_counts = kwargs["num_accepted_tokens"]
+
+    manager = object.__new__(Manager)
+    manager._speculative_state = GDNMtpReplayState(4) if replay else GDNIntermediateState()
+    manager.accepted_counts = None
+    worker = SimpleNamespace(
+        _execute_guided_decoder_if_present=lambda logits: None,
+        _sample_tokens_for_batch=lambda *args: torch.tensor([7, 9], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(
+        num_seqs=2,
+        num_contexts=1,
+        kv_cache_manager=manager,
+        mamba_metadata=SimpleNamespace(state_indices=torch.tensor([2, 4], dtype=torch.int32)),
+    )
+    SpecWorkerBase.skip_drafting(
+        worker, None, None, None, torch.zeros(2, 16), metadata, SimpleNamespace(), None
+    )
+    assert manager.commits_every_generation_step is replay
+    if replay:
+        assert manager.accepted_counts is not None
+        assert manager.accepted_counts.tolist() == [1, 1]
+    else:
+        assert manager.accepted_counts is None
