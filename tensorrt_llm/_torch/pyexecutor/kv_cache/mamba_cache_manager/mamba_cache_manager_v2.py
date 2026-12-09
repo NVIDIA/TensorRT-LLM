@@ -181,10 +181,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
+    describes_own_target_layers = True
+    appended_draft_layers_use_target_kv_factor = True
 
     # The buffer role through which the manager addresses a recurrent layer's
     # state slots: their layer group, page index scale and page count. A
