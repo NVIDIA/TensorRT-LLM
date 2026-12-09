@@ -39,7 +39,7 @@ public:
     void recv(th::Tensor& tensor, int64_t fromRank) const;
 
 private:
-    [[maybe_unused]] int32_t mWorldSize;
+    int32_t mWorldSize;
     int32_t mRank;
     std::shared_ptr<tensorrt_llm::runtime::NcclCommunicator> mPipelineComm;
 };

@@ -60,7 +60,7 @@ NcclCommunicatorOp::NcclCommunicatorOp(int64_t worldSize, int64_t rank)
     : mWorldSize(static_cast<int32_t>(worldSize))
     , mRank(static_cast<int32_t>(rank))
 {
-    mPipelineComm = std::make_shared<tensorrt_llm::runtime::NcclCommunicator>(worldSize, rank);
+    mPipelineComm = std::make_shared<tensorrt_llm::runtime::NcclCommunicator>(mWorldSize, rank);
 }
 
 //! Send tensor bytes on the current stream, lazily describing the submission when probes are enabled.
