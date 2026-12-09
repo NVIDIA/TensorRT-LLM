@@ -586,6 +586,37 @@ def apply_model_defaults_to_llm_args(
         }
 
     base_state = llm_args.model_dump()
+    # A generated ladder is rebuilt only when the model defaults change what it
+    # is generated from; a default ladder yields to a user's max_batch_size,
+    # and a null default ladder is ignored so it does not mark batch_sizes set.
+    default_cuda_graph = model_defaults_dict.get("cuda_graph_config")
+    if (llm_args.cuda_graph_config is not None
+            and "batch_sizes" not in llm_args.cuda_graph_config.model_fields_set
+            and isinstance(base_state.get("cuda_graph_config"), dict)
+            and isinstance(default_cuda_graph, dict)):
+        user_fields = llm_args.cuda_graph_config.model_fields_set
+        if ("batch_sizes" in default_cuda_graph
+                and (default_cuda_graph["batch_sizes"] is None
+                     or "max_batch_size" in user_fields)):
+            default_cuda_graph = {
+                key: value
+                for key, value in default_cuda_graph.items()
+                if key != "batch_sizes"
+            }
+            model_defaults_dict = {
+                **model_defaults_dict,
+                "cuda_graph_config": default_cuda_graph,
+            }
+        current_cg = base_state["cuda_graph_config"]
+        applies_default_ladder = "batch_sizes" in default_cuda_graph
+        changes_input = any(
+            key in default_cuda_graph and key not in user_fields
+            and default_cuda_graph[key] != current_cg.get(key)
+            for key in ("max_batch_size", "enable_padding"))
+        if applies_default_ladder or changes_input:
+            current_cg.pop("batch_sizes", None)
+            if applies_default_ladder:
+                current_cg.pop("max_batch_size", None)
     merged_state = _deep_merge(base_state, model_defaults_dict, user_overrides)
     # Model defaults cannot change this config; retain its private launcher state,
     # which is intentionally excluded from model_dump().

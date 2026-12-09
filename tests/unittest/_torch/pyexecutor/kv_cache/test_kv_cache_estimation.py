@@ -1144,6 +1144,62 @@ def test_estimation_budget_uses_temporary_pool_ratio() -> None:
     ) == [128, 256, max_seq_len]
 
 
+@pytest.mark.parametrize(
+    ("user_pool_ratio", "final_derives"),
+    [(None, True), ([1.0], False), ([0.25, 0.75], True)],
+    ids=["inferred", "single_pool", "per_group"],
+)
+def test_estimation_manager_flags_final_windows_from_user_pool_ratio(
+    user_pool_ratio: list[float] | None, final_derives: bool
+) -> None:
+    max_seq_len = 4096
+    creator = KvCacheCreator.__new__(KvCacheCreator)
+    creator._llm_args = SimpleNamespace(
+        enable_locality_domains=False,
+        kv_cache_config=SimpleNamespace(kv_events_config=None),
+    )
+    creator._sparse_attention_config = None
+    creator._mapping = Mock()
+    creator._model_engine = Mock()
+    creator._model_engine.model.model_config = SimpleNamespace(
+        is_generation=True,
+        pretrained_config=_mixed_schedule_pretrained(
+            ["sliding_attention", "full_attention"], sliding_window=128
+        ),
+    )
+    # try_prepare_estimation() clears pool_ratio until configure_kv_cache_capacity().
+    creator._kv_cache_config = KvCacheConfig()
+    creator._pool_ratio_in = user_pool_ratio
+    creator._get_model_kv_cache_manager_cls = lambda _config: KVCacheManagerV2
+    creator._get_embedded_draft_layer_specs = lambda: None
+    creator._should_create_separate_draft_kv_cache = lambda: False
+    creator._check_shared_draft_kv_request = lambda: None
+    creator._should_unify_dflash_kv_cache = lambda: False
+    creator._enable_kv_cache_stats = lambda: False
+    creator._is_disagg = False
+    creator._skip_est = False
+    creator._tokens_per_block = 32
+    creator._max_seq_len = max_seq_len
+    creator._max_batch_size = 1
+    creator._gen_preemption_headroom = 0
+    creator._speculative_config = None
+    creator._max_num_tokens = max_seq_len
+    creator._max_beam_width = 1
+    creator._kv_connector_manager = None
+    creator._execution_stream = None
+    creator._disable_overlap_scheduler = True
+    creator._joint_kv_cache_reuse = False
+    creator._unified_draft_cache_kwargs = {}
+
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util._create_kv_cache_manager",
+        return_value=SimpleNamespace(max_seq_len=max_seq_len),
+    ):
+        manager = creator._create_kv_cache_manager(estimating_kv_cache=True)
+
+    assert getattr(manager, "final_derives_attention_windows", False) is final_derives
+
+
 def test_vswa_max_attention_window_fallback_scales():
     """When layer_types is absent but kv_cache_config.max_attention_window is
     a heterogeneous list (VSWA), we still scale by the number of distinct
