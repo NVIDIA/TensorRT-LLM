@@ -409,8 +409,10 @@ def test_encoded_and_complete_clips_select_with_the_request_source_clock(monkeyp
     processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
     component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
     processor._processor = Mock(video_processor=component)
-    # Two 44-frame files report 22 FPS. The request corrects each clip's clock to 11 FPS.
-    records = [{"fps": 11.0}, {"total_num_frames": 44, "duration": 4.0}]
+    # Five 44-frame files report 22 FPS. The request corrects the clock of two clips to
+    # 11 FPS. A record that only repeats the frame count keeps the file's clock.
+    count_only = {"total_num_frames": 44}
+    records = [{"fps": 11.0}, {**count_only, "duration": 4.0}, *[count_only] * 3]
     options = {"fps": 2, "video_metadata": records}
     tracker = MultimodalDataTracker("glm5_next", processor=processor, mm_processor_kwargs=options)
     make_media_io = Mock(wraps=chat_utils._make_media_io)
@@ -425,15 +427,28 @@ def test_encoded_and_complete_clips_select_with_the_request_source_clock(monkeyp
         select = make_media_io.call_args.args[2]["video"]["select_video_frames"]
         indices = select(44, 22.0, 10)
         encoded.append(VideoData(pixels[indices], {**header, "frames_indices": indices}))
-    complete = [VideoData(pixels, {**header, "frames_indices": [*range(44)]})] * 2
+    every_frame = {"frames_indices": [*range(44)]}
+    complete = [VideoData(pixels, {**header, **every_frame})] * 3
+    # A complete clip that carries its clock alone, or with its source indices, holds
+    # every source frame as well.
+    complete += [VideoData(pixels, {"fps": 22.0}), VideoData(pixels, {"fps": 22.0, **every_frame})]
 
     def timelines(clips):
-        _, prepared = prepare_video_inputs(clips, options, component, processor.video_frame_sampler)
-        records = prepared["video_metadata"]
-        return [(r["frames_indices"], [i / r["fps"] for i in r["frames_indices"]]) for r in records]
+        frames, prepared = prepare_video_inputs(
+            clips, options, component, processor.video_frame_sampler
+        )
+        result = []
+        for clip, record in zip(frames, prepared["video_metadata"]):
+            indices = record["frames_indices"]
+            # Each pixel holds its source index.
+            assert clip.flatten().tolist() == indices
+            result.append((indices, record["fps"] and [i / record["fps"] for i in indices]))
+        return result
 
-    expected = [0, 6, 11, 17, 22, 28, 33, 39]
-    assert timelines(encoded) == timelines(complete) == [(expected, [i / 11 for i in expected])] * 2
+    corrected, native = [0, 6, 11, 17, 22, 28, 33, 39], [0, 11, 22, 33]
+    expected = [(corrected, [i / 11 for i in corrected])] * 2
+    expected += [(native, [i / 22 for i in native])] * 3
+    assert timelines(encoded) == timelines(complete) == expected
 
 
 @pytest.mark.cpu_only
