@@ -24,6 +24,7 @@ from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
 import torch
 from strenum import StrEnum
 
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 
 try:
@@ -13374,8 +13375,10 @@ class PyExecutor:
             if beam_width != 1:
                 pass
             else:
-                req.py_result.append_log_probs(
-                    [disagg_params.first_gen_log_probs])
+                req.py_result.append_log_probs([
+                    self._first_gen_log_probs_in_request_format(
+                        req, disagg_params)
+                ])
 
         if getattr(disagg_params, 'first_gen_logits', None) is not None:
             if beam_width != 1:
@@ -13388,6 +13391,28 @@ class PyExecutor:
                 for logits_tensor in disagg_params.first_gen_logits:
                     req.py_result.append_generation_logits(
                         logits_tensor.to(device))
+
+    @staticmethod
+    def _first_gen_log_probs_in_request_format(req, disagg_params) -> list:
+        """The first token's logprobs as the request returns every other token's.
+
+        The context worker may not share the generation worker's format: one-model speculative decoding
+        returns a flat float per token, the other samplers a ``{token: Logprob}`` dict. A request that mixes
+        the two would have entries of different types, and the dict form of the top logprobs a different
+        length.
+        """
+        entries = disagg_params.first_gen_log_probs
+        tokens = disagg_params.first_gen_tokens or []
+        simple = bool(getattr(req, 'py_logprobs_simple_format', False))
+        converted = []
+        for i, entry in enumerate(entries):
+            token = tokens[i] if i < len(tokens) else None
+            if simple and isinstance(entry, dict) and token in entry:
+                entry = entry[token].logprob
+            elif not simple and isinstance(entry, (int, float)):
+                entry = {token: Logprob(logprob=entry, rank=1)}
+            converted.append(entry)
+        return converted
 
     def _has_prepended_logits(self, req) -> bool:
         """Check whether the request has first-gen logits prepended from

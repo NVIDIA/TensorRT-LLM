@@ -928,7 +928,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             room = max_token_room(req, max_seq_len, beam_idx)
             stop_words = req.py_stop_words_list
             appended = 0
-            for i in range(num_new_tokens):
+            # A request whose scores were skipped is cancelled without appending its tokens, so its tokens
+            # and scores stay the same length.
+            cancelled = req.py_request_id in unscored
+            for i in range(0 if cancelled else num_new_tokens):
                 new_token = new_tokens[i][seq_slot][beam_idx]
                 req.add_new_token(new_token, beam_idx)
                 appended = i + 1
@@ -941,7 +944,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 if stop_words and meet_stop_token_criteria(req, new_token, beam_idx):
                     req.finish_by(FinishReason.STOP_WORDS, beam_idx)
                     break
-            if req.py_request_id in unscored:
+            if cancelled:
                 req.finish_by(FinishReason.CANCELLED, beam_idx)
             elif target_logprobs is not None and req.py_return_log_probs:
                 # One score per token appended: a stop token ends the loop above before every accepted token is.

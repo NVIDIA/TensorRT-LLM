@@ -317,7 +317,8 @@ Supported:
 * `logprobs_mode`: `"raw"` (default) or `"processed"` (the logits divided by the request temperature, with
   temperature-only sampling)
 * CUDA graphs, tensor parallelism, attention DP, rejection sampling and disaggregated serving
-  (the first token's logprob travels in `DisaggregatedParams.first_gen_log_probs`)
+  (context-first only: the first token's logprob travels in `DisaggregatedParams.first_gen_log_probs`; a
+  `generation_first` request with logprobs is rejected, because that logprob never reaches the generation worker)
 * `trtllm-serve` with one-model speculative decoding: chat `logprobs=true` and completions `logprobs=1` return the
   sampled token's logprob, without `top_logprobs` (always `"raw"`)
 

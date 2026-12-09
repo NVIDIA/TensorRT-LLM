@@ -34,11 +34,13 @@ per combination -- and what lets ``min_p`` be added without doubling the mode sp
 Disable sentinels, matching ``SpecMetadata._scan_one_model_sampling``: ``top_k`` outside
 ``(0, vocab_size)`` (including ``INT32_MAX``), ``top_p >= 1``, ``min_p <= 0``.
 
-A row whose temperature is at or below ``greedy_threshold`` (``GREEDY_TEMPERATURE_THRESHOLD``, the
-one definition of greedy shared with the other samplers) is greedy: its token is the argmax, the
+A row whose temperature is at or below ``greedy_threshold`` is greedy: its token is the argmax, the
 lowest index among equal logits (the tie rule of ``torch.argmax`` and ``greedy_argmax``), and its
 probabilities are the one-hot of that token, whatever its other parameters say. A small temperature
-alone cannot give that: exactly tied logits stay tied after scaling and would be drawn from.
+alone cannot give that: exactly tied logits stay tied after scaling and would be drawn from. The default
+0.0 forces no row, so a caller that resolves greedy rows itself, as ``TorchSampler`` does, still draws a
+real low temperature. Speculative decoding, whose greedy rows carry the sentinel temperature below
+``GREEDY_TEMPERATURE_THRESHOLD``, passes that threshold.
 
 Random draws come from Philox ``(seed, offset)`` tensors holding one entry or one per row.
 One entry for several rows is shared by them, and the row index then separates their
@@ -57,8 +59,6 @@ from typing import Final, Optional
 
 import torch
 
-from .vanilla import GREEDY_TEMPERATURE_THRESHOLD
-
 # First offset of the rows that carry no user seed. They all share one seed, which a user
 # seed may equal, so they take offsets far beyond any a seeded stream reaches counting up
 # from its sequence position.
@@ -74,7 +74,7 @@ def fused_sample_from_logits(
     *,
     seed: Optional[torch.Tensor] = None,
     offset: Optional[torch.Tensor] = None,
-    greedy_threshold: float = GREEDY_TEMPERATURE_THRESHOLD,
+    greedy_threshold: float = 0.0,
 ) -> torch.Tensor:
     """Sample one token per row. Returns ``[num_rows]`` int32."""
     return torch.ops.trtllm.fused_sample_from_logits(
@@ -91,7 +91,7 @@ def fused_sample_from_logits_with_probs(
     *,
     seed: Optional[torch.Tensor] = None,
     offset: Optional[torch.Tensor] = None,
-    greedy_threshold: float = GREEDY_TEMPERATURE_THRESHOLD,
+    greedy_threshold: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample a token AND return the filtered, renormalized distribution.
 
@@ -109,7 +109,7 @@ def fused_compute_probs_from_logits(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
     min_ps: torch.Tensor,
-    greedy_threshold: float = GREEDY_TEMPERATURE_THRESHOLD,
+    greedy_threshold: float = 0.0,
 ) -> torch.Tensor:
     """The filtered, renormalized distribution. Returns ``[num_rows, vocab]`` float32."""
     return torch.ops.trtllm.fused_compute_probs_from_logits(

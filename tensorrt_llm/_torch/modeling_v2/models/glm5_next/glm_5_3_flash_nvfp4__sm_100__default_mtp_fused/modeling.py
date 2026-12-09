@@ -72,6 +72,7 @@ from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer_set_repeated_for
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_tail_kernels import strict_accept
 from tensorrt_llm._torch.utils import AuxStreamType
@@ -2241,7 +2242,14 @@ class Glm5NextMtpStep:
         mode = spec_metadata.advanced_sampling_mode
         if mode.is_fused:
             return fused_sampling.fused_sample_from_logits(
-                logits, temperatures, top_ks, top_ps, min_ps, seed=seed, offset=offset
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed=seed,
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
             )
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(mode, top_ks, top_ps)
         return flashinfer_sampling.sample_from_logits_op(

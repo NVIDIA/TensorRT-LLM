@@ -3385,13 +3385,15 @@ class SpecWorkerBase(nn.Module, ABC):
         offset: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
-            return fused_sampling.fused_sample_from_logits(logits,
-                                                           temperatures,
-                                                           top_ks,
-                                                           top_ps,
-                                                           min_ps,
-                                                           seed=seed,
-                                                           offset=offset)
+            return fused_sampling.fused_sample_from_logits(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed=seed,
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         # The flashinfer chain computes in its input dtype. It draws a greedy
         # row at the sentinel temperature, so exactly tied logits are drawn at
         # random there; only the fused sampler (FULL) takes the exact argmax.
@@ -3425,7 +3427,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 top_ps,
                 min_ps,
                 seed=seed,
-                offset=offset)
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3443,7 +3446,12 @@ class SpecWorkerBase(nn.Module, ABC):
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
             return fused_sampling.fused_compute_probs_from_logits(
-                logits, temperatures, top_ks, top_ps, min_ps)
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
