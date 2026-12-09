@@ -127,7 +127,7 @@ def _resolve_legacy_replay_options(
     """Resolve legacy replay policy before allocating model state.
 
     Kimi uses the Qwen convolution layout but needs its own replay selection.
-    An explicit Mamba2 replay flag retains the existing caller override.
+    Mamba2 callers can explicitly enable replay for fixed-width drafts.
     """
     if model_type == "kimi_linear":
         from tensorrt_llm._torch.modules.kimi_kda.cache_manager import select_kda_replay_state
@@ -137,6 +137,11 @@ def _resolve_legacy_replay_options(
             if state is not None:
                 kda_num_spec = state.num_speculative_tokens
         model_type = "qwen3_next"
+    elif model_type == "nemotron_hybrid" and use_replay is True:
+        from tensorrt_llm._torch.modules.mamba.cache_manager import mamba2_has_variable_draft_width
+
+        if mamba2_has_variable_draft_width(spec_config):
+            raise ValueError("Mamba2 replay requires a fixed draft width")
     elif model_type == "nemotron_hybrid" and use_replay is None:
         from tensorrt_llm._torch.modules.mamba.cache_manager import select_mamba2_state
 

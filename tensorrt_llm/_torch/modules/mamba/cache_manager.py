@@ -546,6 +546,18 @@ class ReplayHistory:
         self._pool_layers = None
 
 
+def mamba2_has_variable_draft_width(spec_config: object | None) -> bool:
+    """Whether a Mamba2 verify window can shrink or give way to plain decoding."""
+    return (
+        getattr(spec_config, "draft_len_schedule", None) is not None
+        or getattr(spec_config, "max_concurrency", None) is not None
+        or (
+            (getattr(spec_config, "acceptance_rate_window_size", None) or 0) > 0
+            and (getattr(spec_config, "acceptance_rate_threshold", None) or 0) > 0
+        )
+    )
+
+
 def create_mamba2_state(
     *, spec_config: object | None, use_replay: bool, stochastic_rounding: bool = False
 ) -> Mamba2State | ReplayHistory:
@@ -553,6 +565,8 @@ def create_mamba2_state(
     if use_replay:
         if spec_config is None:
             raise ValueError("Mamba replay requires speculative decoding")
+        if mamba2_has_variable_draft_width(spec_config):
+            raise ValueError("Mamba2 replay requires a fixed draft width")
         return ReplayHistory(spec_config.tokens_per_gen_step)
     return Mamba2State(stochastic_rounding=stochastic_rounding)
 
@@ -568,6 +582,11 @@ def _mamba2_replay_gate(
         reasons.append("Replay kernel requires speculative decoding; using non-replay path")
     if spec_config is not None and (getattr(spec_config, "use_dynamic_tree", False)):
         reasons.append("Replay kernel incompatible with tree attention; using legacy MTP path")
+        use_replay = False
+    if mamba2_has_variable_draft_width(spec_config):
+        # Replay commits an accepted prefix on the next fixed-width verify launch.
+        # A draft-free step needs that state already materialized in the pool.
+        reasons.append("Dynamic draft length requires intermediate Mamba states")
         use_replay = False
     if stochastic_rounding and ssm_cache_dtype == torch.float16 and not (100 <= sm < 120):
         reasons.append(
