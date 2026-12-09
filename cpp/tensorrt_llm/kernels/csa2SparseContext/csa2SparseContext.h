@@ -39,8 +39,9 @@ namespace kernels::csa2SparseContext
 //! so no separate quantization pass is needed.
 //!
 //! The kernel is persistent: one CTA per SM, each holding the whole tensor memory (512 columns) and most of the
-//! shared memory, so it cannot overlap another kernel on the same SMs and is launched without PDL. run() needs no
-//! workspace, allocates nothing and does not synchronize, so it can be captured in a CUDA graph.
+//! shared memory. The SM100-family kernel launches without PDL; the SM103 exact-softmax engine supports PDL when
+//! enablePdl is set. run() needs no workspace, allocates nothing and does not synchronize, so it can be captured in a
+//! CUDA graph. Invalid bank row indices and out-of-range RoPE positions clamp to row 0.
 
 constexpr int kNumHeads = 64;
 constexpr int kHeadDim = 512;
@@ -59,8 +60,8 @@ struct Csa2SparseContextParams
     int numTokens{0};             //!< Query tokens.
     OutputMode outputMode{OutputMode::kBf16};
     bool zeroOnEmpty{false};      //!< Write zeros when lens[t] <= 0 (decode); else clamp to [1, maxKeys] (context).
-    bool enablePdl{false};        //!< Launch with programmatic dependent launch.
-    int dynMinTokens{1536};       //!< Token threshold to switch SM103 decode half-ring from 10w static to 12w dynamic.
+    bool enablePdl{false};        //!< Launch SM103 engine with programmatic dependent launch.
+    int highBatchMinTokens{1536}; //!< Token threshold to switch SM103 decode half-ring from 10w to 12w.
 
     void const* q{nullptr};       //!< E4M3 or BF16 [numTokens, 64, 512], unit channel stride, 16-B aligned.
     bool qBf16{false};            //!< Q is BF16 and is quantized with qScale in the kernel.
@@ -98,7 +99,8 @@ struct Csa2SparseContextParams
     int headsPerGroup{0};
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
     bool positions64{false};
-    float const* ropeCosSin{nullptr}; //!< FP32 [positions, 64]: 32 cos then 32 sin per position, 16-B aligned.
+    float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
+    int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
 
     //! OutputMode::kMxfp8: grouped O-A MXFP8 input, bit-exact to projection.inverse_rope_mxfp8 of BF16 out.
     void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.

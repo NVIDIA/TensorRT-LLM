@@ -155,6 +155,7 @@ struct KernelParams
     void const* positions;
     bool positions64;
     float const* ropeCosSin;
+    int64_t ropeCosSinRows;
     // kMxfp8 only (see Csa2SparseContextParams).
     uint8_t* mxfp8Out;
     uint8_t* mxfp8Scale;
@@ -478,11 +479,12 @@ __device__ __forceinline__ float2 bf16PairToFloat2(uint32_t w)
     return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000U));
 }
 
-//! RoPE position of a token.
+//! RoPE position of a token, clamped to row 0 if out of [0, ropeCosSinRows) for graph-safe memory bounds.
 __device__ __forceinline__ int64_t ropePosition(KernelParams const& p, int token)
 {
-    return p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
-                         : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    int64_t const pos = p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
+                                      : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    return (pos < 0 || pos >= p.ropeCosSinRows) ? 0 : pos;
 }
 
 //! Writes 128-channel block 2 * kHalf + oHalf of `head` (64 BF16 pairs in `v`) as the o_a projection's E4M3 input,

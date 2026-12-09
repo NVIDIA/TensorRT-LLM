@@ -64,8 +64,10 @@ CUtensorMap makeTokenMap(void const* base, int64_t tokens, int64_t tokenStride, 
     CUtensorMapL2promotion l2Promotion)
 {
     uint64_t const dims[3] = {kHeadDim, kNumHeads, static_cast<uint64_t>(tokens)};
-    uint64_t const strides[2]
-        = {static_cast<uint64_t>(headStride * elementBytes), static_cast<uint64_t>(tokenStride * elementBytes)};
+    uint64_t const effTokenStride = tokens > 1 ? static_cast<uint64_t>(tokenStride)
+                                               : static_cast<uint64_t>(kNumHeads) * static_cast<uint64_t>(headStride);
+    uint64_t const strides[2] = {static_cast<uint64_t>(headStride) * static_cast<uint64_t>(elementBytes),
+        effTokenStride * static_cast<uint64_t>(elementBytes)};
     uint32_t const box[3] = {boxChannels, boxHeads, 1};
     return encodeTensorMap(3, dims, strides, box, base, dataType, swizzle, l2Promotion);
 }
@@ -73,6 +75,20 @@ CUtensorMap makeTokenMap(void const* base, int64_t tokens, int64_t tokenStride, 
 bool isAligned(void const* pointer, size_t alignment)
 {
     return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
+}
+
+constexpr int kMaxTokens = 1 << 24;
+constexpr int kMaxKeys = 1 << 28;
+constexpr uint64_t kMaxTmaStrideBytes = (uint64_t{1} << 40) - 16;
+
+bool validTmaStride(int64_t elements, int64_t minElements, int elementBytes)
+{
+    if (elements < minElements)
+    {
+        return false;
+    }
+    uint64_t const bytes = static_cast<uint64_t>(elements) * static_cast<uint64_t>(elementBytes);
+    return bytes % 16 == 0 && bytes <= kMaxTmaStrideBytes;
 }
 
 OutputMode resolveOutputMode(Csa2SparseContextParams const& p)
@@ -87,40 +103,51 @@ OutputMode resolveOutputMode(Csa2SparseContextParams const& p)
 
 void checkParams(Csa2SparseContextParams const& p, OutputMode mode)
 {
-    int64_t const qBytes = p.qBf16 ? 2 : 1;
-    TLLM_CHECK_WITH_INFO(p.q != nullptr && isAligned(p.q, 16) && (p.qTokenStride * qBytes) % 16 == 0
-            && (p.qHeadStride * qBytes) % 16 == 0,
-        "CSA2 sparse context Q must be 16-B aligned with 16-B multiple strides");
+    TLLM_CHECK_WITH_INFO(
+        p.numTokens > 0 && p.numTokens <= kMaxTokens, "CSA2 sparse context numTokens must be in [1, 2^24]");
+    int const qBytes = p.qBf16 ? 2 : 1;
+    TLLM_CHECK_WITH_INFO(p.q != nullptr && isAligned(p.q, 16) && validTmaStride(p.qHeadStride, kHeadDim, qBytes)
+            && (p.numTokens <= 1 || validTmaStride(p.qTokenStride, kNumHeads * p.qHeadStride, qBytes)),
+        "CSA2 sparse context Q must be 16-B aligned with valid non-overlapping 16-B multiple strides");
     TLLM_CHECK_WITH_INFO(!p.qBf16 || p.qScale != nullptr, "CSA2 sparse context BF16 Q needs its quant scale");
     TLLM_CHECK_WITH_INFO(p.bank != nullptr && isAligned(p.bank, 16) && p.bankRows > 0 && p.bankRows < kMaxTmaRows,
         "CSA2 sparse context bank must be 16-B aligned with 1 to 2^31 - 1 rows");
-    TLLM_CHECK_WITH_INFO(p.indices != nullptr && isAligned(p.indices, 16) && p.indexStride % 4 == 0 && p.maxKeys > 0
-            && p.maxKeys <= p.indexStride,
-        "CSA2 sparse context indices must be 16-B aligned rows with a stride that is a multiple of 4");
+    TLLM_CHECK_WITH_INFO(p.indices != nullptr && isAligned(p.indices, 16) && p.maxKeys > 0 && p.maxKeys <= kMaxKeys
+            && (p.numTokens <= 1 || (p.indexStride >= p.maxKeys && p.indexStride % 4 == 0)),
+        "CSA2 sparse context indices must be 16-B aligned rows with valid 4-element-multiple row stride");
     TLLM_CHECK_WITH_INFO(p.lens != nullptr && p.bmm1Scale != nullptr && p.bmm2Scale != nullptr,
         "CSA2 sparse context needs key counts and BMM scales");
     if (mode == OutputMode::kFp8Block128)
     {
-        TLLM_CHECK_WITH_INFO(p.fp8Out != nullptr && isAligned(p.fp8Out, 32) && p.fp8GroupStride % 32 == 0
-                && p.fp8TokenStride % 32 == 0 && p.headsPerGroup > 0 && kNumHeads % p.headsPerGroup == 0,
-            "CSA2 sparse context FP8 output must be 32-B aligned with 32-B multiple strides and whole head groups");
+        int const groups = p.headsPerGroup > 0 ? kNumHeads / p.headsPerGroup : 0;
+        int64_t const rowBytes = static_cast<int64_t>(p.headsPerGroup) * kHeadDim;
+        TLLM_CHECK_WITH_INFO(p.fp8Out != nullptr && isAligned(p.fp8Out, 32) && p.headsPerGroup > 0
+                && kNumHeads % p.headsPerGroup == 0 && p.fp8TokenStride % 32 == 0 && p.fp8GroupStride % 32 == 0
+                && (p.numTokens <= 1 || p.fp8TokenStride >= rowBytes)
+                && (groups <= 1 || p.fp8GroupStride >= (p.numTokens - 1) * p.fp8TokenStride + rowBytes),
+            "CSA2 sparse context FP8 output must be 32-B aligned with non-overlapping 32-B multiple strides");
+        int const blocksPerGroup = p.headsPerGroup * 4;
         TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4
-                && p.positions != nullptr && p.ropeCosSin != nullptr && isAligned(p.ropeCosSin, 16),
-            "CSA2 sparse context FP8 output needs scales for the token count rounded up to 4, positions and RoPE "
-            "cos/sin");
+                && (blocksPerGroup <= 1 || p.fp8ScaleBlockStride >= p.fp8ScaleRows)
+                && (groups <= 1
+                    || p.fp8ScaleGroupStride >= (blocksPerGroup - 1) * p.fp8ScaleBlockStride + p.fp8ScaleRows)
+                && p.positions != nullptr && p.ropeCosSin != nullptr && isAligned(p.ropeCosSin, 16)
+                && p.ropeCosSinRows > 0,
+            "CSA2 sparse context FP8 output needs non-overlapping scales, positions and non-empty RoPE cos/sin");
     }
     else if (mode == OutputMode::kMxfp8)
     {
         TLLM_CHECK_WITH_INFO(p.mxfp8Out != nullptr && isAligned(p.mxfp8Out, 32) && p.mxfp8Scale != nullptr
                 && isAligned(p.mxfp8Scale, 16) && p.positions != nullptr && p.ropeCosSin != nullptr
-                && isAligned(p.ropeCosSin, 16),
-            "CSA2 sparse MLA MXFP8 output needs 32-B aligned output, 16-B aligned scales, positions and RoPE cos/sin");
+                && isAligned(p.ropeCosSin, 16) && p.ropeCosSinRows > 0,
+            "CSA2 sparse MLA MXFP8 output needs 32-B aligned output, 16-B aligned scales, positions and non-empty "
+            "RoPE cos/sin");
     }
     else
     {
-        TLLM_CHECK_WITH_INFO(
-            p.out != nullptr && isAligned(p.out, 16) && p.outTokenStride % 8 == 0 && p.outHeadStride % 8 == 0,
-            "CSA2 sparse context output must be 16-B aligned with strides that are multiples of 8 elements");
+        TLLM_CHECK_WITH_INFO(p.out != nullptr && isAligned(p.out, 16) && validTmaStride(p.outHeadStride, kHeadDim, 2)
+                && (p.numTokens <= 1 || validTmaStride(p.outTokenStride, kNumHeads * p.outHeadStride, 2)),
+            "CSA2 sparse context output must be 16-B aligned with non-overlapping 8-element-multiple strides");
     }
 }
 
@@ -169,6 +196,7 @@ KernelParams makeKernelParams(Csa2SparseContextParams const& p)
     kp.positions = p.positions;
     kp.positions64 = p.positions64;
     kp.ropeCosSin = p.ropeCosSin;
+    kp.ropeCosSinRows = p.ropeCosSinRows;
     kp.mxfp8Out = static_cast<uint8_t*>(p.mxfp8Out);
     kp.mxfp8Scale = static_cast<uint8_t*>(p.mxfp8Scale);
     kp.mxfp8ScaleRows = (p.numTokens + 127) / 128 * 128;
@@ -211,7 +239,7 @@ void launchSm103(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cud
     }
     if constexpr (kZeroOnEmpty)
     {
-        if (p.numTokens < p.dynMinTokens)
+        if (p.numTokens < p.highBatchMinTokens)
         {
             launchSm103Variant<&csa2Sm103HalfRingKernel<kOutputMode, false>>(
                 grid, 640, sm103Detail::kSmemBytesHalfRing, stream, p.enablePdl, tmapBank, tmapQ, tmapTile, kp);
@@ -280,23 +308,32 @@ bool isSupported()
 
 bool isSm103EngineSupported()
 {
-#if defined(PLACEHOLDER_KERNELS)
+#if defined(PLACEHOLDER_KERNELS) || !defined(CSA2_SPARSE_MLA_HAS_SM103_IMAGE)
     return false;
 #else
     if (common::getSMVersion() != 103)
     {
         return false;
     }
-    cudaFuncAttributes attributes{};
-    cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>);
-    if (status != cudaSuccess)
-    {
-        static_cast<void>(cudaGetLastError());
-        return false;
-    }
     size_t const maxSmem = static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
-    return attributes.sharedSizeBytes + sm103Detail::kSmemBytesHalfRing <= maxSmem
-        && attributes.sharedSizeBytes + sm103Detail::kSmemBytesSwaStat <= maxSmem;
+    auto checkVariant = [&](auto kernelFn, size_t dynSmem) -> bool
+    {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, kernelFn) != cudaSuccess)
+        {
+            static_cast<void>(cudaGetLastError());
+            return false;
+        }
+        // Require a real sm_103a image (not an sm_100f family fallback whose SM103 body traps).
+        return attr.binaryVersion == 103 && attr.sharedSizeBytes + dynSmem <= maxSmem;
+    };
+    return checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
+        && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
+        && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
+        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
+        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesHalfRing)
+        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesHalfRing)
+        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesHalfRing);
 #endif
 }
 
