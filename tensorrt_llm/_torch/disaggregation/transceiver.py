@@ -2424,8 +2424,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         cancelled, failed, completed, quiesced_ids, backend_failed = self._ctx_consensus_outcome(
             to_process, cancelled, failed, completed, locally_quiesced
         )
-        if failed and self._profile_send_observers:
-            self._profile_send_failures.update(self._profile_send_observers.intersection(failed))
+        if (failed or backend_failed) and self._profile_send_observers:
+            # A peer cancellation can mask a committed failure in the public outcome.
+            self._profile_send_failures.update(
+                self._profile_send_observers.intersection(backend_failed.union(failed))
+            )
         quiesced = set(quiesced_ids)
         cancelled = [rid for rid in cancelled if rid in quiesced]
         failed = [rid for rid in failed if rid in quiesced]

@@ -37,8 +37,17 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     KvCacheTransceiver,
 )
 from tensorrt_llm._torch.disaggregation.native.retirement import RetirementWatchdog
-from tensorrt_llm._torch.disaggregation.native.transfer import KVSendTask, TaskStatus, TxSession
-from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
+from tensorrt_llm._torch.disaggregation.native.transfer import (
+    KVSendTask,
+    MessageType,
+    Sender,
+    TaskStatus,
+    TxSession,
+)
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
+    ReceiveCancellation,
+    ReceiveCancellationVote,
+)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
@@ -377,6 +386,42 @@ def test_v2_logical_cancellation_preserves_fence_and_pending_observation(
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
 
 
+@pytest.mark.parametrize(
+    ("peer_failed", "terminal"),
+    [(False, "trtllm::kv_transfer_cancelled"), (True, "trtllm::kv_transfer_failed")],
+)
+def test_v2_group_receive_cancellation_traces_agreed_outcome(
+    monkeypatch: pytest.MonkeyPatch, events: list, peer_failed: bool, terminal: str
+) -> None:
+    """Report the peer vote after safe retirement, before the coordinator updates request state."""
+    owner = _v2_owner()
+    owner._context_first_ownership = True
+    owner._recv_sessions = {}
+    owner._recv_reqs = {}
+    monkeypatch.setattr(owner, "request_and_receive_async", lambda req: None)
+    wrapper = _wrap(owner, monkeypatch)
+    req = _request()
+    req.is_generation_only_request = True
+    req.is_context_only_request = False
+    req.py_disaggregated_params.schedule_style = DisaggScheduleStyle.CONTEXT_FIRST
+    req.py_kv_receive_cancel_outcome = None
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    wrapper.request_and_receive_async(req)
+
+    assert wrapper.cancel_request(req) is False
+    owner._progress_cancelled_gen_receives(
+        [
+            {17: ReceiveCancellationVote(prior_failure=False, access_ended=True)},
+            {17: ReceiveCancellationVote(prior_failure=peer_failed, access_ended=True)},
+        ]
+    )
+    assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    assert wrapper.cancel_request(req) is True
+    assert wrapper.cancel_request(req) is True
+    assert [name for name, _ in events] == ["trtllm::kv_transfer_submit", terminal]
+    assert not wrapper._records
+
+
 def test_v2_failed_receive_safe_cancellation_preserves_failure(
     monkeypatch: pytest.MonkeyPatch, events: list
 ) -> None:
@@ -593,7 +638,7 @@ def test_v2_send_cancellation_without_session_status(
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["cancelled", "task-failed"])
-@pytest.mark.parametrize("retirement_path", ["cancel", "poll"])
+@pytest.mark.parametrize("retirement_path", ["cancel", "poll", "peer_cancel"])
 def test_v2_legacy_task_failure_survives_deferred_cancellation(
     monkeypatch: pytest.MonkeyPatch,
     events: list,
@@ -646,8 +691,23 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
     owner._send_sessions[17] = session
     owner._send_reqs[17] = req
 
+    if retirement_path == "peer_cancel":
+        owner._ever_had_send_session = True
+        owner._dist = Mock()
+        owner._transfer_worker = Mock()
+        sender._sessions_lock = Lock()
+        sender._sessions = owner._send_sessions
+        sender._get_session = sender._sessions.get
+        Sender._handle_cancel_session(sender, [MessageType.CANCEL_SESSION, b"17"])
+        assert session.cancelled_by_peer
+        assert session.committed_failure is failed
+
     for _ in range(2):
-        assert wrapper.cancel_request(req) is False
+        if retirement_path == "peer_cancel":
+            status = wrapper.check_context_transfer_status(0)
+            assert not status.cancelled_request_ids
+        else:
+            assert wrapper.cancel_request(req) is False
         assert session.status is SessionStatus.CANCELLED
         assert owner.get_send_terminal_outcome(req) is None
         assert owner.get_send_terminal_outcomes() == {}
@@ -658,7 +718,13 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
     sender.clear_session.assert_not_called()
 
     pending.complete()
-    if retirement_path == "cancel":
+    if retirement_path == "peer_cancel":
+        status = wrapper.check_context_transfer_status(0)
+        assert status.cancelled_request_ids == (17,)
+        assert status.backend_failed_request_ids == ((17,) if failed else ())
+        assert not status.error_request_ids and not status.completed_request_ids
+        assert not wrapper.check_context_transfer_status(0).cancelled_request_ids
+    elif retirement_path == "cancel":
         assert wrapper.cancel_request(req) is True
     else:
         owner._retire_send_session(17, req, outcome="cancelled")
@@ -1463,6 +1529,46 @@ def test_sync_receive_settles_without_phantom_pending_record(
         f"trtllm::kv_transfer_{event}",
     ]
     assert not wrapper._records
+
+
+def test_sync_reaper_traces_each_failed_receive_when_its_writer_retires(
+    monkeypatch: pytest.MonkeyPatch, events: list
+) -> None:
+    """A successful reap can release one destination while another writer still holds its own."""
+    owner = _v2_owner()
+    owner._page_table = None
+    owner._send_sessions, owner._recv_sessions, owner._recv_reqs = {}, {}, {}
+    requests = [_request(5, 17), _request(6, 18)]
+    sessions = {
+        req.py_request_id: Mock(status=SessionStatus.ERROR, _enforce_physical_ownership=False)
+        for req in requests
+    }
+    monkeypatch.setattr(owner, "_create_cache_extent", lambda req: SimpleNamespace(local=None))
+    monkeypatch.setattr(
+        owner, "_open_peer_source", lambda req: Mock(session=sessions[req.py_request_id])
+    )
+    monkeypatch.setattr(owner, "shutdown", lambda: None)
+    wrapper = _wrap(owner, monkeypatch)
+    for req in requests:
+        session = sessions[req.py_request_id]
+        session.wait_complete.return_value = WaitResult.FAILED
+        session.close.return_value = False
+        wrapper.request_and_receive_sync(req)
+        assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert wrapper.transfer_resource_ownership(req) is True
+
+    assert wrapper.reap_sync_receives() is False
+    assert [name for name, _ in events] == ["trtllm::kv_transfer_sync"] * 2
+    for i, req in enumerate(requests):
+        sessions[req.py_request_id].close.return_value = True
+        assert wrapper.reap_sync_receives() is True
+        assert wrapper.transfer_resource_ownership(req) is False
+        assert events[2:] == [("trtllm::kv_transfer_failed", args) for _, args in events[: i + 1]]
+        assert len(wrapper._records) == len(requests) - i - 1
+
+    assert wrapper.reap_sync_receives() is False
+    wrapper.shutdown()
+    assert len(events) == 4
 
 
 def test_inactive_profiler_never_extracts_payload(monkeypatch: pytest.MonkeyPatch) -> None:
