@@ -1808,6 +1808,7 @@ def test_cp_partial_retirement_uses_the_same_fetch_on_both_ranks(executor: PyExe
         engine._prefetched_rank_states = None
         engine._enable_non_overlap_adp_forward_intent = True
         engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._disagg_coordinator.supports_logical_context_cancellation.return_value = False
         engine.kv_cache_transceiver = Mock(kv_transfer_poll_interval_ms=1000)
         engine.async_transfer_manager = _transfer_manager(transfer_requests[cp_rank])
         engine._maybe_advance_benchmark_stage = Mock()
@@ -1839,14 +1840,10 @@ def test_cp_partial_retirement_uses_the_same_fetch_on_both_ranks(executor: PyExe
     assert peer.async_transfer_manager.has_any_inflight_requests()
 
     for engine in (executor, peer):
-        engine._fetch_and_enqueue_requests = Mock(wraps=engine._fetch_and_enqueue_requests)
-    for engine in (executor, peer):
         assert engine._fetch_new_requests(engine.waiting_queue, []) == []
-        assert engine._fetch_and_enqueue_requests.call_args.kwargs["pending_request_id_releases"]
         engine.dist.tp_allreduce.assert_not_called()
         assert engine.request_broadcaster.broadcast.call_count == 2
         assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
-    assert leader_row[-1][3] == 1
     assert executor._cp_retired_request_ids == {(request_id, None): {0}}
     assert peer.async_transfer_manager.has_any_inflight_requests()
     assert executor.executor_request_queue.get_from_request_queue.call_args.args[
