@@ -8,33 +8,47 @@ set: recipe validation, Nemotron norm semantics, the generator-only und
 K-norm, native flow schedule parity against cosmos-framework, strict weight
 loading, and per-family defaults. Checkpoint-gated tests cover the real
 checkpoint (tokenizer, recipe/scheduler wiring, load + forward).
-
-Override checkpoint:
-    DIFFUSION_MODEL_PATH_COSMOS3_EDGE=/path/to/Cosmos3-Edge \\
-        pytest tests/unittest/_torch/visual_gen/test_cosmos3_edge.py -v
 """
 
 import gc
-import os
+import io
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import PIL.Image
 import pytest
 import torch
+from cosmos3_fixtures import bare_resolver, write_checkpoint_files
 from diffusers import UniPCMultistepScheduler
+from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_cosmos3 as pipeline_module
+from tensorrt_llm._torch.visual_gen.models.cosmos3.action import (
+    ACTION_MODE_FORWARD_DYNAMICS,
+    ACTION_MODE_INVERSE_DYNAMICS,
+    ACTION_MODE_POLICY,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
-    COSMOS3_720P_PARAMS,
-    COSMOS3_EDGE_T2I_PARAMS,
-    COSMOS3_EDGE_VIDEO_PARAMS,
-    COSMOS3_GENERATION_DEFAULTS,
+    COSMOS3_DEFAULTS,
+    COSMOS3_EXTRA_SPECS,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.overrides import COSMOS3_OVERRIDES
+from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
+    CONFIG_FILE,
+    MODEL_INDEX_FILE,
+    SCHEDULER_FILE,
+    ParameterResolver,
+    RequestParameters,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
-from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import Cosmos3SamplingPolicy
+from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
+    Cosmos3SamplingPolicy,
+    SamplingSchedule,
+    resolve_sampling_schedule,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     COSMOS3_EDGE_BACKBONE_TYPE,
     NEMOTRON_DENSE_RECIPE,
@@ -50,6 +64,13 @@ from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
+QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["video"]
+QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["image"]
+EDGE_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["video"]
+EDGE_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["image"]
+ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["action"]["common"]
+DROID_POLICY_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["policy"]["droid_lerobot"]
+
 DEVICE = "cuda"
 
 
@@ -64,18 +85,26 @@ def _cleanup_gpu():
         torch.cuda.empty_cache()
 
 
+def _resolved(policy: Cosmos3SamplingPolicy, flow_shift: float) -> SamplingSchedule:
+    """The schedule a request with ``flow_shift`` and no sigma_grid resolves to."""
+    return resolve_sampling_schedule(
+        policy,
+        sigma_grid=None,
+        flow_shift=flow_shift,
+        mode_flow_shift=1.0,
+        mode_use_karras_sigmas=None,
+    )
+
+
+def _native_flow_schedule(shift: float) -> SamplingSchedule:
+    """The schedule an Edge request without sigma_grid resolves to."""
+    return SamplingSchedule(grid="checkpoint_native_flow", flow_shift=shift)
+
+
 def _require_edge_checkpoint() -> str:
     """Resolve the Edge checkpoint lazily so unit tests collect and run on
-    machines without model storage; only checkpoint-gated tests skip."""
-    path = os.environ.get("DIFFUSION_MODEL_PATH_COSMOS3_EDGE")
-    if not path:
-        root = Path(os.environ.get("LLM_MODELS_ROOT", "/home/scratch.trt_llm_data_ci/llm-models/"))
-        if not root.exists():
-            root = Path("/scratch/trt_llm_data/llm-models/")
-        path = str(root / "Cosmos3-Edge")
-    if not os.path.isdir(path):
-        pytest.skip(f"Checkpoint not found: {path}")
-    return path
+    machines without model storage; only checkpoint-gated tests fail."""
+    return get_checkpoint("Cosmos3-Edge")
 
 
 def _reduced_edge_config() -> SimpleNamespace:
@@ -164,6 +193,20 @@ def _synthetic_state_dict(cfg: SimpleNamespace) -> dict:
         "time_embedder.linear_2.weight": torch.randn(h, h),
         "time_embedder.linear_2.bias": torch.randn(h),
     }
+    if getattr(cfg, "action_gen", False):
+        # DomainAwareLinear stores per-domain weights as nn.Embedding rows of
+        # flattened [out * in] matrices; the modality embed is a root parameter.
+        n_dom = cfg.num_embodiment_domains
+        a = cfg.action_dim
+        sd.update(
+            {
+                "action_modality_embed": torch.randn(h),
+                "action_proj_in.fc.weight": torch.randn(n_dom, h * a),
+                "action_proj_in.bias.weight": torch.randn(n_dom, h),
+                "action_proj_out.fc.weight": torch.randn(n_dom, a * h),
+                "action_proj_out.bias.weight": torch.randn(n_dom, a),
+            }
+        )
     if getattr(cfg, "sound_gen", False):
         sd.update(
             {
@@ -224,6 +267,19 @@ class TestArchRecipe:
     def test_qwen3_resolves_without_backbone_type(self):
         cfg = SimpleNamespace(hidden_act="silu", qk_norm_for_text=True)
         assert resolve_arch_recipe(cfg) is QWEN3_RECIPE
+
+    def test_edge_export_resolves_from_complete_signature_without_backbone_type(self, monkeypatch):
+        import tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 as tf_module
+
+        warnings = []
+        monkeypatch.setattr(tf_module.logger, "warning", warnings.append)
+        cfg = _reduced_edge_config()
+        cfg.backbone_type = None
+        assert resolve_arch_recipe(cfg) is NEMOTRON_DENSE_RECIPE
+        assert warnings == [
+            "Cosmos3 config omits backbone_type; inferred "
+            f"{COSMOS3_EDGE_BACKBONE_TYPE!r} from the config signature."
+        ]
 
     def test_unknown_backbone_raises(self):
         cfg = _reduced_edge_config()
@@ -354,7 +410,6 @@ class TestEdgeTransformerStructure:
         assert model.audio_gen is False
         assert model.has_action_weights is True
         assert model.temporal_compression_factor == 4
-        assert model.temporal_compression_factor_declared is True
 
     def test_und_attention_norms(self, model):
         attn = model.language_model.layers[0].self_attn
@@ -557,14 +612,14 @@ class TestNativeFlowSchedule:
     def _native_policy_and_scheduler(self, shift: float):
         scheduler = UniPCMultistepScheduler.from_config(EDGE_UNIPC_CONFIG)
         policy = Cosmos3SamplingPolicy.from_scheduler(scheduler, native_flow_schedule=True)
-        return policy, policy.set_flow_shift(scheduler, shift)
+        return policy, policy.set_flow_shift(scheduler, _resolved(policy, shift))
 
     def test_set_flow_shift_disables_karras(self):
         policy, scheduler = self._native_policy_and_scheduler(3.0)
         assert float(scheduler.config.flow_shift) == 3.0
         assert scheduler.config.use_karras_sigmas is False
         # Already matching → same instance.
-        assert policy.set_flow_shift(scheduler, 3.0) is scheduler
+        assert policy.set_flow_shift(scheduler, _resolved(policy, 3.0)) is scheduler
 
     def test_karras_rebuilt_even_at_checkpoint_shift(self):
         """flow_shift 1.0 equals the checkpoint value, but the native flow
@@ -575,14 +630,19 @@ class TestNativeFlowSchedule:
     def test_non_native_keeps_checkpoint_config(self):
         scheduler = UniPCMultistepScheduler.from_config(EDGE_UNIPC_CONFIG)
         policy = Cosmos3SamplingPolicy.from_scheduler(scheduler, native_flow_schedule=False)
-        assert policy.set_flow_shift(scheduler, 1.0) is scheduler
+        assert policy.set_flow_shift(scheduler, _resolved(policy, 1.0)) is scheduler
         assert scheduler.config.use_karras_sigmas is True
 
     @pytest.mark.parametrize("shift,steps", sorted(COSMOS_FRAMEWORK_FIXTURES))
     def test_matches_cosmos_framework_reference(self, shift, steps):
         fixture = COSMOS_FRAMEWORK_FIXTURES[(shift, steps)]
         policy, scheduler = self._native_policy_and_scheduler(shift)
-        policy.set_timesteps(scheduler, num_inference_steps=steps, device="cpu")
+        policy.set_timesteps(
+            scheduler,
+            num_inference_steps=steps,
+            device="cpu",
+            schedule=_native_flow_schedule(shift),
+        )
 
         assert scheduler.timesteps.tolist() == fixture["timesteps"]
         np.testing.assert_allclose(scheduler.sigmas.tolist(), fixture["sigmas"], atol=1e-6)
@@ -611,6 +671,8 @@ class TestStrictLoading:
         "missing_key",
         [
             "layers.0.self_attn.k_norm_und_for_gen.weight",
+            "action_proj_in.fc.weight",
+            "action_modality_embed",
             "layers.0.mlp.up_proj.weight",
             "layers.1.mlp_moe_gen.down_proj.weight",
             "layers.0.input_layernorm_moe_gen.weight",
@@ -638,15 +700,6 @@ class TestStrictLoading:
         monkeypatch.setattr(tf_module.logger, "info", infos.append)
         cfg = _reduced_edge_config()
         sd = _edge_state_dict(cfg)
-        sd.update(
-            {
-                "action_modality_embed": torch.randn(cfg.hidden_size),
-                "action_proj_in.fc.weight": torch.randn(4, 8),
-                "action_proj_in.bias.weight": torch.randn(4, 8),
-                "action_proj_out.fc.weight": torch.randn(4, 8),
-                "action_proj_out.bias.weight": torch.randn(4, 8),
-            }
-        )
         model = self._model()
         model.load_weights(sd)
 
@@ -659,12 +712,32 @@ class TestStrictLoading:
         # text also mentions lm_head/norm, so assert the parsed set exactly.
         skipped_families = {name.strip() for name in skip_logs[0].rsplit(": ", 1)[1].split(",")}
         assert skipped_families == {
-            "action_modality_embed",
-            "action_proj_in",
-            "action_proj_out",
             "lm_head",
             "norm",
         }
+
+    def test_quantizer_buffers_stay_out_of_the_skip_summary(self, monkeypatch):
+        """ModelOpt quantizer buffers are unused and must not be named in the
+        skip summary. An unrecognized key still has to be warned about."""
+        import tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 as tf_module
+
+        infos = []
+        warnings = []
+        monkeypatch.setattr(tf_module.logger, "info", infos.append)
+        monkeypatch.setattr(tf_module.logger, "warning", warnings.append)
+        sd = _edge_state_dict(_reduced_edge_config())
+        sd["layers.0.self_attn.to_q.input_quantizer._amax"] = torch.zeros(())
+        sd["not_a_real_module.weight"] = torch.zeros(1)
+        self._model().load_weights(sd)
+
+        skip_logs = [m for m in infos if "intentionally unused" in m]
+        assert len(skip_logs) == 1
+        assert "quantizer" not in skip_logs[0]
+        skipped_families = {name.strip() for name in skip_logs[0].rsplit(": ", 1)[1].split(",")}
+        assert skipped_families == {"lm_head", "norm"}
+        unknown = [m for m in warnings if "Skipping unknown checkpoint key" in m]
+        assert len(unknown) == 1
+        assert "not_a_real_module.weight" in unknown[0]
 
     def test_model_prefixed_skip_keys_are_intentional(self, monkeypatch):
         """Checkpoints that namespace top-level tensors under "model." must
@@ -679,14 +752,13 @@ class TestStrictLoading:
         cfg = _reduced_edge_config()
         sd = _edge_state_dict(cfg)
         sd["model.lm_head.weight"] = torch.randn(cfg.vocab_size, cfg.hidden_size)
-        sd["model.action_modality_embed"] = torch.randn(cfg.hidden_size)
         self._model().load_weights(sd)
 
         assert not any("unknown checkpoint key" in m for m in warnings)
         skip_logs = [m for m in infos if "intentionally unused" in m]
         assert len(skip_logs) == 1
         skipped_families = {name.strip() for name in skip_logs[0].rsplit(": ", 1)[1].split(",")}
-        assert {"lm_head", "action_modality_embed"} <= skipped_families
+        assert "lm_head" in skipped_families
 
     def test_unconsumed_mapped_tensor_warns(self, monkeypatch):
         """A checkpoint tensor that remaps to a module the recipe didn't
@@ -747,32 +819,70 @@ class TestStrictLoading:
 
 def _bare_pipeline(family: str) -> Cosmos3OmniMoTPipeline:
     pipeline = object.__new__(Cosmos3OmniMoTPipeline)
+    # __new__ skips BasePipeline.__init__, which is where ``_device`` is set.
+    pipeline._device = torch.device("cpu")
     pipeline.family = family
     pipeline.sampling = Cosmos3SamplingPolicy()
     pipeline.audio_gen = False
     pipeline.action_gen = False
     pipeline.has_action_weights = family == NEMOTRON_DENSE_RECIPE.name
     pipeline.use_native_flow_schedule = family == NEMOTRON_DENSE_RECIPE.name
+    pipeline.resolver = bare_resolver(family)
     return pipeline
+
+
+DROID_POLICY = {"action_chunk_size": 32, "conditioning_fps": 15.0, "domain_name": "droid_lerobot"}
+
+
+def _policy_resolver(family: str) -> ParameterResolver:
+    return bare_resolver(family, policy=DROID_POLICY)
+
+
+class TestEdgePolicyReferenceInput:
+    def test_encoded_image_bytes_reach_action_preprocessing_as_rgb(self):
+        """L1: worker-side PNG decoding preserves the Policy input pixels."""
+        source = PIL.Image.new("RGB", (7, 5), (11, 22, 33))
+        encoded = io.BytesIO()
+        source.save(encoded, format="PNG")
+
+        pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
+        seen = {}
+        expected = object()
+
+        def record_image(image, target_h, target_w):
+            seen["image"] = image
+            seen["target"] = (target_h, target_w)
+            return expected
+
+        pipeline._preprocess_action_image = record_image
+
+        actual = pipeline._preprocess_action_first_frame(
+            encoded.getvalue(), None, target_h=544, target_w=736
+        )
+
+        assert actual is expected
+        assert seen["target"] == (544, 736)
+        assert seen["image"].mode == "RGB"
+        np.testing.assert_array_equal(np.asarray(seen["image"]), np.asarray(source))
 
 
 class TestEdgeDefaults:
     def test_generation_defaults_matrix(self):
-        edge_video = COSMOS3_GENERATION_DEFAULTS[(NEMOTRON_DENSE_RECIPE.name, "video")]
-        assert edge_video is COSMOS3_EDGE_VIDEO_PARAMS
+        edge_video = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"]
+        assert edge_video is EDGE_VIDEO_DEFAULTS
         assert (edge_video["height"], edge_video["width"]) == (480, 832)
         assert edge_video["num_frames"] == 121
         assert edge_video["num_inference_steps"] == 50
         assert edge_video["guidance_scale"] == 5.0
-        assert edge_video["flow_shift"] == 3.0
+        assert "flow_shift" not in edge_video  # the checkpoint scheduler's shift applies
 
-        edge_t2i = COSMOS3_GENERATION_DEFAULTS[(NEMOTRON_DENSE_RECIPE.name, "image")]
-        assert edge_t2i is COSMOS3_EDGE_T2I_PARAMS
+        edge_t2i = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["image"]
+        assert edge_t2i is EDGE_IMAGE_DEFAULTS
         assert (edge_t2i["height"], edge_t2i["width"]) == (640, 640)
         assert edge_t2i["guidance_scale"] == 4.0
         assert edge_t2i["guidance_interval"] is None
 
-        assert COSMOS3_GENERATION_DEFAULTS[(QWEN3_RECIPE.name, "video")] is COSMOS3_720P_PARAMS
+        assert COSMOS3_DEFAULTS[QWEN3_RECIPE.name]["video"] is QWEN3_VIDEO_DEFAULTS
 
     def test_executor_defaults_are_edge_shaped(self):
         params = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name).default_generation_params
@@ -795,12 +905,79 @@ class TestEdgeDefaults:
         assert qwen3.default_warmup_num_frames == [189]
 
     def test_hf_id_registered(self):
-        assert "nvidia/Cosmos3-Edge" in PIPELINE_REGISTRY["Cosmos3OmniMoTPipeline"].hf_ids
+        hf_ids = PIPELINE_REGISTRY["Cosmos3OmniMoTPipeline"].hf_ids
+        assert "nvidia/Cosmos3-Edge" in hf_ids
+        assert "nvidia/Cosmos3-Edge-FP8" in hf_ids
+        assert "nvidia/Cosmos3-Edge-Policy-DROID" in hf_ids
 
-    def test_none_params_resolve_from_edge_tables(self):
+    def test_policy_manifest_overrides_policy_sampling_only(self):
         pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
-        resolved = pipeline._resolve_generation_params(
-            "video",
+        pipeline.resolver = _policy_resolver(NEMOTRON_DENSE_RECIPE.name)
+
+        policy = pipeline.resolver.request(RequestParameters(action_mode=ACTION_MODE_POLICY))
+        assert (policy.num_inference_steps, policy.guidance_scale) == (4, 3.0)
+        assert policy.guidance_interval == DROID_POLICY_DEFAULTS["guidance_interval"]
+        assert (
+            COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["action"]["common"]
+            is ACTION_GENERATION_DEFAULTS
+        )
+        for action_mode in (ACTION_MODE_FORWARD_DYNAMICS, ACTION_MODE_INVERSE_DYNAMICS):
+            resolved = pipeline.resolver.request(RequestParameters(action_mode=action_mode))
+            assert (resolved.num_inference_steps, resolved.guidance_scale) == (30, 1.0)
+            assert resolved.guidance_interval is None
+        assert COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"] is EDGE_VIDEO_DEFAULTS
+
+    @pytest.mark.parametrize(
+        "action_mode",
+        [
+            ACTION_MODE_POLICY,
+            ACTION_MODE_FORWARD_DYNAMICS,
+            ACTION_MODE_INVERSE_DYNAMICS,
+        ],
+    )
+    def test_default_negative_prompt_is_policy_specific(self, action_mode):
+        pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
+        tokenized_prompts = []
+
+        def record_prompt(text, max_sequence_length, use_system_prompt, system_prompt=None):
+            tokenized_prompts.append(text)
+            empty = torch.empty((1, 0), dtype=torch.long)
+            return empty, empty
+
+        pipeline._tokenize_prompt = record_prompt
+        request = SimpleNamespace(
+            action_mode=action_mode,
+            do_action=True,
+            is_t2i=False,
+            output_type="video",
+            max_sequence_length=128,
+            use_system_prompt=False,
+        )
+
+        pipeline._tokenize_request_prompts(
+            request,
+            ["move the robot"],
+            None,
+            use_duration_template=False,
+            use_resolution_template=False,
+        )
+
+        expected_negative_prompt = (
+            ""
+            if action_mode == ACTION_MODE_POLICY
+            else pipeline_module.default_negative_prompt("video")
+        )
+        assert tokenized_prompts == ["move the robot", expected_negative_prompt]
+
+    def test_policy_manifest_sampling_does_not_cross_domain_override(self, monkeypatch):
+        pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
+        pipeline.action_gen = True
+        pipeline.resolver = _policy_resolver(NEMOTRON_DENSE_RECIPE.name)
+        monkeypatch.setattr(pipeline, "_scheduler_for", lambda *args, **kwargs: object())
+        monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (480, 640))
+
+        request = pipeline._resolve_request(
+            image=None,
             height=None,
             width=None,
             num_frames=None,
@@ -808,32 +985,69 @@ class TestEdgeDefaults:
             guidance_scale=None,
             max_sequence_length=None,
             frame_rate=None,
+            use_system_prompt=None,
+            enable_audio=False,
+            output_type="video",
+            video=None,
+            flow_shift=None,
+            action_mode=ACTION_MODE_POLICY,
+            domain_name="bridge_orig_lerobot",
+            domain_id=None,
+            raw_action_dim=None,
+            action_chunk_size=None,
+            use_state=None,
+            action_resolution=None,
+            action_fps=None,
+            transfer_config=None,
         )
-        assert resolved == {
-            "height": 480,
-            "width": 832,
-            "num_frames": 121,
-            "num_inference_steps": 50,
-            "guidance_scale": 5.0,
-            "max_sequence_length": 4096,
-            "frame_rate": 24.0,
-        }
+
+        assert request.num_inference_steps == ACTION_GENERATION_DEFAULTS["num_inference_steps"]
+        assert request.guidance_scale == ACTION_GENERATION_DEFAULTS["guidance_scale"]
+        assert request.guidance_interval is None
+        assert request.domain_name == "bridge_orig_lerobot"
+        assert request.action_chunk_size == 16
+        assert request.frame_rate == 5.0
+
+    def test_guidance_interval_resolves_for_visual_and_audio_modes(self) -> None:
+        pipeline = _bare_pipeline(QWEN3_RECIPE.name)
+
+        # Audio is an extra stream on a video request and therefore shares the
+        # video request's resolved CFG interval.
+        video_and_audio = pipeline.resolver.request(RequestParameters(mode="video"))
+        image = pipeline.resolver.request(RequestParameters(mode="image"))
+
+        assert video_and_audio.guidance_interval is None
+        assert image.guidance_interval == QWEN3_IMAGE_DEFAULTS["guidance_interval"]
+
+    def test_policy_manifest_declares_policy_as_the_action_mode_default(self):
+        pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
+        pipeline.resolver = _policy_resolver(NEMOTRON_DENSE_RECIPE.name)
+
+        assert pipeline.extra_param_specs["action_mode"].default == ACTION_MODE_POLICY
+        assert COSMOS3_EXTRA_SPECS["action_mode"].default is None
+
+    def test_none_params_resolve_from_edge_tables(self):
+        pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
+        resolved = pipeline.resolver.request(RequestParameters(mode="video"))
+        assert (resolved.height, resolved.width, resolved.num_frames) == (480, 832, 121)
+        assert (resolved.num_inference_steps, resolved.guidance_scale) == (50, 5.0)
+        assert (resolved.max_sequence_length, resolved.frame_rate) == (4096, 24.0)
         # Image mode falls back to the video table for fields the image table
         # omits, and explicit values always win.
-        image = pipeline._resolve_generation_params(
-            "image", height=None, max_sequence_length=None, num_inference_steps=8
+        image = pipeline.resolver.request(RequestParameters(mode="image", num_inference_steps=8))
+        assert (image.height, image.max_sequence_length, image.num_inference_steps) == (
+            640,
+            4096,
+            8,
         )
-        assert image == {"height": 640, "max_sequence_length": 4096, "num_inference_steps": 8}
 
     def test_sampling_overrides_beat_tables(self):
         pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
-        pipeline.sampling = Cosmos3SamplingPolicy(fixed_sigmas=(1.0, 0.5))
-        resolved = pipeline._resolve_generation_params(
-            "video", num_inference_steps=None, guidance_scale=None, height=None
-        )
-        assert resolved["num_inference_steps"] == 2
-        assert resolved["guidance_scale"] == 1.0
-        assert resolved["height"] == 480
+        pipeline.resolver = bare_resolver(NEMOTRON_DENSE_RECIPE.name, fixed_sigmas=(1.0, 0.5))
+        resolved = pipeline.resolver.request(RequestParameters(mode="video"))
+        assert resolved.num_inference_steps == 2
+        assert resolved.guidance_scale == 1.0
+        assert resolved.height == 480
 
     def test_warmup_runs_at_family_guidance(self, monkeypatch):
         pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
@@ -846,23 +1060,6 @@ class TestEdgeDefaults:
         pipeline._run_warmup(height=480, width=832, num_frames=121, steps=2)
         assert captured["guidance_scale"] == 5.0
         assert captured["max_sequence_length"] == 4096
-
-    def test_declared_temporal_factor_must_match_vae(self):
-        from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
-            _validate_temporal_compression,
-        )
-
-        declared = SimpleNamespace(
-            temporal_compression_factor=4, temporal_compression_factor_declared=True
-        )
-        _validate_temporal_compression(declared, 4)
-        with pytest.raises(ValueError, match="temporal_compression_factor"):
-            _validate_temporal_compression(declared, 8)
-        # Nano-style configs don't declare it; the VAE value simply wins.
-        undeclared = SimpleNamespace(
-            temporal_compression_factor=4, temporal_compression_factor_declared=False
-        )
-        _validate_temporal_compression(undeclared, 8)
 
 
 class TestSamplingRecipeMatrix:
@@ -900,13 +1097,10 @@ class TestSamplingRecipeMatrix:
     def test_component_loading_rejects_edge_without_native_flag(self, tmp_path):
         """End to end through load_standard_components: a UniPC Edge
         checkpoint whose model_index omits the flag must fail at load."""
-        import json
-
-        scheduler_dir = tmp_path / "scheduler"
-        scheduler_dir.mkdir()
-        (scheduler_dir / "scheduler_config.json").write_text(
-            json.dumps(
-                {
+        write_checkpoint_files(
+            tmp_path,
+            {
+                SCHEDULER_FILE: {
                     "_class_name": "UniPCMultistepScheduler",
                     "num_train_timesteps": 1000,
                     "flow_shift": 1.0,
@@ -914,32 +1108,40 @@ class TestSamplingRecipeMatrix:
                     "use_flow_sigmas": True,
                     "use_karras_sigmas": True,
                     "solver_order": 2,
-                }
-            )
-        )
-        (tmp_path / "model_index.json").write_text(
-            json.dumps({"_class_name": "Cosmos3OmniPipeline"})
+                },
+                MODEL_INDEX_FILE: {"_class_name": "Cosmos3OmniPipeline"},
+                CONFIG_FILE: {"model": {"config": {"vlm_config": {"use_system_prompt": False}}}},
+            },
+            vae=True,
         )
 
         def fresh_pipeline():
             pipeline = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name)
-            pipeline.default_use_system_prompt = False
             # Mirror __init__: the flag starts False and only the checkpoint's
             # model_index may turn it on.
             pipeline.use_native_flow_schedule = False
             return pipeline
 
         skip = ["text_tokenizer", "tokenizer", "vae", "sound_tokenizer"]
+        pipeline = fresh_pipeline()
+        pipeline._read_checkpoint_settings(str(tmp_path))
         with pytest.raises(ValueError, match="use_native_flow_schedule"):
-            fresh_pipeline().load_standard_components(str(tmp_path), torch.device("cpu"), skip)
+            pipeline.load_standard_components(str(tmp_path), torch.device("cpu"), skip)
 
-        (tmp_path / "model_index.json").write_text(
-            json.dumps({"_class_name": "Cosmos3OmniPipeline", "use_native_flow_schedule": True})
+        write_checkpoint_files(
+            tmp_path,
+            {
+                MODEL_INDEX_FILE: {
+                    "_class_name": "Cosmos3OmniPipeline",
+                    "use_native_flow_schedule": True,
+                }
+            },
         )
         pipeline = fresh_pipeline()
+        pipeline._read_checkpoint_settings(str(tmp_path))
         pipeline.load_standard_components(str(tmp_path), torch.device("cpu"), skip)
         assert pipeline.sampling.native_flow_schedule is True
-        scheduler = pipeline._scheduler_for(3.0)
+        scheduler = pipeline._scheduler_for(_native_flow_schedule(3.0))
         assert scheduler.config.use_karras_sigmas is False
         assert float(scheduler.config.flow_shift) == 3.0
 
@@ -956,6 +1158,7 @@ class TestSchedulerCacheBounds:
         self, family: str = "nemotron_dense", checkpoint_shift: float = 3.0
     ) -> "pipeline_module.Cosmos3OmniMoTPipeline":
         pipeline = object.__new__(pipeline_module.Cosmos3OmniMoTPipeline)
+        pipeline._device = torch.device("cpu")
         pipeline.family = family
         pipeline.sampling = SimpleNamespace(
             checkpoint_flow_shift=checkpoint_shift,
@@ -967,48 +1170,39 @@ class TestSchedulerCacheBounds:
         pipeline._cacheable_flow_shifts_cache = None
         return pipeline
 
-    def test_every_cacheable_shift_source_contributes(self, monkeypatch) -> None:
-        """Each source must be read independently.
-
-        Distinct values throughout, so dropping any one source -- or hard-coding
-        today's Edge values, where checkpoint and both mode tables all say 3.0 --
-        fails instead of passing by coincidence.
-        """
-        monkeypatch.setitem(
-            pipeline_module.COSMOS3_GENERATION_DEFAULTS,
-            ("nemotron_dense", "video"),
-            {"flow_shift": 4.5},
-        )
-        monkeypatch.setitem(
-            pipeline_module.COSMOS3_GENERATION_DEFAULTS,
-            ("nemotron_dense", "image"),
-            {"flow_shift": 6.25},
-        )
-        pipeline = self._pipeline(checkpoint_shift=2.75)
+    def test_every_cacheable_shift_source_contributes(self) -> None:
+        """The checkpoint's shift, every transfer default and every override; nothing else."""
+        family = "nemotron_dense"
+        hint_shifts = {
+            float(defaults["flow_shift"])
+            for defaults in COSMOS3_DEFAULTS[family]["transfer"].values()
+            if "flow_shift" in defaults
+        }
+        override_shifts = {
+            float(row["flow_shift"].value)
+            for row in COSMOS3_OVERRIDES[family].values()
+            if "flow_shift" in row
+        }
+        pipeline = self._pipeline(family, checkpoint_shift=2.75)
         assert pipeline._cacheable_flow_shifts() == frozenset(
-            {2.75, 4.5, 6.25, pipeline_module.COSMOS3_V2V_FLOW_SHIFT}
-        )
-
-    def test_cacheable_set_for_the_shipped_edge_tables(self) -> None:
-        pipeline = self._pipeline()
-        # Edge declares 3.0 in both mode tables; V2V contributes its stronger shift.
-        assert pipeline._cacheable_flow_shifts() == frozenset(
-            {3.0, pipeline_module.COSMOS3_V2V_FLOW_SHIFT}
+            {2.75} | hint_shifts | override_shifts
         )
 
     def test_arbitrary_shifts_never_enter_the_cache(self) -> None:
         pipeline = self._pipeline()
         for i in range(200):
-            pipeline._scheduler_for(7.0 + i * 1e-3)
+            pipeline._scheduler_for(_native_flow_schedule(7.0 + i * 1e-3))
         assert pipeline._scheduler_cache == {}
 
     def test_declared_shifts_are_memoized_and_shared(self) -> None:
         pipeline = self._pipeline()
-        first = pipeline._scheduler_for(3.0)
-        assert pipeline._scheduler_for(3.0) is first, "a declared shift must be reused"
+        first = pipeline._scheduler_for(_native_flow_schedule(3.0))
+        assert pipeline._scheduler_for(_native_flow_schedule(3.0)) is first, (
+            "a declared shift must be reused"
+        )
         assert len(pipeline._scheduler_cache) == 1
         # Streams key separately: they share knobs but must not share the object.
-        assert pipeline._scheduler_for(3.0, stream="audio") is not first
+        assert pipeline._scheduler_for(_native_flow_schedule(3.0), stream="audio") is not first
 
     def test_release_drops_retained_solver_state(self) -> None:
         pipeline = self._pipeline()
@@ -1037,7 +1231,7 @@ class TestSchedulerCacheBounds:
             )
 
         pipeline = self._pipeline()
-        pipeline._scheduler_for(7.5)  # non-cacheable shift: memoizes nothing
+        pipeline._scheduler_for(_native_flow_schedule(7.5))  # non-cacheable shift: memoizes nothing
         assert pipeline._scheduler_cache == {}
         pipeline.scheduler = _one_off()
         pipeline.audio_scheduler = _one_off()
@@ -1104,19 +1298,272 @@ class TestEnvelopeAdvisory:
         assert records == []
 
 
+_POLICY_PARITY_VIDEO_SHAPE = (9, 4, 6)
+_POLICY_PARITY_ACTION_LENGTH = 33
+_POLICY_PARITY_ACTION_DIM = 64
+_POLICY_PARITY_RAW_ACTION_DIM = 8
+_POLICY_PARITY_DOMAIN_ID = 8
+_POLICY_PARITY_FPS = 15.0
+_POLICY_PARITY_RAW_TIMESTEP = 999.0
+
+
+def _policy_parity_inputs() -> dict[str, object]:
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
+        compute_mrope_position_ids_action,
+        compute_mrope_position_ids_text,
+        compute_mrope_position_ids_vision,
+    )
+
+    cfg = _reduced_qwen3_config(action_dim=_POLICY_PARITY_ACTION_DIM)
+    generator = torch.Generator().manual_seed(2026)
+    latent_t, latent_h, latent_w = _POLICY_PARITY_VIDEO_SHAPE
+    video = torch.randn(
+        (1, cfg.latent_channel, latent_t, latent_h, latent_w),
+        generator=generator,
+        dtype=torch.float32,
+    ).to(torch.bfloat16)
+    action = torch.zeros(
+        (_POLICY_PARITY_ACTION_LENGTH, _POLICY_PARITY_ACTION_DIM), dtype=torch.bfloat16
+    )
+    action[0, :_POLICY_PARITY_RAW_ACTION_DIM] = torch.linspace(
+        -1.0, 1.0, _POLICY_PARITY_RAW_ACTION_DIM, dtype=torch.bfloat16
+    )
+    action[1:, :_POLICY_PARITY_RAW_ACTION_DIM] = torch.randn(
+        (_POLICY_PARITY_ACTION_LENGTH - 1, _POLICY_PARITY_RAW_ACTION_DIM),
+        generator=generator,
+        dtype=torch.float32,
+    ).to(torch.bfloat16)
+
+    input_ids = torch.tensor([3, 5, 7, 11, 13], dtype=torch.long)
+    und_len = len(input_ids)
+    patch_size = cfg.latent_patch_size
+    patch_h = (latent_h + patch_size - 1) // patch_size
+    patch_w = (latent_w + patch_size - 1) // patch_size
+    frame_token_stride = patch_h * patch_w
+    num_vision_tokens = latent_t * frame_token_stride
+
+    text_mrope_ids, next_offset = compute_mrope_position_ids_text(und_len, temporal_offset=0)
+    media_offset = next_offset + cfg.unified_3d_mrope_temporal_modality_margin
+    vision_mrope_ids, _ = compute_mrope_position_ids_vision(
+        latent_t,
+        patch_h,
+        patch_w,
+        temporal_offset=media_offset,
+        fps=_POLICY_PARITY_FPS,
+        base_fps=float(cfg.base_fps),
+        temporal_compression_factor=cfg.temporal_compression_factor,
+        enable_fps_modulation=cfg.enable_fps_modulation,
+    )
+    action_mrope_ids, _ = compute_mrope_position_ids_action(
+        _POLICY_PARITY_ACTION_LENGTH,
+        temporal_offset=media_offset,
+        action_fps=_POLICY_PARITY_FPS,
+        base_fps=float(cfg.base_fps),
+        base_temporal_compression_factor=cfg.temporal_compression_factor,
+        enable_fps_modulation=cfg.enable_fps_modulation,
+        start_frame_offset=0,
+    )
+
+    vision_start = und_len
+    vision_noisy_frame_indexes = torch.arange(1, latent_t, dtype=torch.long)
+    vision_mse_loss_indexes = torch.cat(
+        [
+            torch.arange(
+                vision_start + frame * frame_token_stride,
+                vision_start + (frame + 1) * frame_token_stride,
+                dtype=torch.long,
+            )
+            for frame in range(1, latent_t)
+        ]
+    )
+    action_start = vision_start + num_vision_tokens
+    action_sequence_indexes = torch.arange(
+        action_start,
+        action_start + _POLICY_PARITY_ACTION_LENGTH,
+        dtype=torch.long,
+    )
+    action_noisy_frame_indexes = torch.arange(1, _POLICY_PARITY_ACTION_LENGTH, dtype=torch.long)
+
+    return {
+        "video": video,
+        "action": action,
+        "input_ids": input_ids,
+        "text_indexes": torch.arange(und_len, dtype=torch.long),
+        "position_ids": torch.cat([text_mrope_ids, vision_mrope_ids, action_mrope_ids], dim=1),
+        "und_len": und_len,
+        "sequence_length": action_start + _POLICY_PARITY_ACTION_LENGTH,
+        "vision_token_shapes": [(latent_t, patch_h, patch_w)],
+        "vision_sequence_indexes": torch.arange(
+            vision_start, vision_start + num_vision_tokens, dtype=torch.long
+        ),
+        "vision_mse_loss_indexes": vision_mse_loss_indexes,
+        "vision_timesteps": torch.full(
+            (len(vision_mse_loss_indexes),), _POLICY_PARITY_RAW_TIMESTEP
+        ),
+        "vision_noisy_frame_indexes": [vision_noisy_frame_indexes],
+        "action_token_shapes": [(_POLICY_PARITY_ACTION_LENGTH, 1, 1)],
+        "action_sequence_indexes": action_sequence_indexes,
+        "action_mse_loss_indexes": action_sequence_indexes[action_noisy_frame_indexes],
+        "action_timesteps": torch.full(
+            (len(action_noisy_frame_indexes),), _POLICY_PARITY_RAW_TIMESTEP
+        ),
+        "action_noisy_frame_indexes": [action_noisy_frame_indexes],
+        "action_domain_ids": [torch.tensor(_POLICY_PARITY_DOMAIN_ID, dtype=torch.long)],
+    }
+
+
+def _policy_parity_to_device(value):
+    if isinstance(value, torch.Tensor):
+        return value.to(DEVICE)
+    if isinstance(value, list):
+        return [_policy_parity_to_device(item) for item in value]
+    return value
+
+
+def _policy_parity_models():
+    from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
+
+    cfg = _reduced_qwen3_config(action_dim=_POLICY_PARITY_ACTION_DIM)
+    torch.manual_seed(2026)
+    reference = Cosmos3OmniTransformer(
+        attention_bias=cfg.attention_bias,
+        attention_dropout=cfg.attention_dropout,
+        dtype="bfloat16",
+        head_dim=cfg.head_dim,
+        hidden_size=cfg.hidden_size,
+        intermediate_size=cfg.intermediate_size,
+        base_fps=cfg.base_fps,
+        enable_fps_modulation=cfg.enable_fps_modulation,
+        latent_channel=cfg.latent_channel,
+        unified_3d_mrope_reset_spatial_ids=cfg.unified_3d_mrope_reset_spatial_ids,
+        unified_3d_mrope_temporal_modality_margin=(cfg.unified_3d_mrope_temporal_modality_margin),
+        latent_patch_size=cfg.latent_patch_size,
+        num_attention_heads=cfg.num_attention_heads,
+        num_hidden_layers=cfg.num_hidden_layers,
+        num_key_value_heads=cfg.num_key_value_heads,
+        patch_latent_dim=cfg.patch_latent_dim,
+        rms_norm_eps=cfg.rms_norm_eps,
+        rope_scaling=cfg.rope_scaling,
+        rope_theta=cfg.rope_theta,
+        action_dim=cfg.action_dim,
+        action_gen=cfg.action_gen,
+        num_embodiment_domains=cfg.num_embodiment_domains,
+        timestep_scale=cfg.timestep_scale,
+        vocab_size=cfg.vocab_size,
+    ).eval()
+    weights = {name: value.detach().clone() for name, value in reference.state_dict().items()}
+
+    actual = Cosmos3VFMTransformer(
+        _reduced_qwen3_model_config(action_dim=_POLICY_PARITY_ACTION_DIM)
+    ).eval()
+    actual.load_weights(weights)
+    actual.post_load_weights()
+    reference.to(DEVICE)
+    # Both production paths retain the sinusoidal timestep MLP in FP32 and
+    # downcast only its emitted embedding before adding it to BF16 tokens.
+    # Cast parameters selectively to avoid Diffusers' warning about a blanket
+    # ``to(torch.bfloat16)`` changing that intentional FP32 island.
+    for name, parameter in reference.named_parameters():
+        if not name.startswith("time_embedder."):
+            parameter.data = parameter.data.to(torch.bfloat16)
+    return reference, actual.to(DEVICE)
+
+
+def _policy_reference_forward(transformer, inputs: dict[str, object]):
+    inputs = {key: _policy_parity_to_device(value) for key, value in inputs.items()}
+    with torch.inference_mode():
+        video_out, _, action_out = transformer(
+            input_ids=inputs["input_ids"],
+            text_indexes=inputs["text_indexes"],
+            position_ids=inputs["position_ids"],
+            und_len=inputs["und_len"],
+            sequence_length=inputs["sequence_length"],
+            vision_tokens=[inputs["video"]],
+            vision_token_shapes=inputs["vision_token_shapes"],
+            vision_sequence_indexes=inputs["vision_sequence_indexes"],
+            vision_mse_loss_indexes=inputs["vision_mse_loss_indexes"],
+            vision_timesteps=inputs["vision_timesteps"],
+            vision_noisy_frame_indexes=inputs["vision_noisy_frame_indexes"],
+            action_tokens=[inputs["action"]],
+            action_token_shapes=inputs["action_token_shapes"],
+            action_sequence_indexes=inputs["action_sequence_indexes"],
+            action_mse_loss_indexes=inputs["action_mse_loss_indexes"],
+            action_timesteps=inputs["action_timesteps"],
+            action_noisy_frame_indexes=inputs["action_noisy_frame_indexes"],
+            action_domain_ids=inputs["action_domain_ids"],
+            return_dict=False,
+        )
+    return video_out[0], action_out[0]
+
+
+def _policy_trt_forward(transformer, inputs: dict[str, object], action: torch.Tensor):
+    latent_t, _, _ = _POLICY_PARITY_VIDEO_SHAPE
+    input_ids = inputs["input_ids"].unsqueeze(0).to(DEVICE)
+    text_mask = torch.ones_like(input_ids)
+    video_noisy_mask = torch.ones((1, 1, latent_t, 1, 1), dtype=torch.bfloat16, device=DEVICE)
+    video_noisy_mask[:, :, 0] = 0
+    action_noisy_mask = torch.ones(
+        (1, _POLICY_PARITY_ACTION_LENGTH, 1), dtype=torch.bfloat16, device=DEVICE
+    )
+    action_noisy_mask[:, 0] = 0
+    raw_timestep = torch.tensor([_POLICY_PARITY_RAW_TIMESTEP], device=DEVICE)
+
+    transformer.reset_cache()
+    with torch.inference_mode():
+        output = transformer(
+            hidden_states=inputs["video"].to(DEVICE),
+            timestep=raw_timestep / 1000.0,
+            raw_timestep=raw_timestep,
+            text_ids=input_ids,
+            text_mask=text_mask,
+            video_shape=_POLICY_PARITY_VIDEO_SHAPE,
+            fps=_POLICY_PARITY_FPS,
+            noisy_frame_mask=video_noisy_mask,
+            action_latents=action.unsqueeze(0).to(DEVICE),
+            action_domain_ids=torch.tensor(
+                [_POLICY_PARITY_DOMAIN_ID], dtype=torch.long, device=DEVICE
+            ),
+            action_noisy_mask=action_noisy_mask,
+            action_start_frame_offset=0,
+            action_fps=_POLICY_PARITY_FPS,
+        )
+    return (
+        output.video[0] * video_noisy_mask[0],
+        output.action[0] * action_noisy_mask[0],
+    )
+
+
+def _policy_parity_stats(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
+    import torch.nn.functional as F
+
+    actual = actual.float().reshape(-1)
+    expected = expected.float().reshape(-1)
+    assert actual.shape == expected.shape
+    reference_norm = torch.linalg.vector_norm(expected)
+    assert reference_norm > 0
+    abs_error = (actual - expected).abs()
+    return {
+        "relative_l2": float(torch.linalg.vector_norm(actual - expected) / reference_norm),
+        "cosine": float(F.cosine_similarity(actual.unsqueeze(0), expected.unsqueeze(0))),
+        "max_abs": float(abs_error.max()),
+        "p99_abs": float(torch.quantile(abs_error, 0.99)),
+        "reference_max_abs": float(expected.abs().max()),
+    }
+
+
 class TestDiffusersParity:
-    """Per-step velocity parity against diffusers main (first release with the
-    Edge classes). Runs in a subprocess because diffusers main cannot be
-    imported next to the pinned diffusers; gated on DIFFUSERS_MAIN_PATH."""
+    """Per-step velocity parity against the installed Diffusers package.
+
+    Edge checkpoint parity runs in a subprocess to isolate its heavyweight
+    reference and TRT-LLM pipelines. Policy action parity below is
+    checkpoint-free and runs against the installed Diffusers package.
+    """
 
     def test_per_step_velocity_parity(self):
         import re
         import subprocess
         import sys
 
-        diffusers_main = os.environ.get("DIFFUSERS_MAIN_PATH")
-        if not diffusers_main:
-            pytest.skip("Set DIFFUSERS_MAIN_PATH to a diffusers checkout with Edge support")
         checkpoint = _require_edge_checkpoint()
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
@@ -1124,7 +1571,6 @@ class TestDiffusersParity:
         script = Path(__file__).parent / "cosmos3_edge_diffusers_parity.py"
         result = subprocess.run(
             [sys.executable, str(script), checkpoint],
-            env={**os.environ, "DIFFUSERS_MAIN_PATH": diffusers_main},
             capture_output=True,
             text=True,
             timeout=900,
@@ -1135,6 +1581,56 @@ class TestDiffusersParity:
         # bf16 accumulation band across 28 layers with differing attention
         # backends; observed 0.007 / 0.016 on B200.
         assert all(rel < 0.05 for rel in rels), result.stdout
+
+    def test_policy_droid_joint_transformer_parity(self):
+        """L2: DROID-layout action DiT step vs installed Diffusers.
+
+        The emitted tensors are one-step BF16 video and action velocities. The
+        model-specific behavior is a clean state row followed by 32 noisy
+        actions, with domain-selected input/output heads. The trusted reference
+        is installed Diffusers 0.40.0 or newer with identical synthetic weights
+        and packed inputs. This is transparent T1; its tolerance covers reduction
+        reordering between SDPA and TRT-LLM's vanilla attention backend.
+
+        This pair deliberately exercises the shared action machinery on the
+        Qwen3 recipe. The Edge-only norm, MLP and generator K-normalization
+        forks have focused tests above.
+        """
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+
+        inputs = _policy_parity_inputs()
+        reference, actual = _policy_parity_models()
+        expected_video, expected_action = _policy_reference_forward(reference, inputs)
+        actual_video, actual_action = _policy_trt_forward(actual, inputs, inputs["action"])
+        report = {
+            "video": _policy_parity_stats(actual_video, expected_video),
+            "action": _policy_parity_stats(actual_action, expected_action),
+        }
+
+        for modality in ("video", "action"):
+            stats = report[modality]
+            assert stats["relative_l2"] < 0.01, report
+            assert stats["cosine"] > 0.9999, report
+            assert stats["max_abs"] < 0.01 * stats["reference_max_abs"] + 1e-3, report
+            assert stats["p99_abs"] < 0.01 * stats["reference_max_abs"] + 1e-3, report
+
+        # Feature-active assertion: removing the clean state row must change
+        # the predicted DROID action chunk by more than BF16 rounding noise.
+        zero_state_action = inputs["action"].clone()
+        zero_state_action[0] = 0
+        _, zero_state_output = _policy_trt_forward(actual, inputs, zero_state_action)
+        noisy_action = actual_action[1:, :_POLICY_PARITY_RAW_ACTION_DIM].float()
+        state_delta = noisy_action - zero_state_output[1:, :_POLICY_PARITY_RAW_ACTION_DIM].float()
+        state_effect_relative_l2 = float(
+            torch.linalg.vector_norm(state_delta) / torch.linalg.vector_norm(noisy_action)
+        )
+        assert state_effect_relative_l2 > 0.001, {
+            **report,
+            "state_effect_relative_l2": state_effect_relative_l2,
+            "state_effect_max_abs": float(state_delta.abs().max()),
+        }
+        assert state_delta.abs().max() > 0.01
 
 
 # Recorded from diffusers main 2919c5096 (`Cosmos3OmniPipeline.tokenize_prompt`
@@ -1290,7 +1786,7 @@ class TestEdgeCheckpoint:
     def test_tokenization_matches_diffusers_golden(self):
         from transformers import AutoTokenizer
 
-        from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
             COSMOS3_DEFAULT_RESOLUTION_TEMPLATE,
             COSMOS3_DURATION_TEMPLATE,
         )
@@ -1361,12 +1857,16 @@ class TestEdgeCheckpoint:
         assert edge_pipeline.transformer.recipe is NEMOTRON_DENSE_RECIPE
         assert edge_pipeline.use_native_flow_schedule is True
         assert edge_pipeline.sampling.native_flow_schedule is True
-        # Both Edge tables declare shift 3.0 on the native flow schedule, so
-        # the two modes resolve to the same (shift, karras) pair and share one
-        # cached scheduler rather than building two identical ones.
-        schedulers = {
-            mode: edge_pipeline._scheduler_for(edge_pipeline._mode_params(mode)["flow_shift"])
+        # Both modes resolve to the Edge override shift on the native flow schedule, so
+        # they share one cached scheduler rather than building two identical ones.
+        shifts = {
+            mode: edge_pipeline.resolver.request(RequestParameters(mode=mode)).flow_shift
             for mode in ("video", "image")
+        }
+        assert shifts == {"video": 3.0, "image": 3.0}
+        schedulers = {
+            mode: edge_pipeline._scheduler_for(_native_flow_schedule(shift))
+            for mode, shift in shifts.items()
         }
         for scheduler in schedulers.values():
             assert float(scheduler.config.flow_shift) == 3.0
@@ -1418,7 +1918,7 @@ class TestEdgeCheckpoint:
         assert captured["guidance_scale"] == 5.0
         # Edge video defaults: 121 frames -> 31 latent frames, 480x832 -> 30x52.
         assert tuple(captured["latents"].shape) == (1, 48, 31, 30, 52)
-        assert captured["scheduler"] is edge_pipeline._scheduler_for(3.0)
+        assert captured["scheduler"] is edge_pipeline._scheduler_for(_native_flow_schedule(3.0))
         assert captured["scheduler"].num_inference_steps == 50
         assert captured["decoded"] is True
 

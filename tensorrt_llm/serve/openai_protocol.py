@@ -43,24 +43,31 @@ from openai.types.responses import (
     ResponseReasoningTextDoneEvent, ResponseStatus, ResponseTextConfig,
     ResponseWebSearchCallCompletedEvent, ResponseWebSearchCallInProgressEvent,
     ResponseWebSearchCallSearchingEvent)
-from openai.types.responses.response import ToolChoice
+from openai.types.responses.response import IncompleteDetails, ToolChoice
 from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
-from pydantic import (AliasChoices, BaseModel, ConfigDict, Field, PositiveInt,
-                      field_validator, model_validator)
+from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
+                      NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
+                      model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.inputs.media_io import MediaModality
+from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
+from tensorrt_llm.kv_hints import KvHintsEnvelope
+from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
-from tensorrt_llm.llmapi import (DisaggScheduleStyle, GuidedDecodingParams,
-                                 SamplingParams)
+from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
-from tensorrt_llm.sampling_params import (check_logprobs_limit,
+from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
+                                          check_logprobs_limit,
                                           validate_thinking_token_budget)
 from tensorrt_llm.scheduling_params import AgentHierarchy
+from tensorrt_llm.serve.serving_extensions import (structured_output_format_for,
+                                                   validate_tools_for)
+from tensorrt_llm.visual_gen.params import MediaRole
 
 _LOGIT_BIAS_MIN = -100.0
 _LOGIT_BIAS_MAX = 100.0
@@ -96,8 +103,13 @@ def ensure_request_chat_template_allowed(request: Any,
 
 def _logit_bias_to_embedding_bias(
         logit_bias: Optional[Dict[str, float]],
-        vocab_size: Optional[int]) -> Optional[torch.Tensor]:
-    """Convert OpenAI logit_bias dict to embedding_bias tensor for sampling."""
+        vocab_size: Optional[int],
+        materialize: bool = True) -> Optional[EmbeddingBias]:
+    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling.
+
+    With ``materialize=False`` the dict is only validated and None is returned,
+    for a generator that takes ``logit_bias`` as data.
+    """
     if logit_bias is None:
         return None
     if vocab_size is None:
@@ -109,8 +121,8 @@ def _logit_bias_to_embedding_bias(
     elif vocab_size <= 0:
         raise ValueError("vocab_size must be positive when logit_bias is used")
 
-    # Create 1D zeros tensor as expected by executor API (will be unsqueezed to [1, vocab_size] internally)
-    embedding_bias = torch.zeros(vocab_size, dtype=torch.float32)
+    embedding_bias_dict: Optional[Dict[int,
+                                       float]] = {} if materialize else None
 
     # Apply biases for specified token IDs
     for token_str, bias in logit_bias.items():
@@ -139,14 +151,101 @@ def _logit_bias_to_embedding_bias(
             raise ValueError(
                 f"logit_bias value for token ID {token_id} must be in "
                 f"[{_LOGIT_BIAS_MIN:g}, {_LOGIT_BIAS_MAX:g}]")
-        embedding_bias[token_id] = bias_value
+        if embedding_bias_dict is not None:
+            embedding_bias_dict[
+                token_id] = bias_value  # if several keys resolve to same token_id, last one wins
 
-    return embedding_bias
+    if embedding_bias_dict is None:
+        return None
+    return tuple(
+        sorted(embedding_bias_dict.items(),
+               key=lambda idx_and_val: idx_and_val[0]))
 
 
 class OpenAIBaseModel(BaseModel):
     # OpenAI API does not allow extra fields & allow to initialize by both alias and field name
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    @field_validator("kv_hints", mode="before", check_fields=False)
+    @classmethod
+    def admit_hint_envelope(cls, value: Any) -> Optional[KvHintsEnvelope]:
+        """Apply optional-hint admission before nested schema validation.
+
+        Args:
+            value: The decoded hint field from a trusted ingress.
+
+        Returns:
+            Supported metadata or None for ignored hints, including malformed
+            envelopes. Validation of other request fields remains unchanged.
+        """
+        return admit_kv_hints(value)
+
+
+class SpeculativeDecodingStats(OpenAIBaseModel):
+    """Per-request speculative-decoding acceptance for one generated sequence.
+
+    Opt-in: emitted only when the server sets per_request_spec_decode_stats.
+    Absent entirely when the request drafted nothing. PyTorch backend only.
+
+    ``mean acceptance length`` is deliberately not a field here: it is already
+    reported per choice as ``avg_decoded_tokens_per_iter``, and duplicating it
+    would let the two drift. Consumers derive it as
+    ``1 + total_accepted_draft_tokens / num_spec_steps``.
+
+    Three identities hold on every emitted record, and a consumer may rely on
+    them:
+
+    * ``sum(acceptance_histogram) == num_spec_steps``
+    * ``sum(j * acceptance_histogram[j]) == total_accepted_draft_tokens``
+    * ``total_accepted_draft_tokens <= total_draft_tokens``
+    """
+
+    acceptance_rate: float = Field(
+        description="Accepted draft tokens divided by proposed draft tokens.")
+    total_accepted_draft_tokens: int = Field(
+        description="Draft tokens accepted across the request, excluding the "
+        "always-accepted bonus token.")
+    total_draft_tokens: int = Field(
+        description="Draft tokens proposed across the request. For tree "
+        "drafting this counts paths, not tree nodes, mirroring the "
+        "getMaxDraftPathLen clamp in updateNumTokensPerIteration.")
+    num_spec_steps: int = Field(
+        description="Verify steps performed for the request. Equals the sum of "
+        "acceptance_histogram.")
+    acceptance_histogram: List[int] = Field(
+        description="Dense histogram indexed by accepted-draft count: entry j "
+        "is the number of verify steps that accepted exactly j draft tokens. "
+        "Tree-agnostic -- it records output lengths per step and encodes no "
+        "parent/child structure.")
+    num_spec_tokens: Optional[int] = Field(
+        default=None,
+        description="Maximum draft length per step, when the run has a fixed "
+        "bound. None under draft_len_schedule, where the bound varies by batch "
+        "size.")
+
+
+class _OmitsAbsentSpecDecodeStats(OpenAIBaseModel):
+    """Drops ``speculative_decoding`` from serialized output when it is absent.
+
+    Per-request spec-decode stats are off by default, so without this every
+    response on the paths that serialize with a plain ``model_dump()`` -- the
+    non-streaming chat and completions responses, and the completions stream
+    (``exclude_unset=False``) -- would gain ``"speculative_decoding": null`` for
+    every user, whether or not they enabled ``per_request_spec_decode_stats``.
+
+    Scoped to this one field on purpose. Blanket ``exclude_none`` would also
+    strip unrelated optional fields that clients may rely on being present, and
+    the dump calls are spread across the serving layer rather than funnelled
+    through one place where an ``exclude=`` argument could be applied.
+    """
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_spec_decode_stats(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("speculative_decoding",
+                                               ...) is None:
+            data.pop("speculative_decoding", None)
+        return data
 
 
 class StreamOptions(OpenAIBaseModel):
@@ -238,6 +337,15 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
     ctx_usage: Optional[UsageInfo] = None
+    remote_tail_start: Optional[NonNegativeInt] = Field(
+        default=None,
+        description=
+        "Prompt-token boundary transferred by a remote-tail context worker.")
+    multimodal_positions: Optional[List[NonNegativeInt]] = Field(
+        default=None,
+        description="Prompt-token offset of each multimodal item.")
+    multimodal_lengths: Optional[List[PositiveInt]] = Field(
+        default=None, description="Prompt-token count of each multimodal item.")
     # TODO(TRTLLM-12407): Multimodal E/PD over trtllm-serve needs these protocol fields too:
     # encoder embedding handles, multimodal hashes, and optional mRoPE handles.
     # Add them here and in to_disaggregated_params()/to_llm_disaggregated_params()
@@ -249,6 +357,22 @@ class DisaggregatedParams(OpenAIBaseModel):
     # worker read off the prompt it rendered. The generation worker only sees
     # prompt_token_ids, so it cannot resolve this for itself.
     resolved_thinking: Optional[bool] = None
+    # Orchestrator -> generation worker: seconds since arrival at the orchestrator.
+    orig_elapsed_s: Optional[float] = None
+
+    @model_validator(mode="after")
+    def validate_multimodal_spans(self) -> "DisaggregatedParams":
+        if (self.multimodal_positions is None) != (self.multimodal_lengths
+                                                   is None):
+            raise ValueError(
+                "multimodal_positions and multimodal_lengths must be provided together"
+            )
+        if (self.multimodal_positions is not None and len(
+                self.multimodal_positions) != len(self.multimodal_lengths)):
+            raise ValueError(
+                "multimodal_positions and multimodal_lengths must have the same length"
+            )
+        return self
 
 
 class ConversationParams(OpenAIBaseModel):
@@ -258,6 +382,29 @@ class ConversationParams(OpenAIBaseModel):
 
     conversation_id: str = Field(
         description=("Stable multi-turn conversation id used for routing"), )
+
+    # Forwarded as a header; excluded from the request body for older workers.
+    subagent_affinity_id: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        description=("Server-private parent-session id for sub-agent routing "
+                     "affinity; forwarded to workers as a header, never in the "
+                     "body."))
+
+    # The server generated conversation_id for one request; it never recurs.
+    _generated_for_one_request: bool = PrivateAttr(default=False)
+
+    @classmethod
+    def for_one_request(cls, conversation_id: str) -> "ConversationParams":
+        """Params with a ``conversation_id`` generated for one request."""
+        params = cls(conversation_id=conversation_id)
+        params._generated_for_one_request = True
+        return params
+
+    @property
+    def generated_for_one_request(self) -> bool:
+        """Whether ``conversation_id`` was generated for one request."""
+        return self._generated_for_one_request
 
     @field_validator("conversation_id", mode="before")
     @classmethod
@@ -275,7 +422,9 @@ class ErrorResponse(OpenAIBaseModel):
     message: str
     type: str
     param: Optional[str] = None
-    code: int
+    # HTTP status by default; a machine-readable string for conditions that
+    # define one (e.g. "context_length_exceeded", matching OpenAI).
+    code: Union[int, str]
 
 
 class CompletionLogProbs(OpenAIBaseModel):
@@ -285,7 +434,7 @@ class CompletionLogProbs(OpenAIBaseModel):
     top_logprobs: List[Optional[Dict[str, float]]] = Field(default_factory=list)
 
 
-class CompletionResponseChoice(OpenAIBaseModel):
+class CompletionResponseChoice(_OmitsAbsentSpecDecodeStats):
     index: int
     text: str
     token_ids: Optional[List[int]] = None
@@ -302,6 +451,8 @@ class CompletionResponseChoice(OpenAIBaseModel):
     )
     disaggregated_params: Optional[DisaggregatedParams] = Field(default=None)
     avg_decoded_tokens_per_iter: Optional[float] = Field(default=None)
+    speculative_decoding: Optional[SpeculativeDecodingStats] = Field(
+        default=None)
 
 
 class CompletionResponse(OpenAIBaseModel):
@@ -316,7 +467,7 @@ class CompletionResponse(OpenAIBaseModel):
     prompt_token_ids: Optional[Union[List[List[int]], List[int]]] = None
 
 
-class CompletionResponseStreamChoice(OpenAIBaseModel):
+class CompletionResponseStreamChoice(_OmitsAbsentSpecDecodeStats):
     index: int
     text: str
     token_ids: Optional[List[int]] = None
@@ -330,6 +481,8 @@ class CompletionResponseStreamChoice(OpenAIBaseModel):
             "including encountering the EOS token"),
     )
     avg_decoded_tokens_per_iter: Optional[float] = Field(default=None)
+    speculative_decoding: Optional[SpeculativeDecodingStats] = Field(
+        default=None)
 
 
 class CompletionStreamResponse(OpenAIBaseModel):
@@ -406,9 +559,124 @@ class EmbeddingResponse(OpenAIBaseModel):
         description="Token usage for the request.")
 
 
+class RerankDocument(OpenAIBaseModel):
+    text: str = Field(description="The document text.")
+
+
+class RerankRequest(OpenAIBaseModel):
+    """Request accepted by /rerank and /v1/rerank."""
+
+    model: str | None = Field(default=None,
+                              description="The model to use for reranking.")
+    query: str = Field(min_length=1,
+                       description="The search query to compare documents to.")
+    documents: list[str | RerankDocument] = Field(
+        min_length=1, description="The documents to rerank.")
+    top_n: NonNegativeInt | None = Field(
+        default=None,
+        description="Maximum number of results to return; zero returns all.")
+    return_documents: bool = Field(
+        default=False,
+        description="Whether each result should include its document text.")
+    max_tokens_per_doc: PositiveInt | None = Field(
+        default=None,
+        description="Maximum number of document tokens included in each prompt."
+    )
+    instruction: str | None = Field(
+        default=None,
+        description="Optional task-specific instruction for Qwen3-Reranker.")
+
+
+class RerankResult(OpenAIBaseModel):
+    index: NonNegativeInt = Field(
+        description="Index of the document in the request.")
+    relevance_score: float = Field(ge=0.0,
+                                   le=1.0,
+                                   description="Document relevance score.")
+    document: RerankDocument | None = Field(
+        default=None, description="The document, when requested.")
+
+
+class RerankUsageInfo(OpenAIBaseModel):
+    prompt_tokens: NonNegativeInt = Field(
+        default=0, description="Number of input tokens processed.")
+    total_tokens: NonNegativeInt = Field(
+        default=0,
+        description="Total tokens processed, equal to prompt_tokens.")
+
+
+class RerankResponse(OpenAIBaseModel):
+    id: str = Field(default_factory=lambda: f"rerank-{uuid.uuid4().hex}")
+    model: str = Field(description="The model used for reranking.")
+    results: list[RerankResult] = Field(
+        description="Results ordered by descending relevance.")
+    usage: RerankUsageInfo = Field(description="Token usage for the request.")
+
+
+class RerankV2Request(OpenAIBaseModel):
+    """Cohere v2-compatible request accepted by /v2/rerank."""
+
+    model: str = Field(description="The model to use for reranking.")
+    query: str = Field(min_length=1,
+                       description="The search query to compare documents to.")
+    documents: list[str] = Field(min_length=1,
+                                 description="The documents to rerank.")
+    top_n: PositiveInt | None = Field(
+        default=None, description="Maximum number of results to return.")
+    max_tokens_per_doc: PositiveInt = Field(
+        default=4096,
+        description="Maximum number of document tokens included in each prompt."
+    )
+    priority: int = Field(
+        default=0,
+        ge=0,
+        le=999,
+        description=
+        "Request priority; TensorRT-LLM currently supports only zero.")
+    instruction: str | None = Field(
+        default=None,
+        description="TensorRT-LLM task-instruction extension for Qwen3-Reranker."
+    )
+
+
+class RerankV2Result(OpenAIBaseModel):
+    index: NonNegativeInt = Field(
+        description="Index of the document in the request.")
+    relevance_score: float = Field(ge=0.0,
+                                   le=1.0,
+                                   description="Document relevance score.")
+
+
+class RerankV2ApiVersion(OpenAIBaseModel):
+    version: Literal["2"] = Field(default="2", description="API version.")
+
+
+class RerankV2BilledUnits(OpenAIBaseModel):
+    search_units: PositiveInt = Field(
+        default=1, description="Number of billed search units.")
+
+
+class RerankV2Meta(OpenAIBaseModel):
+    api_version: RerankV2ApiVersion = Field(
+        default_factory=RerankV2ApiVersion,
+        description="Version metadata for the response.")
+    billed_units: RerankV2BilledUnits = Field(
+        default_factory=RerankV2BilledUnits,
+        description="Billing metadata for the response.")
+
+
+class RerankV2Response(OpenAIBaseModel):
+    id: str = Field(default_factory=lambda: f"rerank-{uuid.uuid4().hex}")
+    results: list[RerankV2Result] = Field(
+        description="Results ordered by descending relevance.")
+    meta: RerankV2Meta = Field(default_factory=RerankV2Meta,
+                               description="Response metadata.")
+
+
 def _response_format_to_guided_decoding_params(
     response_format: Optional[ResponseFormat],
     reasoning_parser: Optional[str] = None,
+    chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if response_format is None:
         guided_decoding_params = None
@@ -474,22 +742,13 @@ def _response_format_to_guided_decoding_params(
     elif guided_decoding_params.grammar is not None:
         content = {"type": "grammar", "grammar": guided_decoding_params.grammar}
 
-    if reasoning_parser == "gpt_oss":
-        # Trigger user constraint by final channel
-        stag_format = {
-            "type":
-            "triggered_tags",
-            "triggers": ["<|start|>assistant<|channel|>final<|message|>"],
-            "tags": [
-                {
-                    "begin": "<|start|>assistant<|channel|>final<|message|>",
-                    "content": content,
-                    "end": "",
-                },
-            ],
-            "stop_after_first":
-            True,
-        }
+    extension_format = structured_output_format_for(reasoning_parser)
+    if extension_format is not None:
+        # A registered per-model serving extension owns the placement of the
+        # constraint relative to this model's reasoning markup.
+        stag_format = extension_format(content, chat_template_kwargs)
+        if stag_format is None:
+            return guided_decoding_params
     else:
         # Force thinking and then trigger user constraint
         parser = ReasoningParserFactory.create_reasoning_parser(
@@ -538,6 +797,12 @@ def _record_sampling_params_request_fields(
 
 
 class CompletionRequest(OpenAIBaseModel):
+    kv_hints: Optional[KvHintsEnvelope] = Field(
+        default=None,
+        repr=False,
+        description=
+        "Prototype KV hint metadata; transported without executing actions.",
+    )
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/completions/create
     model: str
@@ -583,6 +848,13 @@ class CompletionRequest(OpenAIBaseModel):
     return_context_logits: bool = False
     detokenize: bool = True
     thinking_token_budget: Optional[int] = None
+    watermarking: Optional[bool] = Field(
+        default=None,
+        description=
+        ("Whether to watermark the generated text. Takes effect only when the "
+         "server is configured with `watermark_config`. None or true requests a "
+         "watermark; false opts out when the server allows it."),
+    )
     # doc: end-completion-sampling-params
 
     # doc: begin-completion-extra-params
@@ -620,12 +892,13 @@ class CompletionRequest(OpenAIBaseModel):
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(self,
-                           vocab_size: Optional[int] = None,
-                           gather_generation_logits: bool = False,
-                           backend: Optional[str] = None) -> SamplingParams:
+    def to_sampling_params(
+            self,
+            vocab_size: Optional[int] = None,
+            gather_generation_logits: bool = False,
+            backend: Optional[str] = None,
+            materialize_logit_bias: bool = True) -> SamplingParams:
         sampling_logprobs = None
-        return_log_probs = False
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
                 sampling_logprobs = self.logprobs
@@ -633,8 +906,6 @@ class CompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
-            else:
-                return_log_probs = True
 
         sampling_params = SamplingParams(
             best_of=self.best_of,
@@ -670,16 +941,15 @@ class CompletionRequest(OpenAIBaseModel):
                 self.response_format),
             detokenize=self.detokenize,
             thinking_token_budget=self.thinking_token_budget,
+            watermarking=self.watermarking,
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size),
+                self.logit_bias, vocab_size, materialize_logit_bias),
 
             # completion-extra-params
             add_special_tokens=self.add_special_tokens,
         )
-        if return_log_probs:
-            sampling_params._return_log_probs = True
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
 
@@ -793,7 +1063,24 @@ class ReasoningAssistantMessage(ChatCompletionAssistantMessageParam):
     reasoning_content: Optional[str]
 
 
-ChatCompletionMessageParam = Union[OpenAIChatCompletionMessageParam,
+class DynamicToolsSystemMessageParam(TypedDict, total=False):
+    """System message carrying message-level (dynamic) tool declarations.
+
+    Kimi-style templates render such messages as an in-conversation tool
+    declare block. Must come first in `ChatCompletionMessageParam`: the
+    stock OpenAI system-message TypedDict otherwise wins smart-union scoring
+    and silently drops the `tools` key.
+    """
+    __pydantic_config__ = ConfigDict(extra="allow")  # type: ignore
+
+    role: Required[Literal["system"]]
+    tools: Required[List[dict]]
+    content: Union[str, List[ChatCompletionContentPartParam], None]
+    name: str
+
+
+ChatCompletionMessageParam = Union[DynamicToolsSystemMessageParam,
+                                   OpenAIChatCompletionMessageParam,
                                    CustomChatCompletionMessageParam,
                                    ReasoningAssistantMessage]
 
@@ -802,7 +1089,7 @@ class ChatCompletionLogProbs(OpenAIBaseModel):
     content: Optional[List[ChatCompletionLogProbsContent]] = None
 
 
-class ChatCompletionResponseChoice(OpenAIBaseModel):
+class ChatCompletionResponseChoice(_OmitsAbsentSpecDecodeStats):
     index: int
     message: ChatMessage
     logprobs: Optional[ChatCompletionLogProbs] = None
@@ -812,8 +1099,16 @@ class ChatCompletionResponseChoice(OpenAIBaseModel):
     # TODO: and use a JSON-safe handle to refer to the server-side output
     mm_embedding_handle: Optional[Dict[str, Any]] = None
 
+    # Ids of the generated tokens. RL rollouts need exactly what the engine
+    # sampled -- re-tokenizing the decoded text is lossy -- and these models are
+    # extra="forbid", so without a declared field the ids cannot survive the
+    # disaggregated server's re-validation of a worker's response.
+    token_ids: Optional[List[int]] = None
+
     disaggregated_params: Optional[DisaggregatedParams] = Field(default=None)
     avg_decoded_tokens_per_iter: Optional[float] = Field(default=None)
+    speculative_decoding: Optional[SpeculativeDecodingStats] = Field(
+        default=None)
 
 
 class ChatCompletionResponse(OpenAIBaseModel):
@@ -840,13 +1135,15 @@ class DeltaMessage(OpenAIBaseModel):
     tool_calls: Optional[List[DeltaToolCall]] = None
 
 
-class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
+class ChatCompletionResponseStreamChoice(_OmitsAbsentSpecDecodeStats):
     index: int
     delta: DeltaMessage
     logprobs: Optional[ChatCompletionLogProbs] = None
     finish_reason: Optional[str] = None
     stop_reason: Optional[Union[int, str]] = None
     avg_decoded_tokens_per_iter: Optional[float] = Field(default=None)
+    speculative_decoding: Optional[SpeculativeDecodingStats] = Field(
+        default=None)
 
 
 class ChatCompletionStreamResponse(OpenAIBaseModel):
@@ -858,16 +1155,87 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     usage: Optional[UsageInfo] = Field(default=None)
 
 
+# Maximum total number of `enum` values across all properties of one tool
+# function's parameters schema. Mirrors the cap reference OpenAI-compatible
+# platforms enforce; unbounded enums also inflate the guided-decoding
+# grammar compiled for strict tool calls.
+TOOL_PARAM_MAX_ENUM_VALUES = 1000
+
+# JSON Schema keywords whose value is instance data rather than a subschema.
+# An `enum` key nested inside these is a value (e.g. a default that happens to
+# be `{"enum": [...]}`), not an enum constraint, so it must not count.
+_SCHEMA_INSTANCE_KEYWORDS = frozenset({"default", "const", "examples"})
+# JSON Schema keywords whose value is a map of {name: subschema}. The names are
+# user-controlled (a property can be literally named `default` or `enum`), so
+# recurse into the values as subschemas without treating the names as keywords.
+_SCHEMA_MAP_KEYWORDS = frozenset({
+    "properties", "patternProperties", "$defs", "definitions",
+    "dependentSchemas"
+})
+
+
+def _count_schema_enum_values(schema: Any) -> int:
+    """Recursively count `enum` *constraint* entries in a JSON-schema fragment.
+
+    Only `enum` keywords in schema positions are counted. `enum` keys that are
+    instance data -- nested under `default`/`const`/`examples`, or the name of a
+    property -- are ignored, so a valid schema is not rejected for values that
+    are not enum constraints.
+    """
+    count = 0
+    if isinstance(schema, dict):
+        for key, value in schema.items():
+            if key == "enum" and isinstance(value, list):
+                count += len(value)
+            elif key in _SCHEMA_INSTANCE_KEYWORDS:
+                continue
+            elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+                for subschema in value.values():
+                    count += _count_schema_enum_values(subschema)
+            else:
+                count += _count_schema_enum_values(value)
+    elif isinstance(schema, list):
+        for item in schema:
+            count += _count_schema_enum_values(item)
+    return count
+
+
 class FunctionDefinition(OpenAIBaseModel):
     name: str
     description: Optional[str] = None
     parameters: Optional[Dict[str, Any]] = None
     strict: Optional[bool] = None
 
+    @model_validator(mode="after")
+    def check_enum_value_cap(self):
+        if self.parameters is not None:
+            num_enum_values = _count_schema_enum_values(self.parameters)
+            if num_enum_values > TOOL_PARAM_MAX_ENUM_VALUES:
+                raise ValueError(
+                    f"tool function {self.name!r} declares {num_enum_values} "
+                    f"enum values across its parameters schema; the maximum "
+                    f"is {TOOL_PARAM_MAX_ENUM_VALUES}.")
+        return self
+
 
 class ChatCompletionToolsParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
     function: FunctionDefinition
+
+
+class NamespacedFunctionToolParam(ChatCompletionToolsParam):
+    """A tool that a Responses request declared inside a namespace.
+
+    ``function`` is what a chat template without namespaces is given: the
+    tool as a function named ``<namespace>.<name>``. That is all a dump
+    carries. The declaration itself is kept beside it, out of every dump, for
+    a model whose renderer reads namespaces (``ServingExtension.serialize_tool``).
+    """
+
+    namespace: str = Field(exclude=True)
+    namespace_description: Optional[str] = Field(default=None, exclude=True)
+    declared_name: str = Field(exclude=True)
+    declared_description: Optional[str] = Field(default=None, exclude=True)
 
 
 class ChatCompletionNamedFunction(OpenAIBaseModel):
@@ -879,7 +1247,26 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+class ChatCompletionThinkingParam(OpenAIBaseModel):
+    """Kimi/Moonshot `thinking` extension controlling reasoning output.
+
+    `keep` is fixed to `"all"` when thinking is enabled and ignored when
+    disabled; `effort` is only meaningful when enabled. An explicit
+    `effort` wins over a request-level `reasoning_effort`, which applies
+    only when `effort` is absent (and never for a disabled request).
+    """
+    type: Literal["enabled", "disabled"] = "enabled"
+    keep: Optional[Literal["all"]] = None
+    effort: Optional[Literal["low", "high", "max"]] = None
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
+    kv_hints: Optional[KvHintsEnvelope] = Field(
+        default=None,
+        repr=False,
+        description=
+        "Prototype KV hint metadata; transported without executing actions.",
+    )
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: List[ChatCompletionMessageParam]
@@ -900,25 +1287,64 @@ class ChatCompletionRequest(OpenAIBaseModel):
     presence_penalty: Optional[float] = 0.0
     response_format: Optional[ResponseFormat] = None
     seed: Optional[int] = Field(None)
+    service_tier: Optional[Literal["auto", "default", "flex", "scale",
+                                   "priority", "fast"]] = Field(
+                                       default=None,
+                                       description=(
+                                           "Accepted for OpenAI compatibility "
+                                           "and ignored: the server has no "
+                                           "service tiers. Scheduling priority "
+                                           "is the separate `priority` field."))
     stop: Optional[Union[str, List[str]]] = Field(default_factory=list)
+    # Standard OpenAI field, accepted for compatibility and otherwise ignored:
+    # the server keeps no copy of a chat completion, so there is nothing to
+    # store or to leave unstored.
+    store: Optional[bool] = None
     stream: Optional[bool] = False
     stream_options: Optional[StreamOptions] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     tools: Optional[List[ChatCompletionToolsParam]] = None
-    tool_choice: Optional[Union[Literal["none", "auto"],
+    tool_choice: Optional[Union[Literal["none", "auto", "required"],
                                 ChatCompletionNamedToolChoiceParam]] = "none"
+    # Standard OpenAI field. `false` ends generation after the first tool
+    # call when the tool-call format has a text that ends one call
+    # (BaseToolParser.single_call_stops) and the request has no stops of its
+    # own that are left out of the output; otherwise it is accepted but not
+    # enforced.
+    parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     reasoning_effort: Optional[ReasoningEffort | Literal[
-        "low", "medium", "high"]] = Field(
+        "minimal", "low", "medium", "high", "xhigh", "max", "none"]] = Field(
             default=ReasoningEffort.LOW,
             description=(
                 "The level of reasoning effort to use. Controls how much "
                 "reasoning is shown in the model's response. Options: "
-                "'low', 'medium', 'high'."),
+                "'low', 'medium', 'high' (harmony/gpt-oss), 'max' and "
+                "'none' for models with Kimi-style thinking control, plus "
+                "'minimal' and 'xhigh' for models whose chat template "
+                "supports the extended effort scale."),
         )
+    # Kimi/Moonshot extension: structured control of reasoning output. The
+    # serving layer maps it into the chat-template kwargs for models whose
+    # template understands it (e.g. kimi_k3); other models ignore it.
+    thinking: Optional[ChatCompletionThinkingParam] = None
     thinking_token_budget: Optional[int] = None
+    watermarking: Optional[bool] = Field(
+        default=None,
+        description=
+        ("Whether to watermark the generated text. Takes effect only when the "
+         "server is configured with `watermark_config`. None or true requests a "
+         "watermark; false opts out when the server allows it."),
+    )
     prompt_ignore_length: Optional[int] = 0
+    # Match Codex CLI's string-map contract; widen only for a client that needs
+    # other value types, even though the metadata is otherwise ignored.
+    client_metadata: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=("Not an OpenAI field: opaque per-request metadata that "
+                     "agent clients attach, a map of strings to strings. "
+                     "Accepted and ignored."))
 
     # doc: begin-chat-completion-sampling-params
     best_of: Optional[int] = None
@@ -957,6 +1383,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
          "This is a parameter used by chat template in tokenizer config of the "
          "model."),
     )
+    continue_final_message: bool = Field(
+        default=False,
+        description="Continue the final assistant message without closing it. "
+        "Cannot be combined with add_generation_prompt.",
+    )
     add_special_tokens: bool = Field(
         default=False,
         description=(
@@ -987,6 +1418,17 @@ class ChatCompletionRequest(OpenAIBaseModel):
         description=("Additional kwargs to pass to the template renderer. "
                      "Will be accessible by the chat template."),
     )
+    injected_chat_template_kwargs: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Server-populated. Keys of `chat_template_kwargs` that the server "
+            "derived from API-level fields (for example the Anthropic "
+            "`thinking` and `context_management` controls) rather than the "
+            "caller. The unused-kwargs guard exempts them, since the caller "
+            "cannot remove a control the server added. Relayed with the "
+            "request so a disaggregated worker rendering the prompt applies "
+            "the same exemption."),
+    )
 
     media_io_kwargs: Optional[Dict[MediaModality, Dict[str, Any]]] = Field(
         default=None,
@@ -994,7 +1436,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. Per modality, request kwargs are shallow-merged "
+            "rejected. The keys `format` and `device` are unsupported. "
+            "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
             "the other from the server default so the loader's built-in "
@@ -1038,13 +1481,15 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     # doc: end-chat-completion-extra-params
 
-    def to_sampling_params(self,
-                           vocab_size: Optional[int] = None,
-                           gather_generation_logits: bool = False,
-                           reasoning_parser: Optional[str] = None,
-                           backend: Optional[str] = None) -> SamplingParams:
+    def to_sampling_params(
+            self,
+            vocab_size: Optional[int] = None,
+            gather_generation_logits: bool = False,
+            reasoning_parser: Optional[str] = None,
+            backend: Optional[str] = None,
+            materialize_logit_bias: bool = True) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
-        return_log_probs = False
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
             if backend == "pytorch" or gather_generation_logits:
@@ -1053,8 +1498,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`gather_generation_logits` must be `True` to use `top_logprobs`"
                 )
-            else:
-                return_log_probs = True
 
         sampling_params = SamplingParams(
             frequency_penalty=self.frequency_penalty,
@@ -1086,20 +1529,27 @@ class ChatCompletionRequest(OpenAIBaseModel):
             spaces_between_special_tokens=self.spaces_between_special_tokens,
             truncate_prompt_tokens=self.truncate_prompt_tokens,
             guided_decoding=_response_format_to_guided_decoding_params(
-                self.response_format, reasoning_parser=reasoning_parser),
+                self.response_format,
+                reasoning_parser=reasoning_parser,
+                chat_template_kwargs=self.chat_template_kwargs),
             thinking_token_budget=self.thinking_token_budget,
+            watermarking=self.watermarking,
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size),
+                self.logit_bias, vocab_size, materialize_logit_bias),
 
             # chat-completion-extra-params
             add_special_tokens=self.add_special_tokens,
         )
-        if return_log_probs:
-            sampling_params._return_log_probs = True
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
+
+    @field_validator("media_io_kwargs")
+    @classmethod
+    def _check_media_io_kwargs(cls, value):
+        _validate_media_io_kwargs(value)
+        return value
 
     @model_validator(mode='before')
     @classmethod
@@ -1112,12 +1562,59 @@ class ChatCompletionRequest(OpenAIBaseModel):
     @model_validator(mode="before")
     @classmethod
     def check_tool_choice(cls, data):
-        if "tool_choice" not in data and data.get("tools"):
+        if not isinstance(data, dict):
+            return data
+        has_dynamic_tools = any(
+            isinstance(msg, dict) and msg.get("role") == "system"
+            and msg.get("tools") for msg in data.get("messages") or [])
+        if "tool_choice" not in data and (data.get("tools")
+                                          or has_dynamic_tools):
             data["tool_choice"] = "auto"
-        if "tool_choice" in data and data["tool_choice"] != "none":
-            if "tools" not in data or data["tools"] is None:
+        # "none" and "auto" are meaningful without tools. "required" needs a
+        # non-empty tool set — request-level or message-level (dynamic)
+        # tools both count. A named function must be a request-level tool.
+        if "tool_choice" in data and data["tool_choice"] not in ("none",
+                                                                 "auto"):
+            satisfied = data.get("tools") or (data["tool_choice"] == "required"
+                                              and has_dynamic_tools)
+            if not satisfied:
                 raise ValueError(
                     "When using `tool_choice`, `tools` must be set.")
+        return data
+
+    @model_validator(mode="after")
+    def check_continue_final_message(self):
+        if "continue_final_message" in self.model_fields_set:
+            if self.continue_final_message and self.add_generation_prompt:
+                raise ValueError(
+                    "Cannot set both add_generation_prompt and continue_final_message to True."
+                )
+            self.chat_template_kwargs = {
+                **(self.chat_template_kwargs or {}),
+                "continue_final_message":
+                self.continue_final_message,
+            }
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_message_tools_role(cls, data):
+        """Message-level tool declarations ride on system messages only.
+
+        Union validation strips unknown keys from non-system messages, so
+        this raw-payload validator is the only layer that can reject the
+        misuse loudly instead of silently dropping the client's tools. The
+        rest of the dynamic-tools contract is model-specific and validated
+        in the serving layer (kimi_k3 only).
+        """
+        if not isinstance(data, dict):
+            return data
+        for message in data.get("messages") or []:
+            if (isinstance(message, dict) and message.get("tools") is not None
+                    and message.get("role") != "system"):
+                raise ValueError(
+                    "Message-level `tools` are only allowed on system "
+                    "messages.")
         return data
 
     @model_validator(mode="before")
@@ -1125,7 +1622,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def check_logprobs(cls, data):
         if (top_logprobs := data.get("top_logprobs")) is not None:
             check_logprobs_limit("top_logprobs", top_logprobs)
-            if not data.get("logprobs"):
+            if top_logprobs > 0 and not data.get("logprobs"):
                 raise ValueError(
                     "logprobs must be true when using top_logprobs")
         return data
@@ -1220,6 +1717,27 @@ ResponseInputOutputItem: TypeAlias = Union[ResponseInputItemParam,
 _ID_STRIPPED_ROLES = ("user", "system", "developer")
 
 
+def _drop_explicit_nulls(value, _depth=0):
+    """Recursively drop dict keys whose value is an explicit ``null``.
+
+    On the OpenAI wire an unset optional field is omitted, so an explicit
+    ``null`` carries no information — but the vendored Responses item types
+    validate ``null`` differently from omitted and reject it. Dropping
+    null-valued keys restores the omit-unset wire shape for clients that
+    serialize every unset optional as ``null`` (litellm among them).
+    """
+    if _depth > 12:
+        return value
+    if isinstance(value, dict):
+        return {
+            k: _drop_explicit_nulls(v, _depth + 1)
+            for k, v in value.items() if v is not None
+        }
+    if isinstance(value, list):
+        return [_drop_explicit_nulls(v, _depth + 1) for v in value]
+    return value
+
+
 def _materialize_validator_iterators(value, _depth=0):
     """Recursively replace pydantic ValidatorIterator objects with lists.
 
@@ -1240,6 +1758,12 @@ def _materialize_validator_iterators(value, _depth=0):
 
 
 class ResponsesRequest(OpenAIBaseModel):
+    kv_hints: Optional[KvHintsEnvelope] = Field(
+        default=None,
+        repr=False,
+        description=
+        "Prototype KV hint metadata; transported without executing actions.",
+    )
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/responses/create
     #
@@ -1279,6 +1803,10 @@ class ResponsesRequest(OpenAIBaseModel):
         """
         if not isinstance(value, list):
             return value
+
+        # Must run before the per-item shaping below: the item types reject
+        # explicit nulls that mean "unset" (see _drop_explicit_nulls).
+        value = [_drop_explicit_nulls(item) for item in value]
 
         def _with_annotations(part):
             """output_text requires annotations; clients often omit it."""
@@ -1345,7 +1873,8 @@ class ResponsesRequest(OpenAIBaseModel):
     max_tool_calls: Optional[int] = None
     metadata: Optional[Metadata] = None
     model: str
-    parallel_tool_calls: Optional[bool] = False
+    # True unless the request says otherwise, as in the OpenAI API.
+    parallel_tool_calls: Optional[bool] = True
     previous_response_id: Optional[str] = None
     prompt: Optional[ResponsePrompt] = None
     reasoning: Optional[Reasoning] = None
@@ -1371,6 +1900,59 @@ class ResponsesRequest(OpenAIBaseModel):
             "through out the inference process and return in response."),
     )
 
+    # doc: begin-responses-extra-params
+    # TensorRT-LLM extensions carrying the disaggregated-serving handoff between
+    # the orchestrator and the workers; clients do not set them.
+    disaggregated_params: Optional[DisaggregatedParams] = Field(
+        default=None,
+        description=("Parameters for disaggregated serving"),
+    )
+    conversation_params: Optional[ConversationParams] = Field(
+        default=None,
+        description=("Parameters for multi-turn conversation routing"),
+    )
+    # The context worker's tokenized prompt, so the generation worker does not
+    # render it again; the _b64 form is a base64 int32 buffer.
+    prompt_token_ids: Optional[List[int]] = None
+    prompt_token_ids_b64: Optional[str] = None
+
+    # doc: end-responses-extra-params
+
+    @field_validator("prompt_token_ids_b64")
+    @classmethod
+    def _check_prompt_token_ids_b64(cls, value: Optional[str]) -> Optional[str]:
+        # Decoded during routing and preprocessing, after validation; a bad
+        # value must be a 400 here rather than an internal error there.
+        if not value:
+            return value
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except ValueError as error:
+            raise ValueError(
+                "prompt_token_ids_b64 is not valid base64") from error
+        if len(raw) % 4:
+            raise ValueError(
+                "prompt_token_ids_b64 is not a buffer of int32 token ids")
+        return value
+
+    def relayed_prompt_token_ids(self) -> Optional[List[int]]:
+        """The prompt the orchestrator relayed from the context worker, if any.
+
+        Only a generation-only handoff carries one. On any other request the
+        fields are ignored, so the prompt is rendered from the request and the
+        response echoes what was actually prefilled.
+        """
+        params = self.disaggregated_params
+        if params is None or params.request_type != "generation_only":
+            return None
+        if self.prompt_token_ids is not None:
+            return self.prompt_token_ids
+        if not self.prompt_token_ids_b64:
+            return None
+        import numpy as np
+        return np.frombuffer(base64.b64decode(self.prompt_token_ids_b64),
+                             dtype=np.int32).tolist()
+
     _DEFAULT_SAMPLING_PARAMS = {
         "temperature": 1.0,
         "top_p": 1.0,
@@ -1381,6 +1963,7 @@ class ResponsesRequest(OpenAIBaseModel):
         default_sampling_params: Optional[dict] = None,
         reasoning_parser: Optional[str] = None,
     ) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         max_tokens = None
         if self.max_output_tokens is not None:
             max_tokens = self.max_output_tokens
@@ -1400,17 +1983,67 @@ class ResponsesRequest(OpenAIBaseModel):
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
                 self.text.format, reasoning_parser=reasoning_parser)
 
+        # Responses output carries no logprobs: leave them unset unless the
+        # request asks for them with a positive top_logprobs.
+        logprobs = (self.top_logprobs if "top_logprobs" in self.model_fields_set
+                    and self.top_logprobs else None)
         sampling_params = SamplingParams(
             temperature=temperature,
             top_p=top_p,
             max_tokens=max_tokens,
-            logprobs=self.top_logprobs,
+            logprobs=logprobs,
             stop_token_ids=stop_token_ids,
             guided_decoding=guided_decoding,
             thinking_token_budget=self.thinking_token_budget,
         )
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
+
+    @model_validator(mode="before")
+    @classmethod
+    def _null_top_level_fields_mean_unset(cls, data):
+        """Drop explicitly-null top-level fields so they take their defaults.
+
+        Shallow on purpose: ``input`` items are scrubbed recursively by their
+        own validator, and the remaining structured fields are Optional
+        throughout. A null required field (``model``, ``input``) still
+        reports as missing.
+        """
+        if not isinstance(data, dict):
+            return data
+        return {k: v for k, v in data.items() if v is not None}
+
+    @model_validator(mode="before")
+    @classmethod
+    def hoist_additional_tools(cls, data: Any) -> Any:
+        """Move the tools of an ``additional_tools`` input item into ``tools``.
+
+        Codex declares its tools that way; hoisted here, they are validated as
+        tools and resolve when the reply's calls are parsed. Malformed shapes
+        are left in place for validation to reject.
+        """
+        if not isinstance(data, dict):
+            return data
+        items = data.get("input")
+        tools = data.get("tools")
+        if not isinstance(items, list) or not isinstance(
+                tools, (list, type(None))):
+            return data
+        hoisted = []
+        kept = []
+        for item in items:
+            if (isinstance(item, dict)
+                    and item.get("type") == "additional_tools"
+                    and isinstance(item.get("tools"), list)):
+                hoisted.extend(item["tools"])
+            else:
+                kept.append(item)
+        if not hoisted:
+            return data
+        data = dict(data)
+        data["input"] = kept
+        data["tools"] = list(data.get("tools") or []) + hoisted
+        return data
 
     @model_validator(mode="before")
     @classmethod
@@ -1476,12 +2109,19 @@ StreamingResponsesResponse: TypeAlias = Union[
     ResponseCodeInterpreterCallCompletedEvent,
 ]
 
+_RESPONSES_HANDOFF_FIELDS = (
+    "disaggregated_params",
+    "prompt_token_ids",
+    "prompt_token_ids_b64",
+    "finish_reason",
+)
+
 
 class ResponsesResponse(OpenAIBaseModel):
     id: str = Field(default_factory=lambda: f"resp_{str(uuid.uuid4().hex)}")
     created_at: int = Field(default_factory=lambda: int(time.time()))
     # error: Optional[ResponseError] = None
-    # incomplete_details: Optional[IncompleteDetails] = None
+    incomplete_details: Optional[IncompleteDetails] = None
     instructions: Optional[str] = None
     metadata: Optional[Metadata] = None
     model: str
@@ -1505,6 +2145,26 @@ class ResponsesResponse(OpenAIBaseModel):
     truncation: Literal["auto", "disabled"]
     usage: Optional[ResponseUsage] = None
     user: Optional[str] = None
+
+    # TensorRT-LLM extensions, set only on a context-only response: the
+    # disaggregated handoff, and the engine's raw finish reason, which tells the
+    # orchestrator whether a generation phase is pending ("length" and
+    # "not_finished" both map to status "incomplete").
+    disaggregated_params: Optional[DisaggregatedParams] = Field(default=None)
+    prompt_token_ids: Optional[List[int]] = None
+    prompt_token_ids_b64: Optional[str] = None
+    finish_reason: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_handoff(self, handler: Any) -> Any:
+        # The handoff fields are unset on every response a client sees, so they
+        # are left out rather than serialized as null in each body and event.
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in _RESPONSES_HANDOFF_FIELDS:
+                if data.get(key, ...) is None:
+                    data.pop(key)
+        return data
 
     @classmethod
     def from_request(
@@ -1538,7 +2198,7 @@ class ResponsesResponse(OpenAIBaseModel):
             service_tier=request.service_tier,
             status=status,
             text=request.text,
-            top_logprobs=sampling_params.logprobs,
+            top_logprobs=sampling_params.logprobs or 0,
             truncation=request.truncation,
             user=request.user,
             usage=usage,
@@ -1554,7 +2214,15 @@ class ResponsesStreamResponse(OpenAIBaseModel):
 
 
 class MemoryUpdateRequest(OpenAIBaseModel):
-    tags: List[str] = Field(default=["model", "kv_cache"])
+    tags: list[str] = Field(
+        min_length=1,
+        description="Memory tags to release/resume, e.g. ['model', 'kv_cache']")
+
+
+class RuntimeMemoryUpdateRequest(OpenAIBaseModel):
+    tags: Optional[List[str]] = Field(
+        default=None,
+        description="Memory tags to release/resume; omit to select defaults")
 
 
 class UpdateWeightsRequest(OpenAIBaseModel):
@@ -1704,6 +2372,9 @@ def to_disaggregated_params(
         ctx_info_endpoint=tllm_disagg_params.ctx_info_endpoint,
         schedule_style=tllm_disagg_params.schedule_style,
         ctx_usage=ctx_usage,
+        remote_tail_start=tllm_disagg_params.remote_tail_start,
+        multimodal_positions=tllm_disagg_params.multimodal_positions,
+        multimodal_lengths=tllm_disagg_params.multimodal_lengths,
     )
 
 
@@ -1728,6 +2399,10 @@ def to_llm_disaggregated_params(
         ctx_info_endpoint=disaggregated_params.ctx_info_endpoint,
         schedule_style=disaggregated_params.schedule_style,
         ctx_usage=None if ctx_usage is None else ctx_usage.model_dump(),
+        remote_tail_start=disaggregated_params.remote_tail_start,
+        multimodal_positions=disaggregated_params.multimodal_positions,
+        multimodal_lengths=disaggregated_params.multimodal_lengths,
+        orig_elapsed_s=disaggregated_params.orig_elapsed_s,
     )
 
 
@@ -1840,7 +2515,7 @@ class ImageEditRequest(OpenAIBaseModel):
         description=
         "Optional edit mask. Currently accepted for compatibility but unsupported.",
     )
-    response_format: Literal["url", "b64_json"] = "url"
+    response_format: Literal["url", "b64_json", "path"] = "url"
     output_format: Literal["png", "webp", "jpeg"] = Field(
         default="png",
         validation_alias=AliasChoices("output_format", "format"),
@@ -1912,6 +2587,37 @@ class ImageGenerationResponse(OpenAIBaseModel):
     size: Optional[str] = None
 
 
+class MediaReferenceItem(OpenAIBaseModel):
+    """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
+
+    ``format`` declares how to read ``content``; it is required, so no wire form
+    is ever guessed. The request field it sits in (``image_reference`` /
+    ``video_reference`` / ``audio_reference``) fixes the modality. ``role`` is
+    required only when it is ambiguous — a model with more than one required role
+    for that modality; a single role, or a single required role (e.g. i2v
+    first_frame), is inferred.
+    """
+
+    content: str = Field(
+        description="The reference payload, in the form declared by ``format``."
+    )
+    format: Literal["path", "url", "base64"] = Field(description=(
+        "Wire form of ``content``: ``path`` (a server-side file under the "
+        "directory named by ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``; a ``file://`` "
+        "URI is also accepted; at most 200 MiB per file and 512 MiB across "
+        "the ``path`` references of one request), ``url`` (``http(s)``, fetched "
+        "through the SSRF-guarded loader), or ``base64`` (a ``data:`` URI is "
+        "also accepted). Raw bytes reach the server as a multipart upload, "
+        "which carries no ``format`` of its own. Distinct from the top-level "
+        "``format``, which selects the *output* encoding."))
+    role: Optional[MediaRole] = Field(
+        default=None,
+        description="Which conditioning slot this reference fills. Required only "
+        "when the target model accepts this modality in more than one slot; omit "
+        "it when the model leaves no ambiguity.",
+    )
+
+
 class VideoGenerationRequest(OpenAIBaseModel):
     """Video generation request (extended API).
 
@@ -1935,14 +2641,49 @@ class VideoGenerationRequest(OpenAIBaseModel):
     seed: Optional[int] = Field(default=None,
                                 ge=0,
                                 description="Random seed for reproducibility.")
+    image_reference: Optional[Union[UploadFile, MediaReferenceItem, List[Union[
+        UploadFile, MediaReferenceItem]]]] = Field(
+            default=None,
+            description=
+            ("Image reference(s) conditioning generation (e.g. image-to-video "
+             "first frame). Send a ``{content, format, role}`` object or a list "
+             "of them, where ``format`` is ``path`` / ``url`` / ``base64``; or "
+             "upload image files via repeated multipart fields, whose format "
+             "is implied. "
+             "PNG or JPEG only — HEIF/AVIF are not supported."),
+        )
+    video_reference: Optional[Union[UploadFile, MediaReferenceItem, List[Union[
+        UploadFile, MediaReferenceItem]]]] = Field(
+            default=None,
+            description=
+            ("Video reference(s) conditioning generation (video-to-video). Send "
+             "a ``{content, format}`` object or a list of them, where ``format`` "
+             "is ``path`` / ``url`` / ``base64``; or upload video files "
+             "via repeated multipart fields, whose format is implied. MP4 or AVI, "
+             "with H.264 the "
+             "tested codec and others best-effort."),
+        )
+    audio_reference: Optional[Union[UploadFile, MediaReferenceItem, List[Union[
+        UploadFile, MediaReferenceItem]]]] = Field(
+            default=None,
+            description=
+            ("Audio reference(s) conditioning generation. Send a "
+             "``{content, format}`` object or a list of them, where ``format`` "
+             "is ``path`` / ``url`` / ``base64``; or upload audio "
+             "files via repeated multipart fields, whose format is implied. "
+             "Accepted only by "
+             "models that declare an audio reference slot."),
+        )
     input_reference: Optional[Union[str, UploadFile]] = Field(
         default=None,
-        description=(
-            "Optional image or video reference that guides generation. PNG or "
-            "JPEG images condition image-to-video; MP4 or AVI video conditions "
-            "video-to-video, with H.264 the tested codec and others "
-            "best-effort. HEIF/AVIF are not supported. JSON requests carry "
-            "base64 bytes; multipart requests upload the file."),
+        description=
+        ("Deprecated. A single image or video reference, routed by content "
+         "signature to image-to-video or video-to-video. A JSON request carries "
+         "base64 bytes; a multipart request uploads the file. Kept for backward "
+         "compatibility; prefer the typed ``image_reference`` / "
+         "``video_reference`` fields, which take precedence — this field is "
+         "ignored whenever a typed ``image_reference`` or ``video_reference`` "
+         "is provided."),
     )
 
     # Resolution
@@ -2070,9 +2811,9 @@ class VideoJob(OpenAIBaseModel):
         description=
         "Server-side paths for n>1 (internal; excluded from the wire).")
     # exclude=True internal timings, never on the wire (status/list
-    # model_dump() stays status-only). ``request_started`` is a
-    # ``perf_counter()`` stamped at the POST handler; the background task
-    # computes ``total`` from it and stores the header timings
+    # model_dump() stays status-only). ``request_started`` carries the
+    # steady-clock ``server_arrival_time``; the background task computes
+    # ``total`` from it and stores the header timings
     # (``generation``/``denoise``/``total``) in ``timing_metrics`` so
     # ``/content`` emits the same Server-Timing header as the sync route.
     request_started: Optional[float] = Field(default=None, exclude=True)
@@ -2096,3 +2837,31 @@ class VideoJobList(OpenAIBaseModel):
 
 UCompletionRequest = Union[CompletionRequest, ChatCompletionRequest]
 UCompletionResponse = Union[CompletionResponse, ChatCompletionResponse]
+
+ProfileActivity = Literal["CPU", "GPU", "CUDA_PROFILER"]
+
+
+class StartProfileRequest(OpenAIBaseModel):
+    """Request body for the POST /start_profile endpoint."""
+    output_dir: Optional[str] = Field(
+        default=None,
+        description="Directory where chrome traces are written. Defaults "
+        "to the TLLM_TORCH_PROFILER_DIR environment variable, "
+        "then a temporary directory.")
+    num_steps: Optional[PositiveInt] = Field(
+        default=None,
+        description="Number of iterations to profile. Must be >= 1 if "
+        "provided; if omitted, profiling runs until /stop_profile is "
+        "called. ``num_steps == 0`` is rejected because the profile "
+        "window would never close — the stop iteration would equal the "
+        "start iteration, profile_step() would discard the stop marker "
+        "as stale, and the window would run forever.")
+    start_step: NonNegativeInt = Field(
+        default=0,
+        description="Skip this many iterations before profiling begins. "
+        "Must be >= 0.")
+    activities: List[ProfileActivity] = Field(
+        default_factory=lambda: ["CPU", "GPU"],
+        description="Which activities to trace. Supported values: "
+        "'CPU', 'GPU', 'CUDA_PROFILER'. Unknown values are rejected at "
+        "schema validation time.")

@@ -8,8 +8,10 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import (Any, Dict, Generic, Iterator, List, Literal, Optional,
-                    Tuple, Type, TypeVar, Union)
+from enum import Enum
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
+                    Iterator, List, Literal, Optional, Tuple, Type, TypeVar,
+                    Union)
 
 import torch
 from torch import nn
@@ -17,23 +19,35 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_any_only
 from tqdm import tqdm
 
+from tensorrt_llm._errors import (ConfigInputError, ModelLoadError,
+                                  UnsupportedError)
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import local_mpi_rank
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
 from ...models.modeling_utils import QuantConfig
-from ..attention_backend import AttentionMetadata
+from ..attention.attention import Attention
+from ..attention.backends import AttentionMetadata
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
 from ..model_config import ModelConfig, TConfig
-from ..modules.attention import Attention
 from ..modules.embedding import Embedding, LMHead
-from ..modules.fused_moe import MoE, VanillaMoE, is_moe_weight_owner
 from ..modules.linear import Linear, TensorParallelMode, WeightMode
 from ..modules.logits_processor import LogitsProcessor
 from ..modules.rms_norm import RMSNorm
+from ..moe.fused_moe import MoE, VanillaMoE, is_moe_weight_owner
 from ..speculative import SpecMetadata
-from ._arch_index import MODEL_ARCH_TO_MODULE, is_builtin_zoo_module
+from ..utils import split
+from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
+                          is_builtin_zoo_module)
+
+if TYPE_CHECKING:
+    from ..recurrent_state_spec import RecurrentStateSpec
+    # The checkpoints package imports this module, so import its loader base
+    # classes for type checking only.
+    from .checkpoints.base_config_loader import BaseConfigLoader
+    from .checkpoints.base_weight_loader import BaseWeightLoader
 
 
 @contextlib.contextmanager
@@ -46,6 +60,22 @@ def timing_metric(metric_name: str, metric_dict: dict[str,
     finally:
         metric_dict[metric_name] = (metric_dict.get(metric_name, 0.0) +
                                     time.perf_counter() - start)
+
+
+class ModelLoaderMetricNames(Enum):
+    """Names of the model loader's startup timing metrics."""
+
+    TOTAL_MODEL_LOADING_SECONDS = "total_model_loading_seconds"
+    CHECKPOINT_PREPARATION_SECONDS = "checkpoint_preparation_seconds"
+    WEIGHT_POPULATION_SECONDS = "weight_population_seconds"
+    CHECKPOINT_FINALIZATION_SECONDS = "checkpoint_finalization_seconds"
+    DRAFT_CHECKPOINT_PREPARATION_SECONDS = (
+        "draft_checkpoint_preparation_seconds")
+    DRAFT_WEIGHT_POPULATION_SECONDS = "draft_weight_population_seconds"
+    DRAFT_CHECKPOINT_FINALIZATION_SECONDS = (
+        "draft_checkpoint_finalization_seconds")
+    POST_LOAD_PROCESSING_SECONDS = "post_load_processing_seconds"
+    WEIGHT_MANIFEST_SECONDS = "weight_manifest_seconds"
 
 
 @dataclass
@@ -105,6 +135,44 @@ class MetaInitMode(TorchDispatchMode):
             raise MetaInitException(
                 f"Meta tensor used in unsupported function: {func}")
         return func(*args, **kwargs)
+
+
+def concatenate_weights_by_tp_rank(components: list[torch.Tensor],
+                                   tp_size: int) -> torch.Tensor:
+    """Concatenate projection components in rank-major row order.
+
+    Args:
+        components: Tensors shaped ``[rows_i, ...]`` with matching trailing
+            dimensions. Each physical row count must be divisible by
+            ``tp_size``. Packed weights remain packed; callers must ensure
+            logical channel boundaries align with physical row boundaries.
+        tp_size: Number of tensor-parallel ranks.
+
+    Returns:
+        A tensor ordered as ``[c0_r0 | c1_r0 | ... | c0_r1 | c1_r1 | ...]``.
+        A contiguous row split gives each rank its slice of every component.
+        With one rank, this is a plain concatenation along dimension zero.
+    """
+    if not components:
+        raise ValueError("rank blocking requires at least one projection")
+    if tp_size <= 0:
+        raise ValueError(f"tp_size must be positive, got {tp_size}")
+    trailing_shape = components[0].shape[1:]
+    for component in components:
+        if component.ndim == 0 or component.shape[1:] != trailing_shape:
+            raise ValueError(
+                "rank-blocked projections must have matching trailing dimensions"
+            )
+        if component.shape[0] % tp_size:
+            raise ValueError(
+                f"projection rows {component.shape[0]} are not divisible by tp_size={tp_size}"
+            )
+    if tp_size == 1:
+        return torch.cat(components, dim=0)
+    rows: list[torch.Tensor] = []
+    for rank in range(tp_size):
+        rows.extend(split(c, tp_size, rank) for c in components)
+    return torch.cat(rows, dim=0)
 
 
 def duplicate_kv_weight(weight: torch.Tensor, num_kv_heads: int,
@@ -249,6 +317,8 @@ class DecoderModel(nn.Module, metaclass=PPInitCaller):
     embed_tokens: Embedding
     layers: nn.ModuleList
     norm: RMSNorm
+    # Whether a prefill forward can replay one captured graph of the whole body.
+    supports_prefill_cuda_graph: bool = True
 
     def __init__(self, model_config: ModelConfig):
         super().__init__()
@@ -365,6 +435,204 @@ class DecoderModel(nn.Module, metaclass=PPInitCaller):
                 remove_weights(layer)
 
 
+def layerwise_moe_quant_config(quant_config_dict: dict[str, QuantConfig],
+                               moe_name: str) -> QuantConfig | None:
+    """The ``quant_config_dict`` entry of the MoE module named ``moe_name``.
+
+    An entry naming the module itself answers first. ``ModelConfig`` injects
+    one per MoE layer for DeepSeek-V4 and MiniMax-M3 exactly because the
+    checkpoint's fine-grained per-linear expert keys do not describe the module
+    as a whole, and it appends it to an insertion-ordered dict, so those keys
+    would otherwise shadow it.
+
+    Failing that, all linear layers inside a MoE share one quant config, so the
+    first key that contains the module name answers for the whole module.
+    """
+    own_entry = quant_config_dict.get(moe_name)
+    if own_entry is not None:
+        return own_entry
+    for key, quant_config in quant_config_dict.items():
+        if moe_name in key:
+            return quant_config
+    return None
+
+
+def fused_checkpoint_names(module: nn.Module, name: str) -> list[str]:
+    """Checkpoint names of the projections fused into ``module``.
+
+    A fused ``Linear`` whose parts are not spelled ``gate_proj``/``up_proj`` or
+    ``q_proj``/``k_proj``/``v_proj`` declares their leaf names in a
+    ``fused_checkpoint_names`` attribute, e.g. ``("index_q_proj",
+    "index_k_proj")``. Both quantization passes match those names instead of
+    the fused module's own name. Returns an empty list when none are declared.
+    """
+    leaves = getattr(module, "fused_checkpoint_names", None)
+    if not leaves:
+        return []
+    prefix = name.rsplit('.', 1)[0]
+    return [f"{prefix}.{leaf}" for leaf in leaves]
+
+
+def apply_layerwise_quant_config(
+        model_config: ModelConfig,
+        named_modules: Iterator[tuple[str, nn.Module]]) -> None:
+    quant_config_dict = model_config.quant_config_dict
+    if quant_config_dict is not None:
+        for name, module in named_modules:
+            if getattr(module, '_skip_layerwise_quant_config', False):
+                continue
+            if isinstance(module, (MoE, VanillaMoE)):
+                q = layerwise_moe_quant_config(quant_config_dict, name)
+                if q is not None:
+                    module.quant_config = q
+            elif isinstance(module, Linear):
+                weight_mode = module.weights_loading_config.weight_mode
+                prefix_name = '.'.join(name.split('.')[:-1])
+                fused_names = fused_checkpoint_names(module, name)
+                if fused_names:
+                    # The parts load into one weight, so they must agree.
+                    configs = [quant_config_dict.get(n) for n in fused_names]
+                    if any(q is not None for q in configs):
+                        if any(q is None
+                               for q in configs) or any(q != configs[0]
+                                                        for q in configs[1:]):
+                            raise ValueError(
+                                f"{', '.join(fused_names)} load into one fused "
+                                f"projection and need the same quantization, "
+                                f"got {configs}.")
+                        module.quant_config = configs[0]
+                elif weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                    for n, q in quant_config_dict.items():
+                        # gate_proj and up_proj share the same quant config
+                        if prefix_name + '.gate_proj' in n or prefix_name + '.gate_up_proj' in n:
+                            module.quant_config = q
+                            break
+                elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
+                    for n, q in quant_config_dict.items():
+                        # q_proj, k_proj and v_proj share the same quant config
+                        if prefix_name + '.q_proj' in n:
+                            module.quant_config = q
+                            break
+                else:
+                    for n, q in quant_config_dict.items():
+                        if name == n:
+                            module.quant_config = q
+                            break
+            elif isinstance(module, Attention):
+                for n, q in quant_config_dict.items():
+                    # reuse q_proj quant config as the attention quant config
+                    if name + '.q_proj' in n:
+                        module.quant_config = q
+                        break
+            elif hasattr(module, 'kv_a_proj_with_mqa'):
+                # DeepseekV3Attention
+                for n, q in quant_config_dict.items():
+                    # reuse q_proj quant config as the attention quant config
+                    if name + '.kv_a_proj_with_mqa' in n:
+                        module.quant_config = q
+                        break
+
+
+def apply_quant_config_exclude_modules(
+        model_config: ModelConfig,
+        named_modules: Iterator[tuple[str, nn.Module]]) -> None:
+    """
+    Skip quant for modules in QuantConfig.exclude_modules.
+    kv_cache_quant_algo takes precedence over exclude_modules.
+    kv_cache_quant_algo, if not None, is set for non-Attention
+    modules too, which is the same practice as when there's no
+    exclude_modules. An excluded module that sets
+    _preserve_kv_cache_quant_algo keeps its own kv_cache_quant_algo
+    instead of the global one.
+    """
+    quant_config = model_config.quant_config
+    kv_cache_quant_algo = None
+    if quant_config:
+        kv_cache_quant_algo = quant_config.kv_cache_quant_algo
+    new_config = QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
+
+    if quant_config is not None:
+        if quant_config.exclude_modules is not None:
+            for name, module in named_modules:
+                candidates = [name]
+                if isinstance(module, Linear):
+                    weight_mode = module.weights_loading_config.weight_mode
+                    if weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                        # sometimes gate and up proj are not packed in the checkpoint,
+                        # but they still share the same exclusion rule
+                        candidates += [
+                            name.replace('gate_up_proj', 'gate_proj'),
+                            name.replace('gate_up_proj', 'up_proj')
+                        ]
+                    elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
+                        # sometimes q_proj, k_proj and v_proj are not packed in the checkpoint,
+                        # but they still share the same exclusion rule
+                        candidates += [
+                            name.replace('qkv_proj', 'q_proj'),
+                            name.replace('qkv_proj', 'k_proj'),
+                            name.replace('qkv_proj', 'v_proj')
+                        ]
+                fused_names = fused_checkpoint_names(module, name)
+                fused_excluded = [
+                    quant_config.is_module_excluded_from_quantization(n)
+                    for n in fused_names
+                ]
+                if any(fused_excluded) and not all(fused_excluded):
+                    raise ValueError(
+                        f"{', '.join(fused_names)} load into one fused "
+                        f"projection, but exclude_modules excludes only some "
+                        f"of them.")
+                is_excluded = any(
+                    quant_config.is_module_excluded_from_quantization(n)
+                    for n in candidates) or any(fused_excluded)
+                if is_excluded and getattr(module, "quant_config",
+                                           None) is not None:
+                    if getattr(module, '_preserve_kv_cache_quant_algo', False):
+                        module.quant_config = QuantConfig(
+                            kv_cache_quant_algo=module.quant_config.
+                            kv_cache_quant_algo)
+                    else:
+                        module.quant_config = new_config
+                    # Reset _weights_created so create_weights() in
+                    # __post_init__ will re-create this module's weights
+                    # with the updated (non-quantized) config. Some
+                    # Wrappers such as ConfigurableMoE delegate this state
+                    # update to their child backend.
+                    if hasattr(module, '_weights_created'):
+                        module._weights_created = False
+
+
+def moe_experts_quant_config(model_config: ModelConfig,
+                             experts_prefix: str) -> QuantConfig | None:
+    """The final quantization of the MoE experts at ``experts_prefix``.
+
+    What a model passes to ``create_moe`` as ``override_quant_config``: what
+    the ``__post_init__`` passes would leave on the layer, i.e. its
+    ``quant_config_dict`` entry (by the match ``apply_layerwise_quant_config``
+    uses), then the ``exclude_modules`` match, which wins.
+
+    Args:
+        model_config: The model's configuration.
+        experts_prefix: The experts module name, e.g.
+            ``"model.layers.3.mlp.experts"``.
+
+    Returns:
+        The experts' quantization, or ``None`` when it is the model-level
+        ``quant_config``.
+    """
+    override = None
+    if model_config.quant_config_dict is not None:
+        override = layerwise_moe_quant_config(model_config.quant_config_dict,
+                                              experts_prefix)
+    global_quant_config = model_config.quant_config
+    if (global_quant_config is not None
+            and global_quant_config.is_module_excluded_from_quantization(
+                experts_prefix)):
+        override = QuantConfig(
+            kv_cache_quant_algo=global_quant_config.kv_cache_quant_algo)
+    return override
+
+
 class PostInitCaller(type):
 
     def __call__(cls, *args, **kwargs):
@@ -383,20 +651,68 @@ class PostInitCaller(type):
 TModel = TypeVar("TModel", bound=DecoderModel)
 
 
+def prompt_embeds_unsupported_reason(model: nn.Module) -> Optional[str]:
+    """Return why ``model`` cannot take ``prompt_embeds``, or None if it can.
+
+    A class opts in with ``supports_prompt_embeds``; ``prompt_embeds_config_unsupported_reason``
+    adds config-dependent refusals.
+    """
+    if not getattr(model, "supports_prompt_embeds", False):
+        return "its model class does not support prompt_embeds"
+    if type(model).__module__.startswith("tensorrt_llm._torch.modeling_v2."):
+        return "modeling_v2 implementations do not take engine-supplied embeddings yet"
+    return model.prompt_embeds_config_unsupported_reason()
+
+
 class DecoderModelForCausalLM(nn.Module,
                               Generic[TModel, TConfig],
                               metaclass=PostInitCaller):
 
+    # Keep FX optimizations for decode and prefill above the PCG capture ceiling.
+    use_fx_for_pcg_fallback: ClassVar[bool] = True
+    # True when a fresh cache slot's recurrent state is reset by the context
+    # forward and not by the decode forward. The CUDA-graph runner then keeps
+    # one-token context requests out of decode graphs.
+    resets_recurrent_state_in_context: ClassVar[bool] = False
+    # The model-specific TorchLlmArgs fields this model implements; the loader
+    # rejects a set one that is not listed.
+    model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
+    # from ids and every layer that reads ids after the input embedding treats an
+    # embedding row like an image row (``prompt_embeds_model_inputs``).
+    supports_prompt_embeds: ClassVar[bool] = False
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Return why this opted-in model cannot take ``prompt_embeds`` in its config, or None."""
+        return None
+
+    def embed_prompt_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Return the input embeddings ``forward`` computes from ``input_ids``.
+
+        ``[N]`` int token ids on the model device -> ``[N, H]`` model-dtype
+        embeddings, including any scaling the embedding layer applies.
+        """
+        return self.model.embed_tokens(input_ids)
+
+    def prompt_embeds_model_inputs(
+            self, input_ids: torch.Tensor,
+            embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Return extra ``forward`` kwargs; ``embed_rows`` ([K] int64) index ``input_ids`` ([N])."""
+        return {}
+
     @staticmethod
-    def _checkpoint_has_lm_head_scale(config: ModelConfig[TConfig]) -> bool:
+    def _checkpoint_has_lm_head_scale(
+            config: ModelConfig[TConfig],
+            checkpoint_dir: str | None = None) -> bool:
         """Whether the checkpoint stores a quantized lm_head (a weight scale).
 
         Used to decide lm_head quantization for homogeneous checkpoints, which
         carry no explicit per-layer quant entry. Reads only the safetensors
         header for ``lm_head.weight_scale`` (no weight load).
         """
-        checkpoint_dir = getattr(config.pretrained_config, "_name_or_path",
-                                 None)
+        if checkpoint_dir is None:
+            checkpoint_dir = getattr(config.pretrained_config, "_name_or_path",
+                                     None)
         if not checkpoint_dir or not os.path.isdir(checkpoint_dir):
             return False
         return ModelConfig._get_safetensors_header_for_tensor(
@@ -465,13 +781,20 @@ class DecoderModelForCausalLM(nn.Module,
         # Quant config for lm_head (applies to both the attention-DP replicated
         # and TP lm_head below); None keeps it unquantized.
         lm_head_quant_config = self._resolve_lm_head_quant_config(config)
+        # The LM head sees every row; under helix + attention DP at tp_size 1
+        # the TP group shares requests, so it stays vocab-parallel. A tied LM
+        # head shares the embedding weight, so it keeps the embedding layout.
+        tied = getattr(config.pretrained_config, "tie_word_embeddings", False)
+        lm_head_mapping = (config.mapping
+                           if tied else config.mapping.mapping_for_full_rows())
 
-        if config.mapping.enable_attention_dp and not config.mapping.enable_lm_head_tp_in_adp:
+        if lm_head_mapping.enable_attention_dp and not lm_head_mapping.enable_lm_head_tp_in_adp:
             self.lm_head = LMHead(
                 vocab_size,
                 hidden_size,
                 dtype=config.pretrained_config.torch_dtype,
                 quant_config=lm_head_quant_config,
+                output_dtype=config.lm_head_output_dtype,
             )
         else:
             if (hasattr(config, 'lora_config')
@@ -494,13 +817,14 @@ class DecoderModelForCausalLM(nn.Module,
                 vocab_size,
                 hidden_size,
                 dtype=config.pretrained_config.torch_dtype,
-                mapping=config.mapping,
+                mapping=lm_head_mapping,
                 tensor_parallel_mode=TensorParallelMode.COLUMN,
                 gather_output=config.lm_head_gather_output,
                 reduce_output=False,
                 use_custom_cublas_mm=getattr(model, 'use_custom_cublas_mm',
                                              False),
                 quant_config=lm_head_quant_config,
+                output_dtype=config.lm_head_output_dtype,
             )
 
             if self.has_custom_lm_head:
@@ -516,10 +840,13 @@ class DecoderModelForCausalLM(nn.Module,
 
         # use embedding weights in lm_head if tie word embedding is enabled
         if getattr(config.pretrained_config, 'tie_word_embeddings', False):
-            assert self.lm_head.tp_size == self.model.embed_tokens.tp_size, (
-                "lm_head and vocab embedding should use the same TP size")
             assert self.lm_head.tp_mode == self.model.embed_tokens.tp_mode, (
                 "lm_head and vocab embedding should use the same TP mode")
+            # Replicated weights have the same layout even when ADP's embedding
+            # retains the owner mapping and the LM head uses a singleton mapping.
+            if self.lm_head.tp_mode is not None:
+                assert self.lm_head.tp_size == self.model.embed_tokens.tp_size, (
+                    "lm_head and vocab embedding should use the same TP size")
             self.lm_head.weight = self.model.embed_tokens.weight
             if config.mapping.is_last_pp_rank():
                 self.model.keep_embed_tokens = True
@@ -543,98 +870,16 @@ class DecoderModelForCausalLM(nn.Module,
 
         self.model.__pp_init__()
 
+    def _quantization_named_modules(self) -> Iterator[tuple[str, nn.Module]]:
+        return self.named_modules()
+
     def apply_layerwise_quant_config(self):
-        quant_config_dict = self.model_config.quant_config_dict
-        if quant_config_dict is not None:
-            for name, module in self.named_modules():
-                if isinstance(module, (MoE, VanillaMoE)):
-                    for n, q in quant_config_dict.items():
-                        # all linear layers inside FusedMoE share the same quant config
-                        if name in n:
-                            module.quant_config = q
-                            break
-                elif isinstance(module, Linear):
-                    weight_mode = module.weights_loading_config.weight_mode
-                    prefix_name = '.'.join(name.split('.')[:-1])
-                    if weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
-                        for n, q in quant_config_dict.items():
-                            # gate_proj and up_proj share the same quant config
-                            if prefix_name + '.gate_proj' in n or prefix_name + '.gate_up_proj' in n:
-                                module.quant_config = q
-                                break
-                    elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
-                        for n, q in quant_config_dict.items():
-                            # q_proj, k_proj and v_proj share the same quant config
-                            if prefix_name + '.q_proj' in n:
-                                module.quant_config = q
-                                break
-                    else:
-                        for n, q in quant_config_dict.items():
-                            if name == n:
-                                module.quant_config = q
-                                break
-                elif isinstance(module, Attention):
-                    for n, q in quant_config_dict.items():
-                        # reuse q_proj quant config as the attention quant config
-                        if name + '.q_proj' in n:
-                            module.quant_config = q
-                            break
-                elif hasattr(module, 'kv_a_proj_with_mqa'):
-                    # DeepseekV3Attention
-                    for n, q in quant_config_dict.items():
-                        # reuse q_proj quant config as the attention quant config
-                        if name + '.kv_a_proj_with_mqa' in n:
-                            module.quant_config = q
-                            break
+        apply_layerwise_quant_config(self.model_config,
+                                     self._quantization_named_modules())
 
     def apply_quant_config_exclude_modules(self):
-        """
-        Skip quant for modules in QuantConfig.exclude_modules.
-        kv_cache_quant_algo takes precedence over exclude_modules.
-        kv_cache_quant_algo, if not None, is set for non-Attention
-        modules too, which is the same practice as when there's no
-        exclude_modules.
-        """
-        quant_config = self.model_config.quant_config
-        kv_cache_quant_algo = None
-        if quant_config:
-            kv_cache_quant_algo = quant_config.kv_cache_quant_algo
-        new_config = QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
-
-        if quant_config is not None:
-            if quant_config.exclude_modules is not None:
-                for name, module in self.named_modules():
-                    candidates = [name]
-                    if isinstance(module, Linear):
-                        weight_mode = module.weights_loading_config.weight_mode
-                        if weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
-                            # sometimes gate and up proj are not packed in the checkpoint,
-                            # but they still share the same exclusion rule
-                            candidates += [
-                                name.replace('gate_up_proj', 'gate_proj'),
-                                name.replace('gate_up_proj', 'up_proj')
-                            ]
-                        elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
-                            # sometimes q_proj, k_proj and v_proj are not packed in the checkpoint,
-                            # but they still share the same exclusion rule
-                            candidates += [
-                                name.replace('qkv_proj', 'q_proj'),
-                                name.replace('qkv_proj', 'k_proj'),
-                                name.replace('qkv_proj', 'v_proj')
-                            ]
-                    is_excluded = any(
-                        quant_config.is_module_excluded_from_quantization(n)
-                        for n in candidates)
-                    if is_excluded and getattr(module, "quant_config",
-                                               None) is not None:
-                        module.quant_config = new_config
-                        # Reset _weights_created so create_weights() in
-                        # __post_init__ will re-create this module's weights
-                        # with the updated (non-quantized) config. Some
-                        # Wrappers such as ConfigurableMoE delegate this state
-                        # update to their child backend.
-                        if hasattr(module, '_weights_created'):
-                            module._weights_created = False
+        apply_quant_config_exclude_modules(self.model_config,
+                                           self._quantization_named_modules())
 
     def __post_init__(self):
         self.apply_layerwise_quant_config()
@@ -678,14 +923,69 @@ class DecoderModelForCausalLM(nn.Module,
             pretrained_config: Any = None) -> Optional[Literal["V1", "V2"]]:
         """Return the model's preferred KV cache manager version.
 
-        The preference is adopted only when the user leaves
-        ``kv_cache_config.use_kv_cache_manager_v2`` at ``"auto"``. Return
-        ``None`` to use the built-in V1 fallback.
+        The preference is adopted only when the user explicitly sets
+        ``kv_cache_config.use_kv_cache_manager_v2`` to ``"auto"``. The default
+        is ``True`` and does not consult this preference. Return ``None`` to
+        use the built-in V1 fallback for ``"auto"``.
 
         Args:
             pretrained_config: The loaded Hugging Face config. Shared model
                 implementations can inspect it to select a preference for the
                 original checkpoint architecture.
+        """
+        return None
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        """Return whether KV cache manager V2 is the model's only supported route.
+
+        Such a model is never demoted to V1: an explicit
+        ``kv_cache_config.use_kv_cache_manager_v2=False`` and a route that
+        cannot keep V2 are rejected.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+        """
+        return False
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(
+            pretrained_config: Any) -> Optional[type]:
+        """Return the V2 cache manager class of the model's recurrent family.
+
+        An architecture that overrides :meth:`get_recurrent_state_spec`
+        overrides this too. A VLM wrapper forwards to the class of its
+        language model.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+
+        Returns:
+            ``None`` for an architecture without recurrent layers.
+        """
+        return None
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> Optional['RecurrentStateSpec']:
+        """Return the layer kinds and base recurrent state of the model.
+
+        Architectures whose layers carry recurrent state between steps
+        override this. The answer depends on the configuration alone, so it is
+        available before the model or its cache manager is built. A VLM
+        wrapper forwards to the class of its language model.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+            quant_config: Quantization config; it can select a state dtype.
+
+        Returns:
+            ``None`` for an architecture without recurrent layers. A recurrent
+            architecture whose configuration selects no recurrent layer
+            returns a declaration that has none.
         """
         return None
 
@@ -698,9 +998,10 @@ class DecoderModelForCausalLM(nn.Module,
 
         Subclasses can override this to pin a specific transceiver
         implementation ('CPP' or 'PYTHON') that is adopted verbatim when the
-        user leaves ``cache_transceiver_config.transceiver_runtime`` at its
-        default 'auto'; unsupported configurations then fail loudly at
-        transceiver creation rather than being rerouted. Return None to
+        user explicitly sets ``cache_transceiver_config.transceiver_runtime``
+        to 'auto'. The default is 'PYTHON' and does not consult this preference.
+        Unsupported configurations fail loudly at transceiver creation rather
+        than being rerouted. Return None to
         defer to the global default: the Python transceiver, falling back to
         C++ only for conditions decidable from the transceiver config itself
         (non-NIXL backend or an infinite ``kv_transfer_timeout_ms``) — other
@@ -730,6 +1031,12 @@ class DecoderModelForCausalLM(nn.Module,
     @property
     def vocab_size_padded(self) -> int:
         return self.lm_head.vocab_size_padded
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        """Whether the speculative worker samples greedy and temperature-only target rows from
+        vocabulary shards; known after weight loading."""
+        return False
 
     def setup_aliases(self) -> None:
         """Wire structural Python references between modules.
@@ -904,6 +1211,7 @@ class DecoderModelForCausalLM(nn.Module,
 
 
 MODEL_CLASS_MAPPING = {}
+DRAFT_MODEL_BUILDER_MAPPING = {}
 MODEL_CLASS_VISION_ENCODER_MAPPING = {}
 MODEL_CLASS_MAPPER_MAPPING = {}
 MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING = {}
@@ -911,17 +1219,61 @@ MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING = {}
 CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING = {}
 
 
-# Registration priority under lazy loading: on main the built-in zoo imported
-# first and external code (--custom_module_dirs, user modules) overrode it
-# later. With the zoo imported lazily, built-in modules may run their
-# decorators *after* an external registration, so every registry applies one
-# rule: built-in registrations only fill empty slots, never overwrite.
-# Anything already present outranks a built-in — it is either an external
-# registration (which must keep its main-order priority) or another built-in
-# (no architecture is double-registered among built-ins, so filling empty
-# slots is equivalent to main). External registrations always overwrite.
 def _is_builtin_model_class(cls) -> bool:
     return is_builtin_zoo_module(getattr(cls, "__module__", ""))
+
+
+# The architecture-keyed registries a provider module fills through its
+# decorators, named so a registration can be recorded and replayed without
+# carrying the dict around.
+_MODEL_CLASS_REGISTRY = "model class"
+_VISION_ENCODER_REGISTRY = "vision encoder"
+_ARCH_REGISTRIES = {
+    _MODEL_CLASS_REGISTRY: MODEL_CLASS_MAPPING,
+    _VISION_ENCODER_REGISTRY: MODEL_CLASS_VISION_ENCODER_MAPPING,
+}
+
+# Every architecture registration a module's decorators made, in the order they
+# ran. A module's decorators run once per process, so this is the only way to
+# put a provider back after its slots were released: importing it again is a
+# no-op against ``sys.modules``.
+_MODULE_REGISTRATIONS: Dict[str, List[Tuple[str, str, Any]]] = {}
+
+
+def _describe_provider(value: Any) -> str:
+    cls = value[0] if isinstance(value, tuple) else value
+    module = getattr(cls, "__module__", "?")
+    return f"{module}.{getattr(cls, '__qualname__', cls)}"
+
+
+def _apply_arch_registration(registry_name: str, arch: str, value: Any,
+                             module_name: str) -> None:
+    """Fill one architecture slot, honouring built-in priority.
+
+    Built-in registrations only fill empty slots. With the zoo imported lazily a
+    built-in module can run its decorators after an external registration, and
+    anything already present outranks it: that is either an external
+    registration, which owns the architecture, or another built-in, and no
+    architecture is registered twice among built-ins. External registrations
+    always overwrite.
+    """
+    registry = _ARCH_REGISTRIES[registry_name]
+    existing = registry.get(arch)
+    if (existing is not None and existing != value
+            and is_builtin_zoo_module(module_name)):
+        logger.info(
+            f"Keeping {registry_name} registration {_describe_provider(existing)} "
+            f"for architecture {arch}; built-in "
+            f"{_describe_provider(value)} not registered.")
+        return
+    registry[arch] = value
+
+
+def _record_arch_registration(registry_name: str, arch: str, value: Any,
+                              module_name: str) -> None:
+    _MODULE_REGISTRATIONS.setdefault(module_name, []).append(
+        (registry_name, arch, value))
+    _apply_arch_registration(registry_name, arch, value, module_name)
 
 
 # Architecture names each decorated class declared via ``register_auto_model``,
@@ -941,19 +1293,97 @@ def register_auto_model(name: str):
             setattr(cls, _REGISTERED_ARCHS_ATTR, archs)
         archs.add(name)
 
-        existing = MODEL_CLASS_MAPPING.get(name)
-        if (existing is not None and existing is not cls
-                and _is_builtin_model_class(cls)):
-            logger.info(
-                f"Keeping existing registration "
-                f"{existing.__module__}.{existing.__name__} for architecture "
-                f"{name}; built-in {cls.__module__}.{cls.__name__} not "
-                f"registered.")
-            return cls
-        MODEL_CLASS_MAPPING[name] = cls
+        _record_arch_registration(_MODEL_CLASS_REGISTRY, name, cls,
+                                  getattr(cls, "__module__", ""))
         return cls
 
     return decorator
+
+
+# Architectures contributed from outside the built-in zoo (--custom_module_dirs,
+# user modules). The static index cannot know them, so a driver propagates them to
+# its workers as module names; see export_external_model_modules.
+_EXTERNAL_ARCH_TO_MODULE: Dict[str, str] = {}
+
+
+def export_external_model_modules() -> Dict[str, str]:
+    """Architectures a fresh process could not discover on its own.
+
+    Maps architecture -> providing module for externally registered classes only; a
+    built-in is already reachable through the static index. Naming the module rather
+    than handing over the class keeps the receiver's zoo lazy: it imports one module
+    when that architecture is looked up, instead of every module the sender happened
+    to have imported.
+    """
+    external = {
+        arch: cls.__module__
+        for arch, cls in MODEL_CLASS_MAPPING.items()
+        if not _is_builtin_model_class(cls)
+    }
+    # Declarations this process has not resolved yet name a provider no lookup
+    # here has put in the mapping; they still have to reach the receiver.
+    for arch, module_name in _EXTERNAL_ARCH_TO_MODULE.items():
+        external.setdefault(arch, module_name)
+    return external
+
+
+def _replay_provider(module_name: str, declared: Dict[str, str]) -> None:
+    for registry_name, arch, value in _MODULE_REGISTRATIONS.get(
+            module_name, ()):
+        if declared.get(arch, module_name) != module_name:
+            # The declaration hands this architecture to another provider, so
+            # every slot this module filled for it belongs to that one -- and
+            # stays empty until a lookup imports it.
+            continue
+        _apply_arch_registration(registry_name, arch, value, module_name)
+
+
+def _rebuild_arch_registries(declared: Dict[str, str]) -> None:
+    """Restore the architecture registries to what ``declared`` alone produces."""
+    for registry in _ARCH_REGISTRIES.values():
+        registry.clear()
+    for module_name in _MODULE_REGISTRATIONS:
+        if is_builtin_zoo_module(module_name):
+            _replay_provider(module_name, declared)
+    # Declared providers replay last so they overwrite the built-ins, the order
+    # a process sees when it loads the zoo and then the custom modules. A
+    # provider that has not been imported here contributes nothing and is left
+    # to _ensure_model_registered.
+    for module_name in dict.fromkeys(declared.values()):
+        _replay_provider(module_name, declared)
+
+
+def register_external_model_modules(arch_to_module: Dict[str, str]) -> None:
+    """Declare where externally registered architectures live, importing nothing.
+
+    ``arch_to_module`` is the whole set of external providers in effect, so the
+    architecture registries end up holding what a process built from this
+    declaration alone would hold: providers resolved under an earlier declaration
+    release their slots, and one that is named again is restored from what its
+    decorators registered the first time. Every slot is rebuilt, so a provider
+    that only ever filled a sibling registry is released as well.
+    """
+    declared = dict(arch_to_module)
+    if declared == _EXTERNAL_ARCH_TO_MODULE:
+        return
+    _EXTERNAL_ARCH_TO_MODULE.clear()
+    _EXTERNAL_ARCH_TO_MODULE.update(declared)
+    _rebuild_arch_registries(declared)
+
+
+def _model_arch_provider(model_arch: str) -> Optional[str]:
+    """The module to import for ``model_arch``, or ``None`` if no source lists it.
+
+    External declarations take precedence over the static index of built-in
+    architectures. Imports nothing; ``_ensure_model_registered`` and
+    ``is_model_arch_known`` both resolve providers through this function.
+    """
+    full_name = _EXTERNAL_ARCH_TO_MODULE.get(model_arch)
+    if full_name is None:
+        module_name = MODEL_ARCH_TO_MODULE.get(model_arch)
+        if module_name is not None:
+            full_name = f"tensorrt_llm._torch.models.{module_name}"
+    return full_name
 
 
 def _ensure_model_registered(model_arch: str) -> None:
@@ -976,10 +1406,9 @@ def _ensure_model_registered(model_arch: str) -> None:
     registration decorator; the import itself is idempotent via
     ``sys.modules``.
     """
-    module_name = MODEL_ARCH_TO_MODULE.get(model_arch)
-    if module_name is None:
+    full_name = _model_arch_provider(model_arch)
+    if full_name is None:
         return
-    full_name = f"tensorrt_llm._torch.models.{module_name}"
     try:
         importlib.import_module(full_name)
     except ModuleNotFoundError as e:
@@ -988,7 +1417,7 @@ def _ensure_model_registered(model_arch: str) -> None:
         # and must not be masked as "unknown architecture".
         if e.name != full_name:
             raise
-        logger.warning(f"Lazy import of {module_name} for architecture "
+        logger.warning(f"Lazy import of {full_name} for architecture "
                        f"{model_arch} failed: {e!r}")
 
 
@@ -1004,6 +1433,186 @@ def get_registered_model_class(model_arch: str) -> Optional[Type[nn.Module]]:
     if model_arch not in MODEL_CLASS_MAPPING:
         _ensure_model_registered(model_arch)
     return MODEL_CLASS_MAPPING.get(model_arch)
+
+
+def resolve_model_class(pretrained_config: Any) -> Optional[type]:
+    """Return the model class registered for a config's architecture name.
+
+    The name is ``pretrained_config.architectures[0]``. ``None`` means the
+    config names no architecture, or the name is not registered.
+    """
+    architectures = getattr(pretrained_config, 'architectures', None)
+    if not architectures:
+        return None
+    return get_registered_model_class(architectures[0])
+
+
+def resolve_recurrent_state_spec(
+    pretrained_config: Any,
+    *,
+    quant_config: Optional[QuantConfig] = None,
+) -> Optional['RecurrentStateSpec']:
+    """Return the recurrent-state declaration of the model class of a config.
+
+    The class is the one :func:`resolve_model_class` finds. ``None`` means
+    that class declares no recurrent state, or that no class can be found.
+    """
+    model_cls = resolve_model_class(pretrained_config)
+    get_spec = getattr(model_cls, 'get_recurrent_state_spec', None)
+    if get_spec is None:
+        return None
+    return get_spec(pretrained_config, quant_config=quant_config)
+
+
+def declares_recurrent_state(pretrained_config: Any) -> bool:
+    """Whether the model class of a config declares recurrent state.
+
+    True for every declaration :func:`resolve_recurrent_state_spec` returns,
+    including one without a recurrent layer. False when that class declares
+    no recurrent state, or when no class can be found.
+    """
+    return resolve_recurrent_state_spec(pretrained_config) is not None
+
+
+def resolve_recurrent_kv_cache_manager_cls(
+        pretrained_config: Any) -> Optional[type]:
+    """Return the V2 cache manager class of the recurrent family of a config.
+
+    The model class that :func:`resolve_model_class` finds declares it.
+    ``None`` means that class has no recurrent family, or that no class can
+    be found.
+    """
+    model_cls = resolve_model_class(pretrained_config)
+    get_cls = getattr(model_cls, 'get_recurrent_kv_cache_manager_cls', None)
+    if get_cls is None:
+        return None
+    return get_cls(pretrained_config)
+
+
+def is_model_arch_known(model_arch: str) -> bool:
+    """Whether ``get_registered_model_class`` has a source for ``model_arch``.
+
+    Checks the registry and then ``_model_arch_provider``, the same steps as
+    the lookup, but imports nothing, so it is cheap enough for checks that run
+    before the model is built. A provider whose module later fails to import
+    still counts as known; that error surfaces where the model is built.
+    """
+    return (model_arch in MODEL_CLASS_MAPPING
+            or _model_arch_provider(model_arch) is not None)
+
+
+def _is_builtin_draft_model_builder(builder) -> bool:
+    return is_builtin_zoo_module(getattr(builder, "__module__", ""))
+
+
+# Speculative-decoding modes each decorated builder declared via
+# ``register_draft_model``, kept per function (``__dict__``, never inherited).
+# Recorded even when the builder loses its ``DRAFT_MODEL_BUILDER_MAPPING`` slot
+# to an external registration, so a builder can be mapped back to its modes
+# without scanning the mapping by identity (which would silently skip exactly
+# those overridden built-ins).
+_REGISTERED_SPEC_MODES_ATTR = "_registered_spec_modes"
+
+
+def register_draft_model(mode):
+    """Register the draft-model builder for a speculative-decoding mode.
+
+    The builder is a plain function
+    ``(model_config, draft_config, lm_head, model) -> nn.Module`` that owns
+    everything its mode needs to construct its draft model, so the generic
+    dispatcher never has to import a concrete draft implementation. Stack the
+    decorator to serve several modes with one builder (vanilla MTP and
+    MTP_EAGLE_ONE_MODEL share theirs, mirroring
+    ``SpeculativeDecodingMode.is_mtp_one_model()``).
+
+    Same registration priority as ``register_auto_model``: built-in builders
+    only fill empty slots and never overwrite, because under lazy loading a
+    built-in module may run its decorators *after* an external registration
+    (e.g. a drafter supplied through ``--custom_module_dirs``) and must not
+    clobber it. External registrations always overwrite.
+
+    The builder belongs in the ``modeling_*.py`` that defines the draft model,
+    never in the factory file, and needs an ``SPEC_MODE_TO_MODULE`` row in
+    ``_arch_index.py`` so it can be found without importing the zoo -- see the
+    "Adding a speculative decoding mode" notes there. Example (DSpark, whose
+    stage count is only knowable from the checkpoint)::
+
+        @register_draft_model(SpeculativeDecodingMode.DSPARK)
+        def _build_dspark_draft(model_config, draft_config, lm_head, model):
+            num_stages = count_dspark_stages(
+                model_config.spec_config.speculative_model)
+            validate_dspark_eplb_layer_base(model_config, draft_config)
+            return DSv4DSparkForCausalLM(
+                draft_config,
+                getattr(model, "aux_stream_dict", None),
+                num_stages=num_stages,
+                block_size=model_config.spec_config.block_size,
+            )
+
+    Args:
+        mode: the ``SpeculativeDecodingMode`` member this builder serves.
+
+    Returns:
+        The decorator binding a builder function to ``mode``.
+    """
+
+    def decorator(builder):
+        modes = builder.__dict__.get(_REGISTERED_SPEC_MODES_ATTR)
+        if modes is None:
+            modes = set()
+            setattr(builder, _REGISTERED_SPEC_MODES_ATTR, modes)
+        modes.add(mode)
+
+        existing = DRAFT_MODEL_BUILDER_MAPPING.get(mode)
+        if (existing is not None and existing is not builder
+                and _is_builtin_draft_model_builder(builder)):
+            logger.info(
+                f"Keeping existing draft-model builder "
+                f"{existing.__module__}.{existing.__qualname__} for "
+                f"speculative decoding mode {mode.name}; built-in "
+                f"{builder.__module__}.{builder.__qualname__} not registered.")
+            return builder
+        DRAFT_MODEL_BUILDER_MAPPING[mode] = builder
+        return builder
+
+    return decorator
+
+
+def _ensure_draft_model_registered(mode) -> None:
+    """Import the module providing ``mode``'s builder, if not yet loaded.
+
+    Mirrors ``_ensure_model_registered``: builders register as an import side
+    effect, and the model zoo is imported lazily, so this turns a mode into
+    "the decorator has run". Modes missing from the static index are left to
+    the caller's normal unsupported-mode handling.
+    """
+    module_name = SPEC_MODE_TO_MODULE.get(mode.name)
+    if module_name is None:
+        return
+    full_name = f"tensorrt_llm._torch.models.{module_name}"
+    try:
+        importlib.import_module(full_name)
+    except ModuleNotFoundError as e:
+        # Only swallow "the providing module itself is missing" (stale index
+        # entry); a missing dependency *inside* the module is a real error and
+        # must not be masked as "unsupported speculative decoding mode".
+        if e.name != full_name:
+            raise
+        logger.warning(f"Lazy import of {module_name} for speculative "
+                       f"decoding mode {mode.name} failed: {e!r}")
+
+
+def get_registered_draft_model_builder(mode) -> Optional[Callable]:
+    """Resolve ``mode`` to its registered draft-model builder, or ``None``.
+
+    The single entry point for builder lookups: the model zoo is imported
+    lazily, so this resolves the providing module on demand before reading the
+    registry. Do not read ``DRAFT_MODEL_BUILDER_MAPPING`` directly — a raw
+    ``.get()`` silently misses every not-yet-imported provider.
+    """
+    if mode not in DRAFT_MODEL_BUILDER_MAPPING:
+        _ensure_draft_model_registered(mode)
+    return DRAFT_MODEL_BUILDER_MAPPING.get(mode)
 
 
 def get_registered_vision_encoder(
@@ -1055,22 +1664,18 @@ def register_vision_encoder(
                 f"via register_auto_model; decorator order must ensure registration occurs first."
             )
         for arch_name in archs:
-            if (arch_name in MODEL_CLASS_VISION_ENCODER_MAPPING
-                    and _is_builtin_model_class(model_cls)):
-                # Built-in registrations only fill empty slots (see the
-                # priority rule above register_auto_model).
-                logger.info(f"Keeping existing vision encoder registration for "
-                            f"architecture {arch_name}.")
-                continue
-            MODEL_CLASS_VISION_ENCODER_MAPPING[arch_name] = (vision_encoder_cls,
-                                                             vlm_base_model)
+            # Attributed to the decorated model class's module: that is the
+            # provider this entry stands or falls with.
+            _record_arch_registration(_VISION_ENCODER_REGISTRY, arch_name,
+                                      (vision_encoder_cls, vlm_base_model),
+                                      getattr(model_cls, "__module__", ""))
 
         return model_cls
 
     return wrapper
 
 
-def register_mapper(format: str, name: Optional[str] = None):
+def register_mapper(format: CheckpointFormat | str, name: Optional[str] = None):
 
     def decorator(cls):
         if name is not None:
@@ -1084,7 +1689,7 @@ def register_mapper(format: str, name: Optional[str] = None):
     return decorator
 
 
-def register_checkpoint_weight_loader(name: str):
+def register_checkpoint_weight_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING[name] = cls
@@ -1093,7 +1698,7 @@ def register_checkpoint_weight_loader(name: str):
     return decorator
 
 
-def register_checkpoint_loader(name: str):
+def register_checkpoint_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING[name] = cls
@@ -1102,7 +1707,7 @@ def register_checkpoint_loader(name: str):
     return decorator
 
 
-def register_config_loader(name: str):
+def register_config_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING[name] = cls
@@ -1111,13 +1716,14 @@ def register_config_loader(name: str):
     return decorator
 
 
-def get_checkpoint_weight_loader(name: str) -> Type["BaseWeightLoader"]:
+def get_checkpoint_weight_loader(
+        name: CheckpointFormat | str) -> Type["BaseWeightLoader"]:
     if name not in MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING:
         raise ValueError(f"Default checkpoint weight loader {name} not found.")
     return MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING[name]
 
 
-def get_config_loader(name: str) -> Type["BaseConfigLoader"]:
+def get_config_loader(name: CheckpointFormat | str) -> Type["BaseConfigLoader"]:
     if name not in MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING:
         raise ValueError(f"Default config loader {name} not found.")
     return MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING[name]
@@ -1137,16 +1743,17 @@ def get_model_architecture(
             model_config.architectures) > 0:
         cls = get_registered_model_class(model_config.architectures[0])
     else:
-        raise RuntimeError("Model architecture is not provided.")
+        raise ModelLoadError("Model architecture is not provided.")
 
     if cls is None:
         arch = model_config.architectures[0]
         if arch in _GEMMA4_ARCHITECTURES:
-            raise RuntimeError(
+            raise ConfigInputError(
                 f"Gemma4 model support requires transformers>=5.5.0, "
                 f"please upgrade: pip install 'transformers>=5.5.0' "
-                f"(architecture: {arch}).")
-        raise RuntimeError(f"Unknown model architecture: {arch}")
+                f"(architecture: {arch}).",
+                reason="import")
+        raise UnsupportedError(f"Unknown model architecture: {arch}")
     return cls, model_config.architectures[0]
 
 
@@ -1211,6 +1818,26 @@ def filter_weights(prefix, weights: Dict):
             new_k = k[len(prefix) + 1:]
             result[new_k] = v
     return result
+
+
+_TORCH_COMPILE_WRAPPER_ATTR = "_orig_mod"
+
+
+def strip_torch_compile_wrapper(name: str) -> str:
+    """Drop the ``torch.compile`` wrapper segments from a module path.
+
+    ``torch.compile(module)`` returns an ``OptimizedModule`` whose only child
+    is the original module under the attribute ``_orig_mod``, so every path
+    below the compiled scope gains a ``_orig_mod`` component in
+    ``named_modules()`` / ``named_parameters()`` -- e.g.
+    ``model._orig_mod.layers.0.mlp`` for a checkpoint key prefix of
+    ``model.layers.0.mlp``. The wrapper owns no parameters of its own, so
+    removing the component gives back the path the checkpoint uses.
+    """
+    if _TORCH_COMPILE_WRAPPER_ATTR not in name:
+        return name
+    return '.'.join(part for part in name.split('.')
+                    if part != _TORCH_COMPILE_WRAPPER_ATTR)
 
 
 def _get_load_weights_num_workers() -> Optional[int]:
@@ -1291,6 +1918,17 @@ def run_concurrently(func,
                 raise
 
 
+#: Modules stored unfused in a checkpoint and fused in the module tree, mapped
+#: to the components they are built from. This is the table the mapper-less
+#: load path below uses; HfWeightMapper.map_weights installs the same pairs for
+#: the mapper path. Anything reasoning about what a checkpoint must provide has
+#: to read one of the two rather than keep a third copy.
+FUSED_MODULE_COMPONENTS = {
+    'qkv_proj': ['q_proj', 'k_proj', 'v_proj'],
+    'gate_up_proj': ['gate_proj', 'up_proj'],
+}
+
+
 def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
                        weights: Dict,
                        skip_modules: List[str] = [],
@@ -1317,15 +1955,16 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
         model.config, 'num_key_value_heads'
     ) and model.config.num_key_value_heads is not None else model.config.num_attention_heads
 
-    params_map = {
-        'qkv_proj': ['q_proj', 'k_proj', 'v_proj'],
-        'gate_up_proj': ['gate_proj', 'up_proj']
-    }
+    params_map = dict(FUSED_MODULE_COMPONENTS)
     device_id = local_mpi_rank()
 
     def load_single_module(name, module):
         torch.cuda.set_device(device_id)
         if len(module._parameters) > 0:
+            # A torch.compile wrapper in the tree (refit into a compiled
+            # engine) inserts `_orig_mod` into the path; checkpoint keys
+            # never carry it.
+            name = strip_torch_compile_wrapper(name)
             # skip load weights if module is in skip_modules
             if any(skip_module in name for skip_module in skip_modules):
                 return
@@ -1476,8 +2115,12 @@ def _load_weights_impl_v2(model: Union[nn.Module, DecoderModelForCausalLM],
 
     def load_single_module(name, module):
         torch.cuda.set_device(device_id)
-        if len(module._parameters) == 0 or weight_mapper.should_skip_module(
-                name):
+        if len(module._parameters) == 0:
+            return
+        # A torch.compile wrapper in the tree (refit into a compiled engine)
+        # inserts `_orig_mod` into the path; checkpoint keys never carry it.
+        name = strip_torch_compile_wrapper(name)
+        if weight_mapper.should_skip_module(name):
             return
 
         names = name.split('.')

@@ -29,16 +29,20 @@ Two implementations for the coordinator/worker deployment:
   coordinator's ``/select`` / ``/finish`` handlers.
 * :class:`CoordinatorClient` -- runs in each forked worker. Stateful routers
   (conversation, centralized) are wrapped in a :class:`CoordinatorDelegatingRouter`
-  that posts the routing key to ``/select`` (finish -> ``/finish``); stateless
-  routers (round_robin, load_balancing) place locally in the worker. Readiness /
+  that posts the routing key to ``/select`` (finish -> ``/finish``). The
+  round-robin router places locally; load-balancing, conversation, and
+  KV-cache-aware routers delegate to preserve global routing state. Readiness /
   cluster_info proxy the coordinator over HTTP.
 """
 
 import asyncio
+import heapq
+import math
 import os
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Tuple
+from collections import OrderedDict
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import aiohttp
 import msgpack
@@ -56,13 +60,26 @@ from tensorrt_llm.serve.cluster_storage import (
     ClusterStorage,
     WatchEventType,
     create_cluster_storage,
+    validate_http_cluster_storage_scope,
 )
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterManager, WorkerInfo
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.openai_client import OpenAIClient
+from tensorrt_llm.serve.output_length_predictor import (
+    MAX_PENDING_ROWS,
+    OUTPUT_LENGTH_KEY,
+    PRIOR_TOKENS,
+    OnlineLengthPredictor,
+    is_token_count,
+    priority_of,
+    throttled,
+)
+from tensorrt_llm.serve.render.fingerprint import fingerprint_summary
 from tensorrt_llm.serve.router import (
+    ROUTING_CONTENT_REQUIRED,
     CoordinatorDelegatingRouter,
     KvCacheAwareRouter,
+    ReservationNotFoundError,
     Router,
     build_disagg_routers,
 )
@@ -77,16 +94,59 @@ __all__ = [
 
 COORDINATOR_RESERVATION_TIMEOUT_ENV = "TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT"
 COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S = 180.0
+# A pooled generation seat is released by its /finish, which the fleet worker retries until
+# delivered; this expiry only reclaims the seat of a request whose frontend died without one,
+# so it must outlast the longest generation. The env timeout above, which expires non-pooled
+# reservations (``_reservation_timeout_for``), can lengthen it but not shorten it: a shorter
+# expiry would hand on a seat still streaming.
+POOLED_RESERVATION_TIMEOUT_S = 6 * 3600.0
+COORDINATOR_RESERVATION_LOCK_STRIPES = 256
 COORDINATOR_STATE_SYNC_INTERVAL_S = 3.0
+COORDINATOR_READINESS_TIMEOUT_S = 5.0
+
+GEN_ONLY_BENCHMARK_ENV = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
+# Number of metadata refresh intervals `servers` may go un-refreshed before
+# readiness treats it as stale. Tolerates an occasional missed poll without
+# letting a stopped monitor look healthy.
+_MONITOR_STALENESS_POLL_MULTIPLIER = 3
+
+
+def gen_only_benchmark_enabled() -> bool:
+    """Generation-only benchmark mode, which configures no context servers."""
+    return os.getenv(GEN_ONLY_BENCHMARK_ENV) == "1"
 
 
 def coordinator_reservation_timeout() -> float:
-    return float(
+    timeout = float(
         os.environ.get(
             COORDINATOR_RESERVATION_TIMEOUT_ENV,
             COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S,
         )
     )
+    if not math.isfinite(timeout):
+        raise ValueError(f"{COORDINATOR_RESERVATION_TIMEOUT_ENV} must be finite")
+    return timeout
+
+
+def reservation_timeout(
+    configured_s: Optional[float] = None, request_timeout_s: Optional[float] = None
+) -> float:
+    """A reservation's expiry: ``configured_s`` (else the env timeout), at least the request timeout."""
+    configured = coordinator_reservation_timeout() if configured_s is None else configured_s
+    if not math.isfinite(configured) or (
+        request_timeout_s is not None and not math.isfinite(request_timeout_s)
+    ):
+        raise ValueError("Coordinator reservation timeout must be finite")
+    return max(configured, request_timeout_s or 0)
+
+
+def pooled_reservation_timeout(reservation_timeout_s: float) -> float:
+    """A pooled seat's expiry, given :func:`reservation_timeout`.
+
+    The fleet worker's ``/finish`` retry window uses the same value, so it retries as long as the
+    coordinator holds the seat.
+    """
+    return max(reservation_timeout_s, POOLED_RESERVATION_TIMEOUT_S)
 
 
 class DisaggCoordinator(ABC):
@@ -118,6 +178,25 @@ class DisaggCoordinator(ABC):
     @abstractmethod
     async def get_disagg_request_id(self) -> int: ...
 
+    async def predict_output_length(
+        self, conv_id: Optional[str], prompt_tokens: float
+    ) -> Tuple[float, int]:
+        """Predict a generation request's output tokens (``output_length_prediction``).
+
+        Returns the prediction and a key that ``record_output_length`` passes back.
+        """
+        raise NotImplementedError("output_length_prediction is not configured")
+
+    async def record_output_lengths(
+        self, records: Sequence[Tuple[Optional[str], float, Optional[float], Optional[int]]]
+    ) -> int:
+        """Learn finished replies, each ``(conv_id, prompt_tokens, output_tokens, key)``.
+
+        ``output_tokens`` None reports a request that failed: its prediction row is dropped.
+        Returns how many were learned.
+        """
+        raise NotImplementedError("output_length_prediction is not configured")
+
 
 class DisaggCoordinatorService(DisaggCoordinator):
     """In-process coordinator owning the ctx/gen routers and all cluster state.
@@ -134,14 +213,19 @@ class DisaggCoordinatorService(DisaggCoordinator):
         server_start_timeout_secs: int = 180,
         health_check_interval_secs: int = 3,
         reservation_timeout_secs: Optional[float] = None,
+        request_timeout_secs: Optional[float] = None,
     ):
         self._config = config
         self._client_factory = client_factory
         self._metadata_config = metadata_config
-        # The coordinator owns routing state, so it builds the owner routers here
-        # (is_delegating_client=False): one shared namespace-aware core + a single
-        # ZMQ ingest server. Sole place owner routers are created (fleet workers
-        # hold only a CoordinatorClient's delegating surfaces).
+        if config.disagg_cluster_config:
+            validate_http_cluster_storage_scope(
+                config.disagg_cluster_config.cluster_uri, config.hostname
+            )
+        # The coordinator owns routing state, so it builds the owner routers here:
+        # one shared namespace-aware core + a single ZMQ ingest server. Sole place
+        # owner routers are created (fleet workers hold only a CoordinatorClient's
+        # delegating surfaces).
         self._metadata_server = create_metadata_server(metadata_config)
         ctx_servers, gen_servers = get_ctx_gen_server_addrs(config.server_configs)
         self._ctx_router, self._gen_router = build_disagg_routers(
@@ -153,30 +237,60 @@ class DisaggCoordinatorService(DisaggCoordinator):
             self._metadata_server,
             server_preparation_func,
             disagg_node_id=config.node_id,
-            is_delegating_client=False,
         )
         # The coordinator owns the disagg cluster storage (auto-scaling backend):
         # it drives the DisaggClusterManager below and, when the storage is an
         # in-process HTTP server, its routes are mounted on the coordinator app.
         self._cluster_storage: Optional[ClusterStorage] = (
             create_cluster_storage(
-                config.disagg_cluster_config.cluster_uri, config.disagg_cluster_config.cluster_name
+                config.disagg_cluster_config.cluster_uri,
+                config.disagg_cluster_config.cluster_name,
+                **config.disagg_cluster_config.cluster_storage_options(),
             )
             if config.disagg_cluster_config
             else None
         )
         self._server_start_timeout_secs = server_start_timeout_secs
         self._health_check_interval_secs = health_check_interval_secs
-        self._reservation_timeout_secs = (
-            coordinator_reservation_timeout()
-            if reservation_timeout_secs is None
-            else reservation_timeout_secs
+        # How long `servers` may go un-refreshed before readiness stops
+        # trusting it. A few poll intervals, so an occasional slow or failed
+        # poll does not flap /health, but a monitor that has stopped is caught.
+        self._monitor_staleness_secs = (
+            _MONITOR_STALENESS_POLL_MULTIPLIER * metadata_config.refresh_interval
+            if metadata_config
+            else None
         )
-        self._reservation_tasks: dict[tuple[str, int], asyncio.Task] = {}
+        self._reservation_timeout_secs = reservation_timeout(
+            reservation_timeout_secs, request_timeout_secs
+        )
+        # Active reservations keyed by (role, req_id) -> (deadline, seq, router).
+        # Expired lazily by one shared min-heap reaper task.
+        self._reservation_deadlines: dict[tuple[str, int], tuple[float, int, Router]] = {}
+        self._reservation_tasks = self._reservation_deadlines
+        self._reservation_heap: list[tuple[float, int, tuple[str, int]]] = []
+        self._reservation_seq: int = 0
+        self._reaper_wakeup: Optional[asyncio.Event] = None
+        self._reaper_task: Optional[asyncio.Task] = None
+        self._reaper_next_deadline: float = float("inf")
+        self._reaper_release_tasks: set[asyncio.Task] = set()
+        self._dispatched_expiry_seqs: set[int] = set()
+        self._reservation_locks = [
+            asyncio.Lock() for _ in range(COORDINATOR_RESERVATION_LOCK_STRIPES)
+        ]
 
         self._ctx_client: Optional[OpenAIClient] = None
         self._gen_client: Optional[OpenAIClient] = None
         self._disagg_cluster_manager: Optional[DisaggClusterManager] = None
+        # One predictor for every frontend, so that it learns from all replies.
+        self._output_length_predictor: Optional[OnlineLengthPredictor] = None
+        self._output_length_errors = 0
+        # The prediction key of each generation request predicted in /select, until its /finish:
+        # a repeated select reuses it, and a failed one drops its row.
+        self._prediction_keys: OrderedDict[int, int] = OrderedDict()
+        if config.output_length_prediction is not None:
+            self._output_length_predictor = OnlineLengthPredictor(
+                config.output_length_prediction.predictor
+            )
 
     @property
     def ctx_router(self) -> Router:
@@ -211,27 +325,150 @@ class DisaggCoordinatorService(DisaggCoordinator):
         return cache[name]
 
     async def select(
-        self, role: str, routing_key, req_id, exclude_server: Optional[str]
-    ) -> Tuple[str, dict, Optional[str]]:
+        self, role: str, routing_key: Any, req_id: int, exclude_server: Optional[str]
+    ) -> Tuple[Optional[str], dict, Optional[int]]:
         _t0 = time.monotonic()
-        router = self._router_for_role(role)
+        normalized_role = self._normalize_role(role)
+        router = self._router_for_role(normalized_role)
+        reservation_key = (normalized_role, req_id)
+        prediction = self._predict_in_select(normalized_role, routing_key, req_id)
+        try:
+            if router.pooled:
+                server, info, request_id = await self._select_pooled(
+                    router, role, routing_key, req_id, exclude_server, _t0
+                )
+                return server, self._with_prediction(info, prediction), request_id
+            server, info, request_id = await self._select_reserved(
+                router, routing_key, req_id, exclude_server, reservation_key
+            )
+        except BaseException:
+            if prediction is not None:
+                # No placement (no seat, a disconnected client): the request will not report.
+                self._drop_prediction(req_id)
+            raise
+        self._api_lat(f"select[{role}]").record(time.monotonic() - _t0)
+        return server, self._with_prediction(self._compact_route_info(info), prediction), request_id
+
+    async def _select_reserved(
+        self,
+        router: Router,
+        routing_key: Any,
+        req_id: int,
+        exclude_server: Optional[str],
+        reservation_key: Tuple[str, int],
+    ) -> Tuple[Optional[str], dict, Optional[int]]:
+        """Select through a non-pooled router under the reservation lock, and reserve the server."""
+        async with self._reservation_lock(reservation_key):
+            if self._disarm_reservation(reservation_key, wake_if_empty=False):
+                await router.finish_request_by_id(req_id, False)
+            server, info, request_id = await router.get_next_server_by_key(
+                routing_key, req_id=req_id, exclude_server=exclude_server
+            )
+            # A router that placed nothing asks for more routing input; the
+            # worker repeats the select with it, so nothing is reserved.
+            if server is not None:
+                self._arm_reservation(reservation_key, router)
+            else:
+                self._wake_reaper_if_idle()
+        return server, info, request_id
+
+    def _drop_prediction(self, req_id: int) -> None:
+        key = self._prediction_keys.pop(req_id, None)
+        if key is not None and self._output_length_predictor is not None:
+            self._output_length_predictor.record(None, 0.0, None, key, time.monotonic())
+
+    def _predict_in_select(self, role: str, routing_key: Any, req_id: int) -> Optional[dict]:
+        """Predict a generation request's output length from its routing key's ``OUTPUT_LENGTH_KEY``.
+
+        The prediction's priority replaces the key's ``priority``, so a pooled router orders by it. A predictor
+        error gives the key the prior's priority and returns None (the frontend then uses the prior too).
+        """
+        if not isinstance(routing_key, dict):
+            return None
+        inputs = routing_key.pop(OUTPUT_LENGTH_KEY, None)
+        if (
+            inputs is None
+            or role != "generation"
+            or self._output_length_predictor is None
+            or not isinstance(inputs, dict)
+        ):
+            return None
+        conv, isl = inputs.get("conv"), inputs.get("isl")
+        if (conv is not None and not isinstance(conv, str)) or not is_token_count(isl):
+            return None
+        try:
+            tokens, key = self._output_length_predictor.predict(
+                conv, float(isl), time.monotonic(), self._prediction_keys.get(req_id)
+            )
+        except Exception as e:  # noqa: BLE001  (an admission hint is never worth failing a placement)
+            self._output_length_errors += 1
+            if throttled(self._output_length_errors):
+                logger.warning(
+                    f"[output_length] prediction #{self._output_length_errors} in /select failed, "
+                    f"prior used: {type(e).__name__}: {e}"
+                )
+            routing_key["priority"] = priority_of(PRIOR_TOKENS)
+            return None
+        keys = self._prediction_keys
+        keys[req_id] = key
+        keys.move_to_end(req_id)
+        if len(keys) > MAX_PENDING_ROWS:
+            keys.popitem(last=False)
+        priority = priority_of(tokens)
+        routing_key["priority"] = priority
+        return {"tokens": tokens, "key": key, "priority": priority}
+
+    @staticmethod
+    def _with_prediction(info: dict, prediction: Optional[dict]) -> dict:
+        if prediction is not None:
+            info[OUTPUT_LENGTH_KEY] = prediction
+        return info
+
+    def _reservation_timeout_for(self, router: Router) -> float:
+        if router.pooled:
+            return pooled_reservation_timeout(self._reservation_timeout_secs)
+        return self._reservation_timeout_secs
+
+    def reservation_timeout_for_role(self, role: str) -> float:
+        """Return the reservation lease timeout in seconds for ``role``."""
+        return self._reservation_timeout_for(self._router_for_role(role))
+
+    async def _select_pooled(
+        self,
+        router: Router,
+        role: str,
+        routing_key: Any,
+        req_id: int,
+        exclude_server: Optional[str],
+        t0: float,
+    ) -> Tuple[Optional[str], dict, Optional[int]]:
+        """Select through a pooled router, which may wait for a free seat.
+
+        The wait does not take the striped reservation lock: ``finish`` takes that lock to
+        free seats, so a waiter holding it could block the finish its seat depends on. A
+        repeated select for the same ``req_id`` gets the same seat from the router and only
+        renews the reservation's expiry, which is ``POOLED_RESERVATION_TIMEOUT_S``: the seat
+        must not be handed on while its generation still streams.
+
+        Nothing is awaited between the seat grant and its reservation, so a caller cancelled
+        while it waits (its client left) either gives its place or seat back in the router's
+        wait, or returns with the reservation armed.
+        """
         reservation_key = (self._normalize_role(role), req_id)
-        previous = self._reservation_tasks.pop(reservation_key, None)
-        if previous is not None:
-            previous.cancel()
-            await router.finish_request_by_id(req_id, False)
         server, info, request_id = await router.get_next_server_by_key(
             routing_key, req_id=req_id, exclude_server=exclude_server
         )
-        self._reservation_tasks[reservation_key] = asyncio.create_task(
-            self._expire_reservation(reservation_key, router)
-        )
-        self._api_lat(f"select[{role}]").record(time.monotonic() - _t0)
+        self._arm_reservation(reservation_key, router)
+        self._api_lat(f"select[{role}]").record(time.monotonic() - t0)
         return server, self._compact_route_info(info), request_id
 
     @staticmethod
     def _compact_route_info(info: dict) -> dict:
-        compact = {key: info[key] for key in ("match_length", "num_tokens") if key in info}
+        compact = {
+            key: info[key]
+            for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED)
+            if key in info
+        }
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}
@@ -240,25 +477,234 @@ class DisaggCoordinatorService(DisaggCoordinator):
     async def get_disagg_request_id(self) -> int:
         return get_global_disagg_request_id(self._config.node_id)
 
+    def _length_predictor(self) -> OnlineLengthPredictor:
+        if self._output_length_predictor is None:
+            raise ValueError("output_length_prediction is not configured")
+        return self._output_length_predictor
+
+    async def predict_output_length(
+        self, conv_id: Optional[str], prompt_tokens: float
+    ) -> Tuple[float, int]:
+        return self._length_predictor().predict(conv_id, float(prompt_tokens), time.monotonic())
+
+    async def record_output_lengths(
+        self, records: Sequence[Tuple[Optional[str], float, Optional[float], Optional[int]]]
+    ) -> int:
+        predictor = self._length_predictor()
+        now = time.monotonic()
+        return sum(predictor.record(conv, isl, out, key, now) for conv, isl, out, key in records)
+
+    def _compact_reservation_heap(self) -> None:
+        self._reservation_heap = [
+            (dl, seq, key)
+            for key, (dl, seq, _router) in self._reservation_deadlines.items()
+            if seq not in self._dispatched_expiry_seqs
+        ]
+        heapq.heapify(self._reservation_heap)
+
+    def _wake_reaper_if_idle(self) -> None:
+        if not self._reservation_deadlines and self._reaper_wakeup is not None:
+            self._reaper_wakeup.set()
+
+    def _arm_reservation(self, key: tuple[str, int], router: Router) -> None:
+        """Record or refresh a reservation's deadline on the shared single reaper."""
+        deadline = time.monotonic() + self._reservation_timeout_for(router)
+        self._reservation_seq += 1
+        seq = self._reservation_seq
+        self._reservation_deadlines[key] = (deadline, seq, router)
+        heapq.heappush(self._reservation_heap, (deadline, seq, key))
+        if len(self._reservation_heap) > max(1024, 4 * len(self._reservation_deadlines)):
+            self._compact_reservation_heap()
+        if self._reaper_task is None or self._reaper_task.done():
+            self._reaper_wakeup = asyncio.Event()
+            self._reaper_next_deadline = deadline
+            self._reaper_task = asyncio.create_task(self._reap_expired_reservations())
+        elif deadline < self._reaper_next_deadline and self._reaper_wakeup is not None:
+            self._reaper_next_deadline = deadline
+            self._reaper_wakeup.set()
+
+    def _disarm_reservation(self, key: tuple[str, int], *, wake_if_empty: bool = True) -> bool:
+        """Remove an active reservation; wake the reaper when none remain so it exits."""
+        removed = self._reservation_deadlines.pop(key, None) is not None
+        if removed and wake_if_empty:
+            self._wake_reaper_if_idle()
+        return removed
+
+    async def _release_expired_reservation(
+        self,
+        entry_key: tuple[str, int],
+        entry_seq: int,
+        entry_router: Router,
+    ) -> None:
+        try:
+            async with self._reservation_lock(entry_key):
+                live_entry = self._reservation_deadlines.get(entry_key)
+                if live_entry is None or live_entry[1] != entry_seq:
+                    return
+                self._reservation_deadlines.pop(entry_key, None)
+                timeout_s = self._reservation_timeout_for(entry_router)
+                logger.warning(
+                    f"Releasing stale coordinator reservation for "
+                    f"role={entry_key[0]}, req_id={entry_key[1]} after {timeout_s}s"
+                )
+                await entry_router.finish_request_by_id(entry_key[1], False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"Failed releasing stale coordinator reservation for "
+                f"role={entry_key[0]}, req_id={entry_key[1]}: {e}"
+            )
+        finally:
+            self._dispatched_expiry_seqs.discard(entry_seq)
+
+    async def _reap_expired_reservations(self) -> None:
+        """Single background task expiring stale reservations in deadline order.
+
+        Exits automatically once no active reservations remain so short-lived
+        coordinators leave no pending background task behind.
+        """
+        heap_drain_yield_batch = 1024
+        try:
+            while True:
+                stale_popped = 0
+                while self._reservation_heap:
+                    _dl, seq, key = self._reservation_heap[0]
+                    current = self._reservation_deadlines.get(key)
+                    if current is None or current[1] != seq:
+                        heapq.heappop(self._reservation_heap)
+                        stale_popped += 1
+                        if stale_popped >= heap_drain_yield_batch:
+                            stale_popped = 0
+                            await asyncio.sleep(0)
+                        continue
+                    break
+                if not self._reservation_heap:
+                    self._reaper_next_deadline = float("inf")
+                    return
+
+                next_dl = self._reservation_heap[0][0]
+                now = time.monotonic()
+                wait_s = next_dl - now
+                if wait_s > 0:
+                    self._reaper_next_deadline = next_dl
+                    wakeup = self._reaper_wakeup
+                    assert wakeup is not None
+                    wakeup.clear()
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                expired: list[tuple[tuple[str, int], int, Router]] = []
+                due_popped = 0
+                while (
+                    self._reservation_heap
+                    and self._reservation_heap[0][0] <= now
+                    and due_popped < heap_drain_yield_batch
+                ):
+                    _dl, seq, key = heapq.heappop(self._reservation_heap)
+                    due_popped += 1
+                    current = self._reservation_deadlines.get(key)
+                    if current is not None and current[1] == seq:
+                        expired.append((key, seq, current[2]))
+
+                for entry_key, entry_seq, entry_router in expired:
+                    if entry_seq in self._dispatched_expiry_seqs:
+                        continue
+                    self._dispatched_expiry_seqs.add(entry_seq)
+                    release_task = asyncio.create_task(
+                        self._release_expired_reservation(entry_key, entry_seq, entry_router)
+                    )
+                    self._reaper_release_tasks.add(release_task)
+                    release_task.add_done_callback(self._reaper_release_tasks.discard)
+
+                if due_popped >= heap_drain_yield_batch:
+                    await asyncio.sleep(0)
+        finally:
+            if self._reaper_task is asyncio.current_task():
+                self._reaper_task = None
+                self._reaper_wakeup = None
+                self._reaper_next_deadline = float("inf")
+
     async def finish(self, role: str, req_id, success: bool = True) -> None:
         _t0 = time.monotonic()
-        reservation = self._reservation_tasks.pop((self._normalize_role(role), req_id), None)
-        if reservation is not None:
-            reservation.cancel()
-        await self._router_for_role(role).finish_request_by_id(req_id, success)
+        normalized_role = self._normalize_role(role)
+        reservation_key = (normalized_role, req_id)
+        if normalized_role == "generation":
+            # Its frontend reports the reply (or the failure) by the key itself.
+            self._prediction_keys.pop(req_id, None)
+        async with self._reservation_lock(reservation_key):
+            self._disarm_reservation(reservation_key)
+            await self._router_for_role(normalized_role).finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
 
-    async def _expire_reservation(self, key: tuple[str, int], router: Router) -> None:
+    async def finish_batch(self, role: str, items: Sequence[tuple[int, bool]]) -> None:
+        """Release a batch of non-pooled reservations for ``role`` in one call.
+
+        Independent reservation lock stripes settle concurrently while items
+        mapping to the same stripe preserve their order in ``items``.
+
+        Args:
+            role: Target router role (``"context"``, ``"ctx"``, ``"generation"``, or ``"gen"``).
+            items: Sequence of ``(req_id, success)`` pairs to release.
+
+        Raises:
+            ValueError: If the router for ``role`` is pooled.
+        """
+        if not items:
+            return
+        _t0 = time.monotonic()
+        normalized_role = self._normalize_role(role)
+        router = self._router_for_role(normalized_role)
+        if router.pooled:
+            raise ValueError("batched finish is not supported for pooled routers")
+        is_gen = normalized_role == "generation"
+        num_stripes = len(self._reservation_locks)
+        by_stripe: dict[int, list[tuple[int, bool]]] = {}
+        for req_id, success in items:
+            stripe_idx = hash((normalized_role, req_id)) % num_stripes
+            by_stripe.setdefault(stripe_idx, []).append((req_id, success))
+
+        async def _finish_stripe(
+            stripe_lock: asyncio.Lock,
+            stripe_items: list[tuple[int, bool]],
+        ) -> None:
+            async with stripe_lock:
+                for item_req_id, item_success in stripe_items:
+                    if is_gen:
+                        self._prediction_keys.pop(item_req_id, None)
+                    reservation_key = (normalized_role, item_req_id)
+                    self._disarm_reservation(reservation_key, wake_if_empty=False)
+                    await router.finish_request_by_id(item_req_id, item_success)
+
         try:
-            await asyncio.sleep(self._reservation_timeout_secs)
-            logger.warning(
-                f"Releasing stale coordinator reservation for role={key[0]}, "
-                f"req_id={key[1]} after {self._reservation_timeout_secs}s"
-            )
-            await router.finish_request_by_id(key[1], False)
+            if len(by_stripe) == 1:
+                stripe_idx, stripe_items = next(iter(by_stripe.items()))
+                await _finish_stripe(self._reservation_locks[stripe_idx], stripe_items)
+            else:
+                await asyncio.gather(
+                    *(
+                        _finish_stripe(self._reservation_locks[stripe_idx], stripe_items)
+                        for stripe_idx, stripe_items in by_stripe.items()
+                    )
+                )
         finally:
-            if self._reservation_tasks.get(key) is asyncio.current_task():
-                self._reservation_tasks.pop(key, None)
+            self._wake_reaper_if_idle()
+        self._api_lat(f"finish_batch[{role}]").record(time.monotonic() - _t0)
+
+    async def renew(self, role: str, req_id) -> None:
+        """Extend an active reservation while a worker retries its backend request."""
+        normalized_role = self._normalize_role(role)
+        reservation_key = (normalized_role, req_id)
+        async with self._reservation_lock(reservation_key):
+            if reservation_key not in self._reservation_deadlines:
+                raise ReservationNotFoundError(
+                    f"No active coordinator reservation for role={normalized_role}, req_id={req_id}"
+                )
+            self._arm_reservation(reservation_key, self._router_for_role(normalized_role))
+
+    def _reservation_lock(self, key: tuple[str, int]) -> asyncio.Lock:
+        return self._reservation_locks[hash(key) % len(self._reservation_locks)]
 
     @staticmethod
     def _normalize_role(role: str) -> str:
@@ -305,13 +751,38 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 )
             await self._wait_for_all_servers_ready()
 
+    async def fail_seat_waiters(self) -> None:
+        """Fail the requests waiting for a generation seat and refuse new ones (shutdown).
+
+        They would otherwise hold their /select open until a seat frees or their KV transfer
+        deadline passes. Idempotent.
+        """
+        for router in (self._ctx_router, self._gen_router):
+            if router.pooled:
+                failed = await router.fail_waiters("the disaggregated coordinator is stopping")
+                if failed:
+                    logger.info(f"Failed {failed} requests waiting for a seat at shutdown")
+
     async def stop(self) -> None:
-        reservations = list(self._reservation_tasks.values())
-        self._reservation_tasks.clear()
-        for reservation in reservations:
-            reservation.cancel()
-        if reservations:
-            await asyncio.gather(*reservations, return_exceptions=True)
+        await self.fail_seat_waiters()
+        self._reservation_deadlines.clear()
+        self._reservation_heap.clear()
+        reaper = self._reaper_task
+        self._reaper_task = None
+        self._reaper_wakeup = None
+        self._reaper_next_deadline = float("inf")
+        pending_tasks: list[asyncio.Task] = []
+        if reaper is not None:
+            reaper.cancel()
+            pending_tasks.append(reaper)
+        release_tasks = list(self._reaper_release_tasks)
+        self._reaper_release_tasks.clear()
+        self._dispatched_expiry_seqs.clear()
+        for task in release_tasks:
+            task.cancel()
+            pending_tasks.append(task)
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         if self._disagg_cluster_manager:
             await self._disagg_cluster_manager.stop()
         if self._metadata_server:
@@ -324,7 +795,38 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 self._ctx_router.num_prepared_servers,
                 self._gen_router.num_prepared_servers,
             )
-        return True
+        # A dead worker must stop being reported as ready: otherwise a client
+        # polling /health waits out its whole timeout against a group that can
+        # never answer. Deliberately not sticky -- a metadata-driven
+        # deployment adds and removes workers routinely, so recovery shows up
+        # as recovery.
+        if not self._metadata_server:
+            # Static server list: no monitor, so the lists never shrink and
+            # there is nothing new to report.
+            return True
+
+        # Monitoring is what makes `servers` a statement about the cluster. If
+        # it has stopped, the list is frozen on its last value and must not be
+        # trusted -- report not-ready rather than failing open.
+        # None only if a metadata server exists without its config, which
+        # create_metadata_server() does not produce; skip rather than raise
+        # from a health path if that ever changes.
+        max_age = self._monitor_staleness_secs
+        if max_age is not None and (
+            self._ctx_router.monitoring_is_stale(max_age)
+            or self._gen_router.monitoring_is_stale(max_age)
+        ):
+            logger.warning("Server monitoring is stale or stopped; reporting not-ready")
+            return False
+
+        # Disaggregated serving needs at least one generation server, and at
+        # least one context server unless this is a generation-only benchmark
+        # run, which intentionally configures none.
+        if not self._gen_router.servers:
+            return False
+        if gen_only_benchmark_enabled():
+            return True
+        return bool(self._ctx_router.servers)
 
     async def cluster_info(self) -> Dict[str, Any]:
         info = {
@@ -342,14 +844,21 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     routing_key_configs[role] = config
         if routing_key_configs:
             info["routing_key_configs"] = routing_key_configs
+        # Frontends never fetch /server_info, so they cannot check that a worker renders like
+        # their own router; they use the fingerprints this coordinator already fetched.
+        info["render_fingerprints"] = {
+            role: {
+                server: fingerprint_summary(server_info.get("render_fingerprint"))
+                for server, server_info in (getattr(router, "_server_info", None) or {}).items()
+            }
+            for role, router in (("context", self._ctx_router), ("generation", self._gen_router))
+        }
         if self._disagg_cluster_manager:
             info.update(await self._disagg_cluster_manager.cluster_info())
         return info
 
     async def _wait_for_all_servers_ready(self) -> None:
-        import os
-
-        gen_only = os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
+        gen_only = gen_only_benchmark_enabled()
 
         async def check_servers_ready():
             elapsed_time = 0
@@ -452,15 +961,16 @@ def make_coordinator_session(remote_url: str) -> aiohttp.ClientSession:
 
 
 class CoordinatorClient(DisaggCoordinator):
-    """Worker-side coordinator: delegate stateful routing to the coordinator.
+    """Worker-side coordinator: delegate global routing to the coordinator.
 
-    A *stateful* router (conversation, centralized -- it exposes
+    A router that needs globally shared state (load_balancing, conversation,
+    centralized -- it exposes
     ``get_next_server_by_key``) is wrapped in a :class:`CoordinatorDelegatingRouter`
     so the worker computes the small routing key locally and the coordinator makes
-    the placement (placement -> ``/select``, finish -> ``/finish``). A *stateless*
-    router (round_robin, load_balancing) is used as-is and places locally in the
-    worker -- no coordinator round-trip. A background ``/cluster_info`` poll keeps
-    readiness and stateless-router server lists synchronized with the coordinator.
+    the placement (placement -> ``/select``, finish -> ``/finish``). The
+    round-robin router is used as-is and places locally in the worker. A background
+    ``/cluster_info`` poll keeps readiness and local-router server lists synchronized
+    with the coordinator.
 
     Args:
         remote_url: Coordinator base URL (e.g. ``http://host:PORT``).
@@ -486,6 +996,8 @@ class CoordinatorClient(DisaggCoordinator):
         self._startup_timeout_s = startup_timeout_s
         self._session: Optional[aiohttp.ClientSession] = None
         self._sync_task: Optional[asyncio.Task] = None
+        self._refresh_task: Optional[asyncio.Task[bool]] = None
+        self._stopping = False
         self._is_ready = False
         if config.disagg_cluster_config is not None:
             self._state_sync_interval_s = config.disagg_cluster_config.heartbeat_interval_sec
@@ -509,15 +1021,14 @@ class CoordinatorClient(DisaggCoordinator):
             metadata_config,
             create_metadata_server(metadata_config),
             disagg_node_id=config.node_id,
-            is_delegating_client=True,
         )
         self._ctx_router = self._maybe_delegate(ctx_router, "context")
         self._gen_router = self._maybe_delegate(gen_router, "generation")
 
     def _maybe_delegate(self, local_router: Router, role: str) -> Router:
-        # Stateful routers expose get_next_server_by_key -> delegate placement to
-        # the coordinator; stateless ones place locally (used unchanged). Pass the
-        # RAW url so the delegating router picks the UDS connector when applicable.
+        # Routers that expose get_next_server_by_key delegate placement to the
+        # coordinator. Round-robin remains local. Pass the RAW url so the
+        # delegating router picks the UDS connector when applicable.
         if hasattr(local_router, "get_next_server_by_key"):
             return CoordinatorDelegatingRouter(
                 self._remote_url_raw, local_router, role, self._request_timeout_s
@@ -539,6 +1050,7 @@ class CoordinatorClient(DisaggCoordinator):
         return self._session
 
     async def start(self) -> None:
+        self._stopping = False
         # Fail fast: probe /cluster_info with bounded retry so a delegating server
         # exits non-zero if its coordinator never comes up (vs 500-ing every req).
         info = await self._await_coordinator()
@@ -548,15 +1060,25 @@ class CoordinatorClient(DisaggCoordinator):
         )
 
     async def _sync_coordinator_state(self, interval_s: float) -> None:
+        """Periodically join or start the client's shared state refresh."""
         while True:
-            try:
-                await asyncio.sleep(interval_s)
-                await self._apply_cluster_info(await self.cluster_info())
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                self._is_ready = False
-                logger.warning(f"CoordinatorClient state sync failed: {error}")
+            await asyncio.sleep(interval_s)
+            await asyncio.shield(self._get_refresh_task())
+
+    def _get_refresh_task(self) -> asyncio.Task[bool]:
+        """Keep one refresh in flight, owned by this client rather than a request."""
+        if self._refresh_task is None or self._refresh_task.done():
+            self._refresh_task = asyncio.create_task(self._refresh_coordinator_state())
+        return self._refresh_task
+
+    async def _refresh_coordinator_state(self) -> bool:
+        """Apply a coordinator snapshot, leaving readiness false on failure."""
+        try:
+            await self._apply_cluster_info(await self.cluster_info())
+        except Exception as error:  # noqa: BLE001
+            self._is_ready = False
+            logger.warning(f"CoordinatorClient state sync failed: {error}")
+        return self._is_ready
 
     async def _await_coordinator(self) -> Dict[str, Any]:
         """Poll the coordinator's /cluster_info until reachable, or raise.
@@ -602,13 +1124,84 @@ class CoordinatorClient(DisaggCoordinator):
         # hop. See disagg_utils.get_global_disagg_request_id.
         return get_global_disagg_request_id(self._node_id, self._process_id)
 
+    async def _output_length_call(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        async with self.session.post(
+            f"{self._remote_url}/output_length",
+            data=msgpack.packb(body, use_bin_type=True),
+            headers={"Content-Type": "application/msgpack"},
+            timeout=self._request_timeout_s,
+        ) as resp:
+            reply = msgpack.unpackb(await resp.read(), raw=False)
+            if resp.status != 200:
+                raise RuntimeError(f"coordinator /output_length returned {resp.status}: {reply}")
+            return reply
+
+    async def predict_output_length(
+        self, conv_id: Optional[str], prompt_tokens: float
+    ) -> Tuple[float, int]:
+        reply = await self._output_length_call(
+            {"op": "predict", "conv": conv_id, "isl": float(prompt_tokens)}
+        )
+        return float(reply["tokens"]), int(reply["key"])
+
+    async def record_output_lengths(
+        self, records: Sequence[Tuple[Optional[str], float, Optional[float], Optional[int]]]
+    ) -> int:
+        reply = await self._output_length_call(
+            {
+                "op": "record",
+                "records": [
+                    [conv, float(isl), None if out is None else float(out), key]
+                    for conv, isl, out, key in records
+                ],
+            }
+        )
+        return int(reply["learned"])
+
+    def enable_output_length_prediction_in_select(self) -> bool:
+        """Have ``/select`` predict the output length of delegated generation placements.
+
+        Returns whether the generation router is delegated (else the frontend asks
+        ``/output_length``).
+        """
+        if isinstance(self._gen_router, CoordinatorDelegatingRouter):
+            return self._gen_router.enable_output_length_prediction()
+        return False
+
     async def is_ready(self) -> bool:
+        """Use cached readiness or await shared refresh work within the caller budget."""
+        if self._stopping:
+            return False
+        if not self._is_ready:
+            # Another fleet worker may have passed /health before this worker's
+            # next background poll. Refresh its local routing state before rejecting.
+            try:
+                # Limit this caller's wait without interrupting shared preparation.
+                return await asyncio.wait_for(
+                    asyncio.shield(self._get_refresh_task()),
+                    timeout=COORDINATOR_READINESS_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                return False
         return self._is_ready
 
     async def _apply_cluster_info(self, info: Dict[str, Any]) -> None:
-        self._is_ready = info.get("is_ready", False)
+        """Publish readiness only after local routing state is fully prepared."""
+        self._is_ready = False
         self._sync_delegating_router_configs(info)
-        await self._sync_stateless_routers(info)
+        await self._sync_router_server_lists(info)
+        self._sync_render_fingerprints(info)
+        self._is_ready = info.get("is_ready", False)
+
+    def _sync_render_fingerprints(self, info: Dict[str, Any]) -> None:
+        published = info.get("render_fingerprints")
+        if published is None:
+            return
+        for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
+            local = getattr(router, "_local", None)
+            setter = getattr(local, "set_published_render_fingerprints", None)
+            if setter is not None:
+                setter(published.get(role, {}))
 
     def _sync_delegating_router_configs(self, info: Dict[str, Any]) -> None:
         configs = info.get("routing_key_configs", {})
@@ -618,7 +1211,7 @@ class CoordinatorClient(DisaggCoordinator):
             if config is not None and isinstance(local, KvCacheAwareRouter):
                 local.set_routing_key_config(config)
 
-    async def _sync_stateless_routers(self, info: Dict[str, Any]) -> None:
+    async def _sync_router_server_lists(self, info: Dict[str, Any]) -> None:
         server_lists = info.get("server_lists")
         if server_lists is None:
             return
@@ -628,6 +1221,7 @@ class CoordinatorClient(DisaggCoordinator):
         )
         for router, servers in router_servers:
             if isinstance(router, CoordinatorDelegatingRouter):
+                await router.sync_servers(servers)
                 continue
             desired = set(servers)
             for server in desired - set(router.servers):
@@ -677,10 +1271,15 @@ class CoordinatorClient(DisaggCoordinator):
             return await resp.read(), resp.status, resp.headers.get("Content-Type")
 
     async def stop(self) -> None:
-        if self._sync_task is not None:
-            self._sync_task.cancel()
-            await asyncio.gather(self._sync_task, return_exceptions=True)
-            self._sync_task = None
+        """Stop owned refresh work before closing its sessions and routers."""
+        self._stopping = True
+        tasks = [task for task in (self._sync_task, self._refresh_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._sync_task = None
+        self._refresh_task = None
+        self._is_ready = False
         if self._session is not None:
             await self._session.close()
             self._session = None

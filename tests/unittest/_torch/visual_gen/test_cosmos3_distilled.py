@@ -5,25 +5,35 @@
 and its pipeline wiring: scheduler loading, recipe validation, generation
 defaults, mode resolution, and the guidance-1.0 denoise-loop contract."""
 
-import json
+import dataclasses
 import pickle
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from cosmos3_fixtures import bare_resolver, write_checkpoint_files
 from diffusers import FlowMatchEulerDiscreteScheduler, UniPCMultistepScheduler
 
-from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
-    COSMOS3_720P_PARAMS,
-    COSMOS3_T2I_PARAMS,
+from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_DEFAULTS
+from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
+    CONFIG_FILE,
+    MODEL_INDEX_FILE,
+    SCHEDULER_FILE,
+    RequestParameters,
 )
-from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
+    Cosmos3OmniMoTPipeline,
+    _validate_request_compatibility,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
     DISTILLED_GUIDANCE_SCALE,
     Cosmos3SamplingPolicy,
+    SamplingSchedule,
     load_scheduler,
+    resolve_sampling_schedule,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import QWEN3_RECIPE
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
@@ -31,6 +41,9 @@ from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
+
+QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["video"]
+QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["image"]
 
 # The relevant subset of the 4-Step checkpoint's scheduler config
 # (values verbatim; keys unrelated to distilled detection omitted).
@@ -61,15 +74,32 @@ SKIP_NON_SCHEDULER = ["text_tokenizer", "tokenizer", "vae", "sound_tokenizer"]
 
 
 def _write_scheduler_config(checkpoint_dir: Path, config: dict) -> None:
-    scheduler_dir = checkpoint_dir / "scheduler"
-    scheduler_dir.mkdir(parents=True, exist_ok=True)
-    with open(scheduler_dir / "scheduler_config.json", "w") as f:
-        json.dump(config, f)
+    write_checkpoint_files(checkpoint_dir, {SCHEDULER_FILE: config}, vae=True)
+
+
+def _write_trained_config(checkpoint_dir: Path, use_system_prompt: Optional[bool]) -> None:
+    """The training config's prompt flag; ``None`` writes a config without it."""
+    vlm_config = {} if use_system_prompt is None else {"use_system_prompt": use_system_prompt}
+    write_checkpoint_files(
+        checkpoint_dir, {CONFIG_FILE: {"model": {"config": {"vlm_config": vlm_config}}}}
+    )
+
+
+def _load_scheduler(pipeline: Cosmos3OmniMoTPipeline, checkpoint_dir: Path) -> None:
+    """Load the checkpoint's settings and its scheduler, in the loader's order."""
+    pipeline._read_checkpoint_settings(str(checkpoint_dir))
+    pipeline.load_standard_components(
+        str(checkpoint_dir), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
+    )
+
+
+# The schedule every request on a distilled checkpoint resolves to.
+_FIXED = SamplingSchedule(grid="fixed", flow_shift=1.0)
 
 
 def _distilled_policy() -> Cosmos3SamplingPolicy:
     scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-    return Cosmos3SamplingPolicy.from_scheduler(scheduler)
+    return Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=DISTILLED_SIGMAS)
 
 
 def _base_scheduler() -> UniPCMultistepScheduler:
@@ -81,21 +111,32 @@ def _base_policy() -> Cosmos3SamplingPolicy:
 
 
 def _bare_pipeline(**attrs) -> Cosmos3OmniMoTPipeline:
-    """A pipeline instance without heavyweight __init__; ``rank``/``dtype``/
-    ``device`` are BasePipeline properties and must not be set here."""
+    """A pipeline instance without heavyweight ``__init__``. ``default_use_system_prompt``
+    goes into the resolver, as the checkpoint would put it; the resolver sees the distilled
+    schedule of ``sampling``."""
     pipeline = object.__new__(Cosmos3OmniMoTPipeline)
     defaults = dict(
+        _device=torch.device("cpu"),
         audio_gen=False,
         action_gen=False,
         has_action_weights=False,
         sampling=Cosmos3SamplingPolicy(),
-        default_use_system_prompt=False,
         family=QWEN3_RECIPE.name,
         use_native_flow_schedule=False,
     )
     defaults.update(attrs)
     defaults.setdefault("_scheduler_cache", {})
     defaults.setdefault("_base_scheduler", defaults.get("scheduler"))
+    use_system_prompt = defaults.pop("default_use_system_prompt", False)
+    sigmas = getattr(defaults["sampling"], "fixed_sigmas", None)
+    defaults.setdefault(
+        "resolver",
+        bare_resolver(
+            defaults["family"],
+            fixed_sigmas=sigmas,
+            use_system_prompt=use_system_prompt,
+        ),
+    )
     for key, value in defaults.items():
         setattr(pipeline, key, value)
     return pipeline
@@ -110,9 +151,9 @@ def _fake_request(output_type: str = "video", **param_overrides) -> SimpleNamesp
     the pipeline's default table rather than from the caller.
     """
     params = VisualGenParams(
-        num_frames=COSMOS3_720P_PARAMS["num_frames"],
-        max_sequence_length=COSMOS3_720P_PARAMS["max_sequence_length"],
-        frame_rate=COSMOS3_720P_PARAMS["frame_rate"],
+        num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
+        max_sequence_length=QWEN3_VIDEO_DEFAULTS["max_sequence_length"],
+        frame_rate=QWEN3_VIDEO_DEFAULTS["frame_rate"],
         seed=0,
         extra_params={"output_type": output_type},
     )
@@ -161,30 +202,6 @@ class TestPolicyFacts:
         assert not _base_policy().is_distilled
         assert not Cosmos3SamplingPolicy().is_distilled
 
-    def test_diffusers_retains_unexpected_config_keys(self):
-        """Canary: diffusers must keep the unexpected fixed_step_sampler_config
-        key in scheduler.config; if an upgrade drops it, distilled detection
-        silently breaks."""
-        scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-        policy = Cosmos3SamplingPolicy.from_scheduler(scheduler)
-        assert policy.fixed_sigmas == DISTILLED_SIGMAS
-        assert scheduler.config.stochastic_sampling is True
-
-    def test_sigma_values_coerced_to_floats(self):
-        config = {
-            **DISTILLED_SCHEDULER_CONFIG,
-            "fixed_step_sampler_config": {"t_list": [1, "0.5"]},
-        }
-        scheduler = FlowMatchEulerDiscreteScheduler.from_config(config)
-        assert Cosmos3SamplingPolicy.from_scheduler(scheduler).fixed_sigmas == (1.0, 0.5)
-
-    def test_generation_default_overrides(self):
-        assert _distilled_policy().generation_default_overrides() == {
-            "num_inference_steps": 4,
-            "guidance_scale": DISTILLED_GUIDANCE_SCALE,
-        }
-        assert _base_policy().generation_default_overrides() == {}
-
     def test_num_steps(self):
         assert _distilled_policy().num_steps(2) == 4
         assert _base_policy().num_steps(2) == 2
@@ -203,15 +220,31 @@ class TestMalformedRecipeValidation:
     """Only two recipes are valid; everything else must fail at load."""
 
     @pytest.mark.parametrize("broken_fixed_step", [None, {}, {"t_list": []}])
-    def test_required_sigmas_missing_raises(self, broken_fixed_step):
+    def test_required_sigmas_missing_raises(self, tmp_path, broken_fixed_step):
+        """Through the checkpoint files: every shape of a missing ``t_list`` resolves to
+        no fixed sigmas, which a scheduler that requires them rejects at load."""
         config = {k: v for k, v in DISTILLED_SCHEDULER_CONFIG.items()}
         config.pop("fixed_step_sampler_config")
         if broken_fixed_step is not None:
             config["fixed_step_sampler_config"] = broken_fixed_step
-        scheduler = FlowMatchEulerDiscreteScheduler.from_config(config)
+        _write_scheduler_config(tmp_path, config)
+        _write_trained_config(tmp_path, False)
+        pipeline = _bare_pipeline(resolver=None)
+        pipeline._read_checkpoint_settings(str(tmp_path))
+        assert pipeline.resolver.config().sampling.fixed_sigmas is None
 
         with pytest.raises(ValueError, match="fixed_step_requires_explicit_sigmas"):
-            Cosmos3SamplingPolicy.from_scheduler(scheduler)
+            pipeline.load_standard_components(
+                str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
+            )
+
+    def test_diffusers_retains_unexpected_config_keys(self):
+        """Canary: the policy reads keys diffusers does not know from ``scheduler.config``.
+        If an upgrade drops unknown keys, the malformed-recipe checks stop firing."""
+        scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
+        assert scheduler.config.fixed_step_requires_explicit_sigmas is True
+        assert scheduler.config.fixed_step_sampler_config["sample_type"] == "sde"
+        assert scheduler.config.stochastic_sampling is True
 
     def test_t_list_on_unipc_raises(self):
         """UniPC cannot honor the distilled policy (no seeded step noise,
@@ -223,7 +256,7 @@ class TestMalformedRecipeValidation:
         scheduler = UniPCMultistepScheduler.from_config(config)
 
         with pytest.raises(ValueError, match="Unsupported Cosmos3 sampling recipe"):
-            Cosmos3SamplingPolicy.from_scheduler(scheduler)
+            Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=DISTILLED_SIGMAS)
 
     def test_unipc_with_declared_requirement_but_no_sigmas_raises(self):
         config = {**UNIPC_SCHEDULER_CONFIG, "fixed_step_requires_explicit_sigmas": True}
@@ -241,7 +274,7 @@ class TestMalformedRecipeValidation:
         scheduler = UniPCMultistepScheduler.from_config(config)
 
         with pytest.raises(ValueError, match="Unsupported Cosmos3 sampling recipe"):
-            Cosmos3SamplingPolicy.from_scheduler(scheduler)
+            Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=DISTILLED_SIGMAS)
 
     def test_flow_match_without_sigmas_raises(self):
         config = {k: v for k, v in DISTILLED_SCHEDULER_CONFIG.items()}
@@ -264,7 +297,7 @@ class TestMalformedRecipeValidation:
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(config)
 
         with pytest.raises(ValueError, match="stochastic_sampling"):
-            Cosmos3SamplingPolicy.from_scheduler(scheduler)
+            Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=DISTILLED_SIGMAS)
 
     def test_declared_non_sde_sample_type_raises(self):
         config = {
@@ -277,7 +310,7 @@ class TestMalformedRecipeValidation:
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(config)
 
         with pytest.raises(ValueError, match="sample_type"):
-            Cosmos3SamplingPolicy.from_scheduler(scheduler)
+            Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=DISTILLED_SIGMAS)
 
 
 class TestValidateRequest:
@@ -301,12 +334,22 @@ class TestValidateRequest:
         _base_policy().validate_request(None, None)
 
 
+def _resolved(policy, flow_shift):
+    return resolve_sampling_schedule(
+        policy,
+        sigma_grid=None,
+        flow_shift=flow_shift,
+        mode_flow_shift=1.0,
+        mode_use_karras_sigmas=None,
+    )
+
+
 class TestFlowShift:
     def test_unipc_rebuilds_on_change(self):
         policy = _base_policy()
         scheduler = _base_scheduler()
 
-        rebuilt = policy.set_flow_shift(scheduler, 3.0)
+        rebuilt = policy.set_flow_shift(scheduler, _resolved(policy, 3.0))
         assert rebuilt is not scheduler
         assert isinstance(rebuilt, UniPCMultistepScheduler)
         assert float(rebuilt.config.flow_shift) == 3.0
@@ -315,31 +358,38 @@ class TestFlowShift:
         """No separate shift-tracking state: a second call with the same target
         on the rebuilt instance is a no-op; restoring rebuilds again."""
         policy = _base_policy()
-        rebuilt = policy.set_flow_shift(_base_scheduler(), 3.0)
-        assert policy.set_flow_shift(rebuilt, 3.0) is rebuilt
+        rebuilt = policy.set_flow_shift(_base_scheduler(), _resolved(policy, 3.0))
+        assert policy.set_flow_shift(rebuilt, _resolved(policy, 3.0)) is rebuilt
 
-        restored = policy.set_flow_shift(rebuilt, 1.0)
+        restored = policy.set_flow_shift(rebuilt, _resolved(policy, 1.0))
         assert restored is not rebuilt
         assert float(restored.config.flow_shift) == 1.0
 
     def test_distilled_is_structural_noop(self):
         policy = _distilled_policy()
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-        assert policy.set_flow_shift(scheduler, 3.0) is scheduler
+        assert policy.set_flow_shift(scheduler, _resolved(policy, None)) is scheduler
 
 
 class TestSetTimesteps:
     def test_distilled_programs_fixed_sigmas(self):
         policy = _distilled_policy()
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-        policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu")
+        policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu", schedule=_FIXED)
         expected = [s * 1000.0 for s in DISTILLED_SIGMAS]
         assert torch.allclose(scheduler.timesteps.float(), torch.tensor(expected), atol=1e-3)
 
     def test_base_programs_step_count(self):
         policy = _base_policy()
         scheduler = _base_scheduler()
-        policy.set_timesteps(scheduler, num_inference_steps=7, device="cpu")
+        schedule = resolve_sampling_schedule(
+            policy,
+            sigma_grid=None,
+            flow_shift=None,
+            mode_flow_shift=1.0,
+            mode_use_karras_sigmas=None,
+        )
+        policy.set_timesteps(scheduler, num_inference_steps=7, device="cpu", schedule=schedule)
         assert len(scheduler.timesteps) == 7
 
 
@@ -349,7 +399,7 @@ class TestStochasticStepDeterminism:
     def _run_steps(self, seed):
         policy = _distilled_policy()
         scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_SCHEDULER_CONFIG)
-        policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu")
+        policy.set_timesteps(scheduler, num_inference_steps=4, device="cpu", schedule=_FIXED)
         generator = torch.Generator().manual_seed(seed)
         kwargs = policy.scheduler_step_kwargs(generator)
 
@@ -371,8 +421,8 @@ class TestGenerationDefaults:
         params = _bare_pipeline(sampling=_distilled_policy()).default_generation_params
         assert params["num_inference_steps"] == 4
         assert params["guidance_scale"] == DISTILLED_GUIDANCE_SCALE
-        assert params["height"] == COSMOS3_720P_PARAMS["height"]
-        assert params["num_frames"] == COSMOS3_720P_PARAMS["num_frames"]
+        assert params["height"] == QWEN3_VIDEO_DEFAULTS["height"]
+        assert params["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
 
     def test_base_defaults_report_the_video_table(self):
         """The declared defaults are concrete video-mode values, so
@@ -380,9 +430,9 @@ class TestGenerationDefaults:
         A request in another mode re-resolves them in ``infer()``."""
         params = _bare_pipeline().default_generation_params
         for field in ("height", "width", "num_inference_steps", "guidance_scale"):
-            assert params[field] == COSMOS3_720P_PARAMS[field]
-        assert params["num_frames"] == COSMOS3_720P_PARAMS["num_frames"]
-        assert params["max_sequence_length"] == COSMOS3_720P_PARAMS["max_sequence_length"]
+            assert params[field] == QWEN3_VIDEO_DEFAULTS[field]
+        assert params["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
+        assert params["max_sequence_length"] == QWEN3_VIDEO_DEFAULTS["max_sequence_length"]
         assert "flow_shift" not in params
 
 
@@ -395,31 +445,93 @@ class TestInferModeResolution:
 
     def test_video_unset_resolves_to_video_table(self):
         got = self._captured_forward_kwargs(_bare_pipeline(), _fake_request("video"))
-        assert got["height"] == COSMOS3_720P_PARAMS["height"]
-        assert got["width"] == COSMOS3_720P_PARAMS["width"]
-        assert got["num_inference_steps"] == COSMOS3_720P_PARAMS["num_inference_steps"]
-        assert got["guidance_scale"] == COSMOS3_720P_PARAMS["guidance_scale"]
+        assert got["height"] == QWEN3_VIDEO_DEFAULTS["height"]
+        assert got["width"] == QWEN3_VIDEO_DEFAULTS["width"]
+        assert got["num_inference_steps"] == QWEN3_VIDEO_DEFAULTS["num_inference_steps"]
+        assert got["guidance_scale"] == QWEN3_VIDEO_DEFAULTS["guidance_scale"]
 
     def test_t2i_unset_resolves_to_t2i_table(self):
         got = self._captured_forward_kwargs(_bare_pipeline(), _fake_request("image"))
-        assert got["height"] == COSMOS3_T2I_PARAMS["height"]
-        assert got["width"] == COSMOS3_T2I_PARAMS["width"]
-        assert got["num_inference_steps"] == COSMOS3_T2I_PARAMS["num_inference_steps"]
-        assert got["guidance_scale"] == COSMOS3_T2I_PARAMS["guidance_scale"]
+        assert got["height"] == QWEN3_IMAGE_DEFAULTS["height"]
+        assert got["width"] == QWEN3_IMAGE_DEFAULTS["width"]
+        assert got["num_inference_steps"] == QWEN3_IMAGE_DEFAULTS["num_inference_steps"]
+        assert got["guidance_scale"] == QWEN3_IMAGE_DEFAULTS["guidance_scale"]
 
     def test_explicit_values_pass_through(self):
         req = _fake_request("image", height=512, num_inference_steps=20)
         got = self._captured_forward_kwargs(_bare_pipeline(), req)
         assert got["height"] == 512
         assert got["num_inference_steps"] == 20
-        assert got["width"] == COSMOS3_T2I_PARAMS["width"]
+        assert got["width"] == QWEN3_IMAGE_DEFAULTS["width"]
+
+    def test_action_keeps_every_mode_field_unset(self):
+        """Action resolves its own canvas, steps, guidance and frame rate from
+        the embodiment preset. Filling them from the video table here would run
+        every action request at 720p, 35 steps and guidance 6 (CFG on)."""
+        req = _fake_request("video", extra_params={"action_mode": "policy"})
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        for field in ("height", "width", "num_inference_steps", "guidance_scale", "frame_rate"):
+            assert got[field] is None, field
+
+    def test_deprecated_view_point_warns_and_is_not_forwarded(self):
+        req = _fake_request(
+            "video",
+            extra_params={"action_mode": "policy", "view_point": "ego_view"},
+        )
+        with patch(
+            "tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3.logger.warning"
+        ) as warning:
+            got = self._captured_forward_kwargs(_bare_pipeline(), req)
+
+        warning.assert_called_once()
+        assert "deprecated and ignored" in warning.call_args.args[0]
+        assert "view_point" not in got
+
+    def test_video_keeps_its_materialised_frame_rate(self):
+        """Only action drops it: the serve layer derives num_frames from
+        seconds x frame_rate, so the video default has to stay materialised."""
+        got = self._captured_forward_kwargs(_bare_pipeline(), _fake_request("video"))
+        assert got["frame_rate"] == QWEN3_VIDEO_DEFAULTS["frame_rate"]
+
+    def test_action_keeps_an_explicit_frame_rate(self):
+        """Dropping the materialised default is what lets the embodiment preset
+        win; dropping a caller's own value would make it unsettable."""
+        req = _fake_request("video", frame_rate=30.0, extra_params={"action_mode": "policy"})
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["frame_rate"] == 30.0
+
+    def test_action_honors_an_explicit_frame_rate_equal_to_the_video_default(self):
+        """The collision case: 24.0 is both a legal caller choice and the
+        materialized video default. Value equality reads it as unset and hands
+        back the embodiment preset; provenance keeps the caller's 24."""
+        req = _fake_request("video", frame_rate=24.0, extra_params={"action_mode": "policy"})
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["frame_rate"] == 24.0
+
+    def test_action_drops_a_frame_rate_the_caller_never_set(self):
+        req = _fake_request("video", extra_params={"action_mode": "policy"})
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["frame_rate"] is None
+
+    def test_action_honors_explicit_values_equal_to_their_defaults(self):
+        """Same hazard for the other mode-dependent fields."""
+        req = _fake_request(
+            "video",
+            height=QWEN3_VIDEO_DEFAULTS["height"],
+            guidance_scale=QWEN3_VIDEO_DEFAULTS["guidance_scale"],
+            extra_params={"action_mode": "policy"},
+        )
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["height"] == QWEN3_VIDEO_DEFAULTS["height"]
+        assert got["guidance_scale"] == QWEN3_VIDEO_DEFAULTS["guidance_scale"]
+        assert got["width"] is None
 
     def test_distilled_merged_defaults_pass_through(self):
         req = _fake_request("image", num_inference_steps=4, guidance_scale=1.0)
         got = self._captured_forward_kwargs(_bare_pipeline(sampling=_distilled_policy()), req)
         assert got["num_inference_steps"] == 4
         assert got["guidance_scale"] == DISTILLED_GUIDANCE_SCALE
-        assert got["height"] == COSMOS3_T2I_PARAMS["height"]
+        assert got["height"] == QWEN3_IMAGE_DEFAULTS["height"]
 
     def test_merged_video_defaults_reresolve_for_t2i(self):
         """The regression this contract exists for: values merged from the
@@ -427,14 +539,14 @@ class TestInferModeResolution:
         selects text-to-image."""
         req = _merged_request(
             "image",
-            height=COSMOS3_720P_PARAMS["height"],
-            width=COSMOS3_720P_PARAMS["width"],
-            num_inference_steps=COSMOS3_720P_PARAMS["num_inference_steps"],
-            guidance_scale=COSMOS3_720P_PARAMS["guidance_scale"],
+            height=QWEN3_VIDEO_DEFAULTS["height"],
+            width=QWEN3_VIDEO_DEFAULTS["width"],
+            num_inference_steps=QWEN3_VIDEO_DEFAULTS["num_inference_steps"],
+            guidance_scale=QWEN3_VIDEO_DEFAULTS["guidance_scale"],
         )
         got = self._captured_forward_kwargs(_bare_pipeline(), req)
         for field in ("height", "width", "num_inference_steps", "guidance_scale"):
-            assert got[field] == COSMOS3_T2I_PARAMS[field]
+            assert got[field] == QWEN3_IMAGE_DEFAULTS[field]
 
     def test_distilled_merged_steps_survive_reresolution(self):
         """Distilled steps/guidance are checkpoint facts, not mode defaults:
@@ -446,11 +558,11 @@ class TestInferModeResolution:
 
     def test_caller_values_survive_a_mode_switch(self):
         """An explicitly assigned value outranks the mode table."""
-        req = _merged_request("image", height=COSMOS3_720P_PARAMS["height"])
+        req = _merged_request("image", height=QWEN3_VIDEO_DEFAULTS["height"])
         req.params.width = 777  # caller assignment marks it
         got = self._captured_forward_kwargs(_bare_pipeline(), req)
         assert got["width"] == 777
-        assert got["height"] == COSMOS3_T2I_PARAMS["height"]
+        assert got["height"] == QWEN3_IMAGE_DEFAULTS["height"]
 
 
 class TestDefaultMarksThroughRealPath:
@@ -485,14 +597,14 @@ class TestDefaultMarksThroughRealPath:
     def test_default_params_are_concrete_yet_unmarked(self):
         params = self._visual_gen(_bare_pipeline()).default_params
         for field in self.MODE_FIELDS:
-            assert getattr(params, field) == COSMOS3_720P_PARAMS[field]
+            assert getattr(params, field) == QWEN3_VIDEO_DEFAULTS[field]
             assert field not in params.model_fields_set
 
     def test_merge_defaults_fills_without_marking(self):
         pipeline = _bare_pipeline()
         req = self._merge(pipeline, VisualGenParams())
         for field in self.MODE_FIELDS:
-            assert getattr(req.params, field) == COSMOS3_720P_PARAMS[field]
+            assert getattr(req.params, field) == QWEN3_VIDEO_DEFAULTS[field]
             assert field not in req.params.model_fields_set
 
     def test_assignment_marks_the_field(self):
@@ -511,7 +623,7 @@ class TestDefaultMarksThroughRealPath:
         ):
             assert "width" in clone.model_fields_set, label
             assert "height" not in clone.model_fields_set, label
-            assert clone.height == COSMOS3_720P_PARAMS["height"], label
+            assert clone.height == QWEN3_VIDEO_DEFAULTS["height"], label
 
     def test_full_chain_mode_switch_resolves_to_t2i(self):
         """default_params -> switch mode -> deep copy -> pickle -> merge -> infer."""
@@ -527,17 +639,16 @@ class TestDefaultMarksThroughRealPath:
         pipeline.infer(req)
 
         for field in self.MODE_FIELDS:
-            assert captured[field] == COSMOS3_T2I_PARAMS[field]
+            assert captured[field] == QWEN3_IMAGE_DEFAULTS[field]
 
 
 class TestPipelineSchedulerLoading:
     def test_distilled_checkpoint_loads_flow_match(self, tmp_path):
         _write_scheduler_config(tmp_path, DISTILLED_SCHEDULER_CONFIG)
+        _write_trained_config(tmp_path, False)
         pipeline = _bare_pipeline()
 
-        pipeline.load_standard_components(
-            str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
-        )
+        _load_scheduler(pipeline, tmp_path)
 
         assert isinstance(pipeline.scheduler, FlowMatchEulerDiscreteScheduler)
         assert pipeline.sampling.is_distilled
@@ -545,11 +656,10 @@ class TestPipelineSchedulerLoading:
 
     def test_base_checkpoint_loads_unipc(self, tmp_path):
         _write_scheduler_config(tmp_path, UNIPC_SCHEDULER_CONFIG)
+        _write_trained_config(tmp_path, False)
         pipeline = _bare_pipeline()
 
-        pipeline.load_standard_components(
-            str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
-        )
+        _load_scheduler(pipeline, tmp_path)
 
         assert isinstance(pipeline.scheduler, UniPCMultistepScheduler)
         assert not pipeline.sampling.is_distilled
@@ -557,11 +667,10 @@ class TestPipelineSchedulerLoading:
 
     def test_audio_scheduler_is_separate_same_class_instance(self, tmp_path):
         _write_scheduler_config(tmp_path, DISTILLED_SCHEDULER_CONFIG)
+        _write_trained_config(tmp_path, False)
         pipeline = _bare_pipeline(audio_gen=True)
 
-        pipeline.load_standard_components(
-            str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
-        )
+        _load_scheduler(pipeline, tmp_path)
 
         assert isinstance(pipeline.audio_scheduler, FlowMatchEulerDiscreteScheduler)
         assert pipeline.audio_scheduler is not pipeline.scheduler
@@ -569,10 +678,26 @@ class TestPipelineSchedulerLoading:
 
 class TestWarmupAndForwardValidation:
     def test_warmup_steps_follow_distilled_schedule(self):
-        assert _bare_pipeline(sampling=_distilled_policy()).default_warmup_steps == 4
+        pipeline = _bare_pipeline(sampling=_distilled_policy(), transformer=SimpleNamespace())
+        assert pipeline.default_warmup_steps == 4
 
     def test_warmup_steps_base_default(self):
-        assert _bare_pipeline().default_warmup_steps == 2  # BasePipeline default
+        pipeline = _bare_pipeline(transformer=SimpleNamespace())
+        assert pipeline.default_warmup_steps == 2  # BasePipeline default
+
+    def test_warmup_steps_reach_the_middle_of_a_step_policy(self):
+        """Both steps of a two-step warmup sit in a 3/3 policy's edge windows,
+        so warmup would never run the FP8 path; one step past both windows does."""
+        policy = SimpleNamespace(first_steps=3, last_steps=3)
+        pipeline = _bare_pipeline(transformer=SimpleNamespace(step_precision_controller=policy))
+        assert pipeline.default_warmup_steps == 7
+
+        # A distilled checkpoint still runs only its fixed schedule length.
+        pipeline = _bare_pipeline(
+            sampling=_distilled_policy(),
+            transformer=SimpleNamespace(step_precision_controller=policy),
+        )
+        assert pipeline.default_warmup_steps == 4
 
     @pytest.mark.parametrize(
         "policy_factory, expected_guidance",
@@ -623,7 +748,7 @@ class TestWarmupAndForwardValidation:
                 prompt="x",
                 seed=0,
                 use_guardrails=False,
-                image="frame.png",
+                image=torch.zeros(3, 32, 32),
                 **sampling_kwargs,
             )
 
@@ -766,9 +891,10 @@ class TestDistilledConditioningAnchor:
 
         latents = torch.arange(48, dtype=torch.float32).reshape(1, 4, 3, 2, 2)
         untouched = latents[:, :, 1:].clone()
-        returned = post_step_fn(latents)
+        returned, extra = post_step_fn(latents, None)
 
         assert returned is latents, "must write in place, not copy"
+        assert extra is None, "extra-stream latents pass through untouched"
         assert torch.all(latents[:, :, 0:1] == self.CLEAN)
         assert torch.equal(latents[:, :, 1:], untouched)
 
@@ -782,7 +908,7 @@ class TestDistilledConditioningAnchor:
         latents = torch.zeros(1, 4, 3, 2, 2, dtype=torch.float32)
 
         with pytest.raises(RuntimeError, match="must match the denoised latents"):
-            post_step_fn(latents)
+            post_step_fn(latents, None)
 
     def test_anchor_accepts_matching_dtype(self):
         pipeline = _bare_pipeline(sampling=_distilled_policy())
@@ -791,7 +917,7 @@ class TestDistilledConditioningAnchor:
         )
         latents = torch.zeros(1, 4, 3, 2, 2, dtype=torch.bfloat16)
 
-        post_step_fn(latents)
+        post_step_fn(latents, None)
         assert torch.all(latents[:, :, 0:1] == self.CLEAN)
 
     def _run_denoise(self, with_anchor: bool):
@@ -922,7 +1048,7 @@ class TestForwardConditioningWiring:
         post_step_fn = captured["post_step_fn"]
         assert post_step_fn is not None
         latents = torch.zeros(1, 4, self.T_LAT, self.H_LAT, self.W_LAT)
-        post_step_fn(latents)
+        post_step_fn(latents, None)
         assert torch.all(latents[:, :, 0:1] == self.CLEAN)
         assert torch.all(latents[:, :, 1:] == 0.0)
 
@@ -935,46 +1061,88 @@ class TestForwardConditioningWiring:
         self._forward(pipeline, image=None)
         assert captured["post_step_fn"] is None
 
+    def test_resolved_guidance_interval_reaches_denoise(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pipeline, captured = self._wiring_pipeline()
+        original_request = pipeline.resolver.request
+        expected_interval = (123.0, 456.0)
+
+        def request_with_interval(params: RequestParameters) -> RequestParameters:
+            assert params.guidance_interval is None
+            return dataclasses.replace(
+                original_request(params), guidance_interval=expected_interval
+            )
+
+        monkeypatch.setattr(pipeline.resolver, "request", request_with_interval)
+
+        self._forward(pipeline, image=None)
+
+        assert captured["guidance_interval"] == expected_interval
+
 
 class TestSystemPromptDefault:
-    """use_system_prompt defaults are checkpoint-declared via model_index.json."""
+    """use_system_prompt default: config.json's vlm_config, else model_index.json."""
 
     def _write_model_index(self, checkpoint_dir: Path, content: dict) -> None:
-        with open(checkpoint_dir / "model_index.json", "w") as f:
-            json.dump(content, f)
+        write_checkpoint_files(checkpoint_dir, {MODEL_INDEX_FILE: content})
 
     def _loaded_pipeline(self, tmp_path) -> Cosmos3OmniMoTPipeline:
         _write_scheduler_config(tmp_path, DISTILLED_SCHEDULER_CONFIG)
         pipeline = _bare_pipeline()
-        pipeline.load_standard_components(
-            str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
-        )
+        _load_scheduler(pipeline, tmp_path)
         return pipeline
 
     def test_checkpoint_declared_true(self, tmp_path):
         self._write_model_index(tmp_path, {"default_use_system_prompt": True})
         pipeline = self._loaded_pipeline(tmp_path)
 
-        assert pipeline.default_use_system_prompt is True
+        assert pipeline.resolver.config().prompt.use_system_prompt is True
         # The published spec default stays None ("model decides"): the executor
         # materializes spec defaults into every request, so publishing the
         # checkpoint boolean here would destroy "unset" before forward() could
-        # resolve it by mode. The checkpoint value lives on the pipeline.
+        # resolve it by mode. The checkpoint value lives in the resolver.
         assert pipeline.extra_param_specs["use_system_prompt"].default is None
         # The shared spec table must stay untouched.
         from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_EXTRA_SPECS
 
         assert COSMOS3_EXTRA_SPECS["use_system_prompt"].default is None
 
-    def test_missing_model_index_keeps_false(self, tmp_path):
-        pipeline = self._loaded_pipeline(tmp_path)
-        assert pipeline.default_use_system_prompt is False
-        assert pipeline.extra_param_specs["use_system_prompt"].default is None
-
-    def test_model_index_without_field_keeps_false(self, tmp_path):
+    def test_undeclared_system_prompt_is_a_load_error(self, tmp_path):
+        with pytest.raises(ValueError, match="cannot resolve prompt.use_system_prompt"):
+            self._loaded_pipeline(tmp_path)
         self._write_model_index(tmp_path, {"_class_name": "Cosmos3OmniPipeline"})
+        _write_trained_config(tmp_path, None)
+        with pytest.raises(ValueError, match="cannot resolve prompt.use_system_prompt"):
+            self._loaded_pipeline(tmp_path)
+
+    def test_rejected_settings_fail_before_the_weights_are_read(self, tmp_path):
+        # No transformer directory exists, so reaching the weights would raise
+        # FileNotFoundError; the settings error comes first.
+        _write_scheduler_config(tmp_path, DISTILLED_SCHEDULER_CONFIG)
+        with pytest.raises(ValueError, match="cannot resolve prompt.use_system_prompt"):
+            _bare_pipeline().load_transformer_weights(str(tmp_path))
+
+    def test_components_need_the_settings_first(self, tmp_path):
+        _write_scheduler_config(tmp_path, DISTILLED_SCHEDULER_CONFIG)
+        _write_trained_config(tmp_path, False)
+        with pytest.raises(RuntimeError, match="has not been loaded"):
+            _bare_pipeline(resolver=None).load_standard_components(
+                str(tmp_path), torch.device("cpu"), skip_components=SKIP_NON_SCHEDULER
+            )
+
+    @pytest.mark.parametrize("trained", [False, True])
+    def test_trained_config_wins_over_model_index(self, tmp_path, trained):
+        self._write_model_index(tmp_path, {"default_use_system_prompt": not trained})
+        _write_trained_config(tmp_path, trained)
         pipeline = self._loaded_pipeline(tmp_path)
-        assert pipeline.default_use_system_prompt is False
+        assert pipeline.resolver.config().prompt.use_system_prompt is trained
+
+    def test_trained_config_without_key_keeps_model_index(self, tmp_path):
+        self._write_model_index(tmp_path, {"default_use_system_prompt": True})
+        _write_trained_config(tmp_path, None)
+        pipeline = self._loaded_pipeline(tmp_path)
+        assert pipeline.resolver.config().prompt.use_system_prompt is True
 
     def _captured_use_system_prompt(self, pipeline, extra_params):
         captured = {}
@@ -1045,6 +1213,124 @@ class TestSystemPromptDefault:
         assert captured.get("use_system_prompt") is None
 
 
+class TestSystemPromptResolution:
+    @pytest.mark.parametrize(
+        "requested,checkpoint_default,is_v2v,is_transfer,expected",
+        [
+            (None, False, False, False, False),
+            (None, True, False, False, True),
+            (None, False, True, False, True),
+            (None, True, True, True, False),
+            (True, False, False, True, True),
+            (False, True, True, False, False),
+        ],
+    )
+    def test_resolution_precedence(
+        self, requested, checkpoint_default, is_v2v, is_transfer, expected
+    ):
+        resolver = bare_resolver(QWEN3_RECIPE.name, use_system_prompt=checkpoint_default)
+        resolved = resolver.request(
+            RequestParameters(is_v2v=is_v2v, is_transfer=is_transfer, use_system_prompt=requested)
+        )
+        assert resolved.use_system_prompt is expected
+
+
+class TestRequestCompatibility:
+    DEFAULTS = {
+        "output_type": "video",
+        "image": None,
+        "video": None,
+        "action_mode": None,
+        "action_gen": False,
+        "audio_gen": False,
+        "enable_audio": False,
+        "transfer_config": None,
+    }
+
+    @pytest.mark.parametrize(
+        "overrides,error",
+        [
+            ({"action_mode": "policy"}, "does not enable action_gen"),
+            (
+                {"action_mode": "policy", "action_gen": True, "enable_audio": True},
+                "joint action and audio",
+            ),
+            ({"image": object(), "video": b"video"}, "not both image and video"),
+            ({"output_type": "image", "video": b"video"}, "supported only for video outputs"),
+            (
+                {"action_mode": "policy", "action_gen": True, "transfer_config": object()},
+                "cannot be combined with transfer inference",
+            ),
+            (
+                {"output_type": "image", "transfer_config": object()},
+                "supported only for video outputs",
+            ),
+            (
+                {"enable_audio": True, "transfer_config": object()},
+                "cannot be combined with sound generation",
+            ),
+            (
+                {"image": object(), "transfer_config": object()},
+                "cannot be combined with an image reference",
+            ),
+            (
+                {"output_type": "image", "image": object()},
+                "does not accept an image input",
+            ),
+            (
+                {"output_type": "image", "action_mode": "policy", "action_gen": True},
+                "does not support output_type='image'",
+            ),
+            ({"enable_audio": True}, "no audio tower"),
+            (
+                {"image": torch.zeros(1), "action_mode": "policy", "action_gen": True},
+                "does not support tensor image/video inputs",
+            ),
+            (
+                {"video": torch.zeros(1), "action_mode": "policy", "action_gen": True},
+                "does not support tensor image/video inputs",
+            ),
+            (
+                {"video": "video.mp4", "action_mode": "inverse_dynamics", "action_gen": True},
+                "inverse_dynamics requires encoded MP4/AVI bytes",
+            ),
+            ({"video": "video.mp4"}, "V2V reference must be encoded MP4/AVI bytes"),
+            ({"image": object()}, "image.*must be a PIL.Image"),
+        ],
+    )
+    def test_rejects_incompatible_workflows(self, overrides, error):
+        values = {**self.DEFAULTS, **overrides}
+        with pytest.raises(ValueError, match=error):
+            _validate_request_compatibility(**values)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {"image": b"image"},
+            {"image": torch.zeros(1)},
+            {"video": b"video"},
+            {"output_type": "image", "enable_audio": True},
+            {"enable_audio": True, "audio_gen": True},
+            {"image": b"image", "action_mode": "policy", "action_gen": True},
+            {"video": b"video", "transfer_config": object()},
+        ],
+    )
+    def test_accepts_supported_workflows(self, overrides):
+        _validate_request_compatibility(**{**self.DEFAULTS, **overrides})
+
+    def test_forward_rejects_action_with_transfer_before_preparation(self):
+        pipeline = _bare_pipeline(action_gen=True)
+
+        with pytest.raises(ValueError, match="cannot be combined with transfer inference"):
+            pipeline.forward(
+                prompt="x",
+                action_mode="policy",
+                transfer_config=object(),
+                use_guardrails=False,
+            )
+
+
 class TestAudioWeightPresenceGuard:
     """enable_audio=True must fail loudly when the checkpoint ships no audio
     tower — a weight-presence guard, not a workflow restriction."""
@@ -1092,8 +1378,7 @@ class TestAudioWeightPresenceGuard:
 
 class TestRegistryDispatch:
     def test_model_index_class_name_dispatches(self, tmp_path):
-        with open(tmp_path / "model_index.json", "w") as f:
-            json.dump({"_class_name": "Cosmos3OmniPipeline"}, f)
+        write_checkpoint_files(tmp_path, {MODEL_INDEX_FILE: {"_class_name": "Cosmos3OmniPipeline"}})
         assert AutoPipeline._detect_from_checkpoint(str(tmp_path)) == "Cosmos3OmniMoTPipeline"
 
     def test_hf_id_registered(self):
@@ -1135,10 +1420,10 @@ class TestDistilledForwardDefaults:
             pipeline.forward(
                 prompt="a distilled render",
                 negative_prompt="",
-                num_frames=COSMOS3_720P_PARAMS["num_frames"],
+                num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
                 seed=1,
                 max_sequence_length=8,
-                frame_rate=COSMOS3_720P_PARAMS["frame_rate"],
+                frame_rate=QWEN3_VIDEO_DEFAULTS["frame_rate"],
                 use_duration_template=False,
                 use_resolution_template=False,
                 use_system_prompt=False,
@@ -1153,12 +1438,12 @@ class TestDistilledForwardDefaults:
         assert f"num_inference_steps={len(DISTILLED_SIGMAS)}" in dims
         assert f"guidance_scale={DISTILLED_GUIDANCE_SCALE:.2f}" in dims
         # The base video table's values must not have been substituted.
-        assert f"num_inference_steps={COSMOS3_720P_PARAMS['num_inference_steps']}" not in dims
-        assert f"guidance_scale={COSMOS3_720P_PARAMS['guidance_scale']:.2f}" not in dims
+        assert f"num_inference_steps={QWEN3_VIDEO_DEFAULTS['num_inference_steps']}" not in dims
+        assert f"guidance_scale={QWEN3_VIDEO_DEFAULTS['guidance_scale']:.2f}" not in dims
 
     def test_base_checkpoint_still_uses_the_mode_table(self, monkeypatch):
-        """The checkpoint-first step must be a no-op for a base checkpoint:
-        ``generation_default_overrides()`` is empty, so the mode tables win."""
+        """The checkpoint-first step must be a no-op for a base checkpoint: there is no
+        fixed schedule, so the mode tables win."""
         import tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 as mod
 
         pipeline = _bare_pipeline()
@@ -1179,20 +1464,20 @@ class TestDistilledForwardDefaults:
             pipeline.forward(
                 prompt="a base render",
                 negative_prompt="",
-                num_frames=COSMOS3_720P_PARAMS["num_frames"],
+                num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
                 num_inference_steps=None,
                 guidance_scale=None,
                 seed=1,
                 max_sequence_length=8,
-                frame_rate=COSMOS3_720P_PARAMS["frame_rate"],
+                frame_rate=QWEN3_VIDEO_DEFAULTS["frame_rate"],
                 use_duration_template=False,
                 use_resolution_template=False,
                 use_system_prompt=False,
                 use_guardrails=False,
             )
         dims = next(line for line in lines if "Cosmos3 generation dims" in line)
-        assert f"num_inference_steps={COSMOS3_720P_PARAMS['num_inference_steps']}" in dims
-        assert f"guidance_scale={COSMOS3_720P_PARAMS['guidance_scale']:.2f}" in dims
+        assert f"num_inference_steps={QWEN3_VIDEO_DEFAULTS['num_inference_steps']}" in dims
+        assert f"guidance_scale={QWEN3_VIDEO_DEFAULTS['guidance_scale']:.2f}" in dims
 
 
 class TestSystemPromptSurvivesDefaultMerge:
@@ -1208,8 +1493,7 @@ class TestSystemPromptSurvivesDefaultMerge:
         from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor
         from tensorrt_llm.visual_gen.params import VisualGenParams
 
-        pipeline = _bare_pipeline()
-        pipeline.default_use_system_prompt = False  # base checkpoint
+        pipeline = _bare_pipeline()  # base checkpoint: no system prompt
         pipeline.derive_output_size_from_reference = False
         executor = object.__new__(DiffusionExecutor)
         executor.pipeline = pipeline

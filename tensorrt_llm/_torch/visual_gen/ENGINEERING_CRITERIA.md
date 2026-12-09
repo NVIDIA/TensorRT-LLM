@@ -109,8 +109,8 @@ when to reach for which knob — material that survives releases.
    is the cautionary tale.
 5. **Developer guides co-locate with code.** Long-form subsystem
    guidance lives next to the code it governs (precedent:
-   [`ATTENTION_DEVELOPER_GUIDE.md`](../modules/ATTENTION_DEVELOPER_GUIDE.md),
-   [`MOE_DEVELOPER_GUIDE.md`](../modules/fused_moe/MOE_DEVELOPER_GUIDE.md)).
+   [`ATTENTION_DEVELOPER_GUIDE.md`](../attention/ATTENTION_DEVELOPER_GUIDE.md),
+   [`MOE_DEVELOPER_GUIDE.md`](../moe/fused_moe/MOE_DEVELOPER_GUIDE.md)).
 
 ## 5. Tests
 
@@ -130,6 +130,9 @@ Where tests live:
 1. **Tiers.** A cheap **sanity** check (content was generated, valid
    shape, non-black frame) runs broadly; the **quality gate** (LPIPS
    against a reference) runs where quality matters.
+   Below E2E, **component tests** compare one model component with a
+   feature on against a same-job reference by rel-L2; see the
+   [component test methodology](../../../tests/unittest/_torch/visual_gen/README.md).
 2. **Keep E2E cheap.** Reduced denoising steps and resolution are
    typical (FLUX 4 steps, LTX-2 8 steps, 256×256). Variant matrices
    stay offline.

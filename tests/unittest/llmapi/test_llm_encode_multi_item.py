@@ -20,15 +20,15 @@ import torch
 from transformers import AutoTokenizer
 from utils.util import assert_no_cuda_sync
 
-import tensorrt_llm._torch.attention_backend.flashinfer as trtllm_flashinfer
+import tensorrt_llm._torch.attention.backends.flashinfer as trtllm_flashinfer
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.attention_backend import AttentionMetadata
+from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Model
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm.llmapi.llm import EncoderOutput, PromptInputs
 
-from .test_llm import get_model_path
+from .model_paths import get_model_path
 
 
 def _build_prompt(

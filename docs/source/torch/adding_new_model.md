@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-->
+
 # Adding a New Model in PyTorch Backend
 
 ## Table of Contents
@@ -6,6 +11,7 @@
 3. [Step-by-Step Guide](#step-by-step-guide)
     1. [Model Configuration](#model-configuration)
     2. [Model Definition](#model-definition)
+        1. [Multimodal Encoder Parallelism](#multimodal-encoder-parallelism)
     3. [Weight Loading](#weight-loading)
     4. [Model Registration](#model-registration)
         1. [Core Models](#core-models)
@@ -14,6 +20,10 @@
 ## Introduction
 
 This guide provides a step-by-step process for adding a new model in PyTorch Backend.
+
+For multimodal models, also follow the
+[multimodal onboarding guide](../developer-guide/multimodal.md#onboarding-a-model)
+for processor metadata, payload selection, encoder scheduling, and E/P handoff.
 
 ## Prerequisites
 
@@ -49,10 +59,10 @@ from typing import Optional
 
 import torch
 from torch import nn
-from tensorrt_llm._torch.attention_backend import AttentionMetadata
+from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.modules.attention import Attention
+from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
 
 from configuration_mymodel import MyConfig
@@ -104,7 +114,7 @@ class MyModelForCausalLM(DecoderModelForCausalLM[MyModel, MyConfig]):
                          vocab_size=model_config.pretrained_config.vocab_size)
 ```
 
-Note that `MyAttention` inherits from our `Attention` module (in `tensorrt_llm/_torch/modules/attention.py`), so that the attention computation is compatible with our PyTorch runtime. Related to this, module inputs should also be adapted:
+Note that `MyAttention` inherits from our `Attention` module (in `tensorrt_llm/_torch/attention/attention.py`), so that the attention computation is compatible with our PyTorch runtime. Related to this, module inputs should also be adapted:
 
 - The `attn_metadata` stores the metadata from the batched input and KV cache for the attention backend. It is created by and passed from the runtime, and model developers need to ensure that `attn_metadata` is correctly passed to the attention module.
 - The input tensors (i.e., `input_ids`, `position_ids`, `hidden_states`) are in the packed mode. The first dimension corresponds to the number of tokens in a batch.
@@ -114,10 +124,31 @@ Additionally, `MyDecoderLayer`, `MyModel`, and `MyModelForCausalLM` are subclass
 Optionally, you may replace the native PyTorch modules with our implementations to enable features or achieve higher performance:
 - `Linear` (in `tensorrt_llm/_torch/modules/linear.py`): Enables tensor parallelism and quantization.
 - `Embedding` (in `tensorrt_llm/_torch/modules/embedding.py`): Enables tensor parallelism for embedding.
-- `RotaryEmbedding` (in `tensorrt_llm/_torch/modules/rotary_embedding.py`): Enables performant rotary embedding.
+- `RotaryEmbedding` (in `tensorrt_llm/_torch/attention/rotary_embedding.py`): Enables performant rotary embedding.
 - `RMSNorm` (in `tensorrt_llm/_torch/modules/rms_norm.py`): Enables performant RMS norm.
 
 For a concrete reference, check out `tensorrt_llm/_torch/models/modeling_llama.py`.
+
+#### Multimodal Encoder Parallelism
+
+Set `supports_mm_encoder_data_parallel = True` on a `MultimodalModelMixin`
+model after implementing these two contracts.
+
+1. Build the encoder towers and projectors from
+   `make_multimodal_encoder_model_config(model_config)`. Layers that shard
+   weights use this config's mapping when building and loading those weights.
+   Unsharded towers run a full copy on each rank of the replica.
+2. Route encoder execution through the final mixin entry `_run_multimodal_encoder`.
+   The shared `prepare_multimodal_inputs` path already uses it. A model with
+   its own `forward` passes `encoder_forward_fn=self._run_multimodal_encoder`
+   to `get_multimodal_embeddings`. Implement `encode_multimodal_inputs` to
+   encode the items passed to the replica and return their embeddings in prompt
+   order. The mixin assigns items to replicas and gathers the output.
+
+The loader checks the flag when a user sets `encoder_data_parallel_size`.
+Sharing an encoder TP pass across attention-DP ranks also requires the
+existing `supports_mm_encoder_item_scheduling` contract.
+See [multimodal encoder parallelism](../features/parallel-strategy.md#multimodal-encoders).
 
 ### Weight Loading
 

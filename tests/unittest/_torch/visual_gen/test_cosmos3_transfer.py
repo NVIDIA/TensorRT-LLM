@@ -13,6 +13,7 @@ loudly.
 
 import os
 import pickle
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,24 +23,29 @@ os.environ["TRTLLM_DISABLE_COSMOS3_GUARDRAILS"] = "1"
 import pytest
 import torch
 import torch.nn as nn
+from cosmos3_fixtures import bare_resolver
+from test_common.visual_gen_quantization import (
+    ToyDiT,
+    assert_quantization_routes,
+    observe_quantization_paths,
+)
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_cosmos3 as pipeline_module
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import transfer as transfer_module
 from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
-    COSMOS3_720P_PARAMS,
+    COSMOS3_DEFAULTS,
     COSMOS3_EXTRA_SPECS,
-    COSMOS3_GENERATION_DEFAULTS,
     VIDEO_RES_SIZE_INFO,
+    find_closest_target_size,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
-from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import DISTILLED_GUIDANCE_SCALE
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transfer import (
     BILATERAL_D,
     BILATERAL_SIGMA_COLOR,
     BILATERAL_SIGMA_SPACE,
     _scaled_bilateral_params,
     decode_media_to_uint8_cthw,
-    find_closest_target_size,
     load_or_compute_control_frames,
     pad_temporal_frames,
     resolve_transfer_config,
@@ -49,15 +55,25 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     QWEN3_RECIPE,
     TransformerOutput,
 )
+from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer
+from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+    fixed_quant_config,
+)
 from tensorrt_llm.media.decoding import VideoStreamInfo
-from tensorrt_llm.visual_gen.params import VisualGenParams
+from tensorrt_llm.visual_gen.args import AttentionConfig, LinearQuantConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.params import MediaRef, VisualGenParams
 
 pytestmark = pytest.mark.cosmos3
 
+QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["video"]
+
 # What a plain Cosmos3 video request advertises, and so what the executor
 # merges into every request before infer() sees it.
-_ADVERTISED_VIDEO_DEFAULTS = COSMOS3_GENERATION_DEFAULTS[("qwen3", "video")]
+_ADVERTISED_VIDEO_DEFAULTS = QWEN3_VIDEO_DEFAULTS
 
 
 def _ids(value: int) -> torch.Tensor:
@@ -143,8 +159,12 @@ class StubTransformer(nn.Module):
     def __init__(self):
         super().__init__()
         self.device = torch.device("cpu")
+        self.model_config = DiffusionModelConfig(attention_metadata_state={})
         self.cached_kv = None
         self.cached_freqs_gen = None
+        self.cached_real_text_lens = None
+        self.cached_real_text_lens_host = None
+        self.cached_text_lengths_uniform = None
         self.calls = []
         self.reset_calls = 0
 
@@ -152,17 +172,33 @@ class StubTransformer(nn.Module):
         self.reset_calls += 1
         self.cached_kv = None
         self.cached_freqs_gen = None
+        self.cached_real_text_lens = None
+        self.cached_real_text_lens_host = None
+        self.cached_text_lengths_uniform = None
 
     def forward(self, *, hidden_states, timestep, raw_timestep, text_ids, text_mask, **kwargs):
-        del text_mask
         token = int(text_ids.reshape(-1)[0].item()) if text_ids.numel() else 0
+        real_text_lens = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
         control_latents = kwargs.get("control_latents")
+        offload_context = kwargs.get("offload_context")
         torch.testing.assert_close(timestep, raw_timestep / self.calls_num_train_timesteps)
-        self.calls.append({"token": token, "has_control": control_latents is not None})
+        self.calls.append(
+            {
+                "token": token,
+                "has_control": control_latents is not None,
+                "offload_context": offload_context,
+                "real_text_lens": real_text_lens.tolist(),
+            }
+        )
         if self.cached_kv is None:
             marker = torch.tensor([token], dtype=torch.float32)
             self.cached_kv = [(marker, marker + 100)]
             self.cached_freqs_gen = (marker + 200, marker + 300)
+            self.cached_real_text_lens = real_text_lens
+            self.cached_real_text_lens_host = [int(length) for length in real_text_lens.tolist()]
+            self.cached_text_lengths_uniform = True
+        else:
+            torch.testing.assert_close(self.cached_real_text_lens, real_text_lens)
         control_bonus = 100 if control_latents is not None else 0
         video = torch.full_like(hidden_states, float(token + control_bonus))
         return TransformerOutput(video=video, image=video)
@@ -177,6 +213,9 @@ class StubSamplingPolicy:
     what it was asked for; ``is_distilled`` flips the distilled contract on.
     """
 
+    native_flow_schedule = False
+    unipc_base_config = None
+
     def __init__(self, is_distilled=False, fixed_sigmas=(1.0, 0.75, 0.5, 0.25)):
         self.is_distilled = is_distilled
         self.fixed_sigmas = fixed_sigmas
@@ -184,7 +223,7 @@ class StubSamplingPolicy:
         self.step_kwargs_calls = 0
         self.flow_shift_calls = []
 
-    def set_flow_shift(self, scheduler, target_shift, use_karras_sigmas=None):
+    def set_flow_shift(self, scheduler, schedule):
         """Record the programmed shift and return the scheduler to install.
 
         Returns a distinct instance, like the real policy: the base scheduler
@@ -195,10 +234,10 @@ class StubSamplingPolicy:
         deleted helper ship green.
         """
         del scheduler
-        self.flow_shift_calls.append(target_shift)
+        self.flow_shift_calls.append(schedule.flow_shift)
         return StubScheduler()
 
-    def set_timesteps(self, scheduler, num_inference_steps, device=None):
+    def set_timesteps(self, scheduler, num_inference_steps, device=None, schedule=None):
         self.set_timesteps_calls.append(num_inference_steps)
         if self.is_distilled:
             scheduler.set_timesteps(sigmas=list(self.fixed_sigmas), device=device)
@@ -208,16 +247,6 @@ class StubSamplingPolicy:
     def scheduler_step_kwargs(self, generator):
         self.step_kwargs_calls += 1
         return {"generator": generator} if self.is_distilled else {}
-
-    def generation_default_overrides(self):
-        # Mirrors the real policy rather than returning {}, so a distilled stub
-        # still overrides the table the way the checkpoint would.
-        if not self.is_distilled:
-            return {}
-        return {
-            "num_inference_steps": len(self.fixed_sigmas),
-            "guidance_scale": DISTILLED_GUIDANCE_SCALE,
-        }
 
     def num_steps(self, default):
         return len(self.fixed_sigmas) if self.is_distilled else default
@@ -233,17 +262,23 @@ def _started_timer() -> CudaPhaseTimer:
 def _make_pipeline(sampling=None):
     pipeline = Cosmos3OmniMoTPipeline.__new__(Cosmos3OmniMoTPipeline)
     nn.Module.__init__(pipeline)
+    # __new__ skips BasePipeline.__init__, which is where ``_device`` is set.
+    pipeline._device = torch.device("cpu")
     pipeline.transformer = StubTransformer()
     # __new__ skips __init__, which is where the real pipeline resolves this
     # from the transformer config; the mode-defaults tables are keyed on it.
     pipeline.family = QWEN3_RECIPE.name
+    pipeline.resolver = bare_resolver(QWEN3_RECIPE.name)
     pipeline.scheduler = StubScheduler()
     pipeline.sampling = sampling or StubSamplingPolicy()
     pipeline.safety_checker = None
-    pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.float32, cpu_offload_config=None)
+    pipeline.offloader = PipelineOffloader(pipeline)
     pipeline.vae_scale_factor_temporal = 4
     pipeline._guidance_scale = None
     pipeline._num_timesteps = None
+    pipeline._is_warmup = False
+    pipeline._profiler = VisualGenProfiler()
     # Stub VAE encode: temporal subsample stands in for compression.
     pipeline._encode_video_tensor = lambda video: video[:, :, :: pipeline.vae_scale_factor_temporal]
     return pipeline
@@ -272,9 +307,27 @@ class TestTransferConfig:
         merged = resolve_transfer_config({"edge": True}, _merged_req(guidance_scale=7.0))
         assert merged.guidance_scale == 3.0
         assert cfg.control_guidance == 1.5
-        assert cfg.flow_shift == 10.0
+        # Only a caller's shift lands in the config; the row's default sits behind
+        # the checkpoint scheduler's shift and is applied by the pipeline.
+        assert cfg.flow_shift is None
+        assert resolve_transfer_config({"edge": True, "flow_shift": 4.0}, _req()).flow_shift == 4.0
         assert cfg.num_video_frames_per_chunk == 93
         assert cfg.share_vision_temporal_positions is True
+
+    @pytest.mark.parametrize("hints", [("edge", "blur"), ("seg", "wsm"), ("edge", "blur", "depth")])
+    def test_two_or_more_controls_use_the_mixed_row(self, hints):
+        """A mixed request does not combine the controls' rows and does not fall
+        back to the generic video values: it has its own row."""
+        mixed = COSMOS3_DEFAULTS["qwen3"]["transfer"]["mixed"]
+        extra = {key: {"control": b"clip"} for key in hints}
+        cfg = resolve_transfer_config(extra, _req())
+        assert cfg.guidance_scale == mixed["guidance_scale"]
+        assert cfg.control_guidance == mixed["control_guidance"]
+        assert transfer_module.transfer_defaults(cfg.hints) is mixed
+        explicit = resolve_transfer_config(
+            {**extra, "control_guidance": 2.5}, _req(guidance_scale=4.0)
+        )
+        assert (explicit.guidance_scale, explicit.control_guidance) == (4.0, 2.5)
 
     def test_control_directive_is_appended_by_default(self):
         """Reference parity: cosmos-framework names the active control modality
@@ -416,20 +469,24 @@ class TestSourceDerivedDefaults:
 
     REFERENCE = Path(__file__).parent / "test_data" / "cosmos3_v2v_ref_9f_bframes.mp4"
 
-    def _infer_req(self, _params=None, **extra):
+    def _infer_req(self, _params=None, *, video=None, **extra):
         # Executor-merged shape: num_frames/frame_rate carry pipeline defaults,
         # height/width are declared None, and nothing reads as caller intent.
         params = (
             _params
             if _params is not None
             else _merged_req(
-                num_frames=COSMOS3_720P_PARAMS["num_frames"],
-                frame_rate=COSMOS3_720P_PARAMS["frame_rate"],
-                max_sequence_length=COSMOS3_720P_PARAMS["max_sequence_length"],
+                num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
+                frame_rate=QWEN3_VIDEO_DEFAULTS["frame_rate"],
+                max_sequence_length=QWEN3_VIDEO_DEFAULTS["max_sequence_length"],
                 seed=0,
             )
         )
         params.extra_params = dict(extra)
+        # The V2V reference reaches a worker resolved, so ``format="bytes"`` is
+        # the only spelling ``infer()`` can see.
+        if video is not None:
+            params.video_reference = [MediaRef(content=video, format="bytes")]
         return SimpleNamespace(params=params, prompt="a prompt")
 
     def _captured(self, req):
@@ -476,17 +533,17 @@ class TestSourceDerivedDefaults:
         monkeypatch.setattr(pipeline_module, "video_stream_info", _stub_info(320, 192))
         req = self._infer_req(video=b"stand-in")
         req.params.width = 1280
-        assert self._size(req) == (1280, COSMOS3_720P_PARAMS["height"])
+        assert self._size(req) == (1280, QWEN3_VIDEO_DEFAULTS["height"])
 
     def test_no_reference_keeps_the_mode_defaults(self):
         req = self._infer_req()
-        assert self._size(req) == (COSMOS3_720P_PARAMS["width"], COSMOS3_720P_PARAMS["height"])
+        assert self._size(req) == (QWEN3_VIDEO_DEFAULTS["width"], QWEN3_VIDEO_DEFAULTS["height"])
 
     def test_unreadable_reference_falls_back_to_defaults(self):
         # A convenience probe must not fail the request; the real decode still
         # reports the problem properly.
         req = self._infer_req(video=b"not a video container")
-        assert self._size(req) == (COSMOS3_720P_PARAMS["width"], COSMOS3_720P_PARAMS["height"])
+        assert self._size(req) == (QWEN3_VIDEO_DEFAULTS["width"], QWEN3_VIDEO_DEFAULTS["height"])
 
     def test_transfer_fits_to_a_control_when_there_is_no_video(self, monkeypatch):
         # Transfer can run on precomputed controls alone.
@@ -514,11 +571,11 @@ class TestSourceDerivedDefaults:
     def test_default_stands_without_a_usable_source_rate(self, monkeypatch):
         monkeypatch.setattr(pipeline_module, "video_stream_info", _stub_info(192, 320, None))
         req = self._infer_req(video=b"stand-in")
-        assert self._captured(req)["frame_rate"] == COSMOS3_720P_PARAMS["frame_rate"]
+        assert self._captured(req)["frame_rate"] == QWEN3_VIDEO_DEFAULTS["frame_rate"]
 
     def test_default_stands_without_a_reference(self):
         assert (
-            self._captured(self._infer_req())["frame_rate"] == (COSMOS3_720P_PARAMS["frame_rate"])
+            self._captured(self._infer_req())["frame_rate"] == (QWEN3_VIDEO_DEFAULTS["frame_rate"])
         )
 
 
@@ -674,6 +731,31 @@ class TestTransferControlPayloads:
 # =============================================================================
 
 
+def _make_step_ignore_pipeline(linear_steps=(1,), attention_steps=(2,)):
+    pipeline = _make_pipeline()
+    config = DiffusionModelConfig(
+        component_name="transformer",
+        quant_config=LinearQuantConfig(quant_algo="FP8", ignore_steps=list(linear_steps)),
+        dynamic_weight_quant=True,
+        attention=AttentionConfig(
+            backend="CUTEDSL",
+            quant_attention_config=QuantAttentionConfig(
+                qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=list(attention_steps)
+            ),
+        ),
+    )
+    schedule = TransformerQuantSchedule.from_config(config)
+    dispatcher = TransformerQuantDispatcher(schedule)
+    for ignored in (False, True):
+        model = StubTransformer()
+        model.model_config = fixed_quant_config(config, ignored)
+        dispatcher.add(ignored, model)
+    pipeline.transformer = dispatcher.select(None)
+    pipeline._transformer_quant_dispatchers = nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+    return pipeline, dispatcher
+
+
 class TestDiffuseTransferCFG:
     def _run(self, pipeline, *, timesteps, guidance_scale, control_guidance, **overrides):
         latents = torch.zeros(1, 2, 1, 1, 1)
@@ -714,6 +796,20 @@ class TestDiffuseTransferCFG:
             (1, True),
         ]
         torch.testing.assert_close(result, torch.full_like(latents, 254.0))
+
+    def test_passes_offload_context_to_each_transformer_branch(self):
+        pipeline = _make_pipeline()
+
+        def offload_context(_component_name):
+            return nullcontext()
+
+        pipeline.offloader.context_if_requested = offload_context
+        self._run(pipeline, timesteps=[7], guidance_scale=3.0, control_guidance=1.5)
+
+        assert len(pipeline.transformer.calls) == 3
+        assert all(
+            call["offload_context"] is offload_context for call in pipeline.transformer.calls
+        )
 
     def test_skips_idle_cfg_branches(self):
         control_only = _make_pipeline()
@@ -756,6 +852,101 @@ class TestDiffuseTransferCFG:
             (2, True),
         ]
         torch.testing.assert_close(result, torch.full_like(latents, 508.0))
+
+    def test_restores_text_lengths_with_each_branch_cache(self):
+        pipeline = _make_pipeline()
+        self._run(
+            pipeline,
+            timesteps=[7, 3],
+            guidance_scale=3.0,
+            control_guidance=1.0,
+            cond_ids=torch.tensor([[2, 2]], dtype=torch.long),
+            cond_mask=torch.tensor([[1, 1]], dtype=torch.long),
+            uncond_ids=torch.tensor([[1, 0]], dtype=torch.long),
+            uncond_mask=torch.tensor([[1, 0]], dtype=torch.long),
+        )
+
+        assert [call["real_text_lens"] for call in pipeline.transformer.calls] == [
+            [2],
+            [1],
+            [2],
+            [1],
+        ]
+
+    @pytest.mark.cpu_only
+    def test_step_ignore_routes_and_isolates_branch_caches(self, monkeypatch):
+        pipeline, dispatcher = _make_step_ignore_pipeline()
+        inputs = torch.ones(1, 4, 128, dtype=torch.bfloat16)
+        cache_inputs, cache_outputs = [], []
+        for _, model in dispatcher.models():
+            model.dit = ToyDiT(block_count=1, model_config=model.model_config)
+
+            def record_forward(*, model=model, forward=model.forward, **kwargs):
+                trace.step = model.model_config.attention_metadata_state["denoise_step"][0]
+                cache_inputs.append(model.cached_kv)
+                model.dit(inputs)
+                output = forward(**kwargs)
+                cache_outputs.append(model.cached_kv)
+                return output
+
+            monkeypatch.setattr(model, "forward", record_forward)
+
+        expected = {
+            (step, f"dit.blocks.0.{component}", component): "bf16"
+            if step == ignored
+            else "quantized"
+            for component, ignored in (("linear", 1), ("attention", 2))
+            for step in range(4)
+        }
+        with observe_quantization_paths(dispatcher) as trace:
+            for _ in range(2):
+                trace.reset()
+                cache_inputs.clear()
+                cache_outputs.clear()
+                self._run(
+                    pipeline,
+                    timesteps=[900, 600, 300, 100],
+                    guidance_scale=3.0,
+                    control_guidance=1.5,
+                )
+                assert_quantization_routes(trace, expected)
+                assert len(trace.events) == 4 * 3 * 2
+                assert len(cache_inputs) == 12
+                assert all(cache is None for cache in cache_inputs[:9])
+                assert all(cache_inputs[9 + branch] is cache_outputs[branch] for branch in range(3))
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("out_of_range", [True, False], ids=["out-of-range", "forward-error"])
+    def test_step_ignore_validates_and_clears_state(self, monkeypatch, out_of_range):
+        pipeline, dispatcher = _make_step_ignore_pipeline(
+            linear_steps=(4,) if out_of_range else (1,), attention_steps=(1,)
+        )
+        if out_of_range:
+            error_type, message = ValueError, "out-of-range"
+        else:
+            bf16 = dispatcher.select(1)
+            forward = bf16.forward
+
+            def fail_forward(**kwargs):
+                forward(**kwargs)
+                raise RuntimeError("transfer forward failed")
+
+            monkeypatch.setattr(bf16, "forward", fail_forward)
+            error_type, message = RuntimeError, "transfer forward failed"
+
+        with pytest.raises(error_type, match=message):
+            self._run(
+                pipeline, timesteps=[900, 600, 300, 100], guidance_scale=3.0, control_guidance=1.5
+            )
+        assert pipeline.transformer is dispatcher.select(None)
+        for _, model in dispatcher.models():
+            state = model.model_config.attention_metadata_state
+            assert state["denoise_step"] is None
+            assert state["attention_quant_ignored"] is False
+            assert model.cached_kv is None
+            assert model.cached_freqs_gen is None
+            if out_of_range:
+                assert not model.calls
 
 
 # =============================================================================
@@ -809,6 +1000,7 @@ class TestForwardTransferChunks:
                 timer=_started_timer(),
                 transfer_config=cfg,
                 video=b"input-clip",
+                schedule=pipeline._transfer_schedule(cfg),
             )
 
         assert windows == [(0, 188)]
@@ -882,6 +1074,7 @@ class TestForwardTransferChunks:
             timer=_started_timer(),
             transfer_config=cfg,
             video=b"input-clip",
+            schedule=pipeline._transfer_schedule(cfg),
         )
 
         assert captured["conditional_frames"] == [2, 1]
@@ -1000,6 +1193,7 @@ class TestControlLengthMismatch:
             timer=_started_timer(),
             transfer_config=cfg,
             video=None,
+            schedule=pipeline._transfer_schedule(cfg),
         )
         # (B, T, H, W, C): frames are dim 1.
         assert output.video.shape[1] == 8
@@ -1024,7 +1218,7 @@ class TestTransferFrameRateResolution:
         pipeline._tokenize_prompt = lambda *a, **k: next(tokenized)
         pipeline._decode_latents_raw = lambda latents: torch.zeros(1, 3, 5, 16, 16)
 
-        params = _merged_req(frame_rate=COSMOS3_720P_PARAMS["frame_rate"], num_frames=5)
+        params = _merged_req(frame_rate=QWEN3_VIDEO_DEFAULTS["frame_rate"], num_frames=5)
         for key, value in caller.items():
             setattr(params, key, value)  # assignment marks it as caller intent
         cfg = resolve_transfer_config({**hints, "num_video_frames_per_chunk": 5}, params)
@@ -1046,6 +1240,7 @@ class TestTransferFrameRateResolution:
             timer=_started_timer(),
             transfer_config=cfg,
             video=None,
+            schedule=pipeline._transfer_schedule(cfg),
         ).frame_rate
 
     def test_source_rate_reaches_the_output(self, monkeypatch):
@@ -1073,9 +1268,9 @@ class TestTransferFrameRateResolution:
             monkeypatch,
             hints={"edge": {"control": b"clip"}},
             caller={"num_frames": 5},
-            infer_fps=COSMOS3_720P_PARAMS["frame_rate"],
+            infer_fps=QWEN3_VIDEO_DEFAULTS["frame_rate"],
         )
-        assert fps == COSMOS3_720P_PARAMS["frame_rate"]
+        assert fps == QWEN3_VIDEO_DEFAULTS["frame_rate"]
 
     def test_wsm_preset_outranks_the_source(self, monkeypatch):
         fps = self._emitted_fps(
@@ -1116,6 +1311,7 @@ class TestTransferSamplingAndSafety:
             timer=_started_timer(),
             transfer_config=cfg,
             video=None,
+            schedule=pipeline._transfer_schedule(cfg),
         )
 
     def test_control_directive_reaches_the_tokenizer(self, monkeypatch):
@@ -1149,13 +1345,39 @@ class TestTransferSamplingAndSafety:
         baseline = pipeline.scheduler
         self._run(pipeline, monkeypatch)
         assert sampling.flow_shift_calls == [
-            transfer_module.TRANSFER_DEFAULTS["edge"]["flow_shift"]
+            COSMOS3_DEFAULTS["qwen3"]["transfer"]["edge"]["flow_shift"]
         ], "transfer did not program the hint's flow shift"
         # Installed, not merely built: a bare call that drops the returned
         # scheduler leaves the previous request's schedule in place.
         assert pipeline.scheduler is not baseline, (
             "transfer built a scheduler but never installed it"
         )
+
+    TWO_CONTROLS = {"blur": {"control": b"clip"}}
+
+    @pytest.mark.parametrize("extra", [None, TWO_CONTROLS], ids=["one-control", "two-controls"])
+    def test_flow_shift_is_request_then_override_then_checkpoint_then_default(
+        self, monkeypatch, extra
+    ):
+        """The same order for one control and for several: the caller's shift, else
+        the transfer override in place of a scheduler shift of 1.0, else the
+        checkpoint scheduler's, else the request's default row."""
+        row = "mixed" if extra else "edge"
+
+        def shift(*, checkpoint=None, request=None):
+            sampling = StubSamplingPolicy()
+            pipeline = _make_pipeline(sampling=sampling)
+            pipeline.resolver = bare_resolver(QWEN3_RECIPE.name, flow_shift=checkpoint)
+            cfg_extra = dict(extra or {})
+            if request is not None:
+                cfg_extra["flow_shift"] = request
+            self._run(pipeline, monkeypatch, cfg_extra=cfg_extra)
+            return sampling.flow_shift_calls
+
+        assert shift() == [COSMOS3_DEFAULTS["qwen3"]["transfer"][row]["flow_shift"]]
+        assert shift(checkpoint=1.0) == [10.0]
+        assert shift(checkpoint=7.0) == [7.0]
+        assert shift(checkpoint=1.0, request=4.0) == [4.0]
 
     def test_schedule_is_programmed_through_the_sampling_policy(self, monkeypatch):
         """A distilled checkpoint runs a fixed sigma list, not a step count."""
@@ -1183,6 +1405,12 @@ class TestTransferSamplingAndSafety:
         pipeline = _make_pipeline()
         seen = {}
 
+        def offload_context(component_name):
+            seen["offload_component"] = component_name
+            return nullcontext()
+
+        pipeline.offloader.context_if_requested = offload_context
+
         class Checker:
             pass
 
@@ -1194,6 +1422,9 @@ class TestTransferSamplingAndSafety:
         )
         self._run(pipeline, monkeypatch, use_guardrails=True)
         assert seen.get("called"), "transfer returned generated video unscreened"
+        assert (
+            seen["offload_component"] == pipeline_module.COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT
+        )
 
     def test_phase_timings_are_populated(self, monkeypatch):
         output = self._run(_make_pipeline(), monkeypatch)
@@ -1239,5 +1470,5 @@ class TestFindClosestTargetSize:
         )
 
     def test_unknown_resolution_raises(self):
-        with pytest.raises(ValueError, match="Unknown Cosmos3 transfer resolution"):
+        with pytest.raises(ValueError, match="Unknown Cosmos3 resolution"):
             find_closest_target_size(720, 1280, 1080)

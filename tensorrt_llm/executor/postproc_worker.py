@@ -1,6 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import traceback
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
                     Optional, Union)
@@ -14,47 +16,24 @@ from ..llmapi.utils import print_traceback_on_error
 from ..logger import logger
 from ..sampling_params import SamplingParams
 from .ipc import ZeroMqQueue
-from .postprocessor_hook import load_post_processor_hook
-from .utils import ErrorResponse, bucket_responses_by_frontend, is_llm_response
+from .postprocessor_hook import (end_post_processor_hook,
+                                 load_post_processor_hook)
+from .request import PostprocArgs, PostprocParams
+from .utils import (ErrorResponse, PostprocWorkerConfig,
+                    bucket_responses_by_frontend, is_llm_response)
+
+# Re-exported for callers that import PostprocArgs from executor.postproc_worker.
+_REEXPORTS = (PostprocArgs, )
 
 if TYPE_CHECKING:
     from ..disaggregated_params import DisaggregatedParams
-    from .result import (DetokenizedGenerationResultBase, GenerationResult,
-                         GenerationResultBase, ResponseWrapper)
+    from .result import DetokenizedGenerationResultBase, GenerationResult
+    from .utils import ResponseWrapper
 
 __all__ = [
     "PostprocWorker",
     "PostprocWorkerConfig",
 ]
-
-
-@dataclass(kw_only=True)
-class PostprocArgs:
-    first_iteration: bool = True
-    num_prompt_tokens: Optional[int] = None
-    tokenizer: Optional[TransformersTokenizer] = None
-    ctx_usage: Optional[Any] = None
-
-
-@dataclass(kw_only=True)
-class PostprocParams:
-    post_processor: Callable[["GenerationResultBase", PostprocArgs], Any] = None
-    postproc_args: PostprocArgs = None
-
-
-@dataclass
-class PostprocWorkerConfig:
-    ''' The config for the postprocess worker. '''
-    num_postprocess_workers: int = 0
-    postprocess_tokenizer_dir: Optional[str] = None
-    # Dotted import path of the user post-processing hook, or
-    # None. NOTE: distinct from ``PostprocParams.post_processor``, which is the
-    # per-endpoint response *formatter* (a Callable), not this hook.
-    post_processor_hook: Optional[str] = None
-
-    @property
-    def enabled(self) -> bool:
-        return self.num_postprocess_workers > 0
 
 
 class PostprocWorker:
@@ -82,6 +61,14 @@ class PostprocWorker:
         should_abort: bool = False
         finish_reason: Optional[str] = None
         num_generated_tokens: Optional[int] = None
+        decoding_iter: int = 0
+        avg_decoded_tokens_per_iter: Optional[float] = None
+        cached_tokens: int = 0
+        ctx_computed_tokens: int = 0
+        ctx_first_begin: int = -1
+        ctx_num_chunks: int = 0
+
+    _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 
     def __init__(
         self,
@@ -105,6 +92,8 @@ class PostprocWorker:
         '''
 
         self._records: Dict[int, GenerationResult] = {}
+        self._locally_finished_client_ids: OrderedDict[int,
+                                                       None] = OrderedDict()
         self._record_creator = record_creator
         self._pull_pipe = ZeroMqQueue(address=pull_pipe_addr,
                                       is_async=True,
@@ -119,8 +108,6 @@ class PostprocWorker:
             for i, addr in enumerate(push_pipe_addrs)
         ]
         self._to_stop = asyncio.Event()
-
-        self._q = deque()
 
         # Load the tokenizer and share in all records.
         # Guard against a None tokenizer_dir: transformers'
@@ -152,8 +139,10 @@ class PostprocWorker:
         self, input: Union["PostprocWorker.Input", "ResponseWrapper"]
     ) -> [Any, Optional[dict[str, float]]]:
         ''' Handle a single response from await_response worker. '''
-        if input.rsp.result.context_logits is not None or \
-              input.rsp.result.generation_logits is not None:
+        result = input.rsp.result
+        if not isinstance(result, tllm.Result) and (
+                result.context_logits is not None
+                or result.generation_logits is not None):
             raise ValueError(
                 "Context logits or generation logits are not supposed to be "
                 "sent to postprocessing workers.")
@@ -215,6 +204,18 @@ class PostprocWorker:
                 if sub_batch:
                     await self._push_pipes[frontend_id].put_async(sub_batch)
 
+    def _end_record(self, client_id: int, reason: str) -> None:
+        """Drop the record of a request that ends without a final response.
+
+        The post-processing hook gets no final chunk for such a request, so it
+        is told through its optional ``on_request_end`` instead; otherwise any
+        per-request state the hook keeps would live as long as the worker.
+        """
+        record = self._records.pop(client_id, None)
+        if record is not None:
+            end_post_processor_hook(self._post_processor_hook, record.id,
+                                    reason)
+
     async def _mainloop(self):
         ''' The loop for handle_response and keep producing outputs. '''
 
@@ -224,15 +225,32 @@ class PostprocWorker:
                 inp, PostprocWorker.Input
             ), f"Expect PostprocWorker.Input, got {type(inp)}."
             client_id = inp.rsp.client_id
+            locally_finished = self.__dict__.setdefault(
+                "_locally_finished_client_ids", OrderedDict())
+            if client_id in locally_finished:
+                if inp.sampling_params is not None:
+                    locally_finished.pop(client_id, None)
+                else:
+                    if isinstance(inp.rsp, ErrorResponse):
+                        locally_finished.pop(client_id, None)
+                        return
+                    response_result = inp.rsp.result if is_llm_response(
+                        inp.rsp) else None
+                    if response_result is None or response_result.is_final:
+                        locally_finished.pop(client_id, None)
+                    return
             # ErrorResponse has no 'result' attribute; pass it through
             # directly so the proxy handles it via its ErrorResponse path.
             if isinstance(inp.rsp, ErrorResponse):
                 batch.append(inp.rsp)
-                self._records.pop(client_id, None)
+                self._end_record(client_id, "error")
                 return
             try:
-                is_final = inp.rsp.result.is_final if is_llm_response(
-                    inp.rsp) else True
+                response_result = inp.rsp.result if is_llm_response(
+                    inp.rsp) else None
+                engine_is_final = (response_result.is_final
+                                   if response_result else True)
+                is_final = engine_is_final
                 res, metrics, perf_metrics, disaggregated_params = await self._handle_input(
                     inp)
                 record = self._records.get(client_id)
@@ -258,9 +276,28 @@ class PostprocWorker:
                         should_abort=should_abort,
                         finish_reason=finish_reason,
                         num_generated_tokens=num_generated_tokens,
+                        decoding_iter=getattr(response_result, "decoding_iter",
+                                              0),
+                        avg_decoded_tokens_per_iter=getattr(
+                            response_result, "avg_decoded_tokens_per_iter",
+                            None),
+                        cached_tokens=getattr(response_result, "cached_tokens",
+                                              0),
+                        ctx_computed_tokens=getattr(response_result,
+                                                    "ctx_computed_tokens", 0),
+                        ctx_first_begin=getattr(response_result,
+                                                "ctx_first_begin", -1),
+                        ctx_num_chunks=getattr(response_result,
+                                               "ctx_num_chunks", 0),
                     ))
                 if is_final:
                     self._records.pop(client_id, None)
+                    if not engine_is_final:
+                        locally_finished[client_id] = None
+                        locally_finished.move_to_end(client_id)
+                        while len(locally_finished
+                                  ) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
+                            locally_finished.popitem(last=False)
             except Exception as e:
                 logger.error(
                     f"Postprocessing error for client {client_id}: {e}\n"
@@ -271,7 +308,7 @@ class PostprocWorker:
                         error_msg=f"Postprocessing error: {e}",
                         request_id=getattr(inp.rsp, 'request_id', -1),
                     ))
-                self._records.pop(client_id, None)
+                self._end_record(client_id, "postprocessing_error")
 
         while not self._to_stop.is_set():
             batch = []

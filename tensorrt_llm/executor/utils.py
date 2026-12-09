@@ -22,8 +22,10 @@ import sys
 import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Any, Callable, List, NamedTuple, Optional
+from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
+                    Union)
 
 from strenum import StrEnum
 
@@ -34,6 +36,12 @@ from ..llmapi.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                   RemoteMpiCommSessionClient)
 from ..llmapi.utils import logger_debug
 from ..logger import logger
+from ..metrics.enums import RequestEventTiming
+
+if TYPE_CHECKING:
+    from ..bindings import executor as tllm
+    from .logprobs import LogProbsResult
+    from .postproc_worker import PostprocWorker
 
 
 class LlmLauncherEnvs(StrEnum):
@@ -41,9 +49,6 @@ class LlmLauncherEnvs(StrEnum):
     TLLM_SPAWN_PROXY_PROCESS = "TLLM_SPAWN_PROXY_PROCESS"
     TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR = "TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR"
     TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY = "TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY"
-
-    # Whether to use periodical responses handler in await_responses
-    TLLM_EXECUTOR_PERIODICAL_RESP_IN_AWAIT = "TLLM_EXECUTOR_PERIODICAL_RESP_IN_AWAIT"
 
 
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY: bytes | None = None
@@ -138,6 +143,61 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
+# Machine-readable error code the OpenAI-compatible server attaches to
+# over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
+CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
+
+
+def context_length_exceeded_message(max_context_length: int,
+                                    num_prompt_tokens: int) -> str:
+    """Client-facing message for a prompt that exceeds the model context.
+
+    Mirrors OpenAI's wording so agent frameworks that pattern-match it (to
+    trigger context compaction) work unchanged. Keep in sync with
+    ``is_context_length_exceeded_message``.
+    """
+    return (
+        f"This model's maximum context length is {max_context_length} tokens. "
+        f"However, your messages resulted in {num_prompt_tokens} tokens. "
+        "Please reduce the length of the messages.")
+
+
+def check_prompt_capacity(num_prompt_tokens: int, max_prompt_len: int) -> None:
+    """Raise ValueError with the context-length message for a prompt longer than max_prompt_len."""
+    if num_prompt_tokens > max_prompt_len:
+        raise ValueError(
+            context_length_exceeded_message(
+                max_context_length=max_prompt_len,
+                num_prompt_tokens=num_prompt_tokens))
+
+
+_CONTEXT_LENGTH_EXCEEDED_RE = re.compile(
+    r"This model's maximum context length is (\d+) tokens\. "
+    r"However, your messages resulted in (\d+) tokens\.")
+
+
+def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
+    """``(max_context_length, num_prompt_tokens)`` of a ``context_length_exceeded_message``.
+
+    None if ``message`` contains none. Searched for like
+    ``is_context_length_exceeded_message`` does.
+    """
+    match = _CONTEXT_LENGTH_EXCEEDED_RE.search(message)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_context_length_exceeded_message(message: str) -> bool:
+    """True if ``message`` contains a ``context_length_exceeded_message``.
+
+    Substring search rather than equality: the message crosses the executor
+    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
+    in extra context.
+    """
+    return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
+
+
 class EngineDeadError(RuntimeError):
     """Raised by pending and new requests once the engine is known dead.
 
@@ -188,6 +248,139 @@ class ErrorResponse(NamedTuple):
     request_id: int
 
 
+class ResponseWrapper:
+    """Wrapper of runtime response with optional outputs computed post runtime.
+
+    Also carries ``RequestPerfMetrics`` alongside the response.
+    """
+
+    def __init__(self,
+                 response: Union["PostprocWorker.Output", "tllm.Response"],
+                 logprobs: Optional["LogProbsResult"] = None,
+                 request_perf_metrics: Optional[dict[str, float]] = None):
+        self._response = response
+        self.logprobs = logprobs
+        self.request_perf_metrics = request_perf_metrics
+
+    def __getattr__(self, name):
+        response = object.__getattribute__(self, '_response')
+        return getattr(response, name)
+
+    def __getstate__(self):
+        return (self._response, self.logprobs, self.request_perf_metrics)
+
+    def __setstate__(self, state):
+        self._response = state[0]
+        self.logprobs = state[1]
+        self.request_perf_metrics = state[2]
+
+
+def _build_perf_metrics_dict(
+    req_perf_metrics: "tllm.RequestPerfMetrics"
+) -> dict[RequestEventTiming, float]:
+    if not (req_perf_metrics and req_perf_metrics.timing_metrics):
+        return {}
+    metrics = {
+        RequestEventTiming.ARRIVAL_TIME:
+        req_perf_metrics.timing_metrics.arrival_time.total_seconds(),
+        RequestEventTiming.FIRST_TOKEN_TIME:
+        req_perf_metrics.timing_metrics.first_token_time.total_seconds(),
+        RequestEventTiming.FIRST_SCHEDULED_TIME:
+        req_perf_metrics.timing_metrics.first_scheduled_time.total_seconds(),
+        RequestEventTiming.LAST_TOKEN_TIME:
+        req_perf_metrics.timing_metrics.last_token_time.total_seconds(),
+        RequestEventTiming.KV_CACHE_TRANSFER_START:
+        req_perf_metrics.timing_metrics.kv_cache_transfer_start.total_seconds(),
+        RequestEventTiming.KV_CACHE_TRANSFER_END:
+        req_perf_metrics.timing_metrics.kv_cache_transfer_end.total_seconds(),
+        RequestEventTiming.KV_CACHE_SIZE:
+        req_perf_metrics.timing_metrics.kv_cache_size,
+    }
+    local_size = getattr(req_perf_metrics.timing_metrics,
+                         "kv_cache_transfer_local_size", None)
+    if local_size is not None:
+        metrics[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE] = local_size
+    local_duration = getattr(req_perf_metrics.timing_metrics,
+                             "kv_cache_transfer_local_duration", None)
+    if local_duration is not None:
+        metrics[RequestEventTiming.
+                KV_CACHE_TRANSFER_LOCAL_DURATION] = local_duration
+    return metrics
+
+
+def get_metrics_dict(
+        response: "tllm.Response") -> dict[RequestEventTiming, float]:
+    req_perf_metrics = None
+    res = response.result
+    if res:
+        if hasattr(res, '_result'):
+            if result := res.get_result():
+                req_perf_metrics = result.request_perf_metrics
+        else:
+            req_perf_metrics = res.request_perf_metrics
+    return _build_perf_metrics_dict(req_perf_metrics)
+
+
+# Methods that are explicitly implemented for multi-rank MPI/IPC executor
+# deployments and may be called via collective_rpc even when world_size > 1.
+# sleep() and wakeup() coordinate across all ranks via a dedicated control
+# communicator started in PyExecutor.start_worker(); rank-0 is the entry
+# point, so routing through the rank-0 RPC shim is correct.
+# get_memory_report() is answered by rank-0, which in the memory monitor's
+# full mode gathers the other ranks' reports over its own communicator.
+_MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
+    "get_memory_report", "get_memory_status", "sleep", "wakeup",
+    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
+})
+
+
+def _check_collective_rpc_guard(
+    model_world_size: int,
+    unique_reply_rank: Optional[int],
+    target_ranks: Optional[Union[int, List[int]]],
+    method: str = "",
+) -> None:
+    """Validate collective_rpc preconditions shared by IPC and RPC proxies.
+
+    Args:
+        model_world_size: Total number of GPU worker processes.
+        unique_reply_rank: Must be ``None`` for this shim.
+        target_ranks: Must be ``None`` for this shim.
+        method: Name of the method being invoked; used to allow selected
+            multi-rank-capable methods past the world_size guard.
+
+    Raises:
+        NotImplementedError: If ``model_world_size > 1`` and ``method`` is not
+            in :data:`_MULTI_RANK_ALLOWED_METHODS`, or if
+            ``unique_reply_rank`` or ``target_ranks`` are provided.
+    """
+    if model_world_size > 1 and method not in _MULTI_RANK_ALLOWED_METHODS:
+        raise NotImplementedError(
+            f"MPI collective_rpc does not support model_world_size > 1 for "
+            f"method '{method}'; use the Ray executor for general multi-rank "
+            "deployments, or use sleep()/wakeup() which handle multi-rank "
+            "coordination internally.")
+    if unique_reply_rank is not None or target_ranks is not None:
+        raise NotImplementedError(
+            "unique_reply_rank and target_ranks are not supported; "
+            "this shim only reaches rank-0.")
+
+
+@dataclass
+class PostprocWorkerConfig:
+    """The config for the postprocess worker."""
+    num_postprocess_workers: int = 0
+    postprocess_tokenizer_dir: Optional[str] = None
+    # Dotted import path of the user post-processing hook, or
+    # None. NOTE: distinct from ``PostprocParams.post_processor``, which is the
+    # per-endpoint response *formatter* (a Callable), not this hook.
+    post_processor_hook: Optional[str] = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.num_postprocess_workers > 0
+
+
 class IntraProcessQueue:
     ''' A Queue-like container for IPC within the same process. '''
 
@@ -234,6 +427,12 @@ class WorkerCommIpcAddrs(NamedTuple):
     # these lanes; result_queue_addr then aliases lane 0 (the launcher).
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
+    # Worker -> proxy ack channel for synchronous control requests
+    # (currently: StartProfileRequest, StopProfileRequest). Lets the
+    # HTTP /start_profile and /stop_profile handlers wait for the worker
+    # to actually finish processing the request before returning, so the
+    # documented "trace is on disk by the time /stop_profile returns
+    # 200" contract holds in the IPC-proxy deployment too.
 
 
 # Multi-frontend client_id namespacing: a FRONTEND_ID_BITS-wide frontend id
@@ -289,6 +488,15 @@ def multi_frontend_request_addr(ipc_dir: str) -> str:
 def multi_frontend_result_addr(ipc_dir: str, frontend_id: int) -> str:
     """The result lane bound by a frontend; worker/postproc PUSH-connect."""
     return f"ipc://{os.path.join(ipc_dir, f'result_{frontend_id}.sock')}"
+
+
+class PackedResponses(NamedTuple):
+    """Final responses of one attention-DP rank, pickled once for the proxy.
+
+    The leader forwards ``payload`` unopened and forgets ``client_ids``.
+    """
+    client_ids: list[int]
+    payload: bytes
 
 
 def is_llm_response(instance):

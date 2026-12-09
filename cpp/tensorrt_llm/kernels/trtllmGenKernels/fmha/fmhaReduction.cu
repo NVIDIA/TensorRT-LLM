@@ -19,6 +19,7 @@
 #include "kernelUtils.h"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/envUtils.h"
+#include <algorithm>
 #include <cuda_runtime_api.h>
 #include <float.h>
 
@@ -31,11 +32,16 @@ namespace kernels
 
 #define NumThreadsPerCta 512
 
-template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, bool IsE4m3Bmm, typename DtypeO, typename DtypePartialO>
+template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, typename DtypeO, typename DtypePartialO>
 __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha::KernelParams const params,
-    bool isTokenSparse, bool groupsTokensHeadsQ, bool supportsVarSparseMlaTopKLens, int32_t numCtasForReduction,
-    int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV)
+    bool isTokenSparse, bool groupsTokensHeadsQ, bool supportsVarSparseMlaTopKLens, float softmaxPScale,
+    int32_t numCtasForReduction, int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV)
 {
+
+// Wait for the primary kernel before any device-memory parameter or partial-buffer loads.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+#endif
 
     // clang-format off
   // The shape of partialO buffer: [batchSize, numHeadCtas, numCtasQ, numCtasKv, TileSizePerCtaQ, headDimPerCta].
@@ -82,17 +88,19 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
     }
 
     // The actual number of seqLenKv.
-    int32_t seqLenKv{params.ptrSeqLensKv[batchIdx]};
-    // Consider the causal-mask speculative decoding.
-    seqLenKv = seqLenKv - ((params.mMaxSeqLenQ - 1) - ctaIdxQ);
-    // Consider sparseAttnTopK and variable sparse MLA topK lengths.
+    int32_t seqLenKv{0};
     if (supportsVarSparseMlaTopKLens)
     {
         seqLenKv = params.ptrSparseMlaTopKLens[seqOffsetQ + ctaIdxQ * params.mNumTokensPerCtaQ];
     }
-    else if (isTokenSparse)
+    else
     {
-        seqLenKv = min(seqLenKv, params.mSparseAttnTopK);
+        // Consider the causal-mask speculative decoding.
+        seqLenKv = params.ptrSeqLensKv[batchIdx] - ((params.mMaxSeqLenQ - 1) - ctaIdxQ);
+        if (isTokenSparse)
+        {
+            seqLenKv = min(seqLenKv, params.mSparseAttnTopK);
+        }
     }
     // The actual number of CtasKv (TileSizeKv is always 128 for now).
     int32_t numCtasKv{min((seqLenKv + 127) / 128, params.mMaxNumCtasKv)};
@@ -125,9 +133,6 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
 
     // Whether to store the softmax stats.
     bool const storesSoftmaxStats{params.ptrSoftmaxStats != nullptr};
-
-    // The softmaxScaleLog2.
-    float const softmaxScaleLog2 = params.mScaleSoftmaxLog2;
 
     int32_t constexpr NumBytesPerPartialElt{sizeof(DtypePartialO)};
     static_assert(NumBytesPerPartialElt == 2, "The data type of partialO should be either fp16 or bf16.");
@@ -184,21 +189,31 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         // If grouping both tokens and headsQ, map validRowIdx into tokenIdx and headIdxInGrp.
         if (groupsTokensHeadsQ)
         {
-            int32_t tokenIdx{validRowIdx / params.mNumHeadsQPerKv};
-            int32_t headIdxInGrp{validRowIdx % params.mNumHeadsQPerKv};
+            int32_t const tokenIdx{validRowIdx / params.mNumHeadsQPerKvDivisor};
+            int32_t const headIdxInGrp{validRowIdx - tokenIdx * params.mNumHeadsQPerKv};
             localHeadIdxO = headIdxInGrp;
             softmaxStatsRowIdx = tokenIdx * params.mNumHeadsQ + headIdxInGrp;
             gmemStoreOffset = int64_t(softmaxStatsRowIdx) * headDimV + headDimIdx;
         }
 
-// Wait for the primary kernel to complete.
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-        cudaGridDependencySynchronize();
-#endif
+        // The softmaxScaleLog2. The maxima stored in partialStats are raw BMM1 outputs (see the
+        // softmaxStats export below, which scales maxVal on the way out), so the correction factors
+        // computed by the reduction must use exactly the softmax scale that the primary kernel applied.
+        // On FP8 paths that scale carries the BMM1 dequant product (dequantQ * dequantKv) and lives on
+        // the device only: ptrScaleSoftmaxLog2 points at bmm1_scale[kIdxScaleSoftmaxLog2Ptr], whereas
+        // the host mirror mScaleSoftmaxLog2 never saw the dequant scales. Reading the host mirror is
+        // therefore correct only when dequantQ * dequantKv == 1, and silently raises the per-CtaKv
+        // weights to that product otherwise. Prefer the device scale whenever it is available; an
+        // earlier kernel writes it, so it relies on the PDL wait at kernel entry.
+        float const softmaxScaleLog2
+            = params.ptrScaleSoftmaxLog2 != nullptr ? *params.ptrScaleSoftmaxLog2 : params.mScaleSoftmaxLog2;
 
         // Add offset to the pointers.
         float2* localPartialStatsPtr = partialStatsPtr + loadRowIdx;
         DtypePartialO* localPartialOPtr = partialOPtr + destMemOffset;
+
+        // The attention sink of this row, loaded ahead of the reduction loop to hide its latency.
+        float const attentionSink{attentionSinksPtr != nullptr ? attentionSinksPtr[localHeadIdxO] : 0.f};
 
         // Reduce max, sum and partialO vectors from different CtasKv.
         float sumVal{0.f};
@@ -244,10 +259,11 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         // Update the sums with the attention sink value.
         if (attentionSinksPtr != nullptr)
         {
-            float attentionSinkVal = exp2f(attentionSinksPtr[localHeadIdxO] * M_LOG2E - maxVal * softmaxScaleLog2);
-            // Multiply the attention sink value by 448.f if the MMA data type is e4m3 as the sum value
-            // has also included the 448.f quantization scale.
-            sumVal += IsE4m3Bmm ? attentionSinkVal * 448.f : attentionSinkVal;
+            // One FP64 FMA, written out so that the compiler cannot split it into a hoisted multiply and an add.
+            float attentionSinkVal = exp2f(static_cast<float>(
+                ::fma(static_cast<double>(attentionSink), M_LOG2E, -static_cast<double>(maxVal * softmaxScaleLog2))));
+            // Multiply the attention sink value by the quantization scale included in the sum value.
+            sumVal += attentionSinkVal * softmaxPScale;
         }
 
         // Stores the final softmax stats values to global memory if needed (Helix attention, which
@@ -256,8 +272,8 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         {
             // The softmaxScale.
             float softmaxScale = (softmaxScaleLog2 * (1.f / M_LOG2E));
-            // The sumScale to unscale the 448.f quantization scale from P.
-            float sumScale = IsE4m3Bmm ? (1.f / 448.f) : 1.f;
+            // The sumScale to unscale the softmaxPScale quantization scale from P.
+            float sumScale = 1.f / softmaxPScale;
             // The final max and sum values.
             float2 stats{maxVal * softmaxScale, sumVal * sumScale};
             // Store the final max and sum values to global memory.
@@ -265,9 +281,9 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         }
 
         // The final normalized scale.
-        // If the output data type is e4m3, make sure that sumVal is divided by the quantization scale
-        // (448.f), so 1.0f / (sumVal / 448.f) = 448.f / sumVal.
-        float normalizedScale{IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal)};
+        // Make sure that sumVal is divided by the quantization scale, so
+        // 1.0f / (sumVal / softmaxPScale) = softmaxPScale / sumVal.
+        float normalizedScale{softmaxPScale / sumVal};
         float2 normalizedScale2{normalizedScale, normalizedScale};
 
         // Apply the normalized scale to the reduced O values.
@@ -297,15 +313,15 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
     {                                                                                                                  \
         if (kernelMeta.mDataTypeO == DATA_TYPE_E4M3)                                                                   \
         {                                                                                                              \
-            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, true, __nv_fp8_e4m3, half>;                  \
+            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, __nv_fp8_e4m3, half>;                        \
         }                                                                                                              \
         else if (kernelMeta.mDataTypeO == DATA_TYPE_FP16)                                                              \
         {                                                                                                              \
-            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, true, half, half>;                           \
+            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, half, half>;                                 \
         }                                                                                                              \
         else if (kernelMeta.mDataTypeO == DATA_TYPE_BF16)                                                              \
         {                                                                                                              \
-            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, true, __nv_bfloat16, __nv_bfloat16>;         \
+            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, __nv_bfloat16, __nv_bfloat16>;               \
         }                                                                                                              \
         else                                                                                                           \
         {                                                                                                              \
@@ -317,11 +333,11 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         TLLM_CHECK_WITH_INFO(kernelMeta.mDataTypeQ == kernelMeta.mDataTypeO, "Not implemented");                       \
         if (kernelMeta.mDataTypeQ == DATA_TYPE_FP16)                                                                   \
         {                                                                                                              \
-            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, false, half, half>;                          \
+            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, half, half>;                                 \
         }                                                                                                              \
         else if (kernelMeta.mDataTypeQ == DATA_TYPE_BF16)                                                              \
         {                                                                                                              \
-            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, false, __nv_bfloat16, __nv_bfloat16>;        \
+            kernel = &fmhaReductionKernel<TileSizePerCtaQ, HeadDimPerCta, __nv_bfloat16, __nv_bfloat16>;               \
         }                                                                                                              \
         else                                                                                                           \
         {                                                                                                              \
@@ -346,7 +362,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelParams const& params,
-    int32_t multiProcessorCount, cudaStream_t stream)
+    float softmaxPScale, int32_t multiProcessorCount, cudaStream_t stream)
 {
 
     // Skip the kernel if not using the separate reduction kernel.
@@ -391,13 +407,17 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     gridDim.y = numCtasForAllHeads * numHeadDimCtasV;
     // The batch dimension.
     gridDim.z = params.mBatchSize;
+    if (gridDim.x == 0 || gridDim.y == 0 || gridDim.z == 0)
+    {
+        return;
+    }
 
     // The maximum number of Ctas for the reduction work.
     // This avoids having too many waves of CTAs which can have obvious launching overheads.
     int32_t const maxNumCtasForReduction{
         (multiProcessorCount * 2) / static_cast<int32_t>(gridDim.x * gridDim.y * gridDim.z)};
     // The number of Ctas for the reduction work.
-    int32_t const numCtasForReduction{std::min(maxNumCtasForReduction, numSlices)};
+    int32_t const numCtasForReduction{std::clamp(maxNumCtasForReduction, 1, numSlices)};
     // Launch more CTAs to split the reduction work if needed.
     gridDim.x *= numCtasForReduction;
 
@@ -405,7 +425,7 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     cudaLaunchAttribute attribute[1];
     attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute[0].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL() ? 1 : 0;
-    cudaLaunchConfig_t config;
+    cudaLaunchConfig_t config{};
     config.gridDim = gridDim;
     config.blockDim = blockDim;
     config.stream = stream;
@@ -414,7 +434,7 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     config.numAttrs = 1;
 
     // Select the kernel function pointer.
-    void (*kernel)(fmha::KernelParams const, bool, bool, bool, int32_t, int32_t, int32_t, int32_t) = nullptr;
+    void (*kernel)(fmha::KernelParams const, bool, bool, bool, float, int32_t, int32_t, int32_t, int32_t) = nullptr;
     if (headDimPerCtaV == 64)
     {
         SELECT_FMHA_REDUCTION_KERNEL_WITH_HEAD_DIM_PER_CTA(64);
@@ -435,9 +455,10 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     // Launch the kernel.
     bool const hasVarSparseMlaTopKLens = isDynamicTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn))
         && params.ptrSparseMlaTopKLens != nullptr;
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, params,
-        isTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn)), kernelMeta.mGroupsTokensHeadsQ,
-        hasVarSparseMlaTopKLens, numCtasForReduction, numCtasForAllHeads, kernelMeta.mHeadDimV, numHeadDimCtasV));
+    TLLM_CUDA_CHECK(
+        cudaLaunchKernelEx(&config, kernel, params, isTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn)),
+            kernelMeta.mGroupsTokensHeadsQ, hasVarSparseMlaTopKLens, softmaxPScale, numCtasForReduction,
+            numCtasForAllHeads, kernelMeta.mHeadDimV, numHeadDimCtasV));
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

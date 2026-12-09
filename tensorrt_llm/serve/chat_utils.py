@@ -1,4 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import json
+import secrets
+import string
 import uuid
 from functools import lru_cache, partial
 from pathlib import Path
@@ -17,13 +22,16 @@ from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker,
-                                 add_multimodal_placeholders,
                                  load_base64_image_embeds)
-from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, BaseMediaIO
+from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
+                                          is_local_media_url)
+from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
-from tensorrt_llm.inputs.utils import interleave_mm_placeholders
+from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
+                                       apply_mm_placeholders)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.serving_extensions import get_serving_extension
 
 
 class VideoURL(TypedDict):
@@ -37,9 +45,11 @@ class ChatCompletionContentPartVideoParam(TypedDict, total=False):
     type: Required[Literal["video_url"]]
 
 
-class ImageEmbedsData(TypedDict):
+class ImageEmbedsData(TypedDict, total=False):
     """Type definition for serialized image embeddings structure."""
     data: Required[str]
+    # Image grid (t, h, w) from the image processor. mRoPE models need it.
+    image_grid_thw: List[int]
 
 
 class ChatCompletionContentPartImageEmbedsParam(TypedDict, total=False):
@@ -111,6 +121,21 @@ def _make_media_io(
     )
 
 
+async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
+    """Load one media URL taken from a request.
+
+    A local reference (`file://` URI or bare path) is read only from the
+    directory allowed by `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`, through
+    `BaseMediaIO.async_load_allowed_local_file`: the file is opened once on
+    the media executor and decoded through that open descriptor. The check
+    runs when the load is awaited, so a request whose media is discarded
+    unread is unaffected.
+    """
+    if is_local_media_url(url):
+        return await media_io.async_load_allowed_local_file(url)
+    return await media_io.async_load(url)
+
+
 def _parse_chat_message_content_mm_part(
     part: ChatCompletionContentPartParam
 ) -> tuple[str, Union[str, dict[str, str], None]]:
@@ -152,14 +177,18 @@ def parse_chat_message_content_part(
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
         return MultimodalData(modality="image",
-                              data=image_io.async_load(str_content),
+                              data=_load_request_media(image_io, str_content),
                               is_embedding=False)
 
     if part_type == "image_embeds":
         str_content = cast(str, content)
+        image_grid_thw = cast(dict, part)["image_embeds"].get("image_grid_thw")
 
         async def decode_image_embeds():
-            return load_base64_image_embeds(str_content)
+            embeds = load_base64_image_embeds(str_content)
+            if image_grid_thw is None:
+                return embeds
+            return {"mm_embeddings": embeds, "image_grid_thw": image_grid_thw}
 
         return MultimodalData(modality="image",
                               data=decode_image_embeds(),
@@ -171,7 +200,7 @@ def parse_chat_message_content_part(
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
         return MultimodalData(modality="video",
-                              data=video_io.async_load(str_content),
+                              data=_load_request_media(video_io, str_content),
                               is_embedding=False)
 
     if part_type == "audio_url":
@@ -180,7 +209,7 @@ def parse_chat_message_content_part(
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
         return MultimodalData(modality="audio",
-                              data=audio_io.async_load(str_content),
+                              data=_load_request_media(audio_io, str_content),
                               is_embedding=False)
 
     if part_type == "input_audio":
@@ -208,11 +237,13 @@ def parse_chat_message_content_parts(
     role: str,
     parts: Iterable[ChatCompletionContentPartParam],
     mm_data_tracker: MultimodalDataTracker,
+    keep_content_parts: bool = False,
 ) -> ConversationMessage:
     """Parse multiple parts of a chat message.
 
     Builds both the flattened text (`content`) for backward compatibility and an ordered
     `content_parts` list that preserves the interleaved positions of text and media items.
+    `content_parts` is kept for text-only messages too when `keep_content_parts` is set.
     """
     text_parts: list[str] = []
     media_parts: list[MultimodalData] = []
@@ -240,17 +271,31 @@ def parse_chat_message_content_parts(
                                  media=media_parts)
     # Only include content_parts when media is present (to preserve
     # interleaved ordering for multimodal dispatch).
-    if media_parts:
+    if media_parts or keep_content_parts:
         result["content_parts"] = content_parts
     return result
 
 
 def parse_chat_message_content(
         message: ChatCompletionMessageParam,
-        mm_data_tracker: MultimodalDataTracker) -> ConversationMessage:
-    """Parse the content of a chat message."""
+        mm_data_tracker: MultimodalDataTracker,
+        lenient_tool_call_arguments: bool = False,
+        keep_message_tools: bool = False,
+        keep_text_parts: bool = False,
+        raw_tool_call_arguments: bool = False) -> ConversationMessage:
+    """Parse the content of a chat message.
+
+    With `keep_text_parts`, a content list keeps its text parts as separate
+    `content_parts` entries even without media, for renderers that encode each
+    part on its own rather than the newline-joined `content`.
+
+    With `raw_tool_call_arguments`, an assistant tool call keeps its
+    `function.arguments` as the client sent them, for a renderer that parses
+    them itself.
+    """
     role = message["role"]
     content = message.get("content")
+    is_part_list = content is not None and not isinstance(content, str)
 
     if content is None:
         content = []
@@ -263,11 +308,21 @@ def parse_chat_message_content(
         role,
         content,
         mm_data_tracker,
+        keep_content_parts=keep_text_parts and is_part_list,
     )
     if role == "assistant":
-        result.update(_parse_assistant_message_content(message))
+        result.update(
+            _parse_assistant_message_content(message,
+                                             lenient_tool_call_arguments,
+                                             raw_tool_call_arguments))
     elif role == "tool":
         result.update(_parse_tool_message_content(message))
+    elif keep_message_tools and role == "system" and message.get("tools"):
+        # Message-level (dynamic) tool declarations: python-renderer chat
+        # templates (kimi_k3) render these as an in-conversation tool
+        # declare block at this message's position. Other models keep the
+        # pre-existing behavior of silently ignoring the key.
+        result["tools"] = message["tools"]
     return result
 
 
@@ -329,10 +384,19 @@ def _validate_fallback_tool_calls(
     return [tc.model_dump(exclude_unset=True) for tc in validated]
 
 
-def _normalize_tool_call_arguments(index: int, item: Any) -> dict[str, Any]:
-    """Normalize `function.arguments` to the internal dict form."""
+def _normalize_tool_call_arguments(index: int,
+                                   item: Any,
+                                   lenient_json: bool = False,
+                                   keep_raw: bool = False) -> dict[str, Any]:
+    """Normalize `function.arguments` to the internal dict form.
+
+    `keep_raw` leaves the arguments as given, for a renderer that parses them
+    itself (mistral-common); `lenient_json` keeps an unparsable string as is.
+    """
     item = dict(item)
     item["function"] = dict(item["function"])
+    if keep_raw:
+        return item
 
     arguments = item["function"].get("arguments")
     if arguments is None:
@@ -341,6 +405,11 @@ def _normalize_tool_call_arguments(index: int, item: Any) -> dict[str, Any]:
         try:
             arguments = json.loads(arguments)
         except json.JSONDecodeError as e:
+            if lenient_json:
+                # Keep the raw string: python-renderer templates (kimi_k3)
+                # normalize unparsable arguments themselves and render them
+                # verbatim as a JSON block, matching the reference tokenizer.
+                return item
             raise ValueError(
                 f"tool_calls[{index}].function.arguments must be valid JSON."
             ) from e
@@ -357,7 +426,9 @@ def _normalize_tool_call_arguments(index: int, item: Any) -> dict[str, Any]:
     return item
 
 
-def _parse_fallback_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
+def _parse_fallback_tool_calls(tool_calls: list[Any],
+                               lenient_json: bool = False,
+                               keep_raw: bool = False) -> list[dict[str, Any]]:
     """Parse raw tool-call lists accepted only by the tau2-bench fallback path.
 
     `openai_server.py` first attempts strict OpenAI request validation. Some tau2-bench requests
@@ -369,13 +440,15 @@ def _parse_fallback_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
     """
     tool_calls = _validate_fallback_tool_calls(tool_calls)
     return [
-        _normalize_tool_call_arguments(index, item)
+        _normalize_tool_call_arguments(index, item, lenient_json, keep_raw)
         for index, item in enumerate(tool_calls)
     ]
 
 
 # Adapted from: https://github.com/vllm-project/vllm/blob/4574d48bab9c4e38b7c0a830eeefc8f0980e8c58/vllm/entrypoints/chat_utils.py#L1406
-def _parse_assistant_message_content(message: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_assistant_message_content(message: Dict[str, Any],
+                                     lenient_json: bool = False,
+                                     keep_raw: bool = False) -> Dict[str, Any]:
     result = {}
     # Include reasoning if present for interleaved thinking.
     reasoning_content = message.get("reasoning")
@@ -387,13 +460,19 @@ def _parse_assistant_message_content(message: Dict[str, Any]) -> Dict[str, Any]:
     tool_calls = message.get("tool_calls")
     if tool_calls is not None:
         if isinstance(tool_calls, list):
-            result["tool_calls"] = _parse_fallback_tool_calls(tool_calls)
+            result["tool_calls"] = _parse_fallback_tool_calls(
+                tool_calls, lenient_json, keep_raw)
         else:
             # The strict parse path delivers tool_calls as a single-use Pydantic `ValidatorIterator`
             # of already-validated OpenAI tool calls, so only materialize and normalize arguments.
             tool_calls = list(tool_calls)
+            # Put the list back: the iterator is spent now, and the router forwards this same
+            # request (or counts its tokens) after rendering it. A validation error still
+            # surfaces from the `list()` above, so the raw-body fallback is unchanged.
+            message["tool_calls"] = tool_calls
             result["tool_calls"] = [
-                _normalize_tool_call_arguments(index, item)
+                _normalize_tool_call_arguments(index, item, lenient_json,
+                                               keep_raw)
                 for index, item in enumerate(tool_calls)
             ]
 
@@ -407,24 +486,13 @@ def _parse_tool_message_content(message: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def resolve_top_level_model_type(model_config: AutoConfig) -> str:
-    """Return the top-level HF model_type for a loaded config.
-
-    Newer composite configs (e.g. Qwen2_5_VLConfig) delegate the instance
-    attribute to `text_config`, returning e.g. "qwen2_5_vl_text" instead of the
-    top-level "qwen2_5_vl" used as the AutoConfig/registry key. The class-level
-    attribute is unaffected by this delegation, so prefer it.
-    """
-    return getattr(type(model_config), "model_type", None) or getattr(
-        model_config, "model_type", "")
-
-
 def parse_chat_messages_coroutines(
     messages: List[ChatCompletionMessageParam],
     model_config: AutoConfig,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
     model_type_override: Optional[str] = None,
+    resolve_media: bool = True,
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -442,6 +510,11 @@ def parse_chat_messages_coroutines(
             (e.g. `--media_io_kwargs`); defaults to empty.
         request_media_io_kwargs: Per-request override merged per
             modality with the server default via `BaseMediaIO.create`.
+        model_type_override: The model type to parse for, for a caller that
+            has no `model_config` (the KV-aware router) but knows the type.
+        resolve_media: When False the returned coroutine closes the
+            pending loads instead of running them and yields
+            `(None, None)`.
 
     Returns:
         `(conversation, mm_coroutine, mm_placeholder_counts)` where
@@ -451,7 +524,8 @@ def parse_chat_messages_coroutines(
     """
     conversation = []
     mm_placeholder_counts = []
-    model_type = resolve_top_level_model_type(model_config)
+    model_type = model_type_override or resolve_top_level_model_type(
+        model_config)
     mm_data_tracker = MultimodalDataTracker(
         model_type,
         multimodal_server_config,
@@ -477,8 +551,20 @@ def parse_chat_messages_coroutines(
     else:
         content_format = ContentFormat.STRING
 
+    # How messages are parsed for this model (tool-call arguments kept
+    # verbatim, message-level tool declarations) is stated by its serving
+    # extension; the default extension keeps the strict parsing.
+    serving_extension = get_serving_extension(model_type)
+    native_mistral = model_type in NATIVE_MISTRAL_MODEL_TYPES
     for msg in messages:
-        parsed_msg = parse_chat_message_content(msg, mm_data_tracker)
+        parsed_msg = parse_chat_message_content(
+            msg,
+            mm_data_tracker,
+            lenient_tool_call_arguments=serving_extension.
+            lenient_tool_call_arguments,
+            keep_message_tools=serving_extension.keeps_message_tools,
+            keep_text_parts=native_mistral,
+            raw_tool_call_arguments=native_mistral)
         conversation.append(parsed_msg)
 
         # Track placeholders added for this message only.
@@ -497,36 +583,29 @@ def parse_chat_messages_coroutines(
                         placeholder] = msg_placeholder_counts.get(
                             placeholder, 0) + 1
 
-        if msg_placeholder_counts and content_format == ContentFormat.STRING:
-            # For STRING format, use interleaving when the model opts in
-            # and content_parts is available, otherwise fall back to bulk
-            # prepend/append according to placeholder_placement.
-            content_parts = parsed_msg.get("content_parts")
-            interleave = MULTIMODAL_PLACEHOLDER_REGISTRY.get_interleave_placeholders(
-                model_type)
-            if content_parts and interleave:
-                parsed_msg["content"] = interleave_mm_placeholders(
-                    model_type, content_parts, msg_placeholder_counts,
-                    mm_data_tracker.placeholder_modalities())
-            else:
-                msg_item_order = mm_data_tracker.item_order()[item_order_start:]
-                parsed_msg["content"] = add_multimodal_placeholders(
-                    type(model_config).model_type,
-                    parsed_msg["content"],
-                    msg_placeholder_counts,
-                    item_order=msg_item_order,
-                )
+        apply_mm_placeholders(model_type,
+                              parsed_msg,
+                              msg_placeholder_counts,
+                              mm_data_tracker,
+                              item_order_start=item_order_start,
+                              content_format=content_format)
         mm_placeholder_counts.append(msg_placeholder_counts)
 
     # ``item_order`` is populated synchronously by ``add_data``, so it can
     # be returned directly (not through the coroutine).
-    return (conversation, mm_data_tracker.retrieve_all_async(),
-            mm_placeholder_counts, mm_data_tracker.item_order())
+    mm_coroutine = (mm_data_tracker.retrieve_all_async()
+                    if resolve_media else mm_data_tracker.discard_all_async())
+    return (conversation, mm_coroutine, mm_placeholder_counts,
+            mm_data_tracker.item_order())
 
 
 def make_tool_call_id(id_type: str = "random", func_name=None, idx=None):
     if id_type == "kimi_k2":
         return f"functions.{func_name}:{idx}"
+    elif id_type == "mistral":
+        # The ids mistral-common writes: nine ASCII letters or digits.
+        alphabet = string.ascii_letters + string.digits
+        return "".join(secrets.choice(alphabet) for _ in range(9))
     else:
         # by default return random
         return f"chatcmpl-tool-{uuid.uuid4().hex}"

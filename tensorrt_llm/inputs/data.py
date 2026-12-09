@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapt from
 # https://github.com/vllm-project/vllm/blob/2e33fe419186c65a18da6668972d61d7bbc31564/vllm/inputs/data.py
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Union, overload
 
+import torch
 from typing_extensions import NotRequired, TypedDict
 
 
@@ -21,15 +24,26 @@ class TextPrompt(TypedDict):
     """
     Optional user-provided UUIDs for multimodal items.
     Structure mirrors multi_modal_data: {"image": ["uuid1", None, "uuid3"]}.
-    When a UUID is provided for an item, it will be returned in KV cache events
-    instead of the computed content hash. Use None to fall back to content
-    hashing for specific items.
+    When a UUID is provided for an item, it is preserved in KV cache events.
+    V1 uses it as the legacy hash value; V2 returns it in the optional uuid
+    field while retaining the derived digest as hash. Use None for specific
+    items that need content-only hashing. Items attached through
+    multi_modal_embeddings take UUIDs the same way.
     """
 
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
     input processor for mm input processing.
+    """
+
+    chat_template_applied: NotRequired[bool]
+    """
+    True when ``prompt`` is the chat template's output with one registered
+    multimodal placeholder per media item already in it. Set by trtllm-serve
+    and by the prompt builders in ``tensorrt_llm.inputs.utils``; input
+    processors that otherwise render a raw ``prompt`` through the model's chat
+    template use it verbatim when this is set.
     """
 
 
@@ -49,9 +63,11 @@ class TokensPrompt(TypedDict):
     """
     Optional user-provided UUIDs for multimodal items.
     Structure mirrors multi_modal_data: {"image": ["uuid1", None, "uuid3"]}.
-    When a UUID is provided for an item, it will be returned in KV cache events
-    instead of the computed content hash. Use None to fall back to content
-    hashing for specific items.
+    When a UUID is provided for an item, it is preserved in KV cache events.
+    V1 uses it as the legacy hash value; V2 returns it in the optional uuid
+    field while retaining the derived digest as hash. Use None for specific
+    items that need content-only hashing. Items attached through
+    multi_modal_embeddings take UUIDs the same way.
     """
 
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
@@ -78,11 +94,68 @@ class TokensPrompt(TypedDict):
     The length should not include the delimiter tokens.
     """
 
+    prompt_embeds: NotRequired[torch.Tensor]
+    """Precomputed ``[K, hidden_size]`` input embeddings for ``K`` prompt positions.
+
+    Prototype: the prompt_embeds inputs may change. This is the prompt_embeds contract. Rows (float16, bfloat16 or float32)
+    replace the input embedding module's output at their positions, so they must
+    include any scaling that module applies; ``generate`` snapshots them at submission. The ids at those
+    positions are placeholders that still feed repetition penalties and prompt
+    logprobs; on the V2 KV cache manager, KV cache events report each embedding
+    position as a row key rather than its id. KV blocks are reused only across
+    identical ids and rows; with the V2 KV cache manager and no KV connector,
+    blocks before the first row are shared with plain-token prompts. Models
+    that read ids after the embedding still see the ids there (Gemma4
+    per-layer embeddings use the pad id instead), so their output can depend
+    on the placeholder choice.
+    Requires the PyTorch backend and a model class that opts in
+    (``supports_prompt_embeds``); speculative
+    decoding, attention data parallelism and context parallelism are rejected.
+    Disaggregated serving needs the V2 manager; the generation-only request
+    takes the identity from the context result's ``disaggregated_params`` and
+    needs no rows (any it passes must match). CSA2 remote-tail replay
+    (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
+    """
+
+    prompt_embeds_mask: NotRequired[Union[List[bool], torch.Tensor]]
+    """Length-``len(prompt_token_ids)`` bools, True where the next ``prompt_embeds``
+    row replaces the token embedding; optional when there is one row per token.
+    With ``multi_modal_data`` it is required and indexes ``prompt_token_ids``
+    before placeholder expansion; it must not select a placeholder.
+    """
+
+
+class EmbedsPrompt(TypedDict):
+    """Schema for a prompt given entirely as precomputed input embeddings (prototype)."""
+
+    prompt_embeds: torch.Tensor
+    """``[L, hidden_size]``, one row per position; see ``TokensPrompt.prompt_embeds``.
+
+    Every position schedules token id 0 as its placeholder.
+    """
+
 
 PromptInputs = Union[str, List[int], TextPrompt, TokensPrompt]
 
+# Inputs ``LLM.generate`` and ``generate_async`` accept.
+GenerationInputs = Union[PromptInputs, EmbedsPrompt]
 
-def prompt_inputs(inputs: PromptInputs, ) -> Union[TextPrompt, TokensPrompt]:
+
+@overload
+def prompt_inputs(inputs: PromptInputs) -> Union[TextPrompt, TokensPrompt]:
+    ...
+
+
+@overload
+def prompt_inputs(
+        inputs: GenerationInputs
+) -> Union[TextPrompt, TokensPrompt, EmbedsPrompt]:
+    ...
+
+
+def prompt_inputs(
+        inputs: GenerationInputs
+) -> Union[TextPrompt, TokensPrompt, EmbedsPrompt]:
     if isinstance(inputs, str):
         prompt_inputs = TextPrompt(prompt=inputs)
     elif isinstance(inputs, list):
@@ -90,7 +163,8 @@ def prompt_inputs(inputs: PromptInputs, ) -> Union[TextPrompt, TokensPrompt]:
         prompt_inputs = TokensPrompt(prompt_token_ids=inputs)
     elif isinstance(inputs, dict):
         assert inputs.get("prompt") is not None \
-            or inputs.get("prompt_token_ids") is not None
+            or inputs.get("prompt_token_ids") is not None \
+            or inputs.get("prompt_embeds") is not None
         return inputs
     else:
         raise TypeError(

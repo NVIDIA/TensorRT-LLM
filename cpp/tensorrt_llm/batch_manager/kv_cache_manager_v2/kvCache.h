@@ -23,11 +23,17 @@
 #include "kv_cache_manager_v2/movingAverage.h"
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/pendingStats.h"
+#include "kv_cache_manager_v2/sparseCache.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
+#include "kv_cache_manager_v2/storagePolicy.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/executor/executor.h"
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -37,20 +43,28 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
 // Forward declarations.
+class Batch;
+
 class KvCacheIntrospection;
 class KvCacheManager;
 class StorageManager;
-struct ScratchDesc;
 
 // ---------------------------------------------------------------------------
 // BlockPage — what a SeqBlock holds per (beamIndex, lifeCycleId):
 //   - nullptr             → no page (block not allocated for this lifecycle/beam)
 //   - SharedPageLock      → locked (ACTIVE inference)
 //   - shared_ptr<PageHolder> → held (suspended, waiting for activation)
+//   - UnmaterializedPage   → discarded storage, retaining its place in the request
 // ---------------------------------------------------------------------------
+struct UnmaterializedPage
+{
+    CacheLevel level;
+};
+
 using BlockPage = std::variant<std::monostate, // nullptr
     SharedPageLock,                            // locked
-    SharedPtr<PageHolder>                      // held
+    SharedPtr<PageHolder>,                     // held
+    UnmaterializedPage                         // storage released
     >;
 
 inline bool blockPageIsNull(BlockPage const& bp) noexcept
@@ -69,12 +83,90 @@ inline SharedPtr<Page> const& blockPageGetPage(BlockPage const& bp) noexcept
 }
 
 // ---------------------------------------------------------------------------
+// ScratchSlots — one life cycle's scratch slot locks, and their page-index mirror.
+//
+// The mirror is positional: entry `i` holds the page index of the `i`th lock, which is
+// what the conversion kernel reads when a block falls inside the scratch range. Every
+// length change goes through this class, so the two stay in step.
+//
+// Entries past the live count read kBadPageIndex; zero would name slot zero.
+// ---------------------------------------------------------------------------
+class ScratchSlots
+{
+public:
+    template <typename... Args>
+    void emplaceBack(Args&&... args)
+    {
+        mSlots.emplace_back(std::forward<Args>(args)...);
+        _mirrorBack();
+    }
+
+    [[nodiscard]] ScratchSlotLock popBack();
+
+    //! Unlock every slot, drop them, and return the mirror to the sentinel, so it names no
+    //! page that has gone back to the pool.
+    void unlockAndClear();
+
+    void reserve(size_t n)
+    {
+        mSlots.reserve(n);
+    }
+
+    //! Mirror into `buf` instead of the internal vector, seeding it from the live slots.
+    //! A null `buf` reverts to the internal vector, carrying the current contents back.
+    void setBuf(int32_t* buf, int len);
+
+    //! Page indices of the live slots, in order.
+    [[nodiscard]] Span<int const> indices() const;
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return mSlots.size();
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return mSlots.empty();
+    }
+
+    [[nodiscard]] ScratchSlotLock const& back() const
+    {
+        return mSlots.back();
+    }
+
+    [[nodiscard]] ScratchSlotLock const& operator[](size_t i) const
+    {
+        return mSlots[i];
+    }
+
+    [[nodiscard]] auto begin() const noexcept
+    {
+        return mSlots.begin();
+    }
+
+    [[nodiscard]] auto end() const noexcept
+    {
+        return mSlots.end();
+    }
+
+private:
+    void _mirrorBack();
+    //! Fill [from, to) of the mirror with the sentinel; unset `to` means its end.
+    void _mirrorSentinel(size_t from, std::optional<size_t> to = std::nullopt);
+
+    std::vector<ScratchSlotLock> mSlots;
+    //! Owned when the vector, borrowed when the span; the span's length is the Batch's
+    //! per-row stride, so it holds sentinel past `mSlots.size()`.
+    std::variant<std::vector<int32_t>, Span<int32_t>> mIndices;
+};
+
+// ---------------------------------------------------------------------------
 // SeqBlock — one block-slot in a KvCache sequence.
 // pages[beamIdx][lcId] tracks who holds/locks each page.
 // treeBlock: non-null only for committed blocks (strong ref in rare cases).
 // ---------------------------------------------------------------------------
-using LifeCycleBlockPages = TypedVec<LifeCycleId, BlockPage>;
-using BeamBlockPages = TypedVec<BeamIndex, LifeCycleBlockPages>;
+using LifeCycleBlockPages = LifeCycleVec<BlockPage>;
+using BeamBlockPages = BeamVec<LifeCycleBlockPages>;
 
 struct SeqBlock
 {
@@ -86,7 +178,8 @@ struct SeqBlock
         bool ret = treeBlock != nullptr;
         if (TLLM_UNLIKELY(gDebug))
         {
-            // When committed: must have 1 beam, all non-null pages must be CommittedPage.
+            // Committed blocks have one canonical beam; publication concerns reusable pages.
+            // Request-private state stays uncommitted.
             if (ret)
             {
                 TLLM_CHECK(pages.size() == BeamIndex{1});
@@ -95,7 +188,7 @@ struct SeqBlock
                         if (!blockPageIsNull(bp))
                         {
                             auto pg = blockPageGetPage(bp);
-                            TLLM_CHECK(!pg || dynamicPointerCast<CommittedPage>(pg));
+                            TLLM_CHECK(!pg || dynamicPointerCast<CommittedPage>(pg) || pg->isPrivate());
                         }
             }
             else
@@ -127,7 +220,10 @@ class PlannedDropHandle
 public:
     // Deduplicates `pages` by identity, stores weak references, and increments
     // each page's plannedDropCount.
-    explicit PlannedDropHandle(std::vector<CommittedPage*> const& pages);
+    //
+    // The handle takes the manager's API lock here, in drop() and in ~PlannedDropHandle, so it
+    // holds a strong reference: Python may collect it after the manager it was created from.
+    PlannedDropHandle(KvCacheManager& manager, std::vector<CommittedPage*> const& pages);
 
     // Mirrors Python's __del__: applies the plan if not already dropped.
     ~PlannedDropHandle();
@@ -139,12 +235,33 @@ public:
     //
     // A live page is removed from eviction tracking only when this is its final
     // plan and it is already droppable and queued for eviction. Calling this
-    // method twice throws (translated to Python ValueError).
+    // method twice throws (translated to Python RuntimeError).
     void drop();
 
 private:
+    std::shared_ptr<KvCacheManager> mManager;
     // nullopt once dropped (mirrors Python's `_page_refs is None`).
     std::optional<std::vector<WeakPtr<CommittedPage>>> mPageRefs;
+};
+
+// Availability at a prefix claim or checkpoint, indexed by LayerGroupId.
+// Describes the initial selection, not subsequent request progress.
+struct ReuseGroupStatus
+{
+    // Lifecycle group returned by getLayerGroupId(layerId), not a physical pool index.
+    LayerGroupId groupId;
+    // REQUIRED constrains the prefix match; OPTIONAL is selected at resume; PRIVATE is never reused.
+    ReusePolicy policy;
+    // Exclusive endpoint: latest available match, or the selected OPTIONAL match after resume.
+    int endpoint;
+    // All state needed by this group at endpoint is available; does not imply GPU residency or selection.
+    // False for an empty prefix, PRIVATE groups, or missing/discarded OPTIONAL candidates.
+    bool complete;
+    // Retained token ranges [begin, end), including block-rounded SWA windows and sinks.
+    // SSM uses (endpoint, endpoint) for its exact state; empty when complete is false.
+    std::vector<std::pair<int, int>> coverage;
+    // Half-open ranges of selectable endpoints; REQUIRED has only [endpoint, endpoint + 1).
+    std::vector<HalfOpenRange<int>> endpointRanges;
 };
 
 // ---------------------------------------------------------------------------
@@ -158,7 +275,8 @@ public:
     {
         ACTIVE,
         SUSPENDED,
-        CLOSED
+        CLOSED,
+        UNMATERIALIZED
     };
     enum class CommitState
     {
@@ -170,9 +288,11 @@ public:
     // Priority callback: (blockOrdinal, lifeCycleId) → Priority.
     using PriorityCb = std::function<Priority(BlockOrdinal, LifeCycleId)>;
 
-    KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<BlockRadixTree::ReuseMatch> reuseMatch,
-        std::optional<RequestIdType> id, PriorityCb priorityCb, std::optional<int> expectedPromptLength = std::nullopt,
-        std::optional<bool> textOnly = std::nullopt, bool enableRequestStats = false);
+    KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<LocalityDomainId> localityDomainId,
+        std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> id, PriorityCb priorityCb,
+        std::optional<int> expectedPromptLength = std::nullopt, std::optional<bool> textOnly = std::nullopt,
+        bool enableRequestStats = false, std::optional<executor::KvCacheRetentionConfig> retentionConfig = std::nullopt,
+        bool isPrefetch = false, int optionalReuseMaxBacktrack = 0);
 
     ~KvCache();
 
@@ -181,12 +301,22 @@ public:
 
     // ---- State machine -----------------------------------------------------
 
-    // Resume: check utilization and lock all pages to GPU.
+    // Resume: check utilization and lock active pages at their required storage levels.
     // Optionally sets a new CUDA stream; if nullopt, uses the existing one.
     // Returns false if utilization too high or out of memory.
-    bool resume(std::optional<CUstream> stream = std::nullopt);
+    //
+    // Refused while the cache belongs to a Batch: locking pages writes through the bound
+    // Span, which is the Batch's staged row, so a member is resumed before it joins.
+    bool resume(std::optional<CUstream> stream = std::nullopt,
+        std::optional<std::vector<LifeCycleId>> optionalReuseGroups = std::nullopt,
+        std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints = std::nullopt);
 
     // Suspend: detach from CUDA stream, unlock pages → PageHolder.
+    //
+    // Refused while the cache belongs to a Batch, for the reason resume() is.
+    //
+    // Sparse arena leases belong to Batch rows. Flush history before removing the cache
+    // from its Batch; suspend itself neither owns nor returns an arena lease.
     void suspend();
 
     // Close: release all blocks back to KvCacheManager.
@@ -196,37 +326,93 @@ public:
     KVCacheStatsDelta commitPendingStats();
     void discardPendingStats();
 
+    //! Record the prompt tokens [tokenBegin, tokenEnd) as loaded by a KV connector from an external
+    //! store rather than computed by the forward pass. They count as connector cached tokens, and
+    //! the uncommitted allocations of the blocks they fill completely count as reused. A block the
+    //! forward pass still writes part of stays a miss. Must be called before the pending stats
+    //! covering those allocations are committed, so the reuse is booked when the load is accepted,
+    //! before an asynchronous transfer completes.
+    void recordConnectorReuse(int tokenBegin, int tokenEnd);
+
     // Best-effort prefetch active pages to the target cache level.
     bool prefetch(CacheLevel target);
 
     // ---- Capacity / history ------------------------------------------------
 
-    // Resize capacity and/or history_length.
-    // Returns true if the resize was a no-op shortcut.
-    bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt);
+    //! Resize capacity and/or history length, preserving OPTIONAL recovery by default.
+    //! Set completeOptionalRecovery only after submitting all recovery KV accesses on the cache stream.
+    //! This reclaims stale recovery pages even at unchanged history length. Returns false on page
+    //! exhaustion, rolling back capacity, history, and recovery state together.
+    bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
+        bool completeOptionalRecovery = false);
 
-    // Convenience: set only capacity or history length.
+    // ---- Sparse history cache ----------------------------------------------
+
+    //! Bound on capacity - history_length: how far capacity may outrun the watermark.
+    //!
+    //! Derived, not declared. The cache holds a whole selection plus every unit still in
+    //! flight, so whatever the reservation has above the selection width is the in-flight
+    //! headroom, and that headroom in tokens is this bound. Size it through
+    //! BufferConfig::maxCachedUnits.
+    //!
+    //! nullopt when no sparse buffer has a cache, where a bound on in-flight blocks
+    //! describes nothing. The smallest bound across sparse life cycles when several differ.
+    [[nodiscard]] std::optional<int> maxInputLength() const;
+
+    // Convenience: set only capacity.
     void setCapacity(int capacity);
+    //! Convenience: set only history length. Pending OPTIONAL recovery requires an explicit resize().
     void setHistoryLength(int historyLength);
 
     // ---- Committing tokens -------------------------------------------------
 
     // Commit tokens: finalises the oldest uncommitted block and makes it
     // available for reuse by other KvCaches.
-    // tokens must contain exactly tokensPerBlock tokens per call (until the last).
+    // For beam search, tokens must already be finalized and their KV data must
+    // be in beam 0. Committing a full block releases the other beam pages.
     // is_end: if true, records a final reusable snapshot and stops committing.
     // This is a terminal-memory contract: callers must not perform later writes
     // to this KvCache's memory. The final live pages may be moved into the radix
     // tree instead of copied (SSM state and the last partial block).
-    void commit(TokenSpan tokens, bool isEnd = false);
+    // ssmFromPending: take the SSM snapshot of this commit from the page reserved by
+    // acquireSsmSnapshotSlot() (moved into the radix tree, no copy) instead of copying
+    // the live SSM page. The pending page is released whenever this commit does not
+    // record an SSM snapshot (no SSM snapshot point, block already covered, committing
+    // stopped, or an exception). Cannot be combined with isEnd.
+    void commit(TokenSpan tokens, bool isEnd = false, bool ssmFromPending = false);
 
     // Stop committing (called by close() automatically).
     void stopCommitting();
 
+    // ---- Pending SSM snapshot page ------------------------------------------
+
+    // Reserve a GPU SSM page for a snapshot written by the next forward step.
+    //
+    // The step writes the recurrent state at a commit point inside the step into this
+    // page, and the following commit(..., ssmFromPending=true) that ends at that point
+    // moves the page into the radix tree instead of copying the live SSM page there.
+    // The page is released by that commit if it records no SSM snapshot, by
+    // releaseSsmSnapshotSlot(), and on suspend(), stopCommitting() and close().
+    //
+    // Returns the slot id (the index space of getSsmBlockBaseIndex()), or nullopt if
+    // committing has stopped or no GPU page is available, even after eviction.
+    // Throws LogicError if the cache is not active, a page is already pending, or the
+    // manager has no SSM life cycle.
+    std::optional<int> acquireSsmSnapshotSlot();
+
+    // Slot id of the pending SSM snapshot page, if any.
+    std::optional<int> pendingSsmSnapshotSlot() const;
+
+    // Release the pending SSM snapshot page, if any, once the work queued so far on
+    // the cache stream is done. No-op without a pending page.
+    void releaseSsmSnapshotSlot();
+
     // ---- Page index queries ------------------------------------------------
 
     // Get base page indices (slot_id) for beamIdx × layerGroupId.
-    // Returns a non-owning Span into the internal page-index buffer.
+    // Returns a non-owning Span into the page-index buffer (owned by this KvCache, or by the
+    // caller when set via setBasePageIndexBuf). The span is valid until the next resize(),
+    // setBasePageIndexBuf() or close(); its contents are also rewritten by suspend()/resume().
     Span<int const> getBasePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
 
     // Get aggregated (slot-level) page indices for one layer group + beam.
@@ -238,6 +424,11 @@ public:
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.
     // Pass buf=nullptr / len=0 to revert to the internal vector.
+    //
+    // Refused while this cache belongs to a Batch: membership binds every layer group to a
+    // row of the Batch's table, and a second buffer would take the writes with it, leaving
+    // that row holding whatever it held when the cache joined. Remove it from the Batch
+    // first, or let the Batch be the one holding the buffer worth writing to.
     void setBasePageIndexBuf(BeamIndex beamIdx, LayerGroupId lgId, int32_t* buf, int len);
 
     // ---- Introspection -----------------------------------------------------
@@ -245,6 +436,12 @@ public:
     Status status() const noexcept
     {
         return mStatus;
+    }
+
+    // Row this cache occupies in its Batch; nullopt when it belongs to none.
+    std::optional<BatchRow> batchRow() const noexcept
+    {
+        return mBatchRow;
     }
 
     CommitState commitState() const noexcept
@@ -267,6 +464,12 @@ public:
         return mBlocks.size();
     }
 
+    //! Changes whenever the page indices, block count, beam width or history block of this cache change.
+    uint64_t pageStorageVersion() const noexcept
+    {
+        return mPageStorageVersion;
+    }
+
     TypedVec<BlockOrdinal, SeqBlock> const& blocks() const noexcept
     {
         return mBlocks;
@@ -282,11 +485,51 @@ public:
         return static_cast<int>(mCommittedTokens.size());
     }
 
+    //! Reused-token counts indexed by the cache level each token's coldest required page sat on
+    //! when the reuse match was taken.
+    CountsByLevel const& cachedTokensByLevel() const noexcept
+    {
+        return mCachedTokensByLevel;
+    }
+
+    std::optional<CacheLevel> lastCachedTokenLevel() const noexcept
+    {
+        return mLastCachedTokenLevel;
+    }
+
+    //! Drop this sequence's staged cached-token attribution so its reuse match is not reported as a
+    //! local cache hit. For traffic that is not user-visible reuse at all (KV cache size
+    //! estimation), and for a disaggregated-serving generation request whose whole matched prefix
+    //! the incoming transfer overwrites (a recurrent state summarizes and replaces the entire local
+    //! slot).
+    void dropCachedTokenAttribution();
+
+    //! Drop only the trailing partial block from the staged attribution. A disaggregated-serving
+    //! transfer overwrites the incomplete tail block of the local match while complete blocks
+    //! survive, so only the tail stops counting as a local hit.
+    void dropPartialBlockCachedTokenAttribution();
+
+    std::vector<ReuseGroupStatus> const& reuseStatus() const noexcept
+    {
+        return mReuseStatus;
+    }
+
     // Internal diagnostic: prefix supported by the attention pages alone,
     // before recurrent-state (SSM) snapshot pruning shortened the reuse.
-    int numTokensBeforeHybridPruning() const noexcept
+    int numReusableTokensBeforeHybridPruning() const noexcept
     {
-        return mNumTokensBeforeHybridPruning;
+        return mNumReusableTokensBeforeHybridPruning;
+    }
+
+    int numReusableTokensBeforePruning() const noexcept
+    {
+        return mNumReusableTokensBeforePruning;
+    }
+
+    // Internal diagnostic (see BlockRadixTree::ReuseMatch::numReusableTokensBeforeAlignment).
+    int numReusableTokensBeforeAlignment() const noexcept
+    {
+        return mNumReusableTokensBeforeAlignment;
     }
 
     std::vector<TokenIdExt> const& committedTokens() const noexcept
@@ -294,19 +537,30 @@ public:
         return mCommittedTokens;
     }
 
+    // Return the existing key at a complete committed block boundary.
+    std::optional<BlockKey> committedPrefixKey(int numTokens) const;
+
     ReuseScope const& reuseScope() const noexcept
     {
         return mReuseScope;
+    }
+
+    std::optional<LocalityDomainId> localityDomainId() const noexcept
+    {
+        return mLocalityDomainId;
     }
 
     // Plan dropping SWA blocks needed only by the next conversation turn.
     //
     // The plan covers committed pages in each SWA life cycle's current attention
     // window. Full-attention and attention-sink blocks are excluded because
-    // later turns may still need them. SSM state is not yet supported. Must be
+    // later turns may still need them. An SSM life cycle contributes its final block. Must be
     // called after stopCommitting(). Returns nullptr without creating a plan if
     // any required SWA page is unavailable. Mirrors Python's
     // _KVCache.plan_committed_block_drop().
+    //
+    // Every returned handle must be dropped -- via drop() or destruction -- before the manager is
+    // shut down: applying a plan takes the manager's API lock and mutates its state.
     std::unique_ptr<PlannedDropHandle> planCommittedBlockDrop();
 
     int historyLength() const noexcept
@@ -329,11 +583,32 @@ public:
         return mBeamWidth;
     }
 
+    // Beam widths greater than one are generation-only. Before increasing the
+    // width, the caller must resume the cache and materialize prompt storage
+    // (or prepare synthetic warmup state). Expansion must happen before the first
+    // generation step, never during generation. Full prompt blocks remain unmapped
+    // for new beams and are shared through cache indirection; the writable tail,
+    // including preallocated blocks, is copied from beam 0. The boundary is
+    // expectedPromptLength from createKvCache(). Decreasing the width discards
+    // the removed alternatives.
+    void setBeamWidth(BeamIndex beamWidth);
+
     CUstream cudaStream() const;
+
+    // A member runs on its Batch's stream; moving it would order the Batch's transfers and
+    // the member's own work against different streams.
+    void setCudaStream(CUstream stream)
+    {
+        if (mBatch != nullptr)
+        {
+            throw LogicError("A KvCache in a Batch runs on the Batch's stream; remove it first to move it");
+        }
+        _setCudaStream(stream);
+    }
 
     // Mirrors Python's cuda_stream setter: if already on a stream AND active,
     // make the new stream wait for the old one before switching (cross-stream sync).
-    void setCudaStream(CUstream stream)
+    void _setCudaStream(CUstream stream)
     {
         if (mCudaStream.has_value())
         {
@@ -371,6 +646,12 @@ public:
     // Priority for (blockOrdinal, lifeCycleId) based on the callback.
     Priority getPriority(BlockOrdinal ordinal, LifeCycleId lc) const;
 
+    //! Retention is resolved by block start, with decode beginning after the final prompt block.
+    executor::RetentionPriorityAndDuration getRetention(BlockOrdinal ordinal) const;
+
+    //! Current priorities for the request's allocated pages in one layer group.
+    std::vector<Priority> getPagePriorities(LayerGroupId layerGroupId, BeamIndex beamIndex = kDefaultBeamIndex) const;
+
     // Reference to StorageManager (for page acquisition/release).
     StorageManager* storageManager() const;
 
@@ -387,8 +668,21 @@ public:
 
     // ---- SWA scratch slot management ------------------------------------------
 
-    // Return scratch metadata for a layer group, or nullopt if no scratch blocks.
-    std::optional<ScratchDesc> getScratchDesc(LayerGroupId lgId) const;
+    // Block ordinal range this life cycle serves from scratch slots; empty when none of it
+    // does. Read it alongside getScratchSlots(), which names the slots it covers.
+    HalfOpenRange<BlockOrdinal> getSwaScratchRange(LayerGroupId lgId) const;
+
+    // Page indices of this life cycle's scratch slots, in slot order.
+    // Valid until the next scratch slot change or setScratchSlotBuf() for this life cycle.
+    Span<int const> getScratchSlots(LayerGroupId lgId) const;
+
+    // Zero-copy scratch slot buffer: copy the current indices into [buf, buf+len) and
+    // arrange that future scratch slot changes write there too. Pass buf=nullptr / len=0
+    // to revert to internal storage.
+    //
+    // Refused while this cache belongs to a Batch, which binds the buffer itself; see
+    // setBasePageIndexBuf.
+    void setScratchSlotBuf(LayerGroupId lgId, int32_t* buf, int len);
 
     // True if any lifecycle has scratch slots allocated.
     bool hasScratchSlots() const;
@@ -409,8 +703,9 @@ public:
     // requires the already-committed tokens to be digest-free (verified by a scan).
     void setTextOnly(bool textOnly);
 
-    // Whether the given page index mode is supported (SHARED requires no scratch slots).
-    bool supportsIndexMode(PageIndexMode mode) const;
+    // Whether the mode is supported for one life cycle: SHARED requires that it hold no
+    // scratch slots.
+    bool supportsIndexMode(PageIndexMode mode, LifeCycleId lcId) const;
 
     // ---- Internal callbacks (called by SharedPageLock) ----------------------
 
@@ -419,21 +714,34 @@ public:
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
+    friend class KvCacheManager;
     friend class KvCacheIntrospection;
-    friend std::vector<SharedPageLock> batchedLockToGpu(
+    friend class Batch;
+    friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
 
-    // Activate: lock all pages to GPU. mCudaStream must already be set.
+    //! Discard uncommitted storage while retaining the suspended cache's logical state and page layout.
+    void releaseMemory();
+
+    //! Allocate replacement pages for released caches atomically, leaving them suspended.
+    static void materializeMemory(std::vector<KvCache*> const& caches);
+
+    // Activate: lock active pages at their required levels. mCudaStream must already be set.
     // Internal — called by resume(). Not public (mirrors Python where activate() doesn't exist).
     void activate();
 
     // Internal helpers.
-    void _setupForReuse(BlockRadixTree::ReuseMatch const& match);
+    // Turn the per-block cache levels observed while holding the matched pages into logical token
+    // counts. Called at the end of _setupForReuse, which collects them in the same walk.
+    void _finalizeCachedTokensByLevel(
+        int numTokens, TypedVec<BlockOrdinal, CacheLevel> const& attentionLevels, std::optional<CacheLevel> ssmLevel);
+    void _setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claimRetention);
     // Reconstruct the committed token sequence from a match's blocks (mirrors
     // Python's _get_matched_tokens); used when reuse-matching no longer has the
     // raw input tokens in scope.
     std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
-    void _clearBlocks();
+    // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
+    void _clearBlocks(bool keepPageIndices);
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle
     // `lcIdx`, recording `numTokensInBlock` as the page's token count. Returns the page
     // now in the slot, or nullptr on OOM in all levels. No-op (returning the existing
@@ -441,15 +749,19 @@ private:
     CommittedPage* _copyPageToTreeBlock(
         SharedPtr<Block> const& treeBlock, LifeCycleId lcIdx, SharedPtr<Page> const& srcPage, int numTokensInBlock);
 
-    // Snapshot live SSM state to `treeBlock` reusable at `numTokens` committed tokens.
-    // If `move`, the live SSM page is moved (not copied) into the tree — the caller
-    // must guarantee no later writes to this KvCache's memory.
-    void _snapshotSsmToTreeBlock(
-        SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens, bool move = false);
+    // Snapshot SSM state to `treeBlock` reusable at `numTokens` committed tokens.
+    // The source is the live SSM page. If `move`, the live SSM page is moved (not
+    // copied) into the tree — the caller must guarantee no later writes to this
+    // KvCache's memory. If `fromPending`, the source is the pending snapshot page,
+    // which is moved into the tree; a pending page that the tree block does not take
+    // (it already covers `numTokens`) stays pending.
+    void _snapshotSsmToTreeBlock(SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens,
+        bool move = false, bool fromPending = false);
 
     // Snapshot a partial (non-full) final block at `ordinal` into the radix tree,
-    // copying partial attention pages and optionally the SSM snapshot.
-    void _snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm);
+    // copying partial attention pages and optionally the SSM snapshot (from the
+    // pending snapshot page if `ssmFromPending`).
+    void _snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, bool ssmFromPending = false);
     // Returns [stale_begin, stale_end) block ordinal range for a SWA lifecycle.
     HalfOpenRange<BlockOrdinal> _getStaleRange(int historyLength, LifeCycle const& lc) const;
 
@@ -463,7 +775,7 @@ private:
     };
 
     // Unlock stale SWA blocks. Returns backup holders for rollback.
-    std::vector<StaleBackup> _unlockStaleBlocks(int historyLength);
+    std::vector<StaleBackup> _unlockStaleBlocks(int historyLength, bool advanceGroupHistory = false);
 
     // Re-lock previously unlocked stale blocks (rollback on OOM).
     void _lockHeldBlocks(std::vector<StaleBackup> const& backup);
@@ -480,8 +792,11 @@ private:
     std::vector<ActivePage> _activePages() const;
     SharedPtr<Page> _page(BlockOrdinal ordinal, BeamIndex beamIdx, LifeCycleId lcId) const;
 
-    bool _shortcutSetCapacity(int capacity);
-    bool _shortcutSetHistoryLength(int historyLength);
+    //! Whether the new value can be taken without touching blocks. Both are asked before
+    //! either is applied, so a resize that only one of them can shortcut leaves neither
+    //! changed and the slow path still sees the original state.
+    [[nodiscard]] bool _canShortcutCapacity(int capacity) const;
+    [[nodiscard]] bool _canShortcutHistoryLength(int historyLength) const;
     bool _shouldRecordManagerStats() const;
     bool _shouldRecordRequestStats() const;
     bool _shouldRecordStats() const;
@@ -495,13 +810,9 @@ private:
         TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> const& excludedRanges, bool countAsGeneration);
     void _subtractPendingAllocationRange(BlockOrdinal blockBegin, BlockOrdinal blockEnd);
     static bool _hasReuseSource(BlockPage const& page);
-    void _increaseCapacity(BlockOrdinal newNumBlocks, int newHistoryLength);
     void _decreaseCapacity(BlockOrdinal newNumBlocks);
-
-    void _evictOutOfWindowBlocks(int historyLength)
-    {
-        (void) historyLength;
-    } // handled by _unlockStaleBlocks
+    void _truncateBlockBeams(SeqBlock& block, BeamIndex beamWidth);
+    void _appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth);
 
     // Release stale held uncommitted pages for SWA layers after committing stops.
     // Mirrors Python's _on_stop_committing().
@@ -513,8 +824,18 @@ private:
     // Caller must have recordEventScope() open so finishEvent() works.
     // `commitSsm` snapshots the current SSM state for this block; `moveSsm`
     // moves (vs copies) the live SSM page into the tree (caller must guarantee
-    // no later writes to this KvCache's memory). Mirrors Python's _commit_block.
-    void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false);
+    // no later writes to this KvCache's memory); `ssmFromPending` takes the
+    // snapshot from the pending SSM snapshot page instead of the live page.
+    // Mirrors Python's _commit_block.
+    void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
+
+    // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
+    // The caller holds the API lock.
+    void _commit(TokenSpan tokens, bool isEnd, bool ssmFromPending);
+
+    // Release the pending SSM snapshot page, if any. Its lock records the cache's finish
+    // event: the current one inside a recordEventScope(), else a new one on the cache stream.
+    void _dropPendingSsmSnapshot();
 
     // Re-attach committed tree blocks of ours that the tail-prune walk detached while we
     // still referenced them (triggered by evicting an unheld SSM snapshot). Relinks the
@@ -531,8 +852,7 @@ private:
 
     // Extract uncommitted pages from a SeqBlock, resetting block page entries.
     // Returns one TakenPage per lifecycle. Mirrors Python's _take_uncommitted_page().
-    TypedVec<LifeCycleId, TakenPage> _takeUncommittedPage(
-        SeqBlock& sb, BeamIndex beamIdx, std::optional<LifeCycleId> skipLc = std::nullopt);
+    TypedVec<LifeCycleId, TakenPage> _takeUncommittedPage(SeqBlock& sb, BeamIndex beamIdx);
 
     // Get and validate the tree block at a committed ordinal.
     // Mirrors Python's _get_tree_block(). Asserts committed pages reference the correct block.
@@ -562,8 +882,8 @@ private:
     // Recover previously taken excess scratch slots back into mScratchSlots.
     void _recoverExcessScratchSlots(TypedVec<LifeCycleId, std::vector<ScratchSlotLock>>& excess);
 
-    // Release all scratch slots back to storage.
-    void _freeScratchSlots();
+    // Release every GPU slot this request reserves: SWA scratch and sparse history cache.
+    void _freeReservedGpuSlots();
 
     // Whether any lifecycle would require scratch blocks at the current state.
     bool _wouldUseSwaScratchBlocks() const;
@@ -573,17 +893,32 @@ private:
     // _basePageIndices[beamIdx][lcId][blockOrdinal] = slotId or BAD
     void _checkPageIndexBufferCapacity(BlockOrdinal newNumBlocks) const;
     void _resizePageIndexBuffers(BlockOrdinal newNumBlocks);
+    // Set the first numBlocks entries of every page-index table to BAD.
+    void _invalidateBasePageIndices(BlockOrdinal numBlocks);
+
+    void _onPageStorageChanged() noexcept
+    {
+        ++mPageStorageVersion;
+    }
+
+    // Sets mHistoryLength; a move into another block changes which blocks the window holds.
+    void _publishHistoryLength(int historyLength) noexcept;
 
     std::shared_ptr<KvCacheManager> mManager;
     ReuseScope mReuseScope;
+    std::optional<LocalityDomainId> mLocalityDomainId;
     PriorityCb mPriorityCb;
+    std::optional<executor::KvCacheRetentionConfig> mRetentionConfig;
+    std::vector<executor::RetentionPriorityAndDuration> mPromptRetentions;
     std::optional<CUstream> mCudaStream;
     Status mStatus;
     CommitState mCommitState;
     BeamIndex mBeamWidth;
     int mCapacity;
     int mHistoryLength;
+    uint64_t mPageStorageVersion = 0;
     std::optional<int> mExpectedPromptLength;
+    int mNumLookupTokens = 0;
     bool mGenerationAllocReady = false;
 
     // Page index tables: [beamIdx][lcId] → either an internal vector or an external span.
@@ -593,12 +928,24 @@ private:
     using BeamPageIndexBuffers = TypedVec<BeamIndex, LifeCyclePageIndexBuffers>;
     BeamPageIndexBuffers mBasePageIndices;
 
+    // Set while this cache is a Batch member; the Batch clears both on removal and the
+    // destructor detaches, so a dropped request cannot leave a row pointing at it.
+    Batch* mBatch = nullptr;
+    std::optional<BatchRow> mBatchRow;
+
     TypedVec<BlockOrdinal, SeqBlock> mBlocks;
+    std::vector<FuncGuard<std::function<void()>>> mPartialCopyRetentionHolds;
+    std::map<LifeCycleId, FuncGuard<std::function<void()>>> mOptionalPartialCopyRetentionHolds;
 
     std::vector<TokenIdExt> mCommittedTokens;
+    // Initial current-residency provenance, observed before reused pages are held or promoted.
+    CountsByLevel mCachedTokensByLevel;
+    std::optional<CacheLevel> mLastCachedTokenLevel;
     // Resolved per-sequence text-only state after applying the manager default.
     bool mTextOnly = false;
-    int mNumTokensBeforeHybridPruning;
+    int mNumReusableTokensBeforeHybridPruning;
+    int mNumReusableTokensBeforePruning;
+    int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
@@ -608,13 +955,34 @@ private:
 
     // SSM pages: [beamIdx][lcId] — always initialized (empty entries = monostate).
     BeamBlockPages mSsmBlocks;
+    // A locked GPU SSM page (UncommittedPage at kBadBlockOrdinal), reserved by
+    // acquireSsmSnapshotSlot(), that the next forward step fills with the recurrent
+    // state at a commit point inside that step. commit(..., ssmFromPending=true) moves
+    // it into the radix tree. Exists only while the cache is active and committing is
+    // allowed.
+    std::optional<SharedPageLock> mPendingSsmSnapshot;
     bool mNeverResumed = true;
 
     PendingStats mPendingStats;
 
+    std::vector<ReuseGroupStatus> mReuseStatus;
+    TypedVec<LifeCycleId, std::vector<std::pair<BlockOrdinal, SharedPtr<PageHolder>>>> mOptionalCandidates;
+    std::vector<LifeCycleId> mSelectedOptionalGroups;
+    // Initial histories of selected OPTIONAL groups behind the REQUIRED prefix; -1 for other groups.
+    // Consumed by the ordinary post-forward history update, independently of the creation-time status.
+    TypedVec<LifeCycleId, int> mGroupHistoryLengths;
+    bool _recoversGroup(LifeCycleId lc) const;
+    void _collectReuseCandidates(
+        TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>> const& endpointRanges, int maxBacktrack);
+    void _selectOptionalGroups(std::map<LifeCycleId, int> const& endpoints);
+    // PRIVATE and unselected OPTIONAL attention groups need fresh pages for the claimed prefix.
+    bool _needsFreshPrefixPages(LifeCycleId lc) const;
+
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
-    TypedVec<LifeCycleId, std::vector<ScratchSlotLock>> mScratchSlots;
+    TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
+    // Previously active caches resume after sleep without new-request utilization gating.
+    bool mResumeAfterSleep = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

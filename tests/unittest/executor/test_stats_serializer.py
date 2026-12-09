@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
     KVCacheV2IterationStatsReport,
     KVCacheV2LifeCycleIterationStats,
@@ -64,6 +65,7 @@ def _make_mock_kv_iter_stats(
     secondary_peak_free=None,
     secondary_peak_used=None,
     secondary_peak_evictable=None,
+    secondary_retained_copy=0,
     reused=5,
     full_reused=4,
     partial_reused=1,
@@ -101,6 +103,7 @@ def _make_mock_kv_iter_stats(
         secondary_peak_free_num_blocks=secondary_peak_free,
         secondary_peak_used_num_blocks=secondary_peak_used,
         secondary_peak_evictable_num_blocks=secondary_peak_evictable,
+        secondary_retained_copy_num_blocks=secondary_retained_copy,
         iter_alloc_total_blocks=reused + missed,
         iter_alloc_new_blocks=missed,
         iter_reused_blocks=reused,
@@ -121,37 +124,129 @@ def _make_mock_kv_iter_stats(
     return {window_size: s}
 
 
-class _FakeStorageStatistics(SimpleNamespace):
-    @property
-    def unavailable(self):
-        return self.total - self.available
-
-
-class _FakePeakStorage:
-    num_pool_groups = 2
-    num_cache_levels = 2
-
-    def __init__(self):
-        self._levels = []
-        self.primary_stats = [
-            _FakeStorageStatistics(total=10, available=8, evictable=1),
-            _FakeStorageStatistics(total=10, available=9, evictable=0),
-        ]
-        self.secondary_stats = [
-            _FakeStorageStatistics(total=5, available=4, evictable=1),
-            _FakeStorageStatistics(total=5, available=5, evictable=0),
-        ]
-
-    def get_statistics(self, level):
-        if int(level) == 0:
-            return self.primary_stats
-        return self.secondary_stats
-
-    def destroy(self):
-        pass
-
-
 class TestStatsSerializer:
+    def test_native_json_is_not_decoded_for_transport(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tensorrt_llm._torch.pyexecutor import iteration_stats
+
+        native = _make_mock_iteration_stats()
+        record = IterationStatsRecord(native, attention_dp_rank=3, host_step_time_ms=12.5)
+        expected = record.to_dict()
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                iteration_stats.json,
+                "loads",
+                MagicMock(side_effect=AssertionError("native JSON was decoded")),
+            )
+            wire = BaseWorker._stats_serializer(record)
+        assert json.loads(wire) == expected
+
+    def test_named_record_preserves_all_wire_fields(self):
+        iter_stats = _make_mock_iteration_stats()
+        req_stats = MagicMock()
+        req_stats.to_json_str.return_value = json.dumps({"id": 42})
+        loop = {"kind": "loop", "per_iter": {"iter": 9, "globalRank": 4}}
+        record = IterationStatsRecord(
+            iteration_stats=iter_stats,
+            request_stats=[req_stats],
+            attention_dp_rank=3,
+            host_step_time_ms=12.5,
+            prev_device_step_time_ms=1.25,
+            scheduler_mode="overlap",
+            gpu_forward_time_ms=4.25,
+            mm_encoder_stats={"gpuTimesMS": [2.5]},
+            executor_loop=loop,
+        )
+        expected = {
+            **json.loads(iter_stats.to_json_str()),
+            "requestStats": [{"id": 42}],
+            "attentionDpRank": 3,
+            "hostStepTimeMS": 12.5,
+            "prevDeviceStepTimeMS": 1.25,
+            "schedulerMode": "overlap",
+            "gpuForwardTimeMS": 4.25,
+            "executorLoop": loop,
+            "multimodalEncoderStats": {"gpuTimesMS": [2.5]},
+        }
+        assert json.loads(BaseWorker._stats_serializer(record)) == expected
+        assert json.loads(BaseWorker._stats_serializer(tuple(record))) == expected
+
+    @pytest.mark.parametrize("field_count", range(2, 13))
+    def test_legacy_tuple_prefixes_and_future_trailing_fields(self, field_count):
+        iter_stats = _make_mock_iteration_stats()
+        loop = {"kind": "loop", "per_iter": {"iter": 9}}
+        legacy = (
+            iter_stats,
+            None,
+            None,
+            3,
+            12.5,
+            1.25,
+            "overlap",
+            4.25,
+            {"gpuTimesMS": [2.5]},
+            loop,
+            True,
+            "future field",
+        )[:field_count]
+        expected = {
+            **json.loads(iter_stats.to_json_str()),
+            "attentionDpRank": 3 if field_count >= 4 else 0,
+        }
+        for required_fields, key, value in (
+            (5, "hostStepTimeMS", 12.5),
+            (6, "prevDeviceStepTimeMS", 1.25),
+            (7, "schedulerMode", "overlap"),
+            (8, "gpuForwardTimeMS", 4.25),
+            (9, "multimodalEncoderStats", {"gpuTimesMS": [2.5]}),
+            (10, "executorLoop", loop),
+            (11, "isQueueSnapshot", True),
+        ):
+            if field_count >= required_fields:
+                expected[key] = value
+        assert json.loads(BaseWorker._stats_serializer(legacy)) == expected
+
+    def test_tagged_per_rank_dictionary_preserves_wire_fields(self):
+        stats = {
+            "iter": 9,
+            "rank": 3,
+            "kvCacheStats": {"maxNumBlocks": 10, "usedNumBlocks": 4},
+        }
+        assert json.loads(BaseWorker._stats_serializer(("per_rank_dict", stats))) == stats
+
+    @pytest.mark.parametrize("times", [[], [0.0, 2.5]])
+    def test_serializer_encoder_gpu_samples(self, times):
+        iter_stats = _make_mock_iteration_stats()
+        stats = (iter_stats, None, None, 0, None, None, "overlap", None, {"gpuTimesMS": times})
+        result = json.loads(BaseWorker._stats_serializer(stats))
+        assert result["multimodalEncoderStats"]["gpuTimesMS"] == times
+        legacy = json.loads(BaseWorker._stats_serializer(stats[:8]))
+        assert "multimodalEncoderStats" not in legacy
+
+    def test_serializer_marks_queue_snapshots(self):
+        iter_stats = _make_mock_iteration_stats()
+        measured = IterationStatsRecord(
+            iter_stats,
+            host_step_time_ms=6.0,
+            prev_device_step_time_ms=4.0,
+            scheduler_mode="overlap",
+            gpu_forward_time_ms=2.0,
+        )
+        snapshot = measured._replace(
+            host_step_time_ms=0.0,
+            prev_device_step_time_ms=0.0,
+            gpu_forward_time_ms=0.0,
+            is_queue_snapshot=True,
+        )
+        assert json.loads(BaseWorker._stats_serializer(snapshot))["isQueueSnapshot"] is True
+        assert snapshot.to_dict()["isQueueSnapshot"] is True
+        assert "isQueueSnapshot" not in json.loads(BaseWorker._stats_serializer(measured))
+        # A tuple from before the marker existed is a measured record.
+        assert "isQueueSnapshot" not in json.loads(
+            BaseWorker._stats_serializer(tuple(measured)[:10])
+        )
+
     def test_serializer_without_kv_iter_stats(self):
         """Legacy 2-tuple and 3-tuple with None should produce same output."""
         iter_stats = _make_mock_iteration_stats()
@@ -199,6 +294,7 @@ class TestStatsSerializer:
         assert ws_stats["secondaryPeakFreeNumBlocks"] == 0
         assert ws_stats["secondaryPeakUsedNumBlocks"] == 0
         assert ws_stats["secondaryPeakEvictableNumBlocks"] == 0
+        assert ws_stats["secondaryRetainedCopyNumBlocks"] == 0
         assert ws_stats["iterReusedBlocks"] == 5
         assert ws_stats["iterFullReusedBlocks"] == 4
         assert ws_stats["iterPartialReusedBlocks"] == 1
@@ -319,6 +415,27 @@ class TestStatsSerializer:
         assert d["schedulerMode"] == "overlap"
         assert d["gpuForwardTimeMS"] == 4.25
 
+    def test_loop_observation_keeps_its_identity_separate_from_the_batch(self):
+        iter_stats = _make_mock_iteration_stats()
+        loop = {
+            "kind": "loop",
+            "per_iter": {
+                "iter": 9,
+                "loopSequence": 12,
+                "globalRank": 4,
+                "numFetchedRequestsTotal": 17,
+            },
+        }
+        result = BaseWorker._stats_serializer(
+            (iter_stats, None, None, None, 12.5, None, "overlap", 4.25, None, loop)
+        )
+        data = json.loads(result)
+        assert data["executorLoop"] == loop
+        assert data["hostStepTimeMS"] == 12.5
+        assert data["executorLoop"]["per_iter"]["iter"] == 9
+        # Old tuple producers retain their original shape and do not gain fake loops.
+        assert "executorLoop" not in json.loads(BaseWorker._stats_serializer((iter_stats, None)))
+
     def test_serializer_with_v2_pool_group_stats(self):
         """KV cache manager V2 stats should include pool group breakdown."""
         iter_stats = _make_mock_iteration_stats()
@@ -391,6 +508,9 @@ class TestStatsSerializer:
                     window_size=16,
                     kind="attention",
                     stats=life_cycle_stats,
+                    full_reused_blocks_by_level=[1, 1, 0],
+                    partial_reused_blocks_by_level=[0, 1, 0],
+                    connector_reused_blocks=2,
                 ),
                 4: KVCacheV2SsmLifeCycleIterationStats(
                     life_cycle_id=4,
@@ -448,9 +568,13 @@ class TestStatsSerializer:
         assert cold_group["coldPoolGroupId"] == 0
         assert cold_group["slotSize"] == [4 << 20]
         assert cold_group["windowSizes"] == [16, 64]
+        assert cold_group["secondaryMaxNumBlocks"] == 8
+        assert cold_group["secondaryFreeNumBlocks"] == 5
+        assert cold_group["secondaryUsedNumBlocks"] == 3
         assert cold_group["secondaryPeakFreeNumBlocks"] == 6
         assert cold_group["secondaryPeakUsedNumBlocks"] == 4
         assert cold_group["secondaryPeakEvictableNumBlocks"] == 2
+        assert cold_group["secondaryRetainedCopyNumBlocks"] == 0
         assert not [key for key in cold_group if key.startswith("primary")]
         assert not [key for key in cold_group if key.startswith("iter")]
         assert "kvCacheIterationStatsByLifecycle" in d
@@ -462,6 +586,14 @@ class TestStatsSerializer:
         assert life_cycle["iterReusedBlocks"] == 5
         assert life_cycle["iterMissedBlocks"] == 3
         assert "iterGenAllocBlocks" not in life_cycle
+        # Indexed by cache level, so a deployment with a hot and a cold GPU level reports them
+        # separately instead of merging both into one "gpu" bucket.
+        assert life_cycle["iterFullReusedBlocksByLevel"] == [1, 1, 0]
+        assert life_cycle["iterPartialReusedBlocksByLevel"] == [0, 1, 0]
+        # Connector-loaded blocks sit on no cache level: they are the rest of the full reuse.
+        assert life_cycle["iterConnectorReusedBlocks"] == 2
+        # An SSM life cycle carries no block-level reuse split.
+        assert "iterFullReusedBlocksByLevel" not in d["kvCacheIterationStatsByLifecycle"]["4"]
         ssm_life_cycle = d["kvCacheIterationStatsByLifecycle"]["4"]
         assert ssm_life_cycle == {
             "lifeCycleId": 4,
@@ -480,45 +612,46 @@ class TestStatsSerializer:
             },
         }
 
-    def test_v2_peak_block_stats_reset_tracks_interval_peak(self):
-        """Peak block stats should cover the interval since the previous reset."""
-        from tensorrt_llm.runtime.kv_cache_manager_v2._common import GPU_LEVEL, CacheLevel
-        from tensorrt_llm.runtime.kv_cache_manager_v2._core._kv_cache_manager import KVCacheManager
+    def test_serializer_emits_v2_suspend_resume_counters(self) -> None:
+        """V2 suspend/resume (preemption) counts surface as top-level iteration keys.
 
-        storage = _FakePeakStorage()
-        manager = object.__new__(KVCacheManager)
-        manager._storage = storage
-        manager._radix_tree = SimpleNamespace(clear=lambda: [])
-        manager._reset_iteration_peak_num_blocks()
+        Suspend/resume is a per-request, manager-level event, so the counters must
+        appear at the top level of the stats dict, not nested inside the per-pool-group
+        breakdown. This is the black-box signal a test uses to confirm the V2
+        ACTIVE<->SUSPENDED state machine fired (offload/onboard bytes stay 0 on
+        suspend, so they are the wrong proxy).
+        """
+        iter_stats = _make_mock_iteration_stats()
+        by_window = _make_mock_kv_iter_stats(window_size=16)
+        pool_group_stats = _make_mock_kv_iter_stats(window_size=16)[16]
+        kv_iter = KVCacheV2IterationStatsReport(
+            by_window,
+            {
+                0: KVCacheV2PoolGroupIterationStats(
+                    pool_group_id=0,
+                    slot_size=(2 << 20,),
+                    window_sizes=(16,),
+                    stats=pool_group_stats,
+                )
+            },
+            suspended_requests=2,
+            resumed_requests=1,
+            disk_prefetch_blocks=7,
+            cached_tokens_by_level=[5, 2, 1],
+            cache_level_tiers=["gpu", "host", "disk"],
+            connector_cached_tokens=4,
+        )
 
-        # Some gauges rise above the reset baseline, then fall before drain.
-        storage.primary_stats[0].available = 5  # primary used = 5
-        storage.primary_stats[0].evictable = 3
-        storage.primary_stats[1].available = 6  # primary used = 4
-        storage.primary_stats[1].evictable = 4
-        storage.secondary_stats[0].available = 2  # secondary used = 3
-        storage.secondary_stats[0].evictable = 2
-        manager._update_iteration_peak_num_blocks()
-        storage.primary_stats[0].available = 7  # primary used = 3
-        storage.primary_stats[0].evictable = 1
-        storage.secondary_stats[0].available = 4  # secondary used = 1
-        storage.secondary_stats[0].evictable = 1
+        result = BaseWorker._stats_serializer((iter_stats, None, kv_iter))
+        d = json.loads(result)
 
-        primary_peak = manager.get_and_reset_iteration_peak_block_stats(GPU_LEVEL)
-        secondary_peak = manager.get_and_reset_iteration_peak_block_stats(CacheLevel(1))
-        assert [stats.available for stats in primary_peak] == [8, 9]
-        assert [stats.unavailable for stats in primary_peak] == [5, 4]
-        assert [stats.evictable for stats in primary_peak] == [3, 4]
-        assert [stats.available for stats in secondary_peak] == [4, 5]
-        assert [stats.unavailable for stats in secondary_peak] == [3, 0]
-        assert [stats.evictable for stats in secondary_peak] == [2, 0]
-
-        # The next interval starts from current usage, not zero.
-        primary_peak = manager.get_and_reset_iteration_peak_block_stats(GPU_LEVEL)
-        secondary_peak = manager.get_and_reset_iteration_peak_block_stats(CacheLevel(1))
-        assert [stats.available for stats in primary_peak] == [7, 6]
-        assert [stats.unavailable for stats in primary_peak] == [3, 4]
-        assert [stats.evictable for stats in primary_peak] == [1, 4]
-        assert [stats.available for stats in secondary_peak] == [4, 5]
-        assert [stats.unavailable for stats in secondary_peak] == [1, 0]
-        assert [stats.evictable for stats in secondary_peak] == [1, 0]
+        assert d["iterSuspendedRequests"] == 2
+        assert d["iterResumedRequests"] == 1
+        assert d["iterDiskPrefetchBlocks"] == 7
+        assert d["iterCachedTokensByLevel"] == [5, 2, 1]
+        assert d["kvCacheLevelTiers"] == ["gpu", "host", "disk"]
+        assert d["iterConnectorCachedTokens"] == 4
+        # Manager-level, not nested inside the per-pool-group breakdown.
+        pool_group = d["kvCacheIterationStatsByPoolGroup"]["0"]
+        assert "iterSuspendedRequests" not in pool_group
+        assert "iterResumedRequests" not in pool_group

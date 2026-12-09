@@ -28,6 +28,14 @@ def run_indexed_prefill(
     q, k, v, g, beta = inputs
     a_log, dt_bias = gate_params
     num_sequences = q.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    if cu_seqlens is None:
+        cu_seqlens = (
+            torch.arange(num_sequences + 1, device=q.device, dtype=torch.int64) * q.shape[1]
+        )
+        q, k, v, g = (t.reshape(1, -1, *t.shape[2:]) for t in (q, k, v, g))
+        beta = beta.reshape(1, -1, beta.shape[-1])
+    else:
+        cu_seqlens = cu_seqlens.to(torch.int64)
     pool_was_provided = state_pool is not None
 
     if state_indices is None:
@@ -60,8 +68,8 @@ def run_indexed_prefill(
     )
     reset_recurrent_state_rows(state_pool, state_indices, has_initial_states)
     output, final_state = dispatch.prefill_chunk_kda(
-        q=q.clone(),
-        k=k.clone(),
+        q=q,
+        k=k,
         v=v.clone(),
         g=g.clone(),
         beta=beta.clone(),
@@ -77,7 +85,7 @@ def run_indexed_prefill(
     )
     assert final_state is None
     selected_state = state_pool.index_select(0, state_indices_long)
-    return output, selected_state, state_pool
+    return output.reshape_as(inputs[0]), selected_state, state_pool
 
 
 def run_fla_prefill(
@@ -94,8 +102,8 @@ def run_fla_prefill(
     q, k, v, g, beta = inputs
     a_log, dt_bias = gate_params
     output, final_state = dispatch.prefill_chunk_kda(
-        q=q.clone(),
-        k=k.clone(),
+        q=q,
+        k=k,
         v=v.clone(),
         g=g.clone(),
         beta=beta.clone(),

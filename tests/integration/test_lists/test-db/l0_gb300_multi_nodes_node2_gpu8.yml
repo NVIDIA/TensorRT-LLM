@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+version: 0.0.1
+l0_gb300_multi_nodes_node2_gpu8:
+- condition:
+    ranges:
+      # 2 nodes with each node has 4 GPUs
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  - accuracy/test_mistral_large4_disaggregated.py::test_mistral_large4_disagg
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_8_2_4T_A95B::test_nvfp4_tp8_mtp3_trtllm TIMEOUT (60)
+  # Kimi K3 GSM8K accuracy plus an acceptance-length gate on the TEP8 DSpark
+  # recipe. Measured 25m45s on 2x4 GB300.
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_tep8 TIMEOUT (60)
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_prims_ts_fp8_tep8 TIMEOUT (60)
+  # The MiniMax-M3 modeling_v2 tp8 target (two trays): GSM8K, and with Eagle3 GSM8K plus a chat acceptance gate.
+  - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp8::test_gsm8k TIMEOUT (60)
+  - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp8::test_eagle3_gsm8k_and_acceptance TIMEOUT (60)
+  # Kimi K3 GSM8K on aggregated Helix TP4 x CP2, BF16 and FP8 KV. Measured
+  # 23m45s and 17m31s on 2x4 GB300.
+  - accuracy/test_kimi3.py::TestKimiK3::test_gsm8k_nvfp4_tp4_helix2[auto] TIMEOUT (60)
+  - accuracy/test_kimi3.py::TestKimiK3::test_gsm8k_nvfp4_tp4_helix2[fp8] TIMEOUT (60)
+  # Kimi K3 GSM8K on aggregated Helix TP4 x CP2 with FP8 KV, block reuse and
+  # recompute-pause preemption. Measured 34 min on 2x4 GB300.
+  - accuracy/test_kimi3.py::TestKimiK3::test_gsm8k_nvfp4_tp4_helix2_block_reuse[fp8-reuse_preempt]
+  # Kimi K3 GSM8K plus an acceptance-length gate with the Inferact DSpark
+  # drafter on aggregated Helix, FP8 KV. Measured about 36 min per case on 2x4 GB300.
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv[tp1cp8] TIMEOUT (60)
+  # Same recipe with block reuse on: asserts reuse depth and that the drafter
+  # keeps its acceptance length on a reused recall prompt.
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_block_reuse[tp4cp2] TIMEOUT (60)
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_block_reuse[tp1cp8] TIMEOUT (60)
+  # Same recipe with a KV pool too small for the batch: requests suspend to the
+  # host tier and resume, and GSM8K plus the acceptance-length gate must hold.
+  - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_kv_pressure TIMEOUT (60)
+  - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[tp8]
+  - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[dep8]
+  - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[tp8_moetp2_ep4]
+  - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[dep8]
+  - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_static_eplb[dep8-no_spec]
+  - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_online_eplb[dep8-no_spec]
+  # GLM-5.2 NVFP4 modeling_v2 sm_103 tp8 target, GSM8K under modeling_v2="require".
+  # Measured 34 min on 2x4 GB300 (batch 1).
+  - accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_accuracy.py::TestModelingV2Glm52Nvfp4Sm103Tp8::test_gsm8k_tp8 TIMEOUT (90)
+  # DeepSeek-V4.1-Flash NVFP4 DEP8 with DSpark across two trays: GSM8K and an acceptance-length
+  # floor. Measured 14m18s on 2x4 GB300.
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-dp8] TIMEOUT (30)
+  # Kimi K3.1 MXFP4 general target, TEP8 with the default BF16 latent KV cache.
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm10xDefault::test_gsm8k[tep8_bf16kv] TIMEOUT (60)
+  # Kimi K3.1 modeling_v2 sm_103 TEP target (TEP8), GSM8K, and DFlash2 w5 GSM8K plus its acceptance-length gate
+  # (two trays).
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Tep::test_gsm8k[tep8]
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Tep::test_gsm8k_dflash2[tep8]
+  # Kimi K3.1 modeling_v2 NVFP4 default target (TEP8, its validated recipe with DFlash2), GSM8K.
+  - accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm10xDefault::test_gsm8k[tep8]
+  # ModelingV2 Mistral Large 4 sm_103 on 2x4 GB300: native DSpark quick coverage on dep8
+  # (GSM8K + acceptance length, MMMU and multimodal panel with block reuse). tep8/tp8 run in QA.
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Dep::test_accuracy[dep8-quick]
+  # DeepSeek-V4.1-Flash tep8 (generation role, two trays): GSM8K with DSpark (lossless, so it also covers the
+  # no-speculation accuracy; the no_spec row runs in QA).
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_gsm8k[dspark] TIMEOUT (120)
+  # DeepSeek-V4.1-Flash dep at 8 ranks (generation role, attention DP + EP8 + lm_head TP in ADP, two trays): the
+  # deployed engine (MegaMoE, static EPLB with warmup placement, DSpark). Its TRTLLM-runner row runs in QA.
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep8-dspark] TIMEOUT (120)

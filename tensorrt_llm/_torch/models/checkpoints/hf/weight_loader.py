@@ -19,27 +19,49 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Any, Callable, List
 
-import psutil
 import safetensors
 import torch
 import tqdm
 from mpi4py import MPI as _MPI
 
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.mmap_utils import populate_file_pages
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import (
     BaseWeightLoader, ConsumableWeightsDict)
+from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import \
+    CheckpointCatalog
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_catalog import (
+    _read_safetensors_header, build_safetensors_checkpoint_catalog)
+from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+    RankStripedReadAheadSession, build_local_plan, close_node_communicator,
+    coordinate_error, effective_available_host_memory, memory_admission)
 from tensorrt_llm._torch.models.modeling_utils import (
     register_checkpoint_weight_loader, run_concurrently)
 from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, local_mpi_barrier,
-                                 local_mpi_comm, local_mpi_rank, local_mpi_size)
+                                 local_mpi_comm, local_mpi_rank, local_mpi_size,
+                                 mpi_comm, mpi_disabled)
+from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 _WEIGHT_CACHE_ENV = "TRTLLM_HF_WEIGHT_CACHE"
 _WEIGHT_CACHE_MAX_ENTRIES_ENV = "TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES"
+_SUPPORTED_IO_POLICIES = (CheckpointIOPolicy.NATIVE,
+                          CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD)
+_SUPPORTED_REQUESTED_IO_POLICIES = (
+    CheckpointIOPolicy.AUTO, ) + _SUPPORTED_IO_POLICIES
+# Model families whose checkpoints are too large to materialize in host RAM;
+# their models stream rank-local slices out of the lazy mmapped handles. The
+# gate reads the raw config.json, so it names the checkpoint's own model_type.
+_LAZY_SAFETENSORS_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear",
+                                 "glm5_next", "glm5_next_text", "muse_spark")
 # Default to a single cached checkpoint: each entry pins a full copy of the
 # raw weights in CPU RAM, so callers wanting cross-model caching must opt in
 # via TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES.
@@ -73,14 +95,133 @@ class _LazySafetensorsWeights(ConsumableWeightsDict):
         self._handles.clear()
 
 
-@register_checkpoint_weight_loader("MX")
-@register_checkpoint_weight_loader("mistral")
-@register_checkpoint_weight_loader("mistral_large_3")
-@register_checkpoint_weight_loader("HF")
+@dataclass
+class _CheckpointIOStatus:
+    requested: CheckpointIOPolicy
+    selected: CheckpointIOPolicy
+    activated: bool = False
+    effective: str = "none"
+    fallback_reason: str | None = None
+    # Time `open_weight_session` took to hand out the weights: policy checks
+    # across ranks, file mapping and starting the background readers, or the
+    # native fallback load.
+    preparation_seconds: float = 0.0
+    # Time `open_weight_session` took to close: waiting for every rank and
+    # stopping the background readers. Always 0 without an active
+    # read-ahead session.
+    finalization_seconds: float = 0.0
+
+
+@register_checkpoint_weight_loader(CheckpointFormat.MX)
+@register_checkpoint_weight_loader(CheckpointFormat.MISTRAL)
+@register_checkpoint_weight_loader(CheckpointFormat.MISTRAL_LARGE_3)
+@register_checkpoint_weight_loader(CheckpointFormat.HF)
 class HfWeightLoader(BaseWeightLoader):
     """
     Loads weights from SafeTensors/bin/pth files.
     """
+
+    # Compatibility defaults for subclasses written before this class gained
+    # checkpoint I/O state. Their constructors may not call super().__init__().
+    _checkpoint_io_policy = CheckpointIOPolicy.NATIVE
+    _requested_checkpoint_io_policy = CheckpointIOPolicy.NATIVE
+    _selection_fallback_reason: str | None = None
+    _partial_model_loading = False
+    _last_checkpoint_io_status = _CheckpointIOStatus(
+        requested=CheckpointIOPolicy.NATIVE,
+        selected=CheckpointIOPolicy.NATIVE,
+    )
+
+    def __init__(self,
+                 checkpoint_io_policy: CheckpointIOPolicy
+                 | str = CheckpointIOPolicy.NATIVE,
+                 *,
+                 requested_checkpoint_io_policy: CheckpointIOPolicy | str
+                 | None = None,
+                 selection_fallback_reason: str | None = None,
+                 partial_model_loading: bool = False) -> None:
+        self._partial_model_loading = partial_model_loading
+        self._configure_checkpoint_io_policy(
+            checkpoint_io_policy,
+            requested_checkpoint_io_policy=requested_checkpoint_io_policy,
+            selection_fallback_reason=selection_fallback_reason,
+        )
+
+    def _configure_checkpoint_io_policy(
+        self,
+        checkpoint_io_policy: CheckpointIOPolicy | str,
+        *,
+        requested_checkpoint_io_policy: CheckpointIOPolicy | str | None = None,
+        selection_fallback_reason: str | None = None,
+    ) -> None:
+        """Apply a pre-materialization policy selection."""
+        checkpoint_io_policy = CheckpointIOPolicy(checkpoint_io_policy)
+        if checkpoint_io_policy not in _SUPPORTED_IO_POLICIES:
+            supported = tuple(policy.value for policy in _SUPPORTED_IO_POLICIES)
+            raise ValueError("checkpoint_io_policy must be one of "
+                             f"{supported}, got {checkpoint_io_policy.value!r}")
+        requested_checkpoint_io_policy = CheckpointIOPolicy(
+            requested_checkpoint_io_policy or checkpoint_io_policy)
+        if requested_checkpoint_io_policy not in _SUPPORTED_REQUESTED_IO_POLICIES:
+            supported = tuple(policy.value
+                              for policy in _SUPPORTED_REQUESTED_IO_POLICIES)
+            raise ValueError("requested_checkpoint_io_policy must be one of "
+                             f"{supported}, got "
+                             f"{requested_checkpoint_io_policy.value!r}")
+        self._checkpoint_io_policy = checkpoint_io_policy
+        self._requested_checkpoint_io_policy = requested_checkpoint_io_policy
+        self._selection_fallback_reason = selection_fallback_reason
+        self._last_checkpoint_io_status = _CheckpointIOStatus(
+            requested=requested_checkpoint_io_policy,
+            selected=checkpoint_io_policy,
+            fallback_reason=selection_fallback_reason)
+
+    @property
+    def checkpoint_io_policy(self) -> CheckpointIOPolicy:
+        return self._checkpoint_io_policy
+
+    @property
+    def last_checkpoint_io_status(self) -> _CheckpointIOStatus:
+        return replace(self._last_checkpoint_io_status)
+
+    def record_session_timings(self,
+                               *,
+                               preparation_seconds: float,
+                               finalization_seconds: float = 0.0) -> None:
+        """Record how long the last weight session took to start and to finish.
+
+        This loader's ``open_weight_session`` calls this, and
+        ``last_checkpoint_io_status`` reports the times. The status object is
+        replaced, not changed in
+        place: a subclass that does not call ``__init__`` shares the
+        class-level default status with all other such subclasses.
+
+        Args:
+            preparation_seconds: time the session took to hand out the weights
+            finalization_seconds: time the session took to close; 0 when the
+                session has nothing to finish
+        """
+        self._last_checkpoint_io_status = replace(
+            self._last_checkpoint_io_status,
+            preparation_seconds=preparation_seconds,
+            finalization_seconds=finalization_seconds)
+
+    def _reset_checkpoint_io_status(self) -> None:
+        self._last_checkpoint_io_status = _CheckpointIOStatus(
+            requested=self._requested_checkpoint_io_policy,
+            selected=self._checkpoint_io_policy,
+            fallback_reason=self._selection_fallback_reason,
+        )
+
+    def _log_checkpoint_io_status(self) -> None:
+        status = self._last_checkpoint_io_status
+        fallback_reason = (status.fallback_reason
+                           or "none").replace("\r", "\\r").replace("\n", "\\n")
+        logger.info(
+            f"Checkpoint I/O policy: requested={status.requested}, "
+            f"selected={status.selected}, activated={status.activated}, "
+            f"effective={status.effective}, fallback_reason="
+            f"{fallback_reason}.")
 
     @staticmethod
     def _is_weight_cache_enabled() -> bool:
@@ -100,6 +241,32 @@ class HfWeightLoader(BaseWeightLoader):
                 f"Invalid {_WEIGHT_CACHE_MAX_ENTRIES_ENV} value; disabling HF weight cache."
             )
             return 0
+
+    @staticmethod
+    def _can_cache_weights(weight_files: List[str]) -> bool:
+        """Whether host memory can keep these checkpoint files resident.
+
+        SafeTensors weights are read from the file pages when a tensor is
+        first accessed, so a cache entry does not keep a copy of them in RAM.
+        Storing an entry and checking it on a hit both sample every tensor,
+        which reads any page that is not resident from storage. For a
+        checkpoint that does not fit in host memory, each store and each hit
+        therefore reads most of the checkpoint from storage.
+
+        Each rank applies the rank-striped read-ahead's ``memory_admission``
+        to its own available host memory. Ranks near the limit may decide
+        differently; they stay in step because a load that skips the cache
+        runs the same collectives as a miss.
+        """
+        checkpoint_bytes = sum(os.path.getsize(f) for f in weight_files)
+        available_bytes = effective_available_host_memory()
+        admitted, headroom = memory_admission(checkpoint_bytes, available_bytes)
+        if not admitted:
+            logger.warning(
+                "Not using the raw HF weight cache for this load: checkpoint "
+                f"bytes ({checkpoint_bytes}) exceed available host memory "
+                f"({available_bytes}) after startup headroom ({headroom}).")
+        return admitted
 
     @staticmethod
     def _weight_files_cache_key(weight_files: List[str],
@@ -199,36 +366,48 @@ class HfWeightLoader(BaseWeightLoader):
         return ConsumableWeightsDict(dict(weights))
 
     @staticmethod
-    def _get_local_available_host_memory() -> int:
+    def _get_local_available_host_memory(local_communicator=None) -> int:
         """Determine the minimum available memory observed on the local node
         and distribute it to all local ranks
 
-        Because psutil.virtual_memory().available is just a snapshot in time,
+        Because effective_available_host_memory() is just a snapshot in time,
         it is possible for the local ranks to get different numbers due to
         timing differences. This can lead to disagreement among the local ranks
         as to whether prefetch should be enabled, which causes a deadlock,
         because the ranks that think prefetch is enabled will wait at a local
         mpi barrier indefinitely for the ranks that do not.
+
+        Uses cgroup-aware availability, consistent with rank-striped
+        read-ahead admission.
         """
-        available_host_memory = psutil.virtual_memory().available
+        available_host_memory = effective_available_host_memory()
         if ENABLE_MULTI_DEVICE:
-            return local_mpi_comm().allreduce(available_host_memory,
-                                              op=_MPI.MIN)
+            communicator = (local_mpi_comm() if local_communicator is None else
+                            local_communicator)
+            return communicator.allreduce(available_host_memory, op=_MPI.MIN)
         return available_host_memory
 
-    def _with_weight_cache(self, weight_files: List[str],
+    def _with_weight_cache(self,
+                           weight_files: List[str],
                            use_consolidated: bool,
                            mirror_load_collectives: bool,
-                           load_fn) -> ConsumableWeightsDict:
+                           load_fn,
+                           local_communicator=None) -> ConsumableWeightsDict:
         """Wrap ``load_fn`` with the optional raw-weight cache.
 
         Key -> hit (optionally joining the local barrier the miss path is
         about to enter) -> evict-before-load (so CPU never holds the old
         cached and the new loading weights at once) -> load -> store.
+        A checkpoint that host memory cannot keep resident is loaded like a
+        miss, without the lookup and the store.
         """
-        cache_key = self._weight_files_cache_key(
-            weight_files,
-            use_consolidated) if self._is_weight_cache_enabled() else None
+        cache_key = None
+        if self._is_weight_cache_enabled():
+            if self._can_cache_weights(weight_files):
+                cache_key = self._weight_files_cache_key(
+                    weight_files, use_consolidated)
+            else:
+                self._evict_to_make_room()
         if cache_key is not None:
             cached_weights = self._get_cached_weights(cache_key)
             if cached_weights is not None:
@@ -240,8 +419,13 @@ class HfWeightLoader(BaseWeightLoader):
                     # safetensors miss path performs an Allreduce (inside
                     # _get_local_available_host_memory) and then a Barrier;
                     # mirror both here (the allreduce result is unused).
-                    self._get_local_available_host_memory()
-                    local_mpi_barrier()
+                    if local_communicator is None:
+                        self._get_local_available_host_memory()
+                        local_mpi_barrier()
+                    else:
+                        self._get_local_available_host_memory(
+                            local_communicator)
+                        local_communicator.Barrier()
                 return cached_weights
             self._evict_to_make_room()
         weights = load_fn()
@@ -250,18 +434,25 @@ class HfWeightLoader(BaseWeightLoader):
         return weights
 
     @staticmethod
-    def _is_kimi_k3_checkpoint(checkpoint_dir: str) -> bool:
-        """Kimi K3 checkpoints (~1.5 TB) must not be materialized in host RAM."""
+    def _requires_lazy_safetensors(checkpoint_dir: str) -> bool:
+        """Whether this checkpoint must stay mmapped instead of being read
+        into host RAM.
+
+        The listed model families ship checkpoints too large to materialize
+        in host RAM (several hundred GiB to well over a TB; Kimi K3 is about
+        1.5 TB), and their models stream rank-local slices (expert-parallel
+        expert ranges) out of the lazy handles during `load_weights`.
+        """
         config_path = os.path.join(checkpoint_dir, "config.json")
         if not os.path.isfile(config_path):
             return False
         # Do not swallow read/parse failures: every rank must take the same
-        # branch here (the non-Kimi path enqueues collectives), so a
-        # rank-local transient error routing one rank differently would
-        # deadlock the job. Propagating fails fast on all ranks instead.
+        # branch here (the eager path enqueues collectives), so a rank-local
+        # transient error routing one rank differently would deadlock the job.
+        # Propagating fails fast on all ranks instead.
         with open(config_path) as f:
             model_type = json.load(f).get("model_type")
-        return model_type in ("kimi_k3", "kimi_linear")
+        return model_type in _LAZY_SAFETENSORS_MODEL_TYPES
 
     def _load_lazy_safetensors(
             self,
@@ -277,7 +468,7 @@ class HfWeightLoader(BaseWeightLoader):
         """
         weight_files = sorted(glob.glob(f"{checkpoint_dir}/*.safetensors"))
         if not weight_files:
-            raise RuntimeError(f"No safetensors files in {checkpoint_dir}.")
+            raise ModelLoadError(f"No safetensors files in {checkpoint_dir}.")
         # Same sharded-vs-consolidated selection as the eager path below:
         # when both flavors are present, keep only the requested one.
         filtered_weight_files = [
@@ -315,18 +506,544 @@ class HfWeightLoader(BaseWeightLoader):
                      mapping: Mapping,
                      use_consolidated: bool = False,
                      **kwargs) -> dict[str, Any]:
-        """Load model weights keyed by checkpoint tensor name.
+        """Load synchronously without activating session-scoped read-ahead."""
+        self._reset_checkpoint_io_status()
+        if self._checkpoint_io_policy != CheckpointIOPolicy.NATIVE:
+            status = self._last_checkpoint_io_status
+            status.selected = CheckpointIOPolicy.NATIVE
+            status.fallback_reason = (
+                "rank-striped read-ahead requires open_weight_session() to "
+                "overlap I/O with model materialization")
+            message = (
+                "Checkpoint I/O policy is falling back for a sessionless "
+                f"load: requested={status.requested}, "
+                f"selected={status.selected}, reason={status.fallback_reason}.")
+            logger.info(message)
+        weights = self._load_weights_native(checkpoint_dir, mapping,
+                                            use_consolidated, **kwargs)
+        self._last_checkpoint_io_status.effective = CheckpointIOPolicy.NATIVE
+        self._log_checkpoint_io_status()
+        return weights
 
-        Kimi K3 checkpoint is opened lazily as HF SafeTensors to avoid materializing any part of the checkpoint
-        in CPU memory.
-        Other models' checkpoints may be prefetched in parallel to warm up the OS file cache if
-        the CPU memory is large enough, before their tensors are loaded via mmap.
-        when `_WEIGHT_CACHE_ENV` is on, other models can also use a CPU weight cache to accelerate repeated
-        loading under the same process.
+    @contextmanager
+    def open_weight_session(self,
+                            checkpoint_dir: str,
+                            mapping: Mapping,
+                            use_consolidated: bool = False,
+                            **kwargs) -> Iterator[dict[str, Any]]:
+        """Keep opt-in read-ahead alive through model materialization.
 
-        Returns a `ConsumableWeightsDict` mapping checkpoint tensor names to tensors.
+        Copy the yielded weights into the model inside the ``with`` block.
+        Every rank must enter and leave the block, because starting and
+        finishing read-ahead are collective. Afterwards,
+        `last_checkpoint_io_status` reports the policy that took effect and
+        how long the session took to start and to finish.
         """
-        if self._is_kimi_k3_checkpoint(checkpoint_dir):
+        preparation_started = time.perf_counter()
+        self._reset_checkpoint_io_status()
+        status = self._last_checkpoint_io_status
+
+        # prepare the weights: native load, native fallback or read-ahead
+        session: RankStripedReadAheadSession | None = None
+        if self._checkpoint_io_policy == CheckpointIOPolicy.NATIVE:
+            weights = self._load_weights_native(checkpoint_dir, mapping,
+                                                use_consolidated, **kwargs)
+            status.effective = CheckpointIOPolicy.NATIVE
+            self._log_checkpoint_io_status()
+        else:
+            active_communicator = self._active_communicator()
+            mapping_error = None
+            communicator_size = (None if active_communicator is None else
+                                 active_communicator.Get_size())
+            if (communicator_size is not None
+                    and mapping.world_size != communicator_size):
+                mapping_error = RuntimeError(
+                    "Rank-striped read-ahead requires mapping.world_size to "
+                    "match the active MPI communicator size "
+                    f"({communicator_size}); received {mapping.world_size}.")
+            coordinated_mapping_error = coordinate_error(
+                active_communicator,
+                "rank-striped mapping validation",
+                mapping_error,
+            )
+            if coordinated_mapping_error is not None:
+                status.selected = CheckpointIOPolicy.NATIVE
+                weights = self._fallback_to_native(
+                    checkpoint_dir,
+                    mapping,
+                    use_consolidated,
+                    str(coordinated_mapping_error),
+                    active_communicator=active_communicator,
+                    allow_native_prefetch=False,
+                    **kwargs,
+                )
+            elif mapping.world_size > 1 and active_communicator is None:
+                status.selected = CheckpointIOPolicy.NATIVE
+                weights = self._fallback_to_native(
+                    checkpoint_dir,
+                    mapping,
+                    use_consolidated,
+                    "distributed rank-striped read-ahead requires an active MPI communicator",
+                    # Ray workers intentionally disable MPI. Preserve the native
+                    # path's per-process read-ahead in that supported mode.
+                    allow_native_prefetch=mpi_disabled(),
+                    **kwargs,
+                )
+            else:
+                weights, session = self._start_rank_striped_read_ahead(
+                    checkpoint_dir,
+                    mapping,
+                    use_consolidated,
+                    active_communicator,
+                    **kwargs,
+                )
+        preparation_seconds = time.perf_counter() - preparation_started
+        self.record_session_timings(preparation_seconds=preparation_seconds)
+
+        # hand the weights to the caller's with-block, then finish read-ahead
+        body_error = None
+        try:
+            yield weights
+        except BaseException as error:
+            body_error = error
+            raise
+        finally:
+            if session is not None:
+                finalization_started = time.perf_counter()
+                try:
+                    self._finish_read_ahead_session(session, body_error)
+                finally:
+                    self.record_session_timings(
+                        preparation_seconds=preparation_seconds,
+                        finalization_seconds=time.perf_counter() -
+                        finalization_started)
+
+    def _finish_read_ahead_session(self, session: RankStripedReadAheadSession,
+                                   body_error: BaseException | None) -> None:
+        """Finish read-ahead after the caller's with-block and record the outcome.
+
+        Called by `open_weight_session` when its with-block ends.
+
+        Raises:
+            Exception: finishing failed and the with-block itself did not
+                fail. When the with-block failed, its error is kept instead.
+        """
+        status = self._last_checkpoint_io_status
+        try:
+            read_error = session.finish(body_error)
+        except Exception as error:
+            status.effective = "none"
+            if body_error is None:
+                status.fallback_reason = str(error)
+                self._log_checkpoint_io_status()
+                raise
+            status.fallback_reason = (
+                "model materialization failed: "
+                f"{type(body_error).__name__}: {body_error}")
+            self._log_checkpoint_io_status()
+            # Preserve the specific local error (for example, CUDA OOM) instead
+            # of finish()'s rank-coordinated wrapper.
+            logger.error(
+                "Rank-striped model materialization failed; preserving "
+                "the original exception. Coordinated session result: "
+                f"{type(error).__name__}: {error}")
+            return
+
+        if read_error is None:
+            status.effective = CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
+        else:
+            # Read-ahead is advisory. The native mmap/materialization
+            # path succeeded, so never retry a partially mutated model.
+            status.effective = CheckpointIOPolicy.NATIVE
+            status.fallback_reason = str(read_error)
+            logger.warning("Rank-striped read-ahead degraded after activation; "
+                           "keeping the successfully materialized model: "
+                           f"{read_error}")
+        self._log_checkpoint_io_status()
+
+    @staticmethod
+    def _active_communicator():
+        """Return the communicator used by the selected policy."""
+        if not ENABLE_MULTI_DEVICE or mpi_disabled():
+            return None
+        return mpi_comm()
+
+    @staticmethod
+    def _selected_safetensors_files(checkpoint_dir: str,
+                                    use_consolidated: bool) -> list[str]:
+        weight_files = sorted(glob.glob(f"{checkpoint_dir}/*.safetensors"))
+        filtered_weight_files = [
+            path for path in weight_files
+            if ("consolidated" in os.path.split(path)[1]) == use_consolidated
+        ]
+        return filtered_weight_files or weight_files
+
+    def _files_with_key_prefixes(
+            self, weight_files: list[str],
+            key_prefixes: tuple[str, ...] | None) -> list[str]:
+        """Return the files whose SafeTensors headers hold keys under ``key_prefixes``.
+
+        Every file is returned if none holds such a key; an unreadable header raises ``ValueError``.
+        """
+        # The raw weight cache is keyed by file set; a full read lets the draft reuse the target's entry.
+        if (not key_prefixes or not weight_files
+                or (self._is_weight_cache_enabled()
+                    and self._weight_cache_max_entries() > 0)):
+            return weight_files
+        selected = []
+        for path in weight_files:
+            _, _, header = _read_safetensors_header(path)
+            if any(key != "__metadata__" and key.startswith(key_prefixes)
+                   for key in header):
+                selected.append(path)
+        if not selected:
+            return weight_files
+        logger.debug(f"Reading {len(selected)} of {len(weight_files)} "
+                     f"checkpoint files that hold {key_prefixes} keys.")
+        return selected
+
+    def build_checkpoint_catalog(
+            self,
+            checkpoint_dir: str,
+            use_consolidated: bool = False) -> CheckpointCatalog | None:
+        """Inspect the selected eager SafeTensors files without reading payloads."""
+        if self._requires_lazy_safetensors(checkpoint_dir):
+            return None
+        if (self._partial_model_loading
+                or int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0")) != 0):
+            return None
+        weight_files = self._selected_safetensors_files(checkpoint_dir,
+                                                        use_consolidated)
+        if not weight_files:
+            return None
+        return build_safetensors_checkpoint_catalog(weight_files)
+
+    def _close_unactivated_session(
+            self,
+            session,
+            node_communicator,
+            active_communicator,
+            phase: str,
+            *,
+            preserve_node_communicator: bool = False) -> None:
+        cleanup_error = None
+        try:
+            if session is not None:
+                cleanup_error = (session.cancel_reads()
+                                 if preserve_node_communicator else
+                                 session.cancel_and_close())
+            elif not preserve_node_communicator:
+                close_node_communicator(node_communicator)
+        except Exception as error:
+            cleanup_error = error
+        coordinated_cleanup_error = coordinate_error(active_communicator, phase,
+                                                     cleanup_error)
+        if coordinated_cleanup_error is not None:
+            raise coordinated_cleanup_error
+
+    def _fallback_to_native(self,
+                            checkpoint_dir: str,
+                            mapping: Mapping,
+                            use_consolidated: bool,
+                            reason: str,
+                            active_communicator=None,
+                            node_communicator=None,
+                            session=None,
+                            *,
+                            allow_native_prefetch: bool | None = None,
+                            **kwargs) -> dict[str, Any]:
+        status = self._last_checkpoint_io_status
+        status.activated = False
+        status.fallback_reason = reason
+        message = ("Checkpoint I/O policy is falling back before model "
+                   f"materialization: requested={status.requested}, "
+                   f"selected={status.selected}, reason={reason}.")
+        if status.requested == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD:
+            logger.warning(message)
+        else:
+            logger.info(message)
+        try:
+            self._close_unactivated_session(
+                session,
+                node_communicator,
+                active_communicator,
+                "rank-striped fallback reader cleanup",
+                preserve_node_communicator=True,
+            )
+        except BaseException:
+            try:
+                close_node_communicator(node_communicator)
+            except Exception as close_error:
+                logger.error(
+                    "Failed to close the rank-striped node communicator after "
+                    "reader cleanup failed: "
+                    f"{type(close_error).__name__}: {close_error}")
+            raise
+        fallback_communicator = node_communicator
+        if (fallback_communicator is None
+                and (active_communicator is None
+                     or active_communicator.Get_size() == 1)):
+            fallback_communicator = active_communicator
+        if allow_native_prefetch is None:
+            allow_native_prefetch = not (mapping.world_size > 1
+                                         and fallback_communicator is None)
+
+        def load_native() -> dict[str, Any]:
+            return self._load_weights_native(
+                checkpoint_dir,
+                mapping,
+                use_consolidated,
+                _local_communicator=fallback_communicator,
+                _allow_prefetch=allow_native_prefetch,
+                **kwargs)
+
+        load_error = None
+        native_load_may_use_node_collectives = (
+            allow_native_prefetch and fallback_communicator is not None
+            and fallback_communicator.Get_size() > 1)
+        if native_load_may_use_node_collectives:
+            # A rank-local failure can strand peers in native node collectives.
+            # Let it escape instead of switching to cleanup or active consensus.
+            weights = load_native()
+        else:
+            try:
+                weights = load_native()
+            except BaseException as error:
+                load_error = error
+                weights = None
+        close_error = None
+        try:
+            close_node_communicator(node_communicator)
+        except Exception as error:
+            close_error = error
+        coordinated_load_error = coordinate_error(
+            active_communicator, "rank-striped native fallback", load_error)
+        coordinated_close_error = coordinate_error(
+            active_communicator, "rank-striped fallback cleanup", close_error)
+        if coordinated_load_error is not None:
+            status.effective = "none"
+            status.fallback_reason = str(coordinated_load_error)
+            self._log_checkpoint_io_status()
+            if coordinated_close_error is not None:
+                logger.error("Rank-striped cleanup also failed during native "
+                             f"fallback: {coordinated_close_error}")
+            raise coordinated_load_error
+        if coordinated_close_error is not None:
+            status.effective = "none"
+            status.fallback_reason = str(coordinated_close_error)
+            self._log_checkpoint_io_status()
+            raise coordinated_close_error
+        assert weights is not None
+        status.effective = CheckpointIOPolicy.NATIVE
+        self._log_checkpoint_io_status()
+        return weights
+
+    def _start_rank_striped_read_ahead(
+        self,
+        checkpoint_dir: str,
+        mapping: Mapping,
+        use_consolidated: bool,
+        active_communicator,
+        **kwargs,
+    ) -> tuple[dict[str, Any], RankStripedReadAheadSession | None]:
+        """Load weights via rank-striped read-ahead, or fall back to native."""
+        node_communicator = None
+        split_error = None
+        try:
+            if (active_communicator is not None
+                    and active_communicator.Get_size() > 1):
+                node_communicator = active_communicator.Split_type(
+                    _MPI.COMM_TYPE_SHARED)
+        except Exception as error:
+            split_error = error
+        coordinated_split_error = coordinate_error(
+            active_communicator, "rank-striped node communicator creation",
+            split_error)
+        if coordinated_split_error is not None:
+            self._close_unactivated_session(
+                None, node_communicator, active_communicator,
+                "rank-striped node communicator cleanup")
+            self._last_checkpoint_io_status.selected = CheckpointIOPolicy.NATIVE
+            return self._fallback_to_native(checkpoint_dir, mapping,
+                                            use_consolidated,
+                                            str(coordinated_split_error),
+                                            active_communicator, **kwargs), None
+
+        weight_files = []
+        stats = []
+        available_memory = 0
+        eligibility_reason = None
+        preflight_error = None
+        try:
+            if self._requires_lazy_safetensors(checkpoint_dir):
+                eligibility_reason = (
+                    "the checkpoint requires model-specific lazy SafeTensors loading"
+                )
+            weight_files = self._files_with_key_prefixes(
+                self._selected_safetensors_files(checkpoint_dir,
+                                                 use_consolidated),
+                kwargs.get("key_prefixes"))
+            stats = [(path, os.stat(path)) for path in weight_files]
+            if not weight_files:
+                eligibility_reason = "no SafeTensors checkpoint files were found"
+            elif (self._is_weight_cache_enabled()
+                  and self._weight_cache_max_entries() > 0):
+                eligibility_reason = "the raw HF weight cache is enabled"
+            elif (self._partial_model_loading
+                  or int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0")) != 0):
+                eligibility_reason = "partial model loading was requested"
+            available_memory = effective_available_host_memory()
+        except Exception as error:
+            preflight_error = error
+
+        coordinated_preflight_error = coordinate_error(
+            active_communicator, "rank-striped preflight", preflight_error)
+        if coordinated_preflight_error is not None:
+            self._last_checkpoint_io_status.selected = CheckpointIOPolicy.NATIVE
+            return self._fallback_to_native(checkpoint_dir, mapping,
+                                            use_consolidated,
+                                            str(coordinated_preflight_error),
+                                            active_communicator,
+                                            node_communicator, **kwargs), None
+
+        local_rank = 0
+        local_size = 1
+        node_error = None
+        try:
+            backing_signature = tuple(
+                (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                for _, stat in stats)
+            if node_communicator is not None:
+                local_rank = node_communicator.Get_rank()
+                local_size = node_communicator.Get_size()
+                observations = node_communicator.allgather(
+                    (backing_signature, available_memory))
+                if any(observation[0] != observations[0][0]
+                       for observation in observations[1:]):
+                    eligibility_reason = (
+                        "node-local ranks resolved different backing files")
+                available_memory = min(observation[1]
+                                       for observation in observations)
+        except Exception as error:
+            node_error = error
+
+        coordinated_node_error = coordinate_error(
+            active_communicator, "rank-striped node preflight", node_error)
+        if coordinated_node_error is not None:
+            self._close_unactivated_session(
+                None, node_communicator, active_communicator,
+                "rank-striped node preflight cleanup")
+            self._last_checkpoint_io_status.selected = CheckpointIOPolicy.NATIVE
+            return self._fallback_to_native(checkpoint_dir, mapping,
+                                            use_consolidated,
+                                            str(coordinated_node_error),
+                                            active_communicator, **kwargs), None
+
+        file_sizes = [(path, stat.st_size) for path, stat in stats]
+        checkpoint_bytes = sum(size for _, size in file_sizes)
+        admitted, headroom = memory_admission(checkpoint_bytes,
+                                              available_memory)
+        if eligibility_reason is None and not admitted:
+            eligibility_reason = (
+                f"checkpoint bytes ({checkpoint_bytes}) exceed available "
+                f"host memory ({available_memory}) after startup headroom "
+                f"({headroom})")
+
+        discovery_signature = tuple(
+            (os.path.basename(path), size) for path, size in file_sizes)
+        selections = ([
+            (discovery_signature, eligibility_reason)
+        ] if active_communicator is None else active_communicator.allgather(
+            (discovery_signature, eligibility_reason)))
+        if any(selection[0] != selections[0][0]
+               for selection in selections[1:]):
+            self._close_unactivated_session(
+                None, node_communicator, active_communicator,
+                "rank-striped discovery mismatch cleanup")
+            raise RuntimeError(
+                "SafeTensors checkpoint discovery must match "
+                f"across model-load ranks; received {selections}.")
+        fallback_reasons = [(rank, selection[1])
+                            for rank, selection in enumerate(selections)
+                            if selection[1] is not None]
+        if fallback_reasons:
+            rank, reason = fallback_reasons[0]
+            self._last_checkpoint_io_status.selected = CheckpointIOPolicy.NATIVE
+            return self._fallback_to_native(checkpoint_dir, mapping,
+                                            use_consolidated,
+                                            f"rank {rank}: {reason}",
+                                            active_communicator,
+                                            node_communicator, **kwargs), None
+
+        self._last_checkpoint_io_status.selected = CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
+        session = None
+        setup_error = None
+        try:
+            plan = build_local_plan(file_sizes, local_rank, local_size)
+            session = RankStripedReadAheadSession(
+                active_communicator,
+                node_communicator,
+                plan,
+                checkpoint_bytes=checkpoint_bytes).start()
+        except Exception as error:
+            setup_error = error
+        coordinated_setup_error = coordinate_error(active_communicator,
+                                                   "rank-striped reader setup",
+                                                   setup_error)
+        if coordinated_setup_error is not None:
+            return self._fallback_to_native(checkpoint_dir, mapping,
+                                            use_consolidated,
+                                            str(coordinated_setup_error),
+                                            active_communicator,
+                                            node_communicator, session,
+                                            **kwargs), None
+        assert session is not None
+
+        status = self._last_checkpoint_io_status
+        status.activated = True
+        logger.info("Rank-striped checkpoint read-ahead activated: "
+                    f"local_rank={local_rank}, local_size={local_size}, "
+                    f"workers={plan.workers}, assigned_bytes="
+                    f"{plan.assigned_bytes}, checkpoint_bytes="
+                    f"{checkpoint_bytes}.")
+
+        weights = None
+        mapping_error = None
+        try:
+            weights = self._load_weights_in_parallel(
+                weight_files, self._load_safetensors_file,
+                "Mapping safetensors weights in parallel")
+        except BaseException as error:
+            mapping_error = error
+        coordinated_mapping_error = coordinate_error(
+            active_communicator, "rank-striped SafeTensors mapping",
+            mapping_error)
+        if coordinated_mapping_error is not None:
+            cleanup_error = session.cancel_and_close()
+            coordinated_cleanup_error = coordinate_error(
+                active_communicator, "rank-striped mapping cleanup",
+                cleanup_error)
+            if coordinated_cleanup_error is not None:
+                logger.error("Rank-striped cleanup also failed after mapping "
+                             f"failure: {coordinated_cleanup_error}")
+            status.effective = "none"
+            status.fallback_reason = str(coordinated_mapping_error)
+            self._log_checkpoint_io_status()
+            raise coordinated_mapping_error
+        assert weights is not None
+        return weights, session
+
+    def _load_weights_native(self,
+                             checkpoint_dir: str,
+                             mapping: Mapping,
+                             use_consolidated: bool = False,
+                             *,
+                             _local_communicator=None,
+                             _allow_prefetch: bool = True,
+                             key_prefixes: tuple[str, ...] | None = None,
+                             **kwargs) -> dict[str, Any]:
+        """Load weights with the native (no read-ahead) I/O policy."""
+        if self._requires_lazy_safetensors(checkpoint_dir):
             return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
         weight_files = glob.glob(f"{checkpoint_dir}/*.safetensors")
         # Some model checkpoint directories contain not only the sharded safetensors, but one
@@ -338,12 +1055,30 @@ class HfWeightLoader(BaseWeightLoader):
         ]
         if len(filtered_weight_files) > 0:
             weight_files = filtered_weight_files
+        try:
+            weight_files = self._files_with_key_prefixes(
+                weight_files, key_prefixes)
+        except ValueError as error:
+            # Ranks may select different files here; the native collectives don't depend on them.
+            cause = "" if error.__cause__ is None else f" ({error.__cause__})"
+            logger.warning_once(
+                "Reading every checkpoint file because a SafeTensors header "
+                f"could not be read: {error}{cause}.",
+                key="hf_weight_loader_key_prefix_header")
         if weight_files:
+            if _local_communicator is None and _allow_prefetch:
+                return self._with_weight_cache(
+                    weight_files,
+                    use_consolidated,
+                    mirror_load_collectives=True,
+                    load_fn=lambda: self._prefetch_and_load(weight_files))
             return self._with_weight_cache(
                 weight_files,
                 use_consolidated,
-                mirror_load_collectives=True,
-                load_fn=lambda: self._prefetch_and_load(weight_files))
+                mirror_load_collectives=_allow_prefetch,
+                load_fn=lambda: self._prefetch_and_load(
+                    weight_files, _local_communicator, _allow_prefetch),
+                local_communicator=_local_communicator)
 
         weight_files = glob.glob(f"{checkpoint_dir}/*.bin")
         if not weight_files:
@@ -358,30 +1093,53 @@ class HfWeightLoader(BaseWeightLoader):
                     weight_files, self._load_bin_or_path_file,
                     "Loading bin weights in parallel"))
 
-        raise RuntimeError(f"No weight files found in {checkpoint_dir}.")
+        raise ModelLoadError(f"No weight files found in {checkpoint_dir}.")
 
-    def _prefetch_and_load(self,
-                           weight_files: List[str]) -> ConsumableWeightsDict:
+    def _prefetch_and_load(
+            self,
+            weight_files: List[str],
+            local_communicator=None,
+            allow_prefetch: bool = True) -> ConsumableWeightsDict:
+        """Prefetch checkpoint files to the host page cache when they fit in
+        cgroup-aware available host memory, then load weights in parallel.
+
+        Prefetch is skipped (while normal loading continues) unless the
+        files total less than 90% of ``_get_local_available_host_memory()``
+        and no layer override is set.
+        """
         # Prefetch the weight files to CPU memory if the size is less than 90% of the available memory.
         # This is a heuristic to avoid prefetching files that are too large and causing file cache thrashing.
         prefetch_size = sum(os.path.getsize(file) for file in weight_files)
         # If the layer number is overridden, it indicates that only a subset of layers are loaded.
         # Prefetching all layers is unnecessary.
         num_layers = int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0"))
-        enable_prefetch = (prefetch_size
-                           < self._get_local_available_host_memory() * 0.9
-                           and num_layers == 0)
+        if allow_prefetch:
+            available_memory = (
+                self._get_local_available_host_memory()
+                if local_communicator is None else
+                self._get_local_available_host_memory(local_communicator))
+            enable_prefetch = (prefetch_size < available_memory * 0.9
+                               and num_layers == 0)
+        else:
+            enable_prefetch = False
         if enable_prefetch:
             logger.info(
                 f"Prefetching {prefetch_size / (1024**3):.2f}GB checkpoint files."
             )
-            self.prefetch_files(weight_files)
+            if local_communicator is None:
+                self.prefetch_files(weight_files)
+            else:
+                self.prefetch_files(weight_files, local_communicator)
         # Sync all local ranks unconditionally. `enable_prefetch` depends on
-        # `psutil.virtual_memory().available`, a per-rank volatile value, so
+        # `effective_available_host_memory()`, a per-rank volatile value, so
         # different ranks may take different branches; gating the barrier on
         # it would deadlock between ranks that prefetched and ranks that
         # skipped. Ranks that didn't prefetch reach the barrier immediately.
-        local_mpi_barrier()
+        if allow_prefetch:
+            if local_communicator is None:
+                local_mpi_barrier()
+            else:
+                local_communicator.Barrier()
 
         return self._load_weights_in_parallel(
             weight_files, self._load_safetensors_file,
@@ -502,14 +1260,36 @@ class HfWeightLoader(BaseWeightLoader):
                     report_progress(num_read)
         return total_read
 
-    def prefetch_files(self, file_names: List[str]):
+    def prefetch_files(self, file_names: List[str], local_communicator=None):
         """
         Prefetch safetensors files to memory so that the weight loading will be much faster.
         When multiple ranks run in parallel, each rank will prefetch some files.
         """
         # Find out the files to prefetch for the current rank.
         # Each rank loads files with indices local_rank, local_rank + local_mpi_size, local_rank + 2*local_mpi_size, etc.
-        local_file_names = file_names[local_mpi_rank()::local_mpi_size()]
+        if local_communicator is None:
+            rank, size = local_mpi_rank(), local_mpi_size()
+            if mpi_disabled():
+                # Under Ray orchestration MPI is disabled: local_mpi_size()
+                # falls back to 1 while local_mpi_rank() falls back to
+                # torch.cuda.current_device(), so the stride partition below
+                # degenerates to "every file from index <rank> onward" and
+                # each rank re-reads nearly the whole checkpoint. A plain
+                # single-process MPI run also has size 1 but one rank per
+                # node, so it keeps prefetching every file.
+                # Stride by the node's GPU
+                # count instead: the node's ranks then partition the file list
+                # and their union still covers every file, which is all
+                # prefetch exists for (the page cache is node-shared). A rank
+                # that is genuinely alone on its node merely prefetches a
+                # subset; the rest is read at mmap fault time with no
+                # correctness impact.
+                size = max(1, torch.cuda.device_count())
+                rank = rank % size
+        else:
+            rank = local_communicator.Get_rank()
+            size = local_communicator.Get_size()
+        local_file_names = file_names[rank::size]
         if len(local_file_names) == 0:
             return
 

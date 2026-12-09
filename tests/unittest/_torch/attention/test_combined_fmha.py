@@ -15,228 +15,35 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from fmha_test_utils import FakeAttention, FakePhasedFmha
 
-from tensorrt_llm._torch.attention_backend.fmha.combined import CombinedFmha
-from tensorrt_llm._torch.attention_backend.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
-from tensorrt_llm._torch.attention_backend.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention_backend.fmha.phased import FmhaParams, PhasedFmha
-from tensorrt_llm._torch.attention_backend.interface import AttentionForwardArgs, AttentionInputType
-from tensorrt_llm._torch.attention_backend.trtllm import TrtllmAttention
-from tensorrt_llm.quantization.mode import QuantMode
+from tensorrt_llm._torch.attention.backends.fmha.combined import (
+    CombinedFmha,
+    generation_rows_uniform,
+)
+from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 
-
-class _TestAttention:
-    def __init__(self) -> None:
-        self.is_mla_enable = False
-        self.kv_lora_rank = None
-        self.v_head_dim = None
-        self.head_dim = 4
-        self.num_heads = 1
-        self.num_kv_heads = 1
-        self.predicted_tokens_per_seq = 1
-        self.flashinfer_mla_backend = None
-        self.has_fp8_kv_cache = False
-
-
-class _TestPhasedFmha(PhasedFmha):
-    def __init__(
-        self,
-        attn: _TestAttention,
-        supported_phases: set[FmhaPhase],
-        name: str,
-        events: list[tuple],
-        workspace_size: int = 0,
-    ) -> None:
-        super().__init__(attn)
-        self._supported_phases = supported_phases
-        self._name = name
-        self._events = events
-        self._workspace_size = workspace_size
-
-    def is_supported(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: object,
-        forward_args: AttentionForwardArgs,
-        *,
-        phase: FmhaPhase | None = None,
-    ) -> bool:
-        self._events.append(("support", self._name, phase))
-        return phase in self._supported_phases
-
-    def prepare_workspace(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: object,
-        forward_args: AttentionForwardArgs,
-        workspace: torch.Tensor,
-    ) -> None:
-        self._events.append(("prepare", self._name))
-        if workspace.numel() < self._workspace_size:
-            workspace.resize_(self._workspace_size)
-
-    def run_context(self, params: FmhaParams) -> None:
-        self._events.append(("run", self._name, FmhaPhase.CONTEXT, params.num_tokens))
-
-    def run_generation(self, params: FmhaParams) -> None:
-        self._events.append(("run", self._name, FmhaPhase.GENERATION, params.num_tokens))
-
-
-class _TestFmha(Fmha):
-    def __init__(self, attn: _TestAttention, name: str, events: list[tuple]) -> None:
-        super().__init__(attn)
-        self._name = name
-        self._events = events
-
-    def is_supported(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: object,
-        forward_args: AttentionForwardArgs,
-        *,
-        phase: FmhaPhase | None = None,
-    ) -> bool:
-        self._events.append(("support", self._name, phase))
-        return True
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: object,
-        forward_args: AttentionForwardArgs,
-    ) -> None:
-        self._events.append(("forward", self._name))
-
-
-def test_select_non_mla_fmha_combines_supported_phases() -> None:
-    events: list[tuple] = []
-    attn = _TestAttention()
-    context_fmha = _TestPhasedFmha(attn, {FmhaPhase.CONTEXT}, "context", events)
-    generation_fmha = _TestPhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
-    combined_fmha = CombinedFmha(attn)
-    backend = SimpleNamespace(
-        fmha_libs=[context_fmha, generation_fmha],
-        phased_fmha_libs=[context_fmha, generation_fmha],
-        combined_fmha=combined_fmha,
-    )
-
-    selected = TrtllmAttention._select_non_mla_fmha(
-        backend,
-        torch.empty((2, 4)),
-        None,
-        None,
-        SimpleNamespace(num_contexts=1, num_generations=1),
-        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
-    )
-
-    assert selected is combined_fmha
-    assert events == [
-        ("support", "context", FmhaPhase.CONTEXT),
-        ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", FmhaPhase.GENERATION),
-    ]
-
-
-def test_select_non_mla_fmha_checks_followup_support() -> None:
-    events: list[tuple] = []
-    attn = _TestAttention()
-    context_fmha = _TestPhasedFmha(attn, {FmhaPhase.CONTEXT}, "context", events)
-    unsupported_followup = _TestPhasedFmha(attn, set(), "followup", events)
-    backend = SimpleNamespace(
-        fmha_libs=[context_fmha, unsupported_followup],
-        phased_fmha_libs=[context_fmha, unsupported_followup],
-        combined_fmha=CombinedFmha(attn),
-    )
-
-    selected = TrtllmAttention._select_non_mla_fmha(
-        backend,
-        torch.empty((2, 4)),
-        None,
-        None,
-        SimpleNamespace(num_contexts=1, num_generations=1),
-        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
-    )
-
-    assert selected is None
-    assert events[-1] == ("support", "followup", FmhaPhase.GENERATION)
-
-
-def test_select_non_mla_fmha_reuses_one_implementation() -> None:
-    events: list[tuple] = []
-    attn = _TestAttention()
-    fmha = _TestPhasedFmha(
-        attn,
-        {FmhaPhase.CONTEXT, FmhaPhase.GENERATION},
-        "both",
-        events,
-    )
-    backend = SimpleNamespace(
-        fmha_libs=[fmha],
-        phased_fmha_libs=[fmha],
-        combined_fmha=CombinedFmha(attn),
-    )
-
-    selected = TrtllmAttention._select_non_mla_fmha(
-        backend,
-        torch.empty((2, 4)),
-        None,
-        None,
-        SimpleNamespace(num_contexts=1, num_generations=1),
-        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
-    )
-
-    assert selected is fmha
-
-
-def test_select_non_mla_fmha_preserves_registry_order() -> None:
-    events: list[tuple] = []
-    attn = _TestAttention()
-    non_phased_fmha = _TestFmha(attn, "non-phased", events)
-    phased_fmha = _TestPhasedFmha(
-        attn,
-        {FmhaPhase.CONTEXT, FmhaPhase.GENERATION},
-        "phased",
-        events,
-    )
-    backend = SimpleNamespace(
-        fmha_libs=[non_phased_fmha, phased_fmha],
-        phased_fmha_libs=[phased_fmha],
-        combined_fmha=CombinedFmha(attn),
-    )
-
-    selected = TrtllmAttention._select_non_mla_fmha(
-        backend,
-        torch.empty((2, 4)),
-        None,
-        None,
-        SimpleNamespace(num_contexts=1, num_generations=1),
-        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
-    )
-
-    assert selected is non_phased_fmha
-    assert events == [("support", "non-phased", None)]
+pytestmark = pytest.mark.cpu_only
 
 
 def test_combined_fmha_delegates_phases_and_prepares_max_workspace() -> None:
     events: list[tuple] = []
-    attn = _TestAttention()
-    context_fmha = _TestPhasedFmha(
+    attn = FakeAttention()
+    context_fmha = FakePhasedFmha(
         attn,
         {FmhaPhase.CONTEXT},
         "context",
         events,
         workspace_size=8,
     )
-    generation_fmha = _TestPhasedFmha(
+    generation_fmha = FakePhasedFmha(
         attn,
         {FmhaPhase.GENERATION},
         "generation",
@@ -244,18 +51,28 @@ def test_combined_fmha_delegates_phases_and_prepares_max_workspace() -> None:
         workspace_size=4,
     )
     combined_fmha = CombinedFmha(attn)
-    combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+    assert not combined_fmha.supports_workspace_reclamation
+    for context_support, generation_support, expected in (
+        (False, False, False),
+        (True, False, False),
+        (True, True, True),
+        (False, True, False),
+    ):
+        context_fmha.supports_workspace_reclamation = context_support
+        generation_fmha.supports_workspace_reclamation = generation_support
+        combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+        assert combined_fmha.supports_workspace_reclamation is expected
     metadata = SimpleNamespace(
         kv_cache_block_offsets=object(),
         effective_workspace=torch.empty(0, dtype=torch.uint8),
-        num_contexts=1,
-        num_ctx_tokens=2,
-        num_generations=1,
-        kv_lens_cuda_runtime=torch.tensor([2, 5], dtype=torch.int32),
-        kv_lens_runtime=torch.tensor([2, 5], dtype=torch.int32),
-        prompt_lens_cuda_runtime=torch.tensor([2, 1], dtype=torch.int32),
-        prompt_lens_cpu_runtime=torch.tensor([2, 1], dtype=torch.int32),
-        beam_width=1,
+        num_contexts=2,
+        num_ctx_tokens=3,
+        num_generations=4,
+        kv_lens_cuda_runtime=torch.tensor([2, 1, 5, 5, 5, 5], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([2, 1, 5, 5, 5, 5], dtype=torch.int32),
+        prompt_lens_cuda_runtime=torch.tensor([2, 1, 1, 1, 1, 1], dtype=torch.int32),
+        prompt_lens_cpu_runtime=torch.tensor([2, 1, 1, 1, 1, 1], dtype=torch.int32),
+        beam_width=2,
         cache_indirection=None,
         tokens_per_block=32,
         kv_cache_manager=None,
@@ -263,43 +80,120 @@ def test_combined_fmha_delegates_phases_and_prepares_max_workspace() -> None:
         is_spec_decoding_enabled=False,
     )
     forward_args = AttentionForwardArgs(
-        output=torch.empty((3, 4)),
+        output=torch.empty((7, 4)),
         attention_input_type=AttentionInputType.mixed,
         attention_window_size=8,
     )
 
-    combined_fmha.forward(torch.empty((3, 4)), None, None, metadata, forward_args)
+    combined_fmha.forward(torch.empty((7, 4)), None, None, metadata, forward_args)
 
     assert events == [
         ("prepare", "context"),
         ("prepare", "generation"),
-        ("run", "context", FmhaPhase.CONTEXT, 2),
-        ("run", "generation", FmhaPhase.GENERATION, 1),
+        ("run", "context", FmhaPhase.CONTEXT, 3, 2, 2),
+        ("run", "generation", FmhaPhase.GENERATION, 4, 4, 2),
     ]
     assert metadata.effective_workspace.numel() == 8
 
 
 def test_combined_fmha_uses_flattened_v2_page_bound() -> None:
-    attn = _TestAttention()
+    attn = FakeAttention(local_layer_idx=3)
     combined_fmha = CombinedFmha(attn)
-    kv_cache_manager = SimpleNamespace(
-        impl=SimpleNamespace(get_page_index_upper_bound=lambda: 23),
-        blocks_in_primary_pool=23,
-        num_local_layers=4,
-    )
+    calls: list[tuple[int, object]] = []
+
+    def get_page_index_upper_bound(local_layer_idx: int, role: object) -> int:
+        calls.append((local_layer_idx, role))
+        return 23
+
+    kv_cache_manager = object.__new__(KVCacheManagerV2)
+    kv_cache_manager._use_per_layer_page_tables = False
+    kv_cache_manager.impl = SimpleNamespace(get_page_index_upper_bound=get_page_index_upper_bound)
 
     assert (
         combined_fmha._get_total_num_blocks(SimpleNamespace(kv_cache_manager=kv_cache_manager))
         == 23
     )
+    assert calls == [(3, Role.KEY)]
 
 
-def test_flashinfer_fp8_mode_remains_implementation_local() -> None:
-    attn = _TestAttention()
-    attn.quant_mode = int(QuantMode.from_description(use_fp8_kv_cache=True))
-    fmha = FlashInferTrtllmGenFmha(attn)
-    output = torch.empty(1, dtype=torch.bfloat16)
+def _mixed_metadata(gen_lens: list[int], *, max_total_draft_tokens=None) -> SimpleNamespace:
+    ctx_lens = [3, 2]
+    lens = ctx_lens + gen_lens
+    return SimpleNamespace(
+        kv_cache_block_offsets=object(),
+        effective_workspace=torch.empty(0, dtype=torch.uint8),
+        num_contexts=len(ctx_lens),
+        num_ctx_tokens=sum(ctx_lens),
+        num_generations=len(gen_lens),
+        seq_lens=torch.tensor(lens, dtype=torch.int32),
+        max_total_draft_tokens=max_total_draft_tokens,
+        kv_lens_cuda_runtime=torch.tensor([9] * len(lens), dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([9] * len(lens), dtype=torch.int32),
+        prompt_lens_cuda_runtime=torch.tensor(lens, dtype=torch.int32),
+        prompt_lens_cpu_runtime=torch.tensor(lens, dtype=torch.int32),
+        beam_width=1,
+        cache_indirection=None,
+        tokens_per_block=32,
+        kv_cache_manager=None,
+        is_cross=False,
+        is_spec_decoding_enabled=False,
+    )
 
-    assert fmha._use_fp8_context_fmha(output, AttentionInputType.context_only)
-    assert fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
-    assert not fmha._use_fp8_context_fmha(output, AttentionInputType.generation_only)
+
+_ATTN = FakeAttention()  # the libraries keep a weak reference to their attention layer
+
+
+def _whole_batch_combined(events):
+    """The pairing the manager builds: a phased whole-batch library (the thop op) and an
+    opted-in generation library."""
+    attn = _ATTN
+    context_fmha = FakePhasedFmha(
+        attn, {None, FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "fallback", events
+    )
+    generation_fmha = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    combined_fmha = CombinedFmha(attn)
+    combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
+    return combined_fmha
+
+
+@pytest.mark.parametrize("max_total_draft_tokens", [None, 3])
+def test_combined_fmha_splits_a_mixed_batch_with_a_whole_batch_context_library(
+    max_total_draft_tokens,
+) -> None:
+    """Uniform generation rows: the whole-batch library serves the context phase and the
+    generation library the generation rows."""
+    events: list[tuple] = []
+    combined_fmha = _whole_batch_combined(events)
+    metadata = _mixed_metadata([4, 4, 4], max_total_draft_tokens=max_total_draft_tokens)
+    forward_args = AttentionForwardArgs(
+        output=torch.empty((17, 4)),
+        attention_input_type=AttentionInputType.mixed,
+        attention_window_size=8,
+    )
+
+    combined_fmha.forward(torch.empty((17, 4)), None, None, metadata, forward_args)
+
+    assert events == [
+        ("prepare", "fallback"),
+        ("prepare", "generation"),
+        ("run", "fallback", FmhaPhase.CONTEXT, 5, 2, 2),
+        ("run", "generation", FmhaPhase.GENERATION, 12, 3, 3),
+    ]
+
+
+def test_generation_rows_uniform() -> None:
+    def check(gen_lens, max_total_draft_tokens=None, tokens=None):
+        metadata = _mixed_metadata(gen_lens, max_total_draft_tokens=max_total_draft_tokens)
+        q = torch.empty((tokens if tokens is not None else 5 + sum(gen_lens), 4))
+        return generation_rows_uniform(q, metadata)
+
+    assert check([1, 1, 1])
+    assert check([4, 4], max_total_draft_tokens=3)
+    assert check([3, 3, 3])  # from the host lengths
+    assert check([4, 4], max_total_draft_tokens=8)
+    assert not check([4, 2, 3])
+    assert not check([4, 2, 3], max_total_draft_tokens=8)
+    assert not check([4, 4], tokens=12)  # not divisible
+    metadata = _mixed_metadata([3, 3, 3])
+    metadata.seq_lens = None
+    assert not generation_rows_uniform(torch.empty((14, 4)), metadata)

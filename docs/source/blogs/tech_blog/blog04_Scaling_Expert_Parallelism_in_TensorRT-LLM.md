@@ -35,7 +35,7 @@ By NVIDIA TensorRT LLM Team
 
 The development of model like DeepSeek-V3/R1, which use large-scale fine-grained Mixture-of-Experts (MoE) designs, has significantly advanced open-source model quality. Newly released open-source models such as LLaMA4 and Qwen3 also adopt a similar large-scale fine-grained MoE design principle. However, large-scale MoE models introduce new challenges for inference systems, including high memory demands and inherent expert-level workload imbalance.
 
-In the past, we have shared TensorRT-LLM’s optimization experience to [push the latency boundary](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs.md) of DeepSeek R1 model, [the implementation and optimization of MTP](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog02_DeepSeek_R1_MTP_Implementation_and_Optimization.md)(Multi-Token Prediction) and [the optimizations for DeepSeek R1 throughput oriented performance](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog03_Optimizing_DeepSeek_R1_Throughput_on_NVIDIA_Blackwell_GPUs.md).
+In the past, we have shared TensorRT LLM’s optimization experience to [push the latency boundary](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs.md) of DeepSeek R1 model, [the implementation and optimization of MTP](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog02_DeepSeek_R1_MTP_Implementation_and_Optimization.md)(Multi-Token Prediction) and [the optimizations for DeepSeek R1 throughput oriented performance](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog03_Optimizing_DeepSeek_R1_Throughput_on_NVIDIA_Blackwell_GPUs.md).
 
 The DeepSeek team has also shared their valuable experience and practice on how to optimize this kind of large-scale Expert Parallelism (EP) model, including [DeepEP](https://github.com/deepseek-ai/DeepEP) and [EPLB](https://github.com/deepseek-ai/EPLB). Also, the DeepSeek team has shared their concrete design considerations in [this](https://arxiv.org/abs/2412.19437) tech report. On top of those great sharings, there are also nice community efforts to implement large-scale EP in other inference engines, such as [this](https://lmsys.org/blog/2025-05-05-large-scale-ep/) effort from the SGLang team.
 
@@ -197,7 +197,7 @@ So combining the data analysis of two datasets, we have the following findings:
 * The EP rank imbalance distribution is relatively stable across tens to hundreds of iterations.
 * Though there is time-dimension stability of EP rank imbalance distribution, clearly different requests can have different EP imbalance distribution.
 
-Based on these findings, they can lead to our design consideration of TensorRT-LLM’s large-scale EP implementation:
+Based on these findings, they can lead to our design consideration of TensorRT LLM’s large-scale EP implementation:
 
 * By design the EP imbalance issue needs to be considered to assure great E2E performance.
 * Online EP Load Balancer(rather than only a Offline EP Load Balancer implementation) based on the real-time online request traffic is essential to ensure the robustness of EP balancer.
@@ -207,7 +207,7 @@ In the next section we will illustrate the high-level design.
 
 ## High-level design introduction
 
-Based on the detailed analysis and study in section [Motivation of large-scale EP](#motivation-of-large-scale-ep), it can clearly be observed that expert imbalance in EP is a common pattern for large-scale EP. This EP imbalance can clearly impede the overall system performance in the following ways:
+Based on the detailed analysis and study in section [Motivation of large-scale EP](#motivation-for-large-scale-ep), it can clearly be observed that expert imbalance in EP is a common pattern for large-scale EP. This EP imbalance can clearly impede the overall system performance in the following ways:
 
 * The hot EP rank will consume more memory (for activations) which can limit the effective max batch size scheduled during the inference process.
 * More data will be sent to/received from the hot EP rank.
@@ -521,7 +521,7 @@ The code and scripts required in the reproducing steps described in this section
 
 Please, refer to the [EP Load Balancer example](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer) for how to reproduce the results for the offline EP Load Balancer.
 
-##### Step 1: Run inference and collect statistics
+#### Step 1: Run inference and collect statistics
 
 To generate the necessary statistics for load rebalancing, run your model on a target dataset and count the routed expert IDs during inference. Once the counting process is complete, the statistics will be saved for further processing.
 
@@ -536,7 +536,7 @@ export EXPERT_STATISTIC_PATH=./expert_statistic
 export EXPERT_STATISTIC_ITER_RANGE=100-200
 ```
 
-Prepare a dataset following the [benchmarking documentation](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/performance/perf-benchmarking.md#preparing-a-dataset) and save it as `./dataset.json`.
+Prepare a dataset following the [benchmarking documentation](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/perf-benchmarking.md#preparing-a-dataset) and save it as `./dataset.json`.
 
 Run 32-way expert parallelism inference on the prepared dataset. Please refer to the [LLM API MGMN example](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/llm_mgmn_trtllm_bench.sh) for details on running `trtllm-bench` on Slurm.
 
@@ -567,7 +567,7 @@ python examples/wide_ep/ep_load_balancer/report_load_statistics.py --expert_stat
 
 The output would look like:
 
-```txt
+```text
 Load statistics:
            mean         std  imbalance-ratio
 3        1024.0  187.955200         0.498043
@@ -580,7 +580,7 @@ Load statistics:
 average  1024.0  491.651199         1.564272
 ```
 
-##### Step 2: Generate the EPLB configuration
+#### Step 2: Generate the EPLB configuration
 
 Use the provided `examples/wide_ep/ep_load_balancer/generate_eplb_config.py` script to convert the collected statistics into an EPLB configuration file. Specify the target expert parallelism size (`--ep_size`) and the total number of slots (`--num_slots`) that will be used for deployment. For example, if we choose to maintain 8 expert slots per rank while increasing expert parallelism to 36 ways, there should be 32 redundant experts and 288 expert slots in total.
 
@@ -607,7 +607,7 @@ num_slots: 288
 layer_updates_per_iter: 0
 ```
 
-##### Step 3: Run inference with the EPLB configuration
+#### Step 3: Run inference with the EPLB configuration
 
 Set up some environment variables:
 
@@ -649,7 +649,7 @@ python examples/wide_ep/ep_load_balancer/report_load_statistics.py --expert_stat
 
 The output would look like:
 
-```txt
+```text
 Load statistics:
            mean        std  imbalance-ratio
 3        1024.0  37.612328         0.081947

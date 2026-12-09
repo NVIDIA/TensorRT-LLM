@@ -1,11 +1,33 @@
 #!/bin/bash
 
+# Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 set -ex
+
+# Authenticate the github.com clones in the source install paths below; no-op
+# when no token is available.
+source "$(dirname "${BASH_SOURCE[0]}")/github_auth.sh"
+
+if [ -n "${GITHUB_MIRROR}" ]; then
+  export PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+fi
 
 # Use latest stable version from https://pypi.org/project/torch/#history
 # and closest to the version specified in
-# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-05.html#rel-26-05
-TORCH_VERSION="2.12.0"
+# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-11.html#rel-26-11
+TORCH_VERSION="2.15.0"
 SYSTEM_ID=$(grep -oP '(?<=^ID=).+' /etc/os-release | tr -d '"')
 
 prepare_environment() {
@@ -70,7 +92,7 @@ install_from_pypi() {
     if [ "$ARCH" = "aarch64" ];then ARCH="sbsa";fi
 
     pip3 uninstall -y torch torchvision
-    pip3 install torch==${TORCH_VERSION} torchvision --index-url https://download.pytorch.org/whl/cu130
+    pip3 install torch==${TORCH_VERSION} torchvision --index-url https://download.pytorch.org/whl/cu132
 }
 
 case "$1" in

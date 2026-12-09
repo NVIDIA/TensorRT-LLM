@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import atexit
 import faulthandler
 import json
@@ -18,10 +21,12 @@ import numpy as np
 import torch
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
+from .._errors import ConfigInputError
 from .._utils import mpi_world_size
-from ..bindings import executor as tllm
 from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
@@ -29,22 +34,20 @@ from ..llmapi.llm_utils import KvCacheRetentionConfig
 from ..llmapi.mpi_session import (MpiSession, external_mpi_comm_available,
                                   need_spawn_mpi_workers)
 from ..llmapi.tokenizer import TokenizerBase
-from ..llmapi.utils import (AsyncQueue, enable_llm_debug,
+from ..llmapi.utils import (enable_llm_debug,
                             enable_worker_single_process_for_tp1, logger_debug,
                             print_colored)
-from ..sampling_params import (BatchedLogitsProcessor, LogprobParams,
-                               SamplingParams)
+from ..sampling_params import LogprobParams, SamplingParams
 from ..scheduling_params import SchedulingParams
-from .ipc import FusedIpcQueue
-from .postproc_worker import PostprocParams, PostprocWorkerConfig
 from .request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest, LoRARequest,
-                      PromptAdapterRequest)
+                      PostprocParams, PromptAdapterRequest)
 from .result import GenerationResult, IterationResult
-from .utils import IntraProcessQueue, ProcessPoolExecutorSession, RequestError
+from .utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
+                    RequestError)
 
 if TYPE_CHECKING:
-    from .._torch.pyexecutor.kv_cache_transceiver import KvCacheTransceiver
-    from .proxy import GenerationExecutorProxy
+    from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from ..llmapi.engine_client.proxy import GenerationExecutorProxy
     from .worker import GenerationExecutorWorker
 
 __all__ = [
@@ -73,13 +76,6 @@ class CppExecutorError(RuntimeError):
         return f"{self.message}\nStack trace:\n{self.stack_trace}"
 
 
-class IterationResultQueue:
-    is_initialized: bool = False
-    # FusedIpcQueue or IntraProcessQueue is used to communicate results from workers to proxy
-    queue: Optional[Union[Queue, FusedIpcQueue, IntraProcessQueue]] = None
-    aqueue: Optional[AsyncQueue] = None
-
-
 class GenerationExecutor(ABC):
 
     def __init__(self,
@@ -89,9 +85,6 @@ class GenerationExecutor(ABC):
         self.postproc_config = PostprocWorkerConfig(
             num_postprocess_workers=num_postprocess_workers,
             postprocess_tokenizer_dir=postprocess_tokenizer_dir)
-
-        self.kv_events_queues = IterationResultQueue()
-        self.stats_queues = IterationResultQueue()
 
         atexit.register(
             lambda ref, finalizer=type(self).shutdown: finalizer(obj)
@@ -142,11 +135,20 @@ class GenerationExecutor(ABC):
         encoder_input_token_ids: Optional[Union[torch.Tensor, np.ndarray,
                                                 list]] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
+        kv_hints: Optional[KvHintsInput] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
+
+        ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
+        omit this argument or pass None.
+
+        ``prompt_embeds`` is internal: only ``LLM`` builds it (``build_prompt_embeds``),
+        and its digest is trusted as the KV cache identity.
         """
-        assert isinstance(prompt_token_ids[0], int)
+        assert isinstance(prompt_token_ids, np.ndarray) or isinstance(
+            prompt_token_ids[0], int)
         assert isinstance(sampling_params, SamplingParams)
 
         self._maybe_initialize_iteration_results()
@@ -170,11 +172,16 @@ class GenerationExecutor(ABC):
             cache_salt=cache_salt,
             arrival_time=arrival_time,
             encoder_input_token_ids=encoder_input_token_ids,
-            priority=priority)
+            priority=priority,
+            kv_hints=kv_hints,
+            prompt_embeds=prompt_embeds)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):
             del request.multimodal_params
+        if prompt_embeds is not None:
+            # The worker holds the submitted rows; the client keeps the identity.
+            request.prompt_embeds = prompt_embeds.identity_only()
         return result
 
     def generate(
@@ -190,6 +197,9 @@ class GenerationExecutor(ABC):
     ) -> Union[GenerationResult, List[GenerationResult]]:
         """Generate output for the given prompt token ids in the synchronous mode.
         Synchronous generation accepts either single prompt or batched prompts.
+
+        ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
+        omit this argument or pass None.
         """
         unbatched = isinstance(prompt_token_ids[0], int)
 
@@ -237,21 +247,15 @@ class GenerationExecutor(ABC):
 
     def _get_logprob_params(
             self, request: GenerationRequest) -> Optional[LogprobParams]:
-        """Store logprobs-related fields from request for the later logprob calculation."""
+        """Store fields needed to compute prompt logprobs from context logits."""
         logprob_params = None
-        if request.sampling_params.logprobs is not None or request.sampling_params.prompt_logprobs is not None:
+        if request.sampling_params.prompt_logprobs is not None:
             logprob_params = LogprobParams(
-                logprobs=request.sampling_params.logprobs,
                 prompt_logprobs=request.sampling_params.prompt_logprobs,
                 # drop logits if users didn't explicitly ask for it, or if it's using PostProcess flow
                 drop_context_logits=(
-                    not request.sampling_params._need_return_context_logits)
+                    not request.sampling_params.return_context_logits)
                 or self.postproc_config.num_postprocess_workers > 0,
-                drop_generation_logits=(
-                    not request.sampling_params._need_return_generation_logits)
-                or self.postproc_config.num_postprocess_workers > 0,
-                logprobs_simple_format=request.sampling_params.
-                logprobs_simple_format,
                 prompt_logprobs_simple_format=request.sampling_params.
                 prompt_logprobs_simple_format)
 
@@ -301,6 +305,12 @@ class GenerationExecutor(ABC):
                 self._set_fatal_error(error)
                 self.shutdown()
             raise error
+
+        # Called once per streamed response: skip the get_nowait() raise/catch
+        # of Empty in the common no-error case. An error enqueued concurrently
+        # is picked up on the next call.
+        if self._error_queue.empty():
+            return
 
         # Drain the first error from the queue using get_nowait() to
         # avoid blocking if another thread consumed the item between
@@ -381,6 +391,28 @@ class GenerationExecutor(ABC):
     def shutdown(self):
         pass
 
+    def start_profile(self,
+                      output_dir: Optional[str] = None,
+                      num_steps: Optional[int] = None,
+                      start_step: int = 0,
+                      activities: Optional[List[str]] = None) -> None:
+        """Start runtime profiling in the backend engine.
+
+        Default implementation logs a warning. Subclasses that back a
+        ``PyExecutor`` should override to forward the call.
+        """
+        logger.warning(f"start_profile is not supported on executor type "
+                       f"{type(self).__name__}.")
+
+    def stop_profile(self) -> None:
+        """Stop runtime profiling in the backend engine.
+
+        Default implementation logs a warning. Subclasses that back a
+        ``PyExecutor`` should override to forward the call.
+        """
+        logger.warning(f"stop_profile is not supported on executor type "
+                       f"{type(self).__name__}.")
+
     @property
     def resource_governor_queue(self):
         """Return the resource governor queue if this executor supports it."""
@@ -413,6 +445,14 @@ class GenerationExecutor(ABC):
         Returns:
             dict: Primary/GPU KV cache capacity.
         """
+        return {}
+
+    def get_openengine_discovery(self) -> dict:
+        """Get startup OpenEngine node and KV publisher discovery metadata."""
+        return {}
+
+    def get_kv_cache_load(self) -> dict:
+        """Get a non-destructive primary/GPU KV cache load snapshot."""
         return {}
 
     def aget_stats(self, timeout: float) -> IterationResult:
@@ -467,6 +507,10 @@ class GenerationExecutor(ABC):
 
     def get_startup_metrics(self) -> dict | None:
         """Return startup metrics, or ``None`` when temporarily unavailable."""
+        return {}
+
+    def get_engine_config(self) -> dict:
+        """Return resolved model and KV-cache dtype metadata from the runtime."""
         return {}
 
     @staticmethod
@@ -525,7 +569,7 @@ class GenerationExecutor(ABC):
             return GenerationExecutorWorker(**worker_kwargs,
                                             is_llm_executor=is_llm_executor)
         else:
-            from .proxy import GenerationExecutorProxy
+            from ..llmapi.engine_client.proxy import GenerationExecutorProxy
             return GenerationExecutorProxy(
                 worker_kwargs,
                 model_world_size=model_world_size,
@@ -535,9 +579,6 @@ class GenerationExecutor(ABC):
 
     @staticmethod
     def create(
-        engine: Path,
-        executor_config: Optional[tllm.ExecutorConfig] = None,
-        batched_logits_processor: Optional[BatchedLogitsProcessor] = None,
         model_world_size: int = 1,
         world_size: int = 0,
         mpi_session: Optional[MpiSession] = None,
@@ -554,10 +595,12 @@ class GenerationExecutor(ABC):
             world_size = mpi_world_size()
 
         if world_size > 1 and world_size < model_world_size:
-            raise RuntimeError(
-                "Cannot instantiate Generator for engine built "
-                f"for {model_world_size} ranks, while currently running "
-                f"on {world_size} ranks.")
+            raise ConfigInputError(
+                "Cannot instantiate an executor requiring "
+                f"{model_world_size} ranks, while currently running "
+                f"on {world_size} ranks. Launch tensor_parallel_size x "
+                "pipeline_parallel_size x context_parallel_size MPI ranks "
+                "(srun -n / mpirun -np), or lower the parallel sizes.")
 
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
@@ -580,7 +623,8 @@ class GenerationExecutor(ABC):
                 raise ValueError(
                     "TLLM_EXECUTOR_ATTACH_INFO only supports the classic IPC "
                     f"executor path, got mode={attach_info.get('mode')!r}")
-            from .proxy import GenerationExecutorFrontendProxy
+            from ..llmapi.engine_client.proxy import \
+                GenerationExecutorFrontendProxy
             frontend_id_env = os.getenv("TLLM_EXECUTOR_FRONTEND_ID")
             if frontend_id_env is None:
                 raise ValueError(
@@ -597,9 +641,6 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor)
 
         worker_kwargs = {
-            "engine": engine,
-            "executor_config": executor_config,
-            "batched_logits_processor": batched_logits_processor,
             "hf_model_dir": hf_model_dir,
             "tokenizer": tokenizer,
             "llm_args": llm_args,

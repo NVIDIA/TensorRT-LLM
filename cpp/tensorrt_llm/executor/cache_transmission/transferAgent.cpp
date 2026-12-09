@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cuda.h>
 #include <dlfcn.h>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -93,6 +94,14 @@ DynLibLoader::~DynLibLoader()
     }
 }
 
+namespace
+{
+// A region's chunk size is 0 unless its registered range spans several allocations, and is then the size of the
+// first one (see detectVramRegionMap). The registrations that span allocations are VMM mappings, whose allocations
+// are never smaller than 4 KiB.
+constexpr size_t kMinRegionChunkBytes = 4096;
+} // namespace
+
 std::string AgentDesc::serialize() const
 {
     namespace su = executor::serialize_utils;
@@ -106,6 +115,7 @@ std::string AgentDesc::serialize() const
         su::serialize(r.totalLen, os);
         su::serialize(r.chunkSize, os);
     }
+    su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
     return os.str();
 }
 
@@ -113,8 +123,35 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
 {
     namespace su = executor::serialize_utils;
     std::istringstream is(data);
-    auto backendAgentDesc = su::deserialize<std::string>(is);
-    auto numRegions = su::deserialize<size_t>(is);
+    // A peer declares every count and length, so each is checked against the bytes the record still holds
+    // before anything is allocated for it.
+    auto const remainingBytes
+        = [&is]() { return static_cast<size_t>(std::max<std::streamsize>(is.rdbuf()->in_avail(), 0)); };
+    // A count or length that the record cuts short is incomplete, so it is refused without being used.
+    auto const readSize = [&](char const* field)
+    {
+        auto const size = su::deserialize<size_t>(is);
+        TLLM_CHECK_WITH_INFO(!is.fail(),
+            "AgentDesc::deserialize failed: the record ends before the size of the %s (data size=%zu)", field,
+            data.size());
+        return size;
+    };
+    auto const readBytes = [&](char const* field)
+    {
+        auto const size = readSize(field);
+        TLLM_CHECK_WITH_INFO(size <= remainingBytes(),
+            "AgentDesc::deserialize failed: the %s declares %zu bytes but the record holds %zu more (data size=%zu)",
+            field, size, remainingBytes(), data.size());
+        std::string bytes(size, '\0');
+        is.read(bytes.data(), static_cast<std::streamsize>(size));
+        return bytes;
+    };
+    auto backendAgentDesc = readBytes("backend descriptor");
+    auto const numRegions = readSize("region table");
+    constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
+    TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
+        "AgentDesc::deserialize failed: %zu regions declared but the record holds %zu more bytes (data size=%zu)",
+        numRegions, remainingBytes(), data.size());
     std::vector<VramRegionMeta> regions;
     regions.reserve(numRegions);
     for (size_t i = 0; i < numRegions; ++i)
@@ -122,12 +159,23 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         auto baseAddr = su::deserialize<uintptr_t>(is);
         auto totalLen = su::deserialize<size_t>(is);
         auto chunkSize = su::deserialize<size_t>(is);
+        // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
+        // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
+        TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
+            "AgentDesc::deserialize failed: region %zu declares a chunk size of %zu bytes (must be 0 or at least %zu)",
+            i, chunkSize, kMinRegionChunkBytes);
+        TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
+            "AgentDesc::deserialize failed: region %zu ends beyond the address space", i);
         regions.push_back({baseAddr, totalLen, chunkSize});
     }
-    TLLM_CHECK_WITH_INFO(!is.fail(),
-        "AgentDesc::deserialize failed: stream error after reading %zu/%zu regions (data size=%zu)", regions.size(),
-        numRegions, data.size());
-    return AgentDesc{std::move(backendAgentDesc), std::move(regions)};
+    // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
+    // means "bounce not advertised" and the peer stays on standard NIXL (registerPeerHandshake treats it that way).
+    std::string bounceHandshake;
+    if (is.peek() != std::char_traits<char>::eof())
+    {
+        bounceHandshake = readBytes("bounce handshake");
+    }
+    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──

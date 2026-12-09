@@ -12,8 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ipaddress
+import socket
+import sys
+
 import numpy as np
 import pytest
+
+_RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
 
 # Try to import the transfer agent binding module
 try:
@@ -27,6 +33,20 @@ except ImportError:
     HAS_TRANSFER_AGENT = False
     HAS_NIXL = False
     HAS_MOONCAKE = False
+
+
+def _host_has_routable_ipv4():
+    """Whether this host has an IPv4 address that is not loopback.
+
+    Without one there is nothing for the agent to prefer, and the IPv6 fallback
+    is the correct answer rather than a regression.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            return not probe.getsockname()[0].startswith("127.")
+    except OSError:
+        return False
 
 
 def _is_mooncake_runtime_available():
@@ -448,6 +468,35 @@ class TestNixlTransferAgent:
         for method in required_methods:
             assert hasattr(tab.NixlTransferAgent, method), f"Missing method: {method}"
 
+    def test_listening_agent_advertises_ipv4(self):
+        """The advertised address must be IPv4 whenever the host has one.
+
+        A listening agent advertises whatever getLocalIp picked, and that address
+        goes straight into a UCX TCP bind. An IPv6 address a NIC merely carries
+        is not necessarily bindable -- a ULA with no scope id fails with "Cannot
+        assign requested address" and takes the UCX backend down -- so IPv4 must
+        win on any host that has one.
+        """
+        if not _host_has_routable_ipv4():
+            pytest.skip("host has no routable IPv4 address")
+
+        config = tab.BaseAgentConfig(
+            name="agent_ipv4_pref",
+            use_prog_thread=False,
+            use_listen_thread=True,
+        )
+        agent = tab.NixlTransferAgent(config)
+        try:
+            connection_info = agent.get_local_connection_info()
+        finally:
+            agent.shutdown()
+
+        assert connection_info, "a listening agent must advertise an address"
+        # getLocalIp brackets IPv6 literals, so anything bracketed is IPv6.
+        host = connection_info.rsplit(":", 1)[0]
+        assert not host.startswith("["), f"expected an IPv4 address, got IPv6 {connection_info!r}"
+        ipaddress.IPv4Address(host)
+
 
 # =============================================================================
 # Mooncake-specific Tests
@@ -718,6 +767,98 @@ class TestNixlFunctionalTransfer:
 
         agent_a.deregister_memory(src_descs)
         agent_b.deregister_memory(dst_descs)
+
+    def test_nixl_write_succeeds_after_invalidate_and_reload_same_descriptor(self):
+        """Test that invalidating and reloading the same peer descriptor restores WRITE."""
+        device = torch.device("cuda:0")
+
+        src_tensor = torch.arange(1024, dtype=torch.float32, device=device)
+        dst_tensor = torch.zeros(1024, dtype=torch.float32, device=device)
+
+        config_a = tab.BaseAgentConfig(
+            name="agent_a_reload", use_prog_thread=True, use_listen_thread=False
+        )
+        config_b = tab.BaseAgentConfig(
+            name="agent_b_reload", use_prog_thread=True, use_listen_thread=False
+        )
+
+        agent_a = tab.NixlTransferAgent(config_a)
+        agent_b = tab.NixlTransferAgent(config_b)
+
+        src_descs = _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM)
+        dst_descs = _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM)
+        active_statuses = []
+        try:
+            agent_a.register_memory(src_descs)
+            agent_b.register_memory(dst_descs)
+
+            peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            req1 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            torch.cuda.synchronize()
+            status1 = agent_a.submit_transfer_requests(req1)
+            active_statuses.append(status1)
+            assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status1.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+
+            agent_a.invalidate_remote_agent("agent_b_reload")
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            src_tensor.add_(100.0)
+            dst_tensor.zero_()
+            torch.cuda.synchronize()
+
+            req2 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            status2 = agent_a.submit_transfer_requests(req2)
+            active_statuses.append(status2)
+            assert status2.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status2.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+        finally:
+            all_retired = True
+            for status in active_statuses:
+                try:
+                    if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
+                        all_retired = False
+                    elif not status.release():
+                        all_retired = False
+                except RuntimeError:
+                    all_retired = False
+            if all_retired:
+                agent_a.deregister_memory(src_descs)
+                agent_b.deregister_memory(dst_descs)
+                agent_a.shutdown()
+                agent_b.shutdown()
+            else:
+                _RETAINED_IN_PROGRESS_TRANSFER_ROOTS.append(
+                    (
+                        agent_a,
+                        agent_b,
+                        src_tensor,
+                        dst_tensor,
+                        src_descs,
+                        dst_descs,
+                        list(active_statuses),
+                    )
+                )
+                if sys.exc_info()[0] is None:
+                    pytest.fail("NIXL transfer failed to retire during cleanup")
 
 
 @pytest.mark.skipif(

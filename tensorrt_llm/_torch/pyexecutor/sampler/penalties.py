@@ -39,7 +39,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions, occurrence_penalized_logits
-from .sampler_common import _get_max_beam_width, _unwrap_singleton
+from .sampler_common import _get_max_beam_width
 
 __all__ = [
     "PenaltyHandler",
@@ -55,9 +55,9 @@ __all__ = [
 
 def has_occurrence_penalty(request: LlmRequest) -> bool:
     sampling_config = request.sampling_config
-    repetition = _unwrap_singleton(sampling_config.repetition_penalty)
-    presence = _unwrap_singleton(sampling_config.presence_penalty)
-    frequency = _unwrap_singleton(sampling_config.frequency_penalty)
+    repetition = sampling_config.repetition_penalty
+    presence = sampling_config.presence_penalty
+    frequency = sampling_config.frequency_penalty
     return (
         (repetition is not None and repetition != 1.0)
         or (presence is not None and presence != 0.0)
@@ -244,8 +244,8 @@ class PenaltyHandler:
     force a logit to -inf (min_length, bad words, no-repeat-ngram) are a different
     kind of transform and live in ``TokenBanHandler``.
 
-    The implementation follows the C++ ``batchApplyPenalty`` kernel
-    (``cpp/tensorrt_llm/kernels/penaltyKernels.cu``) as driven by ``PenaltyLayer``.
+    The implementation follows the semantics of the former C++
+    ``batchApplyPenalty`` kernel as driven by ``PenaltyLayer``.
     Its persistent device state lives in :class:`PenaltyStore`, which documents the
     workspace semantics. Per-slot parameter buffers are filled once per request,
     batched across all requests admitted in a step (``prepare_for_new_request``
@@ -313,10 +313,10 @@ class PenaltyHandler:
             return
 
         sampling_config = request.sampling_config
-        repetition = _unwrap_singleton(sampling_config.repetition_penalty)
-        presence = _unwrap_singleton(sampling_config.presence_penalty)
-        frequency = _unwrap_singleton(sampling_config.frequency_penalty)
-        prompt_ignore_length = _unwrap_singleton(sampling_config.prompt_ignore_length)
+        repetition = sampling_config.repetition_penalty
+        presence = sampling_config.presence_penalty
+        frequency = sampling_config.frequency_penalty
+        prompt_ignore_length = sampling_config.prompt_ignore_length
         # min(prompt_ignore_length, inputLen), matching the C++ kernel.
         prompt_ignore_length = min(
             prompt_ignore_length if prompt_ignore_length is not None else 0,
@@ -502,7 +502,6 @@ class PenaltyHandler:
         request_num_steps: torch.Tensor,
         request_num_beams: torch.Tensor | None = None,
         predecessor_beams: torch.Tensor | None = None,
-        is_draft_batch: bool = False,
     ) -> None:
         """Advance the occurrence state for this step and apply the penalties to ``logits``.
 
@@ -529,12 +528,8 @@ class PenaltyHandler:
                 row -> beam mapping matches ``request_offsets``. ``predecessor_beams``
                 must still hold the *previous* step's parent map, i.e. this must run
                 before the step's beam sampling overwrites it.
-            is_draft_batch: draft batches share this sampler but draw ``py_seq_slot``
-                from a separate numbering space that collides with target slots, so
-                penalizing them would read/write an unrelated target request's
-                occurrence state; skip them like the pending-steps tracking.
         """
-        if is_draft_batch or not requests or self._num_active_slots == 0:
+        if not requests or self._num_active_slots == 0:
             return
 
         # Cheap per-batch scan so the vocab-sized workspace is only allocated when this
@@ -672,6 +667,12 @@ class SpecMetadataLike(Protocol):
     vocab_size: int
     penalty_state: Optional["PenaltyState"]
     batch_slot_ids: Optional[torch.Tensor]
+    verify_lens: Optional[torch.Tensor]
+    qo_indptr: Optional[torch.Tensor]
+    total_verify_tokens: Optional[int]
+
+    @property
+    def is_ragged_verify(self) -> bool: ...
 
 
 @dataclass(kw_only=True)
@@ -886,13 +887,16 @@ def build_row_mapping(
     draft_len: int,
     draft_tokens: torch.Tensor,
     device: torch.device,
+    num_logit_rows: Optional[int] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Derive the per-row slot map and intra-step prefix for a packed logits batch.
 
-    Assumes the layout every linear one-model mode produces once
-    ``_reshape_logits_for_accept`` has run: ``[ctx (1 row each), gen (draft_len + 1
-    rows each)]``, request-major. PARD emits ``2 * draft_len`` rows per gen request
-    but that hook already narrows them to ``draft_len + 1``, so both share this code.
+    Uniform linear modes produce ``[ctx (1 row each), gen (draft_len + 1 rows
+    each)]`` once ``_reshape_logits_for_accept`` has run. Ragged verification
+    instead packs each generation request's ``verify_lens[r]`` token rows back to
+    back on the flat token axis. In either layout, rows for one request are
+    contiguous and ordered by speculative position. PARD emits ``2 * draft_len``
+    rows per gen request but its reshape hook narrows them before this function.
 
     Tree modes do NOT fit: their rows are tree nodes, so a row's prefix is its
     root path rather than the rows before it. They are rejected at admission.
@@ -909,16 +913,56 @@ def build_row_mapping(
         return None
 
     num_gens = batch_size - num_contexts
-    rows_per_gen = draft_len + 1
-    total_rows = num_contexts + num_gens * rows_per_gen
+    batch_slots = slot_ids[:batch_size].to(device=device, dtype=torch.int64)
 
-    batch_slots = slot_ids[:batch_size].to(torch.int64)
-    # Context requests own one row; gen requests own rows_per_gen consecutive rows.
+    if spec_metadata.is_ragged_verify:
+        from tensorrt_llm._torch.speculative.ragged_helpers import row_ids_from_lens
+
+        verify_lens = spec_metadata.verify_lens
+        qo_indptr = spec_metadata.qo_indptr
+        total_verify_tokens = spec_metadata.total_verify_tokens
+        if (
+            verify_lens is None
+            or qo_indptr is None
+            or verify_lens.dim() != 1
+            or qo_indptr.dim() != 1
+            or verify_lens.numel() != num_gens
+            or qo_indptr.numel() != num_gens + 1
+        ):
+            return None
+        if total_verify_tokens is None:
+            if num_logit_rows is None:
+                return None
+            total_verify_tokens = num_logit_rows - num_contexts
+        total_gen_rows = int(total_verify_tokens)
+        if total_gen_rows < 0:
+            return None
+        total_rows = num_contexts + total_gen_rows
+        if num_logit_rows is not None and total_rows != num_logit_rows:
+            return None
+
+        lens = verify_lens.to(device=device, dtype=torch.int64)
+        gen_request_ids = row_ids_from_lens(lens, total=total_gen_rows)
+        packed_positions = torch.arange(total_gen_rows, device=device)
+        starts = qo_indptr[:num_gens].to(device=device, dtype=torch.int64)
+        position_in_request = packed_positions - starts[gen_request_ids]
+    else:
+        rows_per_gen = draft_len + 1
+        total_gen_rows = num_gens * rows_per_gen
+        total_rows = num_contexts + total_gen_rows
+        if num_logit_rows is not None and total_rows != num_logit_rows:
+            return None
+        gen_rows = torch.arange(total_gen_rows, device=device)
+        gen_request_ids = gen_rows // rows_per_gen
+        position_in_request = gen_rows % rows_per_gen
+
+    # Context requests own one row. Generation rows are request-contiguous in
+    # both the uniform rectangle and the ragged packed token axis.
     row_slots = (
         torch.cat(
             [
                 batch_slots[:num_contexts],
-                batch_slots[num_contexts:batch_size].repeat_interleave(rows_per_gen),
+                batch_slots[num_contexts:batch_size][gen_request_ids],
             ]
         )
         if num_gens > 0
@@ -935,16 +979,34 @@ def build_row_mapping(
     intra_valid = torch.zeros((total_rows, max(draft_len, 0)), dtype=torch.bool, device=device)
     if num_gens > 0 and draft_len > 0 and draft_tokens.numel() > 0:
         drafts = draft_tokens.reshape(num_gens, -1)[:, :draft_len].to(torch.int64)
-        gen_rows = torch.arange(num_gens * rows_per_gen, device=device)
-        g_of_row = gen_rows // rows_per_gen  # which request owns the row
-        k_of_row = gen_rows % rows_per_gen  # the row's speculative position
         # Every gen row carries its own request's drafts; validity alone selects the
         # strictly-earlier prefix. Column j counts for row k iff j < k.
-        intra_tokens[num_contexts:] = drafts[g_of_row]
+        intra_tokens[num_contexts:] = drafts[gen_request_ids]
         intra_valid[num_contexts:] = torch.arange(draft_len, device=device).unsqueeze(
             0
-        ) < k_of_row.unsqueeze(1)
+        ) < position_in_request.unsqueeze(1)
     return row_slots, intra_tokens, intra_valid
+
+
+def _or_prompt_bits(mask_row: torch.Tensor, ids: torch.Tensor, valid: torch.Tensor) -> None:
+    """OR one bit per valid id into ``mask_row``, a packed int32 bitmask row.
+
+    Bit ``i % 32`` of word ``i // 32`` stands for id ``i``. Several ids can share a
+    word and the same id can repeat, so the reduction has to be a bitwise OR, which
+    no scatter mode provides. Instead, a 0/1 presence entry is written for every bit
+    position (duplicates all write 1, so the order does not matter) and each group of
+    32 is folded into a word with a sum of disjoint powers of two. Dropped ids land
+    on a sink entry past the last bit. Shapes depend only on host-known sizes, so
+    nothing here waits for the device.
+    """
+    num_bits = mask_row.numel() * 32
+    present = torch.zeros(num_bits + 1, dtype=torch.int32, device=mask_row.device)
+    present.index_fill_(0, torch.where(valid, ids, num_bits), 1)
+    shifts = torch.arange(32, dtype=torch.int32, device=mask_row.device)
+    # In int32, bit 31 is INT32_MIN and the other bits sum to at most INT32_MAX, so
+    # no partial sum overflows and the result is the packed word itself.
+    words = (present[:num_bits].view(-1, 32) << shifts).sum(-1, dtype=torch.int32)
+    mask_row.bitwise_or_(words)
 
 
 def seed_prompt(
@@ -965,12 +1027,18 @@ def seed_prompt(
     multimodal models place placeholders above the vocab -- so they are dropped
     rather than allowed to index the workspace.
 
+    Runs once per new request on the executor thread, so it never synchronizes with
+    the device: every branch depends on host-known sizes only, the copy is
+    asynchronous (``prompt_tokens`` is expected in pinned memory), and dropped ids
+    are masked with a zero weight instead of being filtered out.
+
     No-op unless the penalty buffers exist (i.e. ``enable_penalty``).
     """
     if not getattr(spec_metadata, "enable_penalty", False):
         return
     state = spec_metadata.penalty_state
-    if state is None or prompt_tokens.numel() == 0:
+    num_tokens = prompt_tokens.numel()
+    if state is None or num_tokens == 0:
         return
     prompt_mask, counts = state.prompt_mask, state.counts
     # Live rows only. A negative index would wrap onto another request's row, and
@@ -979,30 +1047,20 @@ def seed_prompt(
         return
 
     vocab_size = spec_metadata.vocab_size
-    tokens = prompt_tokens.to(device=prompt_mask.device, dtype=torch.int64)
-    ignore = max(0, min(prompt_ignore_length, tokens.numel()))
-    ignored, counted = tokens[:ignore], tokens[ignore:]
+    ignore = max(0, min(prompt_ignore_length, num_tokens))
+    tokens = prompt_tokens.to(device=prompt_mask.device, dtype=torch.int64, non_blocking=True)
+    # Out-of-vocab ids are clamped onto a real id and flagged invalid, so they can be
+    # given no effect without a data-dependent shape.
+    safe = tokens.clamp(0, vocab_size - 1)
+    valid = safe == tokens
 
-    ignored = ignored[(ignored >= 0) & (ignored < vocab_size)]
-    if ignored.numel():
-        # Deduplicate first: two ids in the same 32-id word must contribute both
-        # bits, so the reduction has to be a bitwise OR. scatter_reduce_ has no OR
-        # mode and 'amax' would keep only the larger bit; over unique ids the bits
-        # within a word are disjoint, so a plain sum IS their bitwise OR.
-        unique = torch.unique(ignored)
-        row = torch.zeros_like(prompt_mask[slot])
-        row.scatter_add_(
-            0,
-            unique // 32,
-            torch.ones_like(unique, dtype=torch.int32) << (unique % 32).to(torch.int32),
-        )
-        prompt_mask[slot] = prompt_mask[slot].bitwise_or(row)
+    if ignore > 0:
+        _or_prompt_bits(prompt_mask[slot], safe[:ignore], valid[:ignore])
 
-    counted = counted[(counted >= 0) & (counted < vocab_size)]
-    if counted.numel():
+    if ignore < num_tokens:
         # Counted like generated tokens: repeats must accumulate, so this is a real
-        # count rather than a bitmask.
-        counts[slot].scatter_add_(0, counted, torch.ones_like(counted, dtype=counts.dtype))
+        # count rather than a bitmask. Invalid ids add zero.
+        counts[slot].scatter_add_(0, safe[ignore:], valid[ignore:].to(counts.dtype))
 
 
 @torch.compile(dynamic=None, fullgraph=True)

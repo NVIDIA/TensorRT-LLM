@@ -63,7 +63,8 @@ except ImportError:
     has_nvml = False
 # isort: on
 
-from tensorrt_llm.bindings import DataType, LayerType, steady_clock_now
+from tensorrt_llm.bindings import (DataType, LayerType, global_steady_clock_now,
+                                   steady_clock_now)
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.logger import logger
 
@@ -112,10 +113,48 @@ def numpy_to_torch(x):
 def get_steady_clock_now_in_seconds() -> float:
     """Time from the C++ runtime's steady clock, in seconds.
 
-    Shared by the executor and the serving frontends so their perf-metric
-    timestamps are directly comparable.
+    Use this raw clock for elapsed durations. For absolute metrics timestamps
+    and rank-adjusted clock calibration, use AdjustedSteadyClock or
+    get_global_steady_clock_now_in_seconds.
     """
     return steady_clock_now().total_seconds()
+
+
+def get_global_steady_clock_now_in_seconds() -> float:
+    """Time from the runtime's rank-adjusted steady clock, in seconds."""
+    return global_steady_clock_now().total_seconds()
+
+
+class AdjustedSteadyClock:
+    """Steady clock mapped into a shared reference clock domain.
+
+    The C++ runtime first aligns every rank to its rank-0 steady clock. The
+    reference offset then maps that process-wide clock into the frontend or
+    disaggregated-server domain used to combine request metrics.
+    """
+
+    def __init__(
+        self,
+        reference_offset: float = 0,
+        time_source: Callable[[],
+                              float] = get_global_steady_clock_now_in_seconds,
+    ) -> None:
+        self._time_source = time_source
+        self.set_reference_offset(reference_offset)
+
+    def set_reference_offset(self, reference_offset: float) -> None:
+        reference_offset = float(reference_offset)
+        if not math.isfinite(reference_offset):
+            raise ValueError("reference_offset must be finite")
+        self._reference_offset = reference_offset
+
+    def now(self) -> float:
+        """Return current time in the configured reference clock domain."""
+        return self.to_reference_time(self._time_source())
+
+    def to_reference_time(self, timestamp: float) -> float:
+        """Map a rank-adjusted steady-clock timestamp to the reference domain."""
+        return float(timestamp) + self._reference_offset
 
 
 def CUASSERT(cuda_ret):
@@ -433,11 +472,22 @@ def mpi_comm():
     return comm
 
 
-local_comm = mpi_comm().Split_type(split_type=OMPI_COMM_TYPE_HOST)
+_local_comm = None
 
 
 def local_mpi_comm():
-    return local_comm
+    # Split lazily instead of at import time. Splitting needs an MPI runtime
+    # that supports it, and `import tensorrt_llm` must not require one: a
+    # CPU-only build container can complete MPI_Init and handle Comm.Dup,
+    # Comm.Split and Create_group, yet still fail Split_type with
+    # MPI_ERR_OTHER — for the portable MPI_COMM_TYPE_SHARED just as much as for
+    # OMPI_COMM_TYPE_HOST — which turned the import itself into a hard error.
+    # Every consumer of this communicator is already lazy, so nothing needs it
+    # before first use.
+    global _local_comm
+    if _local_comm is None:
+        _local_comm = mpi_comm().Split_type(split_type=OMPI_COMM_TYPE_HOST)
+    return _local_comm
 
 
 # Global TorchDist instance for Ray orchestrator
@@ -502,7 +552,7 @@ def local_mpi_rank():
 
 
 def local_mpi_size():
-    return local_comm.Get_size() if ENABLE_MULTI_DEVICE else 1
+    return local_mpi_comm().Get_size() if ENABLE_MULTI_DEVICE else 1
 
 
 def default_gpus_per_node():
@@ -521,7 +571,7 @@ def mpi_barrier():
 
 def local_mpi_barrier():
     if ENABLE_MULTI_DEVICE:
-        local_comm.Barrier()
+        local_mpi_comm().Barrier()
 
 
 def mpi_broadcast(obj, root=0):
@@ -695,14 +745,39 @@ def is_sm_100f(sm_version=None):
     return sm_version >= 100 and sm_version < 110
 
 
-@lru_cache(maxsize=1)
-def is_flashinfer_gdn_supported_arch(sm_version=None):
-    """Whether FlashInfer ships GDN (gated-delta-rule) kernels for this arch.
+def is_blackwell_datacenter(sm_version=None):
+    """SM 10.0 or SM 10.3 (B200 / B300 class); unlike ``is_sm_100f``, not SM 10.7."""
+    if sm_version is None:
+        sm_version = get_sm_version()
+    return sm_version in (100, 103)
 
-    FlashInfer's GDN chunk-prefill and bf16-state decode kernels are built only
-    for Hopper (SM90) and datacenter Blackwell (SM100/SM103). On consumer
-    Blackwell (SM120) and other architectures the kernels abort at launch, so
-    callers must fall back to the vendored Triton kernels.
+
+@lru_cache(maxsize=1)
+def is_sm_120f(sm_version=None):
+    if sm_version is None:
+        sm_version = get_sm_version()
+    return sm_version >= 120 and sm_version < 130
+
+
+@lru_cache(maxsize=1)
+def is_flashinfer_gdn_prefill_supported_arch(sm_version=None):
+    """Whether FlashInfer ships the GDN (gated-delta-rule) chunk-prefill kernel.
+
+    FlashInfer builds the chunk-prefill kernel for Hopper (SM90), the SM100
+    family (SM100/SM103/SM107) and consumer Blackwell (SM120/SM121). On other
+    architectures the kernel aborts at launch, so callers must fall back to the
+    vendored Triton kernels.
+    """
+    if sm_version is None:
+        sm_version = get_sm_version()
+    return sm_version in (90, 100, 103, 107, 120, 121)
+
+
+@lru_cache(maxsize=1)
+def is_flashinfer_gdn_decode_supported_arch(sm_version=None):
+    """Whether FlashInfer ships the GDN bf16-state decode / MTP-verify kernels.
+
+    These are built only for Hopper (SM90) and datacenter Blackwell (SM100/SM103).
     """
     if sm_version is None:
         sm_version = get_sm_version()
@@ -789,6 +864,10 @@ class QuantModeWrapper:
         self.objs = objs
 
     def __getattr__(self, name):
+        # Missing Python protocol hooks must not be forwarded as quantization
+        # queries: reducing __deepcopy__ results turns the wrapper into an int.
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
 
         def method_wrapper(*args, **kwargs):
             result = False
@@ -831,10 +910,26 @@ def customized_gc_thresholds(gen0_threshold: Optional[int] = None):
             )
 
 
-@contextmanager
-def _null_context_manager():
-    yield
+class _NullRange:
+    """Disabled NVTX range: a no-op context manager and an identity decorator.
 
+    A contextlib-based null context used as a decorator re-creates its
+    generator context manager on every call of the decorated function, which
+    the LLM API result path pays once per streamed response.
+    """
+    __slots__ = ()
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def __call__(self, func):
+        return func
+
+
+_NULL_RANGE = _NullRange()
 
 _T = TypeVar("_T")
 
@@ -878,14 +973,16 @@ def nvtx_range_debug(msg: str,
         category (str, optional): The category for the range. Defaults to None.
 
     Returns:
-        contextmanager: A context manager that either marks the NVTX range if enabled,
-                        or a null context manager that does nothing if disabled.
+        contextmanager: A context manager that marks the NVTX range if enabled.
+                        If disabled, a shared, stateless no-op (``_NULL_RANGE``)
+                        that is both a context manager and an identity
+                        decorator; it is safe for concurrent and nested use.
     """
     if os.getenv("TLLM_LLMAPI_ENABLE_NVTX", "0") == "1" or \
             os.getenv("TLLM_NVTX_DEBUG", "0") == "1":
         return nvtx_range(msg, color=color, domain=domain, category=category)
     else:
-        return _null_context_manager()
+        return _NULL_RANGE
 
 
 def nvtx_mark_debug(msg: str,
@@ -1133,9 +1230,13 @@ class KVCacheEventSerializer:
 
     @staticmethod
     def _mm_key_to_json(data):
-        # MmKey is a tuple of (hash_bytes, start_offset, uuid)
-        # where uuid is optional (None if content-hashed)
-        if len(data) == 3:
+        # V2 uses a four-element internal form to mark UUID as additive:
+        # (digest_bytes, start_offset, uuid, preserve_digest_hash). V1 retains
+        # the legacy three-element form where UUID replaces the hash field.
+        preserve_digest_hash = len(data) == 4 and data[3]
+        if len(data) == 4:
+            hash_array, start_offset, uuid, _ = data
+        elif len(data) == 3:
             hash_array, start_offset, uuid = data
         else:
             # Backward compatibility: old format (hash_array, start_offset)
@@ -1145,14 +1246,14 @@ class KVCacheEventSerializer:
         # Convert array to hex string
         hash_hex = ''.join(f'{b:02x}' for b in hash_array)
 
-        # Use UUID from C++ if available, otherwise use hash_hex
-        hash_or_uuid = uuid if uuid is not None else hash_hex
-
-        return {
+        result = {
             "type": "mm_key",
-            "hash": hash_or_uuid,
+            "hash": hash_hex if preserve_digest_hash or uuid is None else uuid,
             "start_offset": start_offset
         }
+        if preserve_digest_hash and uuid is not None:
+            result["uuid"] = uuid
+        return result
 
     @staticmethod
     def _mm_keys_to_json(data):
@@ -1272,6 +1373,51 @@ def maybe_pin_memory(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def wait_event(event: torch.cuda.Event) -> None:
+    """``event.synchronize()``, skipped for a completed event: ``synchronize``
+    releases the GIL even then, ``query`` keeps it."""
+    if not event.query():
+        event.synchronize()
+
+
+_current_cuda_streams: dict[tuple[int, int], torch.cuda.Stream] = {}
+
+
+def current_cuda_stream(
+        device_index: Optional[int] = None) -> torch.cuda.Stream:
+    """``torch.cuda.current_stream()`` without a per-call device lookup or Stream construction."""
+    if device_index is None:
+        device_index = torch._C._cuda_getDevice()
+    key = (device_index, torch._C._cuda_getCurrentRawStream(device_index))
+    stream = _current_cuda_streams.get(key)
+    if stream is None:
+        stream = _current_cuda_streams[key] = torch.cuda.current_stream(
+            device_index)
+    return stream
+
+
+class CudaStreamScope:
+    """``torch.cuda.stream(stream)`` for a stream of the current device, without
+    the per-call device lookups."""
+
+    __slots__ = ("_stream", "_previous")
+
+    def __init__(self, stream: Optional[torch.cuda.Stream]) -> None:
+        self._stream = stream
+        self._previous = None
+
+    def __enter__(self) -> None:
+        if self._stream is not None:
+            self._previous = torch.cuda.current_stream(
+                self._stream.device_index)
+            torch.cuda.set_stream(self._stream)
+
+    def __exit__(self, *exc_info) -> None:
+        if self._previous is not None:
+            torch.cuda.set_stream(self._previous)
+            self._previous = None
+
+
 def async_tensor_h2d(data, dtype: torch.dtype,
                      device: Union[str, torch.device]) -> torch.Tensor:
     """Build a CPU tensor from `data` and ship it to `device` with a
@@ -1320,6 +1466,72 @@ def run_once(f: Callable[P, None]) -> Callable[P, None]:
     wrapper.has_run = False  # type: ignore[attr-defined]
     return wrapper
 
+
+# 64Ki slots (512 KiB) make the reserving frame land in a fresh 1 MiB chunk,
+# leaving about 512 KiB for the frames it calls.
+_FRAME_STACK_RESERVE_SLOTS = 1 << 16
+_FRAME_STACK_RESERVE_DISABLE_ENV = "TLLM_DISABLE_FRAME_STACK_RESERVE"
+
+
+def run_with_frame_stack_reserve(fn: Callable[P, _T], /, *args: P.args,
+                                 **kwargs: P.kwargs) -> _T:
+    """Call ``fn`` from a frame that reserves a large CPython data-stack chunk.
+
+    CPython allocates frames in per-thread data-stack chunks. On versions that
+    release an emptied chunk immediately (CPython gh-142183), a frequently
+    called function whose frame lands on a chunk boundary maps and unmaps
+    memory on every call. On affected interpreters, this function's
+    ``co_stacksize`` is raised to ``_FRAME_STACK_RESERVE_SLOTS`` at import, so
+    its frame alone needs a new, large chunk, and a long-running loop called
+    through it starts near the beginning of that chunk. Ordinary call depths
+    below it then never reach a boundary. The reserved slots are never
+    written, so they cost little resident memory, although a frame object
+    built for this frame (for a traceback or a profiler) allocates them.
+
+    Wrap a thread's long-running entry point once; every call maps and later
+    unmaps one chunk of its own. On interpreters that cache an emptied chunk,
+    and when ``TLLM_DISABLE_FRAME_STACK_RESERVE`` is set to ``1`` at import
+    time, this is a plain call.
+
+    Args:
+        fn: The callable to run.
+        *args: Positional arguments forwarded to ``fn``.
+        **kwargs: Keyword arguments forwarded to ``fn``.
+
+    Returns:
+        Whatever ``fn`` returns. Exceptions from ``fn`` propagate unchanged.
+    """
+    return fn(*args, **kwargs)
+
+
+def _frame_stack_reserve_needed(implementation: str,
+                                version: Sequence[int]) -> bool:
+    """Whether the given interpreter frees an emptied data-stack chunk.
+
+    Args:
+        implementation: ``sys.implementation.name``.
+        version: ``sys.version_info`` or a ``(major, minor, micro)`` tuple.
+    """
+    if implementation != "cpython":
+        return False
+    # 3.11 introduced chunked data stacks; 3.13.13 and 3.14.4 keep one
+    # emptied chunk per thread for reuse.
+    version = tuple(version[:3])
+    return ((3, 11) <= version < (3, 13, 13) or (3, 14) <= version < (3, 14, 4))
+
+
+def _needs_frame_stack_reserve() -> bool:
+    if os.environ.get(_FRAME_STACK_RESERVE_DISABLE_ENV) == "1":
+        return False
+    return _frame_stack_reserve_needed(sys.implementation.name,
+                                       sys.version_info)
+
+
+if _needs_frame_stack_reserve():
+    # Enlarge the frame only; the bytecode and everything else are unchanged.
+    run_with_frame_stack_reserve.__code__ = (
+        run_with_frame_stack_reserve.__code__.replace(
+            co_stacksize=_FRAME_STACK_RESERVE_SLOTS))
 
 TORCH_PYBIND11_ABI = None
 
@@ -1515,3 +1727,18 @@ class EnergyMonitor:
     @property
     def total_energy(self):
         return self._total_energy
+
+
+def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
+    """`"context"` or `"generation"` for a `TRTLLM_DISAGG_ROLE` value.
+
+    Matched as the usage telemetry matches it: case-insensitive, with the
+    compatible legacy values that start with `ctx` or `gen` (`ctx0`,
+    `gen0`). None for any other value.
+    """
+    normalized = (role or "").lower()
+    if normalized == "context" or normalized.startswith("ctx"):
+        return "context"
+    if normalized.startswith("gen"):
+        return "generation"
+    return None

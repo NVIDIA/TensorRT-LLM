@@ -206,7 +206,11 @@ public:
     // WARN: for CGA>1, the CUTLASS pipeline does not arrive with scope .release.cluster, even
     // though it correctly set the memory space .shared::cluster. Cluster release fence will be
     // needed.
-    pipeline.producer_acquire(pipe_producer_state);
+    if constexpr (ClusterSize == 1) {
+      pipeline.producer_acquire_no_tx(pipe_producer_state);
+    } else {
+      pipeline.producer_acquire(pipe_producer_state);
+    }
     // Convert WorkTileInfo struct to 16B CLCResponse.
     CLCResponse clc_response;
     clc_response.data[0] = work_id.M_idx;
@@ -215,12 +219,12 @@ public:
     clc_response.data[3] = static_cast<uint32_t>(work_id.is_valid_tile);
     // Store work ID in shared memory ring buffer.
     if constexpr (ClusterSize == 1) {
-      // Use direct store + manual barrier completion instead.
-      clc_response_ptr_[pipe_producer_state.index()] = clc_response;
-      // Fence between SM and SYNCS.
-      cutlass::arch::fence_view_async_shared();
-      // Manually complete the transaction bytes that producer_acquire set up.
-      pipeline.producer_commit(pipe_producer_state);
+      // Publish ordinary shared stores with a release arrival after the payload.
+      // A relaxed complete_tx does not order these stores for the consumers.
+      if (cutlass::canonical_lane_idx() == 0) {
+        clc_response_ptr_[pipe_producer_state.index()] = clc_response;
+        pipeline.producer_commit_no_tx(pipe_producer_state);
+      }
     } else {
       // Fence arrive_and_expect_tx and st_async. This ensures full barrier is properly set.
       cuda_ptx::fence(cuda_ptx::sem_release, cuda_ptx::scope_cluster);
@@ -375,7 +379,11 @@ public:
     // WARN: for CGA>1, the CUTLASS pipeline does not arrive with scope .release.cluster, even
     // though it correctly set the memory space .shared::cluster. Cluster release fence will be
     // needed.
-    pipeline.producer_acquire(pipe_producer_state);
+    if constexpr (ClusterSize == 1) {
+      pipeline.producer_acquire_no_tx(pipe_producer_state);
+    } else {
+      pipeline.producer_acquire(pipe_producer_state);
+    }
     // Convert WorkTileInfo struct to 16B CLCResponse.
     CLCResponse clc_response;
     clc_response.data[0] = work_id.M_idx;
@@ -384,12 +392,12 @@ public:
     clc_response.data[3] = static_cast<uint32_t>(work_id.is_valid_tile);
     // Store work ID in shared memory ring buffer.
     if constexpr (ClusterSize == 1) {
-      // Use direct store + manual barrier completion instead.
-      clc_response_ptr_[pipe_producer_state.index()] = clc_response;
-      // Fence between SM and SYNCS.
-      cutlass::arch::fence_view_async_shared();
-      // Manually complete the transaction bytes that producer_acquire set up.
-      pipeline.producer_commit(pipe_producer_state);
+      // Publish ordinary shared stores with a release arrival after the payload.
+      // A relaxed complete_tx does not order these stores for the consumers.
+      if (cutlass::canonical_lane_idx() == 0) {
+        clc_response_ptr_[pipe_producer_state.index()] = clc_response;
+        pipeline.producer_commit_no_tx(pipe_producer_state);
+      }
     } else {
       // Fence arrive_and_expect_tx and st_async. This ensures full barrier is properly set.
       cuda_ptx::fence(cuda_ptx::sem_release, cuda_ptx::scope_cluster);
@@ -842,9 +850,9 @@ public:
     }
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer get the barrier. It is only used by tma load.
@@ -991,9 +999,9 @@ public:
     mPipeline.producer_commit(state, bytes);
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer try to acquire the barrier.
@@ -1062,7 +1070,8 @@ public:
                                                          ClusterShape clusterShape,
                                                          InitBarriers = {},
                                                          InitMasks = {},
-                                                         int32_t barInitWarpId = 0)
+                                                         int32_t barInitWarpId = 0,
+                                                         uint16_t customReleaseMask = 0)
     : mPipeline{reinterpret_cast<FullBarrier*>(fullBarrierPtr),
                 reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr),
                 Params{transactionBytes,
@@ -1077,6 +1086,7 @@ public:
                 clusterShape,
                 InitMasks{}}
     , mBlockIdMask{0}
+    , mCustomReleaseMask{customReleaseMask}
     , mEmptyBarrierPtr{reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr)} {
     if constexpr (cute::is_same_v<InitBarriers, cute::true_type>) {
       if (warpId == barInitWarpId) {
@@ -1115,7 +1125,9 @@ public:
     // Override the original consumer_release to use the umma_peer_mask instead of multicast mask.
     uint64_t* smemPtr = reinterpret_cast<uint64_t*>(&mEmptyBarrierPtr[state.index()]);
     if constexpr (IsMma2Sm) {
-      cutlass::arch::umma_arrive_multicast_2x1SM(smemPtr, mBlockIdMask);
+      cutlass::arch::umma_arrive_multicast_2x1SM(smemPtr,
+                                                 mCustomReleaseMask == 0 ? mBlockIdMask
+                                                                         : mCustomReleaseMask);
     } else {
       cutlass::arch::umma_arrive(smemPtr);
     }
@@ -1145,9 +1157,9 @@ public:
     mPipeline.producer_commit(state, bytes);
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer try to acquire the barrier.
@@ -1169,6 +1181,8 @@ private:
   Pipeline mPipeline;
   // The blockId mask.
   uint16_t mBlockIdMask;
+  // The custom release mask. Zero keeps the default peer mask.
+  uint16_t mCustomReleaseMask;
   // The empty barrier pointer.
   EmptyBarrier* mEmptyBarrierPtr;
   // Does it use 2CTA UTCMMA ?
@@ -1207,7 +1221,9 @@ public:
                                                               ClusterShape clusterShape,
                                                               InitBarriers = {},
                                                               InitMasks = {},
-                                                              int32_t barInitWarpId = 0)
+                                                              int32_t barInitWarpId = 0,
+                                                              uint16_t customReleaseMask = 0,
+                                                              uint16_t customTmaMbarMask = 0)
     : mPipeline{reinterpret_cast<FullBarrier*>(fullBarrierPtr),
                 reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr),
                 warpId,
@@ -1222,11 +1238,28 @@ public:
                        barInitWarpId},
                 clusterShape,
                 InitBarriers{},
-                InitMasks{}} {}
+                InitMasks{}}
+    , mCustomReleaseMask{customReleaseMask}
+    , mCustomTmaMbarMask{customTmaMbarMask}
+    , mFullBarrierPtr{reinterpret_cast<FullBarrier*>(fullBarrierPtr)}
+    , mEmptyBarrierPtr{reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr)}
+    , mTransactionBytes{transactionBytes}
+    , mIsProducerWarp{warpId == barInitWarpId}
+    , mIsProducerCta{size(clusterShape) == 1 ||
+                     (cute::block_id_in_cluster().x % cute::size<0>(AtomThrShapeMNK{}) == 0)} {}
 
   // Consumer release the barrier.
   inline __device__ void consumer_release(PipelineState const& state) {
-    mPipeline.consumer_release(state);
+    if constexpr (IsMma2Sm) {
+      if (mCustomReleaseMask != 0) {
+        uint64_t* smemPtr = reinterpret_cast<uint64_t*>(&mEmptyBarrierPtr[state.index()]);
+        cutlass::arch::umma_arrive_multicast_2x1SM(smemPtr, mCustomReleaseMask);
+      } else {
+        mPipeline.consumer_release(state);
+      }
+    } else {
+      mPipeline.consumer_release(state);
+    }
   }
 
   // Consumer try to wait at the barrier..
@@ -1245,7 +1278,23 @@ public:
   // Arrive the producer barrier with the transaction_bytes at the same time.
   inline __device__ void producer_acquire(PipelineState const& state, int32_t t = int32_t{0}) {
     cutlass::ProducerToken token = reinterpret_cast<cutlass::ProducerToken const&>(t);
-    mPipeline.producer_acquire(state, token);
+    if constexpr (IsMma2Sm) {
+      if (mCustomTmaMbarMask != 0) {
+        if (token == cutlass::BarrierStatus::WaitAgain) {
+          mEmptyBarrierPtr[state.index()].wait(state.phase());
+        }
+
+        uint32_t const laneIdx = cutlass::canonical_lane_idx();
+        uint32_t const laneMask = laneIdx < 16 ? (uint32_t{1} << laneIdx) : 0;
+        uint32_t const pred = static_cast<uint32_t>(
+          mIsProducerWarp && mIsProducerCta && ((uint32_t{mCustomTmaMbarMask} & laneMask) != 0));
+        mFullBarrierPtr[state.index()].arrive_and_expect_tx(mTransactionBytes, laneIdx, pred);
+      } else {
+        mPipeline.producer_acquire(state, token);
+      }
+    } else {
+      mPipeline.producer_acquire(state, token);
+    }
   }
 
   // Producer arrive at the barrier. It does nothing.
@@ -1253,9 +1302,9 @@ public:
     mPipeline.producer_commit(state, bytes);
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer try to acquire the barrier.
@@ -1275,6 +1324,16 @@ public:
 private:
   // The pipeline.
   Pipeline mPipeline;
+  // The custom release mask. Zero keeps the wrapped pipeline release behavior.
+  uint16_t mCustomReleaseMask;
+  // The full-barrier mask that mirrors the TMALDG mbarrier multicast targets.
+  uint16_t mCustomTmaMbarMask;
+  FullBarrier* mFullBarrierPtr;
+  EmptyBarrier* mEmptyBarrierPtr;
+  uint32_t mTransactionBytes;
+  bool mIsProducerWarp;
+  bool mIsProducerCta;
+  static constexpr bool IsMma2Sm = cute::size(AtomThrShapeMNK{}) > 1;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1370,9 +1429,15 @@ public:
     mPipeline.producer_commit(state);
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    if constexpr (IsMma2Sm) {
+      // Consumer releases target only the even CTA, irrespective of task participation.
+      if (cute::block_rank_in_cluster() & 1u) {
+        return;
+      }
+    }
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer try to acquire the barrier.
@@ -1428,7 +1493,8 @@ public:
                                                               InitBarriers = {},
                                                               InitMasks = {},
                                                               int32_t barInitWarpId = 0,
-                                                              int32_t consCnt = 1)
+                                                              int32_t consCnt = 1,
+                                                              bool leadOnlyProducer = false)
     : mPipeline{reinterpret_cast<FullBarrier*>(fullBarrierPtr),
                 reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr),
                 Params{Pipeline::ThreadCategory::Consumer,
@@ -1438,7 +1504,8 @@ public:
                        barInitWarpId},
                 clusterShape,
                 InitMasks{}}
-    , mBlockIdMask{0} {
+    , mBlockIdMask{0}
+    , mEmptyBarrierPtr{reinterpret_cast<EmptyBarrier*>(emptyBarrierPtr)} {
     if constexpr (cute::is_same_v<InitBarriers, cute::true_type>) {
       if (warpId == barInitWarpId) {
         cutlass::arch::detail::
@@ -1451,6 +1518,10 @@ public:
     }
     // Note: fence_barrier_init() will be invoked once after all barriers are initialized.
     init_block_id_mask(clusterShape);
+    // Release only to producer owners; full commits still target both CTAs.
+    mCustomReleaseMask = leadOnlyProducer
+                           ? uint16_t(uint32_t{1} << (cute::block_rank_in_cluster() & ~uint32_t{1}))
+                           : mBlockIdMask;
   }
 
   // Create the umma_peer_mask, which only encodes the current CTA pair in the cluster.
@@ -1470,7 +1541,12 @@ public:
 
   // Consumer release the barrier.
   inline __device__ void consumer_release(PipelineState const& state) {
-    mPipeline.consumer_release(state);
+    if constexpr (IsMma2Sm) {
+      auto smemPtr = reinterpret_cast<uint64_t*>(&mEmptyBarrierPtr[state.index()]);
+      cutlass::arch::umma_arrive_multicast_2x1SM(smemPtr, mCustomReleaseMask);
+    } else {
+      mPipeline.consumer_release(state);
+    }
   }
 
   // Consumer try to wait at the barrier..
@@ -1516,9 +1592,9 @@ public:
     }
   }
 
-  // Producer clean the cluster barrier. It does nothing.
-  inline __device__ void producer_tail(PipelineState const& state) {
-    mPipeline.producer_tail(state);
+  // Producer clean the cluster barrier.
+  inline __device__ void producer_tail(PipelineState const& state, uint32_t stageStride = 1) {
+    mPipeline.producer_tail(state, stageStride);
   }
 
   // Producer try to acquire the barrier.
@@ -1535,6 +1611,10 @@ private:
   Pipeline mPipeline;
   // The blockId mask.
   uint16_t mBlockIdMask;
+  // CTA mask for empty-barrier releases, restricted to elected producer owners.
+  uint16_t mCustomReleaseMask;
+  // Empty barriers targeted by asynchronous UMMA consumer releases.
+  EmptyBarrier* mEmptyBarrierPtr;
   // Does it use 2CTA UTCMMA ?
   static constexpr bool IsMma2Sm = cute::size(AtomThrShapeMNK{}) > 1;
 };
@@ -1706,7 +1786,7 @@ public:
     mPipeline.producer_acquire(state, token);
   }
 
-  // Producer clean the cluster barrier. It does nothing.
+  // Producer clean the cluster barrier.
   inline __device__ void producer_tail(PipelineState const& state) {
     mPipeline.producer_tail(state);
   }
