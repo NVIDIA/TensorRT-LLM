@@ -264,6 +264,7 @@ def use_py_mamba_cache_manager() -> bool:
 class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     """Common recurrent views and snapshot planning, independent of algorithms."""
 
+    keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
 
     @property
@@ -546,6 +547,7 @@ def _get_local_mamba_cache_layout(
         model_config.pretrained_config,
         spec_config=spec_config,
         quant_config=model_config.quant_config,
+        ssm_state_pool_geometry=getattr(model_config, "ssm_state_pool_geometry", None),
     )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,

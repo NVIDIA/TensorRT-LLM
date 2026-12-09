@@ -80,6 +80,8 @@ class Communication(ABC):
     The communication method declares which mode(s) it supports via supports_post_quant_dispatch()
     """
 
+    supports_graph_padding_trim = False
+
     def __init__(
         self,
         mapping: Mapping,
@@ -168,6 +170,10 @@ class Communication(ABC):
     def carries_unrouted_rows(self) -> bool:
         """Whether dispatch carries a row whose expert ids are the invalid id (-1) to no expert:
         every backend's sort skips it, as an unused receive row."""
+        return False
+
+    def dispatch_output_is_compact(self) -> bool:
+        """Whether dispatch avoids worst-case all-to-all row padding (e.g. eager DeepEP with num_worst_tokens=0)."""
         return False
 
     def uses_internal_dispatch_quantization(self) -> bool:

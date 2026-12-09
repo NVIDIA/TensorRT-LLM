@@ -1348,6 +1348,19 @@ class CompactTPArgmax:
         # SM103: (key of the head weight it was made from, E4M3 values, UE8M0 scales in the swizzled
         # layout of the tensor-core GEMM).
         self._head_fp8: tuple | None = None
+        # Instance-owned key workspace for fused K=1 add-base argmax (isolated from other streams).
+        self._argmax_keys: torch.Tensor | None = None
+        self._retired_argmax_keys: list[torch.Tensor] = []
+
+    def _ensure_argmax_keys(self, rows: int, device: torch.device) -> torch.Tensor:
+        keys = self._argmax_keys
+        if keys is None or keys.device != device or keys.numel() < rows:
+            prev = keys.numel() if (keys is not None and keys.device == device) else 0
+            if keys is not None:
+                self._retired_argmax_keys.append(keys)
+            cap = max(rows, prev * 2, 1024)
+            keys = self._argmax_keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+        return keys
 
     @staticmethod
     def supports_head(head: LMHead) -> bool:
@@ -1365,6 +1378,73 @@ class CompactTPArgmax:
         if head.weight.is_cuda and self.supports_head(head):
             with torch.cuda.device(head.weight.device):
                 self._prepare_weights(head, markov)
+
+    def prewarm_fused_k1(self, head: LMHead, max_rows: int) -> int:
+        """Pre-compile reachable fused K=1 add-base argmax buckets up to ``max_rows`` rows."""
+        if max_rows <= 0 or not head.weight.is_cuda or not self.supports_head(head):
+            return 0
+        rank, ranks = _vocab_split(head)
+        del rank
+        vocab = head.num_embeddings
+        if ranks != 1 or head.bias is not None or head.out_features != vocab:
+            return 0
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if not IS_CUTLASS_DSL_AVAILABLE:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax_add_base,
+            is_bf16_argmax_ready,
+            is_mxfp8_argmax_ready,
+            mxfp8_argmax_bucket_rows,
+            mxfp8_head_argmax_add_base,
+            supports_bf16_argmax_head,
+            supports_blackwell_fused_argmax,
+            supports_mxfp8_argmax_head,
+        )
+
+        device = head.weight.device
+        if not supports_blackwell_fused_argmax(device):
+            return 0
+        hidden = head.weight.shape[1]
+        compiled = 0
+        with torch.cuda.device(device):
+            if self._head_fp8 is not None:
+                _, values, swizzled = self._head_fp8
+                reps = mxfp8_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                if not reps:
+                    return 0
+                key_buf = self._ensure_argmax_keys(max_rows, device)
+                for rep_m in reps:
+                    if is_mxfp8_argmax_ready(rep_m, vocab, device, add_base=True):
+                        continue
+                    x_zero = torch.zeros((rep_m, hidden), dtype=torch.bfloat16, device=device)
+                    act, act_scale = torch.ops.trtllm.mxfp8_quantize(x_zero, True)
+                    if not supports_mxfp8_argmax_head(rep_m, vocab, act.shape[1], act, values):
+                        continue
+                    bias_zero = torch.zeros((rep_m, vocab), dtype=torch.bfloat16, device=device)
+                    mxfp8_head_argmax_add_base(
+                        act, act_scale, values, swizzled, bias_zero, valid_n=vocab, keys=key_buf
+                    )
+                    compiled += 1
+            else:
+                reps = bf16_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                if not reps:
+                    return 0
+                key_buf = self._ensure_argmax_keys(max_rows, device)
+                for rep_m in reps:
+                    if is_bf16_argmax_ready(rep_m, vocab, device, add_base=True):
+                        continue
+                    x_zero = torch.zeros((rep_m, hidden), dtype=torch.bfloat16, device=device)
+                    if not supports_bf16_argmax_head(rep_m, vocab, hidden, x_zero, head.weight):
+                        continue
+                    bias_zero = torch.zeros((rep_m, vocab), dtype=torch.bfloat16, device=device)
+                    bf16_head_argmax_add_base(
+                        x_zero, head.weight, bias_zero, valid_n=vocab, keys=key_buf
+                    )
+                    compiled += 1
+        return compiled
 
     def _prepare_weights(self, head: LMHead, markov: VanillaMarkov) -> None:
         from ..custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
@@ -1459,16 +1539,98 @@ class CompactTPArgmax:
                     "Compact DSpark TP argmax requires eager warmup for each graph shape"
                 )
             self._prepare_weights(head, markov)
+            batch = normalized.shape[0]
+            local_vocab = head.out_features
+            offset = rank * local_vocab
+            vocab = head.num_embeddings
+            if block_size == 1 and ranks == 1 and head.bias is None and local_vocab == vocab:
+                from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+                if IS_CUTLASS_DSL_AVAILABLE:
+                    from ..kernels.blackwell.argmax_epilogue import (
+                        bf16_head_argmax_add_base,
+                        is_bf16_argmax_ready,
+                        is_mxfp8_argmax_ready,
+                        mxfp8_head_argmax_add_base,
+                        supports_bf16_argmax_head,
+                        supports_blackwell_fused_argmax,
+                        supports_mxfp8_argmax_head,
+                    )
+
+                    if supports_blackwell_fused_argmax(normalized.device):
+                        x2d = normalized.reshape(batch, normalized.shape[-1])
+                        keys_ready = (
+                            self._argmax_keys is not None
+                            and self._argmax_keys.device == x2d.device
+                            and self._argmax_keys.numel() >= batch
+                        )
+                        if self._head_fp8 is not None:
+                            if not capturing or (
+                                keys_ready
+                                and is_mxfp8_argmax_ready(batch, vocab, x2d.device, add_base=True)
+                            ):
+                                _, values, swizzled = self._head_fp8
+                                if (
+                                    x2d.shape[1] % 128 == 0
+                                    and values.dtype == torch.float8_e4m3fn
+                                    and values.is_contiguous()
+                                    and values.data_ptr() % 32 == 0
+                                ):
+                                    act, act_scale = torch.ops.trtllm.mxfp8_quantize(x2d, True)
+                                    if supports_mxfp8_argmax_head(
+                                        batch, vocab, act.shape[1], act, values
+                                    ):
+                                        key_buf = self._ensure_argmax_keys(batch, act.device)
+                                        latent = torch.empty(
+                                            (batch, markov.markov_rank),
+                                            device=act.device,
+                                            dtype=torch.bfloat16,
+                                        )
+                                        tp_argmax.masked_embedding(
+                                            bonus_tokens.long(), self._w1, latent
+                                        )
+                                        bias = F.linear(latent, self._w2)
+                                        tokens = mxfp8_head_argmax_add_base(
+                                            act,
+                                            act_scale,
+                                            values,
+                                            swizzled,
+                                            bias,
+                                            valid_n=vocab,
+                                            keys=key_buf,
+                                        )
+                                        if not capturing:
+                                            self._warmed_shapes.add(warmup_key)
+                                        return tokens.unsqueeze(1)
+                        elif supports_bf16_argmax_head(
+                            batch, vocab, x2d.shape[1], x2d, head.weight
+                        ) and (
+                            not capturing
+                            or (
+                                keys_ready
+                                and is_bf16_argmax_ready(batch, vocab, x2d.device, add_base=True)
+                            )
+                        ):
+                            key_buf = self._ensure_argmax_keys(batch, x2d.device)
+                            latent = torch.empty(
+                                (batch, markov.markov_rank),
+                                device=x2d.device,
+                                dtype=torch.bfloat16,
+                            )
+                            tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
+                            bias = F.linear(latent, self._w2)
+                            tokens = bf16_head_argmax_add_base(
+                                x2d, head.weight, bias, valid_n=vocab, keys=key_buf
+                            )
+                            if not capturing:
+                                self._warmed_shapes.add(warmup_key)
+                            return tokens.unsqueeze(1)
             base = self._fp8_head_logits(head, normalized)
             if base is None:
                 # Keep the shared target head's gather_output behavior unchanged.
                 base = head.apply_linear(normalized, head.bias)
             # The chain kernels read BF16 logits; a head with an FP32 output dtype is rounded here.
             base = base.to(torch.bfloat16)
-            batch = normalized.shape[0]
-            local_vocab = head.out_features
-            offset = rank * local_vocab
-            vocab = head.num_embeddings
             workspace = self.markov_workspace
             if (
                 ranks > 1
@@ -2168,6 +2330,17 @@ class DSv4DSparkDraftModel(nn.Module):
         markov = self.mtp_layers[-1].markov_head
         if self.uses_lagged_pre and is_full_vocab_head(self.lm_head, markov):
             self._compact_tp_argmax.prepare(self.lm_head, markov)
+
+    def prewarm_greedy_proposals(self, max_rows: int) -> int:
+        """Pre-compile reachable fused K=1 greedy proposal buckets up to ``max_rows`` requests."""
+        markov = self.mtp_layers[-1].markov_head
+        if (
+            self.block_size == 1
+            and self.uses_lagged_pre
+            and is_full_vocab_head(self.lm_head, markov)
+        ):
+            return self._compact_tp_argmax.prewarm_fused_k1(self.lm_head, max_rows)
+        return 0
 
     def _prepare_tp_attention(self) -> None:
         """Ready every stage's attention module for :func:`dspark_attention_forward_tp`.
@@ -3837,6 +4010,9 @@ class DSv4DSparkForCausalLM(nn.Module):
     def prepare_greedy_proposals(self):
         return self.dspark_model.prepare_greedy_proposals()
 
+    def prewarm_greedy_proposals(self, max_rows: int) -> int:
+        return self.dspark_model.prewarm_greedy_proposals(max_rows)
+
     def forks_backfill(self, captured, num_gens, width):
         return self.dspark_model.forks_backfill(captured, num_gens, width)
 
@@ -5188,14 +5364,16 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         # One fused RMSNorm+RoPE per layer, not one eager chain for all of them:
         # the kernel takes a single norm weight per call and the layers do not
         # share one. Same op the block path uses, so the two halves of an
-        # attention stay numerically consistent -- which is the point here, not
-        # speed (this runs per request, not per decode step).
+        # attention stay numerically consistent. This runs for each prefill
+        # chunk and in every decode step.
         freqs = self._mla_freqs_cis(latent.device)[positions.view(-1).long()]
         out = torch.empty_like(latent)
         for layer_idx in range(num_layers):
             # 3D throughout: the eager fallback's rotary indexes [G, s, rd].
+            # latent[:, layer_idx] has row stride num_layers * head_dim; the
+            # fused kernel reads it in place.
             out[:, layer_idx] = _rmsnorm_rope_batched(
-                latent[:, layer_idx].unsqueeze(0).contiguous(),
+                latent[:, layer_idx].unsqueeze(0),
                 self._kv_a_norm_stacked[layer_idx],
                 self._kv_a_norm_eps,
                 self.qk_rope_head_dim,

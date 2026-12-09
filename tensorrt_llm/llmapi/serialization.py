@@ -83,28 +83,37 @@ BASE_EXAMPLE_CLASSES = {
     "tensorrt_llm.checkpoint_format": ["CheckpointFormat"],
     "tensorrt_llm.disaggregated_params": ["DisaggregatedParams"],
     "tensorrt_llm.inputs.multimodal": ["MultimodalInput"],
-    "tensorrt_llm.executor.postproc_worker": [
-        "PostprocArgs", "PostprocParams", "PostprocWorkerConfig",
-        "PostprocWorker.Input", "PostprocWorker.Output"
-    ],
+    "tensorrt_llm.executor.logprobs": ["Logprob", "LogProbsResult"],
+    "tensorrt_llm.executor.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
+    # Historical paths retained for backward-compatible restricted unpickling.
+    "tensorrt_llm.executor.postproc_worker":
+    ["PostprocWorker.Input", "PostprocWorker.Output"],
     "tensorrt_llm.executor.request": [
-        "CancellingRequest", "GenerationRequest", "LoRARequest",
-        "PromptAdapterRequest"
+        "CancellingRequest", "GenerationRequest", "LoRARequest", "PostprocArgs",
+        "PostprocParams", "PromptAdapterRequest"
     ],
     "tensorrt_llm.executor.result": [
         "CompletionOutput", "DetokenizedGenerationResultBase",
-        "GenerationResult", "GenerationResultBase", "IterationResult",
-        "Logprob", "LogProbsResult", "ResponseWrapper"
+        "GenerationResult", "GenerationResultBase", "IterationResult"
     ],
-    "tensorrt_llm.executor.utils": ["ErrorResponse", "WorkerCommIpcAddrs"],
+    "tensorrt_llm.executor.utils": [
+        "ErrorResponse", "PostprocWorkerConfig", "ResponseWrapper",
+        "WorkerCommIpcAddrs"
+    ],
     "tensorrt_llm.executor.worker": ["GenerationExecutorWorker", "worker_main"],
+    "tensorrt_llm.llmapi.engine_client.postproc_worker":
+    ["PostprocWorker.Input", "PostprocWorker.Output"],
+    "tensorrt_llm.llmapi.engine_client.result": [
+        "CompletionOutput", "DetokenizedGenerationResultBase",
+        "GenerationResult", "GenerationResultBase", "IterationResult"
+    ],
     "tensorrt_llm.llmapi.llm_args": [
         "_ParallelConfig", "CalibConfig", "CapacitySchedulerPolicy",
         "CheckpointIOPolicy", "KvCacheConfig", "SchedulerConfig", "LoadFormat",
         "DynamicBatchConfig", "MoeLoadBalancerConfig",
         "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig"
     ],
-    "tensorrt_llm.llmapi.mpi_session": ["RemoteTask"],
+    "tensorrt_llm.llmapi.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
     "tensorrt_llm.llmapi.tokenizer": ["TransformersTokenizer"],
     "tensorrt_llm._torch.peft.lora.config": ["LoraConfig"],
     "tensorrt_llm.mapping": ["Mapping"],
@@ -120,6 +129,16 @@ BASE_EXAMPLE_CLASSES = {
     ],
     "torch._utils": ["_rebuild_tensor_v2"],
     "torch.storage": ["_load_from_bytes"],
+}
+
+# Resolve approved globals written before these modules moved so the current
+# reader accepts both pre-move and current spellings (one-way reader
+# compatibility; live IPC peers must run the same TensorRT-LLM version).
+_LEGACY_MODULES = {
+    "tensorrt_llm.executor.postproc_worker":
+    "tensorrt_llm.llmapi.engine_client.postproc_worker",
+    "tensorrt_llm.executor.result": "tensorrt_llm.llmapi.engine_client.result",
+    "tensorrt_llm.llmapi.mpi_session": "tensorrt_llm.executor.mpi_session",
 }
 
 
@@ -152,18 +171,27 @@ class Unpickler(pickle.Unpickler):
 
     # only import approved classes, this is the security boundary.
     def find_class(self, module, name):
-        # Check blocklist first — always reject disallowed imports
-        if name in self.disallowed_imports.get(module, []):
+        resolved_module = _LEGACY_MODULES.get(module, module)
+        # Check blocklist first — always reject disallowed imports across both
+        # legacy and relocated module paths.
+        if name in self.disallowed_imports.get(
+                module, []) or name in self.disallowed_imports.get(
+                    resolved_module, []):
             raise ValueError(f"Import {module} | {name} is not allowed")
+        for legacy_mod, current_mod in _LEGACY_MODULES.items():
+            if current_mod == resolved_module and name in self.disallowed_imports.get(
+                    legacy_mod, []):
+                raise ValueError(f"Import {module} | {name} is not allowed")
 
         # Check exact match in approved_imports
         if name in self.approved_imports.get(module, []):
-            return super().find_class(module, name)
+            return super().find_class(resolved_module, name)
 
-        # Check regex pattern match in approved_module_patterns
+        # Check regex pattern match in approved_module_patterns across both
+        # legacy and relocated module paths.
         for pattern in self.approved_module_patterns:
-            if re.match(pattern, module):
-                return super().find_class(module, name)
+            if re.match(pattern, module) or re.match(pattern, resolved_module):
+                return super().find_class(resolved_module, name)
 
         # If this is triggered when it shouldn't be, then the module
         # and class should be added to the approved_imports. If the class
