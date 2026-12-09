@@ -2577,10 +2577,12 @@ class DecoderInputPreparer:
                             and mrope_position_delta.device == mrope_position_buffer.device
                             and mrope_position_delta.dtype == mrope_position_buffer.dtype
                         )
+                        # The delta shifts the rotary position. Under Helix
+                        # past_seen_token_num is only this rank's KV length.
                         if not can_batch_mrope:
-                            gen_mrope_position_ids = (
-                                past_seen_token_num + mrope_position_delta
-                            ).expand(3, 1, 1)
+                            gen_mrope_position_ids = (position_id + mrope_position_delta).expand(
+                                3, 1, 1
+                            )
                         update_mrope_delta = (
                             request.py_seq_slot is not None
                             and not request.is_dummy
@@ -2606,7 +2608,7 @@ class DecoderInputPreparer:
                             token_start = len(position_ids) - beam_width + beam
                             if can_batch_mrope and batched_mrope_generation_updates is not None:
                                 batched_mrope_generation_updates.append(
-                                    (token_start, past_seen_token_num, mrope_position_delta)
+                                    (token_start, position_id, mrope_position_delta)
                                 )
                             else:
                                 mrope_position_ids.append(

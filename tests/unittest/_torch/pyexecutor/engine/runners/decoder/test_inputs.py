@@ -474,6 +474,61 @@ def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("delta_dtype", [torch.int32, torch.int64])
+def test_helix_generation_mrope_uses_the_global_position(delta_dtype: torch.dtype) -> None:
+    """Each Helix rank packs the global rotary position and keeps its own KV length."""
+    # A generation-only request with max_tokens=2: each rank holds 32 of the 64
+    # prompt tokens, and context sampled the first token. The forward for the
+    # second token takes that token at position 64; a delta of -4 makes it 60.
+    config = decoder_config(max_num_tokens=4, use_mrope=True)
+    for cp_rank in range(2):
+        mapping = Mapping(
+            world_size=2,
+            cp_size=2,
+            cp_config={"cp_type": CpType.HELIX, "tokens_per_block": 32},
+            rank=cp_rank,
+        )
+        buffers = SimpleNamespace(
+            position_ids_cuda=torch.empty(4, dtype=torch.int32),
+            mrope_position_ids_cuda=torch.empty((3, 1, 4), dtype=torch.int32),
+        )
+        preparer = input_preparer(config, model=None, mapping=mapping, buffers=buffers)
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=2,
+            input_tokens=list(range(32)),
+            sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+            is_streaming=False,
+        )
+        request.add_new_token(7, 0)
+        request.py_decoding_iter = 1
+        request.py_seq_slot = 0
+        request.total_input_len_cp = 64
+        # Position 64 starts the third block, which rank 0 owns.
+        request.py_helix_is_inactive_rank = cp_rank != 0
+        request.seqlen_this_rank_cp = 33 if cp_rank == 0 else 32
+        # Where the first decode step keeps the delta after moving it to the device.
+        request.py_mrope_position_delta = torch.tensor([[-4]], dtype=delta_dtype)
+        host = HostInputs(
+            use_mrope=True,
+            mrope_dummy_seq_slot=config.max_num_tokens,
+            extra_inputs=_NO_EXTRA_INPUTS,
+            context_prompt_lookahead=None,
+        )
+        preparer._prepare_helix_state(host, None)
+        host.lists.generation_requests.append(request)
+        updates: list[tuple[int, int, torch.Tensor]] = []
+        preparer._pack_generation_requests(
+            host, frozenset(), None, batched_mrope_generation_updates=updates
+        )
+        host.total_num_tokens = 1
+        preparer._copy_position_ids_to_device(host, batched_mrope_generation_updates=updates)
+
+        assert buffers.mrope_position_ids_cuda[:, 0, 0].tolist() == [60, 60, 60]
+        assert host.lists.num_cached_tokens_per_seq == [32]
+
+
+@pytest.mark.cpu_only
 def test_zero_fill_row_spans_merges_unsorted_and_adjacent_spans() -> None:
     buffer = torch.arange(1, 13, dtype=torch.int32)
     _zero_fill_row_spans(buffer, [(9, 11), (2, 4), (4, 5), (7, 8)])
