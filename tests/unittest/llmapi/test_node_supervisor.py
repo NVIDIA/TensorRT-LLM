@@ -677,8 +677,8 @@ def test_unwatched_replacement_ended_when_start_fails(monkeypatch, failing):
     monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
     supervisor = supervisor_module.NodeSupervisor(NODE, NODES, GPUS, [], {})
     supervisor._exec_rank = [sys.executable, "-c", "import time; time.sleep(600)"]
-    children, pidfds = [], []
-    popen, pidfd_open = subprocess.Popen, os.pidfd_open
+    children, open_pidfds = [], set()
+    popen, pidfd_open, close = subprocess.Popen, os.pidfd_open, os.close
 
     def start_process(*args, **kwargs):
         children.append(popen(*args, **kwargs))
@@ -687,11 +687,18 @@ def test_unwatched_replacement_ended_when_start_fails(monkeypatch, failing):
     def open_pidfd(pid):
         if failing == "pidfd_open":
             raise OSError("too many open files")
-        pidfds.append(pidfd_open(pid))
-        return pidfds[-1]
+        pidfd = pidfd_open(pid)
+        open_pidfds.add(pidfd)
+        return pidfd
+
+    # Track the closes, since any later open in the process can reuse a closed descriptor's number.
+    def close_fd(fd):
+        open_pidfds.discard(fd)
+        close(fd)
 
     monkeypatch.setattr(supervisor_module.subprocess, "Popen", start_process)
     monkeypatch.setattr(supervisor_module.os, "pidfd_open", open_pidfd)
+    monkeypatch.setattr(supervisor_module.os, "close", close_fd)
     if failing == "register":
         monkeypatch.setattr(
             supervisor._selector, "register", Mock(side_effect=OSError("cannot register"))
@@ -702,9 +709,7 @@ def test_unwatched_replacement_ended_when_start_fails(monkeypatch, failing):
         assert children[0].poll() is not None
         assert 3 not in supervisor._processes
         assert supervisor._failed_replacements == {3: 1}
-        for pidfd in pidfds:
-            with pytest.raises(OSError):
-                os.fstat(pidfd)
+        assert not open_pidfds
     finally:
         for child in children:
             with contextlib.suppress(ProcessLookupError):
