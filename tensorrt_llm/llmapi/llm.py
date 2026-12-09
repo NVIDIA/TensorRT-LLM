@@ -551,10 +551,14 @@ class BaseLLM:
             load_post_processor_hook(_post_processor_path)
             if _post_processor_path else None)
 
-        # Attached serving frontends connect to an already-running worker:
-        # they must not spawn an MPI session (see GenerationExecutor.create).
-        self._is_attached_frontend = os.getenv(
-            "TLLM_EXECUTOR_ATTACH_INFO") is not None
+        # Attached serving frontends and external gRPC engine frontends connect
+        # to an already-running engine: they must not spawn an MPI session or
+        # probe local GPUs (see GenerationExecutor.create).
+        self._is_remote_engine_frontend = (os.getenv("TLLM_ENGINE_ENDPOINT")
+                                           is not None)
+        self._is_attached_frontend = (os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+                                      is not None
+                                      or self._is_remote_engine_frontend)
         if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
             if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
                 # An LLM that creates its own MPI pool spawns every rank on this
@@ -2429,9 +2433,12 @@ class _TorchLLM(BaseLLM):
         self._generation_config_explicit_values = self._try_load_generation_config_explicit_values(
         )
         # The checkpoint's quantization config is merged by now; fail before
-        # any worker loads weights.
-        check_quantization_compute_capability(self.args)
-        check_architecture_registered(self.args, self._hf_model_config)
+        # any worker loads weights. Skip local GPU / TRT-LLM model-registry
+        # checks when attaching to an external trtllm.engine.v1 server, which
+        # may run on a different host/GPU and serve custom architectures.
+        if not self._is_remote_engine_frontend:
+            check_quantization_compute_capability(self.args)
+            check_architecture_registered(self.args, self._hf_model_config)
 
         # Multimodal special handling:
         # 1. Default load_tokenizer may fail because MM has different tokenizer configuration. Hence we initialize it inside input processor

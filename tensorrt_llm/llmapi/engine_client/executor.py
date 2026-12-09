@@ -639,6 +639,23 @@ class GenerationExecutor(ABC):
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)
 
+        engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        if engine_endpoint is not None:
+            if postproc_worker_config.enabled:
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
+                    "not support num_postprocess_workers > 0")
+            from .grpc_proxy import GenerationExecutorGrpcProxy
+            logger.info(f"Connecting to external trtllm.engine.v1 server at "
+                        f"{engine_endpoint.strip()!r}")
+            return GenerationExecutorGrpcProxy(
+                engine_endpoint,
+                tokenizer=tokenizer,
+                llm_args=llm_args,
+                hf_model_dir=hf_model_dir,
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
+
         worker_kwargs = {
             "hf_model_dir": hf_model_dir,
             "tokenizer": tokenizer,
