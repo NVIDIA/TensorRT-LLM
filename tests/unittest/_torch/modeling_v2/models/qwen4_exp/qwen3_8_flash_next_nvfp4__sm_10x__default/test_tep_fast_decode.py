@@ -953,3 +953,29 @@ def test_tep4_gqa_rows32_eager_step_and_its_replay(rows):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, step())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "splitk_env, splitk_cap, rows32_env, expected",
+    [
+        ("16", 16, None, False),
+        ("8", 8, None, False),
+        ("16", 16, "1", True),
+        ("32", 32, None, True),
+        (None, 32, "0", False),
+    ],
+)
+def test_gqa_rows32_honors_explicit_splitk_max_rows(
+    monkeypatch, splitk_env, splitk_cap, rows32_env, expected
+):
+    if splitk_env is None:
+        monkeypatch.delenv("TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS", splitk_env)
+    if rows32_env is None:
+        monkeypatch.delenv(M.TEP_GQA_ROWS32_ENV, raising=False)
+    else:
+        monkeypatch.setenv(M.TEP_GQA_ROWS32_ENV, rows32_env)
+    core = SimpleNamespace(tep_gqa_e4m3=True, tep_splitk_cap=splitk_cap)
+    assert M._tep_gqa_rows32(core) is expected

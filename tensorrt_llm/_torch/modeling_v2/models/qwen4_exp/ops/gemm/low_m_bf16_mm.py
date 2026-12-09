@@ -144,14 +144,13 @@ _WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 #: -0.037 / -0.073 / -0.013 / -0.047 ms a step at 1-4 requests). The table's own rows for it
 #: (direct at <= 4 rows, split-K (64, 8, 4, 10) at <= 8) were not measured in a step.
 _WIDE_DEFAULT_FIRST = frozenset({(1280, 2560), (1296, 2560)})
-_WIDE_DEFAULT_MAX_ROWS = 16
+_WIDE32_MIN_ROWS = 16
 
 
-#: Rows `wide` 3 / 4 (= 1 / 2 plus this table) move off cuBLAS past 16 rows: a tep4 rank's
-#: decode projections at 17..32 rows (five to eight requests of four verify rows), on split-K at
-#: one 32-row token tile, no split, nine stages (the kernel's in-flight weight target). Shapes it
-#: does not list (the shared expert, the PLE projections) keep cuBLAS past 16 rows. Same precision
-#: as every branch.
+#: Rows `wide` 3 / 4 (= 1 / 2 plus this table) override `_WIDE` with past 16 rows: a tep4 rank's
+#: core decode projections at 17..32 rows (five to eight requests of four verify rows), on split-K
+#: at one 32-row token tile, no split, nine stages. Shapes not listed here fall through to `wide`
+#: 1 / 2 (which serve up to `WIDE_MAX_ROWS` = 32 on split-K's default tactic for `wide` 2).
 WIDE32_MAX_ROWS = 32
 _WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     (4120, 2560): ((32, _s(64, 32, 1, 9)),),  # GDN in_proj at a tp4/tep4 rank
@@ -163,18 +162,18 @@ _WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 @functools.lru_cache(maxsize=None)
 def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
     """The kernel and tactic `LowMBf16Mm` launches for an [M, K] x [K, N] product. `wide` 1 adds
-    `_WIDE`'s rows past the table; 2 also runs any other shape of up to `_WIDE_DEFAULT_MAX_ROWS`
-    rows on split-K's own default tactic where that tactic takes it (the shared expert, the PLE
+    `_WIDE`'s rows past the table; 2 also runs any other shape of up to `WIDE_MAX_ROWS` rows on
+    split-K's own default tactic where that tactic takes it (the shared expert, the PLE
     projections), cuBLAS where it does not, and `_WIDE_DEFAULT_FIRST`'s shapes on that tactic
-    ahead of the table. `wide` 3 / 4 are 1 / 2 plus `_WIDE32`'s rows at 17..`WIDE32_MAX_ROWS`."""
+    ahead of the table. `wide` 3 / 4 override `_WIDE` at 17..`WIDE32_MAX_ROWS` with `_WIDE32`."""
     if wide >= 3:
-        if _WIDE_DEFAULT_MAX_ROWS < m <= WIDE32_MAX_ROWS:
+        if _WIDE32_MIN_ROWS < m <= WIDE32_MAX_ROWS:
             for bound, choice in _WIDE32.get((n, k), ()):
                 if m <= bound:
                     _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
                     return _Plan("splitk", tuple(choice[1:]))
         wide -= 2
-    if wide == 2 and (n, k) in _WIDE_DEFAULT_FIRST and m <= _WIDE_DEFAULT_MAX_ROWS:
+    if wide == 2 and (n, k) in _WIDE_DEFAULT_FIRST and m <= WIDE_MAX_ROWS:
         try:
             t = _fi_splitk.default_tactic(m, n, k)
             _fi_splitk.validate_tactic(t, m, n, k)
@@ -204,7 +203,7 @@ def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
                         return _Plan("splitk", t)
                     except Exception:
                         return _Plan("cublas")
-        if wide == 2 and m <= _WIDE_DEFAULT_MAX_ROWS and (n, k) not in _WIDE:
+        if wide == 2 and (n, k) not in _WIDE:
             try:
                 t = _fi_splitk.default_tactic(m, n, k)
                 _fi_splitk.validate_tactic(t, m, n, k)

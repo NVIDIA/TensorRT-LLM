@@ -497,9 +497,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion import (  # noqa: E501
     cute_dsl_nvfp4_gather_grouped_gemm_act_fusion,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (
-    cute_dsl_nvfp4_grouped_gemm,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_lamport_pack_gather import (
     PackGather as _PackGather,
 )
@@ -735,10 +732,11 @@ _ANCHOR_FP8_FUSED = os.environ.get(
 )
 #: On by default (opt-out with =0): CuTe v4 gated RMSNorm for 256..max_v4_rows.
 _RNG_V4 = os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
-#: Opt-in fused reduce-scatter on packed Lamport MoE gather (default off; set =1 to enable).
-_PACK_FUSED_RS = os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0"
-#: Prefetch line count for packed Lamport gather (default 0; >0 enables L2 prefetch).
-_PACK_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
+#: Fuse router + shared-expert gate|up GEMM on packed Lamport MoE gather for rows >= 128
+#: (default on when packed gather is active; set =0 to split).
+_PACK_FUSED_RS = os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "1") != "0"
+#: L2 prefetch line count for packed Lamport gather (default 16; 0 disables L2 prefetch).
+_PACK_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "16"))
 #: Maximum gathered token count routed to opt-in SM103 fused FC12 (default 1024).
 _DEP_FUSED_FC12_MAX_M = int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
 #: CuTe-DSL FC1/FC2 tactic overrides and large-M FC2-finalize switch (fixed at load).
@@ -1092,52 +1090,52 @@ _DP_A2A_WIDE_TACTICS = {
     32: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     34: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     36: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     38: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     40: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     42: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     44: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     48: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     52: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     56: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
-        (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (128, 4)),
+        (12289, (128, 4)),
     ),
     64: ((_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)), (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (64, 5))),
     68: ((_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)), (_ROUTE_FRONT_IDS32_MAX_ROWS + 1, (64, 5))),
@@ -2911,12 +2909,21 @@ _TEP_GQA_ROWS32_MIN_ROWS = 16  # capacity: fixed: a dispatch threshold
 
 def _tep_gqa_rows32(core) -> bool:
     """`TEP_GQA_ROWS32_ENV` at this core: True at a tep4/tep8 rank whose decode GQA takes the
-    e4m3 entry. Set where it cannot apply, one warning."""
+    e4m3 entry, unless `TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS` explicitly lowers the row cap below
+    `_E4M3_GQA_MAX_ROWS` while `TEP_GQA_ROWS32_ENV` is unset. Set where it cannot apply, one
+    warning."""
+    raw = os.environ.get(TEP_GQA_ROWS32_ENV, "").strip()
+    if (
+        not raw
+        and os.environ.get("TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS", "").strip()
+        and getattr(core, "tep_splitk_cap", _E4M3_GQA_MAX_ROWS) < _E4M3_GQA_MAX_ROWS
+    ):
+        return False
     if not _switch(TEP_GQA_ROWS32_ENV, default=True):
         return False
     if getattr(core, "tep_gqa_e4m3", False):
         return True
-    if os.environ.get(TEP_GQA_ROWS32_ENV, "").strip():
+    if raw:
         logger.warning(
             f"{TEP_GQA_ROWS32_ENV} is set but ignored: it serves a tep4 rank with {TEP_GQA_E4M3_ENV} on"
         )
@@ -3407,22 +3414,28 @@ def _gdn_lean_seen(core, what: str, count: int, unit: str) -> None:
 
 def _gdn_lean_build(core, device) -> bool:
     """`DP_GDN_CONV_LEAN_ENV`, read once at build: the wish `_gdn_lean_bind` settles against
-    each bound manager. True at a dep4 / dep8 rank on SM103 with MTP, PDL and a width-4 conv
-    and the switch on (default); False elsewhere (set explicitly where it cannot apply: one
-    warning)."""
+    each bound manager. True at a dep4 / dep8 / tep4 / tep8 rank on SM103 with MTP, PDL and a
+    width-4 conv and the switch on (default); False elsewhere (set explicitly where it cannot
+    apply: one warning)."""
     if not _switch(DP_GDN_CONV_LEAN_ENV, default=True):
         return False
+    _tep_sm103 = (
+        getattr(core, "tep_fast", False)
+        and device is not None
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == archs.SM_103
+    )
     ok = (
-        _dp_decode_rank(core, device)
+        (_dp_decode_rank(core, device) or _tep_sm103)
         and core.mtp_enabled
         and bool(_GDN_REPLAY_PDL)
         and core.conv_kernel == 4
     )
     if not ok and os.environ.get(DP_GDN_CONV_LEAN_ENV, "").strip():
         logger.warning(
-            f"{DP_GDN_CONV_LEAN_ENV} is set but ignored: it takes effect only at a dep4 / dep8 "
-            "rank on SM103 with MTP and PDL on, over a width-4 conv; every verify step keeps the "
-            "stock conv, promotion and gated norm"
+            f"{DP_GDN_CONV_LEAN_ENV} is set but ignored: it takes effect only at a "
+            "dep4 / dep8 / tep4 / tep8 rank on SM103 with MTP and PDL on, over a width-4 conv; "
+            "every verify step keeps the stock conv, promotion and gated norm"
         )
     return ok
 
@@ -3552,18 +3565,20 @@ def _gdn_lean_bind(core, cm, max_requests: int) -> None:
         history = state.get_replay_metadata().replay_history_size
         device = snaps.device
         conv_w = core._decode._layers[layers[0]].conv_w
+        in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+        in_stride = getattr(core, "in_proj_stride", None) or in_w
         try:
-            gdn_conv_lean_precompile(c, t, history, sum(core.in_proj_split), device)
+            gdn_conv_lean_precompile(c, t, history, in_stride, device)
             # The PDL gated norm a lean step launches, on a private two-token layer layout.
             hv, n = core.num_v_heads, core.head_v_dim
-            proj = torch.zeros(2, sum(core.in_proj_split), dtype=torch.bfloat16, device=device)
-            z3 = torch.reshape(torch.split(proj, core.in_proj_split, 1)[1], [2, hv, n])
+            proj = torch.zeros(2, in_stride, dtype=torch.bfloat16, device=device)
+            z3 = torch.reshape(torch.split(proj[:, :in_w], core.in_proj_split, 1)[1], [2, hv, n])
             rms_norm_gated_token_major(
                 torch.zeros(2 * hv, n, dtype=torch.bfloat16, device=device), z3,
                 weight=core._decode._layers[layers[0]].gnorm, eps=core.eps, fp8_scale=None,
                 gate_activation="sigmoid", pdl=True,
             )  # fmt: skip
-            why = _gdn_lean_selfcheck(core, conv_w, c, t, history, sum(core.in_proj_split), device)
+            why = _gdn_lean_selfcheck(core, conv_w, c, t, history, in_stride, device)
             if why:
                 why = f"the lean pair differs from the stock pair in {why}"
         except Exception as e:  # noqa: BLE001 -- a default-on form declines rather than stop the load
@@ -3816,7 +3831,11 @@ def _gdn_rnorm_bind(core, cm, max_requests: int) -> None:
     bad = ""
     if p % 2:
         bad = f"{p} rows a request: the norm mode splits an even count over two lane halves"
-    elif core.value_dim % 8 or sum(core.in_proj_split) % 8 or core.head_v_dim != 128:
+    elif (
+        core.value_dim % 8
+        or (getattr(core, "in_proj_stride", None) or sum(core.in_proj_split)) % 8
+        or core.head_v_dim != 128
+    ):
         bad = "the input projection's z columns are not 16-byte aligned 128-wide heads"
     elif any(core._decode._layers[i].gnorm.data_ptr() % 16 for i in core.gdn_layers):
         bad = "a gated-norm weight is not 16-byte aligned"
@@ -5309,9 +5328,10 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
                         if _dp_router_front_check(mw, r, gen, device) == 0:
                             mid_rows.add(r)
             pk = _DpPack(gather, frozenset(rows), mids, frozenset(mid_rows))
-            if _PACK_FUSED_RS:
+            _dec = getattr(core, "_decode", None)
+            if _PACK_FUSED_RS and _dec is not None:
                 _rs_gug_w = {}
-                for _Ly in core._decode._layers:
+                for _Ly in _dec._layers:
                     if _Ly.router.dtype == torch.bfloat16 and _Ly.sh_gug.dtype == torch.bfloat16:
                         _cat = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0)
                         _pad_n = (-int(_cat.shape[0])) % 8
@@ -5456,7 +5476,7 @@ def _dp_pack_block(
     else:
         logits = _decode_router(x, L.router).contiguous()
     _pf_l = _PACK_PF_LINES
-    if _pf_l > 0:
+    if _pf_l > 0 and getattr(gather, "pf_lines", 0) > 0 and isinstance(L.fc1_w, torch.Tensor):
         xq, xsf, lg = gather(
             x,
             logits,
@@ -5919,6 +5939,40 @@ def _dep_cutedsl_moe_enabled(core=None) -> bool:
 
 
 _DEP_CD_RUNNERS: dict = {}
+_FC2_K2_RUNNER_CLS = None
+_FC2_K2_CTX_RUNNERS: dict = {}
+
+
+def _fc2_k2_runner(
+    num_experts: int,
+    top_k: int,
+    num_local_experts: int,
+    local_expert_offset: int,
+    tile_size: int,
+    output_dtype: torch.dtype,
+    scaling_vector_size: int = 16,
+):
+    """Qwen3.8-local CuteDSL FC2 runner using `cd_fc2_k2` (`mma_inst_tile_k=2` + pre-wait B/SFB TMA)."""
+    global _FC2_K2_RUNNER_CLS
+    if _FC2_K2_RUNNER_CLS is None:
+        import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import cd_fc2_k2 as _cd_fc2_k2
+
+        class _Fc2K2Runner(_cdo.Sm100BlockScaledContiguousGroupedGemmRunner):
+            kernel_class = _cd_fc2_k2.Sm100BlockScaledContiguousGroupedGemmKernel
+            kernel_cache = dict()
+            tuning_config_cache = dict()
+
+        _FC2_K2_RUNNER_CLS = _Fc2K2Runner
+    return _FC2_K2_RUNNER_CLS(
+        num_experts,
+        top_k,
+        num_local_experts,
+        local_expert_offset,
+        tile_size,
+        output_dtype,
+        scaling_vector_size,
+    )
 
 
 def _dep_cd_runners(core, tile: int = 128):
@@ -5940,7 +5994,7 @@ def _dep_cd_runners(core, tile: int = 128):
             activation_type=_ActT.Swiglu,
             swiglu_limit_scalar=_sw_lim,
         )
-        fc2 = _cdo.Sm100BlockScaledContiguousGroupedGemmRunner(
+        fc2 = _fc2_k2_runner(
             _ep,
             core.topk,
             core.local_experts,
@@ -6889,6 +6943,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_gqa_e4m3 = _tep_gqa_e4m3(self, device)
         # ... and past 16 rows (`TEP_GQA_ROWS32_ENV`).
         self.tep_gqa_rows32 = _tep_gqa_rows32(self)
+        if (
+            self.tep_gqa_e4m3
+            and not self.tep_gqa_rows32
+            and not os.environ.get("TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS", "").strip()
+        ):
+            self.tep_splitk_cap = min(self.tep_splitk_cap, _TEP_GQA_ROWS32_MIN_ROWS)
         # A tep4 rank's in-place attention prologue (`TEP_ATTN_INPLACE_ENV`), built below.
         self.tep_attn_inplace = False
         # A tep4 rank's one-launch draft prologue (`TEP_DRAFT_PROLOGUE_ENV`), built below.
@@ -11234,23 +11294,31 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out, return_permuted: bool
         scaling_vector_size=_SF_VEC,
         activation_type=int(ActivationType.Swiglu),
     )
-    # FC2 writes one bf16 row per permuted row.
-    y = cute_dsl_nvfp4_grouped_gemm(
-        input=h,
-        weight=L.fc2_w,
-        input_scale=h_sf,
-        weight_scale=L.fc2_s,
-        alpha=L.alpha2,
-        tile_idx_to_group_idx=tile_expert,
-        num_non_exiting_tiles=live_tiles,
-        num_experts=core.num_experts,
-        top_k=core.topk,
-        num_local_experts=core.num_experts,
-        local_expert_offset=0,
-        tile_size=_CUTEDSL_TILE_SIZE,
-        output_dtype=torch.bfloat16,
-        scaling_vector_size=_SF_VEC,
+    # FC2 writes one bf16 row per permuted row via Qwen3.8-local `cd_fc2_k2` (`mma_inst_tile_k=2`
+    # + pre-wait B/SFB TMA overlap with FC1's early `launch_dependents`).
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    _k2_key = (core.num_experts, core.topk, _CUTEDSL_TILE_SIZE, _SF_VEC)
+    _fc2_runner = _FC2_K2_CTX_RUNNERS.get(_k2_key)
+    if _fc2_runner is None:
+        _fc2_runner = _fc2_k2_runner(
+            core.num_experts,
+            core.topk,
+            core.num_experts,
+            0,
+            _CUTEDSL_TILE_SIZE,
+            torch.bfloat16,
+            _SF_VEC,
+        )
+        _FC2_K2_CTX_RUNNERS[_k2_key] = _fc2_runner
+    _fc2_inputs = [h, L.fc2_w, h_sf, L.fc2_s, L.alpha2, tile_expert, live_tiles]
+    _, _fc2_tactic = AutoTuner.get().choose_one(
+        "qwen4_exp::cute_dsl_nvfp4_grouped_gemm_k2_blackwell",
+        [_fc2_runner],
+        _fc2_runner.get_tuning_config(),
+        _fc2_inputs,
     )
+    y = _fc2_runner(_fc2_inputs, tactic=_fc2_tactic)
     if return_permuted:
         return (y, expanded_to_permuted, topk_w)
     return moe_unpermute_inplace(
@@ -11470,14 +11538,11 @@ def _dp_a2a_routed(
     ):
         _rs_map = getattr(a2a, "rs_gug_w", None)
         _rs_w = _rs_map.get(L.router.data_ptr()) if _rs_map is not None else None
-        if (
-            pre_gug is not None
-            and _rs_w is not None
-            and _FUSED_ROUTER_SHARED
-            and (x.shape[0] >= 128 or (x.shape[0] >= 24 and _COMM_2K))
-        ):
+        if pre_gug is not None and _rs_w is not None and _FUSED_ROUTER_SHARED and x.shape[0] >= 24:
             _rs_out = cublas_mm(x, _rs_w)
             logits = _rs_out[:, : core.num_experts]
+            if not _COMM_2K:
+                logits = logits.contiguous()
             pre_gug[0] = _rs_out[:, core.num_experts :]
         else:
             logits = _dp_a2a_router(core, x, L).contiguous()
@@ -11648,7 +11713,7 @@ def _dp_a2a_routed(
             L.out1_scale,
             L.out1_gate_scale,
             L.out2_scale,
-            core.num_experts,
+            getattr(core, "num_experts_phys", core.num_experts),
             core.topk,
             None,
             None,
@@ -11751,7 +11816,7 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
     if _dep_cutedsl_moe_enabled(core):
         assert _dep_cd_takes_prerouted(core, g, tile), (
             f"DEP_CUTEDSL_MOE weights cannot run TRTLLM-GEN prerouted at g={g}, tile={tile}; "
-            "set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0 for small-batch DEP16 (g<1024)"
+            "set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0 for small-batch DEP16 (g<512)"
         )
         v = st.views[g][layer]
         return _dep_cd_exec_tables(
@@ -12128,7 +12193,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                         if getattr(core, "_eplb544_luts", None) is not None
                         else None
                     )
-                    disp.run_fused(
+                    gx_f, gsf_f, gid_f, gw_f = disp.run_fused(
                         lg_t,
                         x_t,
                         L0.moe_gscale,
@@ -12146,10 +12211,10 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                         a2a,
                         L0,
                         r,
-                        rxq,
-                        rxsf,
-                        rids,
-                        rwts,
+                        gx_f,
+                        gsf_f,
+                        gid_f,
+                        gw_f,
                         None,
                         skip_pass1=_inline_check,
                         part_buf=_parts,
@@ -12239,6 +12304,11 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                                     _cand_shapes.add((256, int(_w.shape[0]), int(_w.shape[1])))
                                 if _attr == "sh_dn":
                                     _cand_shapes.add((128, int(_w.shape[0]), int(_w.shape[1])))
+                    if getattr(a2a, "rs_gug_w", None):
+                        _rw0 = next(iter(a2a.rs_gug_w.values()))
+                        _cand_shapes.add((384, int(_rw0.shape[0]), int(_rw0.shape[1])))
+                        if os.environ.get("TRTLLM_QWEN4_EXP_FI_MM_256", "0") != "0":
+                            _cand_shapes.add((256, int(_rw0.shape[0]), int(_rw0.shape[1])))
                     with flashinfer.autotune(True):
                         for _m, _k, _n in sorted(_cand_shapes):
                             _da = torch.randn((_m, _k), dtype=torch.bfloat16, device=device) * 0.1
@@ -12394,7 +12464,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
         L.out1_scale,
         L.out1_gate_scale,
         L.out2_scale,
-        core.num_experts,
+        getattr(core, "num_experts_phys", core.num_experts),
         core.topk,
         None,
         None,
@@ -12410,19 +12480,40 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
         output=ref,
     )
     tile = int(st.tactics[g][0])
-    ids2, wts2 = _route_front_only(
-        ids,
-        st.flats[g][layer],
-        tile,
-        core.expert_offset,
-        core.local_experts,
-        core.hidden,
-        st.fast2.get(g, 0),
-        True,
-        ids32=True,
-        wts_in=wts,
-        **_route_front_early_kw(st, g),
-    )
+    if (
+        _ROUTE6144_FAST
+        and g >= 512
+        and (g * core.topk) % 256 == 0
+        and 1 <= core.local_experts <= 128
+        and int(tile) in (128, 256)
+    ):
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
+            route6144_ids32_fast,
+        )
+
+        route6144_ids32_fast(
+            ids,
+            st.flats[g][layer],
+            tile,
+            core.expert_offset,
+            core.local_experts,
+            expanded_p2e=False,
+        )
+        ids2, wts2 = ids, wts
+    else:
+        ids2, wts2 = _route_front_only(
+            ids,
+            st.flats[g][layer],
+            tile,
+            core.expert_offset,
+            core.local_experts,
+            core.hidden,
+            st.fast2.get(g, 0),
+            True,
+            ids32=True,
+            wts_in=wts,
+            **_route_front_early_kw(st, g),
+        )
     if not torch.equal(ids2, ids) or not torch.equal(wts2.view(torch.int16), wts.view(torch.int16)):
         return "the experts / weights the front passes on differ from the received ones"
     bad = _route_front_check_tables(
@@ -17835,7 +17926,8 @@ class DecodeTarget:
                 mpad=q_in.mpad,
                 pad_slot_id=_PAD_SLOT_ID,
             )
-            z, a, b = torch.split(proj, core.in_proj_split, 1)[1:]
+            _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+            z, a, b = torch.split(proj[:, :_in_w], core.in_proj_split, 1)[1:]
             out = _gdn_verify(
                 core, None, a, b, i, L, si_all, num_tokens // gen_p, gen_p, verify, mq_out, z=z
             )

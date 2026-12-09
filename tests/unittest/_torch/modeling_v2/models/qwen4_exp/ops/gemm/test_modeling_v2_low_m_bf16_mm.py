@@ -114,16 +114,19 @@ _WIDE_PINS = (
     (12, 4120, 2560, 1, "splitk"),
     (16, 4352, 2560, 1, "splitk"),
     (9, 2560, 1536, 1, "splitk"),
-    (17, 4352, 2560, 1, "cublas"),  # past WIDE_MAX_ROWS
+    (33, 4352, 2560, 1, "cublas"),  # past WIDE_MAX_ROWS=32
     (12, 2560, 2560, 1, "cublas"),  # not in _WIDE: wide 1 adds no default tactic
     (4, 4352, 2560, 1, "splitk"),  # the table's own row first
     (2, 4352, 2560, 1, "direct"),
     (12, 10240, 2560, 0, "cublas"),
-    (17, 2560, 640, 2, "cublas"),
+    (32, 328, 2560, 2, "splitk"),  # tep4 shared quarter gate|up at M=32
+    (20, 2560, 640, 2, "splitk"),  # shared expert down at M=20
+    (33, 2560, 640, 2, "cublas"),  # past WIDE_MAX_ROWS=32
     (4, 1296, 2560, 2, "splitk"),  # _WIDE_DEFAULT_FIRST: ahead of the table's direct row
     (8, 1280, 2560, 2, "splitk"),
     (4, 1296, 2560, 1, "direct"),  # wide 0 / 1 keep the table's row
-    (17, 1296, 2560, 2, "cublas"),
+    (24, 1296, 2560, 2, "splitk"),  # _WIDE_DEFAULT_FIRST up to WIDE_MAX_ROWS=32
+    (33, 1296, 2560, 2, "cublas"),  # past WIDE_MAX_ROWS=32
 )
 
 
@@ -198,12 +201,14 @@ _WIDE32_PINS = (
     (17, 4352, 2560, 3, "splitk"),
     (20, 4120, 2560, 3, "splitk"),
     (32, 2560, 1536, 3, "splitk"),
-    (24, 1288, 2560, 4, "cublas"),  # the shared expert's gate|up keeps cuBLAS
-    (20, 2560, 640, 4, "cublas"),  # the shared expert's down projection keeps cuBLAS
-    (20, 2560, 2560, 4, "cublas"),  # the PLE projections keep cuBLAS
+    (24, 1288, 2560, 4, "splitk"),  # wide 4 delegates to wide 2 (up to WIDE_MAX_ROWS=32)
+    (20, 2560, 640, 4, "splitk"),  # shared expert down on split-K default tactic
+    (20, 2560, 2560, 4, "splitk"),  # PLE projection on split-K default tactic
     (33, 4352, 2560, 3, "cublas"),  # past WIDE32_MAX_ROWS
+    (33, 1288, 2560, 4, "cublas"),  # past WIDE_MAX_ROWS=32
     (20, 4352, 2560, 1, "splitk"),  # wide 1 serves up to WIDE_MAX_ROWS=32 for tep4/tep8
-    (24, 1296, 2560, 2, "cublas"),  # wide 2 default-tactic branch stops at 16 rows
+    (24, 1296, 2560, 2, "splitk"),  # wide 2 serves up to WIDE_MAX_ROWS=32
+    (33, 1296, 2560, 2, "cublas"),  # past WIDE_MAX_ROWS=32
 )
 
 

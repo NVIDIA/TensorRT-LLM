@@ -56,8 +56,8 @@ def test_wide_projection(monkeypatch, rows, k, expected):
 @pytest.mark.parametrize(
     "tep_proj, decode, rows, expected",
     [
-        (True, True, 16, ["wide", "wide"]),
-        (True, True, 17, ["cublas", "cublas"]),
+        (True, True, 32, ["wide", "wide"]),
+        (True, True, 33, ["cublas", "cublas"]),
         (True, False, 4, ["cublas", "cublas"]),  # a prefill step
         (False, True, 4, ["cublas", "cublas"]),
     ],

@@ -624,4 +624,4 @@ def test_inforward_snapshot_64_token_cap_declared_on_model() -> None:
     """Qwen3.8 NVFP4 Modeling V2 declares the 64-token in-forward snapshot tail cap."""
     cls = M.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
     assert cls.inforward_snapshot_max_tail == 64
-    assert cls.inforward_snapshot_min_main == 3
+    assert cls.inforward_snapshot_min_main == 1

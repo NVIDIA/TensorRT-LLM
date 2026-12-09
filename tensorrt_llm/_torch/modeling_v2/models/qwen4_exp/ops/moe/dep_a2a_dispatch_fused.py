@@ -1020,6 +1020,8 @@ class A2aDispatchFused:
                 pf_ptr=pf_ptr,
                 pf_bytes=pf_bytes,
             )
+        if not logits.is_contiguous():
+            logits = logits.contiguous()
         local = int(x.shape[0])
         fn = self.compiled(True)
         dev_idx = torch.cuda.current_device()

@@ -555,7 +555,7 @@ class PackGather:
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
         self.trip, self.hidden, self.experts, self.ownk = trip, hidden, experts, bool(ownk)
         self.vpr = vectors_a_row(hidden, experts, ownk)
-        self.pf_lines = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
+        self.pf_lines = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "16"))
         dev = trip.buffer.device.index
         key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.pf_lines)
         fn = _COMPILED.get(key)

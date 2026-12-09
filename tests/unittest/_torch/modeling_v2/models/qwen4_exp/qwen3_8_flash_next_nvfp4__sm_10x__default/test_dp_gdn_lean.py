@@ -588,3 +588,14 @@ def test_bind_checks_the_managers_layout(monkeypatch, case, reason):
         assert got is state and why == ""
     else:
         assert got is None and reason in why
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cap, expected", [((10, 3), True), ((10, 0), False)])
+def test_gdn_lean_build_admits_tep_sm103(monkeypatch, cap, expected):
+    monkeypatch.delenv(M.DP_GDN_CONV_LEAN_ENV, raising=False)
+    monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: False)
+    monkeypatch.setattr(M, "_GDN_REPLAY_PDL", True)
+    monkeypatch.setattr(M.torch.cuda, "get_device_capability", lambda device: cap)
+    core = SimpleNamespace(tep_fast=True, mtp_enabled=True, conv_kernel=4)
+    assert M._gdn_lean_build(core, torch.device("cuda:0")) is expected
