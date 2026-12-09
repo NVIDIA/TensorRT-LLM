@@ -26,6 +26,9 @@ def doorbell():
     assert progress.start()
     yield progress
     progress.stop(5)
+    # The eventfd is this fixture's own; a test that reset the doorbell (_forget) closed it already.
+    if progress._fd is not None:
+        os.close(progress._fd)
 
 
 @pytest.fixture
@@ -267,10 +270,35 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
         _stop(doorbell)
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_a_forked_child_starts_without_the_doorbell(doorbell):
+    """The fork hook's reset, run in a real child: the child closes its copy of the eventfd and
+    starts with no doorbell, while the parent's descriptor stays open and its doorbell rings."""
     doorbell.ring()
-    doorbell._forget()
-    assert not doorbell.started and doorbell.rings() == 0 and doorbell._fence_thread is None
+    fd = doorbell.fileno()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            doorbell._forget()
+            try:
+                os.fstat(fd)
+                closed = False
+            except OSError as error:
+                closed = error.errno == errno.EBADF
+            reset = (
+                not doorbell.started and doorbell.rings() == 0 and doorbell._fence_thread is None
+            )
+            code = 0 if closed and reset else 2
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    os.fstat(fd)
+    assert doorbell.started and doorbell.fileno() == fd
+    since = doorbell.rings()
+    doorbell.ring()
+    assert doorbell.rings() == since + 1
 
 
 def test_a_latched_retirement_deadline_rings(monkeypatch):
@@ -295,16 +323,28 @@ def test_a_latched_retirement_deadline_rings(monkeypatch):
     assert rings == [None]
 
 
-def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch):
+@pytest.mark.parametrize("rings", [True, False], ids=["ringing_put", "silent_put"])
+def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch, rings):
     """pace_idle's queued-request check reads the request queue without its
     lock, so a put can land just after the check read it empty. The put rings
     once its item is queued, so the pace that follows does not wait through it.
+    The control, the same put with no ring, leaves the pace parked to its bound:
+    the ring, not the check, is what ends it.
     """
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import _RingingQueue
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
-    requests = _RingingQueue(doorbell.ring)
+    requests = _RingingQueue(doorbell.ring if rings else lambda: None)
+    waits = []
+    real_wait = doorbell.wait
+
+    def wait(*args, **kwargs):
+        woke = real_wait(*args, **kwargs)
+        waits.append(woke)
+        return woke
+
+    monkeypatch.setattr(doorbell, "wait", wait)
 
     def check_then_a_put_lands():
         found = len(requests.queue) > 0  # the snapshot: no lock
@@ -319,7 +359,7 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch):
     c._paces_on_progress = True
     c._pace_group = None  # no group: this rank paces alone
     c._pause_hang_detector = contextlib.nullcontext
-    c._idle_wait_timeout = lambda: (False, 5.0)
+    c._idle_wait_timeout = lambda: (False, 0.3)
     c._progress_seen = c._progress_counted = doorbell.rings()
     c._progress_quiet_paces = (
         coordinator_module._QUIET_PARK_PACES
@@ -329,8 +369,14 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch):
 
     start = time.monotonic()
     c.pace_idle()
-    assert time.monotonic() - start < 1.0, "the put's ring did not end the pace"
+    took = time.monotonic() - start
     assert requests.qsize() == 1
+    if rings:
+        assert took < 0.15, "the put's ring did not end the pace"
+        assert False not in waits, "a wait ran to its bound after the ring"
+    else:
+        assert took >= 0.25, "the pace did not park without a ring"
+        assert waits and not any(waits)
 
 
 def test_a_watched_descriptor_ends_the_wait_as_a_ring(doorbell):
@@ -370,12 +416,27 @@ def test_a_watched_descriptor_closed_under_the_wait_is_dropped(doorbell):
 
 
 def test_watching_before_start_does_nothing():
+    """A watch before start records nothing: once the doorbell starts, that descriptor, readable
+    all along, does not end a wait. Watched after start, it does."""
+    if not TransferProgress.supported():
+        pytest.skip("needs eventfd and poll")
     read_end, write_end = os.pipe()
+    progress = TransferProgress()
     try:
-        progress = TransferProgress()
         progress.watch(read_end)
-        progress.unwatch(read_end)
+        os.write(write_end, b"x")
+        assert progress.start()
+        start = time.monotonic()
+        assert progress.wait(progress.rings(), 0.1) is False
+        assert time.monotonic() - start >= 0.09
+        progress.watch(read_end)
+        since = progress.rings()
+        assert progress.wait(since, 5.0) is True
+        assert progress.rings() == since + 1
     finally:
+        progress.stop(5)
+        if progress._fd is not None:
+            os.close(progress._fd)
         os.close(read_end)
         os.close(write_end)
 
@@ -436,17 +497,33 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    # The request comes once the pace parks, and that park must end by it, not by its bound.
+    parked = threading.Event()
+    waits = []
+    real_wait = doorbell.wait
+
+    def wait(*args, **kwargs):
+        parked.set()
+        woke = real_wait(*args, **kwargs)
+        waits.append(woke)
+        return woke
+
+    monkeypatch.setattr(doorbell, "wait", wait)
     sender, governor = _governor_queues(kind)
     try:
         executor = _governor_executor(governor)
         executor._sync_and_process_resource_governor_queue()  # the loop head: nothing yet
         c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
-        putter = threading.Timer(0.05, sender.put, ("truncate",))
+        putter = threading.Thread(
+            target=lambda: parked.wait(5) and sender.put("truncate"), daemon=True
+        )
         putter.start()
         start = time.monotonic()
         c.pace_idle()
         elapsed = time.monotonic() - start
-        putter.join()
+        putter.join(5)
+        assert parked.is_set(), "the pace never parked"
+        assert waits and waits[-1] is True and False not in waits, f"waits: {waits}"
         assert elapsed < 1.0, "the governor's request did not end the pace"
         assert governor.drain() == ["truncate"]
     finally:
@@ -474,17 +551,43 @@ def test_a_clock_event_ends_the_single_rank_pace(doorbell, monkeypatch, source):
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
     executor = _clock_paced_executor()
+    c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
+    start = time.monotonic()  # before the event's delay starts, so a slow test cannot shorten it
     if source == "reorder":
         queue = SimpleNamespace(seconds_until_reorder=lambda: 0.05)
         py_executor._wake_on_clock_due(executor, queue.seconds_until_reorder())
     else:
         preemption = SimpleNamespace(seconds_until_resume=lambda: 0.05)
         py_executor._wake_on_clock_due(executor, preemption.seconds_until_resume())
-    c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
-    start = time.monotonic()
     c.pace_idle()
     elapsed = time.monotonic() - start
     assert 0.04 <= elapsed < 1.0, f"the pace ended after {elapsed:.3f} s, not at the clock event"
+
+
+@pytest.mark.parametrize(
+    "paces, group, registered",
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["paces_alone", "paces_only_as_a_group", "keeps_the_sleep"],
+)
+def test_a_clock_event_is_a_deadline_wherever_the_pacing_may_wait(
+    doorbell, monkeypatch, paces, group, registered
+):
+    """The fetch and the preemption step register their clock events behind
+    ``_pacing_waits_on_clock``: for a rank that paces alone, for one that paces only as a group
+    (its group pace waits on the same doorbell), and not for one that keeps the fixed sleep."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    executor = SimpleNamespace(_paces_on_transfer_progress=paces, _pace_group_eligible=group)
+    assert py_executor._pacing_waits_on_clock(executor) is registered
+    start = time.monotonic()
+    if py_executor._pacing_waits_on_clock(executor):  # the call sites' statement
+        py_executor._wake_on_clock_due(executor, 0.5)
+    deadline = doorbell.next_deadline()
+    if registered:
+        assert deadline is not None and start + 0.5 <= deadline <= time.monotonic() + 0.51
+    else:
+        assert deadline is None
 
 
 def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypatch):

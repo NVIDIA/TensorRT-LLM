@@ -40,6 +40,14 @@ def _doorbell() -> TransferProgress:
     return progress
 
 
+def _close_doorbells(*doorbells: TransferProgress) -> None:
+    """Stop test doorbells and close their eventfds. A pace group's close releases its own word,
+    channels and hand-off, not the doorbell it paces on."""
+    for progress in doorbells:
+        progress.stop(5)
+        os.close(progress.fileno())
+
+
 def _node_ranks():
     """A leader and a same-node follower: the pace word, and the leader's eventfd handed over."""
     if not node_wake_supported():
@@ -108,11 +116,15 @@ def _remote_ranks():
 
 
 def _pacing(group: PaceGroup, progress: TransferProgress, epoch: int, timeout=None):
-    """Run ``group.pace`` in a thread; returns (thread, list that gets its end time)."""
+    """Run ``group.pace`` in a thread; returns (thread, list that gets its end time).
+
+    The pass's snapshot of the ring count is taken here, before the thread starts, so a ring the
+    test makes after this call is always after the snapshot."""
     ended = []
+    since = progress.rings()
 
     def run():
-        group.pace(epoch, progress.rings(), timeout)
+        group.pace(epoch, since, timeout)
         ended.append(time.monotonic())
 
     thread = threading.Thread(target=run, daemon=True)
@@ -126,6 +138,7 @@ def ranks(request):
     yield lead, follow, leader, follower
     follower.close()
     leader.close()
+    _close_doorbells(lead, follow)
 
 
 def test_go_ends_the_followers_pace(ranks):
@@ -173,10 +186,11 @@ def test_the_leaders_own_ring_ends_its_wait_and_the_followers(ranks):
     """A request put on the leader's queue (a shutdown, too) rings it: go follows at once."""
     lead, follow, leader, follower = ranks
     thread, ended = _pacing(follower, follow, 1)
+    since = lead.rings()  # before the ring can come
     ringer = threading.Timer(0.05, lead.ring)
     ringer.start()
     start = time.monotonic()
-    leader.pace(1, lead.rings(), None)
+    leader.pace(1, since, None)
     took = time.monotonic() - start
     thread.join(5)
     ringer.join()
@@ -283,11 +297,13 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
     holder.start()
     # The holder has its own end, so a holder that fails before it sends ends the receive.
     child.close()
+    progress = None
     try:
         if not parent.poll(10):
             raise TimeoutError("no word from the holder process")
         name, nonce = parent.recv()
-        follower = PaceGroup(_doorbell(), leader=False, word=NodeWakeGroup.attach(name, nonce))
+        progress = _doorbell()
+        follower = PaceGroup(progress, leader=False, word=NodeWakeGroup.attach(name, nonce))
         start = time.monotonic()
         thread = threading.Thread(target=follower.pace, args=(1, 0, None), daemon=True)
         thread.start()
@@ -299,6 +315,8 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
         assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
         follower.close()
     finally:
+        if progress is not None:
+            _close_doorbells(progress)
         parent.close()
         holder.join(5)
         if holder.is_alive():
@@ -357,24 +375,51 @@ def test_a_peer_that_sends_no_token_does_not_hold_the_leaders_eventfd_hand_off(m
     assert problems == [] and len(got) == 1
 
 
+class _ReceiveSignal:
+    """A follower's go channel that sets ``waiting`` each time the follower starts to wait on it."""
+
+    def __init__(self, channel) -> None:
+        self._channel = channel
+        self.waiting = threading.Event()
+
+    def receive(self, until):
+        self.waiting.set()
+        return self._channel.receive(until)
+
+    def __getattr__(self, name):
+        return getattr(self._channel, name)
+
+
 def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
-    """Across hosts the leader's end closing (as a killed process's does) ends the follower's wait."""
+    """Across hosts the leader's end closing (as a killed process's does) ends the follower's wait.
+    The leader closes once the follower waits on its go channel, and the follower must leave well
+    before its own bound, which would end the wait without the close."""
     lead, follow, leader, follower = _remote_ranks()
-    thread, ended = _pacing(follower, follow, 1)
-    time.sleep(0.05)
-    start = time.monotonic()
-    leader.close()
-    thread.join(5)
-    assert ended and ended[0] - start < pace_group.FOLLOWER_BOUND_S
-    follower.close()
+    rank, channel, key = follower._go[0]
+    signal_ = _ReceiveSignal(channel)
+    follower._go[0] = (rank, signal_, key)
+    try:
+        thread, ended = _pacing(follower, follow, 1)
+        assert signal_.waiting.wait(5), "the follower never waited on its go channel"
+        start = time.monotonic()
+        leader.close()
+        thread.join(5)
+        assert ended and ended[0] - start < pace_group.FOLLOWER_BOUND_S / 4
+    finally:
+        leader.close()
+        follower.close()
+        _close_doorbells(lead, follow)
 
 
 def test_a_relay_from_a_closed_follower_does_not_raise():
     lead, follow, leader, follower = _remote_ranks()
-    leader.close()
-    follower._relayed, follower._epoch = False, 1
-    follower.relay()
-    follower.close()
+    try:
+        leader.close()
+        follower._relayed, follower._epoch = False, 1
+        follower.relay()
+    finally:
+        follower.close()
+        _close_doorbells(lead, follow)
 
 
 def test_the_records_are_kind_and_key_bound():
@@ -885,6 +930,34 @@ def _relay_record(key: bytes, epoch: int) -> bytes:
     return remote_wake.seal(key, remote_wake.pace_record(False, epoch))
 
 
+class _PollSignal:
+    """A leader's poll set that sets ``polling`` each time the leader's wait polls it."""
+
+    def __init__(self, poller) -> None:
+        self._poller = poller
+        self.polling = threading.Event()
+
+    def poll(self, *args):
+        self.polling.set()
+        return self._poller.poll(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._poller, name)
+
+
+def _poll_signal(leader: PaceGroup) -> threading.Event:
+    """The event set when ``leader`` polls its doorbell and relay ends, that is, after its arms."""
+    leader._poller = _PollSignal(leader._poller)
+    return leader._poller.polling
+
+
+def _once_polling(polling: threading.Event, action) -> threading.Thread:
+    """Run ``action`` in a thread once ``polling`` is set (within 5 s)."""
+    thread = threading.Thread(target=lambda: polling.wait(5) and action(), daemon=True)
+    thread.start()
+    return thread
+
+
 @contextlib.contextmanager
 def _leader_with_relays(relays: list, key: bytes):
     """A leader whose relay ends are ``relays``, all on ``key``; yields its doorbell and itself."""
@@ -946,11 +1019,15 @@ def test_a_relay_landing_between_the_poll_and_the_reads_ends_the_next_pace():
             first.records.append(_relay_record(key, 1))
             first.event()
 
-        timer = threading.Timer(0.05, relay_on_first)
-        timer.start()
+        # The first relay comes once the leader polls, so its arms found nothing and the poll
+        # reports it; the late one lands during the read that follows.
+        polling = _poll_signal(leader)
+        since = progress.rings()
+        relayer = _once_polling(polling, relay_on_first)
         start = time.monotonic()
-        leader.pace(1, progress.rings(), 5.0)
-        timer.join()
+        leader.pace(1, since, 5.0)
+        relayer.join(5)
+        assert polling.is_set(), "the leader never polled"
         assert time.monotonic() - start < 0.5
         assert (first.reads, late.reads, len(late.records)) == (2, 0, 1)
         start = time.monotonic()
@@ -984,11 +1061,15 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
 
     first.receive_nowait = read_first_and_land_on_second
     try:
-        timer = threading.Timer(0.05, lambda: pairs[0][0].send(_relay_record(keys[0], 1)))
-        timer.start()
+        # The first relay comes once the leader polls (after its arms found nothing); the second
+        # lands while the leader reads the first.
+        polling = _poll_signal(leader)
+        since = lead.rings()
+        relayer = _once_polling(polling, lambda: pairs[0][0].send(_relay_record(keys[0], 1)))
         start = time.monotonic()
-        leader.pace(1, lead.rings(), 5.0)
-        timer.join()
+        leader.pace(1, since, 5.0)
+        relayer.join(5)
+        assert polling.is_set(), "the leader never polled"
         assert time.monotonic() - start < 0.5 and landed
         start = time.monotonic()
         leader.pace(2, lead.rings(), 5.0)
@@ -1593,6 +1674,8 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
 
+    for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", selected)
     doorbell = TransferProgress()
     rings = []
@@ -1644,6 +1727,12 @@ def test_one_rank_paces_on_progress_with_timed_admission_and_the_wait_cap(
     )
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
 
+    for name in (
+        "TLLM_MPI_IDLE_NOTIFICATION",
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP",
+        "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY",
+    ):
+        monkeypatch.delenv(name, raising=False)
     doorbell = TransferProgress()
     owner = SimpleNamespace(
         dist=SimpleNamespace(rank=0, world_size=1),
@@ -1806,10 +1895,20 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size,
         "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(coordinator.time, "sleep", lambda seconds: None)
+    # Each rank's sleeps, by the rank its thread runs.
+    slept: dict = {}
+    this_rank = threading.local()
+
+    def sleep(seconds):
+        rank = getattr(this_rank, "rank", None)
+        if rank is not None:
+            slept.setdefault(rank, []).append(seconds)
+
+    monkeypatch.setattr(coordinator.time, "sleep", sleep)
     world_size = tp_size * cp_size
 
     def body(rank, comm):
+        this_rank.rank = rank
         # TP varies fastest: with CP2 the TP groups are {0, 1} and {2, 3}, one per CP slice.
         tp_rank, cp_rank = rank % tp_size, rank // tp_size
 
@@ -1871,20 +1970,25 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size,
         executor.dist, executor.enable_attention_dp = dist, True
         executor._disagg_coordinator = c  # what the executor's disagg property returns
         executor.model_engine = SimpleNamespace(cuda_graph_runner=None)
-        paths, epochs = [], []
+        paths, epochs, sleeps = [], [], []
         for _ in range(2):
             assert c.handle_errors_synced() is False  # the loop head, with its TP allgather
             can_queue, _ = executor._can_queue(SimpleNamespace(batch_size=0))
             assert can_queue is False
             paced = 0 if c._pace_group is None else c._pace_group.pace.call_count
+            before = len(slept.get(rank, []))
             c.pace_idle()
             paced_now = c._pace_group is not None and c._pace_group.pace.call_count > paced
             paths.append("pace" if paced_now else "sleep")
             epochs.append(c._pace_epoch)
-        return paths, epochs
+            sleeps.append(slept.get(rank, [])[before:])
+        return paths, epochs, sleeps
 
     results = _run_ranks(world_size, body)
     want = "sleep" if veto else "pace"
-    assert [paths for paths, _ in results] == [[want, want]] * world_size
-    assert len({tuple(epochs) for _, epochs in results}) == 1
+    assert [paths for paths, _, _ in results] == [[want, want]] * world_size
+    assert len({tuple(epochs) for _, epochs, _ in results}) == 1
     assert results[0][1] == ([0, 0] if veto else [1, 2])
+    # A vetoed pass takes the fixed sleep once; a parked pass sleeps not at all.
+    nap = [coordinator._PACE_IDLE_SECONDS] if veto else []
+    assert [sleeps for _, _, sleeps in results] == [[nap, nap]] * world_size

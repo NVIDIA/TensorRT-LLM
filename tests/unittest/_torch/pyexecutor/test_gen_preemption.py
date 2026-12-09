@@ -565,3 +565,18 @@ def test_the_next_forced_resume_is_the_earliest_paused_requests_due():
     assert p.seconds_until_resume() == pytest.approx(0.5)
     assert p.step(reqs, 108.5, 4, 5, queue()) == 5 and not p.paused_ids  # forced
     assert p.seconds_until_resume() is None
+
+
+def test_the_next_forced_resume_is_the_earliest_of_the_pause_and_laxity_dues():
+    """Two paused requests: one is due at its pause limit, the other at its laxity's margin, which
+    comes before its own pause limit. The next forced resume is the earlier of the two dues; once
+    that request has resumed, the other's is next."""
+    p, reqs = slo_requests([(401, 10), (161, 10)])
+    for req in reqs:
+        p._pause(req)  # both at 10.0, the last observation
+    assert [p._resume_at(p._reqs[i]) for i in range(2)] == pytest.approx([17.0, 13.8])
+    assert p._reqs[1].paused_t + p.max_pause_s == pytest.approx(17.0)  # its own pause limit
+    assert p.seconds_until_resume() == pytest.approx(3.8)
+    p._now = 13.81
+    assert p._resume(0) == 1 and p.paused_ids == {0}  # forced: no free slot
+    assert p.seconds_until_resume() == pytest.approx(17.0 - 13.81)

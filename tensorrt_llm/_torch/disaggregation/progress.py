@@ -295,8 +295,15 @@ class TransferProgress:
         return self._rings != since or written
 
     def _forget(self) -> None:
-        # A forked child must not share its parent's doorbell, streams or helper thread.
-        self._fd = None
+        # A forked child must not share its parent's doorbell, streams or helper thread. The child's
+        # copy of the eventfd is its own descriptor: closing it here leaves the parent's open. The
+        # inherited lock is not taken: another thread may have held it at the fork.
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         self._poller = None
         self._lock = threading.Lock()
         self._deadlines = []
