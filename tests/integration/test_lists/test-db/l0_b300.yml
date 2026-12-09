@@ -361,8 +361,6 @@ l0_b300:
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]
-  # LoRA end to end (Qwen3, Qwen3-MoE, Nemotron-H NVFP4). Pre-merge runs the directory on H100
-  # (l0_h100) and the Blackwell-only Nemotron-H file on B200 (l0_b200).
   - unittest/_torch/modules/tests_lora_modules
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_prims_ts_bfloat16
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]

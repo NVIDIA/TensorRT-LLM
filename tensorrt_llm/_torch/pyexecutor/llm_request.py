@@ -1194,7 +1194,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_prompt_embeds_key_memo: Optional[tuple[
             list[int], list[Optional[bytes]]]] = None
         # The largest id of a prompt the prompt-tail transport restored
-        # (executor/prompt_tail.py) when recorded; None: admission scans it.
+        # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
@@ -1963,7 +1963,7 @@ def executor_request_to_llm_request(
     # The int32 array skips a Python int per prompt token.
     input_tokens = (input_token_ids if input_token_ids is not None else
                     executor_request.get_input_token_ids_array())
-    # A frontend may have sent only the prompt tail (executor/prompt_tail.py); the
+    # A frontend may have sent only the prompt tail (llmapi/engine_client/prompt_tail.py); the
     # ids delivered to an attention-DP owner rank are that same tail.
     trimmed_prefix = inputs.prompt_trimmed_prefix
     prompt_token_bound = None

@@ -453,6 +453,11 @@ def _classify_map_var(var_name: str) -> Optional[str]:
     return None
 
 
+# The `cpu` value trt-test-db renders a stage's list with, per cpu_arch bucket: renderTestDB
+# passes the build architecture for CPU- stages, and the node's sysinfo gives it elsewhere.
+_RENDER_CPU = {"x86": "x86_64", "sbsa": "aarch64"}
+
+
 # Stages CBTS always runs, whatever the decision.
 ALWAYS_RUN_STAGE_PREFIX = "CPU-"
 
@@ -525,7 +530,9 @@ def parse_stages_from_groovy(
     - cpu_arch is determined by which map literal (x86TestConfigs,
       SBSATestConfigs, ...) the entry lives in; falls back to stage-name
       heuristic if the map var is unfamiliar.
-    - mako is derived via `derive_mako_from_stage` (pure stage-name logic).
+    - mako is derived via `derive_mako_from_stage` (pure stage-name logic), plus
+      `cpu`, the architecture trt-test-db renders the stage's list with, so a
+      block conditioned on `cpu` matches only the stages of that architecture.
     - Post-Merge stages are excluded by default (CBTS runs in pre-merge CI).
     """
     stages: dict[str, Stage] = {}
@@ -560,7 +567,7 @@ def parse_stages_from_groovy(
             cpu_arch=arch,
             split_id=int(m.group("split_id") or 1),
             total_splits=int(m.group("total_splits") or 1),
-            mako=derive_mako_from_stage(stage_name),
+            mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
         )
 
     for match in _STAGE_BUILDER_RE.finditer(source):
@@ -573,13 +580,14 @@ def parse_stages_from_groovy(
                 if "{split}" in prefix
                 else f"{prefix}-{split_id}"
             )
+            arch = _classify_map_var(match.group("var")) or "x86"
             stages[stage_name] = Stage(
                 name=stage_name,
                 yaml_stem=match.group("yml"),
-                cpu_arch=_classify_map_var(match.group("var")) or "x86",
+                cpu_arch=arch,
                 split_id=split_id,
                 total_splits=int(match.group("total_splits")),
-                mako=derive_mako_from_stage(stage_name),
+                mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
             )
     return stages
 
@@ -600,7 +608,8 @@ def block_matches_stage(block: Block, stage: Stage) -> bool:
     When a key referenced by the block is NOT present in stage.mako, we treat
     it as "unknown -> assume match". The mako we receive is derived from the
     stage name (stage/backend/auto_trigger/orchestrator/gpu/system_gpu_count)
-    and doesn't include runtime sysinfo fields like `linux_distribution_name`
+    plus the stage's `cpu` architecture (`parse_stages_from_groovy`), and
+    doesn't include other runtime sysinfo fields like `linux_distribution_name`
     that trt-test-db adds at execution time. Over-including in this case is
     safe (might launch one extra stage); under-including would mean silently
     skipping a test that should have run.
