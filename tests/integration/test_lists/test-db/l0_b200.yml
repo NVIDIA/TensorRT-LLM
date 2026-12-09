@@ -449,12 +449,8 @@ l0_b200:
   - unittest/_torch/visual_gen/test_qwen_image_layered_registry.py
   - unittest/_torch/visual_gen/test_qwen_image_registry.py
   - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanTextToVideo
-  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestFlux2TextToImage
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_fp4_conv_autotuner.py
-  - unittest/_torch/visual_gen/test_flux_transformer.py
-  - unittest/_torch/visual_gen/test_flux_attention.py
-  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
   - unittest/_torch/visual_gen/test_flux3_pipeline.py
   - unittest/_torch/visual_gen/test_flux3_quantization.py
   - unittest/_torch/visual_gen/test_flux3_transformer.py
@@ -486,7 +482,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_control_kernels.py
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_fused_gemm_example[fp8r]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein]
@@ -700,6 +695,11 @@ l0_b200:
   - unittest/_torch/visual_gen/test_glm_image_pipeline.py
   - examples/visual_gen/test_visual_gen_flux.py::test_flux1_example
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1] TIMEOUT (10)
+  - unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestFlux2TextToImage
+  - unittest/_torch/visual_gen/test_flux_transformer.py
+  - unittest/_torch/visual_gen/test_flux_attention.py
+  - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
+  - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein-base]
