@@ -38,7 +38,7 @@ def _mock_comm(*, rank: int, world: int, bcast=None):
 def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(monkeypatch):
     """Repeated Lamport inits under stale launcher env get distinct real TCPStore ports."""
     for key, val in {
-        "MASTER_ADDR": "stale-host",
+        "MASTER_ADDR": "127.0.0.2",
         "MASTER_PORT": "62792",
         "RANK": "0",
         "WORLD_SIZE": "1",
@@ -71,6 +71,7 @@ def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(mon
         glm_lamport.ensure_process_group(rank=0, world=2)
         root_store = captured_stores[-1]
         assert isinstance(root_store, dist.TCPStore)
+        assert root_store.host == "127.0.0.1"
         ports.append(root_store.port)
         retained_stores.append(root_store)
         comm_rank1 = _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
@@ -86,7 +87,7 @@ def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(mon
 
     assert ports[0] != ports[1]
     assert retained_stores[0].get("comm_id") == b"comm-0"
-    assert os.environ["MASTER_ADDR"] == "stale-host"
+    assert os.environ["MASTER_ADDR"] == "127.0.0.2"
     assert os.environ["MASTER_PORT"] == "62792"
     assert os.environ["RANK"] == "0"
     assert os.environ["WORLD_SIZE"] == "1"

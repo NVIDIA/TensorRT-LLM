@@ -9,12 +9,16 @@ import ipaddress
 import os
 import socket
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from mpi4py import MPI
 
 __all__ = [
     "init_torch_distributed",
@@ -43,7 +47,7 @@ def _is_loopback_address(addr: str) -> bool:
 
 
 def _create_mpi_tcp_store(
-    comm,
+    comm: MPI.Comm,
     rank: int,
     world_size: int,
     *,
@@ -85,6 +89,8 @@ def _create_mpi_tcp_store(
         raise RuntimeError(
             f"[{tag}] rank 0 could not host the torch.distributed rendezvous store: {error}"
         )
+    # Every rank receives the same loopback flag from the broadcast above, so
+    # all ranks enter this conditional allgather in lockstep.
     if loopback:
         hostnames = comm.allgather(socket.gethostname())
         if any(name != hostnames[0] for name in hostnames):
@@ -283,6 +289,13 @@ def ensure_lamport_torch_distributed(
     * Otherwise, verify the configured model MPI communicator matches
       ``(rank, world)`` and host a fresh OS-assigned ``TCPStore`` on rank 0,
       preserving a matching launcher ``MASTER_ADDR`` when present.
+
+    Args:
+        rank: Rank of this worker in the Lamport collective group.
+        world: World size of the Lamport collective group.
+        resolve_host: Zero-argument callable invoked on rank 0 when
+            discovering a rendezvous address; must return an address
+            reachable by all participating ranks.
     """
     if dist.is_initialized():
         assert dist.get_world_size() == world and dist.get_rank() == rank, (
