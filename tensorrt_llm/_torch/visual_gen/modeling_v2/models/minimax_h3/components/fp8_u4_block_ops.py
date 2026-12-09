@@ -187,6 +187,8 @@ def _eligible(block: Fp8UlyssesMlpMixin, dtype: torch.dtype, device: torch.devic
 
 def initialize_block_ops(transformer: MiniMaxH3Transformer3DModel) -> None:
     """Prepare eligible mixed FP8/BF16 block kernels once after the checkpoint is loaded."""
+    if not ops.gate_up_swiglu.AVAILABLE or not ops.projection_residual.AVAILABLE:
+        return
     device = transformer.proj_out.weight.device
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 7):
         return

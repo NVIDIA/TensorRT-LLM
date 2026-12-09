@@ -66,6 +66,8 @@ def test_initialize_returns_before_loading_kernels_on_non_sm107(monkeypatch, dev
 
 @pytest.mark.cpu_only
 def test_initialize_block_ops_mixed_whole_block_gate(monkeypatch):
+    monkeypatch.setattr(block_ops.ops.gate_up_swiglu, "AVAILABLE", True)
+    monkeypatch.setattr(block_ops.ops.projection_residual, "AVAILABLE", True)
     probed = []
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 7))
 

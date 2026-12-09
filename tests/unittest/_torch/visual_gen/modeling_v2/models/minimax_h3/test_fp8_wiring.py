@@ -3,6 +3,7 @@
 """CPU control-flow probes; GPU operator numerics are covered by the op suites."""
 
 import ast
+import builtins
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -74,6 +75,8 @@ def _admission(size=1, capability=(10, 7), excluded=()):
             "torch": NS(cuda=cuda, bfloat16="bf16"),
             "QuantAlgo": NS(FP8="FP8"),
             "NoScenario": Declined,
+            "GATE_UP_AVAILABLE": True,
+            "PROJECTION_AVAILABLE": True,
         },
     )
     return config, ns["check_fp8_sm_107_u1" if size == 1 else "check_fp8_sm_103_107_u4"]
@@ -140,6 +143,51 @@ def test_rejects_step_dependent_linear_quantization(size):
     config.quant_config.ignore_steps = [0]
     with pytest.raises(Declined):
         check(config)
+
+
+def test_u1_declines_without_rubin_helpers():
+    config, check = _admission()
+    check.__globals__["GATE_UP_AVAILABLE"] = False
+    with pytest.raises(Declined, match="Rubin"):
+        check(config)
+
+
+@pytest.mark.parametrize("kernel", ["fp8_u1_gate_up_swiglu", "fp8_u1_projection_residual"])
+@pytest.mark.parametrize("missing", ["cutlass", "rubin_helpers"])
+def test_full_kernel_module_import_without_optional_helpers(kernel, missing):
+    """Execute the entire module, including its imports, decorators and top-level dtype tables."""
+    attempted = []
+    cutlass = NS(cute=NS(), pipeline=NS(), utils=NS())
+    cuda = NS(bindings=NS(driver=NS()))
+
+    def import_optional(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "tensorrt_llm._torch.cute_dsl_utils":
+            return NS(IS_CUTLASS_DSL_RUBIN_AVAILABLE=missing != "cutlass")
+        if name == "torch":
+            return NS()
+        if name.startswith(("cutlass", "cuda")):
+            attempted.append(name)
+            if missing == "cutlass" or name == "cutlass.utils.rubin_helpers":
+                raise ImportError(f"test intentionally hides {name}")
+            return cuda if name.startswith("cuda") else cutlass
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    namespace = {"__builtins__": {**vars(builtins), "__import__": import_optional}}
+    source = FAMILY / "kernels" / f"{kernel}.py"
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    assert namespace["AVAILABLE"] is False
+    if missing == "cutlass":
+        assert attempted == []
+    else:
+        assert attempted[-1] == "cutlass.utils.rubin_helpers"
+    if kernel == "fp8_u1_gate_up_swiglu":
+        with pytest.raises(RuntimeError, match="unavailable"):
+            namespace["_get_compiled"](0)
+    else:
+        assert namespace["block_shared_memory_bytes"](0) == 0
+        assert namespace["supports"](None, None, None, None, None, None) is False
+        with pytest.raises(RuntimeError, match="unavailable"):
+            namespace["compile_kernel"](0, 5376, 7168, 2, None, None)
 
 
 def test_u1_exclusions_follow_fused_checkpoint_names():

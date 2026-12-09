@@ -116,8 +116,9 @@ def initialize_fp8_transformer(transformer, scenario: str) -> None:
                 block.register_buffer(
                     "_fp8_output_quant_factor", factors[index : index + 1], persistent=False
                 )
-    for block in blocks:
+    for index, block in enumerate(blocks):
         attention = block.attn
+        attention._fp8_layer_idx = index
         block._fp8_fused = u1 and all(linear.has_fp8_qdq for linear in _main_linears(block))
         block._u4_ffn_precision = None
         attention._fp8_runner = H3CudnnFp8Runner(num_heads=56 if u1 else 14, head_dim=128)
@@ -167,6 +168,7 @@ def _attention(block, hidden_states, rotary_emb, key_padding_mask, valid_seq_len
             attention.norm_q.variance_epsilon,
             56,
             128,
+            layer_idx=attention._fp8_layer_idx,
             valid_len=valid_tensor,
             workspace=attention._fp8_workspace,
         )

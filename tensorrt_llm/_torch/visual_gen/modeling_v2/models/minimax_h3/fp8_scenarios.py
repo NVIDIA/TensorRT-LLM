@@ -6,6 +6,8 @@ import torch
 
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from .kernels.fp8_u1_gate_up_swiglu import AVAILABLE as GATE_UP_AVAILABLE
+from .kernels.fp8_u1_projection_residual import AVAILABLE as PROJECTION_AVAILABLE
 from .scenario_types import NoScenario
 
 
@@ -67,6 +69,8 @@ def _check_common(config):
 
 def check_fp8_sm_107_u1(config) -> None:
     """Admit the compiled U1 fusion with whole-block FP8/BF16 exclusions."""
+    if not GATE_UP_AVAILABLE or not PROJECTION_AVAILABLE:
+        raise NoScenario("FP8 U1 requires Rubin CuTe DSL helpers")
     if not torch.cuda.is_available():
         raise NoScenario("FP8 U1 requires CUDA")
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
