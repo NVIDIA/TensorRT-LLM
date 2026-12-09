@@ -225,11 +225,7 @@ l0_dgx_h100:
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu2"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_inflight_weight_update.py
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part0"
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part1"
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part2"
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part3"
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part4"
+    - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py
     - unittest/llmapi/test_llm_multi_gpu_pytorch.py -m "gpu2"
     - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph -k "tp2" TIMEOUT (90)
     - unittest/llmapi/test_async_llm.py -m "gpu2"
@@ -252,8 +248,7 @@ l0_dgx_h100:
       orchestrator: ray
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu4"
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py::test_multi_instance[tp2_2instances]
-    - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py::test_multi_instance[tp1_4instances]
+    - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py
     - unittest/llmapi/test_async_llm.py -m "gpu4"
     - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp2_2instances]
     - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp1_4instances]
