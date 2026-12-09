@@ -31,8 +31,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
-from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.executor import CppExecutorError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs.chat_template_guard import \
@@ -40,6 +38,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
+from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
@@ -60,6 +59,7 @@ from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
+from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -71,10 +71,8 @@ from tensorrt_llm.serve.openai_protocol import (
     summarize_validation_errors, validation_error_envelope)
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
-                                             PerfMetricsMiddleware,
                                              combine_disagg_metrics)
-from tensorrt_llm.serve.responses_utils import (ServerArrivalTimeMiddleware,
-                                                UCompletionResponseOrGenerator,
+from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
                                                 stream_error_event)
@@ -336,11 +334,12 @@ class OpenAIDisaggServer:
         self.app.router.route_class = KvHintsRoute
 
         if self._collect_perf_metrics:
-            self.app.add_middleware(
-                PerfMetricsMiddleware,
-                expose_headers=self._expose_perf_metrics,
-                writer=self._perf_metrics_writer)
-        self.app.add_middleware(ServerArrivalTimeMiddleware)
+            register_middlewares(self.app,
+                                 collect_perf_metrics=True,
+                                 expose_perf_metrics=self._expose_perf_metrics,
+                                 perf_metrics_writer=self._perf_metrics_writer)
+        else:
+            register_middlewares(self.app, collect_perf_metrics=False)
 
         self._val_err_n = 0
         self.app.add_exception_handler(RequestValidationError,

@@ -8,24 +8,6 @@ run, based on what the PR changed. New rules are added in Python only.
 
 ---
 
-## Groovy CPS regression test
-
-Run the stage-sharding regression from the repository root with Java and a
-test-only classpath containing `groovy-all:2.4.21`, `groovy-cps:1.31`, and
-`guava:11.0.1` (Maven groups `org.codehaus.groovy`, `com.cloudbees`, and
-`com.google.guava`, respectively):
-
-```bash
-java -cp '/path/to/test-jars/*' groovy.ui.GroovyMain \
-    jenkins/scripts/cbts/tests/test_stage_sharding.groovy
-```
-
-The test extracts the production CBTS stage functions and runs them through
-`CpsTransformer` and `Continuable`, including numeric shard ordering, split
-resizing, scope preservation, explicit selectors, and fallback. Ordinary Groovy
-execution does not reproduce CPS closure/sort failures. Pass an optional path to
-an older `L0_Test.groovy` to verify that the same test fails before the fix.
-
 ## Selection tiers
 
 | Tier | Where | Basis |
@@ -65,7 +47,7 @@ Nine rules, registered in `cbts/command/main.py::RULE_CLASSES`:
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
-| `VisualGenRule` | `visualgenonly` | VG source and the exact VG serve schema; public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
+| `VisualGenRule` | `visualgenonly` | VG source, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
 | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (excl. docs; other suffixes incl. images kept as potential test fixtures) |
 | `ModelingV2Rule` | `modelingv2only` | `tensorrt_llm/_torch/modeling_v2/**`, `cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake` (excl. docs); per target or family for changes under `models/` and `catalog/<category>/`, from paths and imports |
 | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) |
@@ -82,7 +64,7 @@ See `cbts/rules/README.md` for per-rule logic.
 | `waiveonly` | `WaivesRule` fired solo: PR only edits `waives.txt`. |
 | `testdefonly` | `TestsDefRule` fired solo: PR only edits files under `tests/**/*`. |
 | `testlistonly` | `TestListRule` fired solo: PR only adds entries under `tests/integration/test_lists/test-db/*.yml`. |
-| `visualgenonly` | `VisualGenRule` fired solo. Internal VG changes select VG test entries; schema changes also retain schema validation. Public VG/media changes additionally retain the complete CPU suite, shared serving integration tests, package sanity, and performance sanity. Missing required validation forces `null` fallback. |
+| `visualgenonly` | `VisualGenRule` fired solo. Migrated VisualGen target changes select the mirrored target suite. Family and catalog changes include importing target suites, including VisualGen consumers of the LLM catalog and OpWrapper. Other internal VG changes select VG test entries; schema changes also retain schema validation. Public VG/media changes additionally retain the complete CPU suite, shared serving integration tests, package sanity, and performance sanity. Missing required validation forces `null` fallback. |
 | `specdeconly` | `SpecDecRule` fired solo: PR only touches speculative-decoding source paths (`tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py`; excl. docs). Narrows to blocks containing spec-dec test entries (eagle / medusa / redrafter / ngram / draft-target-model / MTP). |
 | `modelingv2only` | `ModelingV2Rule` fired solo: PR only touches modeling_v2 code -- the subtree (`tensorrt_llm/_torch/modeling_v2/**`, each family's native code in its `csrc/` included: one torch-op library per model family) or what the family libraries share (`cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake`); excl. docs, which are a fifth of the Python subtree — every catalog entry carries a contract document. A file in a target (`models/<family>/<target>/`, a directory the family's `routing.py` returns a target class from) selects that target's unit and accuracy tests; if `routing.py` cannot be read, the whole family counts as family code. Other Python code under `models/<family>/` or `catalog/<category>/` selects its own unit tests plus the tests of every target and every unit test file under `unittest/_torch/modeling_v2/` that imports it, read from the PR head (a deleted or moved module still counts through its importers); family code no target imports selects the whole family in place of its own unit tests, and family native or data files select the whole family. Explicit M3 family-source associations also retain named communication/MoE target tests across component directories, even when a mirror unit directory exists. Whole-tree checks and the shared FP4 test-helper CPU guard always run; shared code selects every modeling_v2 entry. No outward-facing fallback is needed: nothing beyond the resolver module is imported, and no family library is loaded, unless `LLM(modeling_v2=...)` is on; the CPU checks that keep this true run in every scope. The callers outside the subtree (`_torch/pyexecutor/model_loader.py`, `_torch/models/modeling_auto.py`) are left unclaimed, so touching them falls back to baseline. |
 | `agentflowonly` | `AgentFlowRule` fired solo: PR only touches `agent-flow/**` source or test files (excl. docs). Runs `CPU-AgentFlow-UnitTest`. |
@@ -166,31 +148,16 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 
 ## Lookup algorithms
 
-`YAMLIndex.find_match_for_waive` (waive ids): walks the pytest tree from
-the waive id toward the root; the first level whose YAML has a matching
-entry becomes the filter prefix for that block. Prefixes remember their
-originating waive id(s) so `write_filtered_test_db` can apply the `-k`
-keyword guard.
+`YAMLIndex.find_matches_for_waive` walks the pytest tree from the test ID
+through its parents. For a waiver change, the first matching level in each
+test-db context becomes the filter prefix for that context's matching blocks.
+Test-list additions use the first matching level across the entire index.
+An ID is recorded as a miss when no level matches.
 
-```
-waive id (raw)
-   ↓ normalize     strip SKIP/TIMEOUT/full:gpu/comments
-   ↓ strip [params] if present
-target_lookup     (function/class/file/dir level)
-   ↓ try YAML at this level
-       hit  → filter prefix = level (with originating waive ids)
-       miss → strip one level up and retry
-   ↓ all levels miss → recorded as miss; rule decides noop or partial-narrow
-```
-
-An entry matches a level when its canonical target (with `SKIP`/`TIMEOUT`/
-`full:gpu`/`-k`/`-m`/`[params]` stripped) equals the level AND any `-k`
-keyword filter on the entry contains an identifier from the waive id. `-m`
-markers always pass (unverifiable from string).
-
-The `-k` keyword guard runs twice: once at lookup, once when writing
-`cbts_test_db/` (drops sibling entries whose `-k` doesn't match the waived
-test).
+The lookup strips annotations, pytest options, and parameter suffixes to
+compare targets. The original test IDs are retained so the lookup and
+`write_filtered_test_db` can apply the `--ignore` path and `-k` keyword
+checks. `-m` markers depend on runtime metadata.
 
 `YAMLIndex.find_match_for_path` (testdef anchors): bidirectional pytest-
 tree lineage. For an anchor `path::Class::method`, matches YAML entries

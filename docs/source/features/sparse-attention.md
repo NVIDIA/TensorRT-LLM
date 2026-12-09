@@ -282,11 +282,10 @@ Vanilla implementation requires a BF16 KT cache.
 
 RocketKV follows `kv_cache_config.use_kv_cache_manager_v2`. With the V2 KV
 cache manager (the default), each KV cache block also stores the KT rows of its
-request, so the KV cache memory budget covers the KT cache. The V2 manager has
-these additional restrictions:
+request, so the KV cache memory budget covers the KT cache. Setting
+`sleep_config` does not switch RocketKV to V1. The [V2 sleep/wake restrictions](sleep-wakeup.md)
+apply. RocketKV also has these restrictions with V2:
 
-- Sleep mode (`sleep_config`) is not supported; it requires the V1 manager
-  (`kv_cache_config.use_kv_cache_manager_v2: false`).
 - `kv_cache_config.enable_swa_scratch_reuse` must be disabled.
 - Every attention layer must have the same number of KV heads and the same head
   size on each rank, and all layers must share one attention window.
@@ -415,6 +414,36 @@ fresh prompts, reused prefixes, chunk boundaries and speculative verification;
 component tests of cache bytes and graph replay do not establish whole-model
 accuracy or end-to-end disaggregated-serving support.
 
+##### ModelingV2 targets on GB300
+
+On SM103 (GB300), DeepSeek-V4.1-Flash-NVFP4 checkpoints (NVFP4 routed experts,
+FP8 or MXFP4 Engram tables) are served by default by the ModelingV2 targets of
+`tensorrt_llm/_torch/modeling_v2/models/deepseek_v41` instead of the built-in
+model, at three parallel layouts:
+
+| Target | Layout |
+|---|---|
+| `flash_nvfp4__sm_103__dep2` | 2 ranks, attention DP, MoE EP2 (the context role; no speculative decoding) |
+| `flash_nvfp4__sm_103__dep` | 8 or 32 ranks, attention DP, MoE EP over every rank; DSpark or no speculation |
+| `flash_nvfp4__sm_103__tep8_moe_tp4_ep2` | 8 ranks, tensor-parallel attention, MoE TP4 x EP2; DSpark or no speculation |
+
+They need an FP8 KV cache (`kv_cache_config.dtype: fp8`) with 128-token blocks,
+and a checkpoint with a vision tower only with `disable_mm_encoder: true`
+(image requests are then refused). A deployment with a setting a target does
+not implement runs the built-in model instead, with a log line naming the
+setting: other MoE backends (each target runs AUTO and the backend it
+implements: CUTEDSL for `dep2`, TRTLLM or MEGAMOE_CUTEDSL for `dep`, TRTLLM
+for `tep8_moe_tp4_ep2`), expert load balancers other than MegaMoE's static and
+warmup placement, low-precision MoE combine where a target combines in bf16,
+the CSA2 options `use_fp8_staging: false`, `use_cute_dsl_paged_mqa_logits`,
+`use_gvr_emission` and the temporal-hint GVR engine, `FORCE_DETERMINISTIC`,
+LoRA, `torch_compile_config`, piecewise prefill CUDA graphs, dummy weights, the
+Ray orchestrator, `bounded_replay_on_generation`, and more than 13 DSpark
+drafts per step. The full list is `limits.py` of that family.
+
+Set `modeling_v2: off` to serve these layouts with the built-in model, or
+`modeling_v2: require` to fail instead of falling back.
+
 #### MiniMax-M3 Block-Sparse GQA
 
 MiniMax-M3 uses model-native block-sparse GQA in its sparse layers. An index
@@ -459,11 +488,69 @@ scales. Dense target layers and the shared Eagle3 draft layer keep FP8 caches.
 Prefill uses MSA kernels; decode uses TensorRT LLM's Triton sparse kernels
 within the MSA backend. This does not select `implementation: triton`.
 The optional `fuse_qkv_index_projection: true` supports FP8 and NVFP4 main
-caches with an FP8 indexer. The MiniMax-M3.1-Flash targets of the Modeling V2
-`minimax_m3` family also accept a standalone DSpark drafter; see the
-deployment guide.
+caches with an FP8 indexer, with or without `enable_kv_cache_offload: true`.
+The MiniMax-M3.1-Flash targets of the Modeling V2 `minimax_m3`
+family also accept a standalone DSpark drafter; see the deployment guide.
 
-The sparse path has no dense fallback and does not support KV-cache reuse.
+On a disaggregated generation worker, `enable_kv_cache_offload: true` keeps
+sparse main K/V history and its NVFP4 block scales in host memory. Decode
+fetches the union of the blocks selected by the local KV heads into a bounded
+GPU cache; each head still attends to its original selection. Dense attention
+layers and index keys remain resident. The growing 128-token block is restored
+before appending a token and written back after the step, including when a
+transferred prompt ends inside a block.
+
+```yaml
+# Generation worker of a disaggregated deployment.
+cache_transceiver_config:
+  backend: NIXL
+kv_cache_config:
+  dtype: nvfp4  # fp8 is also supported
+  tokens_per_block: 128
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true  # text-only deployments; see below
+sparse_attention_config:
+  algorithm: minimax_m3
+  implementation: msa
+  indexer_kv_dtype: fp8
+  enable_kv_cache_offload: true
+  kv_cache_offload_config:
+    gpu_cache_factor: 6.0
+```
+
+Enable offload only on the generation worker and use matching KV precision
+on the context worker. An offloading worker serves only generation requests, so
+it requires a `cache_transceiver_config`. Offload requires single-token,
+single-beam generation, pipeline parallel size 1, and no speculative decoding.
+`gpu_cache_factor` multiplies the maximum union size (`sparse_topk_blocks`, which
+MSA fixes at 16, times local KV heads), with one additional block reserved for
+writing. A larger factor
+holds more of each request's recently selected blocks on the GPU, so fewer
+decode steps wait for host fetches, at the cost of GPU memory per request. In a
+32K-input decode benchmark on two GB300 GPUs, a factor of 6 reached a 95.5%
+sparse cache hit rate and decoded faster than the default 2.0, which reached
+86.4%. `host_history_size` optionally bounds the host history budget in bytes;
+when unset, sizing follows the shared sparse offload memory planner. CUDA graphs
+reuse the same arena and page-table allocations across batch changes.
+
+KV cache manager V2 supports reuse of received prompt blocks on MSA generation
+workers, including with offload enabled, for text-only deployments. The
+`trtllm-serve` handoff from the context worker to the generation worker does not
+carry the hashes of image and video inputs, so a generation worker cannot
+distinguish prompts whose token IDs match but whose images or videos differ.
+When the deployment serves image or video inputs, keep `enable_block_reuse: false`
+on the generation worker. Repeated prompts reuse sparse K/V and
+NVFP4 scales from host pages together with the resident dense K/V and index
+keys. The KV transfer skips reused full blocks and transfers the remaining
+suffix, including any partial block. Offloaded generation history is not
+published to the reuse tree. A resident generation worker publishes its
+generated blocks too unless `block_reuse_config.policy` is `per_request`, which
+gives it the same limit, for example to compare the two modes. The validated
+configuration keeps `enable_block_reuse: false` on the context worker.
+`FORCE_DETERMINISTIC=1` disables block reuse; leave it unset or set it to `0`
+when enabling reuse.
+
+The sparse path has no dense fallback.
 Eagle3 supports one shared draft layer and linear drafting; other MTP/tree
 configurations are unsupported. NVFP4 KV with piecewise CUDA graphs is not
 qualified by the existing FP8-KV PCG tests. See the

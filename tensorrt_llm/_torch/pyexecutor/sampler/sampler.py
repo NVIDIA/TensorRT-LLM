@@ -33,7 +33,7 @@ from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import add_new_tokens_to_requests
-from tensorrt_llm.executor.result import Logprob
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.logger import logger
 
 from ...utils import torch_multi_arange
@@ -572,9 +572,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             )
 
         # Per-request RNG state backing SamplingParams.seed. Kept per sequence
-        # slot so a seeded request's stream depends only on its own step count,
-        # not on batch composition. The global seed (for unseeded requests) is
-        # fixed for multi-GPU consistency.
+        # slot so a seeded request's stream depends only on its seed and the
+        # sequence positions it samples, not on batch composition. The global
+        # seed (for unseeded requests) is fixed for multi-GPU consistency.
         self._seed_manager = _SeedManager(
             max_num_sequences=self.max_num_sequences,
             global_seed=_GLOBAL_SEED,
@@ -953,7 +953,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         params.top_k[:num_rows].copy_(slot_params.top_k.index_select(0, param_slots_cuda))
 
         # Philox (seed, offset) per row, from the sampler's own seed manager so
-        # a request's stream stays tied to how far it has decoded.
+        # a request's stream stays tied to the sequence positions it samples.
         self._seed_manager.observe(requests)
         self._stage_fast_sampling_seeds(slots_per_row[:live_rows])
 

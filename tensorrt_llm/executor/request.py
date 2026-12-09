@@ -17,12 +17,13 @@ import os
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
 
 import numpy as np
 import torch
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.kv_hints.protocol import snapshot_kv_hints
 
@@ -31,7 +32,10 @@ from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.llm_utils import KvCacheRetentionConfig
 from ..sampling_params import SamplingParams
 from ..scheduling_params import SchedulingParams
-from .postproc_worker import PostprocParams
+
+if TYPE_CHECKING:
+    from ..llmapi.engine_client.result import GenerationResultBase
+    from ..tokenizer import TransformersTokenizer
 
 __all__ = [
     "DEFAULT_REQUEST_PRIORITY",
@@ -42,10 +46,42 @@ __all__ = [
     "CancellingRequest",
     "StartProfileRequest",
     "StopProfileRequest",
+    "PostprocArgs",
+    "PostprocParams",
 ]
 
 # Mirrors C++ executor.h Request::kDefaultPriority
 DEFAULT_REQUEST_PRIORITY: float = 0.5
+
+
+@dataclass(kw_only=True)
+class PostprocArgs:
+    first_iteration: bool = True
+    num_prompt_tokens: Optional[int] = None
+    # Subtracted from num_prompt_tokens when reporting usage. Lets servers
+    # exclude generation-prompt stub tokens the vendor accounting treats as
+    # pending output (e.g. Kimi K3's 3-token channel opener) without changing
+    # what the model sees. num_prompt_tokens itself is overwritten by the
+    # executor on the postproc-worker path, so the offset must be separate.
+    num_prompt_tokens_offset: int = 0
+    tokenizer: Optional["TransformersTokenizer"] = None
+    ctx_usage: Optional[Any] = None
+    # Per-request speculative-decoding acceptance stats. Set on the base so
+    # every endpoint's args subclass inherits one opt-in path. Mirrors the
+    # server's per_request_spec_decode_stats setting; there is no per-request
+    # opt-in, so clients need send nothing.
+    return_spec_decode_stats: bool = False
+    # Fixed per-step draft bound, or None when draft_len_schedule makes it vary
+    # by batch size. Sizes the emitted acceptance histogram so its length is a
+    # function of configuration rather than of what a request happened to hit.
+    spec_decode_num_spec_tokens: Optional[int] = None
+
+
+@dataclass(kw_only=True)
+class PostprocParams:
+    post_processor: Optional[Callable[["GenerationResultBase", PostprocArgs],
+                                      Any]] = None
+    postproc_args: Optional[PostprocArgs] = None
 
 
 @dataclass(slots=True)
@@ -130,6 +166,7 @@ class GenerationRequest:
                                                 list]] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
     ):
         if prompt_adapter_request is not None:
             warnings.warn(
@@ -175,6 +212,8 @@ class GenerationRequest:
         self.scheduling_params = scheduling_params
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
+        self.prompt_embeds = prompt_embeds
+        self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):
                 raise TypeError(
@@ -236,7 +275,7 @@ class GenerationRequest:
     # zero blast radius on any other attribute.
     _I32 = "\x00i32be"
 
-    # Prompt-tail transport (executor/prompt_tail.py): a frontend sets
+    # Prompt-tail transport (llmapi/engine_client/prompt_tail.py): a frontend sets
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
     # ships only that many trailing ids; the receiving side records the number
     # of ids left out in ``_prompt_trimmed_prefix``.
@@ -319,6 +358,8 @@ class GenerationRequest:
 
     def __setstate__(self, state):
         state.setdefault("kv_hints", None)
+        state.setdefault("prompt_embeds", None)
+        state.setdefault("_checkpoint_validation_token", None)
         buf = None
         pt = state.get("_prompt_token_ids")
         if type(pt) is tuple and len(

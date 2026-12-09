@@ -2321,7 +2321,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             "text_ids": (cond_ids, uncond_ids),
             "text_mask": (cond_mask, uncond_mask),
         }
-        self.transformer.reset_cache()
+        for _, model in self.transformer_quant_models("transformer"):
+            model.reset_cache()
 
         timer.mark_denoise_start()
         extra_streams = None
@@ -2710,26 +2711,30 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         """Run Cosmos3 transfer denoising with sequential control/text CFG branches."""
 
         branch_caches: dict[
-            str,
+            tuple[str, Cosmos3VFMTransformer, bool],
             tuple[Any, Any, torch.Tensor | None, list[int] | None, bool | None],
         ] = {}
 
         def run_branch(
-            cache_key: str,
+            branch: str,
             *,
             text_ids: torch.Tensor,
             text_mask: torch.Tensor,
             branch_control_latents: list[torch.Tensor] | None,
             timestep: torch.Tensor,
         ) -> torch.Tensor:
+            transformer = self.transformer
+            state = transformer.model_config.attention_metadata_state
+            attention_ignored = state is not None and state.get("attention_quant_ignored", False)
+            cache_key = (branch, transformer, attention_ignored)
             (
-                self.transformer.cached_kv,
-                self.transformer.cached_freqs_gen,
-                self.transformer.cached_real_text_lens,
-                self.transformer.cached_real_text_lens_host,
-                self.transformer.cached_text_lengths_uniform,
+                transformer.cached_kv,
+                transformer.cached_freqs_gen,
+                transformer.cached_real_text_lens,
+                transformer.cached_real_text_lens_host,
+                transformer.cached_text_lengths_uniform,
             ) = branch_caches.get(cache_key, (None, None, None, None, None))
-            result = self.transformer(
+            result = transformer(
                 hidden_states=latents,
                 timestep=timestep / self.scheduler.config.num_train_timesteps,
                 raw_timestep=timestep,
@@ -2740,17 +2745,18 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 **shared_kwargs,
             )
             branch_caches[cache_key] = (
-                self.transformer.cached_kv,
-                self.transformer.cached_freqs_gen,
-                self.transformer.cached_real_text_lens,
-                self.transformer.cached_real_text_lens_host,
-                self.transformer.cached_text_lengths_uniform,
+                transformer.cached_kv,
+                transformer.cached_freqs_gen,
+                transformer.cached_real_text_lens,
+                transformer.cached_real_text_lens_host,
+                transformer.cached_text_lengths_uniform,
             )
             if result.video is None:
                 raise ValueError("Cosmos3 transfer diffusion expects video predictions.")
             return result.video
 
-        self.transformer.reset_cache()
+        for _, model in self.transformer_quant_models("transformer"):
+            model.reset_cache()
         try:
             transfer_steps = tqdm(
                 timesteps,
@@ -2759,7 +2765,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 disable=self.rank != 0,
                 dynamic_ncols=True,
             )
-            for t in transfer_steps:
+            for _, t in self._profile_denoise_steps(transfer_steps):
                 timestep = t.expand(latents.shape[0])
                 step_guidance = (
                     float(guidance_scale) if self._transfer_active_at(t, guidance_interval) else 1.0
@@ -2814,7 +2820,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 )[0]
                 latents = velocity_mask * latents + (1.0 - velocity_mask) * condition_latents
         finally:
-            self.transformer.reset_cache()
+            for _, model in self.transformer_quant_models("transformer"):
+                model.reset_cache()
 
         return latents
 
