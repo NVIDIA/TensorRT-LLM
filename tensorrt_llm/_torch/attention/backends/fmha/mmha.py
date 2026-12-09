@@ -20,8 +20,10 @@ from tensorrt_llm.bindings.internal import thop
 
 from .native import NativeFmha
 from .phased import FmhaParams
+from .registry import fmha_lib
 
 
+@fmha_lib("mmha")
 class MmhaFmha(NativeFmha):
     """Masked multi-head attention: generation for what XQA and trtllm-gen decline."""
 

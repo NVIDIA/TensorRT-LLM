@@ -33,6 +33,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, R
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
 from .packed import pack
 from .transformer_flux3 import (
@@ -413,11 +414,11 @@ class Flux3Pipeline(BasePipeline):
                 "sparse_attention_config."
             )
         quant = config.attention.quant_attention_config
-        if seq_size > 1 and quant is not None and quant.vc_attention and not quant.vc_repair_budget:
+        if seq_size > 1 and isinstance(quant, VCQuantAttentionConfig) and not quant.repair_budget:
             raise ValueError(
                 "FLUX 3 VC-Attention tile means group the image tokens that lead each sample's "
                 "token order, which Ulysses changes; set parallel_config.ulysses_size to 1 or "
-                "quant_attention_config.vc_repair_budget above 0."
+                "quant_attention_config.repair_budget above 0."
             )
         num_heads = config.primary_pretrained_config.num_attention_heads
         # Ulysses splits attention heads, and every padded prompt window, across its ranks.

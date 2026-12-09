@@ -110,8 +110,8 @@ def getContainerURIs()
         "LLM_DOCKER_IMAGE",
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"
+        "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
+        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"
     ]
     for (key in keys) {
         uris[key] = tagProps[key]
@@ -128,6 +128,7 @@ RELEASE_CHECK_CHOICE = env.releaseCheckChoice ? env.releaseCheckChoice : STAGE_C
 BUILD_CHECK_CHOICE = env.buildCheckChoice ? env.buildCheckChoice : STAGE_CHOICE_NORMAL
 X86_TEST_CHOICE = env.x86TestChoice ? env.x86TestChoice : STAGE_CHOICE_NORMAL
 SBSA_TEST_CHOICE = env.SBSATestChoice ? env.SBSATestChoice : STAGE_CHOICE_NORMAL
+OSS_COMPLIANCE_CHECK_CHOICE = env.ossComplianceCheckChoice ? env.ossComplianceCheckChoice : STAGE_CHOICE_NORMAL
 
 // "Fail Fast" feature is enabled by default for the pre-merge pipeline.
 // "Fail Fast" feature is always disabled for the post-merge pipeline.
@@ -331,6 +332,8 @@ def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
 // once (see resolveBoltProfileRef) rather than each consumer reading the mutable
@@ -365,9 +368,9 @@ def BOLT_PRODUCER_TRIPLE = "aarch64-linux-gnu"
 // independent questions, and answering the second from the first made the
 // x86_64 path behave differently depending on whether the pin happened to
 // resolve -- an unresolvable pin is non-fatal by design, so x86_64 would then
-// go on to stage llvm-bolt and request a bundle that does not exist before
-// giving up. Both consumers are launched for both architectures off this one
-// map, so the scope has to travel with it.
+// go on to request a bundle that does not exist before giving up. Both
+// consumers are launched for both architectures off this one map, so the scope
+// has to travel with it.
 //
 // Adding a triple here also needs a per-triple pin: BOLT_PROFILE_REF names one
 // bundle under one promote directory, so a second architecture reading it would
@@ -425,6 +428,15 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
+// Builds for bot-triggered GitHub PR runs pack the wheel without compression. That
+// wheel reaches the test stages only inside the build tarball, which is compressed as
+// a whole, so deflating the wheel as well only slows the build. This is opt-in, so
+// every other run type -- post-merge, nightly release, image builds and any type added
+// later -- keeps the default for a wheel that may leave the pipeline. A PR run that
+// requests an image build keeps it too, because the image installs the wheel.
+globalVars[STORED_WHEEL_BUILD] = globalVars[GITHUB_PR_API_URL] ?
+    (!imageBuildRequested && !isBoltReleasePipeline() &&
+        !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/)) : false
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }
@@ -559,6 +571,19 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
 }
 
+// Checks LLM_REPO out into LLM_ROOT with LFS files left as pointers, for pods that
+// read only scripts, configs, test lists and Python sources. GitSCM runs git in the
+// jnlp container; these are the settings `git lfs install --skip-smudge` writes, so
+// an LFS filter installed in that image cannot download the objects during checkout.
+def checkoutSourceWithoutLfs(String ref)
+{
+    container("jnlp") {
+        sh "git config --global filter.lfs.smudge 'git-lfs smudge --skip -- %f'"
+        sh "git config --global filter.lfs.process 'git-lfs filter-process --skip'"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, ref, LLM_ROOT, true, false)
+}
+
 def setupPipelineEnvironment(pipeline, testFilter, globalVars)
 {
     sh "env | sort"
@@ -567,10 +592,10 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
     // NB: getContainerURIs reads files in ${LLM_ROOT}/jenkins/
     if (env.gitlabMergeRequestLastCommit) {
         env.gitlabCommit = env.gitlabMergeRequestLastCommit
-        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(env.gitlabCommit)
     } else {
         branch = env.gitlabBranch ? env.gitlabBranch : "main"
-        trtllm_utils.checkoutSource(LLM_REPO, branch, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(branch)
         checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
         env.gitlabCommit = checkoutCommit
     }
@@ -998,7 +1023,7 @@ def launchTestListCheck(pipeline, globalVars)
                 trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, false, true)
 
                 def llmPath = sh(script: "realpath ${LLM_ROOT}", returnStdout: true).trim()
-                sh "NVIDIA_TRITON_SERVER_VERSION=26.09 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
+                sh "NVIDIA_TRITON_SERVER_VERSION=26.11 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
                    "python3 -u ${llmPath}/scripts/check_test_list.py --l0 --qa --waive"
             }
         }
@@ -1889,6 +1914,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/gptKernels.cu",
         "cpp/tensorrt_llm/kernels/gptKernels.h",
         "cpp/tensorrt_llm/kernels/moe/communication/",
+        // MegaMoE CuTe DSL staging kernels and ops: the 4-GPU padding-row drop test (l0_dgx_b200).
+        "cpp/tensorrt_llm/kernels/moe/cuteDsl/",
         "cpp/tensorrt_llm/kernels/moe/loadBalance/",
         "cpp/tensorrt_llm/kernels/moe/utils/moeAlignKernels",
         "cpp/tensorrt_llm/kernels/moeCommKernelsCommon.h",
@@ -1906,6 +1933,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/runtime/worldConfig.cpp",
         "cpp/tensorrt_llm/thop/allgatherOp.cpp",
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
+        "cpp/tensorrt_llm/thop/moe/cuteDsl/",
         "cpp/tensorrt_llm/thop/moe/loadBalance/",
         "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
@@ -1932,6 +1960,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/_torch/moe/",
         "tensorrt_llm/_torch/pyexecutor/_util.py",
         "tensorrt_llm/_torch/pyexecutor/cuda_graph_runner.py",
+        // Writes the per-forward live-row word that MegaMoE's padding-row drop reads.
+        "tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py",
         // KVCM2 remote tier: its fabric-transport tests run only on GB300 (l0_gb300).
         "tensorrt_llm/_torch/pyexecutor/kv_cache/remote_donor.py",
         "tensorrt_llm/_torch/pyexecutor/model_engine.py",
@@ -2003,6 +2033,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/multi_gpu/",
         "tests/unittest/_torch/moe/halo_r_reference.py",
         "tests/unittest/_torch/moe/multi_gpu/",
+        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
+        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/multi_gpu/",
@@ -2197,7 +2229,7 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                         sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
                         def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
                         if (fileCount > 0) {
-                            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+                            checkoutSourceWithoutLfs(env.gitlabCommit)
                             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
                             sh """
@@ -2254,7 +2286,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             sh "ls -l | grep \"tar.gz\" || true"
 
             sh "find . -name results-\\*.tar.gz -type f -exec tar -zxvf {} \\; || true"
-            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            checkoutSourceWithoutLfs(env.gitlabCommit)
 
             junit(testResults: '**/results*.xml', allowEmptyResults : true)
 
@@ -2265,7 +2297,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
         } // Collect test result stage
 
-        // 2. Parallel: Rerun Report, Test Coverage, and AI Failure Analysis
+        // Process reports and run agent-side failure analysis concurrently.
         def parallelTasks = [:]
         parallelTasks["Rerun Report"] = {
             try {
@@ -2325,7 +2357,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                         echo "CBTS coverage skipped: no PY_START data files."
                         return
                     }
-                    // Merge into the indexed touch DB, a per-file HTML report, and the coverage rate.
+                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
                     sh """
                         PYTHONPATH=llm/jenkins/scripts/cbts \
                         python3 -m cbts.command coverage collection pystart-report \
@@ -2367,8 +2399,26 @@ def collectTestResults(pipeline, testFilter, globalVars)
                                 prNumber = prMatch[0][1]
                             }
                         }
-                        def analysis = trtllm_utils.analyzePipelineFailureWithAgent(
-                            pipeline, env.JOB_NAME, env.BUILD_NUMBER, prNumber)
+                        def message = "Analyze the build failure in \"${env.JOB_NAME}\" run #${env.BUILD_NUMBER}."
+                        if (prNumber) {
+                            message += " This build was triggered by GitHub PR #${prNumber} in the NVIDIA/TensorRT-LLM repository."
+                        }
+                        writeFile file: 'ai_failure_analysis_request.json',
+                            text: groovy.json.JsonOutput.toJson([input_message: message])
+                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: '''
+                            exec curl --silent --show-error --fail --location \\
+                                --connect-timeout 15 --max-time 540 \\
+                                --header 'Content-Type: application/json' \\
+                                --data-binary @ai_failure_analysis_request.json \\
+                                --output ai_failure_analysis_response.json \\
+                                --write-out 'Agent response code: %{http_code}\\n' \\
+                                https://traci-deploy-backend.prd.astra.nvidia.com/generate
+                        ''')
+                        def analysis = requestStatus == 0 ?
+                            readJSON(file: 'ai_failure_analysis_response.json', returnPojo: true).value : null
+                        if (requestStatus != 0) {
+                            echo "AI failure analysis request failed (curl exit ${requestStatus})."
+                        }
                         if (analysis) {
                             def bucket = 'sw-tensorrt-ci-analysis'
                             def key = "${env.JOB_NAME}/${env.BUILD_NUMBER}/failure_analysis.html"
@@ -2745,6 +2795,11 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
         "OSS-Compliance-Check": {
             script {
                 stage("[OSS-Compliance-Check] Run") {
+                    if (OSS_COMPLIANCE_CHECK_CHOICE == STAGE_CHOICE_SKIP) {
+                        echo "OSS Compliance Check is skipped due to Jenkins configuration"
+                        jUtils.markStageSkippedForConditional(STAGE_NAME)
+                        return
+                    }
                     // Nightly releases always scan; merge requests scan only when compliance files change.
                     def isNightlyRelease = runMode == "nightly_release"
                     if (!isNightlyRelease && !testFilter[(OSS_COMPLIANCE_FILE_CHANGED)]) {
@@ -2829,7 +2884,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 stage(testStageName) {
                     def additionalParameters = [
                         'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                         'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         // Re-BOLT the packed tarball with the target branch's promoted
                         // profile bundle so the tests below exercise bolted binaries.
@@ -2858,7 +2912,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 if (testFilter[INFRA_DRY_RUN]) {
                     def imageParameters = [
                         'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                         'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                     ]
                     launchInfraDryRunTestJob(pipeline, "x86_64", testFilter, globalVars, imageParameters)
@@ -2893,7 +2946,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         def additionalParameters = [
                             'testFilter': testFilterJson,
                             'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                            'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                             'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         ]
 
@@ -2984,7 +3036,6 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         def additionalParameters = [
                             'testFilter': testFilterJson,
                             'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                            'wheelDockerImagePy310': globalVars["LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE"],
                             'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         ]
 

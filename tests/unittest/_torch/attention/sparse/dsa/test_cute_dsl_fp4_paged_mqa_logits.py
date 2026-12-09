@@ -1059,6 +1059,110 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand(
             assert void == 1, f"void not set on overflow: {tag}"
 
 
+@skip_not_sm100
+@pytest.mark.parametrize("phys_block_kv", [64, 128])
+def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv):
+    """Verify FP4MQALogitsKernel emits griddepcontrol.launch_dependents only when use_pdl=True
+    and emits L2::evict_first (0x12F0000000000000) on every KV TMA load in both TMA warps."""
+    import re
+
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        FP4MQALogitsKernel,
+    )
+
+    block_kv, next_n, num_heads, head_dim = 128, 2, 64, 128
+    n_tile = next_n * num_heads
+    half_d = head_dim // 2
+    num_sms = deep_gemm.get_num_sms()
+    remove_online_sf_transpose = phys_block_kv == 128
+    kv_row_bytes = phys_block_kv * (half_d + 4)
+
+    def _compile_and_read_ptx(use_pdl: bool, subdir: str) -> str:
+        dump_dir = tmp_path / subdir
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        kernel = FP4MQALogitsKernel(
+            block_kv=block_kv,
+            phys_block_kv=phys_block_kv,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            next_n=next_n,
+            num_sms=num_sms,
+            num_epi_subtiles=1,
+            epi_dtype=cutlass.Float32,
+            output_dtype=cutlass.BFloat16,
+            remove_online_sf_transpose=remove_online_sf_transpose,
+            use_pdl=use_pdl,
+        )
+        kv_fake = cute.runtime.make_fake_tensor(
+            cutlass.Uint8,
+            (cute.sym_int(), kv_row_bytes),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Uint8,
+            (n_tile, half_d, cute.sym_int()),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        sf_q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        w_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        logits_fake = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16,
+            (cute.sym_int(), cute.sym_int()),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        bt_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4
+        )
+        cl_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(),), stride_order=(0,), assumed_align=4
+        )
+        sm_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (num_sms + 1, 2), stride_order=(1, 0), assumed_align=4
+        )
+        fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        cute.compile(
+            kernel,
+            kv_fake,
+            q_fake,
+            sf_q_fake,
+            w_fake,
+            logits_fake,
+            bt_fake,
+            cl_fake,
+            sm_fake,
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            fake_stream,
+            options=f"--enable-tvm-ffi --keep-ptx --dump-dir {dump_dir}",
+        )
+        ptx_files = sorted(dump_dir.glob("*.ptx"))
+        assert len(ptx_files) == 1, f"expected 1 PTX file in {dump_dir}, got {ptx_files}"
+        ptx = ptx_files[0].read_text()
+        assert len(ptx) > 0
+        return ptx
+
+    ptx_pdl = _compile_and_read_ptx(use_pdl=True, subdir="pdl")
+    ptx_no_pdl = _compile_and_read_ptx(use_pdl=False, subdir="no_pdl")
+
+    assert "griddepcontrol.launch_dependents" in ptx_pdl
+    assert "griddepcontrol.launch_dependents" not in ptx_no_pdl
+
+    expected_evict_hints = 2 * (block_kv // phys_block_kv)
+    evict_pat = r"mov\.b64\s+%rd\d+,\s*1364590687093260288;"
+    assert len(re.findall(evict_pat, ptx_pdl)) == expected_evict_hints
+    assert len(re.findall(evict_pat, ptx_no_pdl)) == expected_evict_hints
+
+
 # ---------------------------------------------------------------------------
 # Benchmarking entry point (run module directly).
 # ---------------------------------------------------------------------------
