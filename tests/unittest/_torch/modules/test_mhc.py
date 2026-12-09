@@ -1782,7 +1782,7 @@ def test_mhc_pre_mapping_force_deterministic_dispatch(
         seen.append(tactic)
         return ("ok",)
 
-    monkeypatch.setattr(mhc_cuda.AutoTuner.get(), "choose_one", unexpected_choose_one)
+    monkeypatch.setattr(mhc_cuda.AutoTuner, "get", unexpected_choose_one)
     monkeypatch.setattr(mhc_cuda, "_get_pre_mapping_runner", lambda **kwargs: fake_runner)
 
     x = torch.zeros(4, 16, dtype=torch.bfloat16)
