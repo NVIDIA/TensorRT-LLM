@@ -13,6 +13,7 @@ into rounds, where every rank's bytes land, what each rank reads back, the self-
 collectives built on top.
 """
 
+import asyncio
 import contextlib
 import ctypes
 import queue
@@ -20,6 +21,7 @@ import random
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import torch
@@ -384,6 +386,7 @@ def test_the_header_uses_extra_rounds_only_when_needed(multicast):
     header = [7, -1]
     exact = [1, -2, 3, -4, 2**40]  # five words plus the size word fill one round
     overflow = [*exact, -(2**40)]
+    root_returned = threading.Event()
     wide = list(range(50))  # nine header rounds, more than the initial sequence slots
     data = bytes(range(100))  # rounds of 48 bytes: 3 payload rounds
     cases = [(b"", header), (b"", []), (data, header), (b"", exact), (b"", overflow), (data, wide)]
@@ -392,10 +395,16 @@ def test_the_header_uses_extra_rounds_only_when_needed(multicast):
         mine = rank == root
         got = []
         for payload, words in cases:
+            if words is wide and not mine:
+                assert root_returned.wait(timeout=15), (
+                    "root blocked while receivers were outside the call"
+                )
             before = len(_waits(st._fabric.shared.log, rank))
             out = st.broadcast_bytes(
                 payload if mine else None, root, words if mine else [0] * len(words)
             )
+            if words is wide and mine:
+                root_returned.set()
             got.append((out, len(_waits(st._fabric.shared.log, rank)) - before))
         return got
 
@@ -606,6 +615,120 @@ def test_activation_stops_every_rank_before_the_next_rendezvous(monkeypatch, fai
     assert "another rank" in reasons[0]
     assert f"injected {failure} failure" in reasons[1]
     assert attempts == ([[], []] if failure == "stream" else [["world"], ["world"]])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_native_rendezvous_failure_stops_all_ray_workers(monkeypatch, asynchronous):
+    ray = pytest.importorskip("ray")
+
+    from tensorrt_llm.executor.ray.executor import RayExecutor
+
+    fabric = sfv._CudaFabric.__new__(sfv._CudaFabric)
+    fabric._symm_mem = Mock()
+    fabric._symm_mem.rendezvous.side_effect = RuntimeError("injected import failure")
+    fabric._buf, fabric._group_name, fabric.rank = object(), "tp", 1
+    td = object.__new__(comm.TorchDist)
+    td._cuda_obj_pgs, td._cuda_obj_sm_free = {"world": "world"}, {}
+    td._cuda_obj_stream = SimpleNamespace(cuda_stream=2)
+    td._world_agrees = Mock(return_value=True)
+    staging = Mock()
+    staging.local_problem.return_value = None
+    staging.return_value.connect = fabric.connect
+    monkeypatch.setattr(comm, "SmFreeVoteStaging", staging)
+    monkeypatch.setattr(
+        comm,
+        "SmSaturator",
+        lambda device: SimpleNamespace(spin_stream=SimpleNamespace(cuda_stream=1)),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with pytest.raises(sfv.SymmetricMemoryRendezvousError) as failure:
+        td.use_sm_free_object_collectives()
+    td._world_agrees.assert_called_once_with(True)  # no consensus inside failed rendezvous
+
+    error = ray.exceptions.RayTaskError("setup_engine", str(failure.value), failure.value)
+    driver = object.__new__(RayExecutor)
+    driver.workers = [Mock(), Mock()]
+    driver._memory_control_lock = threading.Lock()
+    driver._memory_control_failed = False
+    driver._fatal_error = None
+    driver._results = {}
+    driver.collective_rpc = Mock(side_effect=error)
+    driver.collective_rpc_async = AsyncMock(side_effect=error)
+    kill = Mock()
+    monkeypatch.setattr(ray, "kill", kill)
+    with pytest.raises(sfv.SymmetricMemoryRendezvousError, match="injected import failure"):
+        if asynchronous:
+            asyncio.run(RayExecutor.setup_engine_remote_async(driver))
+        else:
+            RayExecutor.setup_engine_remote(driver)
+    assert kill.call_args_list == [call(worker, no_restart=True) for worker in driver.workers]
+
+
+@pytest.mark.parametrize("fault", ["missing_peer", "put_error", "success"])
+def test_live_vote_progress_is_visible_without_taking_the_collective_lock(fault):
+    root_returned = threading.Event()
+    release_receiver = threading.Event()
+
+    def broadcast(rank, staging):
+        if rank == 0:
+            staging.broadcast_bytes(b"vote", 0)
+            root_returned.set()
+            assert staging.live_failure(300) is None
+            if fault == "missing_peer":
+                assert "stalled" in staging.live_failure(0)
+            release_receiver.set()
+            return
+        assert root_returned.wait(5)
+        assert release_receiver.wait(5)
+        if fault == "put_error":
+            staging._fabric.fail_put_words = 1
+            with pytest.raises(RuntimeError):
+                staging.broadcast_bytes(None, 0)
+            assert "broadcast_bytes failed" in staging.live_failure(300)
+        else:
+            assert staging.broadcast_bytes(None, 0) == ([], b"vote")
+            assert staging.live_failure(0) is None
+
+    _run(
+        2,
+        16,
+        broadcast,
+        async_ops=True,
+        final_sync=fault != "put_error",
+        fabric_errors_ok=fault == "put_error",
+        deadline_s=10,
+    )
+
+
+def test_live_vote_watchdog_ignores_a_fence_that_completed_during_observation():
+    staging = sfv.SmFreeVoteStaging.__new__(sfv.SmFreeVoteStaging)
+    staging._live_error = None
+    event = Mock()
+    staging._live_call = (0, event)
+    event.query.return_value = True
+    assert staging.live_failure(0) is None
+
+    def finish():
+        staging._live_call = None
+        return False
+
+    event.query.side_effect = finish
+    assert staging.live_failure(0) is None
+
+
+@pytest.mark.parametrize("stuck_stream", ["copy_stream", "spin_stream"])
+def test_saturator_release_requires_both_streams_to_finish(monkeypatch, stuck_stream):
+    saturator = sfv.SmSaturator.__new__(sfv.SmSaturator)
+    saturator.flag, saturator.one_host, saturator.resident = Mock(), Mock(), Mock()
+    saturator.spin_stream, saturator.copy_stream = Mock(), Mock()
+    for stream in (saturator.spin_stream, saturator.copy_stream):
+        stream.record_event.return_value.query.return_value = True
+    getattr(saturator, stuck_stream).record_event.return_value.query.return_value = False
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(sfv, "SELF_TEST_DRAIN_TIMEOUT_S", 0)
+    with pytest.raises(RuntimeError, match="did not drain"):
+        saturator.release()
+    saturator.flag.copy_.assert_called_once_with(saturator.one_host, non_blocking=True)
 
 
 def _self_test(

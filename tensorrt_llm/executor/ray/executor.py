@@ -35,8 +35,10 @@ except ImportError:
     # Older Ray re-exported it from ray.util.placement_group
     from ray.util.placement_group import PlacementGroupSchedulingStrategy
 
+from tensorrt_llm._errors import SymmetricMemoryRendezvousError
 from tensorrt_llm._utils import nvtx_range_debug
-from tensorrt_llm.executor.ray.utils import unwrap_ray_errors
+from tensorrt_llm.executor.ray.utils import (SM_FREE_VOTE_FAILURE_KEY,
+                                             unwrap_ray_errors)
 from tensorrt_llm.logger import logger
 
 from ...llmapi._load_balance_env import uses_collective_shutdown
@@ -56,6 +58,8 @@ _MEMORY_OPERATION_TIMEOUT_S = 300.0
 
 
 class RayExecutor(RpcExecutorMixin, GenerationExecutor):
+
+    _vote_monitor_stop: Optional[threading.Event] = None
 
     def __init__(self,
                  worker_kwargs: Dict,
@@ -202,10 +206,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         port = self.call_all_ray_workers("setup_tcp_store",
                                          leader_only=True,
                                          async_call=False)[0]
-        self.call_all_ray_workers("setup_distributed_env_and_worker",
-                                  leader_only=False,
-                                  async_call=False,
-                                  port=port)
+        watch = self.call_all_ray_workers("setup_distributed_env_and_worker",
+                                          leader_only=False,
+                                          async_call=False,
+                                          port=port)
+
+        if any(watch):
+            self._start_vote_failure_monitor(port)
 
     async def init_workers_async(self):
         self.create_workers(RayGPUWorker, self.worker_kwargs)
@@ -215,11 +222,44 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             raise RuntimeError("RayGPUWorker died during initialization") from e
         port = (await asyncio.gather(*self.call_all_ray_workers(
             "setup_tcp_store", leader_only=True, async_call=True)))[0]
-        await asyncio.gather(
+        watch = await asyncio.gather(
             *self.call_all_ray_workers("setup_distributed_env_and_worker",
                                        leader_only=False,
                                        async_call=True,
                                        port=port))
+
+        if any(watch):
+            await asyncio.to_thread(self._start_vote_failure_monitor, port)
+
+    def _start_vote_failure_monitor(self, port: int) -> None:
+        from datetime import timedelta
+
+        from torch.distributed import TCPStore
+
+        store = TCPStore(self.master_address,
+                         port,
+                         None,
+                         False,
+                         timeout=timedelta(seconds=10))
+
+        stop = self._vote_monitor_stop = threading.Event()
+
+        def monitor():
+            while not stop.wait(1):
+                try:
+                    if not store.check([SM_FREE_VOTE_FAILURE_KEY]):
+                        continue
+                    reason = store.get(SM_FREE_VOTE_FAILURE_KEY).decode()
+                except RuntimeError as error:
+                    reason = f"lost the vote control store: {error}"
+                if not stop.is_set():
+                    self._fail_worker_group(
+                        RuntimeError(f"SM-free vote failure: {reason}"))
+                return
+
+        threading.Thread(target=monitor,
+                         name="ray_sm_free_vote_monitor",
+                         daemon=True).start()
 
     @unwrap_ray_errors()
     def call_all_ray_workers(self, func: str, leader_only: bool,
@@ -332,6 +372,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if self._memory_control_failed:
                 raise RuntimeError(
                     "Ray sleep/wakeup failed; restart the entire worker group.")
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
             if require_running and self._memory_parked_tags:
                 raise RuntimeError(
                     "Cannot enqueue requests while runtime memory is parked.")
@@ -369,12 +411,23 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         Actor termination is asynchronous. Keep the latch set even when a kill
         request fails; only a new executor can admit requests again.
         """
+        self._fail_worker_group(RuntimeError(
+            "Ray sleep/wakeup failed; restart the entire worker group."),
+                                memory_failure=True)
+
+    def _fail_worker_group(self,
+                           error: BaseException,
+                           *,
+                           memory_failure: bool = False) -> None:
         with self._memory_control_lock:
-            if self._memory_control_failed:
+            stop = self._vote_monitor_stop
+            if self._memory_control_failed or (stop is not None
+                                               and stop.is_set()):
                 return
-            self._memory_control_failed = True
-            error = RuntimeError(
-                "Ray sleep/wakeup failed; restart the entire worker group.")
+            if stop is not None:
+                stop.set()
+            if memory_failure:
+                self._memory_control_failed = True
             self._set_fatal_error(error)
             pending = list(self._results.values())
             workers = list(self.workers or [])
@@ -394,8 +447,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                     ray.kill(worker, no_restart=True)
                 except (ray.exceptions.RayError, RuntimeError) as kill_error:
                     logger.error(
-                        f"Could not stop a failed sleep/wakeup worker: {kill_error}"
-                    )
+                        f"Could not stop a failed worker: {kill_error}")
 
     def _wait_for_pending_calls(self) -> None:
         """Wait for earlier actor calls without charging the validation deadline."""
@@ -699,8 +751,23 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
     def start(self):
         pass
 
+    @contextmanager
+    def _guard_engine_rendezvous(self) -> Iterator[None]:
+        try:
+            with unwrap_ray_errors():
+                yield
+        except SymmetricMemoryRendezvousError as error:
+            # A peer may be stuck in native code and cannot service a shutdown RPC.
+            self._fail_worker_group(error)
+            raise
+        except ray.exceptions.RayActorError as error:
+            if self._vote_monitor_stop is not None:
+                self._fail_worker_group(error)
+            raise
+
     def setup_engine_remote(self):
-        return self.collective_rpc("setup_engine", non_block=False)
+        with self._guard_engine_rendezvous():
+            return self.collective_rpc("setup_engine", non_block=False)
 
     async def setup_engine_remote_async(self):
         """Async version of setup_engine_remote for use after async worker initialization."""
@@ -710,7 +777,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             )
 
         # Setup engine on all workers
-        result = await self.collective_rpc_async("setup_engine")
+        with self._guard_engine_rendezvous():
+            result = await self.collective_rpc_async("setup_engine")
         logger.info("setup_engine_remote_async finished")
 
         # Now that engine is set up, start the mainloop for fetching responses
@@ -779,6 +847,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 except Exception as e:
                     logger.warning(f"Error shutting down: {e}")
 
+            stop = self._vote_monitor_stop
+            if stop is not None:
+                stop.set()
             # The engines are already stopped by the shutdown RPC above, so
             # kill the actor processes explicitly instead of relying on
             # handle garbage collection. ray.kill() only *initiates* an

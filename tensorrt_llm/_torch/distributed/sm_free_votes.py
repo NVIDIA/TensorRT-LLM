@@ -62,14 +62,17 @@ any peer.
 
 After activation, a CUDA failure partway through a round can leave peers
 waiting for an unpublished sequence word. The group must be torn down before
-retrying. The self-test deadlines cover activation only.
+retrying. Ray monitors active calls and outstanding asynchronous fences on a
+separate host thread and terminates the workers if progress stops.
 """
 
 import time
+from functools import wraps
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
+from tensorrt_llm._errors import SymmetricMemoryRendezvousError
 from tensorrt_llm._utils import prefer_pinned
 
 # Per-rank bytes one all-gather round carries (a broadcast round carries
@@ -154,7 +157,13 @@ class _CudaFabric:
 
     def connect(self) -> None:
         """Map every rank's buffer (collective over the group; host-blocking)."""
-        self._handle = self._symm_mem.rendezvous(self._buf, self._group_name)
+        try:
+            self._handle = self._symm_mem.rendezvous(self._buf, self._group_name)
+        except Exception as error:  # noqa: BLE001 -- peers may still be inside rendezvous
+            raise SymmetricMemoryRendezvousError(
+                f"Symmetric-memory rendezvous failed for group {self._group_name} on "
+                f"group rank {self.rank}: {error}"
+            ) from error
         # buffer_ptrs are the bases of the symmetric blocks; the multicast
         # pointer already includes the tensor's offset into its block.
         base = [int(p) for p in self._handle.buffer_ptrs]
@@ -254,6 +263,25 @@ def _test_bytes(nbytes: int, seq: int, rank: int, kind: int) -> torch.Tensor:
     return ((index * 131 + seq * 7919 + rank * 104729 + kind * 31) % 251).to(torch.uint8)
 
 
+def _live_vote(method):
+    """Publish the current host call, then its outstanding stream fence, for the Ray watchdog."""
+
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        started = time.monotonic()
+        self._live_call = (started, None)
+        try:
+            result = method(self, *args, **kwargs)
+        except Exception as error:
+            # Peers may already be waiting, even if this rank failed before its first put.
+            self._live_error = f"{method.__name__} failed at sequence {self._seq}: {error}"
+            raise
+        self._live_call = (time.monotonic(), self._pending) if self._pending is not None else None
+        return result
+
+    return run
+
+
 class SmFreeVoteStaging:
     """The round protocol of one vote group (see the module docstring).
 
@@ -281,6 +309,8 @@ class SmFreeVoteStaging:
         self._slot = 0
         self._root_staging = None
         self._seq = 0
+        self._live_call = None
+        self._live_error = None
         self._pending = None  # fence over copies out of the host buffers
         self._test = None  # self-test buffers, between self_test_begin and self_test_end
 
@@ -295,6 +325,21 @@ class SmFreeVoteStaging:
     @property
     def multicast(self) -> bool:
         return self._fabric.multicast
+
+    def live_failure(self, timeout_s: float) -> Optional[str]:
+        """Read from a separate host thread, without taking the collective lock."""
+        if self._live_error is not None:
+            return self._live_error
+        call = self._live_call
+        if call is None or time.monotonic() - call[0] < timeout_s:
+            return None
+        event = call[1]
+        if event is not None and event.query():
+            return None
+        # The collective thread may have finished or advanced during the query.
+        if self._live_call is call:
+            return f"SM-free vote on group rank {self.rank} stalled for {timeout_s:g}s at sequence {self._seq}"
+        return None
 
     def _host_buffers_free(self) -> None:
         # Copies out of the pinned buffers are asynchronous; a call that did not
@@ -326,6 +371,8 @@ class SmFreeVoteStaging:
         slot = self._slot
         if slot >= self._seq_slots.numel():
             raise RuntimeError("SmFreeVoteStaging: a call issued more rounds than it reserved")
+        if self._live_call is not None:
+            self._live_call = (time.monotonic(), None)
         self._slot += 1
         self._seq += 1
         seq = self._seq
@@ -337,6 +384,7 @@ class SmFreeVoteStaging:
         self._fabric.wait_words(0, seq)
         return parity
 
+    @_live_vote
     def allgather_words(self, value, dtype: torch.dtype) -> torch.Tensor:
         """All-gather one 8-byte scalar per rank; returns the CPU ``(W,)`` tensor.
 
@@ -351,6 +399,7 @@ class SmFreeVoteStaging:
         words[self.rank] = self._src[:8].view(dtype)[0]  # unicast puts skip this rank
         return words
 
+    @_live_vote
     def allgather_bytes(
         self,
         local: Optional[torch.Tensor],
@@ -388,6 +437,7 @@ class SmFreeVoteStaging:
                 out[self.rank, offset : offset + mine] = local[offset : offset + mine]
         return None if out is None else out.view(-1)
 
+    @_live_vote
     def broadcast_bytes(
         self, data: Optional[bytes], root: int, header: Sequence[int] = ()
     ) -> Optional[Tuple[List[int], bytes]]:
@@ -591,11 +641,14 @@ class SmSaturator:
         # high-priority stream comes from a separate pool, so it cannot be the
         # CUDA stream the default-priority vote stream maps to.
         self.copy_stream = torch.cuda.Stream(device, priority=-1)
-        # Compile and load now (flag = 1: the programs exit at once).
+        # The warm-up grid reads the flag initialized on the caller's stream.
+        self.spin_stream.wait_stream(torch.cuda.current_stream(device))
         self._launch()
         torch.cuda.synchronize(device)
 
     def _launch(self):
+        self.flag.record_stream(self.spin_stream)
+        self.resident.record_stream(self.spin_stream)
         with torch.cuda.stream(self.spin_stream):
             self.kernel[(self.grid,)](self.flag, self.resident, num_warps=self.THREADS // 32)
 
@@ -620,8 +673,16 @@ class SmSaturator:
         return resident
 
     def release(self):
+        self.flag.record_stream(self.copy_stream)
+        self.resident.record_stream(self.copy_stream)
         with torch.cuda.stream(self.copy_stream):
             self.flag.copy_(self.one_host, non_blocking=True)
+        done = self.copy_stream.record_event()
+        spin_done = self.spin_stream.record_event()
+        if not _reached(done, SELF_TEST_DRAIN_TIMEOUT_S) or not _reached(
+            spin_done, SELF_TEST_DRAIN_TIMEOUT_S
+        ):
+            raise RuntimeError("the saturator release copy or spin grid did not drain")
 
 
 def _spin_kernel():

@@ -169,3 +169,7 @@ class RuntimeInitError(_CategorizedError, RuntimeError):
     """Bringing up the runtime failed: worker processes, distributed setup or kernels."""
 
     category = "runtime_init"
+
+
+class SymmetricMemoryRendezvousError(RuntimeInitError):
+    """A worker failed inside a collective mapping operation that can strand its peers."""

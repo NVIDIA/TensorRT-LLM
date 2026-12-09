@@ -646,6 +646,10 @@ def _megamoe_selection(llm_args) -> Optional[str]:
         backend_family_of, moe_impl_request)
 
     spec = getattr(llm_args, "speculative_config", None)
+    if spec is not None:
+        mode = spec.spec_dec_mode
+        if not (mode.need_load_draft_weights() or mode.is_mtp_one_model()):
+            spec = None
     selections = (
         ("moe_config.backend", getattr(llm_args.moe_config, "backend",
                                        None), "moe_config.tactic",

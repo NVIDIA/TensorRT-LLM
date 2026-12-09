@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, SADecodingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -30,7 +31,9 @@ def _args(
 ):
     spec = None
     if draft_backend is not None or draft_tactic is not None:
-        spec = SimpleNamespace(moe_backend=draft_backend, moe_tactic=draft_tactic)
+        spec = MTPDecodingConfig(
+            max_draft_len=2, moe_backend=draft_backend, moe_tactic=draft_tactic
+        )
     return SimpleNamespace(
         moe_config=SimpleNamespace(backend=backend, tactic=tactic),
         speculative_config=spec,
@@ -102,6 +105,15 @@ def test_a_megamoe_tactic_or_draft_votes_on_copy_engines(ray, args):
     dist = _Dist()
     creator._keep_votes_off_sms_for_megamoe_overlap(args, dist)
     assert dist.calls == ["use_sm_free"]
+
+
+def test_standalone_sa_ignores_unused_draft_moe_backend(ray):
+    args = _args("AUTO")
+    args.speculative_config = SADecodingConfig(max_draft_len=2, moe_backend="MEGAMOE_CUTEDSL")
+    ray.setenv(ENV, "1")
+    dist = _Dist(sm_free=False)
+    creator._keep_votes_off_sms_for_megamoe_overlap(args, dist)
+    assert dist.calls == []
 
 
 def test_a_tactic_that_matches_no_megamoe_implementation_keeps_its_votes(ray):

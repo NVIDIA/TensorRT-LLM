@@ -37,6 +37,7 @@ try:
 except Exception:
     MPI = None  # deferred; functions will error if used when ENABLE_MULTI_DEVICE is True
 
+from tensorrt_llm._errors import SymmetricMemoryRendezvousError
 from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
                                     custom_region_enabled,
                                     record_function_metadata_scope,
@@ -1497,6 +1498,14 @@ class TorchDist(Distributed):
         """What ``use_sm_free_object_collectives`` decided on this rank, and why."""
         return self._sm_free_status
 
+    def sm_free_vote_failure(self, timeout_s: float) -> Optional[str]:
+        """Inspect published vote progress without blocking the worker's serving thread."""
+        for staging in self._cuda_obj_sm_free.values():
+            failure = staging.live_failure(timeout_s)
+            if failure:
+                return failure
+        return None
+
     def _sm_free_unavailable(self, reason: str) -> bool:
         self._sm_free_status = f"off: {reason}"
         logger.warning(f"TorchDist: no SM-free object collectives: {reason}")
@@ -1559,6 +1568,9 @@ class TorchDist(Distributed):
                 try:
                     staging[pg].connect()
                     connected.add(pg)
+                except SymmetricMemoryRendezvousError:
+                    # The driver must tear down peers still inside the native collective.
+                    raise
                 except Exception as e:  # noqa: BLE001 -- agree before the next rendezvous
                     local_reason = f"cannot map the {dim} vote buffers: {e!r}"
             if not self._world_agrees(local_reason is None):

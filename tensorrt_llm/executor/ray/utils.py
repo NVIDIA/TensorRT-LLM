@@ -15,13 +15,41 @@
 import functools
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 try:
     import ray
 except ImportError:
     import tensorrt_llm.executor.ray.stub as ray
+
+if TYPE_CHECKING:
+    from torch.distributed import Store
+
+# Each executor has its own rank-zero TCPStore.
+SM_FREE_VOTE_FAILURE_KEY = "trtllm/sm_free_vote_failure"
+SM_FREE_VOTE_TIMEOUT_S = 300.0
+
+
+def watch_sm_free_votes(stop: threading.Event, store: "Store",
+                        rank: int) -> None:
+    """Report a stalled vote over the Ray worker's CPU store, independently of the engine."""
+    from tensorrt_llm._utils import torch_comm
+
+    while not stop.wait(1):
+        try:
+            comm = torch_comm()
+        except RuntimeError:
+            continue  # Engine setup has not constructed TorchDist yet.
+        try:
+            failure = comm.sm_free_vote_failure(SM_FREE_VOTE_TIMEOUT_S)
+        except Exception as error:
+            failure = f"could not query the SM-free vote stream: {error}"
+        if failure:
+            store.compare_set(SM_FREE_VOTE_FAILURE_KEY, "",
+                              f"rank {rank}: {failure}")
+            return
 
 
 def _configure_deep_gemm_cache(rank: int, gpu: int) -> None:
