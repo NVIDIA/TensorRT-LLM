@@ -246,7 +246,7 @@ def test_a_captured_alltoall_replays_like_an_eager_one(pool, layer) -> None:
 
 def test_received_rows_past_the_cap_take_several_runner_calls() -> None:
     """At dep36 a dispatch can deliver more rows than one runner call takes (36 x 8192 >
-    `_MOE_MAX_T`). The rows are split into calls of at most the cap, each writing its own
+    `_ALLTOALL_MAX_T`). The rows are split into calls of at most the cap, each writing its own
     slice of the combine's rows, so every received row is written once, after the split too."""
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.modeling import (  # noqa: E501
         _received_in_runner_calls,
