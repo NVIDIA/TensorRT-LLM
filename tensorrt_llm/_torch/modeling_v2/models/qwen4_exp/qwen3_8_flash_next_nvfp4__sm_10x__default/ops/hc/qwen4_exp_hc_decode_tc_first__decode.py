@@ -610,6 +610,7 @@ class HcDecodeTcFirstKernel:
             for sub in cutlass.range_constexpr(self.bn // self.epi_cols):
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                 cute.autovec_copy(tTR_rAcc, tTR_sP[(None, None, None, 0, sub)])
+            cute.arch.fence_view_async_tmem_load()
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()
@@ -1104,6 +1105,7 @@ class HcDecodeTcFirstRowsNKernel:
             for sub in cutlass.range_constexpr(self.bn // self.epi_cols):
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                 cute.autovec_copy(tTR_rAcc, tTR_sP[(None, None, None, 0, sub)])
+            cute.arch.fence_view_async_tmem_load()
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()

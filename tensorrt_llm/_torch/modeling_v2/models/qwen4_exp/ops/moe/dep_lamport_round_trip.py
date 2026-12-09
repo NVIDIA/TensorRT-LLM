@@ -693,6 +693,7 @@ class DepRoundTrip:
         """`[R, H]` on every rank -> the group's rows `[world * R, H]`, rank-major. `release`:
         the launch releases its PDL dependents at its start (the same rows, slots and bytes)."""
         x = x.contiguous()
+        assert x.ndim == 2 and self.takes(x.shape[0], x), (x.shape, x.dtype, self.max_rows)
         out = torch.empty((self.world * x.shape[0], self.hidden), dtype=x.dtype, device=x.device)
         self._launch(self.releasing_gather_fn() if release else self.gather_fn, x, out)
         return out
@@ -700,8 +701,12 @@ class DepRoundTrip:
     def reduce_scatter(self, y: torch.Tensor) -> torch.Tensor:
         """`[world * R, H]` partials on every rank -> this rank's `[R, H]` summed slice."""
         y = y.contiguous()
-        rows = y.shape[0] // self.world
-        assert rows * self.world == y.shape[0] and rows <= self.max_rows, (y.shape, self.max_rows)
+        rows = y.shape[0] // self.world if y.ndim == 2 else 0
+        assert y.ndim == 2 and rows * self.world == y.shape[0] and self.takes(rows, y), (
+            y.shape,
+            y.dtype,
+            self.max_rows,
+        )
         out = torch.empty((rows, self.hidden), dtype=y.dtype, device=y.device)
         self._launch(self.reduce_fn, y, out)
         return out
@@ -780,20 +785,23 @@ def build(
     )
     # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
     buffer.view(torch.int16).fill_(_NEG_ZERO)
+    # Pre-allocate the 4-byte readiness vote before the guarded block so an OOM during `_assemble`
+    # cannot fail the vote allocation and hang peer ranks in `all_reduce`.
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
     # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
     # raised before it would leave its peers waiting there.
     built, failure = None, None
     try:
+        peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
         built = _assemble(
             hidden, max_rows, rank, world, buffer, peer_buffers, sum_order, steps, None
         )
     except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
         failure = e
+        ok.zero_()
     # Every rank holds its buffers and both launches before any of them exchanges a row.
-    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     if failure is not None:
         raise RuntimeError(f"dep_lamport_round_trip: rank {rank} failed to build") from failure

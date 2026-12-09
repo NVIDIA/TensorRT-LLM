@@ -40,6 +40,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 #: At or below this many rows a call is decode-sized; past it a context call takes the ctx-tile
 #: kernel.
@@ -85,7 +86,7 @@ def _anchors_to_fp8_kernel(
     covers this launch and, through it, the writer in front of it."""
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
     row_ids = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     row_ok = row_ids < rows
     logical = tl.load(logical_positions + row_ids, mask=row_ok, other=0).to(tl.int64)
@@ -632,7 +633,7 @@ def _qsa_index_scores_flat_kernel(
     start = pid * chunk
     if start >= total:
         if EARLY:
-            tl.extra.cuda.gdc_wait()
+            gdc_wait_with_memory_clobber()
             tl.extra.cuda.gdc_launch_dependents()
         return
     end = tl.minimum(start + chunk, total)
@@ -675,7 +676,7 @@ def _qsa_index_scores_flat_kernel(
                 )
                 acc += tl.where(vb, _l2_prefetch(kp), 0)
         tl.store(sink + pid, tl.sum(acc, axis=0), mask=pid < 0)
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     for grp in tl.range(g_first, g_last + 1):
         mine = g == grp
@@ -956,6 +957,8 @@ def qsa_index_scores_fp8_launch(
     other kernels ignore it."""
     _check_operands(q, index_cache, block_table)
     # The kernels read one position and one request index a row at unit stride.
+    # If either tensor needs a copy kernel, disable `early` so it cannot race with that copy.
+    early = bool(early and query_positions.is_contiguous() and request_indices.is_contiguous())
     query_positions = query_positions.contiguous()
     request_indices = request_indices.contiguous()
     if (
