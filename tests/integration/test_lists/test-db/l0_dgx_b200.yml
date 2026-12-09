@@ -29,6 +29,11 @@ l0_dgx_b200:
   # Lamport all-reduces of mixed dtypes and odd sizes sharing one workspace.
   - unittest/_torch/multi_gpu/test_allreduce.py::test_allreduce_lamport_mixed_dtype
   - unittest/_torch/multi_gpu/test_allreduce.py::test_minimax_allreduce_rms_odd_tokens
+  # UserBuffers two-shot NVFP4 partial-warp and unrolled scale-packing regressions.
+  - unittest/_torch/multi_gpu/test_user_buffers.py::test_user_buffers_ar_rms_norm_fp4[2-m256_n272_k256]
+  - unittest/_torch/multi_gpu/test_user_buffers.py::test_user_buffers_ar_rms_norm_fp4[2-m16_n8208_k64]
+  - unittest/_torch/multi_gpu/test_user_buffers.py::test_user_buffers_ar_rms_norm_fp4[2-m16_n8224_k64]
+  - unittest/_torch/multi_gpu/test_user_buffers.py::test_user_buffers_ar_rms_norm_fp4[2-m6_n8208_k64]
   # TP2 DSpark MLA drafter (split context projection, fused all-reduce + norm)
   # vs the single-GPU drafter.
   - unittest/_torch/multi_gpu/test_dspark_drafter_tp_fusion.py

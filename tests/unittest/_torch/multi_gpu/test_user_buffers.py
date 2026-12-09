@@ -3,6 +3,7 @@
 
 import os
 import pickle
+import re
 import sys
 import traceback
 
@@ -272,26 +273,21 @@ def run_single_rank_ar_rms_norm_fp8(tensor_parallel_size, a, b, c, gamma,
         residual = userbuffers_allreduce_finalize(residual, False)
 
         torch.cuda.synchronize()
-        if rank == 0:
-            # Fully simulate matmul + allreduce behavior
-            ax = [a_partial[i].cuda() for i in range(0, tensor_parallel_size)]
-            bx = [b_partial[i].cuda() for i in range(0, tensor_parallel_size)]
-            h1 = [
-                torch.matmul(ax[i], bx[i])
-                for i in range(0, tensor_parallel_size)
-            ]
-            sum = h1[0]
-            for i in range(1, tensor_parallel_size):
-                sum = sum + h1[i]
-            ref_residual = sum + c
-            ref = dequant(
-                quant(rms_norm(ref_residual.to(torch.float32), gamma, eps),
-                      scale), scale, torch.float16)
-            torch.testing.assert_close(ref, res, atol=5e-1, rtol=1e-2)
-            torch.testing.assert_close(ref_residual,
-                                       residual,
-                                       atol=5e-1,
-                                       rtol=1e-2)
+        # Fully simulate matmul + allreduce behavior on every rank.
+        ax = [a_partial[i].cuda() for i in range(0, tensor_parallel_size)]
+        bx = [b_partial[i].cuda() for i in range(0, tensor_parallel_size)]
+        h1 = [
+            torch.matmul(ax[i], bx[i]) for i in range(0, tensor_parallel_size)
+        ]
+        sum = h1[0]
+        for i in range(1, tensor_parallel_size):
+            sum = sum + h1[i]
+        ref_residual = sum + c
+        ref = dequant(
+            quant(rms_norm(ref_residual.to(torch.float32), gamma, eps), scale),
+            scale, torch.float16)
+        torch.testing.assert_close(ref, res, atol=5e-1, rtol=1e-2)
+        torch.testing.assert_close(ref_residual, residual, atol=5e-1, rtol=1e-2)
 
     except Exception:
         traceback.print_exc()
@@ -896,22 +892,41 @@ def test_user_buffers_ar_rms_norm_fp8_live_scale_compile(
         assert r is True
 
 
-def _oneshot_finalize_skip_reason(num_tokens):
+def _c_atoi(value):
+    match = re.match(r"^[+-]?[0-9]+", value.lstrip())
+    return int(match.group(0)) if match else 0
+
+
+def _ub_multicast_mode_skip_reason(expected_mode, tensor_parallel_size,
+                                   num_tokens, hidden_size):
+    # Mirrors userbuffers-host.cpp (UB_SKIPMC / atoi parsing) and
+    # use_oneshot_kernel (userbuffers.cu).
     if not ub.ub_supported():
         return "UserBuffer is not supported"
     if "UB_SKIPMC" in os.environ:
         return "UB_SKIPMC disables multicast UserBuffers"
-    oneshot_mode = int(os.environ.get("UB_ONESHOT", "1"))
+    if expected_mode is None:
+        return None
+    oneshot_env = os.environ.get("UB_ONESHOT")
+    oneshot_mode = _c_atoi(oneshot_env) if oneshot_env is not None else 1
     if oneshot_mode == 1:
-        return None
-    if oneshot_mode == 2:
-        threshold = int(os.environ.get("UB_ONESHOT_FORCE_ENABLE_THRESHOLD",
-                                       "8"))
-        if num_tokens > threshold:
-            return (f"UB_ONESHOT=2 with threshold {threshold} selects "
-                    f"two-shot for {num_tokens} tokens")
-        return None
-    return f"UB_ONESHOT={oneshot_mode} disables oneshot kernels"
+        actual_oneshot = (num_tokens * hidden_size * tensor_parallel_size
+                          <= 131072)
+    elif oneshot_mode == 2:
+        threshold_env = os.environ.get("UB_ONESHOT_FORCE_ENABLE_THRESHOLD")
+        threshold = _c_atoi(threshold_env) if threshold_env is not None else 8
+        actual_oneshot = (num_tokens <= threshold)
+    else:
+        actual_oneshot = False
+    if expected_mode == "oneshot" and not actual_oneshot:
+        return (
+            f"UB_ONESHOT={oneshot_mode} selects two-shot instead of oneshot "
+            f"for ({num_tokens}, {hidden_size}, tp={tensor_parallel_size})")
+    if expected_mode == "twoshot" and actual_oneshot:
+        return (
+            f"UB_ONESHOT={oneshot_mode} selects oneshot instead of two-shot "
+            f"for ({num_tokens}, {hidden_size}, tp={tensor_parallel_size})")
+    return None
 
 
 def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
@@ -920,7 +935,10 @@ def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     try:
-        skip_reason = _oneshot_finalize_skip_reason(residual_input.shape[0])
+        skip_reason = _ub_multicast_mode_skip_reason("oneshot",
+                                                     tensor_parallel_size,
+                                                     residual_input.shape[0],
+                                                     residual_input.shape[1])
         all_skip_reasons = MPI.COMM_WORLD.allgather(skip_reason)
         if any(all_skip_reasons):
             first_reason = next(reason for reason in all_skip_reasons
@@ -1105,13 +1123,30 @@ def test_backend_passes_are_per_instance(mpi_pool_executor):
         assert r is True
 
 
-def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size, a, b, c, gamma):
+def _unswizzle_fp4_scale(scale, rows):
+    import torch as _torch
+
+    padded_rows = fp4_utils.pad_up(rows, 128)
+    return _torch.ops.trtllm.block_scale_interleave_reverse(scale.cpu().view(
+        padded_rows, -1))[:rows]
+
+
+def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
+                                    a,
+                                    b,
+                                    c,
+                                    gamma,
+                                    expected_mode=None):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     try:
-        support = ub.ub_supported()
-        if not support:
-            return True
+        m_rows, n_cols = c.shape
+        local_skip = _ub_multicast_mode_skip_reason(expected_mode,
+                                                    tensor_parallel_size,
+                                                    m_rows, n_cols)
+        skip_reasons = MPI.COMM_WORLD.allgather(local_skip)
+        if any(skip_reasons):
+            return f"SKIP:{next(r for r in skip_reasons if r)}"
         eps = 1e-5
 
         ref_residual = a @ b + c
@@ -1142,8 +1177,28 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size, a, b, c, gamma):
             norm_weight=gamma,
             scale=internal_global_sf,
             eps=eps)
-        q_internal, scale_ub, residual = ar.forward(hidden,
-                                                    all_reduce_params=ar_params)
+        if expected_mode is not None:
+            with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                q_internal, scale_ub, residual = ar.forward(
+                    hidden, all_reduce_params=ar_params)
+                torch.cuda.synchronize()
+            ub_kernels = [
+                e.key for e in prof.key_averages() if "userbuffers" in e.key
+            ]
+            if expected_mode == "twoshot":
+                assert any("rmsnorm_quant_fp4" in k and "oneshot" not in k
+                           for k in ub_kernels), (
+                               f"rank {rank} expected two-shot NVFP4 kernel, "
+                               f"got {ub_kernels}")
+            else:
+                assert any("rmsnorm_quant_fp4_oneshot" in k
+                           for k in ub_kernels), (
+                               f"rank {rank} expected oneshot NVFP4 kernel, "
+                               f"got {ub_kernels}")
+        else:
+            q_internal, scale_ub, residual = ar.forward(
+                hidden, all_reduce_params=ar_params)
 
         def e2m1_and_ufp8sf_scale_to_float_v2(e2m1_tensor,
                                               ufp8_scale_tensor,
@@ -1159,6 +1214,18 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size, a, b, c, gamma):
             return torch.ops.trtllm.fp4_quantize(x, sf, 16, False)
 
         ref, ref_sf = quant_fp4(ref_internal.cuda(), internal_global_sf)
+        sf_cols = n_cols // 16
+        ub_sf = _unswizzle_fp4_scale(scale_ub, m_rows)
+        ref_sf_unswizzled = _unswizzle_fp4_scale(ref_sf, m_rows)
+        sf_diff = (ub_sf[:, :sf_cols].to(torch.int16) -
+                   ref_sf_unswizzled[:, :sf_cols].to(torch.int16)).abs()
+        assert int(sf_diff.max()) <= 1, (
+            f"rank {rank} FP4 scale byte mismatch (n={n_cols}): "
+            f"max_ulp_diff={int(sf_diff.max())}")
+        if expected_mode == "twoshot" and ub_sf.shape[1] > sf_cols:
+            assert torch.equal(ub_sf[:, sf_cols:],
+                               torch.zeros_like(ub_sf[:, sf_cols:]))
+
         t1 = e2m1_and_ufp8sf_scale_to_float_v2(q_internal.cpu(), scale_ub.cpu(),
                                                1 / internal_global_sf.cpu(), 16,
                                                1)
@@ -1183,26 +1250,35 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size, a, b, c, gamma):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2,
                     reason='needs 2 GPUs to run this test')
-@pytest.mark.parametrize("mnk", [(256, 512, 256), (32, 64, 64)],
-                         ids=lambda x: f"m{x[0]}_n{x[1]}_k{x[2]}")
+@pytest.mark.parametrize("mnk_mode", [
+    ((256, 512, 256), None),
+    ((32, 64, 64), None),
+    ((256, 272, 256), "twoshot"),
+    ((16, 8208, 64), "twoshot"),
+    ((16, 8224, 64), "twoshot"),
+    ((6, 8208, 64), "oneshot"),
+],
+                         ids=lambda x: f"m{x[0][0]}_n{x[0][1]}_k{x[0][2]}")
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @skip_pre_blackwell_unittest
-def test_user_buffers_ar_rms_norm_fp4(mnk, mpi_pool_executor):
+def test_user_buffers_ar_rms_norm_fp4(mnk_mode, mpi_pool_executor):
     torch.manual_seed(42)
     tensor_parallel_size = 2
     dtype = torch.float16
-    m = mnk[0]
-    n = mnk[1]
-    k = mnk[2]
+    (m, n, k), expected_mode = mnk_mode
     a = torch.randn((m, k), dtype=dtype)
     b = torch.randn((k, n), dtype=dtype)
     c = torch.randn((m, n), dtype=dtype)
     gamma = torch.randn((n), dtype=dtype)
 
-    results = mpi_pool_executor.map(
-        run_single_rank_ar_rms_norm_fp4,
-        *zip(*[(tensor_parallel_size, a, b, c, gamma)] * tensor_parallel_size))
+    results = list(
+        mpi_pool_executor.map(
+            run_single_rank_ar_rms_norm_fp4,
+            *zip(*[(tensor_parallel_size, a, b, c, gamma, expected_mode)] *
+                 tensor_parallel_size)))
     for r in results:
+        if isinstance(r, str) and r.startswith("SKIP:"):
+            pytest.skip(r[len("SKIP:"):])
         assert r is True
 
 
@@ -1506,21 +1582,16 @@ def run_single_rank_ub_pass_fp4(
         l4_weight, l4_weight_scale1 = quant_fp4(l4_weight.cuda(),
                                                 l4_weight_scale.cuda())
 
-        def block_scale_unswizzled(scale):
-            sz = fp4_utils.pad_up(hidden_size, 128)
-            return torch.ops.trtllm.block_scale_interleave_reverse(
-                scale.cpu().view(sz, -1))[0:hidden_size]
-
-        l0_weight_scale_block_unswizzled = block_scale_unswizzled(
-            l0_weight_scale1)
-        l1_weight_scale_block_unswizzled = block_scale_unswizzled(
-            l1_weight_scale1)
-        l2_weight_scale_block_unswizzled = block_scale_unswizzled(
-            l2_weight_scale1)
-        l3_weight_scale_block_unswizzled = block_scale_unswizzled(
-            l3_weight_scale1)
-        l4_weight_scale_block_unswizzled = block_scale_unswizzled(
-            l4_weight_scale1)
+        l0_weight_scale_block_unswizzled = _unswizzle_fp4_scale(
+            l0_weight_scale1, hidden_size)
+        l1_weight_scale_block_unswizzled = _unswizzle_fp4_scale(
+            l1_weight_scale1, hidden_size)
+        l2_weight_scale_block_unswizzled = _unswizzle_fp4_scale(
+            l2_weight_scale1, hidden_size)
+        l3_weight_scale_block_unswizzled = _unswizzle_fp4_scale(
+            l3_weight_scale1, hidden_size)
+        l4_weight_scale_block_unswizzled = _unswizzle_fp4_scale(
+            l4_weight_scale1, hidden_size)
 
         model = UBFp4TestModel(
             tensor_parallel_size, rank, hidden_size, dtype, eps, l0_weight,

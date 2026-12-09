@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #if ENABLE_MULTI_DEVICE
+#include <algorithm>
 #include <cmath>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -307,12 +308,15 @@ TEST(UserBuffer, narrowHiddenStridedBarrier)
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kHiddenSize, 0);
     int const mixedWarpOneshotMismatches
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kMixedWarpHiddenSize, 1);
+    int const mixedWarpTwoshotMismatches
+        = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kMixedWarpHiddenSize, 0);
     tr::ub::ub_deallocate(ubOut.addr);
     tr::ub::ub_deallocate(ubIn.addr);
 
     EXPECT_EQ(narrowOneshotMismatches, 0);
     EXPECT_EQ(narrowTwoshotMismatches, 0);
     EXPECT_EQ(mixedWarpOneshotMismatches, 0);
+    EXPECT_EQ(mixedWarpTwoshotMismatches, 0);
 }
 
 TEST(UserBuffer, nonMulticastInplaceRwAndRr)
@@ -334,39 +338,52 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
     auto* comm = tr::ub::ub_comm();
     ASSERT_NE(comm, nullptr);
 
-    size_t const elements = 32768;
-    size_t const bytes = elements * sizeof(half);
+    size_t const tileLines = static_cast<size_t>(std::max(comm->threads / 32, worldSize)) * 32;
+    size_t const totalElements = std::max<size_t>(32768, tileLines * static_cast<size_t>(worldSize) * 8);
+    size_t const partialTileElements = (tileLines + tileLines / 2 + 1) * 8;
+    size_t const bytes = totalElements * sizeof(half);
     auto ubBuf = tr::ub::ub_allocate(bytes);
     ASSERT_FALSE(ubBuf.invalid());
 
-    std::vector<half> hostRank0(elements);
-    std::vector<half> hostRank1(elements);
-    std::vector<half> hostExpected(elements);
-    std::vector<half> hostGot(elements);
-    for (size_t idx = 0; idx < elements; ++idx)
+    std::vector<half> hostRank0(totalElements);
+    std::vector<half> hostRank1(totalElements);
+    std::vector<half> hostExpected(totalElements);
+    std::vector<half> hostLocalInput(totalElements);
+    std::vector<half> hostGot(totalElements);
+    for (size_t idx = 0; idx < totalElements; ++idx)
     {
         hostRank0[idx] = __float2half(static_cast<float>((static_cast<int>(idx) % 7) - 3) * 0.25f);
         hostRank1[idx] = __float2half(static_cast<float>((static_cast<int>(idx) % 5) - 2) * 0.35f);
         hostExpected[idx] = __hadd(hostRank0[idx], hostRank1[idx]);
     }
 
+    half const guardSentinel = __float2half(rank == 0 ? 7.5f : -9.25f);
     int const origUseMc = comm->use_mc;
     int const origUseRr = comm->use_rr_kernel;
     int mismatches = 0;
-    auto runInplaceMode = [&]()
+    auto runInplaceMode = [&](size_t sliceElements)
     {
+        auto const& baseInput = (rank == 0) ? hostRank0 : hostRank1;
+        std::copy(baseInput.begin(), baseInput.begin() + sliceElements, hostLocalInput.begin());
+        std::fill(hostLocalInput.begin() + sliceElements, hostLocalInput.end(), guardSentinel);
         for (int iter = 0; iter < 10; ++iter)
         {
-            auto const& localInput = (rank == 0) ? hostRank0 : hostRank1;
-            TLLM_CUDA_CHECK(cudaMemcpy(ubBuf.addr, localInput.data(), bytes, cudaMemcpyHostToDevice));
+            TLLM_CUDA_CHECK(cudaMemcpy(ubBuf.addr, hostLocalInput.data(), bytes, cudaMemcpyHostToDevice));
             tk::ub::allreduce2_userbuff_inplace_launcher(
-                ubBuf.handle, 0, elements, tensorrt_llm::DataType::kHALF, comm, nullptr);
+                ubBuf.handle, 0, sliceElements, tensorrt_llm::DataType::kHALF, comm, nullptr);
             TLLM_CUDA_CHECK(cudaDeviceSynchronize());
 
             TLLM_CUDA_CHECK(cudaMemcpy(hostGot.data(), ubBuf.addr, bytes, cudaMemcpyDeviceToHost));
-            for (size_t idx = 0; idx < elements; ++idx)
+            for (size_t idx = 0; idx < sliceElements; ++idx)
             {
                 if (!withinTolerance(__half2float(hostGot[idx]), __half2float(hostExpected[idx]), 2e-2f))
+                {
+                    ++mismatches;
+                }
+            }
+            for (size_t idx = sliceElements; idx < totalElements; ++idx)
+            {
+                if (!withinTolerance(__half2float(hostGot[idx]), __half2float(guardSentinel), 0.0f))
                 {
                     ++mismatches;
                 }
@@ -378,12 +395,16 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
     for (int rrMode : {0, 1})
     {
         comm->use_rr_kernel = rrMode;
-        runInplaceMode();
+        runInplaceMode(totalElements);
+        if (rrMode == 1)
+        {
+            runInplaceMode(partialTileElements);
+        }
     }
     if (allRanksTrue(mpiComm, origUseMc != 0 && (comm->memflags[ubBuf.handle] & UB_MEM_MC_CREATED) != 0))
     {
         comm->use_mc = 1;
-        runInplaceMode();
+        runInplaceMode(totalElements);
     }
 
     comm->use_mc = origUseMc;

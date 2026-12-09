@@ -627,6 +627,8 @@ __inline__ __device__ T warpReduceSumV2(T* val)
     return (T) (0.0f);
 }
 
+// Requires 1 <= warp_size < 32 (1u << 32 is undefined behavior).
+// Only lane 0 is guaranteed to hold the reduced warp sum.
 template <typename T, int NUM>
 __inline__ __device__ void warpReduceSumPartialV2(T* val, int const warp_size)
 {
@@ -655,6 +657,8 @@ __inline__ __device__ void warpReduceSumPartialV2(T* val, int const warp_size)
     }
 }
 
+// Reduces val[0..NUM-1] across the block; only threadIdx.x == 0 is guaranteed
+// to hold the final block sum.
 template <typename T, int NUM>
 __inline__ __device__ T blockReduceSumV2(T* val)
 {
