@@ -8045,7 +8045,10 @@ class KVCacheManagerV2(BaseResourceManager):
         such requests could otherwise share the block neither can then grow into.
         """
         if self._ends_on_transferred_token(req):
-            return self._disagg_completion_limit(self._generation_init_end(req, prompt_len))
+            # It never grows past its generation init, so no generation lead.
+            return self._disagg_completion_limit(
+                self._generation_init_end(req, prompt_len), grows=False
+            )
         return max(
             self._disagg_completion_limit(self._generation_completion_end(req, prompt_len)),
             ceil_div(self._generation_required_end(req, prompt_len), self._ledger_tokens_per_block),
@@ -8068,12 +8071,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether `req` finishes on its transferred first token, before any decode.
 
         Its first token reaches `max_new_tokens`, so the close-out finishes it
-        with LENGTH. Helix is excluded: there the close-out leaves part of the
-        stop check to the decode steps.
+        with LENGTH. That holds under Helix too: there the close-out leaves only
+        the `max_seq_len` check to the decode steps, and the output limit counts
+        the same one generated token on every CP rank. Other close-outs (an end
+        or stop token, or `max_seq_len`) depend on the sampled token, so they
+        are not predicted here and the decode stays charged.
         """
         return (
             self._first_token_closes_out
-            and not self._has_cp_helix
             and req.is_generation_only_request
             and req.max_new_tokens == 1
             and getattr(req, "py_beam_width", 1) == 1
@@ -8198,9 +8203,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 "reduce the prompt/output length or increase the KV cache capacity"
             )
 
-    def _disagg_completion_limit(self, end: int) -> int:
-        """Ledger blocks to reach `end` plus the maximum generation lead."""
-        capacity = end + self._generation_kv_capacity_headroom
+    def _disagg_completion_limit(self, end: int, *, grows: bool = True) -> int:
+        """Ledger blocks to reach `end`, plus the maximum generation lead if it `grows`.
+
+        A request that `grows` is one whose decode steps can allocate ahead of
+        `end`; one finished on its transferred first token never does.
+        """
+        capacity = end + (self._generation_kv_capacity_headroom if grows else 0)
         blocks = (capacity + self._ledger_tokens_per_block - 1) // self._ledger_tokens_per_block
         # Matching can share a partial tail page. Reserve its private copy even
         # when growing that tail does not change the logical block count.

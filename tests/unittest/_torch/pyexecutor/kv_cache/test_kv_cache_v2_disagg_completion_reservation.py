@@ -429,23 +429,35 @@ def test_gen_init_bound_reserves_the_first_decode() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "max_new_tokens, closes_out, admitted",
-    [(1, True, True), (2, True, False), (1, False, False)],
-    ids=["ends_on_first_token", "decodes", "no_close_out"],
+    "max_new_tokens, closes_out, helix, admitted",
+    [
+        (1, True, False, True),
+        (2, True, False, False),
+        (1, False, False, False),
+        (1, True, True, True),
+        (2, True, True, False),
+    ],
+    ids=["ends_on_first_token", "decodes", "no_close_out", "helix_ends", "helix_decodes"],
 )
 def test_request_ended_by_its_transferred_token_is_not_charged_a_decode(
-    max_new_tokens: int, closes_out: bool, admitted: bool
+    max_new_tokens: int, closes_out: bool, helix: bool, admitted: bool
 ) -> None:
     """Only a request the executor finishes on its first token skips the decode charge.
 
     Two 32-slot blocks hold its 60-slot generation init but not a 65-slot first
     decode. One output token ends the request at the close-out, before any decode;
     a second needs the decode, and so does any request where the close-out does
-    not run (no transceiver, or a connector that moves KV).
+    not run (no transceiver, or a connector that moves KV). Under Helix the
+    close-out still applies the output limit, so the same split holds; the
+    rank's prompt slice is half the full 53-token prompt the ledger sizes off.
     """
     manager = _first_decode_manager(available=100, capacity=2)
     manager.set_first_token_close_out(closes_out)
     request = _carried_draft_gen_init(7, max_new_tokens)
+    if helix:
+        manager._has_cp_helix = True
+        request.total_input_len_cp = request.prompt_len
+        request.prompt_len = 27
     if admitted:
         manager.validate_completion_capacity(request)
         assert manager._completion_blocks_required(request) == 2
@@ -453,6 +465,51 @@ def test_request_ended_by_its_transferred_token_is_not_charged_a_decode(
     else:
         with pytest.raises(ValueError, match="after retained padding allocations"):
             manager.validate_completion_capacity(request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "max_new_tokens, second_fits", [(1, True), (2, False)], ids=["ends_on_first_token", "decodes"]
+)
+def test_request_ended_by_its_transferred_token_reserves_no_generation_lead(
+    max_new_tokens: int, second_fits: bool
+) -> None:
+    """A request finished at the close-out reserves only its generation init.
+
+    Two idle 32-slot blocks, no drafts and no block reuse: each 32-token prompt
+    inits into one block. One output token ends the request before any decode,
+    so its bound is that block and a second such request fits beside it. With a
+    second output token the generation lead counts, the bound is two blocks and
+    the second request waits.
+    """
+    manager = _context_reservation_manager(available=2)
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = 2
+    manager._completion_dummy_ids = set()
+    manager._generation_kv_capacity_headroom = 1
+    manager.kv_cache_map = {7: Mock(num_blocks=0), 8: Mock(num_blocks=0)}
+    manager.set_first_token_close_out(True)
+    first, second = (
+        _first_chunk(
+            py_request_id=request_id,
+            prompt_len=32,
+            max_new_tokens=max_new_tokens,
+            is_context_only_request=False,
+            is_generation_only_request=True,
+            py_draft_tokens=[],
+            py_beam_width=1,
+        )
+        for request_id in (7, 8)
+    )
+
+    limit = manager._disagg_generation_limit(first, 32)
+    assert limit == (1 if second_fits else 2)
+    assert manager._can_reserve_disagg_completion(7, limit)
+    manager._disagg_completion_limits[7] = limit
+    assert (
+        manager._can_reserve_disagg_completion(8, manager._disagg_generation_limit(second, 32))
+        is second_fits
+    )
 
 
 @pytest.mark.cpu_only
