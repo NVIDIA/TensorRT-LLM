@@ -59,6 +59,10 @@ host with the stream, and so with peers that have not entered the call), and
 each call's sequence words get slots of their own (``_begin_call``), so no slot
 is reused inside a call. A broadcast root therefore returns without waiting for
 any peer.
+
+After activation, a CUDA failure partway through a round can leave peers
+waiting for an unpublished sequence word. The group must be torn down before
+retrying. The self-test deadlines cover activation only.
 """
 
 import time
@@ -137,6 +141,7 @@ class _CudaFabric:
         self.size = pg.size()
         self.rank = pg.rank()
         self._group_name = pg.group_name
+        self._symm_mem.enable_symm_mem_for_group(self._group_name)
         # Persistent, written in place by later calls: never inference tensors.
         with torch.inference_mode(False):
             self._buf = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
@@ -149,7 +154,6 @@ class _CudaFabric:
 
     def connect(self) -> None:
         """Map every rank's buffer (collective over the group; host-blocking)."""
-        self._symm_mem.enable_symm_mem_for_group(self._group_name)
         self._handle = self._symm_mem.rendezvous(self._buf, self._group_name)
         # buffer_ptrs are the bases of the symmetric blocks; the multicast
         # pointer already includes the tensor's offset into its block.
@@ -392,8 +396,9 @@ class SmFreeVoteStaging:
         ``header`` holds the root's values; the other ranks pass any sequence
         of the same length (the length is part of the call, like the size
         word's width on the NCCL path). The first round carries the byte count
-        and the header, so a call without bytes is a single round. The root
-        passes its bytes and gets None back; the others pass None and get
+        and as much of the header as fits. Any remaining header words precede
+        the byte payload in separate rounds. The root passes its bytes and
+        gets None back; the others pass None and get
         ``(root's header, bytes)``.
 
         The root stages its bytes in pinned memory and enqueues every round
@@ -404,35 +409,53 @@ class SmFreeVoteStaging:
         """
         width = 8 * (1 + len(header))
         per_round = self.size * self.chunk
-        if width > per_round:
-            raise ValueError(f"a {len(header)}-word header does not fit one round")
+        header_per_round = per_round - per_round % 8
+        if header_per_round == 0:
+            raise ValueError("a broadcast round must fit the int64 size word")
+        first_width = min(width, header_per_round)
+        overflow = width - first_width
+        header_rounds = -(-width // header_per_round)
         if self.rank == root:
             nbytes = len(data)
-            self._begin_call(1 + -(-nbytes // per_round))
-            head = self._src[:width].view(torch.int64)
+            self._begin_call(header_rounds + -(-nbytes // per_round))
+            head = self._src[:first_width].view(torch.int64)
             head[0] = nbytes
-            if header:
-                head[1:] = torch.as_tensor([int(v) for v in header], dtype=torch.int64)
             staging = self._root_staging
-            if nbytes and (staging is None or staging.numel() < nbytes):
-                staging = self._fabric.host_buffer(nbytes, torch.uint8)
+            # Overflow words and payload keep distinct pinned ranges until the fence.
+            staged_bytes = overflow + nbytes
+            if staged_bytes and (staging is None or staging.numel() < staged_bytes):
+                staging = self._fabric.host_buffer(staged_bytes, torch.uint8)
                 self._root_staging = staging
+            if header:
+                words = torch.as_tensor([int(v) for v in header], dtype=torch.int64)
+                first_words = head.numel() - 1
+                head[1:] = words[:first_words]
+                if overflow:
+                    staging[:overflow].view(torch.int64)[:] = words[first_words:]
             if nbytes:
-                staging[:nbytes].numpy()[:] = memoryview(data)
-            self._round(width, 0, self._src.data_ptr())
+                staging[overflow:staged_bytes].numpy()[:] = memoryview(data)
+            self._round(first_width, 0, self._src.data_ptr())
+            for offset in range(0, overflow, header_per_round):
+                n = min(header_per_round, overflow - offset)
+                self._round(n, 0, staging.data_ptr() + offset)
             for offset in range(0, nbytes, per_round):
                 n = min(per_round, nbytes - offset)
-                self._round(n, 0, staging.data_ptr() + offset)
+                self._round(n, 0, staging.data_ptr() + overflow + offset)
             self._pending = self._fabric.fence()
             return None
-        self._begin_call(1)
-        parity = self._round(width, None, 0)
-        self._fabric.read(self._out.data_ptr(), parity, width)
+        self._begin_call(header_rounds)
+        parity = self._round(first_width, None, 0)
+        self._fabric.read(self._out.data_ptr(), parity, first_width)
         self._fabric.sync()
-        head = self._out[:width].view(torch.int64).tolist()
-        nbytes = head[0]
+        nbytes, *received_header = self._out[:first_width].view(torch.int64).tolist()
         # The first round's copies are done (synchronized above): the slots can grow.
-        self._ensure_slots(1 + -(-nbytes // per_round))
+        self._ensure_slots(header_rounds + -(-nbytes // per_round))
+        for offset in range(0, overflow, header_per_round):
+            n = min(header_per_round, overflow - offset)
+            parity = self._round(n, None, 0)
+            self._fabric.read(self._out.data_ptr(), parity, n)
+            self._fabric.sync()
+            received_header.extend(self._out[:n].view(torch.int64).tolist())
         received = bytearray(nbytes)
         for offset in range(0, nbytes, per_round):
             n = min(per_round, nbytes - offset)
@@ -440,7 +463,7 @@ class SmFreeVoteStaging:
             self._fabric.read(self._out.data_ptr(), parity, n)
             self._fabric.sync()
             received[offset : offset + n] = self._out[:n].numpy().tobytes()
-        return head[1:], bytes(received)
+        return received_header, bytes(received)
 
     # ---- self-test (driven by run_self_test) ----
 

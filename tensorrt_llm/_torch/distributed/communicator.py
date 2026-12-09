@@ -64,6 +64,8 @@ try:
 except ModuleNotFoundError:
     from tensorrt_llm.executor.ray import stub as ray
 
+_CUDA_OBJECT_DIMS = ("world", "tp", "pp", "cp")
+
 _INACTIVE_MPI_SCOPE: AbstractContextManager[None] = nullcontext()
 
 
@@ -1441,7 +1443,7 @@ class TorchDist(Distributed):
 
         rank = torch.distributed.get_rank()
         created = {}
-        for dim in ("world", "tp", "pp", "cp"):
+        for dim in _CUDA_OBJECT_DIMS:
             for ranks in sorted({d[dim] for d in all_dims if dim in d}):
                 pg = created.get(ranks)
                 if pg is None:
@@ -1524,47 +1526,45 @@ class TorchDist(Distributed):
             return False
         if self._cuda_obj_sm_free:
             return True
-        device = torch.device("cuda", torch.cuda.current_device())
-        # Rank-local checks first, so a rank that cannot take part only votes
-        # "no" instead of leaving its peers in a collective step.
-        saturator, local_reason = None, SmFreeVoteStaging.local_problem(device)
-        if local_reason is None:
-            try:
-                saturator = SmSaturator(device)
-            except Exception as e:  # noqa: BLE001 -- any failure to build the
-                # Triton self-test kernel (no Triton, no compiler, ...) leaves
-                # the transport unprovable; the reason is reported.
-                local_reason = f"cannot build the self-test kernel: {e!r}"
-        if not self._world_agrees(saturator is not None):
-            return self._sm_free_unavailable(
-                local_reason or "another rank cannot run the transport")
+        # Finish all local setup before any rank enters a symmetric-memory rendezvous.
         groups = list(dict.fromkeys(self._cuda_obj_pgs.values()))
-        staging, local_reason = {}, ""
+        staging = {}
+        saturator = None
         try:
-            # Rank-local allocations only (e.g. an OOM on one rank)...
-            for pg in groups:
-                staging[pg] = SmFreeVoteStaging(pg, device)
-        except RuntimeError as e:
-            local_reason = f"cannot allocate the vote buffers: {e!r}"
-        if not self._world_agrees(not local_reason):
+            device = torch.device("cuda", torch.cuda.current_device())
+            local_reason = SmFreeVoteStaging.local_problem(device)
+            if local_reason is None:
+                saturator = SmSaturator(device)
+                if self._cuda_obj_stream is None:
+                    self._cuda_obj_stream = torch.cuda.Stream(device)
+                # The saturating grid and vote rounds must use distinct streams.
+                while saturator.spin_stream.cuda_stream == self._cuda_obj_stream.cuda_stream:
+                    saturator.spin_stream = torch.cuda.Stream(device)
+                for pg in groups:
+                    staging[pg] = SmFreeVoteStaging(pg, device)
+        except Exception as e:  # noqa: BLE001 -- report local setup failures to every rank
+            local_reason = f"cannot prepare the vote transport: {e!r}"
+        if not self._world_agrees(local_reason is None):
             return self._sm_free_unavailable(
-                local_reason or "another rank cannot allocate the vote buffers")
-        try:
-            # ...then the collective mapping, group by group in the same order
-            # on every rank: configuration-driven, so every rank hits a failure.
-            for pg in groups:
-                staging[pg].connect()
-        except RuntimeError as e:
-            local_reason = f"cannot map the symmetric vote buffers: {e!r}"
-        if not self._world_agrees(not local_reason):
-            return self._sm_free_unavailable(
-                local_reason or "another rank cannot map the vote buffers")
-        if self._cuda_obj_stream is None:
-            self._cuda_obj_stream = torch.cuda.Stream()
-        # torch hands streams out of a 32-entry round-robin pool: a spinning
-        # grid on the vote stream itself would hold the rounds back.
-        while saturator.spin_stream.cuda_stream == self._cuda_obj_stream.cuda_stream:
-            saturator.spin_stream = torch.cuda.Stream(device)
+                local_reason
+                or "another rank cannot prepare the vote transport")
+        assert saturator is not None
+
+        # One world verdict per dimension, even on ranks where that dimension
+        # is absent or reuses a group already connected.
+        connected = set()
+        for dim in _CUDA_OBJECT_DIMS:
+            pg = self._cuda_obj_pgs.get(dim)
+            if pg is not None and pg not in connected:
+                try:
+                    staging[pg].connect()
+                    connected.add(pg)
+                except Exception as e:  # noqa: BLE001 -- agree before the next rendezvous
+                    local_reason = f"cannot map the {dim} vote buffers: {e!r}"
+            if not self._world_agrees(local_reason is None):
+                return self._sm_free_unavailable(
+                    local_reason
+                    or f"another rank cannot map the {dim} vote buffers")
         sm_free, detail = run_self_test([staging[pg] for pg in groups],
                                         StreamOps(self._cuda_obj_stream),
                                         self._world_gather, saturator)

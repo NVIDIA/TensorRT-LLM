@@ -19,6 +19,7 @@ import queue
 import random
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -377,17 +378,20 @@ def test_broadcast_reaches_every_rank(multicast, world, root, nbytes, async_ops)
 
 
 @pytest.mark.parametrize("multicast", [True, False], ids=["multicast", "unicast"])
-def test_the_header_rides_in_the_first_round(multicast):
-    """A broadcast without payload is one round, with a header or without; with a payload the
-    header adds no round."""
+def test_the_header_uses_extra_rounds_only_when_needed(multicast):
+    """A fitting header shares the size round, and wide headers precede any payload."""
     world, chunk, root = 3, 16, 1
     header = [7, -1]
+    exact = [1, -2, 3, -4, 2**40]  # five words plus the size word fill one round
+    overflow = [*exact, -(2**40)]
+    wide = list(range(50))  # nine header rounds, more than the initial sequence slots
     data = bytes(range(100))  # rounds of 48 bytes: 3 payload rounds
+    cases = [(b"", header), (b"", []), (data, header), (b"", exact), (b"", overflow), (data, wide)]
 
     def body(rank, st):
         mine = rank == root
         got = []
-        for payload, words in ((b"", header), (b"", ()), (data, header)):
+        for payload, words in cases:
             before = len(_waits(st._fabric.shared.log, rank))
             out = st.broadcast_bytes(
                 payload if mine else None, root, words if mine else [0] * len(words)
@@ -395,14 +399,14 @@ def test_the_header_rides_in_the_first_round(multicast):
             got.append((out, len(_waits(st._fabric.shared.log, rank)) - before))
         return got
 
-    results, log = _run(world, chunk, body, multicast=multicast)
+    results, log = _run(world, chunk, body, multicast=multicast, async_ops=True)
     for rank, got in enumerate(results):
         rounds = [n for _, n in got]
-        assert rounds == [1, 1, 4]
+        assert rounds == [1, 1, 4, 1, 2, 12]
         if rank == root:
-            assert [out for out, _ in got] == [None, None, None]
+            assert all(out is None for out, _ in got)
         else:
-            assert [out for out, _ in got] == [(header, b""), ([], b""), (header, data)]
+            assert [out for out, _ in got] == [(words, payload) for payload, words in cases]
     assert [n for op, n in log[root] if op == "put"][:2] == [8 * 3, 8]
 
 
@@ -554,6 +558,54 @@ class _Gather:
             return [entry[0] for entry in slot]
 
         return gather
+
+
+@pytest.mark.parametrize("failure", ["stream", "mapping"])
+def test_activation_stops_every_rank_before_the_next_rendezvous(monkeypatch, failure):
+    gather = _Gather(2)
+    attempts = [[], []]
+
+    class Staging:
+        @staticmethod
+        def local_problem(device):
+            return None
+
+        def __init__(self, pg, device):
+            self.dim, self.rank = pg
+
+        def connect(self):
+            attempts[self.rank].append(self.dim)
+            if self.rank == 1 and self.dim == "world":
+                raise RuntimeError("injected mapping failure")
+
+    def fail_stream(device):
+        raise RuntimeError("injected stream failure")
+
+    monkeypatch.setattr(comm, "SmFreeVoteStaging", Staging)
+    monkeypatch.setattr(
+        comm,
+        "SmSaturator",
+        lambda device: SimpleNamespace(spin_stream=SimpleNamespace(cuda_stream=1)),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", fail_stream)
+
+    def activate(rank, _staging):
+        td = comm.TorchDist.__new__(comm.TorchDist)
+        td._cuda_obj_sm_free = {}
+        td._cuda_obj_pgs = {dim: (dim, rank) for dim in ("world", "tp")}
+        td._cuda_obj_stream = (
+            None if rank == 1 and failure == "stream" else SimpleNamespace(cuda_stream=2)
+        )
+        td._world_gather = gather.for_rank(rank)
+        assert td.use_sm_free_object_collectives() is False
+        assert td._cuda_obj_sm_free == {}
+        return td.sm_free_object_collectives_status
+
+    reasons, _ = _run(2, 16, activate)
+    assert "another rank" in reasons[0]
+    assert f"injected {failure} failure" in reasons[1]
+    assert attempts == ([[], []] if failure == "stream" else [["world"], ["world"]])
 
 
 def _self_test(
