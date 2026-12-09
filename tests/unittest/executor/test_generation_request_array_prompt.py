@@ -248,6 +248,40 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     assert "_prompt_token_ids_wire" not in req.__getstate__()
 
 
+@pytest.mark.parametrize("read", ["after_the_pickle", "before_the_pickle"])
+def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read):
+    """The relay sends the bytes the worker got, and no caller can change them.
+
+    A request that relays its prompt keeps an array over the immutable bytes its pickle
+    sends the worker (or, when the relay reads it before the pickle, over immutable bytes of
+    its own). Neither that array nor the read-only view the relay reads can be written or
+    made writable again.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    ids = _ids()
+    req = GenerationRequest(
+        prompt_token_ids=ids.tolist(),
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+    )
+    if read == "before_the_pickle":
+        relayed = req.prompt_token_ids_int32()
+        _, sent = req.__getstate__()["_prompt_token_ids"]  # submitting pickles it once
+    else:
+        _, sent = req.__getstate__()["_prompt_token_ids"]
+        relayed = req.prompt_token_ids_int32()
+        # The very bytes the worker got.
+        assert np.shares_memory(relayed, np.frombuffer(sent, dtype=np.int32))
+    for arr in (relayed, req.__dict__["_prompt_token_ids_wire"]):
+        with pytest.raises(ValueError):
+            arr.flags.writeable = True
+        with pytest.raises(ValueError):
+            arr[0] = -1
+    assert relayed.tobytes() == sent == ids.tobytes()
+
+
 def test_postprocessed_response_counts_the_prompt_without_building_the_list():
     from tensorrt_llm.executor.postproc_worker import PostprocWorker
     from tensorrt_llm.executor.result import GenerationResult
