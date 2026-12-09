@@ -14,15 +14,8 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .....catalog.attention import KeyPadding
-from .adapters import (
-    H3CudnnAttention,
-    H3CuteFMHAAttention,
-    H3DeCoAttention,
-    H3FA4Attention,
-    H3FlashInferAttention,
-    H3SolAttention,
-    H3VanillaAttention,
-)
+from .cute_dsl import H3CuteFMHAAttention, H3DeCoAttention, H3SolAttention
+from .dense import H3CudnnAttention, H3FA4Attention, H3FlashInferAttention, H3VanillaAttention
 from .prims_dense import H3PrimsDenseAttention
 from .prims_routed import H3PrimsRoutedAttention, H3TrtllmSolAttention
 from .trtllm_context import H3TrtllmContextAttention

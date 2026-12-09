@@ -3,15 +3,8 @@
 
 """MiniMax-H3 attention layers and per-backend catalog attention adapters."""
 
-from .adapters import (
-    H3CudnnAttention,
-    H3CuteFMHAAttention,
-    H3DeCoAttention,
-    H3FA4Attention,
-    H3FlashInferAttention,
-    H3SolAttention,
-    H3VanillaAttention,
-)
+from .cute_dsl import H3CuteFMHAAttention, H3DeCoAttention, H3SolAttention
+from .dense import H3CudnnAttention, H3FA4Attention, H3FlashInferAttention, H3VanillaAttention
 from .dispatch import (
     PADDED_ATTENTION,
     H3AttentionAdapter,
