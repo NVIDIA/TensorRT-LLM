@@ -16,6 +16,7 @@
 import contextlib
 import copy
 import errno
+import importlib
 import json
 import os
 import struct
@@ -32,11 +33,9 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (
-    get_glm5_next_layer_masks, get_glm5_next_num_attention_layers,
-    get_kimi_linear_num_attention_layers, get_qwen3_hybrid_num_attention_layers,
-    is_glm5_next, is_kimi_linear, is_nemotron_hybrid, is_qwen3_hybrid,
-    is_qwen4_exp, load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
+                                                         is_nemotron_hybrid,
+                                                         load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -60,9 +59,9 @@ from tensorrt_llm.models.quant_config_utils import \
     update_quant_config_from_compressed_tensors
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import (
-    canonicalize_quant_algo, is_modelopt_quant_config,
-    read_modelopt_quant_config, reject_checkpoint_nvfp4_plus,
-    warn_if_inline_diverges)
+    canonicalize_quant_algo, is_foreign_hf_quant_config,
+    is_modelopt_quant_config, read_modelopt_quant_config,
+    reject_checkpoint_nvfp4_plus, warn_if_inline_diverges)
 from tensorrt_llm.quantization.utils.fp4_utils import (
     NVFP4_SF_VEC_SIZE, W4A16_NVFP4_LINEAR_SF_VEC_SIZES,
     nvfp4_scaling_vector_size)
@@ -71,6 +70,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import \
         EncoderParallelLayout
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.bindings import ModelConfig as ModelConfigCpp
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig,
@@ -187,33 +187,8 @@ def _try_take_lock(lock: "filelock.BaseFileLock") -> bool:
 
 
 @contextlib.contextmanager
-def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
-    """
-    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
-
-    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
-    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
-    ``shutil.copy``, which truncates the destination before writing it. That
-    copy takes no lock at all, and the ``threading.Lock`` transformers holds
-    over the subsequent import does not span processes. So a rank can import a
-    file another rank is still writing and observe it as empty: the module
-    loads, but the class it should define is missing.
-
-    Only writes are dangerous. Once the cache is complete, transformers
-    compares each file against the checkpoint and copies nothing, so the
-    remaining ranks can load concurrently. This is therefore a two-step gate
-    rather than a queue: the first arrival fills the cache while holding the
-    lock, and everyone else waits for it, steps aside, then loads in parallel.
-    Cost is one fill plus one concurrent load, independent of the rank count.
-
-    Every caller must share this one lock instead of defining its own:
-    ``AutoTokenizer`` and ``AutoProcessor`` internally call
-    ``AutoConfig.from_pretrained``, so config and processor loads write
-    overlapping sets of files into the same directory.
-
-    Args:
-        timeout: Maximum time to wait for the filling rank, in seconds.
-    """
+def _serialize_first_hf_remote_code_load(timeout: int) -> Iterator[None]:
+    """Acquire or wait on the first-load HuggingFace remote-code lock."""
     # One lock file inside the cache directory it guards, so that every rank
     # sharing that cache contends on the same file.
     lock = filelock.FileLock(str(
@@ -268,6 +243,45 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
     else:
         _release_lock_ignoring_infra_errors(lock)
     yield
+
+
+@contextlib.contextmanager
+def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
+    """
+    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
+
+    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
+    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
+    ``shutil.copy``, which truncates the destination before writing it. That
+    copy takes no lock at all, and the ``threading.Lock`` transformers holds
+    over the subsequent import does not span processes. So a rank can import a
+    file another rank is still writing and observe it as empty: the module
+    loads, but the class it should define is missing.
+
+    Only writes are dangerous. Once the cache is complete, transformers
+    compares each file against the checkpoint and copies nothing, so the
+    remaining ranks can load concurrently. This is therefore a two-step gate
+    rather than a queue: the first arrival fills the cache while holding the
+    lock, and everyone else waits for it, steps aside, then loads in parallel.
+    Cost is one fill plus one concurrent load, independent of the rank count.
+
+    Every caller must share this one lock instead of defining its own:
+    ``AutoTokenizer`` and ``AutoProcessor`` internally call
+    ``AutoConfig.from_pretrained``, so config and processor loads write
+    overlapping sets of files into the same directory.
+
+    Every path also refreshes Python's import caches before yielding:
+    ``transformers`` calls ``importlib.invalidate_caches()`` only in the
+    process that creates or copies the module files, so a rank loading files
+    another rank published can still hold a stale ``sys.path_importer_cache``
+    entry for ``HF_MODULES_CACHE``.
+
+    Args:
+        timeout: Maximum time to wait for the filling rank, in seconds.
+    """
+    with _serialize_first_hf_remote_code_load(timeout):
+        importlib.invalidate_caches()
+        yield
 
 
 @dataclass(frozen=True)
@@ -549,6 +563,7 @@ class ModelConfig(Generic[TConfig]):
     # The modeling_v2 target class to build, or None for the built-in
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -620,6 +635,8 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
+        is resolved against the selected target after the config is built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -629,6 +646,7 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
+                           'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -2003,6 +2021,7 @@ class ModelConfig(Generic[TConfig]):
     def from_pretrained(cls,
                         checkpoint_dir: str,
                         trust_remote_code=False,
+                        checkpoint_format: Optional[str] = None,
                         **kwargs):
 
         def update_sparse_attention_indexer_config(pretrained_config, kwargs):
@@ -2081,6 +2100,7 @@ class ModelConfig(Generic[TConfig]):
                 pretrained_config = load_pretrained_config(
                     checkpoint_dir,
                     trust_remote_code=trust_remote_code,
+                    checkpoint_format=checkpoint_format,
                     **kwargs,
                 )
                 # transformers 5 leaves `_name_or_path` empty when the config
@@ -2092,7 +2112,8 @@ class ModelConfig(Generic[TConfig]):
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
                 if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"
                 ]:
                     sparse_attention_config = kwargs.get(
                         'sparse_attention_config')
@@ -2366,11 +2387,25 @@ class ModelConfig(Generic[TConfig]):
                                                    architecture)
         parse_request = MoESelection.of(moe_backend_hint, moe_tactic).request()
 
+        hf_quant_config_file = cached_file(checkpoint_dir,
+                                           'hf_quant_config.json')
+        hf_quant_config_raw = None
+        if hf_quant_config_file:
+            with open(hf_quant_config_file) as f:
+                hf_quant_config_raw = json.load(f)
+        if is_foreign_hf_quant_config(hf_quant_config_raw):
+            # The checkpoint's own format lists per-tensor precisions that its
+            # model implementation reads. The file is authoritative, so an
+            # inline ModelOpt quantization_config in config.json does not
+            # apply either, and no module-wide quantization is configured.
+            logger.info(
+                "hf_quant_config.json declares quant_method="
+                f"{hf_quant_config_raw['quant_method']!r}, which is not a "
+                "ModelOpt config; leaving the checkpoint's quantization to the "
+                "model implementation")
         # quantized ckpt in modelopt format
-        if quant_config_file := cached_file(checkpoint_dir,
-                                            'hf_quant_config.json'):
-            with open(quant_config_file) as f:
-                normalized = read_modelopt_quant_config(json.load(f))
+        elif quant_config_file := hf_quant_config_file:
+            normalized = read_modelopt_quant_config(hf_quant_config_raw)
             # The file is authoritative; warn if the inline copy disagrees.
             # Done before _build_modelopt_quant_config since the builder may
             # mutate ``normalized`` via ``.update`` from quant_cfg.json.
@@ -2667,39 +2702,35 @@ class ModelConfig(Generic[TConfig]):
         """Number of full-attention layers in the model.
 
         Pure model property: independent of which KV cache manager will run.
-        For non-hybrid models this equals num_hidden_layers. For hybrid Mamba
-        models (Nemotron-hybrid, Qwen3-hybrid, Qwen4-Exp) it returns only the attention
-        count derived from the layer pattern; mamba layers are reported by
-        ``get_num_mamba_layers``.
+        For a model that declares recurrent state it counts the attention
+        layers of the declaration; recurrent layers are reported by
+        ``get_num_mamba_layers``. Otherwise it equals num_hidden_layers.
+        The model class builds the declaration from the whole config, so the
+        config needs the state geometry fields beside the layer pattern.
         """
-        cfg = self.pretrained_config
-        if is_nemotron_hybrid(cfg):
-            return cfg.hybrid_override_pattern.count("*")
-        if is_qwen3_hybrid(cfg) or is_qwen4_exp(cfg):
-            return get_qwen3_hybrid_num_attention_layers(cfg)
-        if is_kimi_linear(cfg):
-            return get_kimi_linear_num_attention_layers(cfg)
-        if is_glm5_next(cfg):
-            return get_glm5_next_num_attention_layers(cfg)
-        return cfg.num_hidden_layers
+        spec = self._recurrent_state_spec()
+        if spec is None:
+            assert self.pretrained_config is not None
+            return self.pretrained_config.num_hidden_layers
+        return sum(spec.attention_layer_mask)
 
     def get_num_mamba_layers(self) -> int:
-        """Number of Mamba / linear-attention layers (0 for non-hybrid)."""
-        cfg = self.pretrained_config
-        if is_nemotron_hybrid(cfg):
-            return cfg.hybrid_override_pattern.count("M")
-        if is_qwen3_hybrid(cfg) or is_qwen4_exp(cfg):
-            return cfg.num_hidden_layers - get_qwen3_hybrid_num_attention_layers(
-                cfg)
-        if is_kimi_linear(cfg):
-            return cfg.num_hidden_layers - get_kimi_linear_num_attention_layers(
-                cfg)
-        if is_glm5_next(cfg):
-            # From the literal layer_types list: the composite config may not
-            # carry num_hidden_layers at the top level before normalization.
-            _, kda_mask = get_glm5_next_layer_masks(cfg)
-            return sum(kda_mask)
-        return 0
+        """Number of Mamba / linear-attention layers (0 for non-hybrid).
+
+        Counted on the model's declaration; ``get_num_attention_layers`` says
+        what the config has to carry.
+        """
+        spec = self._recurrent_state_spec()
+        if spec is None:
+            return 0
+        return sum(spec.recurrent_layer_mask)
+
+    def _recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
+        """Layer kinds that the model class of ``pretrained_config`` declares."""
+        # Imported lazily: the model registry imports this module.
+        from tensorrt_llm._torch.models.modeling_utils import \
+            resolve_recurrent_state_spec
+        return resolve_recurrent_state_spec(self.pretrained_config)
 
 
 def _mirror_text_subconfig_attrs(

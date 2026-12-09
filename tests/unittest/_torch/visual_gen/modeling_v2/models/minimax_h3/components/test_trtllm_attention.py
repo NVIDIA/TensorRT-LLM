@@ -9,7 +9,12 @@ from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAtten
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
     H3TrtllmAttention,
 )
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    QuantAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -45,12 +50,11 @@ def test_h3_sage_key_smoothing():
     ]
     # A common offset changes quantization error while preserving the ideal attention weights.
     k += 32 * torch.randn((1, 1, heads, dim), device=k.device, dtype=k.dtype)
-    cfg = QuantAttentionConfig(
+    cfg = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_k=True,
     )
     args = dict(num_heads=heads, num_kv_heads=heads, head_dim=dim, dtype=q.dtype)
@@ -96,12 +100,11 @@ def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     # The PrimTS availability probe requires this binding. Native context attention uses run_context.
     monkeypatch.delattr(thop, "trtllm_gen_generation_preprocess", raising=False)
-    recipe = QuantAttentionConfig(
+    recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
@@ -173,9 +176,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = QuantAttentionConfig(
-        qk_dtype=qk_dtype, v_dtype="fp8", vc_attention=True, vc_repair_budget=0.25
-    )
+    recipe = VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=0.25)
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe), 2)
     for length in (256, 265):
         q = torch.zeros(1, length, 2, 128, dtype=torch.bfloat16, device="cuda")
@@ -194,12 +195,11 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
     from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse,fallback")
-    recipe = QuantAttentionConfig(
+    recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     skip = SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0, disabled_until_timestep=0.6)

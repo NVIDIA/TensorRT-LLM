@@ -542,15 +542,10 @@ class DeepseekV41Attention(nn.Module):
             and self.wq_a.mxfp8_allowed_backends == self.wkv.mxfp8_allowed_backends
         )
 
-    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+    def _can_fuse_prefill_weights(self) -> bool:
         return (
             getattr(self, "_fused_qkv_weight", None) is not None
             and self._fuse_prefill_projection
-            and hidden_states.shape[0] > 0
-            and hidden_states.dtype == torch.bfloat16
-            and not is_torch_compiling()
-            and not _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
-            and not _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             and all(
                 isinstance(linear.quant_method, MXFP8LinearMethod)
                 and linear.quant_method.use_cutlass
@@ -558,6 +553,53 @@ class DeepseekV41Attention(nn.Module):
                 for linear in (self.wq_a, self.wq_b, self.wkv)
             )
         )
+
+    def _can_fuse_prefill_step(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            hidden_states.shape[0] > 0
+            and hidden_states.dtype == torch.bfloat16
+            and not is_torch_compiling()
+            and not _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
+            and not _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
+        )
+
+    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+        return self._can_fuse_prefill_weights() and self._can_fuse_prefill_step(hidden_states)
+
+    def _supports_fused_query_rope(self) -> bool:
+        from .backend import CSA2TrtllmAttention
+
+        backend = self.backend
+        return (
+            isinstance(backend, CSA2TrtllmAttention)
+            and self._fuse_q_rope_projection
+            and self.qk_head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and not self.rotary_emb.is_neox
+            and self.wq_a.weight is not None
+            and self.wq_a.weight.shape[0] % 128 == 0
+            and self.wq_a.weight.shape[0] <= 8192
+            and self._fuse_q_norm_quant
+            and backend.compute_backend == "trtllm"
+            and backend.native_fp8
+            and isinstance(backend.sparse_params, CSA2Params)
+            and not backend.sparse_params.use_packed_sparse_attention
+            and self._can_fuse_prefill_weights()
+            and is_sm_100f()
+        )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the fused query RoPE GEMM and FP8 fixup kernel before serving."""
+        if (
+            max_num_tokens < 1024
+            or not self._supports_fused_query_rope()
+            or self.wq_b.weight is None
+            or not self.wq_b.weight.is_cuda
+        ):
+            return 0
+        from .query_projection import prewarm_query_gemm_rope
+
+        return prewarm_query_gemm_rope(self.wq_b.weight.device, quantize=True, fixup=True)
 
     def _project_query_and_swa(
         self,
@@ -1859,21 +1901,11 @@ class DeepseekV41Attention(nn.Module):
         # Captured context tiles use generation FMHA instead of the shared Q/KV context scale.
         fused_query = (
             hidden_states.shape[0] >= 1024
-            and self._fuse_q_rope_projection
             and attn_metadata.num_ctx_tokens >= 1024
             and not attn_metadata.is_cuda_graph
-            and self.qk_head_dim == 512
-            and self.qk_rope_head_dim == 64
-            and not self.rotary_emb.is_neox
-            and self.wq_a.weight.shape[0] % 128 == 0
-            and self.wq_a.weight.shape[0] <= 8192
-            and self._fuse_q_norm_quant
-            and self.backend.compute_backend == "trtllm"
-            and self.backend.native_fp8
-            and not self.backend.sparse_params.use_packed_sparse_attention
-            and self._can_fuse_prefill_projection(hidden_states)
+            and self._supports_fused_query_rope()
+            and self._can_fuse_prefill_step(hidden_states)
             and not torch.cuda.is_current_stream_capturing()
-            and is_sm_100f()
         )
         # A direct-decode forward leaves the query RoPE to its attention launch.
         extra_width = 0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk

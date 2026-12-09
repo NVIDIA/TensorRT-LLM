@@ -42,11 +42,10 @@ from tensorrt_llm.logger import logger
 from ...llmapi._load_balance_env import uses_collective_shutdown
 from ...llmapi.utils import logger_debug
 from ..executor import GenerationExecutor
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
 from ..result import GenerationResult
 from ..rpc_proxy_mixin import RpcExecutorMixin
-from ..utils import EngineDeadError, RequestError
+from ..utils import EngineDeadError, PostprocWorkerConfig, RequestError
 from .gpu_worker import RayGPUWorker, RayWorkerWrapper
 
 __all__ = [
@@ -261,13 +260,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if state:
                 # Report the group gate without queueing behind a blocking actor
                 # operation. Recovery checks must still query the actual worker.
-                return [
-                    ray.put({
-                        "state":
-                        state,
-                        "parked_tags": [] if state == "failed" else parked_tags
-                    }) for _ in workers
-                ]
+                status: dict[str, object] = {
+                    "state": state,
+                    "parked_tags": parked_tags,
+                }
+                if state == "failed":
+                    status.update(parked_tags=[], failure_reason="sleep_wakeup")
+                return [ray.put(status) for _ in workers]
 
         refs = []
         for w in workers:

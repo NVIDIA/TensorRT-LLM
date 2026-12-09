@@ -2809,14 +2809,17 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings():
 
 @pytest.fixture
 def fused_context_cache(request):
-    """Manager with SWA-only, Full and Reuse layers (index_topk 512) and four requests to prefill."""
+    """Manager with SWA-only, Full and Reuse layers (index_topk 512) and requests to prefill."""
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import DataType, SamplingConfig
     from tensorrt_llm.bindings.internal.batch_manager import CacheType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    ratio = request.param
+    if isinstance(request.param, tuple):
+        ratio, lengths, max_num_tokens = request.param
+    else:
+        ratio, lengths, max_num_tokens = request.param, (2300, 1, 640, 129), 8192
     layout = CSA2Layout((0, ratio, ratio), (1,), (1,), index_topk=512, window_size=128)
     manager = CSA2CacheManager(
         KvCacheConfig(
@@ -2831,29 +2834,31 @@ def fused_context_cache(request):
         tokens_per_block=128,
         mapping=Mapping(),
         max_seq_len=4096,
-        max_batch_size=4,
+        max_batch_size=len(lengths),
         max_input_len=4096,
-        max_num_tokens=8192,
+        max_num_tokens=max_num_tokens,
         dtype=DataType.BF16,
         vocab_size=1024,
     )
     requests = []
-    for request_id, length in zip((21, 22, 23, 24), (2300, 1, 640, 129)):
-        llm_request = LlmRequest(
-            request_id=request_id,
-            max_new_tokens=4,
-            input_tokens=list(range(length)),
-            sampling_config=SamplingConfig(),
-            is_streaming=False,
-        )
-        assert manager.prepare_context(llm_request)
-        assert manager.resize_context(llm_request, llm_request.context_chunk_size)
-        requests.append(llm_request)
-    manager._stream.synchronize()
-    yield manager, requests
-    for llm_request in requests:
-        manager.free_resources(llm_request)
-    manager.shutdown()
+    try:
+        for request_id, length in enumerate(lengths, start=21):
+            llm_request = LlmRequest(
+                request_id=request_id,
+                max_new_tokens=4,
+                input_tokens=list(range(length)),
+                sampling_config=SamplingConfig(),
+                is_streaming=False,
+            )
+            assert manager.prepare_context(llm_request)
+            requests.append(llm_request)
+            assert manager.resize_context(llm_request, llm_request.context_chunk_size)
+        manager._stream.synchronize()
+        yield manager, requests
+    finally:
+        for llm_request in requests:
+            manager.free_resources(llm_request)
+        manager.shutdown()
 
 
 def _fused_context_layers(layout):
@@ -3066,7 +3071,11 @@ def _prefill_outputs(layers, manager, requests, hidden):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.metadata import KVCacheParams
 
-    metadata = CSA2TrtllmMetadata(max_num_requests=4, max_num_tokens=8192, kv_cache_manager=manager)
+    metadata = CSA2TrtllmMetadata(
+        max_num_requests=manager.max_batch_size,
+        max_num_tokens=manager.max_num_tokens,
+        kv_cache_manager=manager,
+    )
     metadata.request_ids = [request.py_request_id for request in requests]
     metadata.num_contexts = len(requests)
     metadata.prompt_lens = [request.prompt_len for request in requests]
@@ -3127,6 +3136,113 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
         previous_error = (previous.float() - expected.float()).norm() / expected.float().norm()
         assert error <= max(previous_error * 1.01, 0.02), (error, previous_error)
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (1024,), 1024)], indirect=True)
+@torch.inference_mode()
+def test_fused_query_rope_prewarm_avoids_first_use_compiles(
+    monkeypatch: pytest.MonkeyPatch, fused_context_cache: tuple
+) -> None:
+    """DecoderWarmup's decode-kernel prewarm compiles query_gemm_rope and _fixup_fp8_query once
+    for eligible layers (including the i64 N>=2^31 boundary) and skips ineligible configs."""
+    from typing import Any
+
+    import cutlass.cute as cute
+    import triton
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    manager, requests = fused_context_cache
+    max_num_tokens = manager.max_num_tokens
+    fixup_caches = query_projection._fixup_fp8_query.device_caches
+    saved_fixup_caches = {dev: dict(entry[0]) for dev, entry in fixup_caches.items()}
+    try:
+        torch.manual_seed(79)
+        layers, weights = _native_context_layers(manager.layout)
+        bf16_layers, _ = _native_context_layers(manager.layout, "auto", weights)
+        for model in layers:
+            model._unit_scale_context_query = False
+        hidden = torch.randn(
+            sum(req.prompt_len for req in requests), 256, device="cuda", dtype=torch.bfloat16
+        )
+
+        cute_compiles: list[str] = []
+        triton_compiles: list[str] = []
+        orig_cute_compile = cute.compile
+        prev_triton_hook = triton.knobs.runtime.jit_post_compile_hook
+
+        def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+            return orig_cute_compile(fn, *args, **kwargs)
+
+        def spy_triton_compile(*args: Any, **kwargs: Any) -> Any:
+            fn = kwargs.get("fn")
+            triton_compiles.append(
+                getattr(fn, "name", getattr(getattr(fn, "fn", fn), "__name__", str(fn)))
+            )
+            return prev_triton_hook(*args, **kwargs) if prev_triton_hook is not None else None
+
+        monkeypatch.setattr(cute, "compile", spy_cute_compile)
+        monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", spy_triton_compile)
+
+        def run_decode_prewarm(module_layers: list[nn.Module], token_limit: int) -> None:
+            warmup = decoder_warmup(
+                decoder_config(max_num_tokens=token_limit),
+                model=torch.nn.ModuleList(module_layers),
+            )
+            warmup._prewarm_model_decode_kernels(None)
+
+        monkeypatch.setattr(query_projection, "_COMPILED", {})
+        if hasattr(query_projection, "_FIXUP_PREWARMED"):
+            monkeypatch.setattr(query_projection, "_FIXUP_PREWARMED", set())
+        for entry in fixup_caches.values():
+            entry[0].clear()
+
+        run_decode_prewarm(bf16_layers, 2048)
+        run_decode_prewarm(layers, 1023)
+        assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+
+        run_decode_prewarm(layers, max_num_tokens)
+        assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" in triton_compiles, triton_compiles
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        dispatched: set[str] = set()
+        for fn_name in ("query_gemm_rope", "fixup_fp8_query"):
+
+            def spy_dispatch(
+                *args: Any,
+                _orig: Any = getattr(query_projection, fn_name),
+                _name: str = fn_name,
+                **kwargs: Any,
+            ) -> Any:
+                dispatched.add(_name)
+                return _orig(*args, **kwargs)
+
+            monkeypatch.setattr(query_projection, fn_name, spy_dispatch)
+
+        _prefill_outputs(layers, manager, requests, hidden)
+
+        assert {"query_gemm_rope", "fixup_fp8_query"}.issubset(dispatched), dispatched
+        assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+
+        tiny_q = torch.zeros((1,), dtype=torch.bfloat16, device="cuda")
+        tiny_quant_q = torch.zeros((1,), dtype=torch.float8_e4m3fn, device="cuda")
+        unit_scale = torch.ones((1,), dtype=torch.float32, device="cuda")
+        query_projection._fixup_fp8_query.warmup(
+            tiny_q, tiny_quant_q, unit_scale, 1 << 31, 1024, grid=(1,)
+        )
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+    finally:
+        for dev, entry in fixup_caches.items():
+            entry[0].clear()
+            if dev in saved_fixup_caches:
+                entry[0].update(saved_fixup_caches[dev])
 
 
 @skip_no_fused_context

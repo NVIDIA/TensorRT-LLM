@@ -39,10 +39,10 @@ from ...llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
 from ...llmapi.tokenizer import TokenizerBase
 from ...llmapi.utils import configure_cpu_affinity
 from ..base_worker import BaseWorker
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
 from ..result import GenerationResult
 from ..rpc_worker_mixin import RpcWorkerMixin
+from ..utils import PostprocWorkerConfig
 
 if TYPE_CHECKING:
     from tensorrt_llm.logger import Logger

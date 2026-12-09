@@ -43,6 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -1197,9 +1199,9 @@ def resolve_hf_chat_template(
 
 # Model types whose chats mistral-common renders: the checkpoints the
 # Mistral-native format (checkpoint_format "mistral" or "mistral_large_3")
-# loads. Their tokenizer is a MistralTokenizer, and the renderer returns
-# token ids.
-NATIVE_MISTRAL_MODEL_TYPES = frozenset(("mistral_common", ))
+# loads, and Mistral Large 4, whose config names its own model type. Their
+# tokenizer is a MistralTokenizer, and the renderer returns token ids.
+NATIVE_MISTRAL_MODEL_TYPES = frozenset(("mistral_common", "mistral_large_4"))
 
 
 def renders_from_loaded_media(model_type: Optional[str]) -> bool:
@@ -1462,6 +1464,9 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
         return tokenizer.apply_chat_template(
