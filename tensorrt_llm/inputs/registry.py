@@ -242,6 +242,11 @@ class BaseMultimodalInputProcessor(ABC):
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
 
+    # Whether `__call__` decodes encoded video bytes with the processor's own
+    # decoder. The encoded size limit of the standard decoder then does not
+    # apply to the caller's own bytes, files and data URIs.
+    decodes_video_bytes: ClassVar[bool] = False
+
     # Set by `_init_tokenization_cache`; None (no cache) for a processor that
     # never calls it.
     _prefix_token_cache: Optional[PrefixTokenCache] = None
@@ -1915,9 +1920,12 @@ def create_input_processor_with_hash(
             values = []
             for item in items:
                 if isinstance(item, (bytes, str, Path)):
-                    # The video decoder rejects an item over the encoded size
-                    # limit, so do not read one.
-                    item = read_media_bytes(item, limited=loader is None)
+                    # The standard video decoder rejects an item over the
+                    # encoded size limit, so do not read one.
+                    item = read_media_bytes(
+                        item,
+                        limited=loader is None
+                        and not input_processor.decodes_video_bytes)
                     if loader:
                         item = loader.load_bytes(item)
                     else:

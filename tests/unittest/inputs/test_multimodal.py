@@ -1211,6 +1211,45 @@ def test_clip_decoded_by_the_processor_is_keyed_by_its_source_bytes() -> None:
     assert clip.raw_bytes_hash is None
 
 
+def test_clip_decoded_by_the_processor_has_no_encoded_size_limit(tmp_path, monkeypatch) -> None:
+    clip = VideoData(np.zeros((2, 4, 4, 3), dtype=np.uint8), {"frames_indices": [0, 1]})
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"encoded")
+    monkeypatch.setattr("tensorrt_llm.inputs.media_io._MAX_RESPONSE_BYTES", 4)
+
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs, sampling_params):
+            assert inputs["multi_modal_data"]["video"] == [b"encoded"]
+            inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
+            return super().__call__(inputs, sampling_params)
+
+    def opened(*args, **kwargs):
+        raise AssertionError("Oversized file was opened")
+
+    def process(decodes_video_bytes):
+        processor = Processor()
+        processor.decodes_video_bytes = decodes_video_bytes
+        request = {"prompt": "unused", "multi_modal_data": {"video": [path]}}
+        return create_input_processor_with_hash(processor)(request, None)[1]
+
+    def assert_not_opened(decodes_video_bytes):
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", opened)
+            with pytest.raises(ValueError, match="maximum allowed size"):
+                process(decodes_video_bytes)
+
+    # The standard decoder would reject this file, so it is not opened.
+    assert_not_opened(False)
+    # A processor with its own decoder gets the caller's file whole.
+    assert len(process(True)["multimodal_input"].multimodal_hashes) == 1
+    # Kimi K2.5 decodes clips itself. Kimi K3 derives from it but takes images only.
+    from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3InputProcessor
+    from tensorrt_llm._torch.models.modeling_kimi_k25 import KimiK25InputProcessor
+
+    assert KimiK25InputProcessor.decodes_video_bytes is True
+    assert_not_opened(KimiK3InputProcessor.decodes_video_bytes)
+
+
 def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypatch):
     def processor(path=tmp_path, **settings):
         result = _KwargsHashFakeProcessor(_model_path=path, **settings)
