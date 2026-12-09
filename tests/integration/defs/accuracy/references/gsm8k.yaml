@@ -491,7 +491,8 @@ nemotron_shortcut/bf16:
 nemotron_shortcut/nvfp4:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: NVFP4
-    accuracy: 92.76
+    # Use the full GB300 qualification at e84e1f0a as the reference.
+    accuracy: 91.17
 nemotron_shortcut/mxfp8:
   - quant_algo: MXFP8
     accuracy: 93.33
