@@ -150,48 +150,49 @@ def _decode_video(video_src: Union[str, bytes], sample_fps: float) -> VideoData:
         import cv2
 
         _tmp_video_path = None
-        if isinstance(video_src, bytes):
-            fd, tmp = tempfile.mkstemp(suffix=".mp4")
-            os.close(fd)
-            try:
-                with open(tmp, "wb") as f:
+        cap = None
+        try:
+            if isinstance(video_src, bytes):
+                fd, _tmp_video_path = tempfile.mkstemp(suffix=".mp4")
+                os.close(fd)
+                with open(_tmp_video_path, "wb") as f:
                     f.write(video_src)
-            except OSError:
-                os.unlink(tmp)
-                raise
-            video_src = tmp
-            _tmp_video_path = tmp
+                video_src = _tmp_video_path
 
-        cap = cv2.VideoCapture(video_src)
-        avg_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap = cv2.VideoCapture(video_src)
+            avg_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        effective_fps = min(sample_fps, avg_fps)
-        sampled_n = max(round(total_frames * effective_fps / avg_fps), 1)
+            effective_fps = min(sample_fps, avg_fps)
+            sampled_n = max(round(total_frames * effective_fps / avg_fps), 1)
 
-        frame_inds = np.linspace(0, total_frames - 1, sampled_n).round().astype(int).tolist()
+            frame_inds = np.linspace(0, total_frames - 1, sampled_n).round().astype(int).tolist()
 
-        target_frame_inds = set(frame_inds)
-        max_frame_ind = max(frame_inds)
-        all_frames: Dict[int, Any] = {}
-        frame_ind = 0
-        while frame_ind <= max_frame_ind:
-            grabbed = cap.grab()
-            if not grabbed:
-                break
-            if frame_ind in target_frame_inds:
-                ret, frame = cap.retrieve()
-                if ret:
-                    all_frames[frame_ind] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame_ind += 1
-        cap.release()
-
-        # Clean up temp file created from bytes input
-        if _tmp_video_path is not None:
+            target_frame_inds = set(frame_inds)
+            max_frame_ind = max(frame_inds)
+            all_frames: Dict[int, Any] = {}
+            frame_ind = 0
+            while frame_ind <= max_frame_ind:
+                grabbed = cap.grab()
+                if not grabbed:
+                    break
+                if frame_ind in target_frame_inds:
+                    ret, frame = cap.retrieve()
+                    if ret:
+                        all_frames[frame_ind] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame_ind += 1
+        finally:
+            # Every exit releases the capture and removes the temp file
+            # created from bytes input, also when the release fails.
             try:
-                os.unlink(_tmp_video_path)
-            except OSError:
-                pass
+                if cap is not None:
+                    cap.release()
+            finally:
+                if _tmp_video_path is not None:
+                    try:
+                        os.unlink(_tmp_video_path)
+                    except OSError:
+                        pass
 
         sampled_frame_inds = [i for i in frame_inds if i in all_frames]
         frames_pil = [Image.fromarray(all_frames[i]) for i in sampled_frame_inds]

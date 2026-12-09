@@ -34,6 +34,7 @@ forwards without loading a checkpoint.
 """
 
 import os
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -403,6 +404,30 @@ def test_kimi_chat_template_image_with_video(opening):
             },
             sampling_params=None,
         )
+
+
+@pytest.mark.cpu_only
+def test_kimi_failed_opencv_decode_removes_its_temporary_file(monkeypatch, tmp_path):
+    import cv2
+
+    from tensorrt_llm._torch.models import modeling_kimi_k25
+
+    class FailingCapture:
+        def __init__(self, path):
+            assert os.path.getsize(path) == 4
+
+        def get(self, prop):
+            raise cv2.error("decode failed")
+
+        def release(self):
+            raise cv2.error("release failed")  # The file goes all the same.
+
+    monkeypatch.setitem(sys.modules, "decord", None)  # Take the OpenCV path.
+    monkeypatch.setattr(cv2, "VideoCapture", FailingCapture)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(cv2.error, match="release failed"):
+        modeling_kimi_k25._decode_video(b"clip", 2.0)
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.cpu_only
