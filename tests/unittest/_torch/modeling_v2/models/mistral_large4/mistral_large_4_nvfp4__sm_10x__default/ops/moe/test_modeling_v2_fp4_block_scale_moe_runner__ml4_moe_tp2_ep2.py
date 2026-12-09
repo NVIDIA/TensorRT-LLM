@@ -28,7 +28,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     fp4_block_scale_moe_runner as moe,
 )
 
-__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2", "~/tests/unittest/_torch/modeling_v2/moe"]
+__extra_import_path__ = [
+    "~/tests/unittest/_torch/modeling_v2",
+    "~/tests/unittest/_torch/modeling_v2/moe",
+]
 from _fp4_moe_test_utils import (  # noqa: E402
     DEV,
     E2M1_MAX,
@@ -264,10 +267,10 @@ def test_ml4_layout_helpers_match_at_i3072_i1536_i6144() -> None:
     # (rows, scale_cols) for FC1 [2I, H/16=384] and FC2 [H=6144, I/16]
     shapes = (
         (12288, 384),  # I=6144 FC1
-        (6144, 384),   # I=6144 FC2 / I=3072 FC1
-        (6144, 192),   # I=3072 FC2
-        (3072, 384),   # I=1536 FC1
-        (6144, 96),    # I=1536 FC2
+        (6144, 384),  # I=6144 FC2 / I=3072 FC1
+        (6144, 192),  # I=3072 FC2
+        (3072, 384),  # I=1536 FC1
+        (6144, 96),  # I=1536 FC2
     )
     for rows, cols in shapes:
         x = torch.randint(0, 256, (2, rows, cols), dtype=torch.uint8, device=DEV, generator=gen)
@@ -452,7 +455,9 @@ def test_ml4_tp2_ep2_4rank_partial_sum_and_controls(certifying) -> None:  # noqa
     # width I=6144, slice each into tp=0 [0:3072] and tp=1 [3072:6144], run the
     # op on each quadrant and accumulate both kernel partials and full-width ref.
     g2_by_t: dict[int, float] = {}
-    full_ref_by_t = {t: torch.zeros(t, _ML4_H, dtype=torch.float32, device=DEV) for t in token_counts}
+    full_ref_by_t = {
+        t: torch.zeros(t, _ML4_H, dtype=torch.float32, device=DEV) for t in token_counts
+    }
     quad_parts: dict[int, list[torch.Tensor]] = {t: [] for t in token_counts}
     worst_quad = (0.0, 0.0)
     control_saved = None
@@ -545,7 +550,10 @@ def test_ml4_tp2_ep2_4rank_partial_sum_and_controls(certifying) -> None:  # noqa
                             local_num_experts=64,
                         ).to(torch.bfloat16)
                     qm = _compare_ml4(y, q_ref, inter=3072)
-                    worst_quad = (max(worst_quad[0], qm["elt_ulp"]), max(worst_quad[1], qm["rms_ulp"]))
+                    worst_quad = (
+                        max(worst_quad[0], qm["elt_ulp"]),
+                        max(worst_quad[1], qm["rms_ulp"]),
+                    )
 
             # Negative controls on quadrant (ep=1, tp=0) at T=256.
             if ep_rank == 1 and tp_rank == 0:
@@ -664,24 +672,34 @@ def test_ml4_tp2_ep2_4rank_partial_sum_and_controls(certifying) -> None:  # noqa
         # Sum in fp32
         sum_fp32 = sum(p.float() for p in parts).to(torch.bfloat16)
         m_fp32 = _compare_ml4(sum_fp32, exp_full, inter=6144)
-        worst_fp32_sum = (max(worst_fp32_sum[0], m_fp32["elt_ulp"]), max(worst_fp32_sum[1], m_fp32["rms_ulp"]))
+        worst_fp32_sum = (
+            max(worst_fp32_sum[0], m_fp32["elt_ulp"]),
+            max(worst_fp32_sum[1], m_fp32["rms_ulp"]),
+        )
 
         # Running bf16 sum in rank order (as an all-reduce accumulates)
         acc = parts[0].clone()
         for p in parts[1:]:
             acc = (acc + p).to(torch.bfloat16)
         m_bf16 = _compare_ml4(acc, exp_full, inter=6144)
-        worst_bf16_sum = (max(worst_bf16_sum[0], m_bf16["elt_ulp"]), max(worst_bf16_sum[1], m_bf16["rms_ulp"]))
+        worst_bf16_sum = (
+            max(worst_bf16_sum[0], m_bf16["elt_ulp"]),
+            max(worst_bf16_sum[1], m_bf16["rms_ulp"]),
+        )
 
         if t >= 256:
             # Dropping any one quadrant must fail far outside the 2 ulp RMS gate.
             for drop in range(4):
-                partial = sum(p.float() for i, p in enumerate(parts) if i != drop).to(torch.bfloat16)
+                partial = sum(p.float() for i, p in enumerate(parts) if i != drop).to(
+                    torch.bfloat16
+                )
                 _, rms = _dev(partial, exp_full)
                 assert rms > 50.0, f"dropping quadrant {drop} at T={t} only {rms:.1f} rms ulp off"
                 min_drop_rms = min(min_drop_rms, rms)
             # Duplicating quadrant 0 in place of quadrant 3 must also fail far outside the gate.
-            dup_sum = (parts[0].float() * 2 + parts[1].float() + parts[2].float()).to(torch.bfloat16)
+            dup_sum = (parts[0].float() * 2 + parts[1].float() + parts[2].float()).to(
+                torch.bfloat16
+            )
             _, dup_rms = _dev(dup_sum, exp_full)
             assert dup_rms > 50.0, f"duplicating quadrant 0 at T={t} only {dup_rms:.1f} rms ulp off"
             min_dup_rms = min(min_dup_rms, dup_rms)
@@ -818,7 +836,12 @@ def test_cuda_graph_capture_and_replay(
                     local_expert_offset=offset,
                     local_num_experts=local_experts,
                 ).to(torch.bfloat16)
-            live_rows = int(((fresh_ids >= offset) & (fresh_ids < offset + local_experts)).any(dim=1).sum().item())
+            live_rows = int(
+                ((fresh_ids >= offset) & (fresh_ids < offset + local_experts))
+                .any(dim=1)
+                .sum()
+                .item()
+            )
             _compare_ml4(graph_out, ref_out, inter=inter, check_rms=(live_rows >= 4))
 
     print(f"  test_cuda_graph_capture_and_replay[{layout}] OK (batches={batches})")
@@ -1098,7 +1121,15 @@ def test_ml4_tp2_ep2_autotuner_warmup(clear_autotuner_cache, certifying) -> None
     _, _, x0, ids0, wts0, g20, _, _, _ = cases[64]
     with true_fp32_matmul():
         ref64 = moe.reference(
-            x0, ids0, wts0, ref["up"], ref["gate"], ref["down"], g20, local_expert_offset=0, local_num_experts=64
+            x0,
+            ids0,
+            wts0,
+            ref["up"],
+            ref["gate"],
+            ref["down"],
+            g20,
+            local_expert_offset=0,
+            local_num_experts=64,
         ).to(torch.bfloat16)
     _compare_ml4(cold[(0, 64)], ref64, inter=3072)
 

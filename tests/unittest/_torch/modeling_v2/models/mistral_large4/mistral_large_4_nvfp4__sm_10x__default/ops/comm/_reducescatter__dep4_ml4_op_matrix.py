@@ -463,7 +463,9 @@ def check_round_trip_with_allgather_and_padding_slice() -> None:
     torch.cuda.synchronize()
     expected_gathered = torch.cat(
         [
-            t if t.shape[0] == padded else torch.nn.functional.pad(t, [0, 0, 0, padded - t.shape[0]])
+            t
+            if t.shape[0] == padded
+            else torch.nn.functional.pad(t, [0, 0, 0, padded - t.shape[0]])
             for t in own
         ],
         dim=0,
@@ -720,7 +722,9 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     RANK = rank
     WORLD = world
     GROUP = list(range(WORLD))
-    ALLGATHER = lambda x: torch.ops.trtllm.allgather_pg(x, None, GROUP, PG_BOXED)
+
+    def ALLGATHER(x):
+        return torch.ops.trtllm.allgather_pg(x, None, GROUP, PG_BOXED)
 
     sys.path.insert(0, str(_MODELING_V2_TESTS))
     from _validating import validating as _validating_cm
@@ -754,7 +758,9 @@ def _run_one_mpi_rank() -> int:
     RANK = rank
     WORLD = world
     GROUP = list(range(WORLD))
-    ALLGATHER = lambda x: torch.ops.trtllm.allgather(x, None, GROUP)
+
+    def ALLGATHER(x):
+        return torch.ops.trtllm.allgather(x, None, GROUP)
 
     sys.path.insert(0, str(_MODELING_V2_TESTS))
     from _validating import validating as _validating_cm
@@ -863,9 +869,7 @@ def _spawn_mpi_ranks() -> None:
         _MPI_WORKER_FLAG,
     ]
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in _SLURM_STEP_VARS and k != "TLLM_DISABLE_MPI"
+        k: v for k, v in os.environ.items() if k not in _SLURM_STEP_VARS and k != "TLLM_DISABLE_MPI"
     }
     env["CUDA_VISIBLE_DEVICES"] = devices
     print(f"[launcher] {' '.join(command)}", flush=True)

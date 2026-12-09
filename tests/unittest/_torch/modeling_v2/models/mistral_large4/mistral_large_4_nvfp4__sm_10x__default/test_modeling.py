@@ -28,7 +28,11 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default import (  # noqa: E501
     MistralLarge4DefaultModelingV2,
     ModelingV2MistralLarge4Nvfp4Sm10xDefault,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default import (
     modeling as M,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default import (
     weights as W,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
@@ -648,9 +652,37 @@ def test_mocked_forward_exercises_layout_collectives_and_moe_slices(
         return x[: x.shape[0] // len(group)].clone()
 
     def _spy_moe(
-        _r0, _r1, xq, xs, fc1_w, fc1_s, _b0, _b1, _b2, _b3, fc2_w, fc2_s, _b4, o1, o1g, o2,
-        num_experts, topk, _g0, _g1, moe_inter, expert_offset, local_experts, _p0,
-        routing_method, do_finalize, act_type, *, topk_weights, topk_ids, tune_max_num_tokens,
+        _r0,
+        _r1,
+        xq,
+        xs,
+        fc1_w,
+        fc1_s,
+        _b0,
+        _b1,
+        _b2,
+        _b3,
+        fc2_w,
+        fc2_s,
+        _b4,
+        o1,
+        o1g,
+        o2,
+        num_experts,
+        topk,
+        _g0,
+        _g1,
+        moe_inter,
+        expert_offset,
+        local_experts,
+        _p0,
+        routing_method,
+        do_finalize,
+        act_type,
+        *,
+        topk_weights,
+        topk_ids,
+        tune_max_num_tokens,
     ):
         calls["moe"].append(
             dict(

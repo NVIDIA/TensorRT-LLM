@@ -62,8 +62,7 @@ try:
 except ImportError:
     _repo = Path(__file__).resolve().parents[6]
     _path = (
-        _repo
-        / "tensorrt_llm/_torch/modeling_v2/models/mistral_large4/"
+        _repo / "tensorrt_llm/_torch/modeling_v2/models/mistral_large4/"
         "mistral_large_4_nvfp4__sm_10x__default/weights.py"
     )
     _spec = importlib.util.spec_from_file_location(_WEIGHTS_MODULE, _path)
@@ -223,7 +222,9 @@ class _Shell(nn.Module):
             # LMHead.__init__ forces tensor_parallel_mode=None under attention DP regardless of
             # enable_lm_head_tp_in_adp, keeping full [vocab, hidden] weights on every rank.
             replicated = mapping.enable_attention_dp
-            lm_rows = config["vocab_size"] if replicated else config["vocab_size"] // mapping.tp_size
+            lm_rows = (
+                config["vocab_size"] if replicated else config["vocab_size"] // mapping.tp_size
+            )
         self.lm_head = nn.Module()
         self.lm_head.weight = nn.Parameter(
             torch.empty(lm_rows, config["hidden_size"], dtype=torch.bfloat16, device=device),
@@ -407,9 +408,7 @@ def test_full_config_layer_sets_shapes_and_dtypes(layout: str, rank: int):
         "ssmax_b": {i: (at.heads,) for i in every},
         "wkv_a": {i: (512 if i in nope else 576, 6144) for i in every if i not in sharers},
         "kv_a_norm": {i: (512,) for i in every if i not in sharers},
-        "wkv_b": {
-            i: (at.heads * (256 if i in nope else 192), 512) for i in every
-        },
+        "wkv_b": {i: (at.heads * (256 if i in nope else 192), 512) for i in every},
         "wo": {i: (6144, at.heads * 128) for i in every},
         "wo_s": {i: (WT.sf_words(at.heads * 128), 6144) for i in every},
         "ffn_norm": {i: (6144,) for i in every},
@@ -425,9 +424,7 @@ def test_full_config_layer_sets_shapes_and_dtypes(layout: str, rank: int):
         "mlp_gu": {i: (2 * (at.dense if i == 0 else at.shared), 6144) for i in every},
         "mlp_gu_s": {i: (12, 2 * (at.dense if i == 0 else at.shared)) for i in every},
         "mlp_dn": {i: (6144, at.dense if i == 0 else at.shared) for i in every},
-        "mlp_dn_s": {
-            i: (WT.sf_words(at.dense if i == 0 else at.shared), 6144) for i in every
-        },
+        "mlp_dn_s": {i: (WT.sf_words(at.dense if i == 0 else at.shared), 6144) for i in every},
         "router": {i: (128, 6144) for i in moe},
         "fc1_w": {i: (at.local_experts, 2 * at.moe_inter, 3072) for i in moe},
         "fc1_s": {i: (at.local_experts, 2 * at.moe_inter, 384) for i in moe},
@@ -486,9 +483,10 @@ def test_nvfp4_runner_alignment_and_layout_on_meta(moe_inter: int):
             hidden,
             moe_inter // 2,
         )
-        assert WT.fc2_scales(
-            torch.empty(hidden, fc2_sc_cols, dtype=torch.float8_e4m3fn)
-        ).shape == (hidden, fc2_sc_cols)
+        assert WT.fc2_scales(torch.empty(hidden, fc2_sc_cols, dtype=torch.float8_e4m3fn)).shape == (
+            hidden,
+            fc2_sc_cols,
+        )
 
 
 @_EACH_LAYOUT
@@ -924,8 +922,12 @@ def test_tiny_expert_halves_are_up_then_gate(layout: str):
     assert torch.equal(codes[0::2], ck[f"layers.4.experts.{global_e}.w3.weight"][mine])
     assert torch.equal(codes[1::2], ck[f"layers.4.experts.{global_e}.w1.weight"][mine])
     scales = _unswizzled(_bytes(w["l4_fc1_s"][slot]))[unshuffle]
-    assert torch.equal(scales[0::2], _bytes(ck[f"layers.4.experts.{global_e}.w3.weight_scale"][mine]))
-    assert torch.equal(scales[1::2], _bytes(ck[f"layers.4.experts.{global_e}.w1.weight_scale"][mine]))
+    assert torch.equal(
+        scales[0::2], _bytes(ck[f"layers.4.experts.{global_e}.w3.weight_scale"][mine])
+    )
+    assert torch.equal(
+        scales[1::2], _bytes(ck[f"layers.4.experts.{global_e}.w1.weight_scale"][mine])
+    )
 
 
 @_EACH_LAYOUT
@@ -1038,9 +1040,7 @@ def test_tiny_load_streams_from_shard_files_and_skips_vision_draft_and_off_rank_
                 )
                 assert shape == (stored[0], width)
             else:
-                assert idx == slice(
-                    d.moe_tp_rank * d.moe_inter, (d.moe_tp_rank + 1) * d.moe_inter
-                )
+                assert idx == slice(d.moe_tp_rank * d.moe_inter, (d.moe_tp_rank + 1) * d.moe_inter)
                 assert shape == (d.moe_inter, stored[1])
         else:
             assert key not in reads, (layout, key)
@@ -1120,9 +1120,7 @@ def test_tiny_load_refusals():
             dict(ck),
         )
     with pytest.raises(AssertionError, match="output.weight"):
-        W.MODEL_WEIGHTS.load(
-            _Shell(_TINY, "tp4", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck)
-        )
+        W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck))
     # Unknown extra tensor fails coverage.
     extra = dict(ck)
     extra["layers.2.attention.unexpected.weight"] = torch.zeros(4)
@@ -1131,7 +1129,9 @@ def test_tiny_load_refusals():
     # Missing required tensor fails before streaming.
     missing = dict(ck)
     del missing["layers.3.experts.1.w1.weight"]
-    with pytest.raises(AssertionError, match="checkpoint key missing: layers.3.experts.1.w1.weight"):
+    with pytest.raises(
+        AssertionError, match="checkpoint key missing: layers.3.experts.1.w1.weight"
+    ):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), missing)
     # Non-UE8M0 FP8 block scale fails.
     bad_sf = dict(ck)
