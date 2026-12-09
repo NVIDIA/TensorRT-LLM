@@ -42,8 +42,7 @@ python models/qwen_image_edit.py --visual_gen_args configs/qwen-image-edit-2511-
 python models/hunyuan_t2v.py --visual_gen_args configs/hunyuan-t2v-fp8-1gpu.yaml
 ```
 
-See the [MiniMax-H3 notes](../../docs/source/models/visual-generation.md#minimax-h3-notes)
-for supported tasks, the TRTLLM attention restriction, and checkpoint licensing.
+The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory; obtain legal approval before downloading or running the weights.
 
 Install deps from the repo root: `pip install -r requirements-dev.txt`.
 
@@ -76,3 +75,9 @@ The Python API uses existing `MediaRef` slots with role `reference`,
 The BF16 Ref2VA example uses eager execution and TRTLLM normalization and SwiGLU kernels.
 Ref2VA references condition content rather than anchoring the first/last frame;
 the default output canvas is 768×1344 regardless of reference dimensions.
+
+### MiniMax-H3 and FastH3 limits
+
+- **Ulysses attention**: MiniMax-H3 with Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes are rejected at load.
+- **TRTLLM sparse routes**: A per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe (`algorithm: sage_attention`) to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
+- **FastH3**: Supports text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.

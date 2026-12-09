@@ -247,7 +247,18 @@ configured environment variable takes precedence.
 | `DG_JIT_CACHE_DIR` | `$HOME/.deep_gemm` | `deep_gemm` |
 | `TLLM_JIT_SHARE_DIR` | Not set: `/tmp/tllm-jit-<uid>/<launch>` for a launch of several processes per node (see below) | Not set (one directory per launch, see below) |
 | `TRTLLM_DG_CACHE_DIR` | Disabled | `trtllm_deep_gemm` |
+| `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
+
+The TRTLLM-Gen FMHA JIT cache reuses NVRTC-compiled kernels across processes by
+default. Set `TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable it. The key
+includes the Gen build signature, CUDA and CUTLASS version headers, and the NVRTC
+version. In-place edits of headers can leave the key unchanged and cause stale
+cache hits. Entries contain executable GPU code, so only trusted accounts may
+modify them or redirect the cache path through its parent directories or
+symlinks. Cross-account reuse requires granting read access. Cache cleanup is
+manual. Stop processes using the cache, then delete the effective cache
+directory or delete a single signature subdirectory.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),

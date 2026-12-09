@@ -77,7 +77,14 @@ def test_deepseek_v4_gate_deterministic_fp32_projection(monkeypatch, partials):
         torch.testing.assert_close(
             gate(x[row : row + 1], partials=partials), full[row : row + 1], atol=0, rtol=0
         )
-    torch.testing.assert_close(gate(x[:512], partials=partials), full[:512], atol=0, rtol=0)
+    # A post-routing hook opts out of deferred GEMM through the same gate entry point.
+    torch.testing.assert_close(
+        gate(x[:512], partials=partials, defer=False), full[:512], atol=0, rtol=0
+    )
+    if partials:
+        large = x[:1].expand(8192, -1).contiguous()
+        large_logits = gate(large, partials=True)
+        torch.testing.assert_close(large_logits, full[:1].expand(8192, -1), atol=0, rtol=0)
     reference = x[rows].double() @ gate.weight.double().T
     torch.testing.assert_close(full[rows].double(), reference, atol=5e-5, rtol=1e-5)
     empty = gate(x[:0], partials=partials)

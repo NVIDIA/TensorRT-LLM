@@ -52,6 +52,8 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import xdist_phase
+from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
 
 
 def dump_threads(signum, frame):
@@ -287,6 +289,7 @@ def pytest_addoption(parser):
                      default=None,
                      help="output directory for test logs")
     s3_output.add_options(parser)
+    xdist_phase.add_options(parser)
 
 
 def _is_cpu_only_markexpr(config) -> bool:
@@ -400,6 +403,9 @@ def pytest_collection_modifyitems(session, config, items):
             if "ray" in item.keywords:
                 item.add_marker(skip_marker)
 
+    # Last, so a waived no_xdist test is still reported as skipped by the serial phase.
+    xdist_phase.split_items(config, items)
+
 
 def pytest_sessionstart(session):
     if session.config.getoption("--run-ray"):
@@ -410,6 +416,10 @@ def pytest_sessionstart(session):
     # To counter TransformerEngine v2.3's lazy_compile deferral,
     # which will cause Pytest thinks there's a thread leakage.
     import torch._inductor.async_compile  # noqa: F401
+
+
+# Bound at import, before any test can monkeypatch torch.cuda.is_initialized.
+_cuda_is_initialized = torch.cuda.is_initialized
 
 
 @pytest.fixture(autouse=True)
@@ -425,9 +435,13 @@ def cuda_error_early_quit(capfd):
                                                     None):
         try:
             yield
-            # Re-check device_count() while test-scoped torch.cuda monkeypatches are active.
-            if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-                torch.cuda.synchronize()
+            # The test's torch.cuda monkeypatches are still active here: a
+            # mocked synchronize(), current_device(), device_count() or
+            # is_initialized() must not decide whether this worker quits.
+            # Synchronize the device CUDA really uses through the C binding,
+            # and only if this process has initialized CUDA.
+            if _cuda_is_initialized():
+                torch._C._cuda_synchronize()
         except RuntimeError as e:
             msg = str(e)
             if 'CUDA error:' in msg:
