@@ -36,6 +36,7 @@ from ...checks.check_config import resolve_llm_api_options, speculation_flags
 from ...infra.compute import environment as environment_mod
 from ...infra.compute.commands import CommandResult, CommandSpec, LocalCommandExecutor
 from ...infra.compute.environment import RunEnvironment, resolve_environment, scheduler_owns_devices
+from ...infra.compute.scheduler import HANDOVER_MARGIN_S
 from ...infra.compute.sessions import GATE_ROLES, sessions_from_task
 from ...infra.git import git_output
 from ...operators.coverage import MODELING_V2_PACKAGE
@@ -735,14 +736,14 @@ def check_disagg_placement(task_data: Mapping[str, Any], world_size: int = 0) ->
 def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
     """Every gate's time limit fits in one allocation of the sessions that run the gates.
 
-    The spool admits a job only where it can finish before its allocation ends, so a
-    gate whose limit is longer than a whole allocation is never admitted: it would wait
-    for ever.
+    The spool admits a job only where its limit and a margin (``HANDOVER_MARGIN_S``) end
+    before its allocation does, so a gate whose limit takes a whole allocation is never
+    admitted: it would wait for ever.
     """
     sessions = [s for s in sessions_from_task(task_data) if s.role in GATE_ROLES and s.time_limit_s]
     if not sessions:
         return []
-    budget = int(max(s.time_limit_s for s in sessions))
+    budget = int(max(s.time_limit_s for s in sessions) - HANDOVER_MARGIN_S)
     limits: dict[str, int] = {}
     try:
         tests = contract_mod.run_tests(task_data, 1)
@@ -759,10 +760,10 @@ def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
     if over:
         raise PreflightError(
             "; ".join(f"{key} is {limit}s" for key, limit in over.items())
-            + f", longer than one gates allocation ({budget}s): the spool never admits a job "
-            f"that cannot finish in its allocation, so it would wait for ever. Set it below "
-            f"{budget}s (with room for loading the model), or give the gates sessions a longer "
-            "time_limit."
+            + f", longer than one gates allocation leaves a job ({budget}s: its time_limit less "
+            f"{HANDOVER_MARGIN_S:.0f}s): the spool never admits a job that cannot finish in its "
+            f"allocation, so it would wait for ever. Set it below {budget}s (with room for "
+            "loading the model), or give the gates sessions a longer time_limit."
         )
     return [
         "gate time limits within one gates allocation ("

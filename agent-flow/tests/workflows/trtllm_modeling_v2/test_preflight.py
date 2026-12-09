@@ -157,7 +157,14 @@ def test_a_gate_longer_than_one_gates_allocation_is_refused_before_it_waits_for_
         preflight.check_gate_budgets(task)
     task["verification"] = {"core": {"e2e": {"timeout": 5400}}}
     (note,) = preflight.check_gate_budgets(task)
-    assert "verification.core.e2e.timeout 5400s" in note and "7200s" in note
+    assert "verification.core.e2e.timeout 5400s" in note and "7080s" in note
+    # The flow's own e2e limit equal to the allocation can never be admitted either: the spool
+    # admits a job only with a margin left before the allocation ends (as on 4-hour sessions).
+    task["environment"]["sessions"][0]["time_limit"] = "04:00:00"
+    task["verification"] = {}
+    with pytest.raises(preflight.PreflightError, match="e2e.timeout is 14400s.*14280s"):
+        preflight.check_gate_budgets(task)
+    task["environment"]["sessions"][0]["time_limit"] = "02:00:00"
     # A test the spec gives a timeout of its own is held to the same bound.
     task["verification"] = {
         "core": {
