@@ -104,6 +104,25 @@ ROUTE_THREADS = 1024
 # five to eight tokens per warp and five to eight mask words per expert (the routing warps only store a row's slots
 # and set its mask bits, so a warp takes more tokens with the same statements).
 ROUTE_CLUSTER_WIDE = 16
+#: On by default (opt-out with =0): allow 6144 pre-routed ids32 rows for 32-expert windows
+#: (aligned with ops/moe/moe_route_front__decode.py IDS32_MAX_ROWS).
+_DEP16_ROUTE_6144 = os.environ.get(
+    "TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144", "1"
+).strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+#: Off by default (opt-in with =1): stage per-word prefix counts in SMEM for 6144-row ids32 routing.
+_DEP16_ROUTE_PREFIX = os.environ.get(
+    "TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX", "0"
+).strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 #: The most rows a launch takes (clusters of 16, four tokens a warp, four mask words an expert).
 WIDE_MAX_ROWS = 2048
 #: The most routed rows (``ids_in``) a launch takes (clusters of 16, eight tokens a warp, eight mask words an expert).
@@ -390,7 +409,7 @@ def _shape_error(
         and ids_in
         and cluster == ROUTE_CLUSTER_WIDE
         and threads == ROUTE_THREADS
-        and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1"
+        and _DEP16_ROUTE_6144
     )
     if extended:
         max_tpc = 384
@@ -580,11 +599,7 @@ class MoeRouteFrontKernel:
         self.o_pick = (mw + 4) * nl + 32
         self.smem_words = self.o_pick + self.tpc * top_k + 16
         self.word_prefix = (
-            ids32
-            and route_only
-            and num_rows == 6144
-            and num_local == 32
-            and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX") == "1"
+            ids32 and route_only and num_rows == 6144 and num_local == 32 and _DEP16_ROUTE_PREFIX
         )
         self.o_word_prefix = self.smem_words
         if self.word_prefix:
