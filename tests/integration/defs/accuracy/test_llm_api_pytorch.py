@@ -4220,6 +4220,44 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         enable_nvmmh=True)
 
 
+class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
+    """Qwen4-35B-A3B single-GPU FP8 accuracy and feature coverage (Hopper+)."""
+
+    MODEL_NAME = "Qwen/Qwen4-35B-A3B"
+    MODEL_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+
+    @skip_pre_hopper
+    @pytest.mark.skip_less_device_memory(80000)
+    def test_fp8_mtp3(self):
+        """FP8 with MTP3, chunked prefill, prefix caching, guided decoding, and AL gate."""
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5,
+                                        enable_block_reuse=True)
+        kv_cache_config.mamba_state_config.periodic_snapshot_interval = 256
+        with LLM(self.MODEL_PATH,
+                 trust_remote_code=True,
+                 max_batch_size=16,
+                 enable_chunked_prefill=True,
+                 encoder_max_batch_size=8,
+                 encoder_max_num_tokens=16384,
+                 cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                   max_batch_size=16),
+                 kv_cache_config=kv_cache_config,
+                 speculative_config=MTPDecodingConfig(max_draft_len=3),
+                 guided_decoding_backend="xgrammar",
+                 max_stats_len=-1,
+                 enable_iter_perf_stats=True) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestQwen4_35B_A3B::test_fp8_mtp3",
+                                             llm)
+            assert_guided_decoding_regex(llm)
+            reuse_prompt = llm.tokenizer.encode(
+                "The capital of France is Paris. " * 40 +
+                "Question: What is the capital of France? Answer:")
+            assert_kv_cache_reuse_for_llm(llm, reuse_prompt)
+
+
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(183000)
 @pytest.mark.timeout(28800)

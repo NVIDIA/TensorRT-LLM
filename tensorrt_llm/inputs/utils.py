@@ -1376,6 +1376,20 @@ def _openai_chat_messages(
     return messages
 
 
+def _strip_internal_message_keys(
+        conversation: list[ConversationMessage]) -> list[dict[str, Any]]:
+    """Return message copies without internal media or content_parts keys.
+
+    Native renderers may deep-copy messages, and pending media coroutines
+    cannot be deep-copied; ``content`` already holds any inserted placeholders.
+    """
+    return [{
+        key: value
+        for key, value in message.items()
+        if key not in ("media", "content_parts")
+    } for message in conversation]
+
+
 def apply_chat_template(
     *,
     model_type: str,
@@ -1433,13 +1447,7 @@ def apply_chat_template(
             raise ChatRejectedError(str(error)) from error
 
     if dispatch.kind == "deepseek_v41":
-        # The native renderer deep-copies messages; omit pending media coroutines
-        # and retain flattened content with its interleaved image placeholders.
-        messages = [{
-            key: value
-            for key, value in message.items()
-            if key not in ("media", "content_parts")
-        } for message in conversation]
+        messages = _strip_internal_message_keys(conversation)
         native_kwargs = dict(chat_template_kwargs or {})
         native_kwargs.update(tokenize=enable_tokenize,
                              add_generation_prompt=add_generation_prompt)
@@ -1470,7 +1478,7 @@ def apply_chat_template(
         if documents is not None:
             native_kwargs["documents"] = documents
         return tokenizer.apply_chat_template(
-            conversation,
+            _strip_internal_message_keys(conversation),
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,
