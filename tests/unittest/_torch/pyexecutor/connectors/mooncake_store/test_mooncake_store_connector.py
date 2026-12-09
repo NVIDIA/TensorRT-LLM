@@ -1965,8 +1965,8 @@ def test_mooncake_asks_for_block_aligned_local_reuse_only_where_it_loads(
 # ---- speculative prefill ----
 
 
-def _eagle3(*, separate_draft_cache: bool) -> Eagle3DecodingConfig:
-    config = Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft")
+def _eagle3(*, separate_draft_cache: bool, **kwargs) -> Eagle3DecodingConfig:
+    config = Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft", **kwargs)
     # The executor creator turns this off on a disaggregated server, before the
     # connector is built.
     config._allow_separate_draft_kv_cache = separate_draft_cache
@@ -2056,9 +2056,7 @@ def test_worker_refuses_a_drafter_it_cannot_key(
         # A consumer publishes nothing, so a pass without a draft forward is harmless.
         (
             "consumer",
-            lambda: Eagle3DecodingConfig(
-                max_draft_len=3, speculative_model="draft", draft_len_schedule={1: 3, 4: 0}
-            ),
+            lambda: _eagle3(separate_draft_cache=False, draft_len_schedule={1: 3, 4: 0}),
         ),
         # A capacity role addresses no page, so its drafter does not matter.
         ("capacity", lambda: _eagle3(separate_draft_cache=True)),
