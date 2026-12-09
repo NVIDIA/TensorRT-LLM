@@ -314,15 +314,22 @@ def _warm(table: ColdIndexTables, device: torch.device, num_planes: int) -> None
 
 
 def qsa_cold_pages_provider(
-    kv_cache_config: Any, *, index_key_fp8: bool, max_draft_len: Optional[int]
+    kv_cache_config: Any,
+    *,
+    index_key_fp8: bool,
+    max_draft_len: Optional[int],
+    compress_ratio: Optional[int] = 4,
 ) -> Optional[QsaColdIndexPages]:
     """The provider a context server under `TRTLLM_QWEN4_EXP_CTX_COLDIDX` uses (`RuntimeHooks.
     cold_page_codec`), or None with one warning where its exactness was not shown: it needs the
-    e4m3 anchors (`INDEX_KEY_FP8`), block reuse, and -- what the two escaped groups are sized for --
-    the `L - 2` in-forward snapshot (`additional_snapshot_offsets_from_end: [2]`) and MTP-3."""
+    e4m3 anchors (`INDEX_KEY_FP8`), ratio-4 groups, block reuse, and -- what the two escaped groups
+    are sized for -- the `L - 2` in-forward snapshot (`additional_snapshot_offsets_from_end: [2]`)
+    and MTP-3."""
     problems = []
     if not index_key_fp8:
         problems.append("TRTLLM_QWEN4_EXP_INDEX_KEY_FP8 is off")
+    if compress_ratio != 4:
+        problems.append(f"compress ratio {compress_ratio} (needs 4)")
     if not getattr(kv_cache_config, "enable_block_reuse", False):
         problems.append("block reuse is off")
     state = getattr(kv_cache_config, "mamba_state_config", None)

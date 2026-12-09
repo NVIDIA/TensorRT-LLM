@@ -3686,7 +3686,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "keys); every context and generation worker of this deployment must set it"
             )
         # The cold index codec's group marks (`CTX_COLDIDX_ENV`): only over e4m3 anchors.
-        self.cold_index_marks = self.index_key_fp8 and _switch(CTX_COLDIDX_ENV)
+        self.cold_index_marks = (
+            self.index_key_fp8 and self.compress_ratio == 4 and _switch(CTX_COLDIDX_ENV)
+        )
         # The most generation rows the cluster top-k serves (`DP_TOPK_CLUSTER_ROWS_ENV`).
         self.dp_topk_cluster_rows = _dp_topk_cluster_rows(self)
         # The trunk verify's early index scores (`DP_SCORES_EARLY_ENV`, opt-in), settled after load.
@@ -12308,13 +12310,17 @@ def _runtime_hooks(spec_config=None, core=None) -> RuntimeHooks:
     cold_page_codec = None
     if _switch(CTX_COLDIDX_ENV):
         draft_len = getattr(spec_config, "max_draft_len", None)
+        compress_ratio = getattr(core, "compress_ratio", 4)
 
         def cold_page_codec(kv_cache_config):
             # Imported here: the provider module reaches the executor's resource managers.
             from ..qsa_cold_pages import qsa_cold_pages_provider
 
             return qsa_cold_pages_provider(
-                kv_cache_config, index_key_fp8=_switch(INDEX_KEY_FP8_ENV), max_draft_len=draft_len
+                kv_cache_config,
+                index_key_fp8=_switch(INDEX_KEY_FP8_ENV),
+                max_draft_len=draft_len,
+                compress_ratio=compress_ratio,
             )
 
     return RuntimeHooks(

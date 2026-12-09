@@ -213,3 +213,62 @@ def test_the_shared_launch_needs_both_operands(given):
     one = dict(shared=shared) if given == "shared" else dict(gate=gate)
     with pytest.raises(RuntimeError, match="shared and gate must be given together"):
         finar(fc2, wts, perm, rows, 0, **one)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
+def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder):
+    """If `_compile` fails on one rank after symmetric-memory rendezvous, every rank still enters
+    the readiness `all_reduce` and raises instead of hanging its peers."""
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    votes = []
+    cur_rank = {"value": 0}
+
+    class _Handle:
+        def __init__(self, buf):
+            self._buf = buf
+
+        def get_buffer(self, p, shape, dtype):
+            return self._buf
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: op.WORLD)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    cpu_dev = torch.device("cpu")
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(
+        symm_mem,
+        "empty",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device="cpu"),
+    )
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda buf, group=None: _Handle(buf))
+
+    def fake_all_reduce(t, op=None, group=None):
+        votes.append(int(t.item()))
+        # Simulate rank 1 failing: MIN across the group is 0 on every rank.
+        t.fill_(0)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+    def fake_compile(rank, *a, **kw):
+        if rank == 1:
+            raise ValueError("synthetic rank-1 compile failure")
+        return object()
+
+    monkeypatch.setattr(op, "_compile", fake_compile)
+
+    for rank in range(op.WORLD):
+        cur_rank["value"] = rank
+        with pytest.raises(
+            RuntimeError,
+            match="rank 1 failed to build" if rank == 1 else "another rank failed to build",
+        ):
+            if builder == "build":
+                op.build(rank, False)
+            else:
+                op.build_tp_sum(rank, False)
+    assert votes == [1, 0, 1, 1]

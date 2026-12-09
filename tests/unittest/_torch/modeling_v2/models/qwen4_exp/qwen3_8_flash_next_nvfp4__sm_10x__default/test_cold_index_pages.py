@@ -31,6 +31,7 @@ def _kv_config(offsets=(2,), reuse=True):
         (dict(index_key_fp8=True, max_draft_len=2), _kv_config(), False),
         (dict(index_key_fp8=True, max_draft_len=3), _kv_config(offsets=(2, 5)), False),
         (dict(index_key_fp8=True, max_draft_len=3), _kv_config(reuse=False), False),
+        (dict(index_key_fp8=True, max_draft_len=3, compress_ratio=2), _kv_config(), False),
     ],
 )
 def test_the_provider_is_offered_only_where_it_was_shown_exact(

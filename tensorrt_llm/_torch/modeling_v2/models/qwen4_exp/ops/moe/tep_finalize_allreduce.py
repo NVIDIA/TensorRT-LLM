@@ -727,32 +727,45 @@ def build(
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
-    peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-    assert all(p % 16 == 0 for p in peers), peers
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
-    fn = _compile(rank, chunk, use_pdl, early)
-    fn_shared = _compile(rank, chunk, use_pdl, early, True) if with_shared else None
-    torch.cuda.synchronize(dev)
+    # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
+    # raised before it would leave its peers waiting there.
+    built, failure = None, None
+    try:
+        peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
+        peers = tuple(int(b.data_ptr()) for b in peer_buffers)
+        assert all(p % 16 == 0 for p in peers), peers
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        fn = _compile(rank, chunk, use_pdl, early)
+        fn_shared = _compile(rank, chunk, use_pdl, early, True) if with_shared else None
+        early = bool(use_pdl) and bool(early)
+        empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
+        torch.cuda.synchronize(dev)
+        built = TepFinar(
+            rank,
+            int(chunk),
+            bool(use_pdl),
+            early,
+            buffer,
+            peer_buffers,
+            peers,
+            state,
+            fn,
+            empty_fc2=empty_fc2,
+            fn_shared=fn_shared,
+        )
+    except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
+        failure = e
     # Every rank holds its buffers and the launch before any of them exchanges a row.
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
-    early = bool(use_pdl) and bool(early)
-    empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
-    return TepFinar(
-        rank,
-        int(chunk),
-        bool(use_pdl),
-        early,
-        buffer,
-        peer_buffers,
-        peers,
-        state,
-        fn,
-        empty_fc2=empty_fc2,
-        fn_shared=fn_shared,
-    )
+    if failure is not None:
+        raise RuntimeError(f"tep_finalize_allreduce: rank {rank} failed to build") from failure
+    if not int(ok.item()):
+        raise RuntimeError(
+            f"tep_finalize_allreduce: another rank failed to build (rank {rank} built)"
+        )
+    return built
 
 
 #: Rows the plain sum serves (`build_tp_sum`): 1..8 requests of four verify rows.
@@ -845,28 +858,43 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
-    peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-    assert all(p % 16 == 0 for p in peers), peers
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
-    # Every region starts at slot 0 on every rank.
-    counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // TP_SUM_CHUNK), dtype=torch.int32, device=dev)
-    fn = _compile(rank, TP_SUM_CHUNK, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS)
-    torch.cuda.synchronize(dev)
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
+    # raised before it would leave its peers waiting there.
+    built, failure = None, None
+    try:
+        peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
+        peers = tuple(int(b.data_ptr()) for b in peer_buffers)
+        assert all(p % 16 == 0 for p in peers), peers
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        # Every region starts at slot 0 on every rank.
+        counters = torch.zeros(
+            (TP_SUM_MAX_ROWS, HIDDEN // TP_SUM_CHUNK), dtype=torch.int32, device=dev
+        )
+        fn = _compile(rank, TP_SUM_CHUNK, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS)
+        torch.cuda.synchronize(dev)
+        built = TepTpSum(
+            rank,
+            bool(use_pdl),
+            bool(use_pdl) and bool(early),
+            buffer,
+            peer_buffers,
+            peers,
+            state,
+            fn,
+            counters,
+        )
+    except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
+        failure = e
+    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
-    return TepTpSum(
-        rank,
-        bool(use_pdl),
-        bool(use_pdl) and bool(early),
-        buffer,
-        peer_buffers,
-        peers,
-        state,
-        fn,
-        counters,
-    )
+    if failure is not None:
+        raise RuntimeError(f"tep_finalize_allreduce: rank {rank} failed to build") from failure
+    if not int(ok.item()):
+        raise RuntimeError(
+            f"tep_finalize_allreduce: another rank failed to build (rank {rank} built)"
+        )
+    return built
 
 
 def tp_sum_reference(partials_in_rank_order) -> torch.Tensor:

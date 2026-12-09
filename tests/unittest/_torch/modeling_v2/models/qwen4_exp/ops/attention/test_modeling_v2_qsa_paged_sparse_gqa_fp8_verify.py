@@ -448,3 +448,24 @@ def test_cuda_state_is_clean_after_a_refused_capture() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, op(**fresh, rows_per_request=4))
+
+
+def test_bitmap_rpr_cap_at_eight() -> None:
+    """Each token's row-selection bitmap is one byte (8 bits), so `_layout` accepts up to 8 rows
+    per request and rejects 9; the grouped entry rejects 9-row groups and the routed entry falls
+    back to the per-row kernel cleanly."""
+    args8 = build([(4096, 8), (4200, 8)], seed=108)
+    out8 = _verify_module.fp8_sparse_gqa_verify_grouped(**args8, rows_per_request=8)
+    el, rms, ok = within_ulp(out8, op.reference(**args8, rows_per_request=8))
+    assert ok, f"rpr=8 vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"
+
+    args9 = build([(4096, 9), (4200, 9)], seed=109)
+    # Verify row 8 (9th row of request 0) selects a live 4th token in its first 4-token group.
+    assert int(args9["selected_tokens"][8, 3].item()) % 4 == 3
+    assert _verify_module._layout(8, 12, args9["selected_tokens"].shape[1], 516, 32, 1) is not None
+    assert _verify_module._layout(9, 12, args9["selected_tokens"].shape[1], 516, 32, 1) is None
+    with pytest.raises(AssertionError, match="no shared-memory plan"):
+        _verify_module.fp8_sparse_gqa_verify_grouped(**args9, rows_per_request=9)
+    out9 = op(**args9, rows_per_request=9)
+    el, rms, ok = within_ulp(out9, op.reference(**args9, rows_per_request=9))
+    assert ok, f"rpr=9 routed fallback vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"

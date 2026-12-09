@@ -273,7 +273,7 @@ def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: i
     row) shares raw slot 0 and the staged q rows raw slot 1; where that does not fit, the wide
     plan (the module docstring).
     """
-    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr * group > BM:
+    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr > 8 or rpr * group > BM:
         return None
     ngw = -(-(bt_width * tpb) // 128)
     nw = 4 * ngw
