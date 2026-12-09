@@ -397,6 +397,7 @@ class TestKvCacheCreatorLifecycle:
             uses_iteration_lifecycle=True,
         )
         creator = _new_cache_creator()
+        creator._is_kv_cache_manager_v2 = True
         creator._skip_est = False
         creator._max_seq_len = 1024
         creator._kv_cache_config = SimpleNamespace(

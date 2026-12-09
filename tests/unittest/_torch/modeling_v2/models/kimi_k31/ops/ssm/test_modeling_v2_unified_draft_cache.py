@@ -15,6 +15,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.disaggregation.native import rank_info
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.unified_draft_cache_worker import (
+    UnifiedDraftCacheWorkerMixin,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache import (  # noqa: E501
     DraftHistoryUpdate,
     StandaloneDraftHistory,
@@ -73,17 +76,11 @@ def test_draft_history_refuses_invalid_ranges(valid_length, position, match):
         StandaloneDraftHistory(valid_length, position)
 
 
-class _FakeManager:
-    def __init__(self, request_ids):
-        self.kv_cache_map = {rid: SimpleNamespace(is_active=True) for rid in request_ids}
-        self.published = []
-
-    def set_draft_history(self, request_id, valid_length, position):
-        self.published.append((request_id, valid_length, position))
-
-
 def test_draft_history_update_publishes_only_live_unreplaced_requests():
-    manager = _FakeManager([1, 2, 3, 4])
+    manager = _manager()
+    manager.kv_cache_map = {
+        request_id: SimpleNamespace(is_active=True, capacity=100) for request_id in (1, 2, 3, 4)
+    }
     values = torch.tensor([[3, 10], [4, 11], [5, 12], [6, 13]])
     update = DraftHistoryUpdate.capture(manager, (1, 2, 3, 4), values)
     # The readback is a copy: later device writes do not change it.
@@ -92,7 +89,7 @@ def test_draft_history_update_publishes_only_live_unreplaced_requests():
     manager.kv_cache_map[3] = SimpleNamespace(is_active=True)  # replaced
     manager.kv_cache_map[4].is_active = False  # suspended
     update.publish()
-    assert manager.published == [(1, 3, 10)]
+    assert manager.draft_history == {1: StandaloneDraftHistory(3, 10)}
 
 
 def test_update_resources_publishes_the_finished_forwards_oldest_first(monkeypatch):
@@ -165,6 +162,56 @@ def test_set_draft_history_checks_the_allocation():
     manager.kv_cache_map[7].is_active = False
     with pytest.raises(ValueError, match="no active cache"):
         manager.set_draft_history(7, 0, 0)
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_overlapping_context_history_survives_page_release_and_late_readback(
+    monkeypatch: pytest.MonkeyPatch, overflow: bool
+) -> None:
+    page_size = 64
+    position = 3 * page_size
+    manager = _manager(window=page_size, capacity=position + page_size)
+    manager.kv_cache_map[7].num_blocks = 4
+    manager.max_blocks_per_seq = 4
+    manager._helix_cp_size = 1
+    manager._ledger_tokens_per_block = page_size
+    manager.set_draft_history(7, 0, 0)
+
+    worker = UnifiedDraftCacheWorkerMixin()
+    worker._ctx_kv_manager = manager
+    worker._managed_request_ids = (7,)
+    worker._managed_snapshot_slots = torch.tensor([0])
+    worker._ctx_len = torch.tensor([0])
+    worker._ctx_position_offset = torch.tensor([0])
+    worker._req_ctx_pos = {7: page_size}
+
+    worker._after_context_chunk(7, 0, page_size)
+    worker._ctx_len[0] = page_size
+    worker.snapshot_managed_draft_history()
+
+    if overflow:
+        lengths = {}
+        assert worker._drop_overflowing_chunk(7, 0, position, lengths)
+        worker._ctx_len[0] = lengths[0]
+    else:
+        worker._req_ctx_pos[7] = position
+        worker._after_context_chunk(7, 0, position)
+        worker._ctx_len[0] = position
+    worker._ctx_position_offset[0] = worker._context_position_offsets[0]
+    worker.snapshot_managed_draft_history()
+
+    # Context resource update retires prefix pages before either readback publishes.
+    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6]
+    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    expected = StandaloneDraftHistory(0 if overflow else page_size, position)
+    assert manager.get_draft_block_indices([7]) == [pages]
+    assert manager.get_draft_history(7) == expected
+
+    manager._pending_draft_history.popleft().publish()
+    assert manager.get_draft_block_indices([7]) == [pages]
+    assert manager.get_draft_history(7) == expected
+    manager._pending_draft_history.popleft().publish()
+    assert manager.get_draft_history(7) == expected
 
 
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():
@@ -397,6 +444,7 @@ class _Generation:
         manager._kv_reserve_draft_tokens = 0
         manager.max_total_draft_tokens = MAX_DRAFT
         manager._allocated_draft_lens, manager._inflight_draft_lens = {}, {}
+        manager._retained_generation_allocations = {}
         manager._has_cp_helix = helix
         manager.kv_compression_manages_history = False
         manager._sharing = None
