@@ -392,3 +392,56 @@ def test_derive_keeps_partial_deployment_for_schema_validation(tmp_path: Path) -
     )
     with pytest.raises(task_schema.TaskSchemaError, match="deployment.config"):
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
+
+
+def _family_test(repo: Path, target: str, body: str) -> None:
+    """A family accuracy test module of ``repo``'s ``newmodel`` family, and the routing to it."""
+    routing = repo / "tensorrt_llm/_torch/modeling_v2/models/newmodel/routing.py"
+    routing.parent.mkdir(parents=True, exist_ok=True)
+    routing.write_text('@routes("NewModelForCausalLM")\ndef route(): ...\n')
+    test = repo / f"tests/integration/defs/accuracy/modeling_v2/newmodel/{target}/test_accuracy.py"
+    test.parent.mkdir(parents=True, exist_ok=True)
+    test.write_text(body)
+
+
+_CHAT = """
+class TestOne:
+    EXTRA_EVALUATOR_KWARGS = dict(apply_chat_template=True, fewshot_as_multiturn=True)
+    GSM8K_MAX_OUTPUT_LEN = 4096
+
+    def test_gsm8k(self, mocker):
+        mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", self.GSM8K_MAX_OUTPUT_LEN)
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
+        GSM8K("m").evaluate(llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+"""
+
+
+def test_derive_scores_as_the_familys_accuracy_test_and_says_what_it_cannot_carry(tmp_path):
+    _family_test(tmp_path / "repo", "newmodel_a__sm_100__tp1", _CHAT)
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal")
+    accuracy = yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert accuracy["evaluator_kwargs"] == {
+        "apply_chat_template": True,
+        "fewshot_as_multiturn": True,
+    }
+    report = (spec_path.parent / derive.REPORT_FILENAME).read_text()
+    assert "an output budget of 4096 tokens" in report
+    assert "`exact_match,flexible-extract`" in report and "## Check before trusting" in report
+
+
+def test_derive_copies_no_protocol_when_the_familys_tests_disagree_or_the_site_names_one(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    _family_test(repo, "newmodel_a__sm_100__tp1", _CHAT)
+    # Another test of the family scores GSM8K with accuracy_core's defaults.
+    _family_test(
+        repo, "newmodel_b__sm_100__tp1", "def test_gsm8k():\n    GSM8K('m').evaluate(llm)\n"
+    )
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal")
+    assert "evaluator_kwargs" not in yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert "different evaluator settings" in (spec_path.parent / derive.REPORT_FILENAME).read_text()
+    site = {"accuracy": {"protocol": {"chat_template": True}}}
+    spec_path = _derive(tmp_path, "tp1 -spec -multimodal", clean=True, defaults=site)
+    accuracy = yaml.safe_load(spec_path.read_text())["accuracy"]
+    assert accuracy["evaluator_kwargs"] == {"apply_chat_template": True}

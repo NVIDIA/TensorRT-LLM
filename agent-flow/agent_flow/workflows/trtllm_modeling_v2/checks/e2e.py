@@ -633,6 +633,12 @@ def describe(line: Mapping[str, Any]) -> str:
     detail = str(line.get("detail") or "").strip()
     if detail and (not line.get("passed") or line.get("kind") == "extra_check"):
         said += f": {detail[:300]}"
+    # Said, never judged: a benchmark whose answers stop at the output limit scores the
+    # limit, not the model, and the protocol is the thing to check.
+    tokens = line.get("tokens") if isinstance(line.get("tokens"), Mapping) else {}
+    cut, sent = tokens.get("cut"), tokens.get("requests")
+    if line.get("kind") == "benchmark" and isinstance(cut, int) and cut and isinstance(sent, int):
+        said += f" [{cut} of {sent} answers stopped at the output limit]"
     return said
 
 

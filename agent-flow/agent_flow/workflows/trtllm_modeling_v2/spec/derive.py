@@ -32,6 +32,7 @@ from typing import Any, Mapping
 import yaml
 
 from ..operators import tree_anchors
+from . import recipe as recipe_mod
 from .schema_keys import reject_unknown_keys
 from .task_schema import (
     DEPLOYMENT_FILES,
@@ -459,6 +460,9 @@ class Derivation:
     questions: list[str] = field(default_factory=list)
     #: The checkpoint, site and goal it was derived from, and when.
     derived: dict[str, str] = field(default_factory=dict)
+    #: What to check before trusting the spec's accuracy verdicts; unlike a question, it
+    #: stops nothing.
+    hints: list[str] = field(default_factory=list)
 
 
 def derive_spec(
@@ -473,6 +477,7 @@ def derive_spec(
     defaults = dict(site.get("defaults") or {})
     unstated: list[tuple[str, Any, str]] = []
     questions: list[str] = []
+    hints: list[str] = []
 
     def note(where: str, value: Any, source: str) -> Any:
         unstated.append((where, value, source))
@@ -619,6 +624,11 @@ def derive_spec(
         )
     if (anchor.get("protocol") or {}).get("chat_template"):
         accuracy["evaluator_kwargs"] = {"apply_chat_template": True}
+    else:
+        copied, source, said = recipe_mod.hints(site["trtllm_repo_path"], facts.architecture)
+        if copied:
+            accuracy["evaluator_kwargs"] = note("accuracy.evaluator_kwargs", copied, source)
+        hints.extend(said)
     if max_seq_len:
         accuracy["max_seq_len"] = max_seq_len
     if max_batch_size:
@@ -705,7 +715,7 @@ def derive_spec(
         "goal": goal.text,
         "at": stamp,
     }
-    return Derivation(spec, options, unstated, questions, derived)
+    return Derivation(spec, options, unstated, questions, derived, hints)
 
 
 def _parallel(
@@ -896,6 +906,9 @@ def render_report(derivation: Derivation, spec_path: Path) -> str:
         lines.append(f"| `{where}` | {source} | `{shown}` |")
     lines += ["", f"## Open questions ({len(derivation.questions)})", ""]
     lines += [f"- {q}" for q in derivation.questions] or ["None."]
+    if derivation.hints:
+        lines += ["", f"## Check before trusting a score ({len(derivation.hints)})", ""]
+        lines += [f"- {h}" for h in derivation.hints]
     return "\n".join(lines) + "\n"
 
 

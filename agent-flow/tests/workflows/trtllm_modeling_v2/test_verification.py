@@ -1394,6 +1394,16 @@ def test_a_checkpoint_outside_the_models_root_is_said_when_the_test_is_written(t
     assert "`model_dir` in" in said and "which CI cannot resolve" in said
 
 
+def test_a_benchmark_says_how_many_answers_stopped_at_the_output_limit() -> None:
+    line = {"dataset": "gsm8k", "kind": "benchmark", "passed": True, "score": 52.0}
+    assert "output limit" not in e2e.describe({**line, "tokens": {"requests": 1319, "cut": 0}})
+    said = e2e.describe({**line, "tokens": {"requests": 1319, "cut": 628}})
+    assert said.endswith("[628 of 1319 answers stopped at the output limit]")
+    # The boot prompts may stop there by design: only a benchmark says it.
+    boot = {"dataset": "generate", "kind": "generate", "passed": True}
+    assert "output limit" not in e2e.describe({**boot, "tokens": {"requests": 3, "cut": 3}})
+
+
 def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp_path):
     data = _load(tmp_path, _spec(tmp_path))
     _row(Path(data["trtllm_repo_path"]), "gsm8k", 10.0)

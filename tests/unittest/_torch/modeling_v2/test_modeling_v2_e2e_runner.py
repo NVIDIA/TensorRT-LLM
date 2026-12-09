@@ -669,9 +669,9 @@ def test_benchmark_override_without_a_row_uses_the_task_defaults():
 class _Output:
     """Stands in for a ``RequestOutput``: its prompt's and its completion's token ids."""
 
-    def __init__(self, prompt: int, generated: int) -> None:
+    def __init__(self, prompt: int, generated: int, finish_reason: str = "stop") -> None:
         self.prompt_token_ids = [0] * prompt
-        self.outputs = [SimpleNamespace(token_ids=[0] * generated)]
+        self.outputs = [SimpleNamespace(token_ids=[0] * generated, finish_reason=finish_reason)]
 
 
 class _Llm:
@@ -701,7 +701,7 @@ def test_a_dataset_is_observed_with_every_request_it_sent_and_the_engine_left_as
     llm = _Llm((100, 20), (3000, 50))
     outcome = e2e.observed(llm, _sending(llm))
     assert outcome.passed and len(outcome.requests) == 2
-    assert outcome.tokens == {"requests": 2, "longest_prompt": 3000, "longest": 3050}
+    assert outcome.tokens == {"requests": 2, "longest_prompt": 3000, "longest": 3050, "cut": 0}
     assert "generate_async" not in vars(llm)
     line = e2e.result_line("core-e2e-tp1", _BENCHMARK, outcome)
     assert line["tokens"] == outcome.tokens and "requests" not in line
@@ -716,7 +716,18 @@ def test_request_lengths_skip_what_is_not_a_finished_request():
         prompt_token_ids=[0] * 8,
         outputs=[SimpleNamespace(token_ids=[0] * 3), SimpleNamespace(token_ids=[0] * 5)],
     )
-    assert e2e.request_lengths([beams]) == {"requests": 1, "longest_prompt": 8, "longest": 13}
+    assert e2e.request_lengths([beams]) == {
+        "requests": 1,
+        "longest_prompt": 8,
+        "longest": 13,
+        "cut": 0,
+    }
+
+
+def test_request_lengths_count_the_answers_cut_at_their_output_limit():
+    # A protocol whose output budget is too short for the model shows here, beside its score.
+    outputs = [_Output(100, 256, "length"), _Output(100, 40), _Output(100, 256, "length")]
+    assert e2e.request_lengths(outputs)["cut"] == 2
 
 
 def _case_result(
