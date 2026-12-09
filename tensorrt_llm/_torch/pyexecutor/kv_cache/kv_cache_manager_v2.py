@@ -1007,10 +1007,24 @@ def _parse_nonneg_int_env(name: str) -> int:
     raw = os.environ.get(name, "0").strip()
     if not raw:
         return 0
-    value = int(raw)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from None
     if value < 0:
         raise ValueError(f"{name} must be >= 0, got {raw!r}")
     return value
+
+
+def _parse_bool_env(name: str) -> bool:
+    raw = os.environ.get(name, "0").strip().lower()
+    if not raw or raw in _ENV_FALSE:
+        return False
+    if raw in _ENV_TRUE:
+        return True
+    raise ValueError(
+        f"{name} must be one of {sorted(_ENV_TRUE)} or {sorted(_ENV_FALSE)}; got {raw!r}"
+    )
 
 
 def _remote_donor_min_rank() -> int:
@@ -1019,7 +1033,7 @@ def _remote_donor_min_rank() -> int:
 
 def _donor_skipped_for_rank(mapping: Mapping) -> bool:
     min_rank = _remote_donor_min_rank()
-    return min_rank > 0 and getattr(mapping, "rank", 0) < min_rank
+    return min_rank > 0 and mapping.rank < min_rank
 
 
 def _count_unstarted_local_donors(mapping: Mapping, donation_started: bool) -> int:
@@ -2559,15 +2573,16 @@ class KVCacheManagerV2(BaseResourceManager):
     # declared on the class so stubs built without __init__ read safe defaults.
     # __init__ replaces every map with a fresh per-instance dict.
     _swa_lazy_sync_flag: Optional[bool] = None
-    _swa_lazy_shift_cached: Optional[int] = None
+    _swa_life_cycles_cached: list[tuple[int, int]] | None = None
+    _lazy_max_cap: Optional[int] = None
     _disagg_prealloc_tokens_cached: Optional[int] = None
     _logical_cap: dict[int, int] = {}
     _cpp_cap: dict[int, int] = {}
     _prealloc_floor_cpp: dict[int, int] = {}
-    _synced_hist_block: dict[int, int] = {}
+    _next_swa_sync_hist: dict[int, int] = {}
     _deferred_hist_len: dict[int, int] = {}
     _disagg_prealloc_credit: dict[int, int] = {}
-    _disagg_prealloc_inflight_used: dict[int, Union[int, list[int]]] = {}
+    _disagg_prealloc_inflight_used: dict[int, int | list[int]] = {}
     # Declared on the class so managers built without __init__ have no layer specs.
     layer_specs: Optional[Tuple["KVCacheLayerSpec", ...]] = None
     # A subclass whose extra buffers may join explicit layer specs (draft layers then get their own lifecycle).
@@ -3454,7 +3469,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     "kv_cache_config.host_cache_size (0 runs without a host tier)."
                 )
         host_tier_numa_node = None
-        host_tier_allow_numa_fallback = os.environ.get("TRTLLM_KV2_HOST_NUMA_FALLBACK", "0") == "1"
+        host_tier_allow_numa_fallback = _parse_bool_env("TRTLLM_KV2_HOST_NUMA_FALLBACK")
         if host_quota > 0:
             logger.info(
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
@@ -3626,7 +3641,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if host_tier_numa_node is not None and not self.is_estimating_kv_cache:
             if host_tier_allow_numa_fallback:
                 logger.info(
-                    f"KV cache manager v2 host tier preferred (MPOL_PREFERRED, remote fallback "
+                    f"KV cache manager v2 host tier requested MPOL_PREFERRED (remote fallback "
                     f"allowed) on NUMA node {host_tier_numa_node}"
                 )
             else:
@@ -3750,16 +3765,18 @@ class KVCacheManagerV2(BaseResourceManager):
         self._kept_growth_slack: dict[int, int] = {}
         # Opt-in SWA deferred history sync / block-granular lazy allocation state.
         self._swa_lazy_sync_flag: Optional[bool] = None
-        self._swa_lazy_shift_cached: Optional[int] = None
+        self._swa_life_cycles_cached: list[tuple[int, int]] | None = None
+        self._lazy_max_cap: Optional[int] = None
         self._logical_cap: dict[int, int] = {}
         self._cpp_cap: dict[int, int] = {}
         self._prealloc_floor_cpp: dict[int, int] = {}
-        self._synced_hist_block: dict[int, int] = {}
+        self._next_swa_sync_hist: dict[int, int] = {}
         self._deferred_hist_len: dict[int, int] = {}
         # Opt-in disaggregated generation admission token preallocation credits.
-        self._disagg_prealloc_tokens_cached: Optional[int] = None
+        # Validate env var eagerly at startup so malformed values fail fast.
+        self._disagg_prealloc_tokens_cached: Optional[int] = _disagg_prealloc_tokens()
         self._disagg_prealloc_credit: dict[int, int] = {}
-        self._disagg_prealloc_inflight_used: dict[int, Union[int, list[int]]] = {}
+        self._disagg_prealloc_inflight_used: dict[int, int | list[int]] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -3784,6 +3801,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.max_seq_len = int(max_num_tokens)
 
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
+        self._lazy_max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
@@ -7085,67 +7103,95 @@ class KVCacheManagerV2(BaseResourceManager):
             slots = max(slots, self._kv_reserve_draft_tokens)
         return slots
 
-    def _get_swa_lazy_shift(self) -> int:
-        """Compute the phase offset (in tokens) for SWA deferred history sync."""
-        if self._swa_lazy_shift_cached is not None:
-            return self._swa_lazy_shift_cached
-        tpb = self.tokens_per_block
-        max_rem = self.max_draft_len + getattr(self, "reuse_match_backoff", 0)
-        win_vals: list[Optional[int]] = []
-        maw = getattr(self, "max_attention_window_vec", None)
-        if maw:
-            win_vals.extend(maw)
-        get_comp = getattr(self, "_get_runtime_cache_size_layer_components", None)
-        if get_comp is not None:
-            try:
-                _, cwins = get_comp()
-                if cwins:
-                    win_vals.extend(cwins)
-            except (AttributeError, TypeError, ValueError):
-                pass
-        for w in win_vals:
-            if w is not None and 0 < w < self.max_seq_len:
-                rem = int(w) % tpb
-                if rem > max_rem:
-                    max_rem = rem
-        shift = min(max_rem + 1, max(1, tpb - 1))
-        self._swa_lazy_shift_cached = shift
-        return shift
+    def _get_swa_life_cycles(self) -> list[tuple[int, int]]:
+        """Unique ``(window_size, num_sink_blocks)`` pairs for all SWA layer groups."""
+        if self._swa_life_cycles_cached is None:
+            seen: set[tuple[int, int]] = set()
+            result: list[tuple[int, int]] = []
+            for lc in self._life_cycle_by_layer_group():
+                if lc.window_size is not None:
+                    key = (int(lc.window_size), int(lc.num_sink_blocks))
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(key)
+            self._swa_life_cycles_cached = result
+        return self._swa_life_cycles_cached
 
-    def _swa_hist_block(self, history_length: int, shift: int) -> int:
-        return (history_length - shift) // self.tokens_per_block if history_length >= shift else -1
+    def _next_swa_stale_history(self, history_length: int) -> int:
+        """Exact next ``history_length`` at which any SWA life cycle's stale range advances.
+
+        Mirrors native ``AttnLifeCycle::getStaleRange``: a block transitions from live
+        to stale when ``(history + 1 - window) // tokens_per_block`` increments past
+        ``num_sink_blocks``, i.e. at ``history == window - 1 + k * tokens_per_block``.
+        """
+        swa_lcs = self._get_swa_life_cycles()
+        if not swa_lcs:
+            return sys.maxsize
+        tpb = self.tokens_per_block
+        return min(
+            max(
+                w - 1 + ((history_length + 1 - w) // tpb + 1) * tpb,
+                w - 1 + (sink_blocks + 1) * tpb,
+            )
+            for w, sink_blocks in swa_lcs
+        )
 
     def _round_up_lazy_cap(self, logical_cap: int) -> int:
-        tpb = self.tokens_per_block
-        target = ((logical_cap + tpb - 1) // tpb) * tpb
-        max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
+        target = pad_up(logical_cap, self.tokens_per_block)
+        max_cap = (
+            self._lazy_max_cap
+            if self._lazy_max_cap is not None
+            else self.max_seq_len + self._kv_alloc_extra_tokens
+        )
         if target > max_cap:
             return max_cap if logical_cap <= max_cap else logical_cap
         return target
 
     def _can_swa_lazy_sync(self) -> bool:
         if self._swa_lazy_sync_flag is None:
-            self._swa_lazy_sync_flag = (
-                os.environ.get("TRTLLM_KV2_SWA_LAZY_SYNC", "0") == "1"
-                and type(self) is KVCacheManagerV2
-                and self.kv_cache_type in (CacheTypeCpp.SELF, CacheTypeCpp.SELFKONLY)
-                and not self.is_draft
-                and not self.enable_block_reuse
-                and self._sharing is None
-                and not self.has_cache_tier_below_gpu
-                and not self.kv_compression_manages_history
-                and not self._has_cp_helix
-                and self._fresh_page_fill is None
-                and self.max_beam_width == 1
-                and self.tokens_per_block > 1
-                and self.kv_connector_manager is None
-                and self._sparse_kv_offload is None
-            )
-            if self._swa_lazy_sync_flag and getattr(self.mapping, "rank", 0) == 0:
-                logger.info(
-                    f"KV cache manager v2: TRTLLM_KV2_SWA_LAZY_SYNC=1 enabled "
-                    f"(swa_shift={self._get_swa_lazy_shift()}, tpb={self.tokens_per_block})"
-                )
+            requested = _parse_bool_env("TRTLLM_KV2_SWA_LAZY_SYNC")
+            if not requested:
+                self._swa_lazy_sync_flag = False
+                return False
+            ineligible_reason: Optional[str] = None
+            if type(self) is not KVCacheManagerV2:
+                ineligible_reason = f"subclass {type(self).__name__}"
+            elif self.kv_cache_type not in (CacheTypeCpp.SELF, CacheTypeCpp.SELFKONLY):
+                ineligible_reason = f"kv_cache_type={self.kv_cache_type}"
+            elif self.is_draft:
+                ineligible_reason = "is_draft=True"
+            elif self.enable_block_reuse:
+                ineligible_reason = "enable_block_reuse=True"
+            elif self._sharing is not None:
+                ineligible_reason = "kv cache sharing enabled"
+            elif self.has_cache_tier_below_gpu:
+                ineligible_reason = "cold cache tier enabled (set host_cache_size=0)"
+            elif self.kv_compression_manages_history:
+                ineligible_reason = "kv_compression_manages_history=True"
+            elif self._has_cp_helix:
+                ineligible_reason = "helix context parallelism enabled"
+            elif self._fresh_page_fill is not None:
+                ineligible_reason = "TRTLLM_KV_FRESH_PAGE_FILL enabled"
+            elif self.max_beam_width != 1:
+                ineligible_reason = f"max_beam_width={self.max_beam_width}"
+            elif self.tokens_per_block <= 1:
+                ineligible_reason = f"tokens_per_block={self.tokens_per_block}"
+            elif self.kv_connector_manager is not None:
+                ineligible_reason = "kv_connector_manager enabled"
+            elif self._sparse_kv_offload is not None:
+                ineligible_reason = "sparse KV offload enabled"
+            self._swa_lazy_sync_flag = ineligible_reason is None
+            if self.mapping.rank == 0:
+                if self._swa_lazy_sync_flag:
+                    logger.info(
+                        f"KV cache manager v2: TRTLLM_KV2_SWA_LAZY_SYNC=1 enabled "
+                        f"(swa_life_cycles={self._get_swa_life_cycles()}, tpb={self.tokens_per_block})"
+                    )
+                else:
+                    logger.warning(
+                        f"KV cache manager v2: TRTLLM_KV2_SWA_LAZY_SYNC=1 ignored "
+                        f"({ineligible_reason})"
+                    )
         return self._swa_lazy_sync_flag
 
     def _get_disagg_prealloc_tokens(self) -> int:
@@ -7156,8 +7202,9 @@ class KVCacheManagerV2(BaseResourceManager):
     def _clear_deferred_tracking(self, request_id: int) -> None:
         if (
             not self._logical_cap
+            and not self._cpp_cap
             and not self._deferred_hist_len
-            and not self._synced_hist_block
+            and not self._next_swa_sync_hist
             and not self._disagg_prealloc_credit
             and not self._disagg_prealloc_inflight_used
             and not self._prealloc_floor_cpp
@@ -7167,7 +7214,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._cpp_cap.pop(request_id, None)
         self._prealloc_floor_cpp.pop(request_id, None)
         self._deferred_hist_len.pop(request_id, None)
-        self._synced_hist_block.pop(request_id, None)
+        self._next_swa_sync_hist.pop(request_id, None)
         self._disagg_prealloc_credit.pop(request_id, None)
         self._disagg_prealloc_inflight_used.pop(request_id, None)
 
@@ -7176,7 +7223,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ccap = self._cpp_cap.pop(request_id, None)
         self._prealloc_floor_cpp.pop(request_id, None)
         hist = self._deferred_hist_len.pop(request_id, None)
-        self._synced_hist_block.pop(request_id, None)
+        self._next_swa_sync_hist.pop(request_id, None)
         credit = self._disagg_prealloc_credit.pop(request_id, 0)
         self._disagg_prealloc_inflight_used.pop(request_id, None)
         if kv_cache is not None and kv_cache.is_active:
@@ -7199,12 +7246,19 @@ class KVCacheManagerV2(BaseResourceManager):
         cur_cpp = self._cpp_cap[request_id]
         dh_val = self._deferred_hist_len.get(request_id)
         if dh_val is not None and dh_val <= cur_cpp:
-            if not kv_cache.resize(target_cpp, dh_val):
-                return False
-            self._deferred_hist_len.pop(request_id, None)
-            self._synced_hist_block[request_id] = self._swa_hist_block(
-                dh_val, self._get_swa_lazy_shift()
-            )
+            if kv_cache.resize(target_cpp, dh_val):
+                self._deferred_hist_len.pop(request_id, None)
+                self._next_swa_sync_hist[request_id] = self._next_swa_stale_history(dh_val)
+            else:
+                # Under tight GPU-only capacity, a fused resize keeps newly stale SWA pages
+                # held in backupHolders while allocating. Release stale pages at current
+                # capacity first (requires no new slot), record the history update, and retry.
+                if not kv_cache.resize(None, dh_val):
+                    return False
+                self._deferred_hist_len.pop(request_id, None)
+                self._next_swa_sync_hist[request_id] = self._next_swa_stale_history(dh_val)
+                if not kv_cache.resize(target_cpp):
+                    return False
         elif not kv_cache.resize(target_cpp):
             return False
         self._cpp_cap[request_id] = target_cpp
@@ -7231,7 +7285,7 @@ class KVCacheManagerV2(BaseResourceManager):
         del self._disagg_prealloc_inflight_used[request_id]
         return val
 
-    def _consume_disagg_credit(self, request_id: int, amount: int) -> tuple[int, int]:
+    def _split_growth_by_credit(self, request_id: int, amount: int) -> tuple[int, int]:
         """Return ``(used_credit, remaining_growth)`` without mutating state yet."""
         credit = self._disagg_prealloc_credit.get(request_id, 0)
         used = min(credit, amount)
@@ -7259,10 +7313,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
     def try_allocate_generation(self, req: LlmRequest) -> bool:
-        """Try to allocate one additional KV cache slot for a generation request.
+        """Try to allocate KV cache capacity for a generation step (1 + draft tokens).
 
-        Resumes from suspended state if needed, then resizes capacity by 1 (+
-        draft tokens). Returns True on success, False if allocation failed.
+        Resumes from suspended state if needed, then grows capacity (consuming
+        disaggregated preallocation credit or rounding to block boundaries when
+        SWA lazy sync is active). Returns True on success, False if allocation failed.
         """
         request_id = req.py_request_id
         kv_cache = self.kv_cache_map.get(request_id)
@@ -7274,18 +7329,18 @@ class KVCacheManagerV2(BaseResourceManager):
             prev_logical = self._logical_cap.get(request_id)
             if prev_logical is not None:
                 new_logical = prev_logical + 1 + draft_slots
-                if new_logical > self._cpp_cap[request_id] and not self._resize_lazy_cap(
-                    request_id, kv_cache, self._round_up_lazy_cap(new_logical)
-                ):
-                    return False
+                pre_cpp = self._cpp_cap[request_id]
+                if new_logical > pre_cpp:
+                    target_cpp = self._round_up_lazy_cap(new_logical)
+                    if not self._resize_lazy_cap(request_id, kv_cache, target_cpp):
+                        return False
+                    self._log_window_crossing(req, kv_cache, pre_cpp, target_cpp, "generation")
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
             if (
-                not (
-                    self.enable_swa_scratch_reuse and getattr(kv_cache, "has_scratch_slots", False)
-                )
-                and getattr(kv_cache, "batch_row", None) is None
+                not (self.enable_swa_scratch_reuse and kv_cache.has_scratch_slots)
+                and kv_cache.batch_row is None
             ):
                 if not kv_cache.is_active:
                     if not kv_cache.resume(self._stream.cuda_stream):
@@ -7295,10 +7350,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 credit = self._disagg_prealloc_credit.pop(request_id, 0)
                 new_logical = max(kv_cache.history_length, pre_capacity - credit) + 1 + draft_slots
                 target_cpp = max(pre_capacity, self._round_up_lazy_cap(new_logical))
-                if target_cpp != pre_capacity and not kv_cache.resize(target_cpp):
-                    if credit > 0:
-                        self._disagg_prealloc_credit[request_id] = credit
-                    return False
+                if target_cpp != pre_capacity:
+                    if not kv_cache.resize(target_cpp):
+                        if credit > 0:
+                            self._disagg_prealloc_credit[request_id] = credit
+                        return False
+                    self._log_window_crossing(req, kv_cache, pre_capacity, target_cpp, "generation")
                 if credit > 0:
                     self._prealloc_floor_cpp[request_id] = pre_capacity
                 self._logical_cap[request_id] = new_logical
@@ -8211,10 +8268,20 @@ class KVCacheManagerV2(BaseResourceManager):
         base_target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
         target = base_target
         prealloc_added = 0
-        if not self.is_draft and not self.enable_block_reuse and not self._has_cp_helix:
+        if (
+            not self.is_draft
+            and not self.enable_block_reuse
+            and not self._has_cp_helix
+            and self._sparse_kv_offload is None
+            and not self.kv_compression_manages_history
+        ):
             extra_tokens = self._get_disagg_prealloc_tokens()
             if extra_tokens > 0:
-                max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
+                max_cap = (
+                    self._lazy_max_cap
+                    if self._lazy_max_cap is not None
+                    else self.max_seq_len + self._kv_alloc_extra_tokens
+                )
                 target = max(base_target, min(max_cap, base_target + extra_tokens))
                 prealloc_added = max(0, target - base_target)
         capacity = max(kv_cache.capacity, target)
@@ -8258,7 +8325,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return self._disagg_receive_ready.pop(req.py_request_id, None)
 
     def get_history_length(self, req: LlmRequest) -> int | None:
-        """Return the cache's current history_length, or None if no cache.
+        """Return the request's logical history_length (including any deferred SWA sync),
+        or None if no cache exists.
 
         Exposes the per-request SWA history watermark so callers
         (e.g., the disagg transceiver) can verify scheduler/cache contracts
@@ -8305,7 +8373,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._logical_cap[request_id] = new_logical
         else:
             if self._disagg_prealloc_credit:
-                used, rem_delta = self._consume_disagg_credit(request_id, delta)
+                used, rem_delta = self._split_growth_by_credit(request_id, delta)
             else:
                 used, rem_delta = 0, delta
             if rem_delta > 0:
@@ -10618,7 +10686,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if _donor_skipped_for_rank(self.mapping):
                 logger.info(
                     f"KVCM2 remote donor: skipping donation on rank "
-                    f"{getattr(self.mapping, 'rank', 0)} (< min_rank={_remote_donor_min_rank()})"
+                    f"{self.mapping.rank} (< min_rank={_remote_donor_min_rank()})"
                 )
             else:
                 # This rank's memory joins the pool before its own cache exists: clients wait for donors.
@@ -11211,7 +11279,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._logical_cap.clear()
         self._cpp_cap.clear()
         self._prealloc_floor_cpp.clear()
-        self._synced_hist_block.clear()
+        self._next_swa_sync_hist.clear()
         self._deferred_hist_len.clear()
         self._disagg_prealloc_credit.clear()
         self._disagg_prealloc_inflight_used.clear()
@@ -11794,7 +11862,6 @@ class KVCacheManagerV2(BaseResourceManager):
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
         swa_lazy = self._can_swa_lazy_sync()
-        swa_shift = self._get_swa_lazy_shift() if swa_lazy else 0
         for req in scheduled_batch.generation_requests:
             rid = req.py_request_id
             kv_cache = self.kv_cache_map.get(rid)
@@ -11866,9 +11933,8 @@ class KVCacheManagerV2(BaseResourceManager):
                         next_draft = self._allocated_draft_lens.get(rid, allocated_draft_slots)
                         if new_logical + 1 + next_draft > needed_cpp:
                             needed_cpp = min(cur_cpp, needed_cpp + self.tokens_per_block)
-                    cur_blk = self._swa_hist_block(history_length, swa_shift)
                     need_cap_shrink = needed_cpp < cur_cpp
-                    need_hist_sync = self._synced_hist_block.get(rid) != cur_blk
+                    need_hist_sync = history_length >= self._next_swa_sync_hist.get(rid, 0)
                     if not need_cap_shrink and not need_hist_sync:
                         self._deferred_hist_len[rid] = history_length
                         self._allocated_draft_lens.pop(rid, None)
@@ -11881,7 +11947,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         )
                     if need_cap_shrink:
                         self._cpp_cap[rid] = needed_cpp
-                    self._synced_hist_block[rid] = cur_blk
+                    self._next_swa_sync_hist[rid] = self._next_swa_stale_history(history_length)
                     self._deferred_hist_len.pop(rid, None)
                     self._allocated_draft_lens.pop(rid, None)
                     continue
@@ -11890,9 +11956,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._prealloc_floor_cpp.pop(rid, None)
                 self._deferred_hist_len.pop(rid, None)
                 if req.state == LlmRequestState.GENERATION_COMPLETE:
-                    self._synced_hist_block.pop(rid, None)
+                    self._next_swa_sync_hist.pop(rid, None)
                 else:
-                    self._synced_hist_block[rid] = self._swa_hist_block(history_length, swa_shift)
+                    self._next_swa_sync_hist[rid] = self._next_swa_stale_history(history_length)
                 if not kv_cache.resize(None, history_length):
                     raise ValueError(
                         f"Failed to resize KV cache for request {rid} "

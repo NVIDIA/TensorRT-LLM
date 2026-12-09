@@ -584,15 +584,19 @@ void KvCache::activate()
     targets.reserve(activePages.size());
 
     size_t const numActive = activePages.size();
+    auto const* const blocksData = mBlocks.raw().data();
+    auto const* const ssmData = mSsmBlocks.raw().data();
     auto pagesRow = [&](size_t i) -> LifeCycleBlockPages const&
     {
         auto const& ap = activePages[i];
-        return ap.ordinal == kBadBlockOrdinal ? mSsmBlocks[ap.beamIdx] : mBlocks[ap.ordinal].pages[ap.beamIdx];
+        return ap.ordinal == kBadBlockOrdinal ? ssmData[toSizeT(ap.beamIdx)]
+                                              : blocksData[toSizeT(ap.ordinal)].pages.raw().data()[toSizeT(ap.beamIdx)];
     };
+    auto pageSlot
+        = [&](size_t i) -> BlockPage const& { return pagesRow(i).raw().data()[toSizeT(activePages[i].lcId)]; };
     auto prefetchHolder = [&](size_t idx, bool prefetchPage)
     {
-        auto const& row = pagesRow(idx);
-        if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&row[activePages[idx].lcId]))
+        if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&pageSlot(idx)))
         {
             if (prefetchPage)
             {
@@ -626,7 +630,7 @@ void KvCache::activate()
             }
             if (i + 12 < numActive)
             {
-                prefetchObject(&pagesRow(i + 12)[activePages[i + 12].lcId]);
+                prefetchObject(&pageSlot(i + 12));
             }
             if (i + 8 < numActive)
             {
@@ -637,16 +641,7 @@ void KvCache::activate()
                 prefetchHolder(i + 4, /*prefetchPage=*/true);
             }
         }
-        BlockPage* bp = nullptr;
-        if (ap.ordinal == kBadBlockOrdinal)
-        {
-            bp = &mSsmBlocks[ap.beamIdx][ap.lcId];
-        }
-        else
-        {
-            bp = &mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
-        }
-        auto& holder = std::get<SharedPtr<PageHolder>>(*bp);
+        auto const& holder = std::get<SharedPtr<PageHolder>>(pageSlot(i));
         KVCM2_CHECK_DEBUG(holder);
         targets.push_back({holder->page, ap.beamIdx, ap.ordinal, ap.lcId});
     }
@@ -1657,7 +1652,10 @@ void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
             }
         }
     }
-    for (int stage = 0; stage < SharedPageLock::kReleasePrefetchStages; ++stage)
+    int const numStages = (beg < static_cast<size_t>(mNumCommittedBlocks))
+        ? SharedPageLock::kReleasePrefetchStages
+        : (SharedPageLock::kReleasePrefetchStages - 1);
+    for (int stage = 0; stage < numStages; ++stage)
     {
         for (size_t i = beg; i < end; ++i)
         {
@@ -2806,14 +2804,6 @@ TypedVec<LifeCycleId, KvCache::TakenPage> KvCache::_takeUncommittedPage(SeqBlock
     return result;
 }
 
-// ---------------------------------------------------------------------------
-// _commitBlock — shared logic for committing a single block.
-// Mirrors Python's _commit_block(ordinal, is_last).
-// Caller must have recordEventScope() open so finishEvent() works.
-// On VIRTUAL_STOP or when isLast is true, transitions to USER_STOP and
-// calls _onStopCommitting() — callers do not need post-call cleanup.
-// ---------------------------------------------------------------------------
-
 SharedPageLock KvCache::_lockCommittedPage(
     SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc)
 {
@@ -2826,6 +2816,14 @@ SharedPageLock KvCache::_lockCommittedPage(
     bool const skipWait = (readyHandle == nullptr) || (ownEvent && sameStream);
     return committed->lock(*this, kDefaultBeamIndex, ordinal, lc, skipWait);
 }
+
+// ---------------------------------------------------------------------------
+// _commitBlock — shared logic for committing a single block.
+// Mirrors Python's _commit_block(ordinal, is_last).
+// Caller must have recordEventScope() open so finishEvent() works.
+// On VIRTUAL_STOP or when isLast is true, transitions to USER_STOP and
+// calls _onStopCommitting() — callers do not need post-call cleanup.
+// ---------------------------------------------------------------------------
 
 void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, bool ssmFromPending)
 {
@@ -2884,9 +2882,13 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                 continue;
             auto committed = up->convertToCommitted(newBlock, finishEvent(), numTokens);
             if (locked)
+            {
                 sb.pages[kDefaultBeamIndex][lc] = _lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc);
+            }
             else
+            {
                 sb.pages[kDefaultBeamIndex][lc] = committed->hold();
+            }
         }
         sb.treeBlock = newBlock;
         ++mNumCommittedBlocks;

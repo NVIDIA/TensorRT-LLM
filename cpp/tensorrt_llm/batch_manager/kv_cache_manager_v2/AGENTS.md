@@ -53,7 +53,7 @@ them before changing `batch.*`, `sparseCache.*` or the index conversion.
   semantic, `PoolGroupIndex` is a storage-layout index, `BlockOrdinal` is a
   sequence position, and `SlotId`/page indices address storage. Do not convert
   or compare them implicitly.
-- Keep hot-path checks under `TLLM_CHECK_DEBUG*` or `gDebug` when they are too
+- Keep hot-path checks under `KVCM2_CHECK_DEBUG*`, `TLLM_CHECK_DEBUG*`, or `gDebug` when they are too
   expensive for release builds. Do not remove debug invariants simply because
   production does not execute them.
 - Check with `TLLM_CHECK*` rather than a hand-rolled `if (bad) { throw ...; }`.

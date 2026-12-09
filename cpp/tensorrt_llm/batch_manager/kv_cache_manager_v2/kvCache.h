@@ -836,6 +836,8 @@ private:
     // Mirrors Python's _commit_block.
     void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
 
+    //! Lock a freshly committed page, skipping redundant same-stream event waits when its
+    //! readyEvent is the active recordEventScope()'s finish event on the same CUDA stream.
     SharedPageLock _lockCommittedPage(SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc);
 
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
@@ -958,6 +960,7 @@ private:
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
+    //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.
     std::optional<CUstream> mFinishEventStream;
     int mTokensPerBlock;
     Average mAvgHistoryLength;

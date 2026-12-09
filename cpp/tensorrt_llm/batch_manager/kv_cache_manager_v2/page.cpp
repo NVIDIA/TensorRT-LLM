@@ -507,26 +507,27 @@ void SharedPageLock::prefetchForRelease(int stage) const noexcept
             event.prefetch();
         }
         return;
-    default: break;
-    }
-    if (!ul->holder || !ul->holder->page || !ul->holder->page->isCommitted())
-    {
-        if (stage == 3 && ul->holder && ul->holder->page)
+    case 3:
+        if (!ul->holder || !ul->holder->page)
         {
-            ul->holder->page->readyEvent.prefetch();
+            return;
+        }
+        ul->holder->page->readyEvent.prefetch();
+        if (ul->holder->page->isCommitted())
+        {
+            prefetchObject(static_cast<CommittedPage const&>(*ul->holder->page).block);
         }
         return;
-    }
-    auto const& committed = static_cast<CommittedPage const&>(*ul->holder->page);
-    Block const* const block = committed.block;
-    if (stage == 3)
-    {
-        committed.readyEvent.prefetch();
-        prefetchObject(block);
-    }
-    else if (block != nullptr)
-    {
-        prefetchObject(block->storage.raw().data());
+    case 4:
+        if (ul->holder && ul->holder->page && ul->holder->page->isCommitted())
+        {
+            if (Block const* const block = static_cast<CommittedPage const&>(*ul->holder->page).block)
+            {
+                prefetchObject(block->storage.raw().data());
+            }
+        }
+        return;
+    default: return;
     }
 }
 
@@ -588,7 +589,9 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     {
         auto const& page = target.page;
         if (page->cacheLevel != kHotLevel && page->status() == PageStatus::LOCKED)
+        {
             throw LogicError("Cannot migrate a page locked by another owner");
+        }
         if (page->visitStamp != visit)
         {
             page->visitStamp = visit;
