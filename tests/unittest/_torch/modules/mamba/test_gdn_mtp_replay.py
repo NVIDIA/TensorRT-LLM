@@ -12,7 +12,7 @@ WINDOW = 16
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f() or not IS_CUTLASS_DSL_AVAILABLE,
-    reason="GDN MTP replay requires CUTLASS DSL on datacenter Blackwell",
+    reason="GDN MTP replay requires CUTLASS DSL on SM100/103/107",
 )
 
 

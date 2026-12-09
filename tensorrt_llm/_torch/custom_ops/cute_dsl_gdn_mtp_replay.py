@@ -31,7 +31,12 @@ PDL_SMEM_PAD = 80 * 1024
 
 def _use_pdl(num_ctas: int, device: torch.device) -> bool:
     """Launch as a PDL dependent only when the whole grid fits in one wave."""
-    return num_ctas <= torch.cuda.get_device_properties(device).multi_processor_count
+    properties = torch.cuda.get_device_properties(device)
+    # The shared-memory padding enforces the SM100/103 residency policy. SM107
+    # uses stream ordering until that policy is qualified for its larger SMEM.
+    if (properties.major, properties.minor) == (10, 7):
+        return False
+    return num_ctas <= properties.multi_processor_count
 
 
 @cute.kernel
