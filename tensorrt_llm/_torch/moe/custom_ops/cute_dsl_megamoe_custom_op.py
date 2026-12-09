@@ -922,12 +922,18 @@ _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
 
 # Plain TMA bulk scale-factor transport (sf_plain_transport=True) avoids the 2x LL wire bloat and
 # word-by-word LL polling once the received plain SF plane reaches 4 MiB (16 MiB double-buffered LL
-# inbox), while keeping tagged LL words for smaller and non-EP32 launches where LL's lower fence
-# latency wins (plain's per-call flag fan-in grows as 8 * world_size). Kept behind an explicit,
-# rank-uniform opt-in env var (default OFF, including on EP32) for controlled testing until the
-# upstream GenphaseTokenComm zero-tile/no-rows epoch ordering fix is re-synced. Capping row width
-# at 512 B (hidden <= 8192) bounds plain refine staging SMEM at 132 KiB (~148 KiB refine lifetime,
-# safely within GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+# inbox). Smaller launches keep tagged LL words, whose fence latency is lower, and so do EP sizes
+# other than 32, none of which has been measured at or above 4 MiB (plain's per-call flag fan-in
+# grows as 8 * world_size). Capping row width at 512 B (hidden <= 8192) bounds plain refine staging
+# SMEM at 132 KiB (~148 KiB refine lifetime, safely within
+# GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+# Off by default: MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT=1 opts in; set it uniformly on every rank
+# before the process starts. Not safe for general serving yet: the plain refine and SF pushers 1-7
+# read the tail epoch without ordering against the main kernel's tail, which can advance it first
+# (most likely on a launch where a rank receives no rows, including warmup's zero-token bucket
+# priming), and a late read can hang every EP rank in unbounded spin_wait.
+# TODO(https://nvbugs/7191647): re-sync the upstream GenphaseTokenComm epoch-ordering fix before
+# considering default enablement (this opt-in PR leaves NVBug 7191647 open to track that fix).
 _SM107_GENPHASE_SF_PLAIN_ENV_VAR = "MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT"
 _SM107_GENPHASE_SF_PLAIN_WORLD_SIZES: frozenset[int] = frozenset({32})
 _SM107_GENPHASE_SF_PLAIN_MIN_BYTES = 4 << 20
