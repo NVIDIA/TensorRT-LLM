@@ -1854,8 +1854,8 @@ def _dequantize_expert_bank(bank):
     what remains is the kernel's own arithmetic and an absolute bound becomes
     meaningful.
 
-    This mirrors ``e2m1_and_ufp8_scale_batches`` in
-    ``tests/unittest/_torch/moe/kernels/serial/test_moe.py``; the layout arguments
+    This uses the same dequantization op as ``e2m1_and_ufp8_scale_to_float_tensor_v2``
+    in ``tests/unittest/_torch/moe/kernels/serial/test_moe.py``. The layout arguments
     follow ``_quantize_expert_to_nvfp4``, which stores UE4M3 block scales
     (``sfUseUE8M0=False`` -> ``sfType=1``) already de-swizzled by
     ``block_scale_interleave_reverse`` (-> ``isSfSwizzledLayout=False``).

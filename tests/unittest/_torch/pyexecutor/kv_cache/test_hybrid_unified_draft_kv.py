@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaV2CacheLayoutPolicy
+from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCacheLayout
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
     _insert_draft_pool_ratio,
@@ -390,20 +390,25 @@ def test_shared_hybrid_manager_appends_no_layers():
 
 
 def test_shared_hybrid_manager_rejects_layer_specs():
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     with pytest.raises(ValueError, match="describes its layers itself"):
         MambaHybridCacheManagerV2(
-            mamba_d_state=8,
-            mamba_d_conv=4,
-            mamba_num_heads=4,
-            mamba_n_groups=1,
-            mamba_head_dim=8,
-            mamba_num_layers=1,
-            mamba_layer_mask=[True, False],
-            mamba_cache_dtype=torch.float16,
-            mamba_ssm_cache_dtype=torch.float16,
+            mamba_params=MambaKVCacheParams(
+                state_size=8,
+                conv_kernel=4,
+                num_heads=4,
+                n_groups=1,
+                head_dim=8,
+                mamba_layer_mask=[True, False],
+                target_full_attention_layer_mask=[False, True],
+                num_mamba_layers=1,
+                num_draft_layers=0,
+                dtype=torch.float16,
+                mamba_ssm_cache_dtype=torch.float16,
+            ),
             kv_cache_config=KvCacheConfig(),
             kv_cache_type=CacheTypeCpp.SELFKONLY,
-            num_layers=1,
             num_kv_heads=1,
             head_dim=576,
             tokens_per_block=32,
@@ -553,18 +558,17 @@ def test_base_manager_hooks_read_appended_draft_specs():
 def test_fp4_mla_transfer_ids_of_appended_draft_layers():
     # Target layer 0 is recurrent, 1 is FP4 MLA (HP ring at virtual layer 4),
     # 2 is an FP8 fallback layer, local 3 is draft layer 6.
-    manager = SimpleNamespace(
-        pp_layers=[0, 1, 2, 6],
-        _appended_draft_layer_specs={3: _draft_spec(6)},
+    layout = SimpleNamespace(
+        _manager=SimpleNamespace(
+            pp_layers=[0, 1, 2, 6],
+            _appended_draft_layer_specs={3: _draft_spec(6)},
+        ),
         _cache_manager_layer_ids=[1],
         _fp4_mla_compact_to_local=[1],
         _fp8_mla_manager_layer_ids=[2],
         _hp_manager_layer_ids=[4],
     )
-    ids = [
-        Fp4MlaV2CacheLayoutPolicy._fp4_mla_disagg_global_layer_id(manager, layer)
-        for layer in range(5)
-    ]
+    ids = [Fp4MlaCacheLayout._fp4_mla_disagg_global_layer_id(layout, layer) for layer in range(5)]
 
     assert ids == [None, 2, 4, 12, 3]
 

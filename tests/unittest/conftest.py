@@ -425,7 +425,9 @@ def cuda_error_early_quit(capfd):
                                                     None):
         try:
             yield
-            torch.cuda.synchronize()
+            # Re-check device_count() while test-scoped torch.cuda monkeypatches are active.
+            if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+                torch.cuda.synchronize()
         except RuntimeError as e:
             msg = str(e)
             if 'CUDA error:' in msg:
@@ -450,8 +452,16 @@ def torch_empty_cache() -> None:
 
 @pytest.fixture(autouse=True)
 def verify_skipped_device_copies(monkeypatch) -> None:
+    """Verify skipped and unchanged device copies in every test.
+
+    The copy plan's check mode (device_copy.CHECK_MODE) is turned on when the test's modules imported
+    device_copy at collection, so tests that never touch it do not import the PyTorch backend.
+    """
     monkeypatch.setattr(
         "tensorrt_llm._device_copy._verify_skipped_device_copies", True)
+    module = sys.modules.get("tensorrt_llm._torch.pyexecutor.device_copy")
+    if module is not None:
+        monkeypatch.setattr(module, "CHECK_MODE", True)
 
 
 @pytest.fixture(scope="module")

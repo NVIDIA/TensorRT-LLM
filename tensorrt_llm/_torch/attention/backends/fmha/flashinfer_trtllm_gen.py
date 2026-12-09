@@ -63,8 +63,8 @@ from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
 
-from .fallback import FallbackFmha
 from .interface import FmhaPhase, FmhaPrewarmConfig
+from .native import NativeFmha
 from .phased import FmhaParams, PhasedFmha
 from .utils import (
     get_attention_chunk_size,
@@ -796,22 +796,25 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         forward_args: AttentionForwardArgs,
         phase: Optional[FmhaPhase],
     ) -> bool:
-        """Whether the fallback FMHA of this layer takes the request.
-
-        The fallback raises for a request it has no kernel for, because no library
-        follows it; such a request stays on this library.
-        """
+        """Whether enabled native libraries can cover every requested phase."""
         manager = getattr(self.attn, "_fmha_manager", None)
-        fallback = next(
-            (lib for lib in getattr(manager, "fmha_libs", ()) if isinstance(lib, FallbackFmha)),
-            None,
+        native_libs = tuple(
+            lib for lib in getattr(manager, "fmha_libs", ()) if isinstance(lib, NativeFmha)
         )
-        if fallback is None:
+        if not native_libs:
             return False
-        try:
-            return fallback.is_supported(q, k, v, metadata, forward_args, phase=phase)
-        except RuntimeError:
-            return False
+        phases: tuple[FmhaPhase | None, ...] = (phase,)
+        if (
+            phase is None
+            and forward_args.attention_input_type == AttentionInputType.mixed
+            and metadata.num_contexts
+            and metadata.num_generations
+        ):
+            phases = (FmhaPhase.CONTEXT, FmhaPhase.GENERATION)
+        return all(
+            any(lib.is_supported(q, k, v, metadata, forward_args, phase=p) for lib in native_libs)
+            for p in phases
+        )
 
     def _is_supported_with_reason(
         self,

@@ -282,3 +282,36 @@ def test_attention_key_segments_and_parallel_decode(dim, shared, heads_kv):
         lens.fill_(position + 1)
         graph.replay()
         _assert_same_bits(captured[0], full[position])
+
+
+def test_single_token_decode_uses_compact_segment_workspace() -> None:
+    """Only the first GQA head group of each MMA tile needs storage for a one-token query."""
+    torch.manual_seed(18)
+    batch, heads, kv_heads, dim, length, page = 3, 6, 2, 128, 2050, 32
+    pages = math.ceil(length / page)
+    keys = torch.randn(batch * pages, kv_heads, page, dim, device="cuda", dtype=torch.bfloat16)
+    query = torch.randn(batch, heads, dim, device="cuda", dtype=torch.bfloat16)
+    lengths = torch.tensor([0, 1025, length], device="cuda", dtype=torch.int32)
+    tables = torch.randperm(batch * pages, device="cuda", dtype=torch.int32).view(batch, pages)
+    args = dict(
+        query=query,
+        key_cache=keys,
+        value_cache=keys,
+        block_tables=tables,
+        seq_lens=lengths,
+        cu_query_lens=None,
+        fixed_query_len=1,
+        max_query_len=1,
+        scale=dim**-0.5,
+        shared_page_indices=True,
+    )
+    reference, actual = torch.empty_like(query), torch.empty_like(query)
+    assert not deterministic_attention(**args, output=reference)
+    needed = split_workspace_bytes(batch, heads, kv_heads, dim, pages * page, fixed_query_len=1)
+    assert needed < split_workspace_bytes(batch, heads, kv_heads, dim, pages * page)
+    buffer = torch.full((needed + 64,), 173, device="cuda", dtype=torch.uint8)
+    assert deterministic_attention(**args, output=actual, workspace=buffer[:needed])
+    _assert_same_bits(actual, reference)
+    assert (buffer[needed:] == 173).all()
+    assert not deterministic_attention(**args, output=actual, workspace=buffer[: needed - 4])
+    _assert_same_bits(actual, reference)

@@ -52,9 +52,10 @@ if TYPE_CHECKING:
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
+_V2_ONLY_ARCHITECTURES: Set[str] = set()
 
 
-def routes(*architectures: str):
+def routes(*architectures: str, has_builtin: bool = True):
     """Declare that the decorated ``route`` decides where these ``architectures[0]`` values land."""
 
     def register(route):
@@ -63,9 +64,41 @@ def routes(*architectures: str):
                 f"{arch} routed by both {_ROUTES[arch].__module__} and {route.__module__}"
             )
             _ROUTES[arch] = route
+            if not has_builtin:
+                _V2_ONLY_ARCHITECTURES.add(arch)
         return route
 
     return register
+
+
+# architectures[0] -> ``fn(config) -> input processor class``, filled by ``@input_processor_for``.
+_INPUT_PROCESSORS: Dict[str, Callable[..., Optional[type]]] = {}
+
+
+def input_processor_for(*architectures: str):
+    """Declare the input processor of these ``architectures[0]`` values, which no zoo class registers.
+
+    The decorated ``fn(config) -> Optional[type]`` returns the input processor class for the
+    checkpoint's config, or None for the default tokenizer path. The driver process builds the
+    input processor without building the model, so no target is routed for it.
+    """
+
+    def register(fn):
+        for arch in architectures:
+            _INPUT_PROCESSORS[arch] = fn
+        return fn
+
+    return register
+
+
+def modeling_v2_input_processor(config) -> Optional[type]:
+    """The input processor class the family of ``config.architectures[0]`` declares, or None."""
+    architectures = getattr(config, "architectures", None) or []
+    if not architectures:
+        return None
+    registered_routes()  # imports every family's routing module
+    fn = _INPUT_PROCESSORS.get(architectures[0])
+    return fn(config) if fn is not None else None
 
 
 def registered_routes() -> Dict[str, Callable[..., type]]:
@@ -122,9 +155,9 @@ class NoTarget(ValueError):
     the engine arguments set is not the one it is written for.
 
     The message says, in words, which fact ruled the targets out. Under
-    ``auto`` the resolver logs it and falls back to the built-in implementation
-    (for a refusal at construction, ``AutoModelForCausalLM.from_config`` does);
-    under ``require`` it becomes the error the user sees.
+    ``auto`` a routing refusal falls back to the built-in implementation when the
+    architecture has one. A v2-only architecture reports the refusal to the user.
+    Under ``require`` a refusal is always an error.
     """
 
 
@@ -306,16 +339,56 @@ def _refuse_unhonored_moe_tactic(
     )
 
 
+def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
+    """The EPLB mode the engine runs this deployment with, for a route to gate layouts on.
+
+    ``static``, ``online`` or ``per_layer_dynamic`` (see ``moe_load_balancer_mode``),
+    or None when the engine creates no MoE load balancer. Which modes a target
+    implements is not a route's check: the resolver compares this mode with the
+    target's ``EPLB_MODES``.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+
+    return moe_load_balancer_mode(config, config.mapping)
+
+
+def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
+    """Raise ``NoTarget`` unless ``target`` implements the EPLB mode this deployment runs.
+
+    The loader creates the MoE load balancer around whichever class it builds
+    (``maybe_create_moe_load_balancer``). A target takes part only by
+    registering its MoE layers with it, so a target that does not would run an
+    EPLB deployment on fixed expert windows: no replicas under static EPLB and
+    no layer to update under online EPLB. A target lists the modes it
+    implements in the class attribute ``EPLB_MODES``; without it, none.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
+
+    implemented = frozenset(getattr(target, "EPLB_MODES", ()))
+    unknown = implemented - MOE_LOAD_BALANCER_MODES
+    if unknown:
+        raise ValueError(
+            f"{target.__qualname__}.EPLB_MODES names {sorted(unknown)}; the EPLB modes are "
+            f"{sorted(MOE_LOAD_BALANCER_MODES)}"
+        )
+    eplb = moe_eplb_mode(config)
+    if eplb is not None and eplb not in implemented:
+        raise NoTarget(
+            f"{eplb} EPLB (moe_config.load_balancer at moe_ep_size={config.mapping.moe_ep_size}); "
+            f"{target.__name__} implements {', '.join(sorted(implemented)) or 'no EPLB mode'}"
+        )
+
+
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
     """Decide which modeling_v2 target, if any, this deployment builds.
 
-    Returns the target class, or None for the built-in implementation:
-    when ``llm_args.modeling_v2`` is ``off``, when no ``route`` is registered
-    for the architecture, or when that ``route`` raises ``NoTarget``.
-    In ``require`` every one of those but ``off`` raises ``ValueError`` instead.
-    It also returns None for a ``@disable_v2_by_default`` target when
-    ``modeling_v2`` was left at its default.
-
+    Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
+    In ``auto``, a missing route or a route refusal falls back to the built-in
+    implementation. This includes a requested EPLB mode outside the target's
+    ``EPLB_MODES``. For an architecture without a built-in fallback, ``auto``
+    raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``.
+    A ``@disable_v2_by_default`` target also falls back when ``modeling_v2``
+    was left at its default.
     """
     mode = ModelingV2Mode.of(llm_args)
     if mode is ModelingV2Mode.OFF:
@@ -333,13 +406,26 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             raise NoTarget(f"no route for this architecture; routed architectures: {known}")
         target = route(config, llm_args, _device_compute_capability())
         if target is not None:
+            _check_eplb_mode(target, config)
             _refuse_unhonored_moe_tactics(config, target, arch)
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None
-        logger.info(
-            f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
-        )
+        if arch in _V2_ONLY_ARCHITECTURES:
+            raise NoTarget(
+                f"{arch!r} has no built-in fallback, and no modeling_v2 target matches this deployment: {why}"
+            ) from None
+        from ..models.modeling_auto import AutoModelForCausalLM
+
+        if AutoModelForCausalLM._resolve_class(config) is None:
+            logger.warning(
+                f"modeling_v2: no target fits {arch!r} ({why}); "
+                "no built-in implementation is available as a fallback"
+            )
+        else:
+            logger.info(
+                f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
+            )
         return None
     if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
         logger.info(

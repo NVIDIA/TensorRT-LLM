@@ -14,21 +14,24 @@
 # limitations under the License.
 
 from enum import Enum
-from typing import Tuple
+from typing import TypedDict
 
 import pytest
 import torch
 import torch.nn.functional as F
+from _torch.moe.moe_test_utils import MoeBackendType, replay_tactics_and_check
 from utils.util import getSMVersion
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.moe.fused_moe import RoutingMethodType
 from tensorrt_llm._torch.utils import next_positive_power_of_2
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import (
-    reorder_rows_for_gated_act_gemm, shuffle_matrix_a, shuffle_matrix_sf_a)
+    pad_up, reorder_rows_for_gated_act_gemm, shuffle_matrix_a,
+    shuffle_matrix_sf_a)
 
 # NOTE: Some tests in this file are deprecated and skipped. They are now covered by the
-# unified MoE test framework in tests/unittest/_torch/modules/moe/test_moe_backend.py
+# unified MoE test framework in tests/unittest/_torch/moe/test_moe_backend.py
 # and test_moe_module.py. Add new MoE tests there instead of here.
 
 
@@ -80,6 +83,18 @@ def test_situ_runner_has_valid_configs(num_tokens, get_tactics):
     """
     assert get_tactics(
         num_tokens), f"No valid SiTu tactic for num_tokens={num_tokens}"
+
+
+class _Mxfp4RoutingInfo(TypedDict):
+    """Routing parameters for the MXFP4 direct-op numerical reference."""
+
+    num_experts: int
+    top_k: int
+    n_groups: int | None
+    top_k_groups: int | None
+    routed_scaling: float | None
+    has_routing_bias: bool
+    routing_method_type: RoutingMethodType
 
 
 class moe_args:
@@ -344,39 +359,7 @@ def routing_reference_renormalize_naive(expert_logits, top_k, padding):
     return permute_info, scores
 
 
-def dequant_reference_dsfp8(input, scale, transpose_scale, block_m, block_n):
-    input = input.to(torch.float)
-    scale = scale.to(torch.float)
-    if transpose_scale:
-        scale = scale.t()
-    output = torch.zeros_like(input)
-    m, n = input.shape
-    m_tile = 128 if block_m else 1
-    n_tile = 128 if block_n else 1
-    assert m % m_tile == 0
-    assert n % n_tile == 0
-    assert scale.shape == (m // m_tile, n // n_tile)
-    if m_tile == 1:
-        for j in range(0, n, n_tile):
-            output[:, j:j +
-                   n_tile] = input[:, j:j + n_tile] * scale[:, j //
-                                                            n_tile][:, None]
-    elif n_tile == 1:
-        for i in range(0, m, m_tile):
-            output[i:i + m_tile] = input[i:i + m_tile] * scale[i // m_tile]
-    else:
-        for i in range(0, m, m_tile):
-            for j in range(0, n, n_tile):
-                output[i:i + m_tile, j:j +
-                       n_tile] = input[i:i + m_tile, j:j +
-                                       n_tile] * scale[i // m_tile, j // n_tile]
-    return output
-
-
-def run_moe_dequant(args,
-                    quant_mode=[
-                        "fp4", "dsFp8", "perTensorFp8", "mxe4m3", "bf16"
-                    ]):
+def run_moe_dequant(args, quant_mode: str):
     # Permute
     total_num_padded_tokens = args.permute_info["permutedBufferSize"]
     expanded_idx_to_permuted_idx = args.permute_info[
@@ -390,11 +373,9 @@ def run_moe_dequant(args,
             permuted_idx = expanded_idx_to_permuted_idx[i * args.top_k + j]
             permute_output[permuted_idx] = args.hidden_states[i]
     # Gemm1
-    intermediate_size_factor = 2 if args.act_type in (ActType.SwiGlu,
-                                                      ActType.SiTu) else 1
+    assert args.act_type in (ActType.SwiGlu, ActType.SiTu)
     gemm1_output = torch.full(
-        (total_num_padded_tokens,
-         intermediate_size_factor * args.intermediate_size),
+        (total_num_padded_tokens, 2 * args.intermediate_size),
         float('nan'),
         device='cuda').to(torch.float)
     i = 0
@@ -438,15 +419,8 @@ def run_moe_dequant(args,
         if args.gemm1_bias is not None:
             my_a += args.gemm1_bias[expert_idx]
 
-        # For gated activations (SwiGLU/SiTu), split into gate and up projections
-        # For non-gated activations (ReLU2), only use up projection
-        is_gated_activation = args.act_type in (ActType.SwiGlu, ActType.SiTu)
-        if is_gated_activation:
-            my_x1 = my_a[:, :args.intermediate_size]
-            my_x2 = my_a[:, args.intermediate_size:]
-        else:
-            my_x1 = my_a[:, :args.intermediate_size]
-            my_x2 = None
+        my_x1 = my_a[:, :args.intermediate_size]
+        my_x2 = my_a[:, args.intermediate_size:]
 
         if args.act_type == ActType.SwiGlu:
             alpha = args.gemm1_alpha[
@@ -464,11 +438,7 @@ def run_moe_dequant(args,
 
             act = my_x2 * F.sigmoid(my_x2 * alpha)
             activation_output[i:i + my_num_tokens] = act * (beta + my_x1)
-        elif args.act_type == ActType.Relu2:
-            activation_output[i:i + my_num_tokens] = F.relu(my_x1)**2
-        elif args.act_type == ActType.Silu:
-            activation_output[i:i + my_num_tokens] = F.silu(my_x1)
-        elif args.act_type == ActType.SiTu:
+        else:  # SiTu
             alpha = args.gemm1_alpha[expert_idx]
             beta = args.gemm1_beta[expert_idx]
             linear = beta * torch.tanh(my_x1 / beta)
@@ -477,12 +447,7 @@ def run_moe_dequant(args,
         i += my_num_tokens
         i = (i + args.padding - 1) // args.padding * args.padding
 
-    if quant_mode == "fp4":
-        activation_output, c_global_sf = quant_dequant_fp4(
-            activation_output.to(torch.bfloat16), False, True)
-        activation_output = activation_output.to(torch.float)
-        args.c_global_sf = c_global_sf
-    elif quant_mode == "perTensorFp8":
+    if quant_mode == "perTensorFp8":
         activation_output, c_global_sf = quant_dequant_per_tensor_fp8(
             activation_output.to(torch.bfloat16))
         activation_output = activation_output.to(torch.float)
@@ -493,7 +458,7 @@ def run_moe_dequant(args,
         activation_output = activation_output.to(torch.float)
     elif quant_mode == "bf16":
         activation_output = activation_output.to(torch.bfloat16).to(torch.float)
-    elif quant_mode != "dsFp8":
+    else:
         raise ValueError("Invalid quant mode")
 
     # Gemm2
@@ -545,28 +510,6 @@ def e2m1_and_ufp8_scale_to_float_tensor_v2(e2m1_tensor: torch.Tensor,
     return float_tensor
 
 
-def e2m1_and_ufp8_scale_batches(mat_fp4: torch.Tensor,
-                                scale_tensor: torch.Tensor,
-                                global_scale_tensor: torch.Tensor,
-                                sf_vec_size: int,
-                                ufp8_type: int = 1):
-    num_batches = mat_fp4.size(0)
-
-    scale_tensor = scale_tensor.view(num_batches, -1)
-
-    tensors = [
-        e2m1_and_ufp8_scale_to_float_tensor_v2(mat_fp4[b, :, :],
-                                               scale_tensor[b, :],
-                                               global_scale_tensor[b],
-                                               sf_vec_size)
-        for b in range(num_batches)
-    ]
-
-    result = torch.stack(tensors)
-
-    return result
-
-
 def dequantize_mxe4m3(e4m3_tensor: torch.Tensor,
                       ue8m0_scale_tensor: torch.Tensor,
                       is_sf_swizzled_layout: bool = True):
@@ -596,90 +539,6 @@ def mxe2m1_and_ue8m0_scale_batches(mat_fp4: torch.Tensor,
     result = torch.stack(tensors)
 
     return result
-
-
-def run_moe_reference_fp4(args):
-    sf_vec_size = 16
-
-    hidden_states_dequant = e2m1_and_ufp8_scale_to_float_tensor_v2(
-        args.hidden_states, args.hidden_states_scale,
-        1 / args.hidden_states_scale_global, sf_vec_size).cuda()
-
-    gemm1_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm1_weights, args.gemm1_scales, 1 / args.gemm1_scales_global,
-        sf_vec_size).cuda()
-
-    gemm2_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm2_weights, args.gemm2_scales, 1 / args.gemm2_scales_global,
-        sf_vec_size).cuda()
-
-    args_dequant = moe_args_dequant(args.num_tokens,
-                                    args.num_experts,
-                                    args.hidden_size,
-                                    args.intermediate_size,
-                                    args.top_k,
-                                    args.padding,
-                                    hidden_states_dequant,
-                                    args.expert_logits,
-                                    gemm1_weights_dequant,
-                                    gemm2_weights_dequant,
-                                    args.permute_info,
-                                    args.use_routing_scales_on_input,
-                                    gemm1_bias=args.gemm1_bias,
-                                    gemm1_alpha=args.gemm1_alpha,
-                                    gemm1_beta=args.gemm1_beta,
-                                    gemm1_clamp_limit=args.gemm1_clamp_limit,
-                                    gemm2_bias=args.gemm2_bias,
-                                    act_type=args.act_type)
-
-    return run_moe_dequant(args_dequant, "fp4"), args_dequant
-
-
-def run_moe_reference_fp8_fp4(args):
-
-    sf_vec_size = 32
-    hidden_states_dequant = args.hidden_states.to(
-        torch.float) / args.hidden_states_scale_global
-
-    gemm1_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm1_weights, args.gemm1_scales, 1 / args.gemm1_scales_global,
-        sf_vec_size).cuda()
-
-    gemm2_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm2_weights, args.gemm2_scales, 1 / args.gemm2_scales_global,
-        sf_vec_size).cuda()
-
-    args_dequant = moe_args_dequant(
-        args.num_tokens, args.num_experts, args.hidden_size,
-        args.intermediate_size, args.top_k, args.padding, hidden_states_dequant,
-        args.expert_logits, gemm1_weights_dequant, gemm2_weights_dequant,
-        args.permute_info, args.use_routing_scales_on_input)
-
-    return run_moe_dequant(args_dequant, "perTensorFp8"), args_dequant
-
-
-def run_moe_reference_dsfp8(args):
-    hidden_states_dequant = dequant_reference_dsfp8(args.hidden_states,
-                                                    args.hidden_states_scale,
-                                                    True, False, True)
-
-    gemm1_weights_dequant = {}
-    for i in range(args.num_experts):
-        gemm1_weights_dequant[i] = dequant_reference_dsfp8(
-            args.gemm1_weights[i], args.gemm1_scales[i], False, True, True)
-
-    gemm2_weights_dequant = {}
-    for i in range(args.num_experts):
-        gemm2_weights_dequant[i] = dequant_reference_dsfp8(
-            args.gemm2_weights[i], args.gemm2_scales[i], False, True, True)
-
-    args_dequant = moe_args_dequant(
-        args.num_tokens, args.num_experts, args.hidden_size,
-        args.intermediate_size, args.top_k, args.padding, hidden_states_dequant,
-        args.expert_logits, gemm1_weights_dequant, gemm2_weights_dequant,
-        args.permute_info, args.use_routing_scales_on_input)
-
-    return run_moe_dequant(args_dequant, "dsFp8"), args_dequant
 
 
 def run_moe_reference_per_tensor_scale_fp8(args):
@@ -764,68 +623,6 @@ def run_moe_reference_bf16_mxe2m1(args):
         args.gemm2_bias, args.act_type)
 
     return run_moe_dequant(args_dequant, "bf16"), args_dequant
-
-
-def quant_fp4(a, use_ue8m0=False, is_sf_swizzled_layout=True):
-    a_global_sf = (448 * 6) / a.float().abs().nan_to_num().max()
-    sf_vec_size = 16
-
-    a_fp4, a_sf = torch.ops.trtllm.fp4_quantize(a.cuda(), a_global_sf.cuda(),
-                                                sf_vec_size, use_ue8m0,
-                                                is_sf_swizzled_layout)
-
-    return a_fp4, a_sf, a_global_sf
-
-
-def quant_fp4_vec_size32(a, is_sf_swizzled_layout=True):
-    # Because of the gemm implementation, e2m1 will be dequantized into e4m3 before MMA.
-    # 448 is the max that e4m3 can hold.
-    a_global_sf = 448.0 / a.abs().nan_to_num().max().float()
-    sf_vec_size = 32
-    a_fp4, a_sf, rep_float = torch.ops.tensorrt_llm.float_to_e2m1_and_ufp8sf_scale(
-        (a.to(torch.float) * a_global_sf).cpu(), sf_vec_size, 1,
-        is_sf_swizzled_layout)
-    return a_fp4.cuda(), a_sf.cuda(), a_global_sf
-
-
-def quant_fp4_batches(a,
-                      num_experts,
-                      use_ue8m0=False,
-                      is_sf_swizzled_layout=True,
-                      vec_size=16):
-    quant_a = []
-    sfs = []
-    global_sfs = []
-    for i in range(num_experts):
-        if vec_size == 32 and not use_ue8m0:
-            a_fp4, a_sf, a_global_sf = quant_fp4_vec_size32(
-                a[i], is_sf_swizzled_layout)
-        else:
-            a_fp4, a_sf, a_global_sf = quant_fp4(a[i], use_ue8m0,
-                                                 is_sf_swizzled_layout)
-        quant_a.append(a_fp4)
-        sfs.append(a_sf)
-        global_sfs.append(a_global_sf)
-
-    result_quant_a = torch.stack(quant_a)
-    result_sfs = torch.stack(sfs)
-    result_global_sfs = torch.stack(global_sfs)
-
-    return result_quant_a, result_sfs, result_global_sfs
-
-
-def quant_dequant_fp4(a, use_ue8m0=False, is_sf_swizzled_layout=True):
-    a_global_sf = (448 * 6) / a.float().abs().nan_to_num().max()
-    sf_vec_size = 16
-
-    a_fp4, a_sf = torch.ops.trtllm.fp4_quantize(a.cuda(), a_global_sf.cuda(),
-                                                sf_vec_size, use_ue8m0,
-                                                is_sf_swizzled_layout)
-
-    a_pt = e2m1_and_ufp8_scale_to_float_tensor_v2(a_fp4.cpu(), a_sf.cpu(),
-                                                  1 / a_global_sf, sf_vec_size)
-
-    return a_pt.cuda(), a_global_sf
 
 
 def quant_fp8_per_tensor(a):
@@ -922,1097 +719,6 @@ def are_groups_valid(top_k_groups, n_groups):
     if top_k_groups == 0 or n_groups == 0:
         return False
     return True
-
-
-@pytest.mark.skip(
-    reason=
-    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_backend.py and test_moe_module.py. Add new tests there."
-)
-@pytest.mark.skipif(
-    getSMVersion() < 100 or getSMVersion() >= 110,
-    reason="The kernel only supports Blackwell. Current SM is %d." %
-    getSMVersion(),
-)
-class TestMoeFP8:
-    """
-    Test the FP8 MoE. As autotune also covers the actual MoE, we can run the test
-    with autotune by default. We add a separate test for no autotune to ensure that
-    the default tactic selection works. This reduces unnecessary test runs for CI
-    """
-
-    @pytest.mark.parametrize("num_tokens", [16, 64, 1024])
-    @pytest.mark.parametrize("expert_info", [(32, 8, 4, 8), (72, 1, 1, 6),
-                                             (256, 8, 4, 8)])
-    @pytest.mark.parametrize("hidden_size", [512])
-    @pytest.mark.parametrize("intermediate_size", [512])
-    def test_autotune(self, num_tokens: int, expert_info: Tuple[int, int, int,
-                                                                int],
-                      hidden_size: int, intermediate_size: int):
-
-        self.run_moe_fp8_test(num_tokens,
-                              expert_info,
-                              hidden_size,
-                              intermediate_size,
-                              use_autotune=True,
-                              use_topk_as_input=False)
-
-    @pytest.mark.parametrize("num_tokens", [16])
-    @pytest.mark.parametrize("expert_info", [(32, 8, 4, 8), (384, 1, 1, 8)])
-    @pytest.mark.parametrize("hidden_size", [512])
-    @pytest.mark.parametrize("intermediate_size", [512])
-    @pytest.mark.parametrize("use_topk_as_input", [False, True],
-                             ids=["use_score_as_input", "use_topk_as_input"])
-    def test_no_autotune(self, num_tokens: int, expert_info: Tuple[int, int,
-                                                                   int, int],
-                         hidden_size: int, intermediate_size: int,
-                         use_topk_as_input: bool):
-
-        self.run_moe_fp8_test(num_tokens,
-                              expert_info,
-                              hidden_size,
-                              intermediate_size,
-                              use_autotune=False,
-                              use_topk_as_input=use_topk_as_input)
-
-    def run_moe_fp8_test(self, num_tokens: int, expert_info: Tuple[int, int,
-                                                                   int, int],
-                         hidden_size: int, intermediate_size: int,
-                         use_autotune: bool, use_topk_as_input: bool):
-        torch.random.manual_seed(0)
-
-        #
-        # Data Generation
-        #
-        num_experts, n_groups, top_k_groups, top_k = expert_info
-        padding = 8
-        routed_scaling = 2.5
-        routing_method_type = RoutingMethodType.DeepSeekV3
-
-        assert top_k <= num_experts
-        assert top_k <= 8
-        assert num_experts % 4 == 0
-
-        if are_groups_valid(top_k_groups, n_groups):
-            assert top_k_groups <= 4
-            assert num_experts > n_groups
-            assert num_experts % n_groups == 0
-            assert top_k < (top_k_groups * num_experts / n_groups)
-
-        expert_logits = torch.randn((num_tokens, num_experts),
-                                    device='cuda').to(torch.float)
-        routing_bias = torch.randn(num_experts,
-                                   device='cuda',
-                                   dtype=torch.bfloat16)
-
-        hidden_states = torch.randn((num_tokens, hidden_size),
-                                    device='cuda').to(torch.float8_e4m3fn)
-        hidden_states_scale = 2 * torch.rand(
-            (hidden_size // 128, num_tokens), device='cuda').to(torch.float)
-
-        gemm1_weights = torch.randn(
-            (num_experts, 2 * intermediate_size, hidden_size),
-            device='cuda').to(torch.float8_e4m3fn)
-        gemm1_scales = 2 * torch.rand(
-            (num_experts, 2 * intermediate_size // 128, hidden_size // 128),
-            device='cuda').to(torch.float)
-        gemm2_weights = torch.randn(
-            (num_experts, hidden_size, intermediate_size),
-            device='cuda').to(torch.float8_e4m3fn)
-        gemm2_scales = 2 * torch.rand(
-            (num_experts, hidden_size // 128, intermediate_size // 128),
-            device='cuda').to(torch.float)
-
-        permute_info, scores = routing_reference_no_aux(expert_logits,
-                                                        routing_bias, top_k,
-                                                        n_groups, top_k_groups,
-                                                        routed_scaling, padding)
-
-        args = moe_args(num_tokens, num_experts, hidden_size, intermediate_size,
-                        top_k, padding, hidden_states, hidden_states_scale,
-                        None, scores, gemm1_weights, gemm1_scales, None,
-                        gemm2_weights, gemm2_scales, None, permute_info, False)
-
-        if use_topk_as_input:
-            topk_ids = permute_info["topKIndices"].to(torch.int32)
-            topk_weights = permute_info["topKLogits"].to(torch.bfloat16)
-            expert_logits = None
-        else:
-            topk_ids = None
-            topk_weights = None
-
-        AutoTuner.get().clear_cache()
-        with autotune(use_autotune):
-            output = torch.ops.trtllm.fp8_block_scale_moe_runner(
-                expert_logits, routing_bias, hidden_states, hidden_states_scale,
-                gemm1_weights, gemm1_scales, gemm2_weights, gemm2_scales,
-                num_experts, top_k, n_groups, top_k_groups, intermediate_size,
-                0, num_experts, routed_scaling, routing_method_type,
-                topk_weights, topk_ids)
-        torch.cuda.synchronize()
-        output_dequant_actual = output.to(torch.float)
-        #
-        # Run the reference implementations
-        #
-        output_dequant_reference, _ = run_moe_reference_dsfp8(args)
-
-        check_accuracy(output_dequant_reference,
-                       output_dequant_actual,
-                       atol=0.1,
-                       rtol=0.85,
-                       percent=0.925)
-
-
-@pytest.mark.skip(
-    reason=
-    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_backend.py and test_moe_module.py. Add new tests there."
-)
-@pytest.mark.skipif(
-    getSMVersion() < 100 or getSMVersion() >= 110,
-    reason="The kernel only supports Blackwell. Current SM is %d." %
-    getSMVersion(),
-)
-class TestMoeFp4:
-    """
-    Test the NVFP4 MoE. As autotune also covers the actual MoE, we can run the test
-    with autotune by default. We add a separate test for no autotune to ensure that
-    the default tactic selection works. This reduces unnecessary test runs for CI
-    """
-
-    @pytest.mark.parametrize("num_tokens", [1, 1024])
-    @pytest.mark.parametrize("hidden_size", [1024])
-    @pytest.mark.parametrize("intermediate_size", [1024, 768])
-    @pytest.mark.parametrize("act_type",
-                             [ActType.SwiGlu, ActType.Relu2, ActType.Silu],
-                             ids=["swiglu", "relu2", "silu"])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 256,
-                    "top_k": 8,
-                    "n_groups": 8,
-                    "top_k_groups": 4,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDSv3"),
-            pytest.param(
-                {
-                    "num_experts": 512,
-                    "top_k": 22,
-                    "n_groups": 1,
-                    "top_k_groups": 1,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDS_SuperV3"),
-            pytest.param(
-                {
-                    "num_experts": 72,
-                    "top_k": 6,
-                    "n_groups": 1,
-                    "top_k_groups": 1,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDSlite"),
-            pytest.param(
-                {
-                    "num_experts": 128,
-                    "top_k": 8,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize"),
-            pytest.param(
-                {
-                    "num_experts": 128,
-                    "top_k": 4,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_topk_4"),
-            pytest.param(
-                {
-                    "num_experts": 512,
-                    "top_k": 10,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_qwen_next"),
-            pytest.param(
-                {
-                    "num_experts": 2048,
-                    "top_k": 32,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_large_experts"),
-        ],
-    )
-    def test_autotune(self, num_tokens, hidden_size, intermediate_size,
-                      act_type, routing_info):
-
-        self.run_moe_fp4_test(num_tokens,
-                              hidden_size,
-                              intermediate_size,
-                              routing_info,
-                              use_autotune=True,
-                              use_topk_as_input=False,
-                              act_type=act_type)
-
-    @pytest.mark.parametrize("num_tokens", [1])
-    @pytest.mark.parametrize("hidden_size", [1024])
-    @pytest.mark.parametrize("intermediate_size", [384])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 72,
-                    "top_k": 6,
-                    "n_groups": 1,
-                    "top_k_groups": 1,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDSlite"),
-        ],
-    )
-    def test_autotune_fp8_fp4(self, num_tokens, hidden_size, intermediate_size,
-                              routing_info):
-
-        self.run_moe_fp8_fp4_test(num_tokens,
-                                  hidden_size,
-                                  intermediate_size,
-                                  routing_info,
-                                  use_autotune=True,
-                                  use_topk_as_input=False)
-
-    @pytest.mark.parametrize("num_tokens", [1, 150])
-    @pytest.mark.parametrize("hidden_size", [1024])
-    @pytest.mark.parametrize("intermediate_size", [1024])
-    @pytest.mark.parametrize("act_type",
-                             [ActType.SwiGlu, ActType.Relu2, ActType.Silu],
-                             ids=["swiglu", "relu2", "silu"])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 256,
-                    "top_k": 8,
-                    "n_groups": 8,
-                    "top_k_groups": 4,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDSv3"),
-            pytest.param(
-                {
-                    "num_experts": 128,
-                    "top_k": 4,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_topk_4"),
-            pytest.param(
-                {
-                    "num_experts": 512,
-                    "top_k": 10,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_qwen_next"),
-            pytest.param(
-                {
-                    "num_experts": 2048,
-                    "top_k": 32,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_large_experts"),
-        ],
-    )
-    @pytest.mark.parametrize("use_topk_as_input", [False, True],
-                             ids=["use_score_as_input", "use_topk_as_input"])
-    def test_no_autotune(self, num_tokens, hidden_size, intermediate_size,
-                         act_type, routing_info, use_topk_as_input):
-        self.run_moe_fp4_test(num_tokens,
-                              hidden_size,
-                              intermediate_size,
-                              routing_info,
-                              use_autotune=False,
-                              use_topk_as_input=use_topk_as_input,
-                              act_type=act_type)
-
-    @pytest.mark.parametrize("num_tokens", [1])
-    @pytest.mark.parametrize("hidden_size", [512])
-    @pytest.mark.parametrize("intermediate_size", [512])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 128,
-                    "top_k": 4,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingGPTOSS")
-        ],
-    )
-    @pytest.mark.parametrize("swiglu_alpha", [1, 0.1],
-                             ids=lambda v: f"alpha{v}")
-    @pytest.mark.parametrize("swiglu_beta", [0, 1], ids=lambda v: f"beta{v}")
-    @pytest.mark.parametrize("swiglu_limit", [float("inf"), 1],
-                             ids=lambda v: f"limit{v}")
-    def test_gptoss_style_nvfp4(self, num_tokens, hidden_size,
-                                intermediate_size, routing_info, swiglu_alpha,
-                                swiglu_beta, swiglu_limit):
-
-        self.run_moe_fp4_test(num_tokens,
-                              hidden_size,
-                              intermediate_size,
-                              routing_info,
-                              use_autotune=False,
-                              gptoss_style=True,
-                              swiglu_alpha=swiglu_alpha,
-                              swiglu_beta=swiglu_beta,
-                              swiglu_limit=swiglu_limit)
-
-    @pytest.mark.parametrize("num_tokens", [1])
-    @pytest.mark.parametrize("hidden_size", [1024])
-    @pytest.mark.parametrize("intermediate_size", [1024])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 128,
-                    "top_k": 4,
-                    "n_groups": None,
-                    "top_k_groups": None,
-                    "routed_scaling": None,
-                    "has_routing_bias": False,
-                    "routing_method_type": RoutingMethodType.Renormalize
-                },
-                id="RoutingRenormalize_topk_4"),
-        ],
-    )
-    @pytest.mark.parametrize("use_topk_as_input", [False, True],
-                             ids=["use_score_as_input", "use_topk_as_input"])
-    def test_no_autotune_fp8_fp4(self, num_tokens, hidden_size,
-                                 intermediate_size, routing_info,
-                                 use_topk_as_input):
-
-        self.run_moe_fp8_fp4_test(num_tokens,
-                                  hidden_size,
-                                  intermediate_size,
-                                  routing_info,
-                                  use_autotune=False,
-                                  use_topk_as_input=use_topk_as_input)
-
-    @pytest.mark.parametrize("num_tokens", [1, 256, 1024])
-    @pytest.mark.parametrize("hidden_size", [1024])
-    @pytest.mark.parametrize("intermediate_size", [1024, 768])
-    @pytest.mark.parametrize(
-        "routing_info",
-        [
-            pytest.param(
-                {
-                    "num_experts": 288,
-                    "top_k": 8,
-                    "padding": 8,
-                    "n_groups": 8,
-                    "top_k_groups": 4,
-                    "routed_scaling": 2.5,
-                    "has_routing_bias": True,
-                    "routing_method_type": RoutingMethodType.DeepSeekV3
-                },
-                id="RoutingDSv3"),
-        ],
-    )
-    def test_online_eplb288_topk_input(self, num_tokens, hidden_size,
-                                       intermediate_size, routing_info):
-        # although we don't need to run router with num_expert 288, but we do need MoE run with num_slots 288 for EPLB with redundant experts.
-        self.run_moe_fp4_test(num_tokens,
-                              hidden_size,
-                              intermediate_size,
-                              routing_info,
-                              use_autotune=True,
-                              use_topk_as_input=True)
-
-    def run_moe_fp4_test(self,
-                         num_tokens: int,
-                         hidden_size: int,
-                         intermediate_size: int,
-                         routing_info: dict,
-                         use_autotune: bool,
-                         use_topk_as_input: bool = False,
-                         gptoss_style: bool = False,
-                         swiglu_alpha: float = None,
-                         swiglu_beta: float = None,
-                         swiglu_limit: float = None,
-                         act_type: ActType = ActType.SwiGlu) -> None:
-
-        torch.random.manual_seed(0)
-
-        #
-        # Data Generation
-        #
-        num_experts = routing_info["num_experts"]
-        top_k = routing_info["top_k"]
-        n_groups = routing_info["n_groups"]
-        top_k_groups = routing_info["top_k_groups"]
-        routed_scaling = routing_info["routed_scaling"]
-        has_routing_bias = routing_info["has_routing_bias"]
-        routing_method_type = routing_info["routing_method_type"]
-        # Perfect expert distribution results in `num_tokens * top_k / num_experts` tokens per expert.
-        tile_tokens_dim = (num_tokens * top_k) // num_experts
-        # And pad the number of tokens to the next power of 2.
-        tile_tokens_dim = next_positive_power_of_2(tile_tokens_dim)
-        # At least padded to 8 tokens per CTA tile
-        tile_tokens_dim = min(max(tile_tokens_dim, 8), 64)
-        padding = tile_tokens_dim
-        if padding >= 256:
-            pytest.skip("Routing kernel requires that padding be less than 256")
-
-        if intermediate_size == 384:
-            pytest.skip("https://nvbugs/5434352")
-
-        assert top_k <= num_experts
-        assert top_k <= 32
-        assert num_experts % 4 == 0
-
-        if use_topk_as_input:
-            if routing_method_type != RoutingMethodType.DeepSeekV3:
-                pytest.skip(
-                    "use_topk_as_input is tested only with routing_method_type=DeepSeekV3"
-                )
-
-        if are_groups_valid(top_k_groups, n_groups):
-            assert top_k_groups <= 4
-            assert num_experts > n_groups
-            assert num_experts % n_groups == 0
-            assert top_k < (top_k_groups * num_experts / n_groups)
-
-        if routing_method_type == RoutingMethodType.DeepSeekV3:
-            expert_logits = torch.randn((num_tokens, num_experts),
-                                        device='cuda').to(torch.float)
-        elif routing_method_type == RoutingMethodType.RenormalizeNaive or routing_method_type == RoutingMethodType.Renormalize:
-            expert_logits = torch.randn((num_tokens, num_experts),
-                                        device='cuda').to(torch.bfloat16)
-        else:
-            raise ValueError(
-                f"Unsupported routing_method_type: {routing_method_type}")
-
-        if has_routing_bias:
-            routing_bias = torch.randn(num_experts,
-                                       device="cuda",
-                                       dtype=torch.bfloat16)
-        else:
-            routing_bias = None
-
-        intermediate_size_factor = 2 if act_type == ActType.SwiGlu else 1
-
-        hidden_states = 2 * torch.randn(
-            (num_tokens, hidden_size), device='cuda', dtype=torch.bfloat16)
-        gemm1_weights = torch.randn(
-            (num_experts, intermediate_size_factor * intermediate_size,
-             hidden_size),
-            device='cuda',
-            dtype=torch.bfloat16)
-        gemm2_weights = torch.randn(
-            (num_experts, hidden_size, intermediate_size),
-            device='cuda',
-            dtype=torch.bfloat16)
-
-        gemm1_bias = None
-        gemm2_bias = None
-        swiglu_alpha_tensor = None
-        swiglu_beta_tensor = None
-        swiglu_limit_tensor = None
-
-        if gptoss_style:
-            gemm1_bias = 50 * torch.randn(num_experts,
-                                          2 * intermediate_size,
-                                          device='cuda',
-                                          dtype=torch.float)
-            gemm2_bias = 50 * torch.randn(
-                num_experts, hidden_size, device='cuda', dtype=torch.float)
-
-            # waived due to missing kernel support for bias in nvfp4
-            #gemm1_bias[:] = 0
-            #gemm2_bias[:] = 0
-
-            swiglu_alpha_tensor = torch.full((num_experts, ),
-                                             swiglu_alpha,
-                                             device='cuda',
-                                             dtype=torch.float)
-
-            swiglu_beta_tensor = torch.full((num_experts, ),
-                                            swiglu_beta,
-                                            device='cuda',
-                                            dtype=torch.float)
-
-            swiglu_limit_tensor = torch.full((num_experts, ),
-                                             swiglu_limit,
-                                             device='cuda',
-                                             dtype=torch.float)
-
-        use_ue8m0 = False
-        # Quantize hidden states. Produces scales for activations in 128x4 layout for ref impl.
-        hidden_states_fp4_bytes, hidden_states_scale_fp4_bytes, hidden_states_scale_global = quant_fp4(
-            hidden_states, use_ue8m0, True)
-        # We do it twice to get the linear layout for scales for the FP4 kernels.
-        _, hidden_states_scale_linear_fp4_bytes, _ = quant_fp4(
-            hidden_states, use_ue8m0, False)
-
-        hidden_states_fp4 = hidden_states_fp4_bytes.reshape(
-            num_tokens, hidden_size // 2)  # packed fp4
-
-        hidden_states_scale_linear_fp4 = hidden_states_scale_linear_fp4_bytes.view(
-            torch.float8_e4m3fn)  # fp8 scaling factors
-
-        # Quantize the weights for FC1. Produces scales for weights in 128x4 layout for ref impl.
-        gemm1_weights_fp4_bytes, gemm1_scales_fp4_bytes, gemm1_scales_global = quant_fp4_batches(
-            gemm1_weights, num_experts, use_ue8m0, True)
-        # We do it twice to get the linear layout for scales for the FP4 kernels.
-        _, gemm1_scales_linear_fp4_bytes, _ = quant_fp4_batches(
-            gemm1_weights, num_experts, use_ue8m0, False)
-
-        gemm1_weights_fp4 = gemm1_weights_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, intermediate_size_factor *
-                                         intermediate_size,
-                                         hidden_size // 2)  # packed fp4
-        gemm1_scales_linear_fp4 = gemm1_scales_linear_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(
-                num_experts, intermediate_size_factor * intermediate_size,
-                hidden_size // 16)  # fp8 scaling factors
-
-        # Quantize the weights for FC2. Produces scales for weights in 128x4 layout for ref impl.
-        gemm2_weights_fp4_bytes, gemm2_scales_fp4_bytes, gemm2_scales_global = quant_fp4_batches(
-            gemm2_weights, num_experts, use_ue8m0, True)
-        # We do it twice to get the linear layout for scales for the FP4 kernels.
-        _, gemm2_scales_linear_fp4_bytes, _ = quant_fp4_batches(
-            gemm2_weights, num_experts, use_ue8m0, False)
-
-        gemm2_weights_fp4 = gemm2_weights_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size // 2)  # packed fp4
-        gemm2_scales_linear_fp4 = gemm2_scales_linear_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size //
-                                         16)  # fp8 scaling factors
-        if routing_method_type == RoutingMethodType.DeepSeekV3:
-            permute_info, scores = routing_reference_no_aux(
-                expert_logits, routing_bias, top_k, n_groups, top_k_groups,
-                routed_scaling, padding)
-        elif routing_method_type == RoutingMethodType.Renormalize:
-            permute_info, scores = routing_reference_renormalize(
-                expert_logits, top_k, padding)
-        elif routing_method_type == RoutingMethodType.RenormalizeNaive:
-            permute_info, scores = routing_reference_renormalize_naive(
-                expert_logits, top_k, padding)
-        else:
-            raise ValueError(
-                f"Unsupported routing_method_type: {routing_method_type}")
-
-        args = moe_args(num_tokens,
-                        num_experts,
-                        hidden_size,
-                        intermediate_size,
-                        top_k,
-                        padding,
-                        hidden_states_fp4_bytes,
-                        hidden_states_scale_fp4_bytes,
-                        hidden_states_scale_global,
-                        scores,
-                        gemm1_weights_fp4_bytes,
-                        gemm1_scales_fp4_bytes,
-                        gemm1_scales_global,
-                        gemm2_weights_fp4_bytes,
-                        gemm2_scales_fp4_bytes,
-                        gemm2_scales_global,
-                        permute_info,
-                        False,
-                        gemm1_bias=gemm1_bias,
-                        gemm1_alpha=swiglu_alpha_tensor,
-                        gemm1_beta=swiglu_beta_tensor,
-                        gemm1_clamp_limit=swiglu_limit_tensor,
-                        gemm2_bias=gemm2_bias,
-                        act_type=act_type)
-        #
-        # Run the reference implementations
-        #
-        # It is important to run the reference implementation before the TRT-LLM kernel
-        # because the MoE shuffles the weights in-place.
-        output_dequant_reference, args_dequant = run_moe_reference_fp4(args)
-
-        # FIXME: this depends on the kernel internals
-        epilogue_tile_m = 128
-
-        # Reorder rows of W1 and scales for fused gated activation
-        gemm1_weights_fp4_interleaved = []
-        gemm1_scales_fp4_interleaved = []
-        gemm1_bias_interleaved = []
-        if act_type == ActType.SwiGlu:
-            for i in range(num_experts):
-                gemm1_weights_fp4_interleaved.append(
-                    reorder_rows_for_gated_act_gemm(
-                        gemm1_weights_fp4[i].clone()))
-                gemm1_scales_fp4_interleaved.append(
-                    reorder_rows_for_gated_act_gemm(
-                        gemm1_scales_linear_fp4[i].clone()))
-                if gemm1_bias is not None:
-                    gemm1_bias_interleaved.append(
-                        reorder_rows_for_gated_act_gemm(
-                            gemm1_bias[i].clone().reshape(-1, 1)))
-            # Stack weights and scales for all experts
-            gemm1_weights_fp4_interleaved = torch.stack(
-                gemm1_weights_fp4_interleaved).reshape(
-                    num_experts, intermediate_size_factor * intermediate_size,
-                    hidden_size // 2)
-            gemm1_scales_fp4_interleaved = torch.stack(
-                gemm1_scales_fp4_interleaved).reshape(
-                    num_experts, intermediate_size_factor * intermediate_size,
-                    hidden_size // 16)
-        else:
-            gemm1_weights_fp4_interleaved = gemm1_weights_fp4.clone()
-            gemm1_scales_fp4_interleaved = gemm1_scales_linear_fp4.clone()
-            gemm1_bias_interleaved = gemm1_bias.clone().reshape(
-                -1, 1) if gemm1_bias is not None else None
-
-        # Shuffle weights and scaling factors for transposed mma output
-        gemm1_weights_fp4_shuffled = []
-        gemm1_scales_fp4_shuffled = []
-        gemm1_bias_shuffled = []
-        gemm2_weights_fp4_shuffled = []
-        gemm2_scales_fp4_shuffled = []
-        gemm2_bias_shuffled = []
-        for i in range(num_experts):
-            gemm1_weights_fp4_shuffled.append(
-                shuffle_matrix_a(
-                    gemm1_weights_fp4_interleaved[i].view(torch.uint8),
-                    epilogue_tile_m))
-            gemm1_scales_fp4_shuffled.append(
-                shuffle_matrix_sf_a(
-                    gemm1_scales_fp4_interleaved[i].view(torch.uint8),
-                    epilogue_tile_m))
-            if gemm1_bias is not None:
-                gemm1_bias_shuffled.append(
-                    shuffle_matrix_a(gemm1_bias_interleaved[i],
-                                     epilogue_tile_m))
-
-            gemm2_weights_fp4_shuffled.append(
-                shuffle_matrix_a(gemm2_weights_fp4[i].view(torch.uint8),
-                                 epilogue_tile_m))
-            gemm2_scales_fp4_shuffled.append(
-                shuffle_matrix_sf_a(
-                    gemm2_scales_linear_fp4[i].view(torch.uint8),
-                    epilogue_tile_m))
-            if gemm2_bias is not None:
-                gemm2_bias_shuffled.append(
-                    shuffle_matrix_a(gemm2_bias[i].clone().reshape(-1, 1),
-                                     epilogue_tile_m))
-        # Stack weights for all experts
-        gemm1_weights_fp4_shuffled = torch.stack(gemm1_weights_fp4_shuffled)
-        gemm1_scales_fp4_shuffled = torch.stack(gemm1_scales_fp4_shuffled).view(
-            torch.float8_e4m3fn).reshape(
-                num_experts, intermediate_size_factor * intermediate_size,
-                hidden_size // 16)
-
-        gemm2_weights_fp4_shuffled = torch.stack(gemm2_weights_fp4_shuffled)
-        gemm2_scales_fp4_shuffled = torch.stack(gemm2_scales_fp4_shuffled).view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size // 16)
-
-        if gemm1_bias is not None:
-            gemm1_bias_shuffled = torch.stack(gemm1_bias_shuffled).reshape(
-                num_experts, -1)
-        else:
-            gemm1_bias_shuffled = None
-
-        if gemm2_bias is not None:
-            gemm2_bias_shuffled = torch.stack(gemm2_bias_shuffled).reshape(
-                num_experts, -1)
-        else:
-            gemm2_bias_shuffled = None
-
-        #
-        # Run the TRT-LLM kernel
-        #
-
-        if gptoss_style:
-            # NOTE: correct the beta and clamp to account for the global scale factor
-            # Check cpp/tensorrt_llm/kernels/trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/GemmGatedActOptions.h
-            # for more details
-            swiglu_beta_tensor = swiglu_beta_tensor * args.gemm1_scales_global * args.hidden_states_scale_global
-            swiglu_limit_tensor = swiglu_limit_tensor * args.gemm1_scales_global * args.hidden_states_scale_global
-            # Check cpp/tensorrt_llm/kernels/trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/BatchedGemmInterface.h
-            # for more details
-            gemm1_bias_shuffled = gemm1_bias_shuffled * args.gemm1_scales_global[:,
-                                                                                 None] * args.hidden_states_scale_global
-            gemm2_bias_shuffled = gemm2_bias_shuffled * args_dequant.c_global_sf * args.gemm2_scales_global[:,
-                                                                                                            None]
-        # c_global_sf: fc2_input_scale
-        if act_type == ActType.SwiGlu:
-            scale_c_fc1 = args_dequant.c_global_sf * (
-                1.0 / args.gemm1_scales_global) * (
-                    1.0 / args.hidden_states_scale_global)
-        elif act_type in [ActType.Relu2, ActType.Silu]:
-            scale_c_fc1 = torch.full_like(args.gemm1_scales_global,
-                                          args_dequant.c_global_sf)
-        else:
-            raise ValueError(f"Unsupported act_type: {act_type}")
-        # self.fc31_alpha
-        scale_gate_fc1 = (1.0 / args.gemm1_scales_global) * (
-            1.0 / args.hidden_states_scale_global)
-
-        # self.fc2_alpha
-        scale_c_fc2 = (1.0 / args_dequant.c_global_sf) * (
-            1.0 / args.gemm2_scales_global)
-
-        if use_topk_as_input:
-            topk_ids = permute_info["topKIndices"].to(torch.int32)
-            topk_weights = permute_info["topKLogits"].to(torch.bfloat16)
-            expert_logits = None
-        else:
-            topk_ids = None
-            topk_weights = None
-
-        AutoTuner.get().clear_cache()
-        with autotune(use_autotune):
-            output = torch.ops.trtllm.fp4_block_scale_moe_runner(
-                expert_logits,
-                routing_bias,
-                hidden_states_fp4,
-                hidden_states_scale_linear_fp4,
-                gemm1_weights_fp4_shuffled,
-                gemm1_scales_fp4_shuffled,
-                gemm1_bias_shuffled,  # Bias
-                swiglu_alpha_tensor,  # Alpha
-                swiglu_beta_tensor,  # Beta
-                swiglu_limit_tensor,  # Limit
-                gemm2_weights_fp4_shuffled,
-                gemm2_scales_fp4_shuffled,
-                gemm2_bias_shuffled,  # Bias
-                scale_c_fc1,
-                scale_gate_fc1,
-                scale_c_fc2,
-                num_experts,
-                top_k,
-                n_groups,
-                top_k_groups,
-                intermediate_size,
-                0,
-                num_experts,
-                routed_scaling,
-                routing_method_type,
-                do_finalize=True,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                act_type=act_type.value)
-        torch.cuda.synchronize()
-        output_dequant_actual = output[0].to(torch.float)
-
-        if gptoss_style:
-            atol = 0.2
-            rtol = 0.2
-            percent = 0.85
-        else:
-            atol = 0.1
-            rtol = 0.85
-            percent = 0.9
-
-        check_accuracy(output_dequant_reference,
-                       output_dequant_actual,
-                       atol=atol,
-                       rtol=rtol,
-                       percent=percent)
-
-    def run_moe_fp8_fp4_test(self, num_tokens: int, hidden_size: int,
-                             intermediate_size: int, routing_info: dict,
-                             use_autotune: bool,
-                             use_topk_as_input: bool) -> None:
-
-        torch.random.manual_seed(0)
-
-        #
-        # Data Generation
-        #
-        num_experts = routing_info["num_experts"]
-        top_k = routing_info["top_k"]
-        n_groups = routing_info["n_groups"]
-        top_k_groups = routing_info["top_k_groups"]
-        routed_scaling = routing_info["routed_scaling"]
-        has_routing_bias = routing_info["has_routing_bias"]
-        routing_method_type = routing_info["routing_method_type"]
-        # Perfect expert distribution results in `num_tokens * top_k / num_experts` tokens per expert.
-        tile_tokens_dim = (num_tokens * top_k) // num_experts
-        # And pad the number of tokens to the next power of 2.
-        tile_tokens_dim = next_positive_power_of_2(tile_tokens_dim)
-        # At least padded to 8 tokens per CTA tile
-        tile_tokens_dim = min(max(tile_tokens_dim, 8), 64)
-        padding = tile_tokens_dim
-        if padding >= 256:
-            pytest.skip("Routing kernel requires that padding be less than 256")
-
-        assert top_k <= num_experts
-        assert top_k <= 10
-        assert num_experts % 4 == 0
-
-        if are_groups_valid(top_k_groups, n_groups):
-            assert top_k_groups <= 4
-            assert num_experts > n_groups
-            assert num_experts % n_groups == 0
-            assert top_k < (top_k_groups * num_experts / n_groups)
-
-        if use_topk_as_input:
-            if routing_method_type != RoutingMethodType.DeepSeekV3:
-                pytest.skip(
-                    "use_topk_as_input is tested only with routing_method_type=DeepSeekV3"
-                )
-
-        if routing_method_type == RoutingMethodType.DeepSeekV3:
-            expert_logits = torch.randn((num_tokens, num_experts),
-                                        device='cuda').to(torch.float)
-        elif routing_method_type == RoutingMethodType.RenormalizeNaive or routing_method_type == RoutingMethodType.Renormalize:
-            expert_logits = torch.randn((num_tokens, num_experts),
-                                        device='cuda').to(torch.bfloat16)
-        else:
-            raise ValueError(
-                f"Unsupported routing_method_type: {routing_method_type}")
-
-        if has_routing_bias:
-            routing_bias = torch.randn(num_experts,
-                                       device="cuda",
-                                       dtype=torch.bfloat16)
-        else:
-            routing_bias = None
-
-        hidden_states = 2 * torch.randn(
-            (num_tokens, hidden_size), device='cuda', dtype=torch.bfloat16)
-        gemm1_weights = torch.randn(
-            (num_experts, 2 * intermediate_size, hidden_size),
-            device='cuda',
-            dtype=torch.bfloat16)
-        gemm2_weights = torch.randn(
-            (num_experts, hidden_size, intermediate_size),
-            device='cuda',
-            dtype=torch.bfloat16)
-
-        hidden_states_fp8, hidden_states_scale_global = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(
-            hidden_states)
-        hidden_states_fp8 = hidden_states_fp8.view(torch.float8_e4m3fn)
-        hidden_states_scale_global = 1.0 / hidden_states_scale_global.squeeze()
-
-        use_ue8m0 = False
-        vec_size = 32
-        # Quantize the weights for FC1. Produces scales for weights in 128x4 layout for ref impl.
-        gemm1_weights_fp4_bytes, gemm1_scales_fp4_bytes, gemm1_scales_global = quant_fp4_batches(
-            gemm1_weights, num_experts, use_ue8m0, True, vec_size=vec_size)
-        # We do it twice to get the linear layout for scales for the FP4 kernels.
-        _, gemm1_scales_linear_fp4_bytes, _ = quant_fp4_batches(
-            gemm1_weights, num_experts, use_ue8m0, False, vec_size=vec_size)
-
-        gemm1_weights_fp4 = gemm1_weights_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, 2 * intermediate_size,
-                                         hidden_size // 2)  # packed fp4
-        gemm1_scales_linear_fp4 = gemm1_scales_linear_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, 2 * intermediate_size,
-                                         hidden_size //
-                                         vec_size)  # fp8 scaling factors
-
-        # Quantize the weights for FC2. Produces scales for weights in 128x4 layout for ref impl.
-        gemm2_weights_fp4_bytes, gemm2_scales_fp4_bytes, gemm2_scales_global = quant_fp4_batches(
-            gemm2_weights, num_experts, use_ue8m0, True, vec_size=vec_size)
-        # We do it twice to get the linear layout for scales for the FP4 kernels.
-        _, gemm2_scales_linear_fp4_bytes, _ = quant_fp4_batches(
-            gemm2_weights, num_experts, use_ue8m0, False, vec_size=vec_size)
-
-        gemm2_weights_fp4 = gemm2_weights_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size // 2)  # packed fp4
-        gemm2_scales_linear_fp4 = gemm2_scales_linear_fp4_bytes.view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size //
-                                         vec_size)  # fp8 scaling factors
-        if routing_method_type == RoutingMethodType.DeepSeekV3:
-            permute_info, scores = routing_reference_no_aux(
-                expert_logits, routing_bias, top_k, n_groups, top_k_groups,
-                routed_scaling, padding)
-        elif routing_method_type == RoutingMethodType.Renormalize:
-            permute_info, scores = routing_reference_renormalize(
-                expert_logits, top_k, padding)
-        elif routing_method_type == RoutingMethodType.RenormalizeNaive:
-            permute_info, scores = routing_reference_renormalize_naive(
-                expert_logits, top_k, padding)
-        else:
-            raise ValueError(
-                f"Unsupported routing_method_type: {routing_method_type}")
-
-        args = moe_args(num_tokens, num_experts, hidden_size, intermediate_size,
-                        top_k, padding, hidden_states_fp8, None,
-                        hidden_states_scale_global, scores,
-                        gemm1_weights_fp4_bytes, gemm1_scales_fp4_bytes,
-                        gemm1_scales_global, gemm2_weights_fp4_bytes,
-                        gemm2_scales_fp4_bytes, gemm2_scales_global,
-                        permute_info, False)
-        #
-        # Run the reference implementations
-        #
-        # It is important to run the reference implementation before the TRT-LLM kernel
-        # because the MoE shuffles the weights in-place.
-        output_dequant_reference, args_dequant = run_moe_reference_fp8_fp4(args)
-
-        # FIXME: this depends on the kernel internals
-        epilogue_tile_m = 128
-
-        # Reorder rows of W1 and scales for fused gated activation
-        gemm1_weights_fp4_interleaved = []
-        gemm1_scales_fp4_interleaved = []
-        for i in range(num_experts):
-            gemm1_weights_fp4_interleaved.append(
-                reorder_rows_for_gated_act_gemm(gemm1_weights_fp4[i].clone()))
-            gemm1_scales_fp4_interleaved.append(
-                reorder_rows_for_gated_act_gemm(
-                    gemm1_scales_linear_fp4[i].clone()))
-
-        # Stack weights and scales for all experts
-        gemm1_weights_fp4_interleaved = torch.stack(
-            gemm1_weights_fp4_interleaved).reshape(num_experts,
-                                                   2 * intermediate_size,
-                                                   hidden_size // 2)
-        gemm1_scales_fp4_interleaved = torch.stack(
-            gemm1_scales_fp4_interleaved).reshape(num_experts,
-                                                  2 * intermediate_size,
-                                                  hidden_size // vec_size)
-
-        # Shuffle weights and scaling factors for transposed mma output
-        gemm1_weights_fp4_shuffled = []
-        gemm1_scales_fp4_shuffled = []
-        gemm2_weights_fp4_shuffled = []
-        gemm2_scales_fp4_shuffled = []
-        for i in range(num_experts):
-            gemm1_weights_fp4_shuffled.append(
-                shuffle_matrix_a(
-                    gemm1_weights_fp4_interleaved[i].view(torch.uint8),
-                    epilogue_tile_m))
-            gemm1_scales_fp4_shuffled.append(
-                shuffle_matrix_sf_a(
-                    gemm1_scales_fp4_interleaved[i].view(torch.uint8),
-                    epilogue_tile_m))
-
-            gemm2_weights_fp4_shuffled.append(
-                shuffle_matrix_a(gemm2_weights_fp4[i].view(torch.uint8),
-                                 epilogue_tile_m))
-            gemm2_scales_fp4_shuffled.append(
-                shuffle_matrix_sf_a(
-                    gemm2_scales_linear_fp4[i].view(torch.uint8),
-                    epilogue_tile_m))
-
-        # Stack weights for all experts
-        gemm1_weights_fp4_shuffled = torch.stack(gemm1_weights_fp4_shuffled)
-        gemm1_scales_fp4_shuffled = torch.stack(gemm1_scales_fp4_shuffled).view(
-            torch.float8_e4m3fn).reshape(num_experts, 2 * intermediate_size,
-                                         hidden_size // vec_size)
-
-        gemm2_weights_fp4_shuffled = torch.stack(gemm2_weights_fp4_shuffled)
-        gemm2_scales_fp4_shuffled = torch.stack(gemm2_scales_fp4_shuffled).view(
-            torch.float8_e4m3fn).reshape(num_experts, hidden_size,
-                                         intermediate_size // vec_size)
-
-        #
-        # Run the TRT-LLM kernel
-        #
-
-        # c_global_sf: fc2_input_scale
-        scale_c_fc1 = args_dequant.c_global_sf * (
-            1.0 / args.gemm1_scales_global) * (1.0 /
-                                               args.hidden_states_scale_global)
-
-        # self.fc31_alpha
-        scale_gate_fc1 = (1.0 / args.gemm1_scales_global) * (
-            1.0 / args.hidden_states_scale_global)
-
-        # self.fc2_alpha
-        scale_c_fc2 = (1.0 / args_dequant.c_global_sf) * (
-            1.0 / args.gemm2_scales_global)
-
-        if use_topk_as_input:
-            topk_ids = permute_info["topKIndices"].to(torch.int32)
-            topk_weights = permute_info["topKLogits"].to(torch.bfloat16)
-            expert_logits = None
-        else:
-            topk_ids = None
-            topk_weights = None
-
-        AutoTuner.get().clear_cache()
-        with autotune(use_autotune):
-            output = torch.ops.trtllm.fp8_fp4_block_scale_moe_runner(
-                expert_logits,
-                routing_bias,
-                hidden_states_fp8,
-                gemm1_weights_fp4_shuffled,
-                gemm1_scales_fp4_shuffled,
-                gemm2_weights_fp4_shuffled,
-                gemm2_scales_fp4_shuffled,
-                scale_c_fc1,
-                scale_gate_fc1,
-                scale_c_fc2,
-                num_experts,
-                top_k,
-                n_groups,
-                top_k_groups,
-                intermediate_size,
-                0,
-                num_experts,
-                routed_scaling,
-                routing_method_type,
-                do_finalize=True,
-                act_type=ActType.SwiGlu.value,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights)
-        torch.cuda.synchronize()
-        output_dequant_actual = output[0].to(torch.float)
-
-        check_accuracy(output_dequant_reference,
-                       output_dequant_actual,
-                       atol=0.1,
-                       rtol=0.85,
-                       percent=0.925)
 
 
 @pytest.mark.skip(
@@ -2250,65 +956,21 @@ def test_moe_fp8_per_tensor_scale(num_tokens, hidden_size, intermediate_size,
                    percent=0.925)
 
 
-@pytest.mark.skip(
-    reason=
-    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_backend.py and test_moe_module.py. Add new tests there."
-)
-@pytest.mark.skipif(
-    getSMVersion() != 100,
-    reason="The kernel only supports Blackwell. Current SM is %d." %
-    getSMVersion(),
-)
-@pytest.mark.parametrize("num_tokens", [1, 256, 1024])
-@pytest.mark.parametrize("hidden_size", [512])
-@pytest.mark.parametrize("intermediate_size", [512])
-@pytest.mark.parametrize(
-    "routing_info",
-    [
-        pytest.param(
-            {
-                "num_experts": 16,
-                "top_k": 10,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize
-            },
-            id="RoutingRenormalize_qwen_next"),
-        pytest.param(
-            {
-                "num_experts": 16,
-                "top_k": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize
-            },
-            id="RoutingRenormalize_topk_8"),
-        pytest.param(
-            {
-                "num_experts": 16,
-                "top_k": 4,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize
-            },
-            id="RoutingRenormalize_topk_4"),
-    ],
-)
-@pytest.mark.parametrize("dtype_activation", ["mxfp8", "bf16", "fp8"])
-@pytest.mark.parametrize("act_type_str", ["SwiGlu", "GatedSilu"])
-@pytest.mark.parametrize("use_autotune", [True, False],
-                         ids=["autotune", "no_autotune"])
-@pytest.mark.parametrize("use_topk_as_input", [False, True],
-                         ids=["use_score_as_input", "use_topk_as_input"])
-def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
-                            routing_info, dtype_activation, act_type_str,
-                            use_autotune, use_topk_as_input):
+def _run_moe_mxe2m1_weights(
+    num_tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    routing_info: _Mxfp4RoutingInfo,
+    dtype_activation: str,
+    act_type_str: str,
+    use_autotune: bool,
+    use_topk_as_input: bool,
+    valid_hidden_size: int | None = None,
+    valid_intermediate_size: int | None = None,
+    skip_dynamic_tuning_buckets: bool = False,
+    check_all_tactics: bool = False,
+) -> None:
+    """Run the MXFP4 direct op and its numerical reference on the same inputs."""
     torch.random.manual_seed(0)
 
     #
@@ -2429,6 +1091,22 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
         gemm2_bias = 50 * torch.randn(
             num_experts, hidden_size, device='cuda', dtype=torch.float)
 
+    if valid_hidden_size is not None:
+        hidden_states[:, valid_hidden_size:] = 0
+        gemm1_weights[:, :, valid_hidden_size:] = 0
+        gemm2_weights[:, valid_hidden_size:, :] = 0
+        if gemm2_bias is not None:
+            gemm2_bias[:, valid_hidden_size:] = 0
+    if valid_intermediate_size is not None:
+        # Gate and up projections are padded separately before interleaving.
+        for offset in (0, intermediate_size):
+            gemm1_weights[:, offset + valid_intermediate_size:offset +
+                          intermediate_size, :] = 0
+            if gemm1_bias is not None:
+                gemm1_bias[:, offset + valid_intermediate_size:offset +
+                           intermediate_size] = 0
+        gemm2_weights[:, :, valid_intermediate_size:] = 0
+
     hidden_states_mxe4m3 = None
     hidden_states_scale_linear_mxe4m3 = None
     hidden_states_scale_mxe4m3_bytes = None
@@ -2444,12 +1122,13 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
             torch.uint8)  # ue8m0 scaling factors
 
     sf_block_size = 32
-    # Quantize the weights for FC1. Produces scales for weights in 128x4 layout for ref impl.
-    gemm1_weights_mxe2m1_bytes, gemm1_scales_mxe2m1_bytes = quant_mxe2m1_batches(
-        gemm1_weights, num_experts, True)
-    # We do it twice to get the linear layout for scales for the FP4 kernels.
-    _, gemm1_scales_linear_mxe2m1_bytes = quant_mxe2m1_batches(
+    # Quantize FC1 once with linear scales; derive the reference's 128x4 layout.
+    gemm1_weights_mxe2m1_bytes, gemm1_scales_linear_mxe2m1_bytes = quant_mxe2m1_batches(
         gemm1_weights, num_experts, False)
+    gemm1_scales_mxe2m1_bytes = torch.ops.trtllm.block_scale_interleave(
+        gemm1_scales_linear_mxe2m1_bytes.view(torch.uint8).reshape(
+            num_experts, 2 * intermediate_size,
+            hidden_size // sf_block_size)).reshape(num_experts, -1)
 
     gemm1_weights_mxe2m1 = gemm1_weights_mxe2m1_bytes.view(torch.uint8).reshape(
         num_experts, 2 * intermediate_size, hidden_size // 2)  # packed fp8
@@ -2457,12 +1136,13 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
         torch.uint8).reshape(num_experts, 2 * intermediate_size, hidden_size //
                              sf_block_size)  # ue8m0 scaling factors
 
-    # Quantize the weights for FC2. Produces scales for weights in 128x4 layout for ref impl.
-    gemm2_weights_mxe2m1_bytes, gemm2_scales_mxe2m1_bytes = quant_mxe2m1_batches(
-        gemm2_weights, num_experts, True)
-    # We do it twice to get the linear layout for scales for the FP4 kernels.
-    _, gemm2_scales_linear_mxe2m1_bytes = quant_mxe2m1_batches(
+    # Quantize FC2 once with linear scales; derive the reference's 128x4 layout.
+    gemm2_weights_mxe2m1_bytes, gemm2_scales_linear_mxe2m1_bytes = quant_mxe2m1_batches(
         gemm2_weights, num_experts, False)
+    gemm2_scales_mxe2m1_bytes = torch.ops.trtllm.block_scale_interleave(
+        gemm2_scales_linear_mxe2m1_bytes.view(torch.uint8).reshape(
+            num_experts, hidden_size,
+            intermediate_size // sf_block_size)).reshape(num_experts, -1)
 
     gemm2_weights_mxe2m1 = gemm2_weights_mxe2m1_bytes.view(torch.uint8).reshape(
         num_experts, hidden_size, intermediate_size // 2)  # packed mxe2m1
@@ -2563,6 +1243,9 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
                                                  hidden_size // sf_block_size)
 
     # Shuffle weights and scaling factors for transposed mma output
+    # FC2 output rows use 128 alignment independently of the FC1 input padding.
+    output_hidden_size = (pad_up(valid_hidden_size, 128)
+                          if valid_hidden_size is not None else hidden_size)
     gemm1_weights_mxe2m1_shuffled = []
     gemm1_scales_mxe2m1_shuffled = []
     gemm2_weights_mxe2m1_shuffled = []
@@ -2584,16 +1267,19 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
                 shuffle_matrix_a(gemm1_bias_interleaved[i], epilogue_tile_m))
 
         gemm2_weights_mxe2m1_shuffled.append(
-            shuffle_matrix_a(gemm2_weights_mxe2m1[i].view(torch.uint8),
-                             epilogue_tile_m))
+            shuffle_matrix_a(
+                gemm2_weights_mxe2m1[i, :output_hidden_size].view(torch.uint8),
+                epilogue_tile_m))
         gemm2_scales_mxe2m1_shuffled.append(
-            shuffle_matrix_sf_a(gemm2_scales_linear_mxe2m1[i].view(torch.uint8),
-                                epilogue_tile_m))
+            shuffle_matrix_sf_a(
+                gemm2_scales_linear_mxe2m1[i, :output_hidden_size].view(
+                    torch.uint8), epilogue_tile_m))
 
         if gemm2_bias is not None:
             gemm2_bias_shuffled.append(
-                shuffle_matrix_a(gemm2_bias[i].clone().reshape(-1, 1),
-                                 epilogue_tile_m))
+                shuffle_matrix_a(
+                    gemm2_bias[i, :output_hidden_size].clone().reshape(-1, 1),
+                    epilogue_tile_m))
 
     # Stack weights for all experts
     gemm1_weights_mxe2m1_shuffled = torch.stack(gemm1_weights_mxe2m1_shuffled)
@@ -2604,7 +1290,7 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
     gemm2_weights_mxe2m1_shuffled = torch.stack(gemm2_weights_mxe2m1_shuffled)
     gemm2_scales_mxe2m1_shuffled = torch.stack(
         gemm2_scales_mxe2m1_shuffled).view(torch.uint8).reshape(
-            num_experts, hidden_size, intermediate_size // sf_block_size)
+            num_experts, output_hidden_size, intermediate_size // sf_block_size)
 
     gemm1_bias_shuffled = (torch.stack(gemm1_bias_shuffled).reshape(
         num_experts, -1) if gemm1_bias_shuffled else None)
@@ -2641,14 +1327,14 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
     #
     # Run the TRT-LLM kernel
     #
-    unpadded_hidden_size = hidden_size
+    unpadded_hidden_size = valid_hidden_size or hidden_size
     if test_invalid_topk_input:
         top_k = top_k + 1
-    AutoTuner.get().clear_cache()
-    with autotune(use_autotune):
+
+    def run_moe() -> torch.Tensor:
         if dtype_activation == "mxfp8":
             # Test fused unpadding by checking only half of the output.
-            output = torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner(
+            return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner(
                 expert_logits, routing_bias,
                 hidden_states_mxe4m3.cuda().view(torch.float8_e4m3fn),
                 hidden_states_scale_linear_mxe4m3.cuda(),
@@ -2660,10 +1346,11 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
                 gemm2_scales_mxe2m1_shuffled.cuda(),
                 gemm2_bias_shuffled.cuda() if gemm2_bias_shuffled is not None
                 else None, num_experts, top_k, n_groups, top_k_groups,
-                intermediate_size, None, None, 0, num_experts, routed_scaling,
-                routing_method_type, act_type.value, topk_weights, topk_ids)
+                intermediate_size, valid_hidden_size, valid_intermediate_size,
+                0, num_experts, routed_scaling, routing_method_type,
+                act_type.value, topk_weights, topk_ids)
         elif dtype_activation == "bf16":
-            output = torch.ops.trtllm.bf16_mxe2m1_block_scale_moe_runner(
+            return torch.ops.trtllm.bf16_mxe2m1_block_scale_moe_runner(
                 expert_logits, routing_bias,
                 hidden_states.cuda().to(torch.bfloat16),
                 gemm1_weights_mxe2m1_shuffled.cuda(),
@@ -2674,10 +1361,11 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
                 gemm2_scales_mxe2m1_shuffled.cuda(),
                 gemm2_bias_shuffled.cuda() if gemm2_bias_shuffled is not None
                 else None, num_experts, top_k, n_groups, top_k_groups,
-                intermediate_size, None, None, 0, num_experts, routed_scaling,
-                routing_method_type, act_type.value, topk_weights, topk_ids)
+                intermediate_size, valid_hidden_size, valid_intermediate_size,
+                0, num_experts, routed_scaling, routing_method_type,
+                act_type.value, topk_weights, topk_ids)
         elif dtype_activation == "fp8":
-            output = torch.ops.trtllm.e4m3_mxe2m1_block_scale_moe_runner(
+            return torch.ops.trtllm.e4m3_mxe2m1_block_scale_moe_runner(
                 expert_logits, routing_bias,
                 input_hidden_states.cuda().to(torch.float8_e4m3fn),
                 gemm1_weights_mxe2m1_shuffled.cuda(),
@@ -2686,31 +1374,132 @@ def test_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
                 else None, gemm1_alpha, gemm1_beta, gemm1_clamp_limit,
                 gemm2_weights_mxe2m1_shuffled.cuda(),
                 gemm2_scales_mxe2m1_shuffled.cuda(),
-                gemm2_bias_shuffled.cuda() if gemm2_bias_shuffled is not None
-                else None, scale_c_fc1, scale_gate_fc1, scale_c_fc2,
-                num_experts, top_k, n_groups, top_k_groups, intermediate_size,
-                None, None, 0, num_experts, routed_scaling, routing_method_type,
-                act_type.value, topk_weights, topk_ids)
+                gemm2_bias_shuffled.cuda()
+                if gemm2_bias_shuffled is not None else None, scale_c_fc1,
+                scale_gate_fc1, scale_c_fc2, num_experts, top_k, n_groups,
+                top_k_groups, intermediate_size, valid_hidden_size,
+                valid_intermediate_size, 0, num_experts, routed_scaling,
+                routing_method_type, act_type.value, topk_weights, topk_ids)
         else:
             raise ValueError("Invalid dtype_activation")
+
+    AutoTuner.get().clear_cache()
+    with autotune(use_autotune,
+                  skip_dynamic_tuning_buckets=skip_dynamic_tuning_buckets):
+        output = run_moe()
     torch.cuda.synchronize()
-    output_dequant_actual = output.to(torch.float)
     output_dequant_reference = output_dequant_reference[:, :
                                                         unpadded_hidden_size].contiguous(
                                                         )
     if act_type == ActType.SiTu:
-        check_accuracy(output_dequant_reference,
-                       output_dequant_actual,
-                       atol=0.1,
-                       rtol=0.15,
-                       percent=0.95)
+        atol, rtol, percent = 0.1, 0.15, 0.95
     else:
+        atol, rtol = 0.0, 0.10
         percent = 0.8 if dtype_activation == "mxfp8" else 0.85
-        check_accuracy(output_dequant_reference,
-                       output_dequant_actual,
-                       atol=0.0,
-                       rtol=0.10,
-                       percent=percent)
+
+    def check_output(actual: torch.Tensor, reference: torch.Tensor) -> None:
+        actual = actual.to(torch.float)
+        assert torch.isfinite(
+            actual).all(), "MoE output contains non-finite values"
+        assert torch.isfinite(
+            reference).all(), "MoE reference contains non-finite values"
+        check_accuracy(reference, actual, atol=atol, rtol=rtol, percent=percent)
+        if valid_hidden_size is not None:
+            # A dropped final shuffle block must not hide in the global error budget.
+            check_accuracy(reference[:, -32:],
+                           actual[:, -32:],
+                           atol=atol,
+                           rtol=rtol,
+                           percent=percent)
+
+    check_output(output, output_dequant_reference)
+    if check_all_tactics:
+        with AutoTuner.get().capture() as all_tactics:
+            _ = run_moe()
+        tactics = list(all_tactics)
+        assert tactics and all(tactics), "Expected admitted MXFP4 MoE tactics"
+        replay_tactics_and_check(
+            all_tactics=tactics,
+            run_moe_fn=run_moe,
+            check_accuracy_fn=check_output,
+            ref_output=output_dequant_reference,
+            backend_type=MoeBackendType.TRTLLM,
+            quant_algo=QuantAlgo.W4A8_MXFP4_FP8,
+        )
+
+
+@pytest.mark.skip(
+    reason=
+    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_backend.py and test_moe_module.py. Add new tests there."
+)
+@pytest.mark.skipif(
+    getSMVersion() != 100,
+    reason="The kernel only supports Blackwell. Current SM is %d." %
+    getSMVersion(),
+)
+@pytest.mark.parametrize("num_tokens", [1, 256, 1024])
+@pytest.mark.parametrize("hidden_size", [512])
+@pytest.mark.parametrize("intermediate_size", [512])
+@pytest.mark.parametrize(
+    "routing_info",
+    [
+        pytest.param(
+            {
+                "num_experts": 16,
+                "top_k": 10,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": None,
+                "has_routing_bias": False,
+                "routing_method_type": RoutingMethodType.Renormalize
+            },
+            id="RoutingRenormalize_qwen_next"),
+        pytest.param(
+            {
+                "num_experts": 16,
+                "top_k": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": None,
+                "has_routing_bias": False,
+                "routing_method_type": RoutingMethodType.Renormalize
+            },
+            id="RoutingRenormalize_topk_8"),
+        pytest.param(
+            {
+                "num_experts": 16,
+                "top_k": 4,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": None,
+                "has_routing_bias": False,
+                "routing_method_type": RoutingMethodType.Renormalize
+            },
+            id="RoutingRenormalize_topk_4"),
+    ],
+)
+@pytest.mark.parametrize("dtype_activation", ["mxfp8", "bf16", "fp8"])
+@pytest.mark.parametrize("act_type_str", ["SwiGlu", "GatedSilu"])
+@pytest.mark.parametrize("use_autotune", [True, False],
+                         ids=["autotune", "no_autotune"])
+@pytest.mark.parametrize("use_topk_as_input", [False, True],
+                         ids=["use_score_as_input", "use_topk_as_input"])
+def test_moe_mxe2m1_weights(
+    num_tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    routing_info: _Mxfp4RoutingInfo,
+    dtype_activation: str,
+    act_type_str: str,
+    use_autotune: bool,
+    use_topk_as_input: bool,
+    valid_hidden_size: int | None = None,
+    valid_intermediate_size: int | None = None,
+) -> None:
+    _run_moe_mxe2m1_weights(num_tokens, hidden_size, intermediate_size,
+                            routing_info, dtype_activation, act_type_str,
+                            use_autotune, use_topk_as_input, valid_hidden_size,
+                            valid_intermediate_size)
 
 
 @pytest.mark.skipif(

@@ -19,12 +19,13 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention
 
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
 from tensorrt_llm._torch.attention.backends.fmha.gqa_decode import GqaDecodeFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
+from tensorrt_llm._torch.attention.backends.fmha.unfused import UnfusedFmha
+from tensorrt_llm._torch.attention.backends.fmha.xqa import XqaFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -104,6 +105,7 @@ def test_deterministic_attention_keeps_requests_the_fallback_cannot_serve(
     fmha = FlashInferTrtllmGenFmha(attn)
     manager = object.__new__(KVCacheManagerV2)
     manager.dtype = None
+    manager._use_per_layer_page_tables = False
     manager.trtllm_gen_extra_tokens_per_block = frozenset({128})
     manager.impl = SimpleNamespace(get_page_index_upper_bound=lambda *args: 32)
     metadata = SimpleNamespace(
@@ -136,12 +138,26 @@ def test_deterministic_attention_keeps_requests_the_fallback_cannot_serve(
         is_fused_qkv=True,
     )
 
+    # Model separate native prefill and decode kernels in the enabled fallback group.
+    context = UnfusedFmha(attn)
+    generation = XqaFmha(attn)
+    monkeypatch.setattr(
+        context,
+        "_is_supported",
+        lambda *args, phase=None: bool(num_contexts and not paged_context)
+        and phase != FmhaPhase.GENERATION,
+    )
+    monkeypatch.setattr(
+        generation,
+        "_is_supported",
+        lambda *args, phase=None: bool(num_generations) and phase != FmhaPhase.CONTEXT,
+    )
     for phase in phases:
         request = (q, None, None, metadata, forward_args)
         fallback_has_no_kernel = bool(
             paged_context and num_contexts and phase != FmhaPhase.GENERATION
         )
-        attn._fmha_manager = SimpleNamespace(fmha_libs=[fmha, FallbackFmha(attn)])
+        attn._fmha_manager = SimpleNamespace(fmha_libs=[fmha, context, generation])
         assert fmha.is_supported(*request, phase=phase) is fallback_has_no_kernel
         assert default.is_supported(*request, phase=phase)
         attn._fmha_manager = SimpleNamespace(fmha_libs=[fmha])
@@ -192,6 +208,7 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
     fmha = FlashInferTrtllmGenFmha(attn)
     manager = object.__new__(KVCacheManagerV2)
     manager.dtype = None
+    manager._use_per_layer_page_tables = False
     manager.trtllm_gen_extra_tokens_per_block = frozenset({128})
     manager.impl = SimpleNamespace(get_page_index_upper_bound=lambda *args: 32)
     metadata = SimpleNamespace(
@@ -232,16 +249,6 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
         assert supported is not expect_fallback, reason
         if expect_fallback:
             assert "small-batch BF16 context attention" in reason
-
-    # Reject P128 at the fallback boundary even if TRTLLM-Gen rejects for
-    # another reason; generation-only and ordinary context remain usable.
-    fallback = FallbackFmha(attn)
-    for phase in phases:
-        if paged_context and num_contexts and phase != FmhaPhase.GENERATION:
-            with pytest.raises(RuntimeError, match="128-token KV pages"):
-                fallback.is_supported(q, None, None, metadata, forward_args, phase=phase)
-        else:
-            assert fallback.is_supported(q, None, None, metadata, forward_args, phase=phase)
 
 
 @pytest.mark.parametrize("kv_cache_dtype", [DataType.FP8, DataType.NVFP4])
@@ -312,7 +319,7 @@ def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
 
         if attention_mask == CustomAttentionMask.CUSTOM:
             assert not supported
-            assert "unsupported attention mask" in reason
+            assert "custom mask" in reason
         else:
             assert supported, reason
             assert reason == ""

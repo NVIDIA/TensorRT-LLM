@@ -48,11 +48,11 @@ caches, head dimensions 64, 128, and 256, page sizes 32 and 64, beam width 1,
 and at most 32 query heads per KV head on SM100. Sliding windows,
 attention sinks, cross attention, MLA, and speculative decoding are not
 supported. An unsupported layer or batch emits a warning and does not get this
-arithmetic guarantee. With either switch set it also leaves the TRTLLM-Gen
-kernels, MLA generation included: it runs in the fallback FMHA library whenever
-that library can serve it, and stays on TRTLLM-Gen only when the fallback has
-no kernel for it (for example paged prefill with a model-specific KV page
-size). An explicit `TLLM_FMHA_LIBS` override must include `deterministic` to
+arithmetic guarantee. With either switch set, the FlashInfer TRTLLM-Gen
+library defers to the enabled native FMHA libraries when they cover the
+requested phases, including MLA generation. FlashInfer TRTLLM-Gen can still
+serve requests outside that coverage, such as paged prefill with a
+model-specific KV page size. An explicit `TLLM_FMHA_LIBS` override must include `deterministic` to
 select this library. It must also keep a library that serves the batches this
 one declines (`fallback`, for example): with no such library enabled, an
 unsupported batch raises `RuntimeError` instead of falling back.

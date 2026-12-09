@@ -23,6 +23,7 @@ The server also supports the following endpoints:
 - ``/start_profile`` (prototype)
 - ``/stop_profile`` (prototype)
 - ``/v1/chat/completions/render`` and ``/v1/completions/render`` (prototype, enabled with ``TRTLLM_ENABLE_RENDER_ENDPOINTS=1``)
+- ``/memory_report`` (prototype; served in the memory monitor's full mode, ``TLLM_MEM_MONITOR=1`` or ``memory_monitor_config.mode: full``, when ``TRTLLM_RUNTIME_CONTROL_API_KEY`` is set and there is a single serving frontend, with requests signed like the runtime-control endpoints and without needing sleep mode; returns every rank's GPU memory report, see :doc:`../../features/memory-monitor` and :doc:`../../features/sleep-wakeup`)
 
 The ``metrics`` endpoint provides runtime-iteration statistics such as GPU memory use and inflight-batching details. The ``start_profile`` and ``stop_profile`` endpoints control iteration-scoped profiling of the backend engine; see :ref:`runtime-profiling-endpoints` below. The render endpoints return the prompt token ids that the server would use for a request, without running the model; see :doc:`render-endpoints`.
 
@@ -90,7 +91,9 @@ At high concurrency a single serving process is host-bound: one asyncio event lo
 
    * Pass ``--num_serve_frontends 1`` (or set ``num_serve_frontends: 1`` in the ``--config`` YAML) to run a single frontend.
    * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor`` or ``--enable_sleep_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
-   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` describes the frontend that answered, and each frontend writes its own per-request perf metrics file.
+   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` checks the frontend that answered as well as shared startup readiness when affinity is enabled, and each frontend writes its own per-request perf metrics file.
+   * Attached HTTP frontends accept requests only after the launcher answers ``/health`` (any HTTP status, so authentication middleware does not block startup), and exit if the launcher exits first. ``TLLM_FRONTEND_READY_TIMEOUT`` (300 seconds by default) bounds each launcher-owned wait for the attached frontends to initialize and, with frontend affinity enabled, for all their ports to listen. With affinity enabled, ``/health`` does not report 200 on any frontend until this wait completes, for static disaggregated configurations as well as disaggregated-cluster registration. It does not impose a separate deadline on an attached frontend waiting for the launcher. After startup, an attached frontend shuts down if the launcher's ``/health`` fails three consecutive checks after it has once returned 200.
+   * During serving, forwarding has a 120-second timeout. A forwarding timeout returns HTTP 504 with ``x-should-retry: false``, but the request may still execute; this is not cancellation or an exactly-once guarantee. Clients that ignore the header or retry manually can repeat an operation. A late ``/kv_cache_events`` or ``/metrics`` call can consume data without delivering it to the caller.
    * ``SO_REUSEPORT`` would also let a second server of the same user join the port and take part of its traffic, so the launcher refuses a port that another server already uses.
    * Every extra frontend is a full Python process that imports TensorRT LLM and loads the tokenizer, so budget host memory accordingly.
 
@@ -184,6 +187,8 @@ Then, start the server with the configuration file:
 
    trtllm-serve Qwen/Qwen2-VL-7B-Instruct \
        --config ./config.yml
+
+For Cosmos3 Reasoner text, image and video requests, see the `Cosmos3 Reasoner serving examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/models/core/cosmos3>`_. Start with ``trtllm-serve <model>`` without VisualGen flags. For static-FP8 Nano and Super checkpoints, include the root ``hf_quant_config.json`` alongside the checkpoint weights.
 
 Multimodal Chat API
 ~~~~~~~~~~~~~~~~~~~
@@ -281,12 +286,17 @@ model.
 
      {"role": "user", "content": [
          {"type": "text", "text": "What's in this image?"},
-         {"type": "image_embeds", "image_embeds": {"data": "{image_embeddings_base64}"}}}
+         {"type": "image_embeds", "image_embeds": {"data": "{image_embeddings_base64}", "image_grid_thw": [1, 68, 120]}}
      ]}
 
 .. note::
    The contents of `image_embeddings_base64` can be generated by base64-encoding
    the result of serializing a tensor via `torch.save`.
+   `image_grid_thw` is the image's grid `[1, h, w]` from the model's image
+   processor (here a 1920x1080 image for Qwen3-VL). Models that use mRoPE, such as
+   Qwen2.5-VL and Qwen3-VL, need it; LLaVA-NeXT ignores it. For Qwen2.5-VL and
+   Qwen3-VL, an image handle from a TRT-LLM standalone encoder already has this
+   grid as `metadata["image_grid_thw"]`.
 
 **Video**
 
@@ -528,6 +538,33 @@ When updating dashboards, retain ``dp_rank`` to inspect individual ranks or
 aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.
+
+Speculative decoding counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trtllm_spec_decode_num_drafts_total`` counts request verification rounds that
+contain draft tokens. Together with ``trtllm_spec_decode_num_accepted_tokens_total``,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:
+
+.. code-block:: text
+
+   (
+     1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+       / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+   )
+   and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) > 0)
+
+The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 ``specDecodingStats`` report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.
+
+With attention DP, the Prometheus collector updates these three counters from
+rank 0's speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0's requests.
 
 .. _runtime-profiling-endpoints:
 

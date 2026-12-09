@@ -176,13 +176,16 @@ def _attention(
             denom = denom * alpha + tl.sum(tl.dot(p, onehot), 1)
             exponent = new_exponent
         if SPLIT:
-            ws_row = ((seq.to(tl.int64) * HK + kv_head) * NSEG + segment) * (BQ * GP) + rows
+            # The dot tile can span several query positions. Single-token decode
+            # needs partial sums only for the first group of query heads.
+            ws_rows = GP if FIXED_Q == 1 else BQ * GP
+            ws_row = ((seq.to(tl.int64) * HK + kv_head) * NSEG + segment) * ws_rows + rows
             # A row holds BD sums, the exponent, the denominator and two unused floats,
             # so that every row starts on a 16-byte boundary.
             ws_ptr = WS + ws_row * (BD + 4)
-            tl.store(ws_ptr[:, None] + dims[None, :], acc)
-            tl.store(ws_ptr + BD, exponent)
-            tl.store(ws_ptr + BD + 1, denom)
+            tl.store(ws_ptr[:, None] + dims[None, :], acc, (rows < ws_rows)[:, None])
+            tl.store(ws_ptr + BD, exponent, rows < ws_rows)
+            tl.store(ws_ptr + BD + 1, denom, rows < ws_rows)
         else:
             total_exponent = tl.maximum(merged_exponent, exponent)
             safe_total = tl.where(total_exponent == -float("inf"), 0.0, total_exponent)
@@ -240,11 +243,12 @@ def _merge_segments(
     merged_denom = tl.full((BQ * GP,), 0, tl.float32)
     merged_acc = tl.full((BQ * GP, BD), 0, tl.float32)
     for segment in range(0, num_segments):
-        ws_row = ((seq.to(tl.int64) * HK + kv_head) * NSEG + segment) * (BQ * GP) + rows
+        ws_rows = GP if FIXED_Q == 1 else BQ * GP
+        ws_row = ((seq.to(tl.int64) * HK + kv_head) * NSEG + segment) * ws_rows + rows
         ws_ptr = WS + ws_row * (BD + 4)
-        acc = tl.load(ws_ptr[:, None] + dims[None, :])
-        exponent = tl.load(ws_ptr + BD)
-        denom = tl.load(ws_ptr + BD + 1)
+        acc = tl.load(ws_ptr[:, None] + dims[None, :], (rows < ws_rows)[:, None], 0)
+        exponent = tl.load(ws_ptr + BD, rows < ws_rows, -float("inf"))
+        denom = tl.load(ws_ptr + BD + 1, rows < ws_rows, 0)
         new_exponent = tl.maximum(merged_exponent, exponent)
         safe_exponent = tl.where(new_exponent == -float("inf"), 0.0, new_exponent)
         scale_merged = _pow2(merged_exponent - safe_exponent)
@@ -262,11 +266,17 @@ def _decode_rows(group_padded: int) -> int:
 
 
 def split_workspace_bytes(
-    num_seqs: int, num_heads: int, num_kv_heads: int, head_dim: int, max_kv_len: int
+    num_seqs: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    max_kv_len: int,
+    *,
+    fixed_query_len: int = 0,
 ) -> int:
-    """FP32 workspace that lets decode run one program per key segment."""
+    """FP32 bytes for parallel decode; single-token requests store only their one head group."""
     group_padded = tr.next_power_of_2(num_heads // num_kv_heads)
-    rows = _decode_rows(group_padded) * group_padded
+    rows = group_padded if fixed_query_len == 1 else _decode_rows(group_padded) * group_padded
     num_segments = tr.cdiv(max_kv_len, _SEGMENT_KEYS)
     return num_seqs * num_kv_heads * num_segments * rows * (tr.next_power_of_2(head_dim) + 4) * 4
 
@@ -308,12 +318,13 @@ def deterministic_attention(
     # The key tile is part of the arithmetic and depends only on the head
     # dimension. The row block is not: every block size gives the same bits.
     key_tile = 128 if dim <= 128 else 64
-    num_stages = 3 if dim <= 128 else 2
     num_seqs = seq_lens.numel()
     max_kv_len = block_tables.shape[-1] * page
     split = max_query_len <= decode_bq and workspace is not None
     if split:
-        needed = split_workspace_bytes(num_seqs, heads, kv_heads, dim, max_kv_len)
+        needed = split_workspace_bytes(
+            num_seqs, heads, kv_heads, dim, max_kv_len, fixed_query_len=fixed_query_len
+        )
         split = workspace.numel() * workspace.element_size() >= needed
     if split:
         bq = decode_bq
@@ -330,6 +341,9 @@ def deterministic_attention(
         num_segments = 1
         partials = output
         grid = (tr.cdiv(max_query_len, bq), kv_heads, num_seqs)
+    # Split decode has short key loops. Two pipeline stages reduce their overhead
+    # for the 128-wide heads used by Llama.
+    num_stages = 2 if dim > 128 or (split and dim == 128) else 3
     _attention[grid](
         query,
         key_cache,

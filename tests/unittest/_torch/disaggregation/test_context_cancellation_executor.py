@@ -16,7 +16,9 @@ from unittest.mock import Mock, call
 
 import pytest
 from fake_dist import FakeDistGroup, FakeDistRank
+from test_common.interface_checks import verify_instance
 
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
@@ -32,7 +34,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -84,6 +86,14 @@ def _request(
 def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     """Keep lifecycle methods real while replacing model, transport, and output effects."""
     engine = object.__new__(PyExecutor)
+    engine.enable_iter_perf_stats = False
+    engine.model_engine = None
+    engine.dense_dwdp_manager = None
+    verify_instance(
+        engine,
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
+        members=("model_engine", "dense_dwdp_manager"),
+    )
     engine.active_requests = []
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
@@ -92,6 +102,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine._response_channel = ResponseChannel()
     engine.gather_all_responses = False
     engine.enable_attention_dp = False
+    engine.enable_iter_perf_stats = False
     engine.kv_connector_manager = None
     engine.previous_batch = None
     engine.inflight_req_ids = set()
@@ -117,6 +128,8 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
             "request_logical_context_cancellation",
             "has_retiring_gen_receives",
             "cancel_gen_logically",
+            "supports_group_receive_cancellation",
+            "needs_post_poll_gen_cancellation",
             "defer_gen_termination",
             "request_cancellation",
             "inflight_cancel_active",
@@ -126,7 +139,9 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.disagg.supports_logical_context_cancellation.return_value = True
     engine.disagg.request_logical_context_cancellation.return_value = True
     engine.disagg.has_retiring_gen_receives = False
-    engine.disagg.cancel_gen_logically.return_value = False
+    engine.disagg.cancel_gen_logically.return_value = ReceiveCancellation.NOT_HANDLED
+    engine.disagg.supports_group_receive_cancellation = False
+    engine.disagg.needs_post_poll_gen_cancellation = False
     engine.disagg.defer_gen_termination.return_value = False
     engine.disagg.request_cancellation.return_value = False
     engine.disagg.inflight_cancel_active.return_value = False
@@ -142,6 +157,7 @@ def executor() -> PyExecutor:
 
 
 def _prepare_fetch(engine: PyExecutor) -> None:
+    engine.enable_iter_perf_stats = False
     engine.control_requests = []
     engine.request_accumulated = []
     engine.is_shutdown = False
@@ -210,6 +226,35 @@ def test_context_cancellation_result_precedes_physical_retirement(
         executor._do_terminate_request.assert_called_once_with(request)
 
 
+def test_context_cancellation_preserves_completed_prefill_counters(executor: PyExecutor) -> None:
+    request = _request()
+    request.state = LlmRequestState.CONTEXT_INIT
+    request.context_chunk_size = 4
+    request.move_to_next_context_chunk()
+    assert request.context_remaining_length == 4
+    request.py_ctx_computed_tokens = 4
+    request.py_ctx_first_begin = 0
+    request.py_ctx_num_chunks = 1
+    executor.active_requests.append(request)
+    _consume_abort(executor, request.py_client_id, request.py_request_id)
+
+    # Match the scheduler: lifecycle cancellation runs before idle cancellation.
+    remaining = executor._progress_context_cancellations([])
+    assert executor._cancel_waiting_disagg_requests(remaining) == []
+
+    executor.disagg.request_logical_context_cancellation.assert_called_once_with(request)
+    executor._enqueue_responses.assert_called_once()
+    ((request_id, response),) = executor._enqueue_responses.call_args.args[0]
+    assert request_id == request.py_request_id
+    assert response.result.is_final
+    assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
+    assert response.result.ctx_computed_tokens == 4
+    assert response.result.ctx_first_begin == 0
+    assert response.result.ctx_num_chunks == 1
+    assert not executor.active_requests and not executor.canceled_req_ids
+    executor._do_terminate_request.assert_called_once_with(request)
+
+
 def test_context_retirement_coexists_with_replicated_gen_vote(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -247,7 +292,7 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     group.run(cancel)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
-        assert engine.dist.calls == [("tp_allgather", ([], {}, [], []))] * 2
+        assert engine.dist.calls == [("tp_allgather", ([], {}, [], [], {}))] * 2
         assert not engine.active_requests and not engine.canceled_req_ids
         assert request.is_finished_due_to_cancellation
         assert engine.async_transfer_manager.requests_in_transfer() == {11: request}
@@ -339,8 +384,9 @@ def test_previous_model_batch_defers_cancellation_until_post_forward(executor: P
     """The logical-result path cannot free resources owned by an outstanding model batch."""
     request = _request()
     executor.active_requests.append(request)
-    executor.previous_batch = SimpleNamespace(
-        scheduled_requests=SimpleNamespace(all_requests=lambda: [request])
+    executor.previous_batch = BatchState(
+        scheduled_requests=SimpleNamespace(all_requests=lambda: [request]),
+        sample_state=None,
     )
     executor.canceled_req_ids = [11]
 
@@ -469,6 +515,7 @@ def test_fetch_preserves_admission_result_when_completing_queued_context_cancel(
     executor.dist = SimpleNamespace(rank=0, tp_size=1, cp_config=None, cp_rank=0, cp_size=1)
     executor._fetch_and_enqueue_requests = Mock()
     executor._should_exclude_last_generation_logits = Mock(return_value=False)
+    executor._num_embeddings = 1234
     # Keep the real queued cancellation and capacity admission. Conversion
     # is unrelated to the admission API's (requests, placement) return value.
     monkeypatch.setattr(
@@ -613,7 +660,6 @@ def test_draining_control_waits_for_retained_transfer(
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor.dwdp_manager = None
     executor._retire_inflight_batch_for_control = Mock()
-    executor._pop_sleep_wakeup_abort = Mock(return_value=None)
     synchronize = Mock()
     monkeypatch.setattr("torch.cuda.synchronize", synchronize)
     # Even an already-expired legacy timer cannot release protected ownership.
@@ -738,7 +784,6 @@ def test_control_drain_delivers_accumulated_and_live_aborts_on_every_rank(
         engine.control_request_barrier = Mock()
         engine.control_action_done = Mock()
         engine._retire_inflight_batch_for_control = Mock()
-        engine._pop_sleep_wakeup_abort = Mock(return_value=None)
         engine.dwdp_manager = None
     # Exercise the group control gate with asymmetric local readiness. This is
     # not a substitute for the native retirement agreement tests.
@@ -783,7 +828,6 @@ def test_adp_drain_delivers_parking_abort_to_the_owning_rank(
         engine.control_request_barrier = Mock()
         engine.control_action_done = Mock()
         engine._retire_inflight_batch_for_control = Mock()
-        engine._pop_sleep_wakeup_abort = Mock(return_value=None)
         engine.dwdp_manager = None
     monkeypatch.setattr("torch.cuda.synchronize", Mock())
 

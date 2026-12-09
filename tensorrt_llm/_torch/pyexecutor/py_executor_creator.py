@@ -8,7 +8,7 @@ import importlib
 import os
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -18,6 +18,7 @@ from strenum import StrEnum
 
 import tensorrt_llm
 from tensorrt_llm._startup import _StartupTimer
+from tensorrt_llm._startup_errors import OomKind, out_of_memory_kind
 from tensorrt_llm._torch.modules.dwdp import dwdp_global_rank
 from tensorrt_llm._torch.modules.dwdp.dense.config import DenseConfig
 from tensorrt_llm._torch.modules.dwdp.dense.gate import validate_dense_gate
@@ -26,8 +27,10 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
-from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
+from tensorrt_llm._utils import get_sm_version, normalize_disagg_role
+from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          CapacitySchedulerPolicy,
                                           ContextChunkingPolicy,
                                           ExecutorMemoryType,
                                           GuidedDecodingConfig, KvCacheConfig,
@@ -45,10 +48,19 @@ if TYPE_CHECKING:
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
+from ..attention.backends.fp4_mla.config import \
+    FP4_BLOCK_SIZE as FP4_MLA_QUANTIZATION_TILE_SIZE
+from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
-from ..models.modeling_utils import timing_metric
+from ..memory.monitor import pools as monitor_pools
+from ..memory.monitor import providers as monitor_providers
+from ..memory.monitor import settings as monitor_settings
+from ..memory.monitor import startup as monitor_startup
+from ..memory.monitor import tagging as monitor_tagging
+from ..memory.monitor import triggers as monitor_triggers
+from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
@@ -56,8 +68,8 @@ from ..virtual_memory import scope as virtual_memory_scope
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
-                    is_mla)
-from .config_utils import (is_decode_only, is_hybrid_linear, is_minimax_m3,
+                    is_mla, kv_cache_manager_v2_incompatible_features)
+from .config_utils import (is_decode_only, is_minimax_m3,
                            resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
@@ -82,9 +94,6 @@ _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS_STR = "/".join(
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR = "/".join(
     f"SM{sm_version}"
     for sm_version in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS)
-FP4_MLA_TOKENS_PER_BLOCK = 128
-# NVFP4 MLA quantizes the latent cache in 16-token tiles.
-FP4_MLA_QUANTIZATION_TILE_SIZE = 16
 
 
 def _validate_fp4_mla_chunk_unit(
@@ -121,7 +130,8 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
     reuse tied to chunked prefill, the only combination validated with
     their recurrent-state snapshots.
     """
-    if is_hybrid_linear(pretrained_config) and not enable_chunked_prefill:
+    if declares_recurrent_state(
+            pretrained_config) and not enable_chunked_prefill:
         return ("hybrid linear-attention models reuse FP4 MLA cache blocks "
                 "only with chunked prefill; set enable_chunked_prefill=True")
     return None
@@ -139,6 +149,17 @@ class _ExecutorMemoryMonitor:
     def __init__(self):
         self._total_gpu_memory_bytes = torch.cuda.mem_get_info()[1]
         self._samples: list["_ExecutorMemoryMonitor._GpuMemoryUsageSample"] = []
+        # The memory monitor reuses these names and suggestions in its reports.
+        monitor_startup.set_stage_advice(
+            {
+                k.value: v
+                for k, v in self.memory_type_friendly_names.items()
+            },
+            {
+                k.value: v
+                for k, v in self.memory_type_tuning_suggestion.items()
+            },
+        )
 
     @staticmethod
     def _bytes_to_gib(bytes: int) -> float:
@@ -196,21 +217,22 @@ class _ExecutorMemoryMonitor:
         ExecutorMemoryType.EXTRA_RESOURCES:
         "reduce max_num_tokens",
         ExecutorMemoryType.MODEL_EXTRA:
-        "reduce max_num_tokens",
+        "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
     def _maybe_explain_if_oom(self, e: Exception, *,
                               current_stage: ExecutorMemoryType,
                               free_gpu_memory_bytes_pre: int) -> Optional[str]:
-        if isinstance(e, torch.OutOfMemoryError) or "out of memory" in str(e):
-            msg = "Executor creation failed due to insufficient GPU memory."
-        elif (isinstance(e, RuntimeError) and "Failed, NCCL error" in str(e)
-              and "unhandled cuda error (run with NCCL_DEBUG=INFO for details)"
-              in str(e)):
-            msg = f"Executor creation failed with NCCL error: {str(e)}"
-            return msg
-        else:
+        # The same test startup classification and the memory monitor use;
+        # host-memory failures get no GPU memory explanation.
+        kind = out_of_memory_kind(e)
+        if kind is None or kind is OomKind.HOST:
             return None
+        if (isinstance(e, RuntimeError) and "Failed, NCCL error" in str(e) and
+                "unhandled cuda error (run with NCCL_DEBUG=INFO for details)"
+                in str(e)):
+            return f"Executor creation failed with NCCL error: {str(e)}"
+        msg = "Executor creation failed due to insufficient GPU memory."
 
         msg = "\n".join([
             msg,
@@ -239,10 +261,17 @@ class _ExecutorMemoryMonitor:
         """Catches OOM and prints instructive message."""
 
         free_gpu_memory_bytes_pre = torch.cuda.mem_get_info()[0]
+        monitor_process_pre = monitor_startup.begin_stage(current_stage.value)
 
         try:
-            yield
+            # Tag what the step allocates so the memory monitor can name its
+            # owner; a no-op unless the monitor is in full mode.
+            with monitor_tagging.tag(current_stage.value):
+                yield
         except Exception as e:
+            monitor_startup.record_failed_stage(current_stage.value,
+                                                free_gpu_memory_bytes_pre,
+                                                monitor_process_pre)
             explanation = self._maybe_explain_if_oom(
                 e,
                 current_stage=current_stage,
@@ -252,6 +281,10 @@ class _ExecutorMemoryMonitor:
             raise RuntimeError(explanation) from e
         else:
             free_gpu_memory_bytes_post = torch.cuda.mem_get_info()[0]
+            monitor_startup.record_stage(current_stage.value,
+                                         free_gpu_memory_bytes_pre,
+                                         free_gpu_memory_bytes_post,
+                                         monitor_process_pre)
             self._samples.append(
                 self._GpuMemoryUsageSample(
                     creation_stage=current_stage,
@@ -328,6 +361,169 @@ def _flashinfer_one_engine_spec_supported(attn_backend: str,
     if spec_config.spec_dec_mode.is_dflash():
         return False
     return not should_use_separate_draft_kv_cache(spec_config)
+
+
+def _connector_runs_speculative_prefill_only(
+        spec_config: Optional[SpeculativeConfig], worker_cls: type,
+        scheduler_cls: Optional[type],
+        cache_transceiver_config: Optional[CacheTransceiverConfig],
+        use_kv_cache_manager_v2: bool | str) -> bool:
+    """Whether a KV connector may run next to this speculative decoding.
+
+    A context-only request on a disaggregated context server never rejects a
+    draft token, so the connector's append-only page deltas stay valid.
+    One-model MTP and EAGLE3 keep their draft KV in the target pool, which the
+    connector registers. Generation work is refused at admission and at the
+    connector boundary (`KvCacheConnectorManager.speculative_prefill_only`).
+
+    Args:
+        spec_config: The resolved speculative config, or None.
+        worker_cls: The connector worker class.
+        scheduler_cls: The connector scheduler class.
+        cache_transceiver_config: The cache transceiver config, whose backend
+            marks a disaggregated server.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`
+            (True, False or "auto").
+
+    Returns:
+        True when the connector runs in the speculative-prefill-only mode.
+    """
+    if use_kv_cache_manager_v2 is False:
+        # The speculative-prefill-only mode requires V2.
+        return False
+    if spec_config is None or (spec_config.max_draft_len or 0) <= 0:
+        return False
+    mode = spec_config.spec_dec_mode
+    if not (mode.is_mtp_one_model() or mode.is_eagle3_one_model()):
+        return False
+    return (is_disagg_enabled(cache_transceiver_config)
+            and KvCacheConnectorManager.declares_speculative_prefill(
+                worker_cls, scheduler_cls))
+
+
+def _refuse_speculation_next_to_connector(
+        spec_config: Optional[SpeculativeConfig],
+        use_kv_cache_manager_v2: bool | str, speculative_prefill_only: bool,
+        connector: KvCacheConnectorManager) -> None:
+    """Refuse speculative decoding next to a connector that moves KV.
+
+    Rejected draft tokens free page slots that the next allocating request
+    takes, but the connector only learns of appended pages, so it would keep
+    addressing a slot another request owns. The speculative-prefill-only mode
+    and a capacity-only connector, which registers no KV pages, are exempt.
+
+    Args:
+        spec_config: The resolved speculative config, or None.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`.
+        speculative_prefill_only: Whether the connector runs in that mode.
+        connector: The constructed connector manager.
+
+    Raises:
+        NotImplementedError: If speculation would run next to a KV-moving
+            connector outside the speculative-prefill-only mode.
+    """
+    if (spec_config is None or (spec_config.max_draft_len or 0) <= 0
+            or use_kv_cache_manager_v2 is not True or speculative_prefill_only
+            or connector.capacity_only):
+        return
+    raise NotImplementedError(
+        "KV connector is not supported with speculative decoding. "
+        "One-model MTP or EAGLE3 is supported on a disaggregated "
+        "context server when the connector scheduler and worker "
+        "both declare supports_speculative_prefill=True. Otherwise "
+        "disable speculative decoding to run a connector.")
+
+
+def _validate_speculative_connector(spec_config: Optional[SpeculativeConfig],
+                                    use_kv_cache_manager_v2: bool | str,
+                                    speculative_prefill_only: bool,
+                                    connector: KvCacheConnectorManager) -> None:
+    """Validate the connector against speculative decoding, or shut it down and re-raise.
+
+    The connector's worker and scheduler already exist, so a refusal releases
+    them before re-raising.
+
+    Args:
+        spec_config: The resolved speculative config, or None.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`.
+        speculative_prefill_only: Whether the connector runs in that mode.
+        connector: The constructed connector manager.
+
+    Raises:
+        NotImplementedError: From `_refuse_speculation_next_to_connector`.
+        ValueError: From `_validate_speculative_connector_role`.
+    """
+    try:
+        _validate_speculative_connector_role(connector)
+        _refuse_speculation_next_to_connector(spec_config,
+                                              use_kv_cache_manager_v2,
+                                              speculative_prefill_only,
+                                              connector)
+    except (NotImplementedError, ValueError):
+        connector.shutdown()
+        raise
+
+
+def _validate_connector_kv_cache_manager(
+        connector: KvCacheConnectorManager, *, enable_attention_dp: bool,
+        speculative_prefill_only: bool, max_beam_width: int,
+        capacity_scheduler_policy: CapacitySchedulerPolicy,
+        use_kv_cache_manager_v2: bool | str) -> None:
+    """Validate the KV cache manager a KV-moving connector needs, or shut it down and re-raise.
+
+    A capacity-only connector moves no KV and is not checked.
+
+    Args:
+        connector: The constructed connector manager.
+        enable_attention_dp: Whether attention DP is enabled.
+        speculative_prefill_only: Whether the connector runs in that mode.
+        max_beam_width: The configured beam width.
+        capacity_scheduler_policy: The configured capacity scheduler policy.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`.
+
+    Raises:
+        ValueError: Attention DP or speculative prefill would fall back to V1.
+        NotImplementedError: V1 with a policy other than GUARANTEED_NO_EVICT.
+    """
+    if connector.capacity_only:
+        return
+    try:
+        if enable_attention_dp or speculative_prefill_only:
+            incompatible = kv_cache_manager_v2_incompatible_features(
+                max_beam_width)
+            if incompatible:
+                raise ValueError(
+                    "KV connector attention-DP/speculative-prefill mode requires KVCacheManagerV2; "
+                    f"disable {', '.join(incompatible)} to prevent fallback to V1."
+                )
+        if (capacity_scheduler_policy
+                != CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+                and use_kv_cache_manager_v2 is False):
+            raise NotImplementedError(
+                "KV connector in this configuration is only supported with the "
+                "GUARANTEED_NO_EVICT capacity scheduler policy. Set "
+                "kv_cache_config.use_kv_cache_manager_v2=True to use another policy."
+            )
+    except (NotImplementedError, ValueError):
+        connector.shutdown()
+        raise
+
+
+def _validate_speculative_connector_role(
+        connector: KvCacheConnectorManager) -> None:
+    """Reject a speculative KV-moving connector on a known generation server."""
+    if not connector.speculative_prefill_only or connector.capacity_only:
+        return
+    role = normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE"))
+    if role == "generation":
+        raise ValueError(
+            "A generation server cannot use a speculative-prefill-only KV connector; "
+            "use a capacity_only connector role or disable the connector.")
+    if role != "context":
+        logger.warning(
+            "KV connector speculative-prefill-only mode has an unknown server role; "
+            "only context-only requests can be admitted. Set TRTLLM_DISAGG_ROLE=context."
+        )
 
 
 ALLOW_UNCORRECTED_OVERLAP_SPEC_ENV_VAR = "TRTLLM_ALLOW_UNCORRECTED_OVERLAP_SPEC"
@@ -465,11 +661,8 @@ def _branch_snapshot_ctx_chunk_config(
     return (ContextChunkingPolicy.FORCE_CHUNK, chunk_unit_size)
 
 
-def _check_no_kv_execution(llm_args: TorchLlmArgs, mapping: Mapping,
-                           is_generation: bool) -> None:
+def _check_no_kv_execution(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
     """Reject the settings a non-generation model cannot run with; warn on those it ignores."""
-    if is_generation:
-        return
     if mapping.has_pp():
         raise ValueError(
             "Pipeline parallelism is not supported for non-generation models "
@@ -488,7 +681,7 @@ def _check_no_kv_execution(llm_args: TorchLlmArgs, mapping: Mapping,
 def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
                                      mapping: Mapping) -> None:
     """Reject the settings ScheduledEncoderExecutor cannot serve a non-generation model with."""
-    _check_no_kv_execution(llm_args, mapping, is_generation=False)
+    _check_no_kv_execution(llm_args, mapping)
     if mapping.cp_size > 1:
         raise ValueError(
             "Context parallelism is not supported for non-generation models; "
@@ -505,6 +698,8 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         ("enable_resource_governor", llm_args.enable_resource_governor),
         ("sleep_config", llm_args.sleep_config is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
+        ("enable_client_io_during_gpu_wait",
+         llm_args.enable_client_io_during_gpu_wait),
     )
     settings = [name for name, used in checks if used]
     if settings:
@@ -582,6 +777,14 @@ def _extend_full_attention_windows_for_spec_decode(
     kv_cache_config.max_attention_window = adjusted_max_attention_window
 
 
+def _describes_grammar_vocabulary(tokenizer: Optional[TokenizerBase]) -> bool:
+    """Whether `tokenizer` describes the vocabulary grammars are matched
+    against (see `TokenizerBase.describes_grammar_vocabulary`), rather than
+    guided decoding reading it from the Hugging Face tokenizer."""
+    return isinstance(tokenizer,
+                      TokenizerBase) and tokenizer.describes_grammar_vocabulary
+
+
 def get_guided_decoding_config(guided_decoding_backend: str,
                                tokenizer: Optional[TokenizerBase] = None):
     guided_decoding_config = None
@@ -589,16 +792,69 @@ def get_guided_decoding_config(guided_decoding_backend: str,
         assert tokenizer is not None
         guided_decoding_config = GuidedDecodingConfig(
             backend=GuidedDecodingConfig.GuidedDecodingBackend.XGRAMMAR,
-            **_xgrammar_tokenizer_info(tokenizer))
+            **(tokenizer.xgrammar_tokenizer_info()
+               if _describes_grammar_vocabulary(tokenizer) else
+               _xgrammar_tokenizer_info(tokenizer)))
     elif guided_decoding_backend == 'llguidance':
         assert tokenizer is not None
+        # A tokenizer that describes its own vocabulary hands the guided
+        # decoder a ready llguidance tokenizer (see `_llguidance_tokenizer`),
+        # so the config carries none.
         guided_decoding_config = GuidedDecodingConfig(
             backend=GuidedDecodingConfig.GuidedDecodingBackend.LLGUIDANCE,
-            **_llguidance_tokenizer_info(tokenizer))
+            **({} if _describes_grammar_vocabulary(tokenizer) else
+               _llguidance_tokenizer_info(tokenizer)))
     elif guided_decoding_backend is not None:
         raise ValueError(
             f"Unsupported guided decoding backend {guided_decoding_backend}")
     return guided_decoding_config
+
+
+def _llguidance_tokenizer(guided_decoding_config: GuidedDecodingConfig,
+                          tokenizer: Optional[TokenizerBase],
+                          vocab_size_padded: int):
+    """The ready llguidance tokenizer of a tokenizer that describes its own
+    vocabulary, or None to build it from the config's `tokenizer_str`."""
+    if (guided_decoding_config.backend
+            != GuidedDecodingConfig.GuidedDecodingBackend.LLGUIDANCE
+            or not _describes_grammar_vocabulary(tokenizer)):
+        return None
+    return tokenizer.llguidance_tokenizer(vocab_size_padded)
+
+
+def _load_guided_decoding_tokenizer(llm_args: TorchLlmArgs,
+                                    checkpoint_dir: str) -> TokenizerBase:
+    """Load the tokenizer whose vocabulary guided decoding masks, from the checkpoint.
+
+    A Mistral-native checkpoint (``checkpoint_format`` ``mistral`` or
+    ``mistral_large_3``) with a Tekken tokenizer (``tekken.json``) is read
+    through mistral-common, as its input processor reads it, whatever Hugging
+    Face tokenizer files it also ships; guided decoding supports Tekken
+    vocabularies only, so other checkpoints keep their Hugging Face tokenizer.
+    An explicit ``custom_tokenizer`` takes precedence.
+
+    Args:
+        llm_args: The LLM arguments, for ``custom_tokenizer``,
+            ``checkpoint_format`` and ``trust_remote_code``.
+        checkpoint_dir: The checkpoint directory.
+
+    Returns:
+        The loaded tokenizer.
+    """
+    custom_tokenizer = llm_args.custom_tokenizer
+    if (custom_tokenizer is None and llm_args.checkpoint_format
+            in (CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3)
+            and os.path.isfile(os.path.join(checkpoint_dir, "tekken.json"))):
+        custom_tokenizer = "mistral_common"
+    if custom_tokenizer:
+        from tensorrt_llm.tokenizer import load_custom_tokenizer
+        return load_custom_tokenizer(
+            custom_tokenizer,
+            checkpoint_dir,
+            trust_remote_code=llm_args.trust_remote_code)
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+    return TransformersTokenizer.from_pretrained(
+        checkpoint_dir, trust_remote_code=llm_args.trust_remote_code)
 
 
 def _load_config_and_create_checkpoint_loader(
@@ -679,6 +935,7 @@ def _move_model_engine_metrics(py_executor: PyExecutor,
 def _create_py_executor_impl(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
+    _model_engine_slot: list[Optional[ModelEngine]],
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
     profiling_stage_data: Optional[dict] = None,
@@ -692,6 +949,8 @@ def _create_py_executor_impl(
 
     Args:
         llm_args: Configuration arguments for the PyTorch-based LLM executor.
+        _model_engine_slot: Its one entry is set to the model engine once it
+            is built.
         checkpoint_dir: Path to the model checkpoint directory. If None, uses
             the path specified in llm_args.
         tokenizer: Optional tokenizer instance. If None, loaded from checkpoint.
@@ -705,10 +964,13 @@ def _create_py_executor_impl(
         A fully initialized PyExecutor instance.
     """
     creation_metrics: dict[str, float] = {}
-    with timing_metric("total_py_executor_creation_seconds", creation_metrics):
+    with timing_metric("total_py_executor_creation_seconds",
+                       creation_metrics), ExitStack() as startup_cleanup:
         py_executor = _create_py_executor(
             llm_args=llm_args,
             _startup_timer=_startup_timer,
+            model_engine_slot=_model_engine_slot,
+            startup_cleanup=startup_cleanup,
             creation_metrics=creation_metrics,
             checkpoint_dir=checkpoint_dir,
             tokenizer=tokenizer,
@@ -722,6 +984,8 @@ def _create_py_executor_impl(
 def _create_py_executor(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
+    model_engine_slot: list[Optional[ModelEngine]],
+    startup_cleanup: ExitStack,
     creation_metrics: dict[str, float],
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
@@ -737,7 +1001,7 @@ def _create_py_executor(
         llm_args, checkpoint_loader, is_generation = _load_config_and_create_checkpoint_loader(
             llm_args, checkpoint_dir)
 
-    if not llm_args.mm_encoder_only and not is_generation:
+    if not is_generation:
         return _create_scheduled_encoder_executor(llm_args, checkpoint_dir,
                                                   checkpoint_loader,
                                                   _startup_timer,
@@ -771,24 +1035,14 @@ def _create_py_executor(
     # when guided decoding needs it.
     if (tokenizer is None and llm_args.guided_decoding_backend is not None
             and checkpoint_dir is not None):
+        tokenizer = _load_guided_decoding_tokenizer(llm_args, checkpoint_dir)
         logger.info(
-            "Tokenizer not provided; loading from checkpoint for guided decoding"
-        )
-        if llm_args.custom_tokenizer:
-            from tensorrt_llm.tokenizer import load_custom_tokenizer
-            tokenizer = load_custom_tokenizer(
-                llm_args.custom_tokenizer,
-                checkpoint_dir,
-                trust_remote_code=llm_args.trust_remote_code)
-        else:
-            from tensorrt_llm.tokenizer import TransformersTokenizer
-            tokenizer = TransformersTokenizer.from_pretrained(
-                checkpoint_dir, trust_remote_code=llm_args.trust_remote_code)
+            "Tokenizer not provided; loaded "
+            f"{type(tokenizer).__name__} from checkpoint for guided decoding")
 
     guided_decoding_config = get_guided_decoding_config(
         llm_args.guided_decoding_backend, tokenizer)
 
-    mm_encoder_only = llm_args.mm_encoder_only
     enable_chunked_context = llm_args.enable_chunked_prefill
 
     (
@@ -799,18 +1053,6 @@ def _create_py_executor(
     ) = llm_args.get_runtime_sizes()
 
     tokens_per_block = kv_cache_config.tokens_per_block
-
-    # RocketKV's Vanilla path keeps its landmark (KT) cache in a single block per
-    # sequence: RocketVanillaAttention writes the whole sequence into
-    # kt_cache_block_offsets[0], and kt_tokens_per_block is derived from
-    # tokens_per_block. It does not support a paged KT cache, so force one block
-    # per sequence for it. Plain Vanilla attention supports paged KV cache and is
-    # left untouched.
-    sparse_config = llm_args.sparse_attention_config
-    if (llm_args.attn_backend == "VANILLA" and sparse_config is not None
-            and getattr(sparse_config, "algorithm", None) == "rocket"):
-        tokens_per_block = max_num_tokens
-        kv_cache_config.tokens_per_block = tokens_per_block
 
     # The MSA kernels require a page size of 128; the Triton reference uses TRT-LLM's default
     # of 32.
@@ -849,16 +1091,6 @@ def _create_py_executor(
         spec_config,
         llm_args.disable_overlap_scheduler,
         sparse_attention_config=llm_args.sparse_attention_config)
-
-    if mm_encoder_only:
-        llm_args.mm_encoder_only = True
-        llm_args.disable_overlap_scheduler = True
-
-        # Disable overlap scheduler for multimodal encoder-only mode
-        logger.warning(
-            "Disabling overlap scheduler for multimodal encoder-only mode. "
-            "The overlap scheduler is designed for generation models and is not needed "
-            "when only processing vision encoder inputs.")
 
     _rank_dspark_on_host_without_overlap(spec_config,
                                          llm_args.disable_overlap_scheduler)
@@ -1033,7 +1265,9 @@ def _create_py_executor(
             else:
                 restore_mode = sleep_config.restore_modes[current_stage]
                 with virtual_memory_scope(stage, restore_mode) as memory_pool:
-                    vm_pools[stage] = memory_pool
+                    # Repeated stages can retain startup tensors from distinct
+                    # pools; transfer every pool owner to executor teardown.
+                    vm_pools.setdefault(stage, []).append(memory_pool)
                     yield
 
     with allocation_scope(ExecutorMemoryType.MODEL_ENGINE_MAIN):
@@ -1055,12 +1289,7 @@ def _create_py_executor(
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
         )
-
-    is_generation = model_engine.model.model_config.is_generation
-    _check_no_kv_execution(llm_args, mapping, is_generation)
-    if not is_generation:
-        enable_chunked_context = False
-        model_engine.attn_runtime_features.chunked_prefill = False
+        model_engine_slot[0] = model_engine
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (
@@ -1226,7 +1455,7 @@ def _create_py_executor(
     else:
         ctx_chunk_config = None
 
-    if kv_cache_config.enable_block_reuse and is_hybrid_linear(config):
+    if kv_cache_config.enable_block_reuse and declares_recurrent_state(config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
         ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
@@ -1245,6 +1474,9 @@ def _create_py_executor(
                     "vocab_size_padded": model_engine.model.vocab_size_padded,
                     "rank": mapping.rank,
                 }
+                kwargs["llguidance_tokenizer"] = _llguidance_tokenizer(
+                    guided_decoding_config, tokenizer,
+                    model_engine.model.vocab_size_padded)
                 if spec_config is not None:
                     kwargs[
                         "max_num_draft_tokens"] = spec_config.tokens_per_gen_step - 1
@@ -1277,7 +1509,6 @@ def _create_py_executor(
             mapping,
             max_batch_size=max_batch_size,
             max_beam_width=max_beam_width,
-            mm_encoder_only=mm_encoder_only,
             speculative_config=spec_config,
             max_num_sequences=max_num_seq_slots,
         )
@@ -1287,23 +1518,9 @@ def _create_py_executor(
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
 
-        # `use_kv_cache_manager_v2` is tri-state and under "auto" the manager is
-        # not chosen until model loading, so the manager-dependent
-        # rejections below fire here when the config selects a boolean value,
-        # including the default True, sparing it a model load it cannot use.
-        # `_maybe_init_kv_connector_manager` repeats them against the
-        # manager that was actually built.
+        # Model loading has resolved "auto". Executor initialization checks
+        # the actual manager too, since incompatible features can select V1.
         v2_selection = kv_cache_config.use_kv_cache_manager_v2
-
-        # Rejected draft tokens shrink a request's page list, and the freed slot
-        # goes to whichever request allocates next. The connector is only told
-        # about pages appended since the last report, so it would keep
-        # addressing a slot another request now owns.
-        if (spec_config is not None and spec_config.max_draft_len > 0
-                and v2_selection is True):
-            raise NotImplementedError(
-                "KV connector is not supported with speculative decoding. "
-                "Disable speculative decoding to run a connector.")
 
         # V1 registers a single pool. V2 checks its resolved layer groups
         # during executor initialization.
@@ -1321,21 +1538,25 @@ def _create_py_executor(
                 "KV connector attention data parallelism requires KVCacheManagerV2. "
                 "Set kv_cache_config.use_kv_cache_manager_v2=True.")
 
+        module = importlib.import_module(kv_connector_config.connector_module)
+        worker_cls = getattr(module, kv_connector_config.connector_worker_class)
+        scheduler_cls = getattr(module,
+                                kv_connector_config.connector_scheduler_class)
+
+        if mapping.enable_attention_dp:
+            KvCacheConnectorManager.validate_attention_dp(
+                worker_cls,
+                scheduler_cls,
+                pp_size=mapping.pp_size,
+                cp_size=mapping.cp_size)
+
+        # The speculation refusal runs after construction, because
+        # `capacity_only` is a worker property.
+        speculative_prefill_only = _connector_runs_speculative_prefill_only(
+            spec_config, worker_cls, scheduler_cls, cache_transceiver_config,
+            v2_selection)
+
         try:
-            module = importlib.import_module(
-                kv_connector_config.connector_module)
-            worker_cls = getattr(module,
-                                 kv_connector_config.connector_worker_class)
-            scheduler_cls = getattr(
-                module, kv_connector_config.connector_scheduler_class)
-
-            if mapping.enable_attention_dp:
-                KvCacheConnectorManager.validate_attention_dp(
-                    worker_cls,
-                    scheduler_cls,
-                    pp_size=mapping.pp_size,
-                    cp_size=mapping.cp_size)
-
             rank = tensorrt_llm.mpi_rank()
             # Some connector API implementations may need to establish out-of-band communication between the scheduler and workers.
             # In this case, the worker may be dependent on the scheduler, or vice-versa.
@@ -1362,21 +1583,24 @@ def _create_py_executor(
             kv_connector_manager = KvCacheConnectorManager(
                 connector_worker,
                 connector_scheduler,
-                enable_attention_dp=mapping.enable_attention_dp)
-
+                enable_attention_dp=mapping.enable_attention_dp,
+                speculative_prefill_only=speculative_prefill_only)
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
-            raise e
+            raise
 
-        if not kv_connector_manager.capacity_only:
-            if (scheduler_config.capacity_scheduler_policy
-                    != CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
-                    and v2_selection is False):
-                raise NotImplementedError(
-                    "KV connector in this configuration is only supported with the "
-                    "GUARANTEED_NO_EVICT capacity scheduler policy. Set "
-                    "kv_cache_config.use_kv_cache_manager_v2=True to use another policy."
-                )
+        _validate_speculative_connector(spec_config, v2_selection,
+                                        speculative_prefill_only,
+                                        kv_connector_manager)
+
+        _validate_connector_kv_cache_manager(
+            kv_connector_manager,
+            enable_attention_dp=mapping.enable_attention_dp,
+            speculative_prefill_only=speculative_prefill_only,
+            max_beam_width=llm_args.max_beam_width,
+            capacity_scheduler_policy=scheduler_config.
+            capacity_scheduler_policy,
+            use_kv_cache_manager_v2=v2_selection)
 
         if uses_connector(kv_connector_config, "mooncake-store"):
             # Imported here because `registry.py` leaves a connector package to
@@ -1405,82 +1629,84 @@ def _create_py_executor(
     logger.info(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
-    if model_engine.model.model_config.is_generation:
-        #NOTE: non-generation models do not have kv cache
+    is_disagg = is_disagg_enabled(cache_transceiver_config)
+    is_hybrid = declares_recurrent_state(
+        model_engine.model.model_config.pretrained_config)
 
-        is_disagg = is_disagg_enabled(cache_transceiver_config)
-        is_hybrid = is_hybrid_linear(
-            model_engine.model.model_config.pretrained_config)
+    if is_disagg and is_hybrid:
+        # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has
+        # no effect in disagg. The disagg manager choice is driven by
+        # get_kv_cache_manager_cls and cache_transceiver_config.
+        if os.environ.get("TRTLLM_USE_PY_MAMBA", "0") == "1":
+            logger.warning(
+                "TRTLLM_USE_PY_MAMBA is ignored in disaggregated serving; "
+                "configure transceiver_runtime='PYTHON' with backend='NIXL' "
+                "to select MixedMambaHybridCacheManager.")
+        else:
+            logger.info("Disaggregated serving with hybrid model detected. "
+                        "Using the configured Mamba cache manager.")
 
-        if is_disagg and is_hybrid:
-            # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has
-            # no effect in disagg. The disagg manager choice is driven by
-            # get_kv_cache_manager_cls and cache_transceiver_config.
-            if os.environ.get("TRTLLM_USE_PY_MAMBA", "0") == "1":
-                logger.warning(
-                    "TRTLLM_USE_PY_MAMBA is ignored in disaggregated serving; "
-                    "configure transceiver_runtime='PYTHON' with backend='NIXL' "
-                    "to select MixedMambaHybridCacheManager.")
-            else:
-                logger.info("Disaggregated serving with hybrid model detected. "
-                            "Using the configured Mamba cache manager.")
+    # Get draft config for one-engine speculative decoding if available
+    draft_config = getattr(model_engine.model, 'draft_config', None)
 
-        # Get draft config for one-engine speculative decoding if available
-        draft_config = getattr(model_engine.model, 'draft_config', None)
+    if not skip_est and is_decode_only(sparse_attention_config):
+        # The estimation dry run prefills dummy prompts, which a
+        # decode-only worker cannot execute. Size the KV cache from free
+        # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.
+        logger.info("KV cache size estimation is not supported for a "
+                    "decode-only worker, disable it.")
+        skip_est = True
 
-        if not skip_est and is_decode_only(sparse_attention_config):
-            # The estimation dry run prefills dummy prompts, which a
-            # decode-only worker cannot execute. Size the KV cache from free
-            # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.
-            logger.info("KV cache size estimation is not supported for a "
-                        "decode-only worker, disable it.")
-            skip_est = True
+    kv_cache_creator = KvCacheCreator(
+        model_engine=model_engine,
+        mapping=mapping,
+        net_max_seq_len=net_max_seq_len,
+        kv_connector_manager=kv_connector_manager,
+        max_num_tokens=max_num_tokens,
+        max_beam_width=max_beam_width,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=max_seq_len,
+        max_batch_size=max_batch_size,
+        kv_cache_config=kv_cache_config,
+        llm_args=llm_args,
+        speculative_config=spec_config,
+        profiling_stage_data=profiling_stage_data,
+        sparse_attention_config=sparse_attention_config,
+        execution_stream=execution_stream,
+        draft_config=draft_config,
+        gen_preemption_headroom=getattr(model_engine, "gen_preemption_headroom",
+                                        0),
+        skip_est=skip_est,
+        is_disagg=is_disagg,
+    )
+    startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
-        kv_cache_creator = KvCacheCreator(
-            model_engine=model_engine,
-            mapping=mapping,
-            net_max_seq_len=net_max_seq_len,
-            kv_connector_manager=kv_connector_manager,
-            max_num_tokens=max_num_tokens,
-            max_beam_width=max_beam_width,
-            tokens_per_block=tokens_per_block,
-            max_seq_len=max_seq_len,
-            max_batch_size=max_batch_size,
-            kv_cache_config=kv_cache_config,
-            llm_args=llm_args,
-            speculative_config=spec_config,
-            profiling_stage_data=profiling_stage_data,
-            sparse_attention_config=sparse_attention_config,
-            execution_stream=execution_stream,
-            draft_config=draft_config,
-            gen_preemption_headroom=getattr(model_engine,
-                                            "gen_preemption_headroom", 0),
-            skip_est=skip_est,
-            is_disagg=is_disagg,
-        )
+    if not skip_est:
+        log_memory_usage("after loading weights")
 
-        if not skip_est:
-            log_memory_usage("after loading weights")
+    estimating_kv_cache = kv_cache_creator.try_prepare_estimation(
+        encoder_profile_scope=functools.partial(allocation_scope,
+                                                ExecutorMemoryType.MODEL_EXTRA))
 
-        estimating_kv_cache = kv_cache_creator.try_prepare_estimation()
+    # Resources each executor owns are named for the final executor only.
+    monitor_startup.set_sizing_pass(estimating_kv_cache)
 
-        # Without the estimation, build_managers sizes the final KV cache from
-        # the device memory free now, so DWDP is set up first: the KV cache
-        # then gets the replicated dense weights dense DWDP frees, and the
-        # expert prefetch ring holds its memory before the KV cache takes its
-        # share of the rest. With the estimation, it is set up below, before
-        # the estimation run measures the memory.
-        if not estimating_kv_cache and (dwdp_manager is not None
-                                        or dense_dwdp_manager is not None):
-            manager = (dwdp_manager
-                       if dwdp_manager is not None else dense_dwdp_manager)
-            manager.setup(model_engine.model)
-            dwdp_set_up = True
+    # Without the estimation, build_managers sizes the final KV cache from
+    # the device memory free now, so DWDP is set up first: the KV cache
+    # then gets the replicated dense weights dense DWDP frees, and the
+    # expert prefetch ring holds its memory before the KV cache takes its
+    # share of the rest. With the estimation, it is set up below, before
+    # the estimation run measures the memory.
+    if not estimating_kv_cache and (dwdp_manager is not None
+                                    or dense_dwdp_manager is not None):
+        manager = (dwdp_manager
+                   if dwdp_manager is not None else dense_dwdp_manager)
+        manager.setup(model_engine.model)
+        dwdp_set_up = True
 
-        with allocation_scope(
-                ExecutorMemoryType.INIT_KV_CACHE
-                if estimating_kv_cache else ExecutorMemoryType.KV_CACHE):
-            kv_cache_creator.build_managers(resources, estimating_kv_cache)
+    with allocation_scope(ExecutorMemoryType.INIT_KV_CACHE if
+                          estimating_kv_cache else ExecutorMemoryType.KV_CACHE):
+        kv_cache_creator.build_managers(resources, estimating_kv_cache)
 
     # DWDP setup: MNNVL handle exchange + composite VA weight buffer +
     # weight manager + MoE backend fixup (single entry point). Dense DWDP is set
@@ -1584,6 +1810,7 @@ def _create_py_executor(
                 kv_cache_creator.teardown_managers(resources)
                 gc.collect()
                 torch.cuda.empty_cache()
+            monitor_startup.set_sizing_pass(False)
 
             with allocation_scope(ExecutorMemoryType.KV_CACHE):
                 # Before estimating KV cache size, a minimal KV cache has been allocated using
@@ -1677,11 +1904,17 @@ def create_py_executor(
     """
     previous_dwdp_manager = get_global_dwdp_manager()
     previous_dense_manager = get_global_dense_dwdp_manager()
+    # The memory monitor follows one executor per process, the first one
+    # alive; the others are built and served without it.
+    monitor_token = _begin_monitor(llm_args)
+    model_engine_slot: list[Optional[ModelEngine]] = [None]
     try:
-        with monitor_executor_initialization(), _StartupTimer(
-                "executor_creation") as startup_timer:
-            return _create_py_executor_impl(
+        with _monitor_startup_scope(
+                monitor_token.monitored), monitor_executor_initialization(
+                ), _StartupTimer("executor_creation") as startup_timer:
+            py_executor = _create_py_executor_impl(
                 _startup_timer=startup_timer,
+                _model_engine_slot=model_engine_slot,
                 llm_args=llm_args,
                 checkpoint_dir=checkpoint_dir,
                 tokenizer=tokenizer,
@@ -1689,6 +1922,8 @@ def create_py_executor(
                 resource_governor_queue=resource_governor_queue,
             )
     except BaseException:
+        monitor_providers.end_executor(monitor_token)
+        monitor_startup.set_sizing_pass(False)
         current_dwdp_manager = get_global_dwdp_manager()
         if (current_dwdp_manager is not None
                 and current_dwdp_manager is not previous_dwdp_manager):
@@ -1707,4 +1942,77 @@ def create_py_executor(
                 logger.error(
                     "Failed to roll back dense DWDP after PyExecutor construction "
                     f"error\n{traceback.format_exc()}")
+        try:
+            _release_host_resident_weights(model_engine_slot[0])
+        except BaseException:
+            logger.error(
+                "Failed to release host-resident weights after PyExecutor "
+                f"construction error\n{traceback.format_exc()}")
         raise
+    py_executor._memory_monitor_token = monitor_token
+    if monitor_token.monitored:
+        # Armed only once startup is over: KV sizing, warmup and graph
+        # capture run allocations into the wall on purpose and catch the
+        # error. The executor releases it at shutdown, through
+        # end_executor; reports describe its device, the current one, which
+        # every executor type takes as its own when it is built.
+        monitor_triggers.install_oom_reporter(
+            device=torch.cuda.current_device(),
+            owner=monitor_token,
+            world_size=llm_args.parallel_config.world_size)
+    # Classify the pools startup created now, in every mode, rather than
+    # inside the first report: that may be an OOM report on the executor
+    # thread, or a report request answered next to the serving loop.
+    monitor_pools.prime()
+    return py_executor
+
+
+def _release_host_resident_weights(model_engine: Optional[ModelEngine]) -> None:
+    """Release now what the built model keeps in host memory outside PyTorch's
+    allocator: the construction error's traceback keeps the model alive."""
+    if model_engine is None:
+        return
+    releases = [
+        module.release_host_resident_weights
+        for module in model_engine.model.modules()
+        if hasattr(module, "release_host_resident_weights")
+    ]
+    if releases and torch.cuda.is_available():
+        torch.cuda.synchronize()  # The failed step may have queued reads.
+    for release in releases:
+        release()
+
+
+def _begin_monitor(llm_args: TorchLlmArgs) -> "monitor_providers.ExecutorToken":
+    """Register the executor about to be built with the memory monitor.
+
+    The monitor follows the first executor alive in the process. For it,
+    ``memory_monitor_config`` is applied, with the environment's overrides
+    ``TorchLlmArgs`` folded in already, and a rank filter that selects none
+    of the job's ranks is ignored before startup is recorded, so it does not
+    turn the record off. Any other executor leaves the monitor's settings as
+    they are.
+    """
+    monitor_settings.configure(llm_args.memory_monitor_config,
+                               read_environment=False,
+                               world_size=llm_args.parallel_config.world_size)
+    return monitor_providers.begin_executor()
+
+
+@contextmanager
+def _monitor_startup_scope(monitored: bool):
+    """The memory monitor's view of an executor being built.
+
+    For the monitored executor: creation runs allocations out of memory on
+    purpose and catches the error, so no OOM is reported meanwhile, and its
+    startup is recorded. Any other executor leaves the monitor alone: it
+    records nothing (the monitor drops what it registers), and the
+    monitored executor's OOMs are still reported while it is built.
+    """
+    if monitored:
+        with monitor_triggers.suspend_reporting(
+        ), monitor_tagging.startup_window():
+            yield
+    else:
+        with monitor_startup.recording_paused():
+            yield

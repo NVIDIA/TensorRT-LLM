@@ -1,19 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 from _torch.pyexecutor.multimodal_utils import (
     bare_mm_item_scheduler,
     make_llm_request,
     make_mm_request,
     record_output,
 )
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    EncoderGroup,
     MultimodalEncoderContractError,
     MultimodalModelMixin,
 )
@@ -33,8 +40,6 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     is_multimodal_encoder_ready,
     release_consumed_mm_items,
 )
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
@@ -46,6 +51,8 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
+from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalEncoderProgress,
@@ -136,9 +143,9 @@ def test_cleanup_releases_duplicate_references_and_drops_state_and_event():
     request.py_mm_encoder_event = object()
     request.py_multimodal_params.multimodal_input = object()
     cache = Mock()
-    executor = SimpleNamespace(model_engine=SimpleNamespace(mm_encoder_cache=cache))
-    PyExecutor._release_multimodal_resources(executor, request)
-    PyExecutor._release_multimodal_resources(executor, request)
+    executor = make_partial_executor(model_engine=SimpleNamespace(mm_encoder_cache=cache))
+    executor._release_multimodal_resources(request)
+    executor._release_multimodal_resources(request)
     assert cache.release.call_args_list == [((cache_key,),), ((cache_key,),)]
     assert state.item_cache_keys == [None, None]
     assert request.py_multimodal_params.encoder_state is None
@@ -233,14 +240,16 @@ def test_executor_factory_enables_chunk_item_scheduling_only_for_v2(
         mapping=mapping,
         mm_encoder_item_scheduling_enabled=True,
         mm_encoder_cache=TensorLRUCache(8),
-        encoder_batch_size=1,
+        encoder_batch_size=2,
         encoder_max_num_tokens=8,
         bytes_per_mm_encoder_embedding=4,
         get_mm_encoder_item_cache_keys=_item_cache_keys,
         model=SimpleNamespace(
             encoder_cache_active=False,
             model_config=SimpleNamespace(
-                pretrained_config=SimpleNamespace(), is_encoder_decoder=False
+                pretrained_config=SimpleNamespace(),
+                is_encoder_decoder=False,
+                extra_attrs={"encoder_batch_size": 2, "encoder_max_num_tokens": 4},
             ),
         ),
     )
@@ -297,13 +306,12 @@ def test_executor_releases_consumed_encoder_outputs_per_chunk_only_for_v2(use_v2
         cache.commit(cache_key, torch.ones(1))
         state.set_item_cache_key(item_idx, cache_key, ready=True)
     request.context_chunk_size = 2
-    executor = SimpleNamespace(
+    executor = make_partial_executor(
         _is_kv_manager_v2=use_v2,
-        _terminate_attention_dp_dummy_requests=lambda: None,
         model_engine=SimpleNamespace(mm_encoder_cache=cache),
     )
 
-    PyExecutor._update_request_states_tp(executor, SimpleNamespace(context_requests=[request]))
+    executor._update_request_states_tp(SimpleNamespace(context_requests=[request]))
 
     assert request.context_current_position == 2
     assert state.item_cache_keys == ([None, cache_keys[1]] if use_v2 else cache_keys)
@@ -488,13 +496,14 @@ def test_multimodal_scheduler_respects_encoder_batch_size():
     assert output.context_requests == []
 
 
-def test_multimodal_scheduler_withholds_request_on_budget_overflow():
+@pytest.mark.parametrize(("costs", "selected"), [([6, 4, 1], [0, 1]), ([12, 1], [0])])
+def test_multimodal_scheduler_withholds_request_on_budget_overflow(costs, selected):
     scheduler = _scheduler(max_batch_size=3, max_num_tokens=10)
-    request = make_mm_request(1, [6, 4, 1])
+    request = make_mm_request(1, costs)
 
     output = scheduler.schedule_request([request], set())
 
-    assert output.scheduled_mm_encoder_items == {1: [0, 1]}
+    assert output.scheduled_mm_encoder_items == {1: selected}
     assert output.context_requests == []
 
 
@@ -771,18 +780,11 @@ def test_forward_multimodal_encoder_step_scopes_failure_to_item_owners():
     def fail_encoder(*_):
         raise MultimodalEncoderRequestError("bad MM output", request_ids={failed.request_id})
 
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = [
-        failed,
-        unrelated_context,
-        unrelated_generation,
-        deferred,
-        ready_context,
-    ]
-    executor.enable_attention_dp = False
-    executor.dist = SimpleNamespace(world_size=1)
-    executor.model_engine = SimpleNamespace(forward_multimodal_encoder_items=fail_encoder)
-    executor._handle_errors = lambda error_msg, **kwargs: handled.append((error_msg, kwargs))
+    executor = make_partial_executor(
+        active_requests=[failed, unrelated_context, unrelated_generation, deferred, ready_context],
+        model_engine=SimpleNamespace(forward_multimodal_encoder_items=fail_encoder),
+        _handle_errors=lambda error_msg, **kwargs: handled.append((error_msg, kwargs)),
+    )
 
     scheduled_requests = ScheduledRequests()
     scheduled_requests.reset_context_requests([failed, unrelated_context, deferred, ready_context])
@@ -816,12 +818,11 @@ def test_forward_multimodal_encoder_step_contains_model_contract_error():
 
     engine = SimpleNamespace(forward_multimodal_encoder_items=fail_encoder)
 
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = [failed, unrelated]
-    executor.enable_attention_dp = False
-    executor.dist = SimpleNamespace(world_size=1)
-    executor.model_engine = engine
-    executor._handle_errors = lambda error_msg, **kwargs: handled.append((error_msg, kwargs))
+    executor = make_partial_executor(
+        active_requests=[failed, unrelated],
+        model_engine=engine,
+        _handle_errors=lambda error_msg, **kwargs: handled.append((error_msg, kwargs)),
+    )
 
     scheduled_requests = ScheduledRequests()
     scheduled_requests.reset_context_requests([failed, unrelated])
@@ -836,6 +837,73 @@ def test_forward_multimodal_encoder_step_contains_model_contract_error():
     assert handled[0][1] == {"requests": [failed], "charge_budget": False}
 
 
+@pytest.mark.parametrize(
+    "metadata_path,frame_counts", [("gemma", [33]), ("gemma", [16, 17]), ("shared", [33])]
+)
+def test_encoder_segment_overflow_only_fails_producers(metadata_path, frame_counts):
+    from tensorrt_llm._torch.models.modeling_gemma4_vision import Gemma4VisionModel
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm._torch.models.modeling_multimodal_encoder import prepare_encoder_attn_metadata
+
+    slots = SimpleNamespace(max_num_requests=32, prepare=Mock())
+    tower = SimpleNamespace(attn_metadata=slots)
+
+    def encode(pixel_values, image_seq_lens, **kwargs):
+        assert pixel_values.shape[:2] == (33, 9)
+        if metadata_path == "gemma":
+            return Gemma4VisionModel._prepare_attn_metadata(tower, torch.tensor(image_seq_lens))
+        return prepare_encoder_attn_metadata(image_seq_lens, slots, max_seq_len=9)
+
+    scheduler = _scheduler(max_batch_size=2, max_num_tokens=20_160)
+    model = MultimodalModelMixin()
+    model.mm_encoder_groups = [EncoderGroup(("video",), encode)]
+    model.multimodal_data_device_paths = []
+    model._multimodal_encoder_cache = scheduler.encoder_cache
+    vision = SimpleNamespace(patch_size=1, pooling_kernel_size=3, max_soft_tokens=1)
+    processor = object.__new__(Gemma4InputProcessor)
+    processor._config = SimpleNamespace(vision_config=vision)
+    producers = []
+    for request_id, count in enumerate(frame_counts, start=1):
+        video = processor._dummy_vision_data(vision, count, dtype=torch.float32)
+        video["num_frames"] = [count]
+        data = {"video": video}
+        metadata = processor.get_mm_item_metadata([], data)
+        assert metadata.encoder_token_lengths == (9 * count,)
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        request = make_llm_request(request_id, data, prompt_len=count)
+        initialize_multimodal_encoder_request(request, max_num_tokens=20_160)
+        producers.append(request)
+    text = make_llm_request(3)
+    requests = [*producers, text]
+    selection = scheduler.schedule_request(requests, set())
+    batch = ScheduledRequests()
+    batch.reset_context_requests(selection.context_requests)
+    batch.scheduled_mm_encoder_items = selection.scheduled_mm_encoder_items
+    executor = make_partial_executor(
+        active_requests=requests,
+        model_engine=SimpleNamespace(
+            forward_multimodal_encoder_items=bare_mm_item_scheduler(model).forward_items
+        ),
+        disable_overlap_scheduler=True,
+        _handle_errors=Mock(),
+    )
+
+    executor._forward_multimodal_encoder_step(batch)
+
+    executor._handle_errors.assert_called_once_with(
+        "Encoder attention requires 33 segments, but metadata has 32 slots",
+        requests=producers,
+        charge_budget=False,
+    )
+    slots.prepare.assert_not_called()
+    assert batch.context_requests == [text]
+    executor._update_request_states_tp(batch)
+    assert text.context_remaining_length == 0
+    text.add_new_token(7, 0)
+    text.finish_by(FinishReason.LENGTH, 0)
+    assert text.create_response().result.is_final
+
+
 def test_forward_multimodal_encoder_step_contains_stale_schedule():
     unrelated = make_llm_request(2)
     handled = []
@@ -846,12 +914,11 @@ def test_forward_multimodal_encoder_step_contains_stale_schedule():
         ).forward_items
     )
 
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = [unrelated]
-    executor.enable_attention_dp = False
-    executor.dist = SimpleNamespace(world_size=1)
-    executor.model_engine = engine
-    executor._handle_errors = lambda error_msg, **kwargs: handled.append((error_msg, kwargs))
+    executor = make_partial_executor(
+        active_requests=[unrelated],
+        model_engine=engine,
+        _handle_errors=lambda error_msg, **kwargs: handled.append((error_msg, kwargs)),
+    )
 
     scheduled_requests = ScheduledRequests()
     scheduled_requests.reset_context_requests([unrelated])
@@ -878,9 +945,10 @@ def test_forward_multimodal_encoder_step_propagates_system_errors():
     def fail_encoder(*_):
         raise torch.cuda.OutOfMemoryError("encoder OOM")
 
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = [failed]
-    executor.model_engine = SimpleNamespace(forward_multimodal_encoder_items=fail_encoder)
+    executor = make_partial_executor(
+        active_requests=[failed],
+        model_engine=SimpleNamespace(forward_multimodal_encoder_items=fail_encoder),
+    )
 
     scheduled_requests = ScheduledRequests()
     scheduled_requests.reset_context_requests([failed])
@@ -893,20 +961,201 @@ def test_forward_multimodal_encoder_step_propagates_system_errors():
     assert scheduled_requests.scheduled_mm_encoder_items == {failed.request_id: [0]}
 
 
-def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tokens=8):
-    executor = object.__new__(PyExecutor)
-    executor.enable_attention_dp = False
-    executor.dist = SimpleNamespace(tp_size=1)
-    executor.max_num_active_requests = 8
-    executor.is_benchmark_disagg = False
-    executor._mm_encoder_item_scheduling_enabled = True
-    executor.scheduler = SimpleNamespace(context_chunk_unit_size=None, prepares_future_items=False)
-    executor.model_engine = SimpleNamespace(
-        encoder_batch_size=max_batch_size,
-        encoder_max_num_tokens=max_num_tokens,
+@pytest.mark.parametrize("work_possible", [False, True])
+def test_shared_encoder_step_runs_only_while_a_rank_may_have_mm_work(work_possible):
+    engine = Mock(mm_encoder_collective_required=True)
+    executor = make_partial_executor(model_engine=engine, _mm_encoder_work_possible=work_possible)
+
+    executor._forward_multimodal_encoder_step(ScheduledRequests())
+
+    # Every rank has the same flag, so all ranks skip the step together.
+    assert engine.forward_multimodal_encoder_items.call_count == int(work_possible)
+
+
+def _executor_for_mm_vote(collective, has_mm_work, peer_has_mm_work, remote_tail=False):
+    request = make_mm_request(1, [8]) if has_mm_work else make_llm_request(1)
+    width = 1 + int(remote_tail) + int(collective)
+
+    def allgather(values):
+        # The peer rank has a batch, and MM work when asked.
+        assert len(values) == width
+        peer = [1] * width
+        if collective:
+            peer[-1] = int(peer_has_mm_work)
+        return np.array([values, peer])
+
+    return make_partial_executor(
+        enable_attention_dp=True,
+        _mm_encoder_collective=collective,
+        _mm_encoder_work_possible=not peer_has_mm_work,
+        _enable_remote_tail_adp=remote_tail,
+        model_engine=SimpleNamespace(
+            _dspark_confidence_enabled=False,
+            cuda_graph_runner=SimpleNamespace(padding_dummy_requests={0: None}),
+        ),
+        active_requests=[request],
+        dist=SimpleNamespace(
+            tp_size=2,
+            cp_size=1,
+            tp_rank=0,
+            tp_allgather_int64=Mock(side_effect=allgather),
+            tp_cp_allgather_int64=Mock(side_effect=allgather),
+        ),
     )
-    executor.active_requests = active_requests
-    return executor
+
+
+@pytest.mark.parametrize("remote_tail", [False, True], ids=["adp", "remote_tail_adp"])
+@pytest.mark.parametrize(
+    "has_mm_work,peer_has_mm_work", [(False, False), (True, False), (False, True)]
+)
+def test_can_queue_vote_carries_mm_work_for_shared_encoder_tp(
+    remote_tail, has_mm_work, peer_has_mm_work
+):
+    executor = _executor_for_mm_vote(True, has_mm_work, peer_has_mm_work, remote_tail)
+    batch = SimpleNamespace(batch_size=1, is_attention_dp_phase_idle=False)
+
+    can_queue, _ = executor._can_queue(batch)
+
+    gather = (
+        executor.dist.tp_allgather_int64 if remote_tail else executor.dist.tp_cp_allgather_int64
+    )
+    assert gather.call_args.args[0][-1] == int(has_mm_work)
+    assert executor._mm_encoder_work_possible == (has_mm_work or peer_has_mm_work)
+    assert can_queue
+
+
+@pytest.mark.parametrize("remote_tail", [False, True], ids=["adp", "remote_tail_adp"])
+def test_can_queue_vote_is_unchanged_without_shared_encoder_tp(remote_tail):
+    executor = _executor_for_mm_vote(False, True, True, remote_tail)
+    batch = SimpleNamespace(batch_size=1, is_attention_dp_phase_idle=False)
+
+    executor._can_queue(batch)
+
+    # The same vote as before: no MM column, and the step flag is not touched.
+    if remote_tail:
+        executor.dist.tp_allgather_int64.assert_called_once_with([1, 1])
+    else:
+        executor.dist.tp_cp_allgather_int64.assert_called_once_with([1])
+    assert executor._mm_encoder_work_possible is False
+
+
+def test_new_request_with_raw_mm_inputs_opens_the_shared_encoder_step():
+    executor = make_partial_executor(_mm_encoder_work_possible=False)
+    text = SimpleNamespace(request=SimpleNamespace(py_multimodal_data=None))
+    embedded = SimpleNamespace(
+        request=SimpleNamespace(
+            py_multimodal_data={"image": {}, "multimodal_embedding": torch.zeros(1)}
+        )
+    )
+    raw = SimpleNamespace(request=SimpleNamespace(py_multimodal_data={"image": {}}))
+
+    executor._open_mm_encoder_step_for([text, embedded])
+    assert executor._mm_encoder_work_possible is False
+    executor._open_mm_encoder_step_for([text, raw])
+    assert executor._mm_encoder_work_possible is True
+
+
+def test_shared_encoder_step_flag_keeps_the_ranks_together_over_iterations():
+    # Two attention-DP ranks run the executor's per-iteration steps in threads.
+    # A request with raw MM inputs arrives at iteration 1 and goes to rank 0,
+    # which encodes it at once; its prefill ends at iteration 2. A text-only
+    # request arrives at iteration 4. A rank that enters the shared encoder
+    # step alone breaks the barrier, as it would hang in a real run.
+    vote_barrier = threading.Barrier(2, timeout=10)
+    encoder_barrier = threading.Barrier(2, timeout=10)
+    slots = [None, None]
+    entered = [[], []]
+    raw = SimpleNamespace(request=SimpleNamespace(py_multimodal_data={"image": {}}))
+    text = SimpleNamespace(request=SimpleNamespace(py_multimodal_data=None))
+    new_requests = {1: [raw], 4: [text]}
+
+    def allgather(rank, values):
+        slots[rank] = list(values)
+        vote_barrier.wait()
+        rows = np.array(slots)
+        vote_barrier.wait()
+        return rows
+
+    def run_rank(rank):
+        iteration = [0]
+
+        def forward_items(requests, scheduled_items):
+            entered[rank].append(iteration[0])
+            encoder_barrier.wait()
+
+        executor = make_partial_executor(
+            enable_attention_dp=True,
+            _mm_encoder_collective=True,
+            _mm_encoder_work_possible=True,
+            model_engine=SimpleNamespace(
+                mm_encoder_collective_required=True,
+                forward_multimodal_encoder_items=forward_items,
+                _dspark_confidence_enabled=False,
+            ),
+            dist=SimpleNamespace(
+                tp_size=2,
+                cp_size=1,
+                tp_rank=rank,
+                tp_cp_allgather_int64=lambda values: allgather(rank, values),
+            ),
+        )
+        for iteration[0] in range(6):
+            arrivals = new_requests.get(iteration[0], [])
+            executor._open_mm_encoder_step_for(arrivals)
+            scheduled = ScheduledRequests()
+            if rank == 0 and arrivals and arrivals[0] is raw:
+                request = make_mm_request(1, [8])
+                executor.active_requests.append(request)
+                scheduled.scheduled_mm_encoder_items = {request.request_id: [0]}
+            executor._forward_multimodal_encoder_step(scheduled)
+            executor._can_queue(SimpleNamespace(batch_size=1))
+            if iteration[0] == 2:
+                # Prefill is done, so the request releases its MM state.
+                for request in executor.active_requests:
+                    request.py_mm_encoder_state = None
+
+    with ThreadPoolExecutor(2) as pool:
+        for result in [pool.submit(run_rank, rank) for rank in range(2)]:
+            result.result()
+
+    # Iteration 0 enters on the startup flag. Iteration 3 enters on the vote
+    # of iteration 2, before the release reached a vote.
+    assert entered[0] == entered[1] == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("collective", [False, True])
+def test_idle_rank_with_compiled_model_enters_shared_encoder_step(collective):
+    from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+
+    # Whole-model torch.compile hides MultimodalModelMixin behind a wrapper.
+    # The gate must not depend on the wrapped model, or an idle rank skips
+    # the shared encoder pass while its peers wait for it.
+    scheduler = Mock(collective=collective)
+    engine = object.__new__(ModelEngine)
+    engine.model = torch.compile(torch.nn.Linear(1, 1))
+    engine._mm_item_scheduler = scheduler
+    engine.mm_encoder_collective_required = scheduler.collective
+    executor = make_partial_executor(model_engine=engine)
+
+    executor._forward_multimodal_encoder_step(ScheduledRequests())
+
+    assert not isinstance(engine.model, MultimodalModelMixin)
+    assert scheduler.forward_items.call_count == int(collective)
+    if collective:
+        scheduler.forward_items.assert_called_once_with([], {})
+
+
+def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tokens=8):
+    return make_partial_executor(
+        _mm_encoder_item_scheduling_enabled=True,
+        max_num_active_requests=8,
+        scheduler=SimpleNamespace(context_chunk_unit_size=None, prepares_future_items=False),
+        model_engine=SimpleNamespace(
+            encoder_batch_size=max_batch_size,
+            encoder_max_num_tokens=max_num_tokens,
+        ),
+        active_requests=active_requests,
+    )
 
 
 def _waiting_item(request_id, costs=None):
@@ -1128,19 +1377,13 @@ def test_terminate_request_releases_multimodal_cache_references_idempotently() -
     state.set_item_cache_key(1, reserved_key, ready=False)
     freed = []
 
-    executor = object.__new__(PyExecutor)
-    executor._mm_encoder_item_scheduling_enabled = True
-    executor.enable_attention_dp = False
-    executor.global_rank = 0
-    executor.model_engine = SimpleNamespace(mm_encoder_cache=cache)
-    executor.draft_model_engine = None
-    executor.sampler = Mock()
-    executor.resource_manager = SimpleNamespace(free_resources=freed.append)
-    executor._prefetched_request_ids = {request.py_request_id}
-    executor._disagg_coordinator = Mock()
-    executor.gather_all_responses = False
-    executor.dist = SimpleNamespace(rank=0)
-    executor._response_channel = ResponseChannel()
+    executor = make_partial_executor(
+        _mm_encoder_item_scheduling_enabled=True,
+        model_engine=SimpleNamespace(mm_encoder_cache=cache),
+        resource_manager=SimpleNamespace(free_resources=freed.append),
+        _prefetched_request_ids={request.py_request_id},
+        _disagg_coordinator=Mock(),
+    )
 
     executor._do_terminate_request(request)
 
@@ -1148,13 +1391,54 @@ def test_terminate_request_releases_multimodal_cache_references_idempotently() -
     assert request.py_mm_encoder_state is None
     assert request.py_multimodal_data == {}
     assert executor._prefetched_request_ids == set()
-    executor._disagg_coordinator.forget_request.assert_called_once_with(request.py_request_id)
+    executor._disagg_coordinator.forget_request.assert_called_once_with(request)
     stats = cache.stats()
     assert (stats.item_count, stats.in_use_bytes, stats.reserved_bytes) == (0, 0, 0)
 
     # A repeated termination finds no references left to release.
     executor._do_terminate_request(request)
     assert cache.stats() == stats
+
+
+def test_mrope_storage_is_retained_for_generation_and_released_at_termination() -> None:
+    delta = torch.tensor([[7]], dtype=torch.int32)
+    tensor_ref = weakref.ref(delta)
+    storage_ref = StorageWeakRef(delta.untyped_storage())
+    request = make_llm_request(
+        1,
+        {"mrope_config": {"mrope_position_deltas": delta}, "image": {"pixels": torch.ones(1)}},
+    )
+    request.py_mrope_position_delta = delta
+    del delta
+
+    executor = make_partial_executor(
+        _free_request_resources=Mock(),
+        previous_batch=SimpleNamespace(requests=[request]),
+    )
+    executor._response_channel.register([request.py_request_id], Mock())
+
+    executor._release_multimodal_resources(request)
+    assert tensor_ref() is request.py_mrope_position_delta
+    assert not storage_ref.expired()
+    assert set(request.py_multimodal_data) == {"mrope_config"}
+
+    executor._do_terminate_request(request)
+    assert tensor_ref() is request.py_mrope_position_delta
+    assert not storage_ref.expired()
+    assert set(request.py_multimodal_data) == {"mrope_config"}
+
+    request.state = LlmRequestState.GENERATION_COMPLETE
+    executor._do_terminate_request(request)
+    assert request.py_mrope_position_delta is None
+    assert request.py_multimodal_data == {}
+    assert tensor_ref() is None
+    assert storage_ref.expired()
+    assert executor.previous_batch is not None
+    assert executor.previous_batch.requests == [request]
+    assert not executor._response_channel.result_wait_queues
+
+    executor._do_terminate_request(request)
+    assert storage_ref.expired()
 
 
 def test_termination_between_chunks_releases_each_remaining_reference_once() -> None:
@@ -1177,20 +1461,20 @@ def test_termination_between_chunks_releases_each_remaining_reference_once() -> 
     stats = cache.stats()
     assert (stats.item_count, stats.in_use_bytes, stats.reserved_bytes) == (2, 4, 4)
 
-    executor = SimpleNamespace(model_engine=SimpleNamespace(mm_encoder_cache=cache))
-    PyExecutor._release_multimodal_resources(executor, request)
+    executor = make_partial_executor(model_engine=SimpleNamespace(mm_encoder_cache=cache))
+    executor._release_multimodal_resources(request)
     stats = cache.stats()
     assert (stats.item_count, stats.in_use_bytes, stats.reserved_bytes) == (0, 0, 0)
-    PyExecutor._release_multimodal_resources(executor, request)
+    executor._release_multimodal_resources(request)
     assert cache.stats() == stats
 
 
 def test_weight_invalidation_rejects_live_references():
     invalidations = []
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = []
-    executor.model_engine = SimpleNamespace(
-        invalidate_multimodal_encoder_cache=lambda: invalidations.append(True)
+    executor = make_partial_executor(
+        model_engine=SimpleNamespace(
+            invalidate_multimodal_encoder_cache=lambda: invalidations.append(True)
+        )
     )
     executor.invalidate_multimodal_encoder_cache()
 
@@ -1269,16 +1553,17 @@ _BYTES_PER_ROW = 4
 
 def _make_v2_multimodal_scheduler(
     *,
-    kv_capacity,
-    max_num_tokens,
-    encoder_max_num_tokens,
-    encoder_batch_size,
-    stable_cache_keys=True,
-    context_chunk_unit_size=None,
-    scheduler_cls=MultimodalScheduler,
-):
+    kv_capacity: int,
+    max_num_tokens: int,
+    encoder_max_num_tokens: int,
+    encoder_batch_size: int,
+    stable_cache_keys: bool = True,
+    context_chunk_unit_size: int | None = None,
+    scheduler_cls: type[MultimodalScheduler] = MultimodalScheduler,
+) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.kv_connector_manager = None
     manager.context_replay_tokens.return_value = None
     manager.can_share_inflight_prefix = False
     manager.tokens_per_block = 10
@@ -1286,6 +1571,7 @@ def _make_v2_multimodal_scheduler(
     manager.enable_block_reuse = False
     manager.enable_joint_kv_cache_reuse = False
     manager._has_cp_helix = False
+    manager.max_beam_width = 1
     manager.kv_cache_map = {}
 
     def prepare_context(request):
@@ -1373,8 +1659,60 @@ def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
     probe.return_value = False
     inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
     assert inner._stalled_schedules == 1
-    with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
+    inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
+    assert inner._failed_requests == [request]
+
+
+def test_default_wrapper_accepts_async_transfer_manager_with_v1_scheduler() -> None:
+    scheduler = _scheduler(max_batch_size=1, max_num_tokens=10)
+    transfer_manager = Mock()
+    scheduler.set_async_transfer_manager(transfer_manager)
+    request = _make_v2_request(1, 10)
+
+    assert scheduler.schedule_request([request], set()).context_requests == [request]
+    transfer_manager.has_any_inflight_requests.assert_not_called()
+
+
+@pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])
+def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=0,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+        scheduler_cls=scheduler_cls,
+    )
+    inner = scheduler.scheduler
+    inner._DEADLOCK_STALL_ITERS = 2
+    inner.kv_cache_manager.kv_connector_manager = None
+    inner.kv_cache_manager.has_pending_preemption.return_value = False
+    transfer_manager = Mock()
+    transfer_manager.has_any_inflight_requests.return_value = True
+    scheduler.set_async_transfer_manager(transfer_manager)
+    request = _make_v2_request(1, 10)
+
+    # Finished sends still hold KV pages until they land, so this is not a stall.
+    for _ in range(inner._DEADLOCK_STALL_ITERS + 1):
         inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
+        assert inner._stalled_schedules == 0
+
+    transfer_manager.has_any_inflight_requests.return_value = False
+    inner._detect_deadlock([request], set(), [request], set(), made_progress=False)
+    assert inner._stalled_schedules == 1
+
+
+def test_wrapper_forwards_ctx_demote_threshold() -> None:
+    assert _scheduler(max_batch_size=1, max_num_tokens=10).ctx_demote_uncached_tokens == 0
+
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=0,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+    )
+    scheduler.scheduler._ctx_demote_uncached_tokens = 7
+    # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
+    assert scheduler.ctx_demote_uncached_tokens == 7
 
 
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])

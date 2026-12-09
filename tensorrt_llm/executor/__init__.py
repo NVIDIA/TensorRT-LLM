@@ -1,24 +1,135 @@
-from .executor import *
-from .postproc_worker import *
-from .proxy import *
-from .request import *
-from .result import *
-from .utils import EngineDeadError, RequestError
-from .worker import *
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+import importlib
+import types
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .executor import CppExecutorError  # noqa: F401
+    from .executor import GenerationExecutor  # noqa: F401
+    from .postproc_worker import PostprocWorker
+    from .request import DEFAULT_REQUEST_PRIORITY  # noqa: F401
+    from .request import CancellingRequest  # noqa: F401
+    from .request import PostprocArgs  # noqa: F401
+    from .request import PostprocParams  # noqa: F401
+    from .request import StartProfileRequest  # noqa: F401
+    from .request import StopProfileRequest  # noqa: F401
+    from .request import TruncateKVCacheRequest  # noqa: F401
+    from .request import GenerationRequest, LoRARequest, PromptAdapterRequest
+    from .result import (CompletionOutput, DetokenizedGenerationResultBase,
+                         GenerationResult, GenerationResultBase,
+                         IterationResult)
+    from .utils import EngineDeadError, PostprocWorkerConfig, RequestError
+    from .worker import GenerationExecutorWorker
+
+# Lazily exported package-level attributes so importing a lightweight submodule
+# such as ``tensorrt_llm.executor.logprobs`` does not eagerly import the whole
+# executor/llmapi/_torch stack or trigger circular imports when
+# ``TRT_LLM_NO_LIB_INIT=1`` is set.
+_LAZY_EXPORTS = {
+    "GenerationExecutor": ".executor",
+    "CppExecutorError": ".executor",
+    "PostprocWorker": ".postproc_worker",
+    "DEFAULT_REQUEST_PRIORITY": ".request",
+    "LoRARequest": ".request",
+    "PromptAdapterRequest": ".request",
+    "GenerationRequest": ".request",
+    "TruncateKVCacheRequest": ".request",
+    "CancellingRequest": ".request",
+    "StartProfileRequest": ".request",
+    "StopProfileRequest": ".request",
+    "PostprocArgs": ".request",
+    "PostprocParams": ".request",
+    "CompletionOutput": ".result",
+    "GenerationResultBase": ".result",
+    "DetokenizedGenerationResultBase": ".result",
+    "GenerationResult": ".result",
+    "IterationResult": ".result",
+    "EngineDeadError": ".utils",
+    "PostprocWorkerConfig": ".utils",
+    "RequestError": ".utils",
+    "GenerationExecutorWorker": ".worker",
+}
+
+# Submodules that used to be eagerly imported into this package namespace;
+# keep them reachable as package attributes (e.g. ``tensorrt_llm.executor.request``)
+# without eagerly importing them at package load time.
+_LAZY_SUBMODULES = frozenset(
+    {"executor", "postproc_worker", "request", "result", "utils", "worker"})
+
+
+def _import_lazy_module(module_name: str,
+                        attr_name: str,
+                        package: str | None = None) -> types.ModuleType:
+    try:
+        return importlib.import_module(module_name, package)
+    except AttributeError as e:
+        target = f"{package}{module_name}" if package else module_name
+        raise ImportError(
+            f"cannot import {attr_name!r} from {__name__!r}: importing "
+            f"{target} raised {e!r}",
+            name=__name__,
+        ) from e
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is not None:
+        module = _import_lazy_module(module_name, name, __name__)
+        try:
+            value = getattr(module, name)
+        except AttributeError as e:
+            raise ImportError(
+                f"cannot import {name!r} from {__name__!r}: "
+                f"{module.__name__!r} has no attribute {name!r}",
+                name=__name__,
+            ) from e
+        globals()[name] = value
+        return value
+    if name in _LAZY_SUBMODULES:
+        return _import_lazy_module(f".{name}", name, __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(
+        set(__all__) | set(globals()) | set(_LAZY_EXPORTS)
+        | set(_LAZY_SUBMODULES))
+
 
 __all__ = [
+    "GenerationExecutor",
+    "CppExecutorError",
     "PostprocWorker",
-    "PostprocWorkerConfig",
-    "GenerationRequest",
+    "DEFAULT_REQUEST_PRIORITY",
     "LoRARequest",
     "PromptAdapterRequest",
-    "GenerationExecutorWorker",
-    "GenerationExecutorProxy",
-    "RequestError",
-    "EngineDeadError",
+    "GenerationRequest",
+    "TruncateKVCacheRequest",
+    "CancellingRequest",
+    "StartProfileRequest",
+    "StopProfileRequest",
+    "PostprocArgs",
+    "PostprocParams",
     "CompletionOutput",
     "GenerationResultBase",
     "DetokenizedGenerationResultBase",
     "GenerationResult",
     "IterationResult",
+    "EngineDeadError",
+    "PostprocWorkerConfig",
+    "RequestError",
+    "GenerationExecutorWorker",
 ]
