@@ -52,6 +52,10 @@ To opt out and always use Modeling V1, set `modeling_v2="off"` in the Python
 API or `modeling_v2: "off"` in the configuration file. Quote it there: YAML
 reads a bare `off` as `false`, which the configuration rejects.
 
+For concise implementation guides and code patterns (aux CUDA streams, PDL,
+`CopyPlan`, and fused speculative decoding), see the
+[Modeling V2 implementation guides](../../../docs/source/developer-guide/modeling-v2/README.md).
+
 Use `require` when you validate or benchmark a ModelCore, so the run cannot fall
 back to Modeling V1 without you noticing. A ModelCore can also read the mode with
 `resolved_mode()` when it is constructed. Under `auto`, its constructor can
