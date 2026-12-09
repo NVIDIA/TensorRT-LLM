@@ -680,20 +680,24 @@ class ExecutorRequestQueue:
         except queue.Empty:
             pass
 
-        if wait_for_batch and self.batch_wait_timeout_ms and len(
-                items) < self.max_batch_size:
-            deadline = time.monotonic() + self.batch_wait_timeout_ms / 1000.0
-            while len(items) < self.max_batch_size:
-                remaining_timeout = deadline - time.monotonic()
+        if not wait_for_batch or self.batch_wait_timeout_ms == 0:
+            return items
 
-                if remaining_timeout <= 0:
-                    break
+        if len(items) >= self.max_batch_size:
+            return items
 
-                try:
-                    item = self.request_queue.get(timeout=remaining_timeout)
-                    items.append(item)
-                except queue.Empty:
-                    break
+        deadline = time.monotonic() + self.batch_wait_timeout_ms / 1000.0
+        while len(items) < self.max_batch_size:
+            remaining_timeout = deadline - time.monotonic()
+
+            if remaining_timeout <= 0:
+                break
+
+            try:
+                item = self.request_queue.get(timeout=remaining_timeout)
+                items.append(item)
+            except queue.Empty:
+                break
 
         return items
 

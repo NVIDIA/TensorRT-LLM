@@ -7940,8 +7940,6 @@ class PyExecutor:
                 self._pending_request_id_releases) +
             len(self._cp_ready_request_id_releases) +
             len(getattr(self, "_overlap_deferred_request_id_releases", {})),
-            local_request_id_releases=(tuple(self._pending_request_id_releases)
-                                       if self.dist.cp_size > 1 else ()),
             num_retiring_request_id_holds=int(
                 not self.active_requests
                 and bool(getattr(self, "_overlap_request_id_holds", {}))))
@@ -11287,22 +11285,13 @@ class PyExecutor:
                 self._publish_rank_observations(all_rank_states)
                 return
 
-    def _exchange_pp_request_id_releases(self) -> bool:
+    def _exchange_pp_request_id_releases(self) -> None:
         """Forward retirements only after every stage of this DP lane finishes."""
         local_releases = list(self._pending_pp_request_id_releases)
-        if (getattr(self, "_overlap_deferred_request_id_releases", {}) or
-            (self.dist.mapping.pp_rank == 0 and
-             (self._pending_request_id_releases or self._cp_retired_request_ids
-              or self._cp_ready_request_id_releases))):
-            local_releases.append(None)
         releases_by_pp = self.dist.pp_allgather(local_releases)
         self._pending_pp_request_id_releases.clear()
-        parked = any(None in releases for releases in releases_by_pp)
-        ready = False
         for pp_rank, releases in enumerate(releases_by_pp):
             for release in releases:
-                if release is None:
-                    continue
                 retired = self._pp_retired_request_ids.setdefault(
                     release, set())
                 retired.add(pp_rank)
@@ -11310,43 +11299,34 @@ class PyExecutor:
                     if self.dist.mapping.pp_rank == 0:
                         self._pending_request_id_releases.append(release)
                     del self._pp_retired_request_ids[release]
-                    ready = True
-        return parked or ready or bool(self._pp_retired_request_ids)
 
-    def _exchange_cp_request_id_releases(self) -> bool:
+    def _exchange_cp_request_id_releases(self) -> None:
         """Forward a retirement only after every owning replica has freed it."""
         if self.enable_attention_dp:
             if self.dist.cp_size == 1:
-                return False
+                return
             releases_by_cp = self.adp_router.take_cp_request_id_releases(
                 tuple(self._pending_request_id_releases))
             num_owners = self.dist.cp_size
-            parked = False
         else:
             if self.dist.world_size == 1:
-                return False
-            local_releases = list(self._pending_request_id_releases)
-            if getattr(self, "_overlap_deferred_request_id_releases", {}):
-                local_releases.append(None)
-            releases_by_cp = self.dist.allgather(local_releases)
+                return
+            releases_by_cp = self.dist.allgather(
+                list(self._pending_request_id_releases))
             num_owners = self.dist.world_size
-            parked = any(None in releases for releases in releases_by_cp)
         if not any(releases_by_cp):
-            return bool(self._cp_retired_request_ids)
+            return
         self._pending_request_id_releases.clear()
         if self.enable_attention_dp and self.dist.mapping.cp_rank != 0:
-            return False
+            return
         for owner_rank, releases in enumerate(releases_by_cp):
             for release in releases:
-                if release is None:
-                    continue
                 retired = self._cp_retired_request_ids.setdefault(
                     release, set())
                 retired.add(owner_rank)
                 if len(retired) == num_owners:
                     self._cp_ready_request_id_releases.append(release)
                     del self._cp_retired_request_ids[release]
-        return parked or bool(self._cp_retired_request_ids)
 
     @nvtx_range("_fetch_new_requests")
     def _fetch_new_requests(
@@ -14627,17 +14607,10 @@ class PyExecutor:
         if (self.gather_all_responses
                 or self.dist.rank == 0) and not cp_replicated:
             self._response_channel.release(request.py_request_id)
-        if cp_replicated:
-            if not self.enable_attention_dp or self.dist.mapping.pp_rank == 0:
-                self._pending_request_id_releases.append(
-                    (request.py_request_id, parent_id))
-        elif self.dist.rank == 0:
+        if not cp_replicated and self.dist.rank == 0:
             self.executor_request_queue.release_request_id(
                 request.py_request_id, parent_id)
-        elif (self.enable_attention_dp
-              and (self.gather_all_responses or
-                   (self.dist.mapping.pp_rank == 0
-                    and self.dist.mapping.cp_rank == 0))):
+        else:
             self._pending_request_id_releases.append(
                 (request.py_request_id, parent_id))
 

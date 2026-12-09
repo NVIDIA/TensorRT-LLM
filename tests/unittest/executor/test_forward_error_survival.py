@@ -22,6 +22,7 @@ real code.
 
 import queue
 import threading
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -75,6 +76,15 @@ def _request(mm_data=None):
         sampling_config=None,
         py_multimodal_data=mm_data,
         raise_if_validation_failed=Mock(),
+    )
+
+
+def _request_with_id(request_id: int, input_len: int = 3) -> Request:
+    return Request(
+        input_token_ids=list(range(1, input_len + 1)),
+        max_tokens=4,
+        sampling_config=SamplingConfig(),
+        disagg_request_id=request_id,
     )
 
 
@@ -144,6 +154,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor.enable_kv_cache_events = False
     executor.active_requests = []
     executor.waiting_queue = []
+    executor.control_requests = []
     executor.inflight_req_ids = set()
     executor._transfer_held_failures = {}
     executor.is_shutdown = False
@@ -343,13 +354,7 @@ def test_overlap_retains_request_id_until_last_batch_is_processed(
     )
     request_id = 1 << 40
 
-    def new_request() -> Request:
-        return Request(
-            input_token_ids=[1, 2, 3],
-            max_tokens=4,
-            sampling_config=SamplingConfig(),
-            disagg_request_id=request_id,
-        )
+    new_request = partial(_request_with_id, request_id)
 
     executor.executor_request_queue.enqueue_request(new_request())
     item = executor.executor_request_queue.request_queue.get_nowait()
@@ -436,13 +441,7 @@ def test_v1_pause_keeps_id_until_final_cleanup(
     )
     request_id = 1 << 40
 
-    def new_request() -> Request:
-        return Request(
-            input_token_ids=[1, 2, 3],
-            max_tokens=4,
-            sampling_config=SamplingConfig(),
-            disagg_request_id=request_id,
-        )
+    new_request = partial(_request_with_id, request_id)
 
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
     item = executor.executor_request_queue.request_queue.get_nowait()
@@ -588,13 +587,7 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
     executor._cp_retired_request_ids = {}
     request_id = 1 << 40
 
-    def new_request() -> Request:
-        return Request(
-            input_token_ids=[1, 2, 3, 4],
-            max_tokens=4,
-            sampling_config=SamplingConfig(),
-            disagg_request_id=request_id,
-        )
+    new_request = partial(_request_with_id, request_id, 4)
 
     executor.executor_request_queue.enqueue_request(new_request())
     item = executor.executor_request_queue.request_queue.get_nowait()
@@ -714,13 +707,7 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
     executor._response_channel = ResponseChannel() if peer_owned else response_channel
     request_id = 1 << 40
 
-    def new_request() -> Request:
-        return Request(
-            input_token_ids=[1, 2, 3, 4],
-            max_tokens=4,
-            sampling_config=SamplingConfig(),
-            disagg_request_id=request_id,
-        )
+    new_request = partial(_request_with_id, request_id, 4)
 
     admitting_queue.enqueue_request(new_request())
     item = admitting_queue.request_queue.get_nowait()
