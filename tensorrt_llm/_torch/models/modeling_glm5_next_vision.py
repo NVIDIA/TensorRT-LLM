@@ -1068,10 +1068,10 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             logger.info("Glm5NextVLM: multimodal encoder disabled; serving text-only requests.")
 
         # device='cpu' keeps the constant real under meta-device construction.
+        # The HF processor rewrites each `<|video|>` into per-frame image
+        # tokens, so the expanded prompt holds no video token to fuse.
         self._mm_token_ids = torch.tensor(
-            [int(config.image_token_id), int(config.video_token_id)],
-            dtype=torch.int32,
-            device="cpu",
+            [int(config.image_token_id)], dtype=torch.int32, device="cpu"
         )
         self.post_config()
 
