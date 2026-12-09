@@ -28,7 +28,7 @@ import pytest
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
-from tensorrt_llm.executor.result import Logprob
+from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
 from tensorrt_llm.serve.postprocess_handlers import (
