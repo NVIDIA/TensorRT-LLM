@@ -121,7 +121,8 @@ def _default_core(layout, rank: int, cfg, mtp: bool = False) -> SimpleNamespace:
             mapping=_mapping(layout, rank),
             torch_dtype=torch.bfloat16,
             spec_config=object() if mtp else None,
-        )
+        ),
+        eplb_layers={},
     )
     core.dims = D.MODEL_WEIGHTS.dims(core)
     return core
@@ -768,6 +769,7 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
         D.MODEL_WEIGHTS.load(model, ckpt)
         # Every key has left the dict: unread ones at the start, read ones after their last read.
         assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
+        _assert_slot_scales_are_the_expert_products(core)
         _assert_released_promptly(core, ckpt, keys)
 
         seen = [k for k, _, _ in ckpt.reads]
@@ -795,3 +797,16 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
             and not (".mlp.experts." in k and not lo <= int(k.split(".")[5]) < hi)
         }
         assert read_mtp == want, (sorted(want - read_mtp)[:4], sorted(read_mtp - want)[:4])
+
+
+def _assert_slot_scales_are_the_expert_products(core) -> None:
+    """Each trunk layer's per-slot output scales are bitwise the products of the per-expert
+    scalars of the expert each slot holds, in fp32 and in the runner's order."""
+    d, w = core.dims, core.w
+    for i in range(d.dense_layers, d.num_layers):
+        held = torch.tensor(d.slots[i].slot_experts)
+        isc1, e_isc2 = w[f"l{i}_mlp_isc1"], w[f"l{i}_e_isc2"][held]
+        gate1 = isc1[0] * w[f"l{i}_e_ws2_1"][held]
+        assert torch.equal(w[f"l{i}_out1_gate_scale"], gate1), i
+        assert torch.equal(w[f"l{i}_out1_scale"], gate1 / e_isc2), i
+        assert torch.equal(w[f"l{i}_out2_scale"], e_isc2 * w[f"l{i}_e_ws2_2"][held]), i

@@ -16,6 +16,7 @@ from tensorrt_llm._torch.distributed import AllReduce
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
 from tensorrt_llm._torch.utils import get_model_extra_attrs
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.gemm.bf16_gemm_quack import bf16_gemm_quack
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_block_weight_layout import (
     fp8_block_weight_layout,
 )
@@ -196,6 +197,7 @@ class Linear(nn.Module):
         self.packed_sm100 = torch.cuda.is_available() and is_sm_100f()
         self.packed_sm120 = sm in (120, 121)
         self.fp8_low_m_limit = 0
+        self.use_quack_bf16_gemm = self._quack_bf16_gemm_eligible()
         self._weights_created = False
         self._weights_transformed = False
         if not skip_create_weights_in_init:
@@ -221,11 +223,20 @@ class Linear(nn.Module):
     def has_nvfp4(self):
         return self.quant_algo == QuantAlgo.NVFP4
 
+    def _quack_bf16_gemm_eligible(self) -> bool:
+        return bf16_gemm_quack.supports_linear(
+            in_features=self.in_features,
+            out_features=self.out_features,
+            has_quant=self.has_any_quant,
+            has_bias=self.has_bias and (self.tp_mode != "row" or self.tp_rank == 0),
+        )
+
     def disable_quantization(self):
         if self.quant_config is None:
             return
         self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
         self.use_fused_gemm_allreduce = False
+        self.use_quack_bf16_gemm = self._quack_bf16_gemm_eligible()
         if self._weights_created:
             self._parameters.clear()
             self._weights_created = False
@@ -445,7 +456,15 @@ class Linear(nn.Module):
             runner = self._low_m_runner_for(x)
             y = runner.apply(self, x, self.weight, bias) if runner is not None else None
             if y is None:
-                y = F.linear(x, self.weight, bias)
+                if bf16_gemm_quack.can_use(
+                    enabled=self.use_quack_bf16_gemm, x=x, weight=self.weight, bias=bias
+                ):
+                    orig = x.shape
+                    y = bf16_gemm_quack(x.reshape(-1, orig[-1]), self.weight).reshape(
+                        *orig[:-1], self.out_features
+                    )
+                else:
+                    y = F.linear(x, self.weight, bias)
         if self.all_reduce is not None and not self.use_fused_gemm_allreduce:
             y = self.all_reduce(y)
         return y
