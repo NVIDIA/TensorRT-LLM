@@ -300,7 +300,9 @@ def assert_kv_cache_reuse_for_llm(
     assert warm_metrics.kv_cache_metrics.num_reused_blocks > 0
     assert len(cold_output.token_ids) == output_length
     assert len(warm_output.token_ids) == output_length
-    assert warm_output.token_ids == cold_output.token_ids
+    assert warm_output.token_ids == cold_output.token_ids, (
+        f"warm tokens {warm_output.token_ids} != "
+        f"cold tokens {cold_output.token_ids}")
 
 
 class AccuracyTask:

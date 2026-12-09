@@ -58,6 +58,16 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling_v2/models/qwen3_5
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
+  # The DeepSeek-V4.1-Flash sm_120 modeling_v2 target's ops, certified on sm_120.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2
+  # The deepseek_v41 family's ops the sm_120 target reuses, certified on sm_120 (their sm_10x-only tests skip here).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_ops.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_boundary.py::test_pre_mapping_cells
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_store_rows.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_swa_slots.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_compressor.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_q_norm.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_ll_allgather.py
   - test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B-Qwen3/Qwen3-30B-A3B] # 3mins
@@ -107,3 +117,7 @@ l0_rtx_pro_6000:
   # - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[True]
   - accuracy/test_glm53_flash.py::TestGLM53FlashNVFP4::test_tep[tp_size=4-ep_size=4]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_cutlass_ple_offload
+  # DeepSeek-V4.1-Flash on the modeling_v2 sm_120 target (TP4, MoE tp2 x ep2): full GSM8K, decode at 1..128 rows.
+  - accuracy/modeling_v2/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2::test_gsm8k TIMEOUT (120)
+  # The same target with KV block reuse: a repeated 34,816-token prompt takes Encoder recovery.
+  - accuracy/modeling_v2/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2::test_block_reuse_encoder_recovery TIMEOUT (60)

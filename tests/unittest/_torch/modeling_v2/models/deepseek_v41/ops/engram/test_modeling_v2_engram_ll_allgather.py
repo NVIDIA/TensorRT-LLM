@@ -1,33 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The tep8 target's own decode-path Engram entry `engram_ll_allgather` (peer-memory all-gather of the head / WKV
-shards). The gather moves bits: exact. The fused gate and the look-back hash are the family's entries
-(`ops/engram/engram_gate_fused`, `ops/engram/engram_lookback_hash`, with tep8's layer-major ids), tested there.
+"""The family's decode-path Engram entries `engram_ll_allgather` / `engram_ll_allgather_pair` (peer-memory all-gather
+of the head / WKV shards), used by the tep8 and sm_120 targets. The gather moves bits: exact.
 """
-
-import sys
-from pathlib import Path
 
 import pytest
 import torch
+from _v41_util import DEV, gen_for
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # _v41_util
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _validating
-from _v41_util import DEV, gen_for  # noqa: E402
+__extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.engram.engram_ll_allgather import (  # noqa: E402,E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather import (  # noqa: E402,E501
     engram_ll_allgather,
     ll_allgather_takes,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.engram.engram_ll_allgather_pair import (  # noqa: E402,E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather_pair import (  # noqa: E402,E501
     engram_ll_allgather_pair,
     ll_allgather_pair_takes,
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="sm_103 (GB300)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (12, 0)),
+    reason="certified on sm_103 (GB300) and sm_120 (RTX PRO 6000)",
 )
 
 

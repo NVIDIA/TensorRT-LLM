@@ -37,6 +37,17 @@ _SM10X = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
     reason="the mHC kernels are Blackwell (sm_10x) kernels",
 )
+# the engine's post mapping, certified on sm_10x and sm_120 (the RTX PRO 6000 target's boundaries)
+_POST_MAPPING_ARCHS = pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and (
+            torch.cuda.get_device_capability()[0] == 10
+            or torch.cuda.get_device_capability() == (12, 0)
+        )
+    ),
+    reason="mhc_post_mapping is certified on sm_10x and sm_120",
+)
 _SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
@@ -106,7 +117,7 @@ def test_hc_post_cells(cell, certifying):  # noqa: F811
     _assert_close_to_ref(got, hc_post.reference(*args))
 
 
-@_SM10X
+@_POST_MAPPING_ARCHS
 @pytest.mark.parametrize(
     "cell", hc_post_mapping.CELLS, ids=[c.why[:44] for c in hc_post_mapping.CELLS]
 )
@@ -123,7 +134,7 @@ def test_hc_post_mapping_cells(cell, certifying):  # noqa: F811
 
 @pytest.mark.parametrize(
     "op",
-    [hc_post, pytest.param(hc_post_mapping, marks=_SM10X)],
+    [hc_post, pytest.param(hc_post_mapping, marks=_POST_MAPPING_ARCHS)],
     ids=["hc_post", "hc_post_mapping"],
 )
 def test_comb_is_indexed_source_then_destination(op):

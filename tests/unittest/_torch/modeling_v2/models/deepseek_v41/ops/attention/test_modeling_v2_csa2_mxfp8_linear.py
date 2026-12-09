@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the attention projections: `csa2_mxfp8_linear` (over the checkpoint's MXFP8 weights), the q_norm that
-feeds them (`csa2_rms_norm_mxfp8`, and the tep8 target's `csa2_q_norm`: one engine function, `rms_norm_mxfp8`, with and
+feeds them (`csa2_rms_norm_mxfp8`, and the family's `csa2_q_norm`: one engine function, `rms_norm_mxfp8`, with and
 without its quantization), and `csa2_bf16_lowm_proj` (bf16 projections of the indexer's head weights and the
 compressor).
 
@@ -30,9 +30,6 @@ from _validating import assert_within_ulp, certifying, validating  # noqa: E402,
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
     csa2_rms_norm_mxfp8,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_q_norm import (  # noqa: E501
-    csa2_q_norm,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (  # noqa: E501
     csa2_bf16_lowm_proj,
 )
@@ -41,6 +38,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     csa2_mxfp8_linear,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
     csa2_rope_table,

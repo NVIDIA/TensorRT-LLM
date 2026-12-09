@@ -14,6 +14,10 @@ is ``DeepseekV41ForConditionalGeneration`` and whose text model is nested under
 The targets serve text only: such a checkpoint is routed only with the image
 encoder off (``disable_mm_encoder``), and the targets then refuse a context
 request that carries image input (``image_input.py``).
+
+GB300 (sm103) runs the NVFP4 checkpoint on three targets. RTX PRO 6000 (sm120)
+runs the native release, whose routed experts are MXFP4, on one: four ranks of
+one node, tensor-parallel attention, the experts split moe_tp2 x moe_ep2.
 """
 
 from __future__ import annotations
@@ -23,11 +27,12 @@ from typing import TYPE_CHECKING, Tuple
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
-from .limits import dep2_refused, dep_refused, tep8_refused
+from .limits import dep2_refused, dep_refused, sm120_tp4_refused, tep8_refused
 
-# sm is part of a target's identity, not a knob: the targets' kernels and their
-# tactics are measured on GB300 only.
+# sm is part of a target's identity, not a knob: each target's kernels and their
+# tactics are measured on its own GPU.
 _SM = (10, 3)
+_SM120 = (12, 0)
 
 # (num_hidden_layers, hidden_size, n_routed_experts, q_lora_rank) of
 # DeepSeek-V4.1-Flash. q_lora_rank is in the shape because it changes the
@@ -50,8 +55,8 @@ def _serves_images(model_config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
     )
 
 
-def _non_nvfp4_routed_experts(model_config: ModelConfig, num_layers: int) -> dict:
-    """The routed-expert quantization of each layer that is not NVFP4, ``{quant_algo: [layer, ...]}``.
+def _other_routed_experts(model_config: ModelConfig, num_layers: int, expected) -> dict:
+    """The routed-expert quantization of each layer that is not ``expected``, ``{quant_algo: [layer, ...]}``.
 
     Read as the built-in model reads it (``DeepseekV4MoE._get_experts_quant_config``): the layer's
     ``model.layers.<i>.mlp.experts`` entry of ``quant_config_dict`` (which ``ModelConfig`` sets from the
@@ -70,7 +75,7 @@ def _non_nvfp4_routed_experts(model_config: ModelConfig, num_layers: int) -> dic
         if experts is None:
             experts = model_config.quant_config
         algo = getattr(experts, "quant_algo", None)
-        if algo != QuantAlgo.NVFP4:
+        if algo != expected:
             others.setdefault(algo, []).append(layer_idx)
     return others
 
@@ -90,11 +95,12 @@ def route(
     mapping = model_config.mapping
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
 
-    if compute_capability != _SM:
+    if compute_capability not in (_SM, _SM120):
         raise NoTarget(
             f"compute capability {compute_capability}; the deepseek_v41 targets are written "
-            f"for sm{_SM[0]}{_SM[1]} (GB300)"
+            f"for sm{_SM[0]}{_SM[1]} (GB300) and sm{_SM120[0]}{_SM120[1]} (RTX PRO 6000)"
         )
+    sm120 = compute_capability == _SM120
 
     shape = (
         getattr(text, "num_hidden_layers", None),
@@ -105,23 +111,27 @@ def route(
     if shape != _SHAPE:
         raise NoTarget(
             f"config shape {shape} (num_hidden_layers, hidden_size, n_routed_experts, "
-            f"q_lora_rank); the deepseek_v41 targets are DeepSeek-V4.1-Flash-NVFP4, {_SHAPE}"
+            f"q_lora_rank); the deepseek_v41 targets are DeepSeek-V4.1-Flash, {_SHAPE}"
         )
 
-    # The routed experts' format is part of the checkpoint, not of the shape: the same shape is also published
-    # with MXFP4 (the native release) or unquantized experts, and every target's loader reads the NVFP4 tensors
-    # (packed weights, block scales, weight_scale_2, input_scale) of each layer's experts.
-    others = _non_nvfp4_routed_experts(model_config, shape[0])
+    # The routed experts' format is part of the checkpoint, not of the shape: the same shape is published with
+    # NVFP4 experts (DeepSeek-V4.1-Flash-NVFP4), MXFP4 experts (the native release) or unquantized ones. The GB300
+    # targets' loaders read the NVFP4 tensors (packed weights, block scales, weight_scale_2, input_scale); the
+    # sm120 target reads the MXFP4 ones (packed E2M1, one UE8M0 scale per 32) and runs them as W4A8 MXFP4 x MXFP8.
+    expected = QuantAlgo.W4A8_MXFP4_MXFP8 if sm120 else QuantAlgo.NVFP4
+    others = _other_routed_experts(model_config, shape[0], expected)
     if others:
         found = ", ".join(
             f"{'unquantized' if algo is None else getattr(algo, 'name', algo)} in "
             f"{len(layers)} layers ({layers[0]}..{layers[-1]})"
             for algo, layers in others.items()
         )
-        raise NoTarget(
-            f"routed experts {found}; the deepseek_v41 targets load NVFP4 routed experts "
-            "(DeepSeek-V4.1-Flash-NVFP4)"
+        wanted = (
+            "MXFP4 routed experts (the native DeepSeek-V4.1-Flash release) on sm120"
+            if sm120
+            else "NVFP4 routed experts (DeepSeek-V4.1-Flash-NVFP4) on sm103"
         )
+        raise NoTarget(f"routed experts {found}; the deepseek_v41 targets load {wanted}")
 
     # The pools are the engine's CSA2CacheManager's, in the byte formats the
     # target's ops write (an fp8 sliding window, fp4 compressed rows).
@@ -189,7 +199,22 @@ def route(
     )
     # Which target the layout names; then that target's refusal list (``limits.py``) decides whether it runs this
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
-    if mapping.world_size == 2 and adp:
+    if sm120:
+        # sm120: four ranks of one node, tensor-parallel attention without attention DP, the experts split
+        # moe_tp2 x moe_ep2 (two expert groups of 192, each expert's intermediate split two ways).
+        if not (
+            mapping.world_size == 4
+            and mapping.tp_size == 4
+            and not mapping.enable_attention_dp
+            and mapping.moe_tp_size == 2
+            and mapping.moe_ep_size == 2
+        ):
+            raise NoTarget(
+                f"parallel layout {split}; the deepseek_v41 sm120 target is tp4 without attention DP, "
+                "moe tp2 x ep2"
+            )
+        name, refused = "sm120_tp4", sm120_tp4_refused(model_config, llm_args)
+    elif mapping.world_size == 2 and adp:
         # dep2: the context role. Attention replicated on each of two ranks, experts split two ways.
         name, refused = "dep2", dep2_refused(model_config, llm_args)
     elif adp and mapping.world_size in (8, 32):
@@ -222,6 +247,9 @@ def route(
         )
     # fmt: off
     # isort: off
+    if name == "sm120_tp4":
+        from .flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling import ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2
+        return ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2
     if name == "dep2":
         from .flash_nvfp4__sm_103__dep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2

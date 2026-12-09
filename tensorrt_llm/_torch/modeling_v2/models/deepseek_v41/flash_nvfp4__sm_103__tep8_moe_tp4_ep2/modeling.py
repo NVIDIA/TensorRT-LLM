@@ -25,8 +25,8 @@ Composition. Attention (`attention.py`), the routed experts, the shared expert, 
 the clamped SwiGLU and the engram gate are built from entries: the family's own (`models/deepseek_v41/ops/
 {attention,residual,moe,engram}`: `csa2_*`, `hc_*`, `dsv4_router_logits`, `dsv4_route_nvfp4_quant`,
 `nvfp4_fp8_quantize`, `shared_expert_fp8_deep_gemm(_prequant)`, `engram_gate_fused` (stock's Engram gate),
-`engram_lookback_hash`), the target's (`ops/`: `shared_expert_lowm`, `engram_ll_allgather`, `dsv4_route_tables`,
-`csa2_q_norm`, `csa2_logits_schedule`) and the shared catalog's (`gemm/cublas_mm`, `norm/flashinfer_rmsnorm`,
+`engram_lookback_hash`, `engram_ll_allgather` / `engram_ll_allgather_pair`), the target's (`ops/`: `shared_expert_lowm`,
+`dsv4_route_tables`, `csa2_logits_schedule`) and the shared catalog's (`gemm/cublas_mm`, `norm/flashinfer_rmsnorm`,
 `moe/fp4_block_scale_moe_runner`), with the engine's `CSA2CacheManager` as the
 allocator of the cache pools. This file owns the trunk: the HC loop, routing, the engram branch (hash, table lookup),
 weight routing and the registration shell. Not an entry: the engram n-gram hash and table lookup, the token embedding,
@@ -113,6 +113,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_gate_
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_history_slots import (
     EngramHistorySlots,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather import (
+    engram_ll_allgather,
+    ll_allgather_takes,
+    ll_allgather_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather_pair import (
+    ENGRAM_SIDE_MAX_PROGRAMS,
+    engram_ll_allgather_pair,
+    ll_allgather_pair_takes,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_lookback_hash import (
     MAX_ROWS as ENGRAM_HASH_MAX_ROWS,
 )
@@ -189,16 +199,6 @@ from ..loaders import load_head
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
 from .attention import StepCtx, _Attention
-from .ops.engram.engram_ll_allgather import (
-    engram_ll_allgather,
-    ll_allgather_takes,
-    ll_allgather_workspace,
-)
-from .ops.engram.engram_ll_allgather_pair import (
-    ENGRAM_SIDE_MAX_PROGRAMS,
-    engram_ll_allgather_pair,
-    ll_allgather_pair_takes,
-)
 from .ops.moe.dsv4_route_tables import (
     ROUTING_TABLE_TILES,
     dsv4_route_nvfp4_quant_tables,
