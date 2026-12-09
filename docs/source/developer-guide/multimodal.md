@@ -189,7 +189,7 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `num_frames` or `fps` | The target of the model's rule, in HF meanings. Set at most one. | The request's target replaces the checkpoint's. |
 | `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
 | `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
-| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. | A record with only `fps`, `duration`, `width` or `height` updates the decoder's record, and its clock applies before the frames of a file are selected. One with `total_num_frames` or `frames_indices` replaces it; a `total_num_frames` equal to the decoder's keeps the decoder's source indices. |
+| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
 
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds

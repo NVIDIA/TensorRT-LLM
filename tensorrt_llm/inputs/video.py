@@ -279,14 +279,12 @@ def _plan_encoded_video(
     cap: int,
 ) -> list[int]:
     # The loader records this clock with the decoded frames. The request's record for this
-    # clip corrects it first, as for a complete clip. A record that names other source
-    # frames describes a clip that is already sampled.
-    clock = {key: record[key] for key in ("fps", "duration") if record.get(key) is not None}
-    if record.get("frames_indices") is not None or (
-        record.get("total_num_frames") not in (None, total_num_frames)
-    ):
-        clock = {}
-    fps, duration = _source_clock(clock or {"fps": source_fps}, total_num_frames)
+    # clip applies to it first, as for a complete clip. A record that names other source
+    # frames describes a clip that is already sampled: the file keeps its own clock.
+    header = {"total_num_frames": total_num_frames, "fps": source_fps}
+    if not _names_source_frames(record, header, total_num_frames):
+        header = _apply_video_metadata(header, record, total_num_frames)
+    fps, duration = _source_clock(header, total_num_frames)
     duration = duration or (total_num_frames / fps if fps else None)
     source = VideoSource(total_num_frames, fps, duration)
     return plan_video_frames(video_processor, sampler, spec, source, cap)
@@ -322,16 +320,19 @@ def _source_clock(record: Mapping[str, Any], total: int) -> tuple[Any, Any]:
     return fps, duration
 
 
-def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
+def _source_count(record: Mapping[str, Any], count: int) -> Any:
+    """The source frame count that a record gives a clip of ``count`` delivered frames."""
     total = record.get("total_num_frames")
     indices = record.get("frames_indices")
-    if total is not None:
-        total = operator.index(total)
-    elif indices is not None:
+    if total is None and indices is not None:
         # Without a source count, the clip ends at its last delivered frame.
         total = max([count, *(operator.index(i) + 1 for i in indices)])
-    else:
-        total = count
+    return count if total is None else total
+
+
+def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
+    total = operator.index(_source_count(record, count))
+    indices = record.get("frames_indices")
     if total <= 0 or count <= 0:
         raise ValueError("Video source and delivered frame counts must be positive")
     fps, duration = _source_clock(record, total)
@@ -380,18 +381,27 @@ def video_metadata_records(records: Any, count: Optional[int]) -> Sequence[Mappi
     return records
 
 
+def _names_source_frames(
+    record: Mapping[str, Any], attached: Mapping[str, Any], count: int
+) -> bool:
+    """Whether a request record names other source frames than the decoder's record."""
+    total = record.get("total_num_frames")
+    return record.get("frames_indices") is not None or (
+        total is not None and total != _source_count(attached, count)
+    )
+
+
 def _apply_video_metadata(
-    attached: Mapping[str, Any], record: Mapping[str, Any]
+    attached: Mapping[str, Any], record: Mapping[str, Any], count: int
 ) -> Mapping[str, Any]:
-    """Replace the decoder's record only when the request names its source frames."""
-    given = {key: value for key, value in record.items() if value is not None}
-    if "frames_indices" in given:
+    """Replace the decoder's record only when the request names its source frames.
+
+    A record that repeats the source frame count of the clip's ``count`` frames keeps the
+    decoder's source indices and, unless it gives a clock, the decoder's clock.
+    """
+    if _names_source_frames(record, attached, count):
         return record
-    if "total_num_frames" in given:
-        if given["total_num_frames"] != attached.get("total_num_frames"):
-            return record
-        # The request repeats the decoder's frame count, so the decoder's source indices hold.
-        return {**record, "frames_indices": attached.get("frames_indices")}
+    given = {key: value for key, value in record.items() if value is not None}
     merged = dict(attached)
     if "fps" in given or "duration" in given:
         # The decoder derived its duration from its FPS. Replace the clock as a unit.
@@ -419,7 +429,9 @@ def prepare_video_inputs(
         )
     else:
         records = [
-            _apply_video_metadata(getattr(video, "metadata", None) or {}, record)
+            _apply_video_metadata(
+                getattr(video, "metadata", None) or {}, record, len(getattr(video, "frames", video))
+            )
             for video, record in zip(videos, video_metadata_records(records, len(videos)))
         ]
     frames = []
