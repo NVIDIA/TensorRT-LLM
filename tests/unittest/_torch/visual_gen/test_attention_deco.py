@@ -164,6 +164,7 @@ def _kernels(
         bases=kwargs.get("bases", "shared"),
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
+        kv_seq_len=k.shape[1],
     operands = deco_attention.prepare(q, k, v, workspace, v_dtype, **kwargs)
     return deco_attention.attention(operands, torch.empty_like(q))
 
@@ -877,7 +878,7 @@ def test_deco_basis_spans_the_leading_eigenspace(
     of as many leading eigenvectors. The rows give a Gram matrix whose nearly equal eigenvalues
     run across the last direction of a term, and then fewer distinct rows than directions. Two
     further cases give each operand its own row set and exceed one Gram part in both kernel
-    families."""
+    families. A last call is cross-attention, with the rows of K in a longer sequence."""
     device = require_deco_kernels()
     max_channels = deco_attention.max_comp_channels()
     r_q, r_k = rank or (max_channels // 2, max_channels // 2)
@@ -890,7 +891,7 @@ def test_deco_basis_spans_the_leading_eigenspace(
     # Q-residual term on the Gram matrix of K, the K-residual term on that of Q.
     terms = [(0.0, (r_q,)), (1.0, (r_k,))] if bases == "separate" else [(0.5, (r_q, r_k))]
     num_bytes = deco_attention.workspace_size(
-        1, seq_len, num_heads, device, "fp8", rank, bases=bases
+        1, seq_len, num_heads, device, "fp8", rank, bases=bases, kv_seq_len=2 * seq_len
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
@@ -910,6 +911,13 @@ def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None
     """A caller's draw of more than 512 rows reaches the later sampling chunks of the
     preparation: two draws that share their first 512 rows and differ in the 513th, an outlier
     row, give different bases. Passing the first basis again restores its attention output."""
+    # Cross-attention: the rows of K lie in its own sequence, here past the length of Q.
+    k, v = (torch.cat((x, x.flip(1)), dim=1) for x in (k, v))
+    rows = (rounds, rounds + seq_len)
+    operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
+    basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
+    share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
+    assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
     device = require_deco_kernels()
     seq_len = 1024
     q, k, v = _random_qkv(1, seq_len, 2, device, q_scale=4.0)
@@ -1039,6 +1047,12 @@ def test_deco_kernel_api_host_checks(
     lens = ints[1:2].fill_(shape[1])
     rows = ints[1:9].copy_(torch.arange(8, dtype=torch.int32, device=device))
     with pytest.raises(ValueError, match="aligned"):
+    # Cross-attention keeps the batch and heads of q and takes no valid_seq_lens.
+    with pytest.raises(ValueError, match="batch and heads"):
+        deco_attention.prepare(q, k[:, :, :1], v[:, :, :1], workspace, "fp8")
+    full = torch.full((1,), 128, dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="one shape"):
+        deco_attention.prepare(q, k[:, :128], v[:, :128], workspace, "fp8", valid_seq_lens=full)
         deco_attention.prepare(q, k, v, workspace, "fp8", valid_seq_lens=lens)
     with pytest.raises(ValueError, match="aligned"):
         deco_attention.prepare(q, k, v, workspace, "fp8", rows=rows)
