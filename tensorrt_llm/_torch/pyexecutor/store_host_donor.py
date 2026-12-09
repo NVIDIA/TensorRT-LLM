@@ -84,7 +84,6 @@ import os
 import platform
 import socket
 import stat
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -150,12 +149,21 @@ def slab_rounded(size: int) -> int:
 
 
 def largest_granule_multiple(budget: int, granularity: int) -> int:
-    """The largest multiple of ``granularity`` whose slab-rounded charge fits ``budget``."""
+    """The largest multiple of ``granularity`` whose slab-rounded charge fits ``budget``.
+
+    It is 0 when that multiple is under one slab: a new client's ``setup``
+    refuses a positive segment smaller than a slab.
+    """
     fit = max(0, budget) // granularity * granularity
     # Rounding adds less than one slab, so this steps back at most a slab's worth.
     while fit > 0 and slab_rounded(fit) > budget:
         fit -= granularity
-    return fit
+    return fit if fit >= SLAB_BYTES else 0
+
+
+def smallest_share(granularity: int) -> int:
+    """The charge of the smallest share Mooncake accepts: whole granules, at least a slab."""
+    return slab_rounded(-(-SLAB_BYTES // granularity) * granularity)
 
 
 #: Kept free on a socket beyond the share, so a bound allocation is refused
@@ -185,6 +193,10 @@ _LOCK_LOG_S = 30.0
 
 class _Stopped(Exception):
     """The donor was closed while a registration waited; not a failure."""
+
+
+class _NoRoom(RuntimeError):
+    """The NUMA node or the job cgroup cannot back an allocation right now."""
 
 
 _MPOL_BIND = 2
@@ -308,6 +320,12 @@ def plan_shares(
             raise ValueError(
                 f"store_host_donor.{name}={size} bytes does not split evenly over "
                 f"{count} NUMA nodes {list(numa_nodes)}"
+            )
+        if 0 < size // count < SLAB_BYTES:
+            raise ValueError(
+                f"store_host_donor.{name}={size} bytes gives each of {count} NUMA nodes "
+                f"{size // count} bytes; a share is 0 or at least {SLAB_BYTES} bytes "
+                "(one Mooncake slab), the smallest segment Mooncake sets up"
             )
     shares = []
     for index, node in enumerate(numa_nodes):
@@ -824,7 +842,7 @@ def _open_lock_file(path: str) -> int:
     """Open the lock file, creating it so that every account can open it.
 
     The file appears under its name only once it is open to everyone (a
-    umask-restricted file would send another account to a private fallback).
+    umask-restricted file would lock other accounts out).
     """
     flags = os.O_NOFOLLOW | os.O_CLOEXEC
     for _ in range(2):
@@ -897,37 +915,27 @@ def node_lock(
 
     Every donor on a node, in a server or standalone, takes it around its room
     check and its allocation, so two of them never both count the same room.
-    ``""`` means `node_lock_path` and ``None`` no lock at all. The temporary
-    directory is the fallback only when the default lock path is unusable: a
-    named directory (`NODE_LOCK_DIR_ENV` or an explicit path) has none, since
-    a private fallback would not serialize the other donors.
+    ``""`` means `node_lock_path` and ``None`` no lock at all. Nothing falls
+    back to another path: a lock other donors do not open would not serialize
+    them, so an unusable lock refuses the allocation instead.
     """
-    named = True
+    create = False
     if lock_path == "":
         lock_path, named = node_lock_path()
-    fd, path = None, None
+        # Only the default directory is created; a named one must exist.
+        create = not named
+    fd = None
     if lock_path:
-        errors = []
-        candidates = [lock_path]
-        if not named:
-            name = os.path.basename(os.path.dirname(lock_path))
-            candidates.append(
-                os.path.join(tempfile.gettempdir(), name, os.path.basename(lock_path))
-            )
-        for candidate in candidates:
-            try:
-                fd, path = _shared_lock_file(candidate, create=not named), candidate
-                break
-            except OSError as error:
-                errors.append(f"{candidate}: {error}")
-        if fd is None:
+        try:
+            fd = _shared_lock_file(lock_path, create=create)
+        except OSError as error:
             raise RuntimeError(
-                f"{LOG_TAG}: cannot take the node-local lock ({'; '.join(errors)}); refusing "
+                f"{LOG_TAG}: cannot take the node-local lock {lock_path} ({error}); refusing "
                 "to allocate without serializing this node's owners"
-            )
+            ) from error
     try:
         if fd is not None:
-            _acquire(fd, str(path), stop if stop is not None else threading.Event())
+            _acquire(fd, lock_path, stop if stop is not None else threading.Event())
         yield
     finally:
         if fd is not None:
@@ -1064,7 +1072,7 @@ class StoreHostDonor:
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
         if obtainable is not None and obtainable < need + NODE_HEADROOM_BYTES:
-            raise RuntimeError(
+            raise _NoRoom(
                 f"{LOG_TAG}: NUMA node {node} has {obtainable / _GIB:.1f} GiB free or "
                 f"reclaimable, short of {need / _GIB:.1f} GiB (share and transfer buffer) "
                 f"plus {NODE_HEADROOM_BYTES / _GIB:.0f} GiB headroom; refusing an "
@@ -1076,7 +1084,7 @@ class StoreHostDonor:
         limit, nonfile = job.get("limit"), job.get("nonfile")
         if limit is not None and (nonfile is None or need > limit - nonfile):
             held = "unknown" if nonfile is None else f"{nonfile / _GIB:.1f} GiB"
-            raise RuntimeError(
+            raise _NoRoom(
                 f"{LOG_TAG}: {need / _GIB:.1f} GiB does not fit the memory cgroup "
                 f"{job.get('path')} ({limit / _GIB:.1f} GiB limit, {held} held); refusing an "
                 "allocation that could be OOM-killed"
@@ -1403,8 +1411,17 @@ class StoreHostDonor:
             # Only an AUTO late share needs this client: open it only when its
             # socket and the job can back its transfer buffer and one granule.
             with self._node_serialized():
-                if self._late_auto_bootstrap_fits(share.numa_node):
+                if not self._late_auto_bootstrap_fits(share.numa_node):
+                    continue
+                try:
                     self._open_client_locked(reg)
+                except _NoRoom as error:
+                    # Model loading runs alongside and took the room since the
+                    # fit: defer this optional client the same way.
+                    logger.info(
+                        f"{LOG_TAG}: not opening a startup client for the AUTO late share "
+                        f"on rank {self.rank}: {error}"
+                    )
 
     def _late_auto_bootstrap_fits(self, node: int) -> bool:
         """Whether a client opened only for an AUTO late share fits now.
@@ -1417,7 +1434,7 @@ class StoreHostDonor:
         """
         auto = self.late_auto
         assert auto is not None
-        granule = slab_rounded(auto.granularity)
+        granule = smallest_share(auto.granularity)
         short = []
         _, socket_room = self._socket_room(node, self.local_buffer_size)
         if socket_room is not None and socket_room < granule:

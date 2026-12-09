@@ -22,7 +22,6 @@ import contextlib
 import inspect
 import json
 import os
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -35,13 +34,6 @@ pytestmark = pytest.mark.cpu_only
 
 GIB = 1 << 30
 MIB = 1 << 20
-
-
-def _tempfile_with_gettempdir(gettempdir):
-    """A stand-in for the donor module's ``tempfile`` whose ``gettempdir`` is
-    ``gettempdir``. Patching the global ``tempfile.gettempdir`` instead also
-    redirects pytest's own capture files into a missing directory."""
-    return SimpleNamespace(NamedTemporaryFile=tempfile.NamedTemporaryFile, gettempdir=gettempdir)
 
 
 class FakeStore:
@@ -477,9 +469,6 @@ def test_cgroup_room_refuses_fixed_startup_before_allocating():
 def test_no_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
     (tmp_path / "file").write_text("")
     blocked = tmp_path / "file" / "node.lock"  # its directory cannot be created
-    monkeypatch.setattr(
-        shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "also-missing"))
-    )
     donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(blocked))
     donor.start_startup()
     with pytest.raises(RuntimeError) as failure:
@@ -493,9 +482,6 @@ def test_an_unsafe_node_lock_directory_is_refused(tmp_path, monkeypatch):
     locks.mkdir()
     # Writable by others without the sticky bit: the lock file could be swapped.
     locks.chmod(0o777)
-    monkeypatch.setattr(
-        shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "missing"))
-    )
     donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(locks / "node.lock"))
     donor.start_startup()
     with pytest.raises(RuntimeError) as failure:
@@ -521,6 +507,20 @@ def test_every_account_shares_the_default_node_lock(tmp_path, monkeypatch):
     assert [p.name for p in lock.parent.iterdir()] == ["node.lock"]
 
 
+def test_an_unusable_default_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
+    monkeypatch.delenv(shd.NODE_LOCK_DIR_ENV, raising=False)
+    (tmp_path / "file").write_text("")
+    # The default directory cannot be created: no other path is tried.
+    monkeypatch.setattr(shd, "NODE_LOCK_PATH", str(tmp_path / "file" / "locks" / "node.lock"))
+    donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)])
+    donor.start_startup()
+    with pytest.raises(RuntimeError) as failure:
+        donor.wait_startup()
+    assert "node-local lock" in str(failure.value.__cause__ or failure.value)
+    assert FakeStore.instances == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["file"]
+
+
 def test_a_named_lock_directory_is_used_and_never_falls_back(tmp_path, monkeypatch):
     fcntl = pytest.importorskip("fcntl")
     shared = tmp_path / "host-shared"
@@ -533,7 +533,6 @@ def test_a_named_lock_directory_is_used_and_never_falls_back(tmp_path, monkeypat
             with pytest.raises(BlockingIOError):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
     # A private fallback would not serialize the other containers' donors.
-    monkeypatch.setattr(shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path)))
     monkeypatch.setenv(shd.NODE_LOCK_DIR_ENV, str(tmp_path / "not-mounted"))
     with pytest.raises(RuntimeError, match="node-local lock"):
         with shd.node_lock():
@@ -1152,6 +1151,38 @@ def test_auto_late_gets_a_fitted_client_once_room_appears(logs, late_mode):
     assert donor.close() and store.closed
 
 
+@pytest.mark.parametrize(
+    "late_mode, short", [("auto", "socket"), ("same_client", "socket"), ("auto", "cgroup")]
+)
+def test_auto_late_defers_its_client_when_room_goes_before_setup(logs, late_mode, short):
+    # The fit sees ample room, but model loading takes the socket's or the
+    # job cgroup's room before the pre-allocation check.
+    reads = {"socket": 0, "cgroup": 0}
+    late = {"phase": False}
+
+    def taken(kind):
+        reads[kind] += 1
+        return short == kind and not late["phase"] and reads[kind] > 1
+
+    def meminfo(node):
+        free = 1536 * MIB if node == 0 and taken("socket") else 4096 * GIB
+        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
+
+    def job():
+        return {"limit": 2000 * GIB, "nonfile": 2000 * GIB - GIB // 2} if taken("cgroup") else AMPLE
+
+    donor = auto_donor(head=False, late_mode=late_mode, meminfo=meminfo, job=job)
+    donor.start_startup()
+    donor.wait_startup()
+    assert reads[short] >= 2 and FakeStore.instances == []
+    # The late phase re-reads the room once it returns.
+    late["phase"] = True
+    donor.register_late()
+    registered = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in registered] == [(0, 37 * GIB, "new")]
+    assert donor.close()
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "same_client"])
 def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
     # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB
@@ -1214,15 +1245,19 @@ def socket_zero_left(left):
     return meminfo
 
 
-@pytest.mark.parametrize("left, lent", [(45 * MIB, 20 * MIB), (25 * MIB, 0)])
-def test_auto_late_share_is_fitted_by_its_slab_charge(logs, left, lent):
+@pytest.mark.parametrize(
+    "left, granularity, lent",
+    [(45 * MIB, 20 * MIB, 20 * MIB), (25 * MIB, 20 * MIB, 0), (16 * MIB, 10 * MIB, 0)],
+)
+def test_auto_late_share_is_fitted_by_its_slab_charge(logs, left, granularity, lent):
     # 40 MiB is two 20 MiB granules but a 48 MiB charge; 20 MiB costs 32 MiB.
     # With 25 MiB left even one granule does not fit, so nothing is set up.
+    # A 10 MiB share fits 16 MiB, but setup refuses a segment under one slab.
     donor = auto_donor(
         head=False,
         late_mode="new_client",
         meminfo=socket_zero_left(left),
-        granularity=20 * MIB,
+        granularity=granularity,
         margin_per_gpu=0,
     )
     donor.start_startup()
@@ -1243,6 +1278,17 @@ def test_largest_granule_multiple_counts_whole_slabs():
     assert shd.largest_granule_multiple(48 * MIB, 20 * MIB) == 40 * MIB
     assert shd.largest_granule_multiple(-1, 20 * MIB) == 0
     assert shd.largest_granule_multiple(16 * GIB + MIB, GIB) == 16 * GIB
+    # Setup refuses a positive segment under one slab.
+    assert shd.largest_granule_multiple(16 * MIB, 10 * MIB) == 0
+    assert shd.largest_granule_multiple(32 * MIB, 10 * MIB) == 30 * MIB
+    assert shd.smallest_share(10 * MIB) == 32 * MIB
+    assert shd.smallest_share(GIB) == GIB
+
+
+def test_a_share_under_one_slab_is_refused():
+    with pytest.raises(ValueError, match="at least 16777216 bytes"):
+        shd.plan_shares(16 * MIB, 0, [0, 1], 0, 2)
+    assert shd.plan_shares(0, 32 * MIB, [0, 1], 0, 2)[0].late_bytes == 16 * MIB
 
 
 @pytest.mark.parametrize(

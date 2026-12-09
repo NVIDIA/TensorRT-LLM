@@ -34,7 +34,7 @@ from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
-from ...store_host_donor import node_lock, require_shared_node_lock
+from ...store_host_donor import SLAB_BYTES, node_lock, require_shared_node_lock
 from .config import local_address
 from .ledger import DONOR_ROLE, record_segment
 from .master import (
@@ -93,7 +93,7 @@ def donate_segment(
         pool: The pool, named as `mooncake_store.pool` names it:
             `file://<path>` for the manifest `trtllm-serve mooncake_master
             --pool_file` publishes, or a master's bare `host:port`.
-        segment_size: Bytes of host memory to mount. Must be positive.
+        segment_size: Bytes of host memory to mount, at least one 16 MiB slab.
         device_name: Comma-separated RDMA devices to register the segment on.
             Empty picks the fastest active InfiniBand devices. Mooncake's own
             discovery (`auto-discovery`, `MC_MS_AUTO_DISC`) and `MC_FORCE_TCP`
@@ -116,8 +116,11 @@ def donate_segment(
         context unmounts it, and the master then reports the blocks that lived
         there as lost.
     """
-    if segment_size <= 0:
-        raise ValueError(f"A donor lends memory, but segment_size is {segment_size} bytes")
+    if segment_size < SLAB_BYTES:
+        raise ValueError(
+            f"A donor lends at least one Mooncake slab ({SLAB_BYTES} bytes), the smallest "
+            f"segment Mooncake sets up, but segment_size is {segment_size} bytes"
+        )
     try:
         from mooncake.store import MooncakeDistributedStore
     except ImportError as exc:
