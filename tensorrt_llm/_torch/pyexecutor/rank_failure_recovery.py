@@ -328,10 +328,14 @@ class RankFailureRecovery:
         if not replacement:
             wait_for_every_rank()
         recovery.start()
-        logger.info(
-            f"Rank {dist.rank} joined the fault-tolerance membership at {os.environ[RENDEZVOUS_ENV]}"
-        )
+        if not replacement:
+            recovery._log_joined()
         return recovery
+
+    def _log_joined(self) -> None:
+        logger.info(
+            f"Rank {self.rank} joined the fault-tolerance membership at {os.environ[RENDEZVOUS_ENV]}"
+        )
 
     def set_outstanding_requests(self, outstanding_requests: Callable[[], dict[int, int]]) -> None:
         """Attach the executor worker's map from request id to client id of unfinished requests.
@@ -347,6 +351,7 @@ class RankFailureRecovery:
         self._client.report(joining_ready=True)
         self._change_membership()
         self._executor.resume_at_iteration(self._installed.resume.iteration + 1)
+        self._log_joined()
 
     def start(self) -> None:
         """Take over the membership client that this process started at worker entry.
