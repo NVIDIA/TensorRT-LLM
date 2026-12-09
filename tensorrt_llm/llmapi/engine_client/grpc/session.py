@@ -547,7 +547,13 @@ class SessionClient:
         max_attempts: int = 3,
         backoff_s: float = 0.25,
     ) -> SessionState:
-        """Close current broken stream and re-establish a fresh session handshake."""
+        """Close current broken stream and re-establish a fresh session handshake.
+
+        Retries transient failures up to ``max_attempts`` times with linear backoff, but
+        immediately re-raises ``EngineProtocolError`` and fatal ``EngineStartupError``
+        without retrying (applies to direct callers with ``max_attempts > 1``; higher-level
+        health-watcher retry loops remain governed by their own outer policy).
+        """
         async with self._lifecycle_lock:
             await self._close_locked(cancel_inflight=False)
             if channel is not None:
@@ -1199,6 +1205,11 @@ class SessionClient:
             self._apply_iteration_stats(payload)
 
     def _apply_submit_ack(self, ack: ProtoMessage) -> None:
+        # Per common.proto, SubmitAcks correspond one-to-one in arrival order to SubmitBatch
+        # messages (with batch_seq starting at 1). Non-conforming engines that emit batch_seq=0
+        # are tolerated under the same one-to-one FIFO rule: pop the head pending batch, reject
+        # any explicitly named handles (logging a warning if any rejected handle is outside the
+        # head batch), and leave remaining pending batches aligned for subsequent acks.
         ack_msg = cast(_SubmitAckProto, ack)
         rejected_by_handle: dict[int, ProtoMessage] = {
             int(rej.handle): rej.error for rej in ack_msg.rejected
@@ -1206,13 +1217,9 @@ class SessionClient:
         batch_handles: list[int] | None = None
         if self._pending_batches:
             expected_seq, handles = self._pending_batches[0]
-            if ack_msg.batch_seq == expected_seq:
+            if ack_msg.batch_seq in (expected_seq, 0):
                 self._pending_batches.popleft()
                 batch_handles = handles
-            elif ack_msg.batch_seq == 0:
-                if not rejected_by_handle or set(rejected_by_handle).issubset(handles):
-                    self._pending_batches.popleft()
-                    batch_handles = handles
             elif ack_msg.batch_seq > expected_seq:
                 for idx, (bseq, bhandles) in enumerate(self._pending_batches):
                     if bseq == ack_msg.batch_seq:
@@ -1248,14 +1255,12 @@ class SessionClient:
                     stream._mark_accepted()
 
         if rejected_by_handle:
-            rejected_set = set(rejected_by_handle)
-            pruned_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
-            for bseq, bhandles in self._pending_batches:
-                remaining_handles = [h for h in bhandles if h not in rejected_set]
-                if remaining_handles:
-                    pruned_batches.append((bseq, remaining_handles))
-            self._pending_batches = pruned_batches
-
+            extra_handles = sorted(rejected_by_handle)
+            logger.warning(
+                "SubmitAck(batch_seq=%d) rejected handle(s) outside matched batch: %s",
+                int(ack_msg.batch_seq),
+                extra_handles,
+            )
             for handle, err_info in rejected_by_handle.items():
                 stream = self._inflight.pop(handle, None)
                 self._decoder.clear_handle(handle)

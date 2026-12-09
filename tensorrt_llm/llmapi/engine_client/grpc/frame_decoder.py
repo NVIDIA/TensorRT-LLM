@@ -108,7 +108,17 @@ def decode_prompt_logprobs_proto(
     max_entries: int = _MAX_CONTINUATION_ENTRIES,
     max_topk_entries: int = _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
 ) -> DecodedPromptLogprobs:
-    """Decode inline columnar bytes of output_pb2.PromptLogprobs into lists."""
+    """Decode inline columnar bytes of ``output_pb2.PromptLogprobs`` into lists.
+
+    Args:
+        plp: ``output_pb2.PromptLogprobs`` protobuf message to decode.
+        max_entries: Upper bound on the end token index ``start + count``.
+        max_topk_entries: Maximum total top-k candidate entries permitted in this piece.
+
+    Raises:
+        EngineProtocolError: If an unsupported ``payload_ref`` is set, bounds are exceeded,
+            or any columnar byte buffer violates the CSR/column length invariants.
+    """
     plp_msg = cast(_PromptLogprobsProto, plp)
     ref_kind = plp_msg.WhichOneof("payload_ref")
     if ref_kind is not None:
@@ -307,7 +317,17 @@ class FrameDecoder:
         *,
         active_handles: Collection[int] | None = None,
     ) -> list[DecodedRow]:
-        """Decode all rows of an output_pb2.Frame or pre-decoded wire_codec.DecodedFrame."""
+        """Decode all rows of an ``output_pb2.Frame`` or pre-decoded ``wire_codec.DecodedFrame``.
+
+        Args:
+            frame: Encoded protobuf frame or pre-decoded columnar frame.
+            active_handles: Optional set of currently active handles; rows for inactive
+                handles are skipped and their assembly state is cleared.
+
+        Clears handle assembly state on ``ROW_FLAG_REQUEST_DONE`` (and skips subsequent rows
+        for that handle within the same frame) or on per-row decode exceptions, and clears
+        per-sequence state on ``FINISH_REASON_ERROR`` rows without ``ROW_FLAG_REQUEST_DONE``.
+        """
         if isinstance(frame, wire_codec.DecodedFrame):
             raw_rows = frame.rows
         else:
@@ -319,13 +339,13 @@ class FrameDecoder:
                 ) from exc
 
         decoded_rows: list[DecodedRow] = []
-        terminated_handles: set[int] = set()
+        done_handles: set[int] = set()
         frame_seq = int(frame.frame_seq)
         iter_first = int(frame.iter_first)
         iter_last = int(frame.iter_last)
 
         for row in raw_rows:
-            if row.handle in terminated_handles or (
+            if row.handle in done_handles or (
                 active_handles is not None and row.handle not in active_handles
             ):
                 self.clear_handle(row.handle)
@@ -341,9 +361,15 @@ class FrameDecoder:
                 self.clear_handle(row.handle)
                 raise
             decoded_rows.append(drow)
-            if drow.is_request_done or drow.finish == pb.common_pb2.FINISH_REASON_ERROR:
-                terminated_handles.add(drow.handle)
+            if drow.is_request_done:
+                done_handles.add(drow.handle)
                 self.clear_handle(drow.handle)
+            elif drow.finish == pb.common_pb2.FINISH_REASON_ERROR:
+                seqs = self._states.get(drow.handle)
+                if seqs is not None:
+                    seqs.pop(drow.seq, None)
+                    if not seqs:
+                        self._states.pop(drow.handle, None)
         return decoded_rows
 
     def _apply_row(
@@ -478,13 +504,13 @@ class FrameDecoder:
             for check_st in states_to_check:
                 if check_st.prompt_logprobs_buf is not None:
                     raise EngineProtocolError(
-                        f"Incomplete PromptLogprobs continuation on terminal row "
-                        f"(handle={row.handle}, seq={check_st.seq})"
+                        f"Incomplete PromptLogprobs continuation for seq={check_st.seq} "
+                        f"at terminal row (handle={row.handle}, seq={row.seq})"
                     )
                 if check_st.time_breakdown_buf is not None:
                     raise EngineProtocolError(
-                        f"Incomplete TimeBreakdown continuation on terminal row "
-                        f"(handle={row.handle}, seq={check_st.seq})"
+                        f"Incomplete TimeBreakdown continuation for seq={check_st.seq} "
+                        f"at terminal row (handle={row.handle}, seq={row.seq})"
                     )
 
         return DecodedRow(

@@ -3346,13 +3346,14 @@ def test_prompt_logprobs_bounds_and_strict_column_validation(
 
     # count=0 accepts either omitted topk_offsets or a single [0] CSR offset, while rejecting
     # non-zero offsets, bad offset lengths, or non-empty data columns.
-    plp_zero_csr = pb.output_pb2.PromptLogprobs(
-        start=0, count=0, topk_offsets=struct.pack("<I", 0), has_more=False
-    )
-    decoded_zero_csr = decode_prompt_logprobs_proto(plp_zero_csr)
-    assert decoded_zero_csr.start == 0
-    assert decoded_zero_csr.ids == []
-    assert decoded_zero_csr.complete is True
+    for empty_offsets in (b"", struct.pack("<I", 0)):
+        plp_zero_csr = pb.output_pb2.PromptLogprobs(
+            start=0, count=0, topk_offsets=empty_offsets, has_more=False
+        )
+        decoded_zero_csr = decode_prompt_logprobs_proto(plp_zero_csr)
+        assert decoded_zero_csr.start == 0
+        assert decoded_zero_csr.ids == []
+        assert decoded_zero_csr.complete is True
 
     plp_zero_bad_offset = pb.output_pb2.PromptLogprobs(
         start=0, count=0, topk_offsets=struct.pack("<I", 1), has_more=False
@@ -3511,7 +3512,8 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     assert decoder.get_state(21, 0) is None
     assert decoder.get_state(21, 1) is None
 
-    # FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE must still clear handle state.
+    # FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE clears only that sequence's state,
+    # keeping sibling sequence state intact until its own terminal / REQUEST_DONE row arrives.
     f_err_start = wire_codec.encode_frame(
         [
             wire_codec.FrameRow(
@@ -3548,7 +3550,7 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     assert len(err_rows) == 1
     assert err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
     assert decoder.get_state(22, 0) is None
-    assert decoder.get_state(22, 1) is None
+    assert decoder.get_state(22, 1) is not None
 
     # Decode exception inside _apply_row cleans up handle state without leaking _states.
     f_bad_row = wire_codec.encode_frame(
@@ -3559,8 +3561,21 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
         decoder.decode(f_bad_row)
     assert decoder.get_state(23, 0) is None
 
-    # Multi-row frame: FINISH_REASON_ERROR on row 0 without REQUEST_DONE must drop subsequent
-    # rows for the same handle in the same frame so sibling state is not re-created and leaked.
+    # Multi-row frame: seq 0 ERROR|SEQ_FINAL does not drop seq 1's ERROR|SEQ_FINAL|REQUEST_DONE
+    # (which preserves seq 1's earlier tokens), while duplicate rows after REQUEST_DONE are skipped
+    # and all handle state is cleared.
+    f_multi_err_init = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24, seq=0, tokens=[11], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=24, seq=1, tokens=[42], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=8,
+    )
+    decoder.decode(f_multi_err_init)
     f_err_and_sibling = wire_codec.encode_frame(
         [
             wire_codec.FrameRow(
@@ -3571,22 +3586,49 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
                 row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
                 extra=pb.output_pb2.RowExtra(
                     error=pb.common_pb2.ErrorInfo(
-                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="fatal row"
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 0 error"
                     )
                 ),
             ),
             wire_codec.FrameRow(
                 handle=24,
                 seq=1,
-                tokens=[42],
-                row_flags=wire_codec.ROW_FLAG_NONE,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 1 done"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="duplicate done"
+                    )
+                ),
             ),
         ],
-        frame_seq=8,
+        frame_seq=9,
     )
     multi_err_rows = decoder.decode(f_err_and_sibling)
-    assert len(multi_err_rows) == 1
-    assert multi_err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert [r.seq for r in multi_err_rows] == [0, 1]
+    assert multi_err_rows[1].is_request_done is True
+    assert multi_err_rows[1].all_token_ids == [42]
     assert decoder.get_state(24, 0) is None
     assert decoder.get_state(24, 1) is None
 
@@ -3652,12 +3694,36 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("connect to fe80::1:2: connection refused", "[fe80::1]:50051")
         == "connect to fe80::1:2: connection refused"
     )
+    assert redact_addresses("fe80::1:2:refused", "[fe80::1]:50051") == "fe80::1:2:refused"
+    assert redact_addresses("fe80::1:refused", "[fe80::1]:50051") == "<engine>:refused"
     assert (
         redact_addresses("connect to 2001:db8::1:2.", "[2001:db8::1]:50051")
         == "connect to 2001:db8::1:2."
     )
     assert (
         redact_addresses("peer:2001:db8::1 refused", "[db8::1]:50051") == "peer:2001:db8::1 refused"
+    )
+    assert redact_addresses("backend::fd00::1 refused", "fd00::1") == "backend::<engine> refused"
+    assert redact_addresses("peer 2001:db8::1 refused", "db8::1") == "peer 2001:db8::1 refused"
+    # Bare IPv6 with configured port or attached zone is redacted without over-matching longer IPs.
+    assert (
+        redact_addresses("engine at fd00::1:50051 is shutting down", "[fd00::1]:50051")
+        == "engine at <engine> is shutting down"
+    )
+    assert (
+        redact_addresses("peer fd00::1%eth0 unreachable", "[fd00::1]:50051")
+        == "peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses("peer fe80::1:8000 down", "[fe80::1%25eth0]:8000") == "peer <engine> down"
+    )
+    assert (
+        redact_addresses("peer fd00::1:8000:Connection refused", "[fd00::1]:8000")
+        == "peer <engine>:Connection refused"
+    )
+    assert (
+        redact_addresses("peer fe80::1:50051 refused", "[::1]:50051")
+        == "peer fe80::1:50051 refused"
     )
     assert (
         redact_addresses("ns::1 and ::1ms and fe80::1%enp0s3", "[::1]:50051")
@@ -3695,12 +3761,23 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     )
     assert (
         redact_addresses("dial fe80::1%eth0:50051 refused", "ipv6:[fe80::1%25eth0]:50051")
-        == "dial <engine>:50051 refused"
+        == "dial <engine> refused"
     )
     assert (
         redact_addresses("fe80::1%eth0:refused", "ipv6:[fe80::1%eth0]:50051") == "<engine>:refused"
     )
     assert redact_addresses("peers ipv6:fd00::1,fd00::2 failed") == "peers <engine> failed"
+    assert (
+        redact_addresses("peers ipv6:%5Bfd00::1%5D:50051,%5Bfd00::2%5D:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,%5Bfd00::2%5D:50052: Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>: Failed"
+    )
+    assert redact_addresses("ipv6:[::1],ipv6:[::2]") == "<engine>,<engine>"
+    assert redact_addresses("ipv6:[::1],retrying") == "<engine>,retrying"
+    assert redact_addresses("ipv6:[::1],face:book") == "<engine>,face:book"
     # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
     assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
     assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
@@ -3732,6 +3809,20 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses(
             "dial unix:///run/engine.sock refused",
             "unix:/run/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/(private)/engine.sock refused",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/(private)/engine.sock refused",
+            "unix:/run/(private)/engine.sock",
         )
         == "dial <engine> refused"
     )
@@ -4069,7 +4160,7 @@ def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
 
 
 def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches() -> None:
-    """SubmitAck(batch_seq=0) rejecting a later batch's handle must not pop/accept batch 0."""
+    """SubmitAck(batch_seq=0) preserves one-to-one FIFO alignment without queue drift."""
 
     async def _run() -> None:
         channel = grpc.aio.insecure_channel("127.0.0.1:1")
@@ -4082,10 +4173,12 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             sess._inflight[2] = s2
             sess._inflight[3] = s3
             sess._pending_batches.append((1, [1]))
-            sess._pending_batches.append((2, [2, 3]))
+            sess._pending_batches.append((2, [2]))
+            sess._pending_batches.append((3, [3]))
 
-            # Unsolicited batch_seq=0 rejection targeting handle 2 (in batch 2, not batch 1).
-            ack_later = pb.common_pb2.SubmitAck(
+            # First batch_seq=0 ack pops head batch 1 (accepting handle 1) and rejects handle 2
+            # by handle without pruning batch 2, preserving FIFO alignment for subsequent acks.
+            ack1 = pb.common_pb2.SubmitAck(
                 batch_seq=0,
                 rejected=[
                     pb.common_pb2.RejectedRequest(
@@ -4096,66 +4189,25 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
                     )
                 ],
             )
-            sess._apply_submit_ack(ack_later)
+            sess._apply_submit_ack(ack1)
 
-            # Handle 2 is rejected and pruned from batch 2, while batch 1 (handle 1) remains
-            # pending and NOT accepted.
+            assert s1.accepted is True
             assert s2.done is True
             assert isinstance(s2._terminal_error, EngineRequestError)
             assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
             assert 2 not in sess._inflight
-            assert s1.accepted is False
             assert s3.accepted is False
-            assert list(sess._pending_batches) == [(1, [1]), (2, [3])]
+            assert list(sess._pending_batches) == [(2, [2]), (3, [3])]
 
-            # A genuine batch_seq=0 ack with rejected handle belonging to batch 1 pops batch 1.
-            ack_first = pb.common_pb2.SubmitAck(
-                batch_seq=0,
-                rejected=[
-                    pb.common_pb2.RejectedRequest(
-                        handle=1,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, message="bad req 1"
-                        ),
-                    )
-                ],
-            )
-            sess._apply_submit_ack(ack_first)
-            assert s1.done is True
-            assert isinstance(s1._terminal_error, EngineRequestError)
-            assert list(sess._pending_batches) == [(2, [3])]
+            # Second batch_seq=0 ack pops batch 2 (handle 2 already rejected); handle 3 stays
+            # pending until the third batch_seq=0 ack arrives.
+            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(3, [3])]
 
-            # Empty batch_seq=0 ack now pops batch 2 and accepts remaining handle 3.
+            # Third batch_seq=0 ack pops batch 3 and accepts handle 3 cleanly with no stale entries.
             sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
             assert s3.accepted is True
-            assert not sess._pending_batches
-
-            # When an unsolicited batch_seq=0 ack rejects the ONLY handle of batch 2, batch 2 is
-            # pruned cleanly so it never lingers as an empty batch ahead of later acks.
-            s4 = RequestStream(sess, 4, pb.common_pb2.PHASE_AGGREGATED)
-            s5 = RequestStream(sess, 5, pb.common_pb2.PHASE_AGGREGATED)
-            sess._inflight[4] = s4
-            sess._inflight[5] = s5
-            sess._pending_batches.append((3, [4]))
-            sess._pending_batches.append((4, [5]))
-            sess._apply_submit_ack(
-                pb.common_pb2.SubmitAck(
-                    batch_seq=0,
-                    rejected=[
-                        pb.common_pb2.RejectedRequest(
-                            handle=5,
-                            error=pb.common_pb2.ErrorInfo(
-                                code=pb.common_pb2.ERROR_CODE_OVERLOADED, message="drop 5"
-                            ),
-                        )
-                    ],
-                )
-            )
-            assert s5.done is True
-            assert s4.accepted is False
-            assert list(sess._pending_batches) == [(3, [4])]
-            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
-            assert s4.accepted is True
             assert not sess._pending_batches
         finally:
             await channel.close()
