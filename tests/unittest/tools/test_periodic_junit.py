@@ -512,6 +512,16 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     [
         ("ordinary", 1, 1, 1),
         ("unit-entry", 1, 2, 2),
+        ("unit-entry-failure", 1, 2, 2),
+        ("builtin-finish-error", 1, 1, 1),
+        ("outer-finish-error", 1, 1, 1),
+        pytest.param(
+            "finish-signal",
+            1,
+            1,
+            1,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires SIGTERM"),
+        ),
         ("ordinary", 10, 1, 1),
         ("retry", 10, 2, 1),
         ("late", 10, 2, 2),
@@ -542,6 +552,10 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     ids=[
         "batch-flushed",
         "completed-unit-entry-metadata",
+        "failed-unit-entry-metadata",
+        "builtin-junit-finish-error",
+        "outer-finish-wrapper-error",
+        "signal-during-finish-metadata",
         "pending-at-finish",
         "failed-publication",
         "finish-hook-report",
@@ -558,8 +572,17 @@ def test_sessionfinish_only_publishes_changed_reports(
     expected_publications: int,
 ) -> None:
     report_relative = "stage/results.xml" if scenario == "checkpoint" else "results.xml"
+    failed_test = scenario in {
+        "unit-entry-failure",
+        "builtin-finish-error",
+        "outer-finish-error",
+        "finish-signal",
+    }
+    unit_entry = scenario == "unit-entry" or failed_test
     (tmp_path / "conftest.py").write_text(
         "import json, os, signal, subprocess, time\n"
+        "import xml.etree.ElementTree as ET\n"
+        "from collections.abc import Iterator\n"
         "from contextlib import contextmanager\n"
         "from pathlib import Path\n"
         "from types import SimpleNamespace\n"
@@ -610,6 +633,14 @@ def test_sessionfinish_only_publishes_changed_reports(
         "    replace(source, destination)\n"
         "    if is_xml:\n"
         "        counts['publications'] += 1\n"
+        "class FinishFailure:\n"
+        "    @pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+        "    def pytest_sessionfinish(self) -> Iterator[None]:\n"
+        "        yield\n"
+        "        completion = ET.parse('results.xml').find(\n"
+        "            \".//property[@name='pytest_session_complete']\").get('value')\n"
+        "        Path('outer-completion').write_text(completion)\n"
+        "        raise RuntimeError('independent outer finish failure')\n"
         "def pytest_configure(config):\n"
         "    global reporter\n"
         "    os.replace = observed_replace\n"
@@ -622,7 +653,11 @@ def test_sessionfinish_only_publishes_changed_reports(
         "            time=lambda: 10.001 if interrupted else 9.999, perf_counter=time.perf_counter)\n"
         "        reporter.suite_start_time = 0\n"
         "    config.pluginmanager.register(reporter, 'periodic-junit')\n"
+        f"    if {scenario!r} == 'outer-finish-error':\n"
+        "        config.pluginmanager.register(FinishFailure(), 'finish-failure')\n"
         "def pytest_sessionfinish(session):\n"
+        f"    if {scenario!r} == 'finish-signal':\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
         f"    if {scenario!r} == 'late':\n"
         "        for phase in ('setup', 'call', 'teardown'):\n"
         "            report = TestReport(nodeid='late.py::test_late', "
@@ -634,38 +669,34 @@ def test_sessionfinish_only_publishes_changed_reports(
         "    os.replace = replace\n"
     )
     (tmp_path / "test_child.py").write_text(
-        "def test_one():\n    pass\n"
+        "def test_one():\n"
+        + ("    assert False, 'ordinary item failure'\n" if failed_test else "    pass\n")
         + ("def test_two():\n    pass\n" if scenario == "checkpoint" else "")
     )
-    helper_root = Path(__file__).resolve().parents[2] / "integration" / "defs" / "utils"
-    tests_root = Path(__file__).resolve().parents[2]
     environment = dict(
-        os.environ,
-        PYTHONPATH=os.pathsep.join((str(helper_root), str(tests_root))),
-        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-        PYTEST_ADDOPTS="",
-        PYTEST_PLUGINS="",
-        TRTLLM_UNITTEST_ENTRY=("unittest/tools/test_child.py" if scenario == "unit-entry" else ""),
+        _reporter_child_environment(),
+        TRTLLM_UNITTEST_ENTRY=("unittest/tools/test_child.py" if unit_entry else ""),
         TRTLLM_UNITTEST_REPORT_ID="periodic-child",
         PROGRESS_SNAPSHOT_SCRIPT=str(
             Path(__file__).resolve().parents[3] / "jenkins/scripts/progress_snapshot.sh"
         ),
     )
+    command = [sys.executable, "-m", "pytest", "-q", "test_child.py"]
+    if scenario == "builtin-finish-error":
+        (tmp_path / "builtin-junit").touch()
+        command.append("--junitxml=builtin-junit/results.xml")
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "test_child.py"],
+        command,
         cwd=tmp_path,
         env=environment,
         capture_output=True,
         text=True,
         timeout=_POLL_TIMEOUT,
     )
-    assert result.returncode == (143 if scenario in {"interrupt", "staging"} else 0), (
-        result.stdout + result.stderr
+    expected_status = (
+        143 if scenario in {"interrupt", "staging", "finish-signal"} else int(failed_test)
     )
-    assert json.loads((tmp_path / "writes.json").read_text()) == {
-        "attempts": expected_attempts,
-        "publications": expected_publications,
-    }
+    assert result.returncode == expected_status, result.stdout + result.stderr
     report_path = tmp_path / report_relative
     report_tree = ET.parse(report_path)
     names = {case.get("name") for case in report_tree.iter("testcase")}
@@ -675,7 +706,7 @@ def test_sessionfinish_only_publishes_changed_reports(
     elif scenario == "checkpoint":
         expected_names.add("test_two")
     assert names == expected_names
-    if scenario == "unit-entry":
+    if unit_entry:
         properties = {
             entry.get("name"): entry.get("value")
             for entry in report_tree.findall(".//testsuite/properties/property")
@@ -683,8 +714,21 @@ def test_sessionfinish_only_publishes_changed_reports(
         assert properties == {
             "unittest_entry": "unittest/tools/test_child.py",
             "unittest_report_id": "periodic-child",
-            "pytest_session_complete": "true",
+            "pytest_session_complete": (
+                "true" if scenario in {"unit-entry", "unit-entry-failure"} else "false"
+            ),
         }
+        assert (report_tree.find(".//failure") is not None) == failed_test
+    if scenario == "builtin-finish-error":
+        assert "FileExistsError:" in result.stdout + result.stderr
+        assert not (tmp_path / "builtin-junit/results.xml").exists()
+    elif scenario == "outer-finish-error":
+        assert "independent outer finish failure" in result.stdout + result.stderr
+        assert (tmp_path / "outer-completion").read_text() == "false"
+    assert json.loads((tmp_path / "writes.json").read_text()) == {
+        "attempts": expected_attempts,
+        "publications": expected_publications,
+    }
     if scenario in {"interrupt", "staging"}:
         assert (tmp_path / "interrupted-writer").exists()
     if scenario == "interrupt":

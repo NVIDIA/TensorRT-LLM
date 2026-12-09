@@ -427,13 +427,29 @@ class PeriodicJUnitXML:
                     pytest.exit.Exception("Test session interrupted",
                                           returncode=128 +
                                           self._termination_signals[0]))
-        elif hook_name == "pytest_sessionfinish" and self._termination_signals:
+        elif hook_name == "pytest_sessionfinish":
             session = kwargs["session"]
-            session.exitstatus = 128 + self._termination_signals[0]
-            if outcome.excinfo is not None:
-                exception = outcome.excinfo[1]
-                if isinstance(exception, pytest.exit.Exception):
-                    exception.returncode = session.exitstatus
+            if self._termination_signals:
+                session.exitstatus = 128 + self._termination_signals[0]
+                if outcome.excinfo is not None:
+                    exception = outcome.excinfo[1]
+                    if isinstance(exception, pytest.exit.Exception):
+                        exception.returncode = session.exitstatus
+            session_complete = (outcome.excinfo is None
+                                and not self._termination_signals
+                                and session.exitstatus in (0, 1)
+                                and session.testscollected > 0
+                                and len(self.finished_nodeids)
+                                == session.testscollected)
+            if self.session_complete != session_complete:
+                self.session_complete = session_complete
+                if os.environ.get("TRTLLM_UNITTEST_ENTRY"):
+                    self._report_dirty = True
+                    try:
+                        self._generate_report(is_final=True)
+                    except Exception as error:
+                        self._log_warning(
+                            f"Error generating final report: {error}")
         elif (hook_name == "pytest_runtest_makereport"
               and self._cancelled_setup_error is not None):
             call = kwargs["call"]
@@ -570,13 +586,6 @@ class PeriodicJUnitXML:
         """Generate final report at session end."""
         self._session_finishing = True
         self._cancelled_setup_error = None
-        session_complete = (exitstatus in (0, 1) and session.testscollected > 0
-                            and len(self.finished_nodeids)
-                            == session.testscollected)
-        if (self.session_complete != session_complete
-                and os.environ.get("TRTLLM_UNITTEST_ENTRY")):
-            self._report_dirty = True
-        self.session_complete = session_complete
         initial_error = None
         try:
             self._generate_report(is_final=True)
