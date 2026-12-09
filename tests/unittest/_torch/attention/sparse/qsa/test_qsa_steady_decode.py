@@ -436,3 +436,56 @@ def test_setup_attention_clears_cached_metadata_on_policy_error(monkeypatch):
         with pytest.raises(ValueError, match="RuntimeHooks.qsa requires the QSA"):
             dm.setup_attention(kv_mgr)
         assert dm.attn_metadata is None
+
+
+@pytest.mark.cpu_only
+def test_copy_changed_block_offsets_declines_when_beam_width_exceeds_one(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 2
+    initial_keys = (b"k0", None)
+    md._steady_block_table_keys = initial_keys
+    calls = []
+    monkeypatch.setattr(
+        qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: calls.append(kw)
+    )
+    assert md._copy_changed_block_offsets(initial_keys) == (False, False)
+    assert calls == []
+    assert md._steady_block_table_keys == initial_keys
+
+
+@pytest.mark.cpu_only
+def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=True)
+    md.beam_width = 1
+    md._seq_lens = torch.ones((1,), dtype=torch.int32)
+    md.request_ids = [7]
+    md._steady_block_table_keys = (b"old0", b"old1")
+    queries = []
+
+    def _mk_mgr(key_val, tag):
+        return SimpleNamespace(
+            batch_block_table_key=lambda req_ids: queries.append(tag) or key_val,
+            host_kv_cache_block_offsets=torch.zeros((1, 1, 1, 4), dtype=torch.int32),
+            index_mapper=SimpleNamespace(
+                get_copy_index=lambda *a: torch.zeros((1,), dtype=torch.int32)
+            ),
+            index_scales=torch.ones((1,), dtype=torch.int32),
+            kv_offset=torch.zeros((1,), dtype=torch.int32),
+        )
+
+    md.kv_cache_manager = _mk_mgr(b"old0", "target")
+    md.draft_kv_cache_manager = _mk_mgr(None, "draft")
+    md.kv_cache_block_offsets = torch.zeros((1, 1, 1, 4), dtype=torch.int32)
+    md.draft_kv_cache_block_offsets = torch.zeros((1, 1, 1, 4), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((1, 4), dtype=torch.int32)
+    md.qsa_draft_block_table = torch.zeros((1, 4), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    md._qsa_draft_attention_pool_id = 0
+    md._qsa_draft_page_index_scale = 1
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+
+    taken = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (False, False)
+    assert md._precomputed_steady_block_table_keys == (b"old0", None)
+    assert queries == ["target", "draft"]
