@@ -67,6 +67,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_query_gemm_rope import (
     csa2_query_gemm_fp8,
     csa2_query_gemm_rope,
+    csa2_query_gemm_rope_prewarm,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
     csa2_scatter_rows,
@@ -702,6 +703,16 @@ class _Attention(nn.Module):
             self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        if (
+            max_num_tokens < _QUERY_ROPE_GEMM_MIN_ROWS
+            or self.hd != 512
+            or self.rd != 64
+            or not self.wq_b.is_cuda
+        ):
+            return 0
+        return csa2_query_gemm_rope_prewarm(self.wq_b.device)
 
     def _index_desc(self, ctx):
         """The index owner's per-row paged descriptors, built once per step for all the layers that read its keys."""
