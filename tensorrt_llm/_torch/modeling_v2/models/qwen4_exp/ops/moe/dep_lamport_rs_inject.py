@@ -86,7 +86,7 @@ only where its whole grid is resident at once (`fin_resident`).
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -191,6 +191,61 @@ def _valid(slot, *, loc=None, ip=None):
     )
 
 
+def _pf_asm(res, args, text, cons, loc, ip):
+    return _hn.llvm.inline_asm(
+        res,
+        [a.ir_value(loc=loc, ip=ip) for a in args],
+        text,
+        cons,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_hn.llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _pf_bulk(addr, nbytes, *, loc=None, ip=None):
+    _pf_asm(
+        None,
+        [cutlass.Int64(addr), cutlass.Int32(nbytes)],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _pf_policy_evl(*, loc=None, ip=None):
+    return cutlass.Int64(
+        _pf_asm(T.i64(), [], "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;", "=l", loc, ip)
+    )
+
+
+@dsl_user_op
+def _pf_bulk_evl(addr, nbytes, pol, *, loc=None, ip=None):
+    _pf_asm(
+        None,
+        [cutlass.Int64(addr), cutlass.Int32(nbytes), cutlass.Int64(pol)],
+        "cp.async.bulk.prefetch.L2.global.L2::cache_hint [$0], $1, $2;",
+        "l,r,l",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _pf_line(addr, *, loc=None, ip=None):
+    _pf_asm(None, [cutlass.Int64(addr)], "prefetch.global.L2 [$0];", "l", loc, ip)
+
+
+@dsl_user_op
+def _pf_line_evl(addr, *, loc=None, ip=None):
+    _pf_asm(None, [cutlass.Int64(addr)], "prefetch.global.L2::evict_last [$0];", "l", loc, ip)
+
+
 def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int):
     """The runner's finalize of gathered row `g` (Int64) at columns `[col, col + 8)` as a bf16
     vector (traced inline: loops over constants only). Every load is issued before the chain."""
@@ -242,6 +297,10 @@ def _rs_inject_kernel(
     g2_base: cutlass.Int64,
     e2p_base: cutlass.Int64,
     fw_base: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
     WORLD_SIZE: cutlass.Constexpr[int],
@@ -255,6 +314,7 @@ def _rs_inject_kernel(
     PDL: cutlass.Constexpr[bool],
     FOLD: cutlass.Constexpr[bool],
     AHEAD: cutlass.Constexpr[int],
+    PF_MODE: cutlass.Constexpr[int],
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row. `FOLD`: the receive sums as it polls (the module
@@ -419,6 +479,43 @@ def _rs_inject_kernel(
         gs.append(mInj[row, stream].to(cutlass.Float32))
     shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, one)
     gate_v = mGate[row].to(cutlass.Float32)
+
+    # Optional cross-layer L2 prefetch of next layer weights during NVLink peer wait (pure hint, 0 bit diff)
+    if cutlass.const_expr(PF_MODE != 0):
+        _PF_CHUNK: cutlass.Constexpr = 16384
+        if cutlass.const_expr(PF_MODE == 1 or PF_MODE == 2):
+            if tidx == 0:
+                pol = _pf_policy_evl() if cutlass.const_expr(PF_MODE == 2) else cutlass.Int64(0)
+                for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
+                    if pnb > cutlass.Int32(0):
+                        nchunks = (pnb + cutlass.Int32(_PF_CHUNK - 1)) // cutlass.Int32(_PF_CHUNK)
+                        idx = bidx
+                        while idx < nchunks:
+                            off = cutlass.Int64(idx) * cutlass.Int64(_PF_CHUNK)
+                            rem = pnb - cutlass.Int32(off)
+                            sz = cutlass.Int32(_PF_CHUNK)
+                            if rem < cutlass.Int32(_PF_CHUNK):
+                                sz = rem
+                            if sz >= cutlass.Int32(16):
+                                if cutlass.const_expr(PF_MODE == 1):
+                                    _pf_bulk(pbase + off, sz)
+                                else:
+                                    _pf_bulk_evl(pbase + off, sz, pol)
+                            idx = idx + grid_n
+        else:
+            tid_g = bidx * bdim + tidx
+            str_g = grid_n * bdim
+            for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
+                if pnb > cutlass.Int32(0):
+                    nlines = (pnb + cutlass.Int32(127)) // cutlass.Int32(128)
+                    idx = tid_g
+                    while idx < nlines:
+                        off = cutlass.Int64(idx) * cutlass.Int64(128)
+                        if cutlass.const_expr(PF_MODE == 3):
+                            _pf_line(pbase + off)
+                        else:
+                            _pf_line_evl(pbase + off)
+                        idx = idx + str_g
 
     # ---- the receive and the ring's chain: bf16 after every add (the reduce-scatter's).
     first = []
@@ -612,6 +709,10 @@ def _rs_inject(
     eps: cutlass.Float32,
     e2p_base: cutlass.Int64,
     fw_base: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
@@ -627,6 +728,7 @@ def _rs_inject(
     FOLD: cutlass.Constexpr[bool],
     MIN_CTAS: cutlass.Constexpr[int],
     AHEAD: cutlass.Constexpr[int],
+    PF_MODE: cutlass.Constexpr[int],
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -649,6 +751,10 @@ def _rs_inject(
         input_tensor.iterator.toint(),
         e2p_base,
         fw_base,
+        pf0_base,
+        pf0_bytes,
+        pf1_base,
+        pf1_bytes,
         N,
         LOCAL_RANK,
         WORLD_SIZE,
@@ -662,6 +768,7 @@ def _rs_inject(
         PDL,
         FOLD,
         AHEAD,
+        PF_MODE,
     )
     if cutlass.const_expr(MIN_CTAS > 0):
         kernel.launch(
@@ -700,7 +807,9 @@ def fold_by_default(rank: int, world: int, order) -> bool:
 
 def _compile(key):
     rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, *more = key
-    fold, min_ctas, ahead = (tuple(more) + (0,))[:3] if more else (False, 0, 0)
+    fold, min_ctas, ahead, pf_mode = (
+        (tuple(more) + (False, 0, 0, 0))[:4] if more else (False, 0, 0, 0)
+    )
     if fold and not _folds(rank, world, order):
         raise ValueError(f"fold: sum order {tuple(order)} is not rank {rank}'s poll order")
     fn = _COMPILED.get(key)
@@ -748,6 +857,10 @@ def _compile(key):
         cutlass.Float32(1e-6),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int32(0),
+        cutlass.Int64(p),
+        cutlass.Int32(0),
         make_fake_stream(),
         hidden,
         rank,
@@ -763,6 +876,7 @@ def _compile(key):
         bool(fold),
         int(min_ctas),
         int(ahead),
+        int(pf_mode),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -828,6 +942,33 @@ class RsInject:
     fin_fns: dict
     topk: int
     pdl: bool
+    fold: bool = False
+    pf_fns: dict = field(default_factory=dict)
+
+    def ensure_pf_compiled(self, pf_mode: int) -> None:
+        m = int(pf_mode)
+        if m in self.pf_fns:
+            return
+        trip = self.trip
+        step = trip.steps is not None
+        fold_k = (True, FIN_CTAS_PER_SM, FOLD_PROBE_AHEAD) if self.fold else (False, 0, 0)
+        fns_m, fin_m = {}, {}
+        for spp in self.fns:
+            base = (
+                trip.rank,
+                trip.world,
+                trip.buffer.device.index,
+                trip.hidden,
+                self.hc_count,
+                trip.order,
+                spp,
+            )
+            fns_m[spp] = _compile((*base, step, False, int(self.topk), False, False, 0, 0, m))
+            if spp in self.fin_fns:
+                fin_m[spp] = _compile(
+                    (*base, step, True, int(self.topk), bool(self.pdl), *fold_k, m)
+                )
+        self.pf_fns[m] = (fns_m, fin_m)
 
     def spp(self, rows: int) -> int:
         return streams_per_cta(rows, self.hc_count, self.layouts)
@@ -907,7 +1048,9 @@ class RsInject:
             return f"index map {tuple(e2p.shape)} {e2p.dtype}"
         return None
 
-    def _launch(self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w):
+    def _launch(
+        self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, pf_spans=None
+    ):
         rows, width = hc.shape
         hc_out = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
         normed = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
@@ -916,6 +1059,12 @@ class RsInject:
         # The launch's index on the workspace, as a reduce-scatter would take it.
         index = None if trip.steps is None else trip.steps.next(trip, stream)
         gate = gate_logits.reshape(rows, -1) if gate_logits.dim() == 1 else gate_logits
+        p0 = p1 = 0
+        n0 = n1 = 0
+        if pf_spans:
+            p0, n0 = pf_spans[0]
+            if len(pf_spans) >= 2:
+                p1, n1 = pf_spans[1]
         fn(
             src,
             trip.peer_buffers,
@@ -936,28 +1085,54 @@ class RsInject:
             float(eps),
             0 if e2p is None else e2p.data_ptr(),
             0 if w is None else w.data_ptr(),
+            int(p0),
+            int(n0),
+            int(p1),
+            int(n1),
             stream,
         )
         if trip.steps is not None and index is None:
             trip.advance(1, stream)
         return hc_out, normed
 
-    def run(self, partial, hc, inject, norm_weight, eps: float, shared, gate_logits) -> tuple:
+    def run(
+        self, partial, hc, inject, norm_weight, eps: float, shared, gate_logits, pf_cfg=None
+    ) -> tuple:
         """`[W * R, H]` partials on every rank + the next site's operands -> `(hc_out, normed)`,
         both fresh `[R, C * H]`: what `reduce_scatter(partial)` followed by
         `qwen4_exp_hc_inject_norm(hc, routed, inject, norm_weight, eps, C, shared, gate_logits)`
         returns. The caller has asked `refuses` and joined the stream that wrote `shared` /
         `gate_logits`."""
-        fn = self.fns[self.spp(hc.shape[0])]
+        spp = self.spp(hc.shape[0])
+        if pf_cfg is not None and pf_cfg[1]:
+            m, spans = int(pf_cfg[0]), pf_cfg[1]
+            if m not in self.pf_fns:
+                self.ensure_pf_compiled(m)
+            fn = self.pf_fns[m][0][spp]
+            return self._launch(
+                fn, partial, hc, inject, norm_weight, eps, shared, gate_logits, None, None, spans
+            )
+        fn = self.fns[spp]
         return self._launch(
             fn, partial, hc, inject, norm_weight, eps, shared, gate_logits, None, None
         )
 
-    def run_fin(self, g2, w, e2p, hc, inject, norm_weight, eps: float, shared, gate_logits):
+    def run_fin(
+        self, g2, w, e2p, hc, inject, norm_weight, eps: float, shared, gate_logits, pf_cfg=None
+    ):
         """`run` over the runner's unfinalized output of the group's `W * R` gathered rows (`g2` its
         permuted FC2 rows, `w` the routing weights, `e2p` the expanded -> permuted map): the same
         `(hc_out, normed)`."""
-        fn = self.fin_fns[self.spp(hc.shape[0])]
+        spp = self.spp(hc.shape[0])
+        if pf_cfg is not None and pf_cfg[1]:
+            m, spans = int(pf_cfg[0]), pf_cfg[1]
+            if m not in self.pf_fns:
+                self.ensure_pf_compiled(m)
+            fn = self.pf_fns[m][1][spp]
+            return self._launch(
+                fn, g2, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, spans
+            )
+        fn = self.fin_fns[spp]
         return self._launch(fn, g2, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w)
 
 
@@ -996,6 +1171,7 @@ def build(
         fin_fns=fin_fns,
         topk=int(topk),
         pdl=bool(pdl and fin),
+        fold=bool(fold),
     )
 
 

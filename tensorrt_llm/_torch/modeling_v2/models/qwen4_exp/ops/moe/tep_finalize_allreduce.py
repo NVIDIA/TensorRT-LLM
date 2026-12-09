@@ -500,6 +500,116 @@ def _st_f32_pred(addr: Int64, r_idx: Int32, num_rows: Int32, val: Float32, *, lo
     )
 
 
+# ---- Cross-layer L2 prefetch helpers (Mechanism A1, pure cache hints, 0 bit diff) ----
+@dsl_user_op
+def _pf_bulk(addr: Int64, nbytes: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_v(addr, loc, ip), _v(nbytes, loc, ip)],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _pf_policy_evl(*, loc=None, ip=None) -> Int64:
+    return Int64(
+        _asm(T.i64(), [], "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;", "=l", loc, ip)
+    )
+
+
+@dsl_user_op
+def _pf_bulk_evl(addr: Int64, nbytes: Int32, pol: Int64, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_v(addr, loc, ip), _v(nbytes, loc, ip), _v(pol, loc, ip)],
+        "cp.async.bulk.prefetch.L2.global.L2::cache_hint [$0], $1, $2;",
+        "l,r,l",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _pf_line(addr: Int64, *, loc=None, ip=None) -> None:
+    _asm(None, [_v(addr, loc, ip)], "prefetch.global.L2 [$0];", "l", loc, ip)
+
+
+@dsl_user_op
+def _pf_line_evl(addr: Int64, *, loc=None, ip=None) -> None:
+    _asm(None, [_v(addr, loc, ip)], "prefetch.global.L2::evict_last [$0];", "l", loc, ip)
+
+
+_PF_CHUNK = 16384
+
+
+@cute.jit
+def _emit_ar_prefetch(
+    tidx: Int32,
+    cta: Int32,
+    row_idx: Int32,
+    grid_rows: Int32,
+    p0: Int64,
+    n0: Int64,
+    p1: Int64,
+    n1: Int64,
+    p2: Int64,
+    n2: Int64,
+    ctas_per_row: cutlass.Constexpr[int],
+    threads: cutlass.Constexpr[int],
+    pf_mode: cutlass.Constexpr[int],
+    pf_max_chunks: cutlass.Constexpr[int],
+):
+    """Issue capped fire-and-forget L2 prefetch over up to 3 static weight spans during NVLink poll.
+    Capped at `pf_max_chunks` 16KB chunks per CTA so small-batch CTAs never stall retirement on TMA drain."""
+    cta_id = row_idx * Int32(ctas_per_row) + cta
+    n_ctas = grid_rows * Int32(ctas_per_row)
+    pol = _pf_policy_evl() if cutlass.const_expr(pf_mode == 2) else Int64(0)
+    if cutlass.const_expr(pf_mode == 1 or pf_mode == 2):
+        if tidx == Int32(0):
+            issued = Int32(0)
+            for ptr, nb64 in ((p0, n0), (p1, n1), (p2, n2)):
+                nb = Int32(nb64)
+                if nb > Int32(0):
+                    nchunks = (nb + Int32(_PF_CHUNK - 1)) // Int32(_PF_CHUNK)
+                    idx = cta_id
+                    while idx < nchunks:
+                        if issued < Int32(pf_max_chunks):
+                            off = Int64(idx) * Int64(_PF_CHUNK)
+                            rem = nb - Int32(off)
+                            sz = Int32(_PF_CHUNK)
+                            if rem < Int32(_PF_CHUNK):
+                                sz = rem
+                            if sz >= Int32(16):
+                                if cutlass.const_expr(pf_mode == 1):
+                                    _pf_bulk(ptr + off, sz)
+                                else:
+                                    _pf_bulk_evl(ptr + off, sz, pol)
+                            issued = issued + Int32(1)
+                        idx = idx + n_ctas
+    else:
+        max_lines: cutlass.Constexpr = max(1, pf_max_chunks * (_PF_CHUNK // 128) // threads)
+        issued = Int32(0)
+        tid = cta_id * Int32(threads) + tidx
+        stride = n_ctas * Int32(threads)
+        for ptr, nb64 in ((p0, n0), (p1, n1), (p2, n2)):
+            nb = Int32(nb64)
+            if nb > Int32(0):
+                nlines = (nb + Int32(127)) // Int32(128)
+                idx = tid
+                while idx < nlines:
+                    if issued < Int32(max_lines):
+                        off = Int64(idx) * Int64(128)
+                        if cutlass.const_expr(pf_mode == 3):
+                            _pf_line(ptr + off)
+                        else:
+                            _pf_line_evl(ptr + off)
+                        issued = issued + Int32(1)
+                    idx = idx + stride
+
+
 def _ss_units(chunk: int) -> int:
     """Partial-sum slots per (row, stream) for deferred-rstd `hc_first_ss` (multiple of 4)."""
     ctas = HIDDEN // int(chunk)
@@ -769,12 +879,15 @@ class _Kernel:
         row_base: int = 0,
         fuse_hc: bool = False,
         ext_shared: bool = False,
+        pf_mode: int = 0,
+        pf_max_chunks: int = 24,
     ):
         assert HIDDEN % chunk == 0 and chunk % 8 == 0
         assert world in (4, 8), world
         assert not (plain and has_shared), "the plain sum takes no shared addend"
         assert not (has_shared and ext_shared), "quarter and external shared are mutually exclusive"
         assert not (ext_shared and not fuse_hc), "ext_shared requires fuse_hc"
+        assert not (fuse_hc and pf_mode != 0), "fuse_hc and pf_mode are mutually exclusive"
         self.rank = int(rank)
         self.world = int(world)
         self.hidden = HIDDEN
@@ -789,6 +902,8 @@ class _Kernel:
         self.has_shared = bool(has_shared)
         self.fuse_hc = bool(fuse_hc)
         self.ext_shared = bool(ext_shared)
+        self.pf_mode = int(pf_mode)
+        self.pf_max_chunks = int(pf_max_chunks)
 
     @cute.jit
     def __call__(
@@ -928,6 +1043,23 @@ class _Kernel:
         _publish(self, local, bufs, cur_slot, row, col)
         if cutlass.const_expr(self.use_pdl and not self.early):
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.pf_mode != 0 and not self.fuse_hc):
+            _emit_ar_prefetch(
+                tidx,
+                cta,
+                row,
+                grid_rows,
+                hc_in,
+                inj,
+                norm_w,
+                hc_out,
+                y_out,
+                ss_out,
+                self.hidden // self.chunk,
+                self.threads,
+                self.pf_mode,
+                self.pf_max_chunks,
+            )
         _reduce_store_clean(
             self,
             local,
@@ -1007,6 +1139,24 @@ def _twoshot_run(
 
     if k.use_pdl and not k.early:
         cute.arch.griddepcontrol_launch_dependents()
+
+    if k.pf_mode != 0 and not k.fuse_hc:
+        _emit_ar_prefetch(
+            tidx,
+            cta,
+            lr,
+            rpr,
+            hc_in,
+            inj,
+            norm_w,
+            hc_out,
+            y_out,
+            ss_out,
+            k.hidden // k.chunk,
+            k.threads,
+            k.pf_mode,
+            k.pf_max_chunks,
+        )
 
     rs_addrs = [own + _offset(k, cur_slot, p, rs_row, col) for p in peers]
     got_rs = _poll3(*rs_addrs, tag="RS") if k.world == 4 else _poll7(*rs_addrs, tag="RS")
@@ -1118,6 +1268,8 @@ class _TwoShotKernel:
         world: int = WORLD,
         fuse_hc: bool = False,
         ext_shared: bool = False,
+        pf_mode: int = 0,
+        pf_max_chunks: int = 24,
     ):
         assert HIDDEN % chunk == 0 and chunk % 8 == 0
         assert world in (4, 8), world
@@ -1125,6 +1277,7 @@ class _TwoShotKernel:
         assert not (plain and has_shared), "the plain sum takes no shared addend"
         assert not (has_shared and ext_shared), "quarter and external shared are mutually exclusive"
         assert not (ext_shared and not fuse_hc), "ext_shared requires fuse_hc"
+        assert not (fuse_hc and pf_mode != 0), "fuse_hc and pf_mode are mutually exclusive"
         self.rank = int(rank)
         self.world = int(world)
         self.hidden = HIDDEN
@@ -1139,6 +1292,8 @@ class _TwoShotKernel:
         self.has_shared = bool(has_shared)
         self.fuse_hc = bool(fuse_hc)
         self.ext_shared = bool(ext_shared)
+        self.pf_mode = int(pf_mode)
+        self.pf_max_chunks = int(pf_max_chunks)
 
     @cute.jit
     def __call__(
@@ -1307,6 +1462,8 @@ def _compile(
     row_base: int = 0,
     fuse_hc: bool = False,
     ext_shared: bool = False,
+    pf_mode: int = 0,
+    pf_max_chunks: int = 24,
 ):
     """The compiled launch of one shape, once a process."""
     key = (
@@ -1322,6 +1479,8 @@ def _compile(
         int(row_base),
         bool(fuse_hc),
         bool(ext_shared),
+        int(pf_mode),
+        int(pf_max_chunks) if pf_mode else 0,
     )
     fn = _COMPILED.get(key)
     if fn is None:
@@ -1339,6 +1498,8 @@ def _compile(
                 world,
                 fuse_hc=fuse_hc,
                 ext_shared=ext_shared,
+                pf_mode=pf_mode,
+                pf_max_chunks=pf_max_chunks,
             )
         else:
             kern = _Kernel(
@@ -1353,6 +1514,8 @@ def _compile(
                 row_base,
                 fuse_hc=fuse_hc,
                 ext_shared=ext_shared,
+                pf_mode=pf_mode,
+                pf_max_chunks=pf_max_chunks,
             )
         z64, z32 = Int64(0), Int32(0)
         state_fake = cute_runtime.make_fake_compact_tensor(
@@ -1410,6 +1573,88 @@ class TepFinar:
     fn_hc_ext: object = None
     fn_hc_ext_mid: object = None
     fn_hc_ext_2shot: object = None
+    pf_fns: dict | None = None
+
+    def ensure_pf_compiled(self, pf_mode: int, pf_max_chunks: int = 24) -> None:
+        if self.pf_fns is None:
+            self.pf_fns = {}
+        key = (int(pf_mode), int(pf_max_chunks))
+        if key not in self.pf_fns:
+            has_sh = self.fn_shared is not None
+            self.pf_fns[key] = (
+                _compile(
+                    self.rank,
+                    self.chunk,
+                    self.use_pdl,
+                    self.early,
+                    False,
+                    world=self.world,
+                    row_base=0,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+                _compile(
+                    self.rank,
+                    CHUNK_MID,
+                    self.use_pdl,
+                    self.early,
+                    False,
+                    world=self.world,
+                    row_base=_MID_ROW_BASE,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+                _compile(
+                    self.rank,
+                    self.ts_chunk,
+                    self.use_pdl,
+                    self.early,
+                    False,
+                    world=self.world,
+                    two_shot=True,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+                _compile(
+                    self.rank,
+                    self.chunk,
+                    self.use_pdl,
+                    self.early,
+                    True,
+                    world=self.world,
+                    row_base=0,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                )
+                if has_sh
+                else None,
+                _compile(
+                    self.rank,
+                    CHUNK_MID,
+                    self.use_pdl,
+                    self.early,
+                    True,
+                    world=self.world,
+                    row_base=_MID_ROW_BASE,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                )
+                if has_sh
+                else None,
+                _compile(
+                    self.rank,
+                    self.ts_chunk,
+                    self.use_pdl,
+                    self.early,
+                    True,
+                    world=self.world,
+                    two_shot=True,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                )
+                if has_sh
+                else None,
+            )
 
     def ss_units(self, rows: int) -> int:
         r = int(rows)
@@ -1673,7 +1918,7 @@ class TepFinar:
             and gate.data_ptr() % 2 == 0
         )
 
-    def __call__(self, fc2, wts, perm, rows: int, slot: int, shared=None, gate=None):
+    def __call__(self, fc2, wts, perm, rows: int, slot: int, shared=None, gate=None, pf_cfg=None):
         with_shared = shared is not None or gate is not None
         if not (
             self.takes(fc2, wts, perm, rows)
@@ -1700,15 +1945,37 @@ class TepFinar:
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
         p8 = self.peers + (0,) * (8 - len(self.peers))
         r = int(rows)
-        if r >= self.twoshot_min_rows:
-            grid_rows = (r + self.world - 1) // self.world
-            launch_fn = self.fn_shared_2shot if with_shared else self.fn_2shot
-        elif r <= self.small_max_rows:
-            grid_rows = r
-            launch_fn = self.fn_shared if with_shared else self.fn
-        else:
-            grid_rows = r
-            launch_fn = self.fn_shared_mid if with_shared else self.fn_mid
+        pf_args = (0, 0, 0, 0, 0, 0)
+        if pf_cfg is not None:
+            pf_mode, spans, pf_max_chunks = pf_cfg
+            if spans:
+                key = (int(pf_mode), int(pf_max_chunks))
+                if self.pf_fns is None or key not in self.pf_fns:
+                    self.ensure_pf_compiled(int(pf_mode), int(pf_max_chunks))
+                f_sm, f_md, f_2s, fs_sm, fs_md, fs_2s = self.pf_fns[key]
+                s3 = list(spans[:3]) + [(0, 0)] * (3 - min(len(spans), 3))
+                pf_args = (s3[0][0], s3[0][1], s3[1][0], s3[1][1], s3[2][0], s3[2][1])
+                if r >= self.twoshot_min_rows:
+                    grid_rows = (r + self.world - 1) // self.world
+                    launch_fn = fs_2s if with_shared else f_2s
+                elif r <= self.small_max_rows:
+                    grid_rows = r
+                    launch_fn = fs_sm if with_shared else f_sm
+                else:
+                    grid_rows = r
+                    launch_fn = fs_md if with_shared else f_md
+            else:
+                pf_cfg = None
+        if pf_cfg is None:
+            if r >= self.twoshot_min_rows:
+                grid_rows = (r + self.world - 1) // self.world
+                launch_fn = self.fn_shared_2shot if with_shared else self.fn_2shot
+            elif r <= self.small_max_rows:
+                grid_rows = r
+                launch_fn = self.fn_shared if with_shared else self.fn
+            else:
+                grid_rows = r
+                launch_fn = self.fn_shared_mid if with_shared else self.fn_mid
         launch_fn(
             fc2.data_ptr(),
             fc2.stride(0) * 2,
@@ -1732,12 +1999,7 @@ class TepFinar:
             self.state,
             r,
             int(grid_rows),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            *pf_args,
         )
         return out
 
@@ -1917,6 +2179,48 @@ class TepTpSum:
     fn_hc: object = None
     fn_hc_mid: object = None
     fn_hc_2shot: object = None
+    pf_fns: dict | None = None
+
+    def ensure_pf_compiled(self, pf_mode: int, pf_max_chunks: int = 24) -> None:
+        if self.pf_fns is None:
+            self.pf_fns = {}
+        key = (int(pf_mode), int(pf_max_chunks))
+        if key not in self.pf_fns:
+            self.pf_fns[key] = (
+                _compile(
+                    self.rank,
+                    self.chunk,
+                    self.use_pdl,
+                    self.early,
+                    plain=True,
+                    world=self.world,
+                    row_base=0,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+                _compile(
+                    self.rank,
+                    CHUNK_MID,
+                    self.use_pdl,
+                    self.early,
+                    plain=True,
+                    world=self.world,
+                    row_base=_MID_ROW_BASE,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+                _compile(
+                    self.rank,
+                    self.ts_chunk,
+                    self.use_pdl,
+                    self.early,
+                    plain=True,
+                    world=self.world,
+                    two_shot=True,
+                    pf_mode=pf_mode,
+                    pf_max_chunks=pf_max_chunks,
+                ),
+            )
 
     def ss_units(self, rows: int) -> int:
         r = int(rows)
@@ -2053,7 +2357,7 @@ class TepTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, _slot=None) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, _slot=None, pf_cfg=None) -> torch.Tensor:
         """`x`'s sum over the group. Collective: every rank calls it at the same point with the
         same rows; the slots come from per-regime device counters, safe in eager or graph replay."""
         if not self.takes(x):
@@ -2064,18 +2368,43 @@ class TepTpSum:
         rows = int(x.shape[0])
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
         p8 = self.peers + (0,) * (8 - len(self.peers))
-        if rows >= self.twoshot_min_rows:
-            grid_rows = (rows + self.world - 1) // self.world
-            launch_fn = self.fn_2shot
-            ctr_ptr = self.counters_2shot.data_ptr()
-        elif rows <= self.small_max_rows:
-            grid_rows = rows
-            launch_fn = self.fn
-            ctr_ptr = self.counters.data_ptr()
-        else:
-            grid_rows = rows
-            launch_fn = self.fn_mid
-            ctr_ptr = self.counters_mid.data_ptr()
+        pf_args = (0, 0, 0, 0, 0, 0)
+        if pf_cfg is not None:
+            pf_mode, spans, pf_max_chunks = pf_cfg
+            if spans:
+                key = (int(pf_mode), int(pf_max_chunks))
+                if self.pf_fns is None or key not in self.pf_fns:
+                    self.ensure_pf_compiled(int(pf_mode), int(pf_max_chunks))
+                f_sm, f_md, f_2s = self.pf_fns[key]
+                s3 = list(spans[:3]) + [(0, 0)] * (3 - min(len(spans), 3))
+                pf_args = (s3[0][0], s3[0][1], s3[1][0], s3[1][1], s3[2][0], s3[2][1])
+                if rows >= self.twoshot_min_rows:
+                    grid_rows = (rows + self.world - 1) // self.world
+                    launch_fn = f_2s
+                    ctr_ptr = self.counters_2shot.data_ptr()
+                elif rows <= self.small_max_rows:
+                    grid_rows = rows
+                    launch_fn = f_sm
+                    ctr_ptr = self.counters.data_ptr()
+                else:
+                    grid_rows = rows
+                    launch_fn = f_md
+                    ctr_ptr = self.counters_mid.data_ptr()
+            else:
+                pf_cfg = None
+        if pf_cfg is None:
+            if rows >= self.twoshot_min_rows:
+                grid_rows = (rows + self.world - 1) // self.world
+                launch_fn = self.fn_2shot
+                ctr_ptr = self.counters_2shot.data_ptr()
+            elif rows <= self.small_max_rows:
+                grid_rows = rows
+                launch_fn = self.fn
+                ctr_ptr = self.counters.data_ptr()
+            else:
+                grid_rows = rows
+                launch_fn = self.fn_mid
+                ctr_ptr = self.counters_mid.data_ptr()
         launch_fn(
             x.data_ptr(),
             x.stride(0) * 2,
@@ -2099,12 +2428,7 @@ class TepTpSum:
             self.state,
             rows,
             int(grid_rows),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            *pf_args,
         )
         return out
 
@@ -2253,9 +2577,18 @@ class TepFinalizeAllReduce(OpWrapper):
     """
 
     def __call__(
-        self, fc2, wts, perm, rows: int, slot: int, finar: TepFinar, shared=None, gate=None
+        self,
+        fc2,
+        wts,
+        perm,
+        rows: int,
+        slot: int,
+        finar: TepFinar,
+        shared=None,
+        gate=None,
+        pf_cfg=None,
     ) -> torch.Tensor:
-        return finar(fc2, wts, perm, rows, slot, shared, gate)
+        return finar(fc2, wts, perm, rows, slot, shared, gate, pf_cfg=pf_cfg)
 
     def reference(self, operands_in_rank_order) -> torch.Tensor:
         """Collective (the documented exception to mirroring `__call__`): every rank's

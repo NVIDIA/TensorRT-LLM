@@ -763,6 +763,7 @@ _DP_GQA_PACKED_QUADS_128 = os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_
 
 
 def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs):
+    _pf_cfg = kwargs.pop("pf_cfg", None)
     if (
         _HC_INJ_SPP1
         and block_out is not None
@@ -798,7 +799,9 @@ def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args
                     hc_inject_norm_spp1,
                 )
 
-                return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
+                return hc_inject_norm_spp1(
+                    hc, block_out, inject, norm_w, eps, hc_count, pf_cfg=_pf_cfg
+                )
             if (
                 shared is not None
                 and gate is not None
@@ -818,7 +821,7 @@ def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args
                 )
 
                 return hc_inject_norm_spp1(
-                    hc, block_out, inject, norm_w, eps, hc_count, shared, gate
+                    hc, block_out, inject, norm_w, eps, hc_count, shared, gate, pf_cfg=_pf_cfg
                 )
     return _stock_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs)
 
@@ -4702,7 +4705,7 @@ def _dp_rs_inject_next(
 _RS_INJECT_REFUSED: set = set()
 
 
-def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side):
+def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side, pf_cfg=None):
     """The launch the round trip makes in place of its reduce-scatter (`tail(partial)`): it joins
     the side stream first (the fused kernel reads the shared expert's output and gate logit
     before it polls) and returns `_RsInjected`, or None where this call's operands are not in the
@@ -4719,7 +4722,9 @@ def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side):
             if why is not None:
                 raise RuntimeError(f"{DP_MOE_FIN_RS_ENV}: the runner's output: {why}")
             main.wait_stream(side)
-            return _RsInjected(*rsi.rs.run_fin(*partial, hc, inject, norm, core.eps, shared, gate))
+            return _RsInjected(
+                *rsi.rs.run_fin(*partial, hc, inject, norm, core.eps, shared, gate, pf_cfg=pf_cfg)
+            )
         why = rsi.rs.refuses(partial, hc, inject, norm, shared, gate)
         if why is not None:
             if (hc.shape[0], why) not in _RS_INJECT_REFUSED:
@@ -4729,7 +4734,9 @@ def _rs_inject_tail(core, rsi: _DpRsInject, site, operands, main, side):
                 )
             return None
         main.wait_stream(side)
-        return _RsInjected(*rsi.rs.run(partial, hc, inject, norm, core.eps, shared, gate))
+        return _RsInjected(
+            *rsi.rs.run(partial, hc, inject, norm, core.eps, shared, gate, pf_cfg=pf_cfg)
+        )
 
     return tail
 
@@ -5118,7 +5125,7 @@ def _dp_ownk_build(core, pk: _DpPack, st, device, dist) -> None:
 
 
 def _dp_pack_block(
-    core, pk: _DpPack, x, L, rs_next, shared_expert, forked, main, side, pre_gug=None
+    core, pk: _DpPack, x, L, rs_next, shared_expert, forked, main, side, pre_gug=None, pf_cfg=None
 ):
     """`_moe_block` over the packed gather (`DP_MOE_PACK_GATHER_ENV`): the owner's router, the
     packed gather, the shared expert on the side stream, the routing-only front, the pre-routed
@@ -5184,7 +5191,9 @@ def _dp_pack_block(
             _Unfinalized(out[0], wts, st.views[g][layer][0].view(g, core.topk)) if fin else out[0]
         )
     if rsi is not None:
-        fused = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side)(partial)
+        fused = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side, pf_cfg=pf_cfg)(
+            partial
+        )
         if fused is not None:
             return fused, True
     return dep_lamport_round_trip(partial, core._lamport_trip, True), False
@@ -6641,6 +6650,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             _tep_tpsum_bind(self, self._tep_tpsum)
         if getattr(self, "_tep_hc_fuse", None) is None and device.type == "cuda":
             self._tep_hc_fuse = _tep_hc_fuse_build(self, device)
+        if getattr(self, "_xlayer_pf", None) is None and device.type == "cuda":
+            self._xlayer_pf = _xlayer_pf_build(self, device)
         if device.type == "cuda" and not one_rank:
             logger.info(_decode_forms(self))
 
@@ -10101,10 +10112,13 @@ class _TepTpSumOp:
     def __init__(self, op, stock):
         self.op, self.stock = op, stock
         self.pending = None
+        self.pf_cfg = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         pend = self.pending
         self.pending = None
+        pf_cfg = self.pf_cfg
+        self.pf_cfg = None
         if pend is not None and self.op.takes(x):
             hc_in, inj, norm_w = pend
             if (
@@ -10120,7 +10134,349 @@ class _TepTpSumOp:
                 return _SiteBFolded(*self.op.fused_hc(x, hc_in, inj, norm_w))
         if not self.op.takes(x):
             return self.stock(x)
-        return self.op(x)
+        return self.op(x, pf_cfg=pf_cfg)
+
+
+# ---- Cross-Layer Weight L2 Prefetch (`TRTLLM_QWEN4_EXP_XLAYER_PF`, default off) ----
+XLAYER_PF_ENV = "TRTLLM_QWEN4_EXP_XLAYER_PF"
+_XLPF_MECH_MODES = {
+    "a2_bulk": ("a2", 1),
+    "a2_evl": ("a2", 2),
+    "a2_pf": ("a2", 3),
+    "a2_pfevl": ("a2", 4),
+    "a2_bulk4w": ("a2", 5),
+    "a1_bulk": ("a1", 1),
+    "a1_evl": ("a1", 2),
+    "a1_pf": ("a1", 3),
+    "a1_pfevl": ("a1", 4),
+    "dep_bulk": ("dep", 1),
+    "dep_evl": ("dep", 2),
+    "dep_pf": ("dep", 3),
+    "dep_pfevl": ("dep", 4),
+}
+
+
+def _xlpf_span(t: torch.Tensor | None, cap_bytes: int | None = None) -> tuple[int, int] | None:
+    """Return `(ptr, nbytes)` (16B aligned, multiple of 16) for contiguous backing storage of `t` or `t.t()`."""
+    if t is None:
+        return None
+    v = t if t.is_contiguous() else t.t()
+    if not v.is_contiguous():
+        return None
+    ptr = int(v.data_ptr())
+    if ptr % 16 != 0:
+        return None
+    nb = int(v.numel()) * int(v.element_size())
+    if cap_bytes is not None and cap_bytes > 0:
+        nb = min(nb, int(cap_bytes))
+    nb = (nb // 16) * 16
+    return (ptr, nb) if nb > 0 else None
+
+
+class _XLayerPrefetch:
+    """Pre-resolved per-layer cross-layer L2 prefetch spans & launch metadata (0 bit diff)."""
+
+    __slots__ = (
+        "raw",
+        "family",
+        "mode",
+        "targets",
+        "lo",
+        "hi",
+        "cap_bytes",
+        "max_chunks",
+        "chunk",
+        "site_a",
+        "site_b",
+        "site_b_sharded",
+        "site_b_min_rows",
+        "quarter_rows",
+        "seen",
+    )
+
+    def __init__(
+        self,
+        raw,
+        family,
+        mode,
+        targets,
+        lo,
+        hi,
+        cap_bytes,
+        max_chunks,
+        chunk,
+        site_a,
+        site_b,
+        site_b_sharded,
+        site_b_min_rows,
+        quarter_rows,
+    ):
+        self.raw = raw
+        self.family = family
+        self.mode = mode
+        self.targets = targets
+        self.lo = lo
+        self.hi = hi
+        self.cap_bytes = cap_bytes
+        self.max_chunks = max_chunks
+        self.chunk = chunk
+        self.site_a = site_a
+        self.site_b = site_b
+        self.site_b_sharded = site_b_sharded
+        self.site_b_min_rows = site_b_min_rows
+        self.quarter_rows = quarter_rows
+        self.seen = set()
+
+    def takes(self, rows: int) -> bool:
+        return self.lo <= rows <= self.hi
+
+    def a2_site_a(self, layer_idx: int, rows: int):
+        if self.family != "a2" or not self.takes(rows):
+            return None
+        spans = self.site_a.get(layer_idx)
+        if not spans:
+            return None
+        key = ("a2_A", rows)
+        if key not in self.seen:
+            self.seen.add(key)
+            logger.info(f"[XLAYER_PF] engaged Site-A ({self.raw}) at rows={rows}")
+        return (self.mode, spans, self.chunk)
+
+    def a2_site_b(self, layer_idx: int, rows: int):
+        if self.family != "a2" or not self.takes(rows) or rows < self.site_b_min_rows:
+            return None
+        spans = (
+            self.site_b_sharded.get(layer_idx)
+            if (rows in self.quarter_rows and layer_idx in self.site_b_sharded)
+            else self.site_b.get(layer_idx)
+        )
+        if not spans:
+            return None
+        key = ("a2_B", rows)
+        if key not in self.seen:
+            self.seen.add(key)
+            logger.info(f"[XLAYER_PF] engaged Site-B ({self.raw}) at rows={rows}")
+        return (self.mode, spans, self.chunk)
+
+    def a1_site_a(self, next_layer_idx: int, rows: int):
+        if self.family != "a1" or not self.takes(rows):
+            return None
+        spans = self.site_a.get(next_layer_idx)
+        if not spans:
+            return None
+        key = ("a1_A", rows)
+        if key not in self.seen:
+            self.seen.add(key)
+            logger.info(f"[XLAYER_PF] engaged A1 Site-A ({self.raw}) at rows={rows}")
+        return (self.mode, spans, self.max_chunks)
+
+    def a1_site_b(self, layer_idx: int, rows: int):
+        if self.family != "a1" or not self.takes(rows) or rows < self.site_b_min_rows:
+            return None
+        spans = (
+            self.site_b_sharded.get(layer_idx)
+            if (rows in self.quarter_rows and layer_idx in self.site_b_sharded)
+            else self.site_b.get(layer_idx)
+        )
+        if not spans:
+            return None
+        key = ("a1_B", rows)
+        if key not in self.seen:
+            self.seen.add(key)
+            logger.info(f"[XLAYER_PF] engaged A1 Site-B ({self.raw}) at rows={rows}")
+        return (self.mode, spans, self.max_chunks)
+
+    def dep_site_a(self, next_layer_idx: int, rows: int):
+        if self.family != "dep" or not self.takes(rows):
+            return None
+        spans = self.site_a.get(next_layer_idx)
+        if not spans:
+            return None
+        key = ("dep_A", rows)
+        if key not in self.seen:
+            self.seen.add(key)
+            logger.info(f"[XLAYER_PF] engaged DEP Site-A ({self.raw}) at rows={rows}")
+        return (self.mode, spans)
+
+
+def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
+    """Parse `XLAYER_PF_ENV` once after weight load, resolve per-layer contiguous weight spans,
+    and eagerly precompile all prefetch kernels so CUDA-graph capture never JIT-compiles.
+    Syntax: `auto` | `1` | `<mech>:<targets>[@lo:hi][,cap=<MiB>][,maxc=<K>]`.
+
+    Verified auto-gated settings (SM103, zero bit difference):
+      - DEP8/DEP16 (`dp_size > 1`):           `dep_evl:up_inproj@16:64,cap=18`  (25.4 MB/L, -0.082..-0.112 ms)
+      - TEP4 (`dp_size == 1, tp_size == 4`):  `a2_evl:inprojA@20:64`            (21.4 MB/L, -0.077..-0.085 ms)
+      - TEP8 (`dp_size == 1, tp_size >= 8`):  `a2_evl:inprojA@20:128`           (11.6 MB/L, -0.047..-0.061 ms)
+    """
+    raw = os.environ.get(XLAYER_PF_ENV, "").strip()
+    if raw in ("", "0", "off", "false"):
+        return None
+    if raw.lower() in ("auto", "1", "on", "true"):
+        dp_sz = int(getattr(core, "dp_size", 1) or 1)
+        tp_sz = int(getattr(getattr(core, "mapping", None), "tp_size", 1) or 1)
+        if dp_sz > 1:
+            raw = "dep_evl:up_inproj@16:64,cap=18"
+        elif tp_sz >= 8:
+            raw = "a2_evl:inprojA@20:128"
+        elif tp_sz >= 4:
+            raw = "a2_evl:inprojA@20:64"
+        else:
+            return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    head = parts[0]
+    opts = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        opts[k.strip()] = v.strip()
+    spec, _, win = head.partition("@")
+    mech, sep, targets = spec.partition(":")
+    if not sep or mech not in _XLPF_MECH_MODES:
+        raise ValueError(
+            f"{XLAYER_PF_ENV}={raw!r}: expected <mech>:<targets>[@lo:hi][,cap=MiB][,maxc=K], "
+            f"mech in {sorted(_XLPF_MECH_MODES)}"
+        )
+    valid_targets = {
+        "optAB",
+        "allAB",
+        "inprojA",
+        "allA",
+        "denseB",
+        "up_inproj",
+        "inproj_only",
+        "optAB_nohc",
+        "up_inproj_dB",
+    }
+    if targets not in valid_targets:
+        raise ValueError(f"{XLAYER_PF_ENV}={raw!r}: targets must be in {sorted(valid_targets)}")
+    family, mode = _XLPF_MECH_MODES[mech]
+    if win:
+        lo_s, _, hi_s = win.partition(":")
+        lo, hi = int(lo_s), int(hi_s) if hi_s else 128
+    else:
+        lo, hi = (20, 128) if family == "a2" else (4, 128)
+    cap_mb = float(opts.get("cap", "32" if family == "dep" else "0"))
+    cap_bytes = int(cap_mb * 1024 * 1024) if cap_mb > 0 else None
+    max_chunks = int(opts.get("maxc", "24"))
+    chunk = int(opts.get("chunk", "16384"))
+
+    layers = core._decode._layers
+    hc_active_bytes = (core.hc_lowrank + core.hc_count) * core.stream * 2
+    inproj_rel = getattr(core, "_inproj_release", None) or {}
+    rf = getattr(core, "_router_front", None)
+    rf_mids = getattr(rf, "mids", {}) if rf is not None else {}
+    fin = getattr(core, "_tep_finar", None)
+    fin_sh = getattr(fin, "shared", None) if fin is not None else None
+    quarter_rows = frozenset(fin_sh.rows) if fin_sh is not None else frozenset()
+    quarters = fin_sh.quarters if fin_sh is not None else {}
+
+    site_a, site_b, site_b_sharded = {}, {}, {}
+    want_a = targets in (
+        "optAB",
+        "allAB",
+        "inprojA",
+        "allA",
+        "up_inproj",
+        "inproj_only",
+        "optAB_nohc",
+        "up_inproj_dB",
+    )
+    want_b = targets in ("optAB", "allAB", "denseB", "optAB_nohc", "up_inproj_dB")
+    site_b_min_rows = 36 if targets in ("optAB", "optAB_nohc", "up_inproj_dB") else lo
+
+    for i, L in enumerate(layers):
+        if want_a and i > 0 and i != core.ple_layer:
+            # Resolve actual in_proj tensor read by decode GEMM (respecting _inproj_release copy if any)
+            in_t = L.in_proj if L.in_proj is not None else L.attn_in
+            rel_ents = inproj_rel.get(i)
+            if rel_ents:
+                first_ent = next(iter(rel_ents.values()))
+                if getattr(first_ent, "w", None) is not None:
+                    in_t = first_ent.w
+            sp_in = _xlpf_span(in_t, cap_bytes)
+            sp_f = _xlpf_span(L.ahc_first, hc_active_bytes)
+            sp_u = _xlpf_span(L.ahc_up)
+            if targets in ("inprojA", "inproj_only", "optAB_nohc"):
+                arr = [sp_in]
+            elif targets in ("up_inproj", "up_inproj_dB"):
+                arr = [sp_in, sp_u]
+            else:
+                # Gate-0 proved in_proj FIRST + ahc_first + ahc_up achieves highest L2 retention
+                arr = [sp_in, sp_f, sp_u]
+            arr = tuple(x for x in arr if x is not None)
+            if arr:
+                site_a[i] = arr
+
+        if want_b:
+            rt_mw = rf_mids.get(L.router.data_ptr())
+            rt_t = getattr(rt_mw, "w", None) if rt_mw is not None else L.router
+            sp_rt = _xlpf_span(rt_t)
+            sp_gu = _xlpf_span(L.sh_gug)
+            sp_dn = _xlpf_span(L.sh_dn)
+            sp_mu = _xlpf_span(L.mhc_up)
+            if targets in ("denseB", "optAB_nohc", "up_inproj_dB"):
+                arr_b = [sp_gu, sp_dn, sp_rt]
+            else:
+                arr_b = [sp_gu, sp_dn, sp_rt, sp_mu]
+            arr_b = tuple(x for x in arr_b if x is not None)
+            if arr_b:
+                site_b[i] = arr_b
+            qpair = quarters.get(L.sh_gug.data_ptr())
+            if qpair is not None:
+                sp_qgu = _xlpf_span(qpair[0])
+                sp_qdn = _xlpf_span(qpair[1])
+                arr_bq = (
+                    [sp_qgu, sp_qdn, sp_rt]
+                    if targets in ("denseB", "optAB_nohc", "up_inproj_dB")
+                    else [sp_qgu, sp_qdn, sp_rt, sp_mu]
+                )
+                arr_bq = tuple(x for x in arr_bq if x is not None)
+                if arr_bq:
+                    site_b_sharded[i] = arr_bq
+
+    # Precompile kernels eagerly so CUDA-graph capture never JITs
+    if family == "a2":
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+            precompile_hc_inj_pf,
+        )
+
+        precompile_hc_inj_pf(device, core.hidden, core.hc_count, mode, chunk)
+    elif family == "a1":
+        if fin is not None:
+            fin.op.ensure_pf_compiled(mode, max_chunks)
+        tpsum = getattr(core, "_tep_tpsum", None)
+        if tpsum is not None:
+            tpsum.ensure_pf_compiled(mode, max_chunks)
+    elif family == "dep":
+        rsi = getattr(core, "_rs_inject", None)
+        if rsi is not None:
+            rsi.rs.ensure_pf_compiled(mode)
+
+    avg_a = sum(sum(nb for _, nb in sp) for sp in site_a.values()) / max(1, len(site_a)) / 1e6
+    avg_b = sum(sum(nb for _, nb in sp) for sp in site_b.values()) / max(1, len(site_b)) / 1e6
+    rk = core.dp_rank if core.dp_size > 1 else getattr(getattr(core, "mapping", None), "tp_rank", 0)
+    logger.info(
+        f"[XLAYER_PF] enabled ({XLAYER_PF_ENV}={raw}): rank={rk}, family={family}, mode={mode}, "
+        f"targets={targets}, rows={lo}..{hi}, siteB_min_rows={site_b_min_rows}, "
+        f"siteA={len(site_a)}L (avg {avg_a:.1f} MB), siteB={len(site_b)}L (avg {avg_b:.1f} MB), "
+        f"cap_mb={cap_mb:.1f}, max_chunks={max_chunks}"
+    )
+    return _XLayerPrefetch(
+        raw,
+        family,
+        mode,
+        targets,
+        lo,
+        hi,
+        cap_bytes,
+        max_chunks,
+        chunk,
+        site_a,
+        site_b,
+        site_b_sharded,
+        site_b_min_rows,
+        quarter_rows,
+    )
 
 
 TEP_FINAR_HC_FUSE_ENV = "TRTLLM_QWEN4_EXP_TEP_FINAR_HC_FUSE"
@@ -10491,6 +10847,7 @@ def _tep_finar_routed(
     late_shared=None,
     hc_next=None,
     ext_shared_operands=None,
+    pf_cfg=None,
 ):
     """A tep4/tep8 captured block's routed experts summed over the group in one launch (the route
     front, the runner without its finalize, `tep_finalize_allreduce`), or None where the block
@@ -10552,9 +10909,9 @@ def _tep_finar_routed(
         core._side_stream.wait_stream(torch.cuda.current_stream())
         late_shared()
     if quarter is None:
-        return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op)
+        return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, pf_cfg=pf_cfg)
     torch.cuda.current_stream().wait_stream(core._side_stream)
-    return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, *quarter)
+    return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, *quarter, pf_cfg=pf_cfg)
 
 
 def _routed_experts(
@@ -12266,6 +12623,7 @@ def _moe_block(
     decode_gemm=None,
     rs_next=None,
     return_permuted: bool = False,
+    pf_cfg=None,
 ) -> tuple:
     """One MoE layer: NVFP4 routed experts plus the replicated bf16 shared expert, left
     uncombined. Returns `(routed, gate_logits, shared)`: the next `qwen4_exp_hc_inject_norm`
@@ -12363,6 +12721,7 @@ def _moe_block(
             ext_shared_operands=(
                 _ext_sh_ops if (tep_hc_next is not None and quarter is None) else None
             ),
+            pf_cfg=pf_cfg,
         )
         if type(routed) is _SiteBFolded:
             return routed, None, None
@@ -12412,16 +12771,23 @@ def _moe_block(
         and torch.cuda.is_current_stream_capturing()
     ):
         # `DP_MOE_PACK_GATHER_ENV`: the packed gather in place of the bf16 one (None: not here).
-        if (
-            _PACK_FUSED_RS
-            and not forked
-            and not (decode_gemm is not None and L.sh_gu_g is not None)
-        ):
-            packed = _dp_pack_block(
-                core, pk, x, L, rs_next, shared_expert, forked, main, side, pre_gug=_pre_gug
-            )
-        else:
-            packed = _dp_pack_block(core, pk, x, L, rs_next, shared_expert, forked, main, side)
+        packed = _dp_pack_block(
+            core,
+            pk,
+            x,
+            L,
+            rs_next,
+            shared_expert,
+            forked,
+            main,
+            side,
+            pre_gug=(
+                _pre_gug
+                if (not forked and not (decode_gemm is not None and L.sh_gu_g is not None))
+                else None
+            ),
+            pf_cfg=pf_cfg,
+        )
         if packed is not None:
             routed, joined = packed
             if joined:
@@ -12454,7 +12820,7 @@ def _moe_block(
         if rsi is None:
             routed = core.expert_sum(window, x, pad_rows)
         else:
-            tail = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side)
+            tail = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side, pf_cfg=pf_cfg)
             routed = core.expert_sum(window, x, pad_rows, tail)
             if type(routed) is _RsInjected:
                 # Joined in front of the fused launch; nothing is left for the next site.
@@ -16478,6 +16844,7 @@ class DecodeTarget:
         normed=None,
         moe=None,
         release=False,
+        pf_cfg=None,
     ):
         """One hyper-connection site: the previous block's injection (none at the stack's first
         site and after the PLE add), this site's grouped norm and its mixer. Returns `(hc, mixed,
@@ -16554,6 +16921,7 @@ class DecodeTarget:
                 gate_logits,
                 topk_w,
                 topk_rows,
+                pf_cfg=pf_cfg,
             )
         mixed, inject = _hc_mixer(core, normed, first, up, with_inject, release)
         return hc, mixed, inject
@@ -17117,7 +17485,7 @@ class DecodeTarget:
             x_post, fused_sigmoid_gate_mul_add(routed, gate_logits, shared), inject
         )
 
-    def _hc_moe_site(self, hc, block_out, inject, L: _LayerWeights):
+    def _hc_moe_site(self, hc, block_out, inject, L: _LayerWeights, pf_cfg=None):
         """`_hc_site` at an MoE site (always with injection). Under attention TP (or at one
         rank) it also returns the routed experts' NVFP4 input (linear scales at the layer's FC1
         input global scale), written by the mixer's own last launch; under attention DP the
@@ -17161,13 +17529,21 @@ class DecodeTarget:
             )
             return hc, mixed, inject, (xq, xsf)
         hc, normed = qwen4_exp_hc_inject_norm(
-            hc, block_out, inject, L.mhc_norm, core.eps, core.hc_count
+            hc, block_out, inject, L.mhc_norm, core.eps, core.hc_count, pf_cfg=pf_cfg
         )
         mixed, inject, fp4 = _hc_moe_mixer(core, normed, L)
         return hc, mixed, inject, fp4
 
     def _moe(
-        self, x, L: _LayerWeights, pad_rows: int, fp4, fold: bool, captured: bool, rs_next=None
+        self,
+        x,
+        L: _LayerWeights,
+        pad_rows: int,
+        fp4,
+        fold: bool,
+        captured: bool,
+        rs_next=None,
+        pf_cfg=None,
     ) -> tuple:
         """One decode MoE block, left uncombined for the next site: `(routed, (gate_logits,
         shared, topk_weights, topk_rows))`. With `fold` (one rank, where the window is the whole
@@ -17181,7 +17557,7 @@ class DecodeTarget:
         router_mm = _decode_router_mid(core, L, captured)
         if not fold:
             routed, gate_logits, shared = _moe_block(
-                core, x, L, pad_rows, fp4, router_mm, core.decode_mm, rs_next
+                core, x, L, pad_rows, fp4, router_mm, core.decode_mm, rs_next, pf_cfg=pf_cfg
             )
             if type(routed) is _RsInjected or (gate_logits is None and shared is None):
                 return routed, None
@@ -17718,6 +18094,7 @@ class DecodeTarget:
         rs_normed = None
         # A tep4 rank's PLE front runs beside the layers before the PLE layer.
         ple_front = self._ple_fork(input_ids, ple_state, is_verify) if self._ple_forks() else None
+        xpf = getattr(core, "_xlayer_pf", None) if md.is_cuda_graph else None
         for i, L in enumerate(layers):
             normed, rs_normed = rs_normed, None
             if i == core.ple_layer:
@@ -17732,6 +18109,11 @@ class DecodeTarget:
             # `DP_INPROJ_RELEASE_ENV`: where the block's input projection runs on the PDL bf16
             # GEMM (`q_in`, None with the switch off), site A releases its dependents early.
             q_in = _inproj_release_at(core, i, num_tokens)
+            _pf_a2_a = (
+                xpf.a2_site_a(i, num_tokens)
+                if (xpf is not None and i > 0 and i != core.ple_layer)
+                else None
+            )
             hc, mixed, inject = self._hc_site(
                 hc,
                 block_out,
@@ -17743,6 +18125,7 @@ class DecodeTarget:
                 normed,
                 moe,
                 release=q_in is not None,
+                pf_cfg=_pf_a2_a,
             )
             # `DP_OUT_PROJ_INJECT_ENV` / `TEP_FINAR_HC_FUSE`: where this layer's site B folds,
             # the residual and injection ride the output projection (DEP) or TepTpSum (TEP).
@@ -17757,6 +18140,18 @@ class DecodeTarget:
             )
             if tep_b_armed:
                 core.tp_sum.pending = (hc, inject, L.mhc_norm)
+            _pf_tpsum = (
+                xpf.a1_site_b(i, num_tokens)
+                if (
+                    xpf is not None
+                    and not armed
+                    and not tep_b_armed
+                    and isinstance(core.tp_sum, _TepTpSumOp)
+                )
+                else None
+            )
+            if _pf_tpsum is not None:
+                core.tp_sum.pf_cfg = _pf_tpsum
             try:
                 if core.is_attn[i]:
                     block_out = self._attention_block(
@@ -17781,7 +18176,10 @@ class DecodeTarget:
                     _siteb_disarm(core)
                 if tep_b_armed:
                     core.tp_sum.pending = None
-            hc, mixed, inject, fp4 = self._hc_moe_site(hc, block_out, inject, L)
+                if _pf_tpsum is not None:
+                    core.tp_sum.pf_cfg = None
+            _pf_a2_b = xpf.a2_site_b(i, num_tokens) if xpf is not None else None
+            hc, mixed, inject, fp4 = self._hc_moe_site(hc, block_out, inject, L, pf_cfg=_pf_a2_b)
             _rs_n = _dp_rs_inject_next(
                 core, md.is_cuda_graph, pad_rows, num_tokens, i, layers, S.fhc_norm, hc, inject
             )
@@ -17795,6 +18193,12 @@ class DecodeTarget:
                 and i + 1 != core.ple_layer
             ):
                 _rs_n = (hc, inject, layers[i + 1].ahc_norm)
+            _pf_moe = None
+            if xpf is not None and i + 1 < len(layers) and i + 1 != core.ple_layer:
+                if xpf.family == "a1":
+                    _pf_moe = xpf.a1_site_a(i + 1, num_tokens)
+                elif xpf.family == "dep":
+                    _pf_moe = xpf.dep_site_a(i + 1, num_tokens)
             block_out, moe = self._moe(
                 mixed,
                 L,
@@ -17803,6 +18207,7 @@ class DecodeTarget:
                 core.moe_fold and i + 1 != core.ple_layer,
                 md.is_cuda_graph,
                 _rs_n,
+                pf_cfg=_pf_moe,
             )
             if type(block_out) is _RsInjected:
                 # The block's reduce-scatter injected and normalized for the next site.
