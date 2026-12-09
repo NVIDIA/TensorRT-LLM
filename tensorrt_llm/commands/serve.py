@@ -1969,6 +1969,10 @@ def serve(
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
 
+    if enable_prompt_embeds and is_visual_gen:
+        raise click.UsageError(
+            "--enable_prompt_embeds is not supported by VisualGen.")
+
     if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
         raise click.UsageError(
             "Runtime controls are only supported by the HTTP "

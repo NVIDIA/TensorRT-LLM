@@ -2028,6 +2028,15 @@ class ResponsesRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _refuse_prompt_embeds(cls, data: Any) -> Any:
+        """Refuse ``prompt_embeds``, which the unknown-field allowance would drop."""
+        if isinstance(data, dict) and "prompt_embeds" in data:
+            raise ValueError("/v1/responses does not accept prompt_embeds; "
+                             "send them to /v1/completions.")
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _null_top_level_fields_mean_unset(cls, data):
         """Drop explicitly-null top-level fields so they take their defaults.
 

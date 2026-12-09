@@ -15,11 +15,13 @@ import httpx
 import pytest
 import torch
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.prompt_embeds import (
     DISABLED_MESSAGE,
@@ -272,6 +274,12 @@ def test_completion_request_validation(
     assert response.status_code == 400
     assert match in response.text
     assert server.generator.generate_calls == []
+
+
+def test_responses_request_refuses_prompt_embeds() -> None:
+    """/v1/responses refuses prompt_embeds rather than dropping it as an unknown field."""
+    with pytest.raises(ValidationError, match="prompt_embeds"):
+        ResponsesRequest(model="m", input="hello", prompt_embeds="AAAA")
 
 
 def test_chat_rejected_when_disabled(serve_env: ServeTestEnv) -> None:
