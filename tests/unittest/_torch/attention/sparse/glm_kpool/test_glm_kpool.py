@@ -454,13 +454,15 @@ def _slot_table_manager(slots):
 
 
 def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
     from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
     slots = {7: [20, 21], 9: [30]}
     manager = _slot_table_manager(slots)
     prepared = object.__new__(Glm5NextMamba2Metadata)
     prepared.glm_block_tables = torch.zeros(4, 8, dtype=torch.long)
-    prepared._glm_block_tables_cpu = torch.zeros(4, 8, dtype=torch.long)
+    prepared._glm_block_tables_cpu = torch.zeros(3, 4, 8, dtype=torch.long)
+    prepared._glm_staging_slot = 0
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[40, 31]),
@@ -471,16 +473,24 @@ def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
     with (
         patch.object(KimiK3MambaMetadata, "prepare"),
         patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step") as base_step,
+        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
+        patch.object(
+            glm_metadata,
+            "prefer_pinned",
+            side_effect=AssertionError("hot path must reuse pre-allocated staging buffer"),
+        ),
     ):
         prepared.prepare(metadata)
         assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 1
 
-        # No request started a block: nothing is staged again.
+        # No request started a block: nothing is staged again and ring slot stays put.
         manager.get_batch_slot_tables.reset_mock()
         prepared.prepare_steady_gen_step(metadata)
         manager.get_batch_slot_tables.assert_not_called()
+        assert prepared._glm_staging_slot == 1
 
-        # Request 9 starts its second block in a steady decode step.
+        # Request 9 starts its second block in a steady decode step (rotates ring slot 1 -> 2).
         slots[9].append(31)
         manager.kv_cache_map[9].num_blocks = 2
         metadata.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[42, 33])
@@ -488,18 +498,20 @@ def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
         manager.get_batch_slot_tables.assert_called_once_with([9])
         assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 31, 0]]
         assert prepared.glm_cached_lens_host == [42, 33]
+        assert prepared._glm_staging_slot == 2
 
         # The row is current again: the next step leaves it alone.
         manager.get_batch_slot_tables.reset_mock()
         prepared.prepare_steady_gen_step(metadata)
         manager.get_batch_slot_tables.assert_not_called()
 
-        # Shrinking a row zeroes trailing slots so stale IDs cannot linger.
+        # Shrinking a row zeroes trailing slots and wraps ring slot 2 -> 0.
         slots[9].pop()
         manager.kv_cache_map[9].num_blocks = 1
         prepared.prepare_steady_gen_step(metadata)
         manager.get_batch_slot_tables.assert_called_once_with([9])
         assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert prepared._glm_staging_slot == 0
         assert base_step.call_count == 4
 
 
@@ -512,46 +524,6 @@ def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
     with patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"):
         prepared.prepare_steady_gen_step(metadata)
     manager.get_batch_slot_tables.assert_not_called()
-
-
-def test_steady_gen_step_rotates_preallocated_staging_ring():
-    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
-    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
-
-    slots = {7: [20], 9: [30]}
-    manager = _slot_table_manager(slots)
-    prepared = object.__new__(Glm5NextMamba2Metadata)
-    prepared.glm_block_tables = torch.zeros(4, 8, dtype=torch.long)
-    ring = [torch.zeros(4, 8, dtype=torch.long) for _ in range(3)]
-    prepared._glm_block_tables_cpu_ring = ring
-    prepared._glm_block_tables_cpu = ring[0]
-    prepared._glm_staging_slot = 0
-
-    metadata = SimpleNamespace(
-        kv_cache_manager=manager,
-        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[10, 10]),
-        request_ids=[7, 9],
-        seq_lens=torch.ones(2, dtype=torch.long),
-        num_contexts=0,
-    )
-    with (
-        patch.object(KimiK3MambaMetadata, "prepare"),
-        patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"),
-        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
-        patch.object(
-            glm_metadata,
-            "prefer_pinned",
-            side_effect=AssertionError("hot path must reuse pre-allocated pinned staging ring"),
-        ),
-    ):
-        prepared.prepare(metadata)
-        assert prepared._glm_staging_slot == 1
-        for next_slot, expected_ring_slot in ((31, 2), (32, 0), (33, 1)):
-            slots[9].append(next_slot)
-            manager.kv_cache_map[9].num_blocks = len(slots[9])
-            prepared.prepare_steady_gen_step(metadata)
-            assert prepared._glm_staging_slot == expected_ring_slot
-    assert prepared.glm_block_tables[1, :4].tolist() == [30, 31, 32, 33]
 
 
 @pytest.mark.parametrize("heads", [16, 64])

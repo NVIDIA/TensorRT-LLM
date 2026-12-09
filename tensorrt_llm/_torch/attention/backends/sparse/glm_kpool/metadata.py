@@ -23,27 +23,18 @@ from tensorrt_llm._utils import prefer_pinned
 
 from .cache_manager import Glm5NextCacheManager
 
+_GLM_STAGING_RING_SIZE = 3
+
 
 class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
-    # Pre-allocated pinned staging ring rotated across async H2D copies so
-    # overlap-scheduled steps never overwrite an in-flight source or trigger
-    # per-step pinned allocations.
-    _GLM_STAGING_RING_SIZE: int = 3
-    # Blocks of each request that its staged row of glm_block_tables covers
-    # (None until prepare() has staged the table).
-    _glm_staged_num_blocks: list[int] | None = None
-    _glm_block_tables_cpu_ring: list[torch.Tensor] | None = None
-    _glm_staging_slot: int = 0
-
     def __init__(self, max_batch_size: int, chunk_size: int, max_num_tokens: int) -> None:
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
         self.glm_block_tables: torch.Tensor | None = None
         self._glm_block_tables_cpu: torch.Tensor | None = None
-        self._glm_block_tables_cpu_ring = None
-        self._glm_staging_slot = 0
+        self._glm_staging_slot: int = 0
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
-        self._glm_staged_num_blocks = None
+        self._glm_staged_num_blocks: list[int] | None = None
 
     def _glm_ensure_tables(self, width: int) -> None:
         width = max(1, int(width))
@@ -51,12 +42,13 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             self.glm_block_tables = torch.zeros(
                 self.max_batch_size, width, dtype=torch.long, device="cuda"
             )
-            pinned = prefer_pinned()
-            self._glm_block_tables_cpu_ring = [
-                torch.zeros(self.max_batch_size, width, dtype=torch.long, pin_memory=pinned)
-                for _ in range(self._GLM_STAGING_RING_SIZE)
-            ]
-            self._glm_block_tables_cpu = self._glm_block_tables_cpu_ring[0]
+            self._glm_block_tables_cpu = torch.zeros(
+                _GLM_STAGING_RING_SIZE,
+                self.max_batch_size,
+                width,
+                dtype=torch.long,
+                pin_memory=prefer_pinned(),
+            )
             self._glm_staging_slot = 0
         elif self.glm_block_tables.shape[1] < width:
             raise RuntimeError(
@@ -66,13 +58,13 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             )
 
     def _glm_next_staging(self) -> torch.Tensor:
-        ring = self._glm_block_tables_cpu_ring
-        if not ring:
-            assert self._glm_block_tables_cpu is not None
-            return self._glm_block_tables_cpu
-        staging = ring[self._glm_staging_slot]
-        self._glm_staging_slot = (self._glm_staging_slot + 1) % len(ring)
-        return staging
+        buf = self._glm_block_tables_cpu
+        assert buf is not None
+        if buf.ndim == 2:
+            return buf
+        slot = getattr(self, "_glm_staging_slot", 0)
+        self._glm_staging_slot = (slot + 1) % buf.shape[0]
+        return buf[slot]
 
     def prepare(self, attn_metadata) -> None:
         manager = attn_metadata.kv_cache_manager
@@ -135,10 +127,15 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         re-stages the KV block table.
         """
         super().prepare_steady_gen_step(attn_metadata)
-        staged = self._glm_staged_num_blocks
+        staged = getattr(self, "_glm_staged_num_blocks", None)
         manager = attn_metadata.kv_cache_manager
         request_ids = attn_metadata.request_ids
-        if not staged or self.glm_block_tables is None or manager is None or request_ids is None:
+        if (
+            not staged
+            or getattr(self, "glm_block_tables", None) is None
+            or manager is None
+            or request_ids is None
+        ):
             return
         kv_params = getattr(attn_metadata, "kv_cache_params", None)
         if kv_params is not None and kv_params.num_cached_tokens_per_seq is not None:
