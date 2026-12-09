@@ -1561,6 +1561,32 @@ class GroupedOutputMXFP8Runner(TunableRunner):
         )
 
 
+def grouped_output_mxfp8_ready(
+    device: torch.device, rows: int, weight: torch.Tensor, quantize_output: bool
+) -> bool:
+    """Whether ``grouped_output_mxfp8`` can run without compiling during CUDA graph capture."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    groups, rank, depth = weight.shape
+    runner = GroupedOutputMXFP8Runner(quantize_output)
+    store = (
+        runner.kernel_cache
+        if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
+        else _COMPILED
+    )
+    for cfg in (
+        _default_grouped_output_tactic(rows),
+        *(
+            _GROUPED_OUTPUT_TACTICS[i]
+            for i in _valid_grouped_output_tactics(rows, rank, quantize_output)
+        ),
+    ):
+        _, key = _grouped_output_lookup(device.index, cfg, rank, depth, groups, quantize_output)
+        if key is not None and key in store:
+            return True
+    return False
+
+
 def grouped_output_mxfp8(
     output: torch.Tensor,
     positions: torch.Tensor,

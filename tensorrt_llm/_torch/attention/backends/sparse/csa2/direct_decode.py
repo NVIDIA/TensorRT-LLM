@@ -2663,7 +2663,9 @@ def direct_sparse_decode(
     if dim != HEAD_DIM or q.dtype != torch.bfloat16 or not q.is_contiguous():
         raise ValueError("CSA2 direct decode needs a contiguous BF16 query [T, H, 512]")
     heads = mma_heads(q_heads)
-    has_main = main_indices is not None and main_indices.ndim == 2 and main_indices.shape[1] > 0
+    if main_indices is not None and main_indices.ndim != 2:
+        raise ValueError("CSA2 direct decode needs [T, W] integer selections")
+    has_main = main_indices is not None and main_indices.shape[1] > 0
     swa_width_check = int(swa_indices.shape[1]) if swa_indices.ndim == 2 else 0
     main_width_check = int(main_indices.shape[1]) if has_main else 0
     max_rows = direct_decode_max_rows(q_heads, swa_width_check, main_width_check, q.device)
@@ -2692,6 +2694,8 @@ def direct_sparse_decode(
             raise ValueError("CSA2 direct decode needs [T, W] integer selections")
     if sink.dtype != torch.float32 or sink.shape != (q_heads,) or not sink.is_contiguous():
         raise ValueError("CSA2 direct decode needs FP32 sinks per head")
+    if output is not None and out_mxfp8 is not None:
+        raise ValueError("CSA2 direct decode takes either output or out_mxfp8, not both")
     if output is None and out_mxfp8 is None:
         output = torch.empty_like(q)
     elif output is not None and (
@@ -2791,7 +2795,7 @@ def direct_sparse_decode(
         torch.ops.trtllm.csa2_h8_sparse_decode(
             q, swa_pool, swa_indices, *m_a, sink, float(scale), *o_a, *t_a, *r_a, *f_a
         )
-        return out_mxfp8[0] if output is None and out_mxfp8 is not None else output
+        return out_mxfp8[0] if out_mxfp8 is not None else output
     if out_mxfp8 is not None:
         raise ValueError("CSA2 direct decode out_mxfp8 requires SM103 8-head geometry")
     assert output is not None

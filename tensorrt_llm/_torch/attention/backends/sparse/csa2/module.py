@@ -1544,6 +1544,17 @@ class DeepseekV41Attention(nn.Module):
         )
         return self._reduce_o_b(projected)
 
+    def _o_b_quantizes_mxfp8(self) -> bool:
+        linear = self.o_b_proj
+        return (
+            isinstance(linear.quant_method, MXFP8LinearMethod)
+            and linear.quant_method.use_cutlass
+            and not linear.reduce_output
+            and linear.bias is None
+            and getattr(linear, "lora", None) is None
+            and not is_torch_compiling()
+        )
+
     def _project_output_mxfp8(self, output, positions, prequantized=None):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
@@ -1566,14 +1577,7 @@ class DeepseekV41Attention(nn.Module):
 
         # Without a TP reduction, O-B consumes the latent quantized in the O-A epilogue.
         linear = self.o_b_proj
-        quantize = (
-            isinstance(linear.quant_method, MXFP8LinearMethod)
-            and linear.quant_method.use_cutlass
-            and not linear.reduce_output
-            and linear.bias is None
-            and getattr(linear, "lora", None) is None
-            and not is_torch_compiling()
-        )
+        quantize = self._o_b_quantizes_mxfp8()
         o_lora = grouped_output_mxfp8(
             output.reshape(rows, -1),
             positions.contiguous(),
@@ -2200,8 +2204,11 @@ class DeepseekV41Attention(nn.Module):
         h8_ok = h8_ok and positions.dtype == torch.int32 and positions.reshape(-1).is_contiguous()
         if h8_ok and not self._small_m_o_a_fits(q, positions):
             from .direct_decode import h8_sm103_supported
+            from .projection import grouped_output_mxfp8_ready
 
-            if h8_sm103_supported(q.get_device()):
+            if h8_sm103_supported(q.get_device()) and grouped_output_mxfp8_ready(
+                q.device, q.shape[0], self.o_a_proj, self._o_b_quantizes_mxfp8()
+            ):
                 direct_h8_mxfp8 = (
                     q.new_empty((1, q.shape[0], 4096), dtype=torch.float8_e4m3fn),
                     q.new_empty(pad_up(q.shape[0], 128) * 128, dtype=torch.uint8),
@@ -2270,7 +2277,7 @@ class DeepseekV41Attention(nn.Module):
                     else AttentionInputType.generation_only
                 ),
                 attention_sinks=self.attn_sink,
-                output=output[start:end].flatten(1),
+                output=None if direct_h8_mxfp8 is not None else output[start:end].flatten(1),
                 sparse_backend_args=CSA2BackendForwardArgs(
                     state=state,
                     query_start=start,

@@ -117,12 +117,11 @@ __device__ __forceinline__ void resolveMain(
         return;
     }
     int64_t const off = static_cast<int64_t>(row) * p.mainIdxStride + col;
-    int64_t slot = (p.flags & kH8FlagMainI64)
-        ? __ldg(static_cast<int64_t const*>(p.mainIndices) + off)
-        : static_cast<int64_t>(__ldg(static_cast<int32_t const*>(p.mainIndices) + off));
+    int64_t slot = (p.flags & kH8FlagMainI64) ? static_cast<int64_t const*>(p.mainIndices)[off]
+                                              : static_cast<int64_t>(static_cast<int32_t const*>(p.mainIndices)[off]);
     if (p.flags & kH8FlagMapped)
     {
-        int64_t const logical = slot, req = __ldg(p.requests + row), seen = __ldg(p.visible + row);
+        int64_t const logical = slot, req = p.requests[row], seen = p.visible[row];
         slot = -1;
         if (p.tableRows > 0 && p.tableCols > 0 && logical >= 0)
         {
@@ -130,7 +129,7 @@ __device__ __forceinline__ void resolveMain(
                           ps32 = static_cast<int32_t>(p.pageSize);
             int64_t const page = b32 / ps32, reqC = max(int64_t{0}, min(req, static_cast<int64_t>(p.tableRows - 1))),
                           colC = max(int64_t{0}, min(page, static_cast<int64_t>(p.tableCols - 1))),
-                          phys = __ldg(p.table + reqC * p.tableStride + colC);
+                          phys = p.table[reqC * p.tableStride + colC];
             slot = (logical < p.maxPositions && page < p.tableCols && req >= 0 && req < p.tableRows && phys >= 0
                        && logical < seen)
                 ? (phys * p.pageSize + (b32 % ps32))
@@ -318,9 +317,8 @@ __global__ __cluster_dims__(kCluster, 1, 1)
             int64_t const off = static_cast<int64_t>(row) * p.swaIdxStride + col;
             int64_t const slot = (col >= p.swaWidth)
                 ? -1
-                : ((p.flags & kH8FlagSwaI64)
-                        ? __ldg(static_cast<int64_t const*>(p.swaIndices) + off)
-                        : static_cast<int64_t>(__ldg(static_cast<int32_t const*>(p.swaIndices) + off)));
+                : ((p.flags & kH8FlagSwaI64) ? static_cast<int64_t const*>(p.swaIndices)[off]
+                                             : static_cast<int64_t>(static_cast<int32_t const*>(p.swaIndices)[off]));
             bool const ok = (slot >= 0 && slot < p.swaCap);
             sm.sSlot[tidx] = ok ? static_cast<int32_t>(slot) : -1;
             sm.sKind[tidx] = ok ? 1 : 0;
@@ -331,10 +329,6 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         sm.sSink[tidx] = __ldg(p.sink + tidx) * 1.4426950408889634F;
         sm.sRunMax[tidx] = -CUDART_INF_F;
         sm.sRunSum[tidx] = 0.0F;
-    }
-    if (((p.flags & kH8FlagQRope) || (p.flags & kH8FlagORope)) && tidx < 64)
-    {
-        sm.sRope[tidx] = __ldg(p.qCosSin + static_cast<int64_t>(__ldg(p.qPositions + row)) * 64 + tidx);
     }
     prepPass(rank * kNumPasses * kPassMain, rank * kNumPasses * kPassSwa, mainEarly, qEarly);
     bool const doPdl = (p.flags & kH8FlagUsePdl) != 0U, mainPrewait = mainEarly && !qEarly;
@@ -360,6 +354,10 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         {
             asm volatile("griddepcontrol.wait;" ::: "memory");
         }
+    }
+    if (((p.flags & kH8FlagQRope) || (p.flags & kH8FlagORope)) && tidx < 64)
+    {
+        sm.sRope[tidx] = __ldg(p.qCosSin + static_cast<int64_t>(p.qPositions[row]) * 64 + tidx);
     }
     float oc[4][4] = {}, mRun[2] = {-CUDART_INF_F, -CUDART_INF_F};
     uint32_t const aLaneOff = (lane & 15) * kH8KeyRowBytes + 16 * (lane >> 4),
@@ -758,16 +756,16 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
     }
     uint4 const wr = kIsNorm ? *reinterpret_cast<uint4 const*>(w + tidx * 8) : uint4{};
     __shared__ float sBuf[64];
+    CSA2_PDL("wait");
+    uint4 const xRaw = *reinterpret_cast<uint4 const*>(x + static_cast<int64_t>(row) * strideXm + tidx * 8);
     if constexpr (!kIsNorm)
     {
         if (tidx < 64)
         {
-            sBuf[tidx] = __ldg(cosSin + static_cast<int64_t>(__ldg(positions + row)) * 64 + tidx);
+            sBuf[tidx] = __ldg(cosSin + static_cast<int64_t>(positions[row]) * 64 + tidx);
         }
         __syncthreads();
     }
-    CSA2_PDL("wait");
-    uint4 const xRaw = *reinterpret_cast<uint4 const*>(x + static_cast<int64_t>(row) * strideXm + tidx * 8);
     CSA2_PDL("launch_dependents");
 #define CSA2_UNPK(dst, u)                                                                                              \
     ((dst)[0] = __uint_as_float(((u) &0xFFFFU) << 16), (dst)[1] = __uint_as_float((u) &0xFFFF0000U))

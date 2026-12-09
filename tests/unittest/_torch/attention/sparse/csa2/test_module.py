@@ -2630,6 +2630,154 @@ def test_compressor_module_pre_rope_latent(ratio):
         assert model.wkv_gate.weight.dtype == torch.bfloat16
 
 
+@torch.inference_mode()
+def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-row CSA2 module forward uses fused H8 MXFP8 in eager and CUDA graph replay."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode, projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if not torch.cuda.is_available() or not direct_decode.h8_sm103_supported(
+        torch.cuda.current_device()
+    ):
+        pytest.skip("SM103 H8 sparse decode kernel required")
+    rows = 24
+    layout = CSA2Layout((0,), (), (), index_topk=512, window_size=128)
+    manager = CSA2CacheManager(
+        KvCacheConfig(
+            enable_block_reuse=False,
+            max_gpu_total_bytes=128 << 20,
+            enable_swa_scratch_reuse=True,
+            dtype="fp8",
+        ),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        tokens_per_block=128,
+        max_seq_len=128,
+        max_batch_size=rows,
+        max_input_len=4,
+        max_num_tokens=rows,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=128,
+        layout=layout,
+    )
+    reqs = [
+        LlmRequest(
+            request_id=100 + i,
+            max_new_tokens=4,
+            input_tokens=[1, 2],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for i in range(rows)
+    ]
+    try:
+        for r in reqs:
+            assert manager.prepare_context(r) and manager.resize_context(r, r.context_chunk_size)
+        manager._stream.synchronize()
+        torch.manual_seed(951)
+        model, _ = _native_model(
+            grouped_block=128,
+            layout=layout,
+            attention_heads=8,
+            num_groups=1,
+            kv_cache_dtype="fp8",
+            max_positions=64,
+        )
+        # Share one cos/sin table as ModelEngine extra_attrs does in production.
+        model.inverse_rotary_emb.rotary_cos_sin = model.rotary_emb.rotary_cos_sin
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=rows, max_num_tokens=rows, kv_cache_manager=manager
+        )
+        metadata.request_ids = [r.py_request_id for r in reqs]
+        metadata.num_contexts = 0
+        metadata.prompt_lens = [2] * rows
+        metadata.seq_lens = torch.ones(rows, dtype=torch.int32, device="cpu")
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[2] * rows
+        )
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        swa_buf = manager.get_swa_buffer(0)
+        swa_buf.copy_(torch.randint(1, 60, swa_buf.shape, device="cuda", dtype=torch.uint8))
+        swa_base = swa_buf.clone()
+        hidden = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
+        positions = torch.arange(rows, device="cuda", dtype=torch.int32)
+        seen_preq: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        orig_proj = model._project_output_mxfp8
+        seen_bf16: list[torch.Tensor] = []
+
+        def rec_proj(output, pos, prequantized=None):
+            seen_preq.append(prequantized)
+            if prequantized is None:
+                seen_bf16.append(output.clone())
+            return orig_proj(output, pos, prequantized=prequantized)
+
+        monkeypatch.setattr(model, "_project_output_mxfp8", rec_proj)
+
+        def run(fused: bool) -> torch.Tensor:
+            swa_buf.copy_(swa_base)
+            metadata.reset_routing()
+            with monkeypatch.context() as patch:
+                if not fused:
+                    patch.setattr(model, "_rope_tables_match", lambda: False)
+                return model(hidden, positions, metadata)
+
+        unfused = run(False)
+        assert seen_preq[-1] is None and len(seen_bf16) == 1
+        ef, es = projection.inverse_rope_mxfp8(
+            seen_bf16[-1].flatten(1), positions, model.inverse_rotary_emb.rotary_cos_sin, 1
+        )
+        fused = run(True)
+        preq = seen_preq[-1]
+        assert preq is not None
+        assert torch.equal(preq[0].view(torch.uint8), ef.view(torch.uint8))
+        assert torch.equal(preq[1], es)
+        torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
+        # Warm CUDA graph replay with changing hidden and positions matches unfused bit-for-bit.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(True)
+        cg_preq = seen_preq[-1]
+        assert cg_preq is not None
+        for sign in (-1.0, 1.0):
+            hidden.mul_(sign)
+            positions.add_(1)
+            seen_bf16.clear()
+            graph.replay()
+            torch.cuda.synchronize()
+            got_out, got_f, got_s = captured.clone(), cg_preq[0].clone(), cg_preq[1].clone()
+            ref_out = run(False)
+            rf, rs = projection.inverse_rope_mxfp8(
+                seen_bf16[-1].flatten(1), positions, model.inverse_rotary_emb.rotary_cos_sin, 1
+            )
+            assert torch.equal(got_f.view(torch.uint8), rf.view(torch.uint8))
+            assert torch.equal(got_s, rs)
+            torch.testing.assert_close(got_out, ref_out, atol=0, rtol=0)
+        # Cold CUDA graph capture falls back cleanly when grouped_output_mxfp8 is not yet compiled.
+        saved_compiled = dict(projection._COMPILED)
+        projection._COMPILED.clear()
+        try:
+            cold_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cold_graph):
+                run(True)
+            assert seen_preq[-1] is None
+        finally:
+            projection._COMPILED.update(saved_compiled)
+    finally:
+        for r in reqs:
+            manager.free_resources(r)
+        manager.shutdown()
+
+
 def _parameters():
     module = nn.Module()
     module.wq_b = nn.Linear(32, 64, bias=False)
