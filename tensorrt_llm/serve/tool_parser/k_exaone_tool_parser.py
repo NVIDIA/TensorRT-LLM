@@ -63,8 +63,14 @@ class KExaoneToolParser(Qwen3ToolParser):
             if close == -1 or text[start + end : close].strip():
                 idx = text.find(self.bot_token, start)
                 continue
-            calls.extend(self.parse_base_json(parsed_call, tools))
             idx = text.find(self.bot_token, close + len(self.eot_token))
+            # Only JSON objects are calls; skip null, numbers, strings and
+            # non-object list items instead of failing the whole response.
+            items = parsed_call if isinstance(parsed_call, list) else [parsed_call]
+            objects = [item for item in items if isinstance(item, dict)]
+            if len(objects) < len(items):
+                logger.warning(f"Skipping tool call values that are not JSON objects: {body}")
+            calls.extend(self.parse_base_json(objects, tools))
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
     def structure_info(self) -> _GetInfoFunc:
