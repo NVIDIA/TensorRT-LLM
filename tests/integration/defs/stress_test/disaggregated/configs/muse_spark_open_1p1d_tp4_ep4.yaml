@@ -16,6 +16,8 @@ timeouts:
   peer_completion: 300
 
 worker_config:
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
   tensor_parallel_size: 4
   pipeline_parallel_size: 1
   moe_expert_parallel_size: 4
