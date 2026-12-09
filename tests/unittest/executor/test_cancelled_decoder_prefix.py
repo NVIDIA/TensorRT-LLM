@@ -87,9 +87,10 @@ def test_cancel_before_first_token_has_no_forced_prefix(
     assert output.logprobs == []
 
 
-def test_forced_prefix_kept_on_finished_output() -> None:
+@pytest.mark.parametrize("finish_reason", [FinishReason.END_ID, FinishReason.CANCELLED])
+def test_forced_prefix_kept_on_finished_output(finish_reason: FinishReason) -> None:
     result = _result(streaming=False)
-    result._handle_response(_response([5, 6], FinishReason.END_ID, [-0.1, -0.2], is_final=True))
+    result._handle_response(_response([5, 6], finish_reason, [-0.1, -0.2], is_final=True))
 
     output = result.outputs[0]
     assert output.token_ids == [FORCED_BOS, 5, 6]
