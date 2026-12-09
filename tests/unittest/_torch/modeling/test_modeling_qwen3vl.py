@@ -1729,6 +1729,69 @@ def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    rng = np.random.default_rng(1209)
+
+    def clip(count, duration):
+        frames = rng.integers(0, 256, (count, 64, 64, 3), dtype=np.uint8)
+        metadata = {"fps": 30.0, "duration": duration, "frames_indices": list(range(count))}
+        return VideoData(frames, metadata)
+
+    def first_clip(clips, **kwargs):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|video_pad|><|vision_end|>" * len(clips),
+                "multi_modal_data": {"video": clips},
+                "mm_processor_kwargs": kwargs,
+            },
+            SamplingParams(),
+        )
+        data = extra["multimodal_data"]["video"]
+        grid = data["video_grid_thw"][0]
+        return (
+            grid,
+            data["pixel_values_videos"][: grid.prod()],
+            extra["multimodal_input"].multimodal_hashes[0],
+        )
+
+    # At 29 fps the first clip already has its 20 frames. The second clip
+    # has 8 of the 29 it would need, the third its 4.
+    video, short, exact = clip(20, 0.7), clip(8, 1.0), clip(4, 0.14)
+    solo_grid, solo_pixels, solo_digest = first_clip([video], fps=29)
+    # No clip needs sampling, so the first one keeps its frames and its key.
+    _, pixels, digest = first_clip([video, exact], fps=29)
+    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    # The short clip turns sampling on for the request. The sampler then picks
+    # 19 of the 20 frames and temporal padding restores the grid.
+    grid, pixels, digest = first_clip([video, short], fps=29)
+    assert torch.equal(grid, solo_grid)
+    assert not torch.equal(pixels, solo_pixels)
+    assert digest != solo_digest
+    # HF ignores the flat target next to a nested videos_kwargs and samples
+    # each clip alone, so the short clip leaves the first one its key.
+    nested = {"fps": 29, "videos_kwargs": {"do_rescale": True}}
+    _, solo_pixels, solo_digest = first_clip([video], **nested)
+    _, pixels, digest = first_clip([video, short], **nested)
+    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    # A frame count keeps all 20 frames, sampled or not, under one key.
+    _, solo_pixels, solo_digest = first_clip([video], num_frames=20)
+    _, pixels, digest = first_clip([video, short], num_frames=20)
+    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize(
     "sizes",

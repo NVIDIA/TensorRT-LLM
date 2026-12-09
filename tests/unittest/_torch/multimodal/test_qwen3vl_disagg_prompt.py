@@ -356,10 +356,15 @@ def video_handoff(request):
             ),
         }
     }
+    inputs = {
+        "prompt": "video prompt",
+        "multi_modal_data": {"video": [[torch.zeros(2, 2, 3)]]},
+        # The stub has no HF video processor to ask for the sampled frames.
+        "mm_processor_kwargs": {"do_sample_frames": False},
+    }
     with patch.object(Qwen3VLInputProcessorBase, "__call__", return_value=(token_ids, processed)):
         _, hashed = create_input_processor_with_hash(processor)(
-            {"prompt": "video prompt", "multi_modal_data": {"video": [[torch.zeros(2, 2, 3)]]}},
-            SamplingParams(max_tokens=1),
+            inputs, SamplingParams(max_tokens=1)
         )
     return processor, token_ids, MultimodalParams(**hashed)
 

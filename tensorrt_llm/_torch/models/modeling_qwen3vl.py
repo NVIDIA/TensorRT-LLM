@@ -20,6 +20,7 @@ from transformers.activations import ACT2FN as HF_ACT2FN
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLVisionPatchEmbed as HFQwen3VLVisionPatchEmbed,
 )
+from transformers.video_utils import VideoMetadata
 
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
@@ -211,8 +212,10 @@ def _decide_do_sample_frames(
 
     Per-video targets that match the IO-decoded count don't need HF
     sampling; the all-or-nothing reduction over the batch means a single
-    video needing resampling pulls the rest along through a no-op
-    identity `np.linspace`.
+    video needing resampling pulls the rest along. With a `num_frames`
+    target that is an identity `np.linspace`. With an `fps` target HF
+    samples by the decoded frame count and can select other frames, which
+    `get_cache_item_settings` records in the item key.
     """
     if "do_sample_frames" in mm_processor_kwargs:
         return bool(mm_processor_kwargs["do_sample_frames"])
@@ -244,6 +247,28 @@ def _decide_do_sample_frames(
         if n_target != n_decoded:
             return True
     return False
+
+
+def _frame_sampling_kwargs(
+    video_datas: Optional[List[Any]], mm_processor_kwargs: TypingMapping[str, Any]
+) -> Dict[str, Any]:
+    """Return `do_sample_frames` and, when it samples, the caller's frame target."""
+    kwargs: Dict[str, Any] = {
+        "do_sample_frames": _decide_do_sample_frames(video_datas, mm_processor_kwargs)
+    }
+    if kwargs["do_sample_frames"]:
+        if "num_frames" in mm_processor_kwargs:
+            kwargs["num_frames"] = mm_processor_kwargs["num_frames"]
+        if "fps" in mm_processor_kwargs:
+            kwargs["fps"] = mm_processor_kwargs["fps"]
+        elif "num_frames" in mm_processor_kwargs:
+            # HF's `sample_frames` honors `num_frames` only when `fps` is
+            # not also set; the class-default `fps=2` would otherwise cap
+            # the returned count below the caller's requested
+            # `num_frames` for short clips. Null `fps` so `num_frames` is
+            # respected verbatim.
+            kwargs["fps"] = None
+    return kwargs
 
 
 class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
@@ -465,7 +490,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             videos = [video_data.frames for video_data in video_datas]
         else:
             videos = None
-        do_sample_frames = _decide_do_sample_frames(video_datas, mm_processor_kwargs)
 
         reserved = {"text", "input_ids"} & mm_processor_kwargs.keys()
         if reserved:
@@ -474,23 +498,11 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         # Pass `do_sample_frames` plus, when sampling is needed, the
         # caller's `num_frames` / `fps` target. Everything else the caller
         # supplied (resize, normalize knobs, etc.) flows through unchanged.
-        proc_kwargs: Dict[str, Any] = {"do_sample_frames": do_sample_frames}
+        proc_kwargs = _frame_sampling_kwargs(video_datas, mm_processor_kwargs)
         for k, v in mm_processor_kwargs.items():
             if k in ("num_frames", "fps", "do_sample_frames"):
                 continue
             proc_kwargs[k] = v
-        if do_sample_frames:
-            if "num_frames" in mm_processor_kwargs:
-                proc_kwargs["num_frames"] = mm_processor_kwargs["num_frames"]
-            if "fps" in mm_processor_kwargs:
-                proc_kwargs["fps"] = mm_processor_kwargs["fps"]
-            elif "num_frames" in mm_processor_kwargs:
-                # HF's `sample_frames` honors `num_frames` only when `fps` is
-                # not also set; the class-default `fps=2` would otherwise cap
-                # the returned count below the caller's requested
-                # `num_frames` for short clips. Null `fps` so `num_frames` is
-                # respected verbatim.
-                proc_kwargs["fps"] = None
 
         # Forward per-video metadata with `total_num_frames` rewritten to the
         # actual decoded frame count. HF's `sample_frames` computes indices
@@ -550,6 +562,27 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         for entry in settings:
             # A request can fall back to host normalization.
             entry["device_normalize"] = "vision_normalization" in processed
+        if modality != "video" or "videos_kwargs" in mm_processor_kwargs:
+            # HF reads a nested `videos_kwargs` in place of the flat sampling
+            # keys, so no clip then changes the frames of another one.
+            return settings
+        target = _frame_sampling_kwargs(list(items), mm_processor_kwargs)
+        if not target["do_sample_frames"]:
+            return settings
+        sampler = self.processor.video_processor
+        for entry, video in zip(settings, items):
+            count = len(video.frames)
+            # The call that `_preprocess` causes: the decoded frame count, the
+            # source rate and the sampler's default for a target it did not pass.
+            picks = sampler.sample_frames(
+                metadata=VideoMetadata(count, (video.metadata or {}).get("fps")),
+                num_frames=target.get("num_frames", getattr(sampler, "num_frames", None)),
+                fps=target.get("fps", getattr(sampler, "fps", None)),
+            ).tolist()
+            if picks != list(range(count)):
+                # Another clip of the request can turn sampling on, and
+                # padding can hide the new selection behind the same grid.
+                entry["sampled_frames"] = picks
         return settings
 
     def _get_vision_normalization(
