@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     tokenize_stop_sequences,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
+from tensorrt_llm.scheduling_params import SchedulingParams
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -512,6 +513,110 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
     entries_inner = tokenize_stop_sequences(inner_only_wrapper, stop_strings=["END"])
     assert entries_inner == [("END", (30, 31))]
     assert inner_tekken.calls == [("END", False, False)]
+
+
+def _make_sched_caps(
+    *,
+    parallel: pb.capabilities_pb2.ParallelCapabilities | None,
+    dp_targeting: bool = False,
+) -> pb.capabilities_pb2.Capabilities:
+    caps = _make_caps()
+    caps.sched.dp_targeting = dp_targeting
+    caps.sched.agent_hierarchy = True
+    caps.sched.subagent_affinity = True
+    if parallel is not None:
+        caps.parallel.CopyFrom(parallel)
+    return caps
+
+
+_NO_ADP = pb.capabilities_pb2.ParallelCapabilities(
+    tp=1, attention_dp_size=1, attention_dp_enabled=False
+)
+
+
+def _map_sched(
+    caps: pb.capabilities_pb2.Capabilities, sched: SchedulingParams, *, validate: bool
+) -> pb.request_pb2.Request:
+    mapper = RequestMapper(CapabilityCache(caps), tokenizer=_DummyTokenizer())
+    return mapper.prepare_request(
+        handle=1,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SimpleNamespace(max_tokens=4),
+        scheduling_params=sched,
+        validate=validate,
+    ).request
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        _NO_ADP,
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=False),
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=1, attention_dp_enabled=True),
+    ],
+    ids=["adp_off_size1", "adp_off_size4", "adp_on_size1"],
+)
+@pytest.mark.parametrize("dp_rank", [0, None])
+def test_request_mapper_omits_dp_targeting_without_attention_dp(
+    parallel: pb.capabilities_pb2.ParallelCapabilities, dp_rank: int | None
+) -> None:
+    caps = _make_sched_caps(parallel=parallel)
+    req = _map_sched(
+        caps,
+        SchedulingParams(attention_dp_rank=dp_rank, attention_dp_relax=False),
+        validate=True,
+    )
+    assert not req.HasField("sched")
+
+
+def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
+    sched_rank1 = SchedulingParams(attention_dp_rank=1, attention_dp_relax=False)
+    sched_rank0 = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
+
+    # A nonzero rank on an engine without attention DP is still sent, and rejected.
+    no_adp_caps = _make_sched_caps(parallel=_NO_ADP)
+    req = _map_sched(no_adp_caps, sched_rank1, validate=False)
+    assert req.sched.attention_dp_rank == 1
+    assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+    with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
+        _map_sched(no_adp_caps, sched_rank1, validate=True)
+
+    # Engines that accept DP targeting receive rank 0 unchanged.
+    targeting_caps = _make_sched_caps(
+        parallel=pb.capabilities_pb2.ParallelCapabilities(
+            attention_dp_size=4, attention_dp_enabled=True
+        ),
+        dp_targeting=True,
+    )
+    req = _map_sched(targeting_caps, sched_rank0, validate=True)
+    assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
+    assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+    # Without a reported topology the client cannot tell, so rank 0 is sent and rejected.
+    unknown_caps = _make_sched_caps(parallel=None)
+    req = _map_sched(unknown_caps, sched_rank0, validate=False)
+    assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
+    with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
+        _map_sched(unknown_caps, sched_rank0, validate=True)
+
+
+def test_request_mapper_keeps_other_sched_fields_when_dp_fields_omitted() -> None:
+    caps = _make_sched_caps(parallel=_NO_ADP)
+    req = _map_sched(
+        caps,
+        SchedulingParams(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            agent_hierarchy=[("planner", 7)],
+            subagent_affinity_id="session-a",
+        ),
+        validate=True,
+    )
+    assert req.HasField("sched")
+    assert not req.sched.HasField("attention_dp_rank")
+    assert not req.sched.HasField("attention_dp_relax")
+    assert [(n.agent_type, n.node_id) for n in req.sched.agent_hierarchy] == [("planner", 7)]
+    assert req.sched.subagent_affinity_id == "session-a"
 
 
 def test_frame_decoder_tokens_logprobs_and_prompt_logprobs() -> None:
