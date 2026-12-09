@@ -1866,14 +1866,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Helix ledger-block granularity that snapshot points are moved down to, if any."""
         return self._ledger_tokens_per_block if self._has_cp_helix else None
 
-    def _branch_like_points(self, request: LlmRequest, current_position: int) -> List[int]:
-        """Branch and requested snapshot points of *request* ahead of the cursor."""
-        points = set((self._requested_snapshot_points or {}).get(request.py_request_id, ()))
-        branch_point = self._branch_snapshot_points.get(request.py_request_id)
-        if branch_point is not None:
-            points.add(branch_point)
-        return sorted(point for point in points if point > current_position)
-
     def _align_snapshot_points_to_attention_layout(self, request: LlmRequest) -> None:
         """Let the attention cache layout policy move the request's snapshot points."""
         layout_policy = self._attention_cache_layout_policy
