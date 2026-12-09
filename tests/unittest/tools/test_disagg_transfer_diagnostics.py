@@ -107,6 +107,86 @@ def test_native_queue_stages_keep_descriptor_identity() -> None:
     assert any(item["correlation"]["peer_rank"] == 4 for item in unmatched)
 
 
+def test_cancellation_evidence_and_local_release_timing() -> None:
+    """Only the matching local cleanup is timed; executor-only evidence stays ungrouped."""
+    local = {"local_request_id": 31}
+    result = analyze_lines(
+        [
+            _profile(),
+            _event("request_model_dispatch", **local),
+            _event("logical_cancellation_accepted", **local),
+            _event(
+                "ctx_transfer_settled",
+                retirement_owner_closed=True,
+                retirement_reason="cancelled",
+                retirement_fatal_latched=False,
+                **local,
+            ),
+            _event(
+                "request_resource_release_started", 2_000_000, transceiver_inflight=False, **local
+            ),
+            _event(
+                "request_resources_released",
+                5_000_000,
+                kv_map_entry_before_release=True,
+                kv_map_entry_after_release=False,
+                **local,
+            ),
+            _event("request_resources_released", 6_000_000, local_request_id=32),
+            _event("request_resource_release_started", 7_000_000, request_id=8, **local),
+            _event(
+                "gen_transfer_settled",
+                side="gen",
+                retirement_owner_closed=None,
+                retirement_reason="untracked",
+                retirement_fatal_latched=None,
+            ),
+            _event(
+                "request_response_enqueued",
+                side="executor",
+                request_id=None,
+                terminal=True,
+                **local,
+            ),
+            _event(
+                "retirement_fatal",
+                request_id=None,
+                reason="cancelled",
+                failure_kind="deadline",
+                **local,
+            ),
+        ]
+    )
+    assert not result["evidence"]
+    assert _timings(result) == [
+        {
+            "phase": "request_resource_release",
+            "correlation": local,
+            "duration_ms": 3.0,
+            "start_line": 5,
+            "end_line": 6,
+        }
+    ]
+    by_request = {req["request_id"]: req["participants"] for req in result["requests"]}
+    ctx, gen = by_request[7]
+    assert ctx["unmeasured"] == [
+        {
+            "phase": "request_resource_release",
+            "correlation": {"local_request_id": 32},
+            "reason": "unmatched_observed_boundary",
+            "start_count": 0,
+            "end_count": 1,
+        }
+    ]
+    assert by_request[8][0]["unmeasured"][0]["end_count"] == 0
+    assert gen["events"][0]["retirement_owner_closed"] is None
+    assert [record["event"] for record in result["ungrouped_events"]] == [
+        "diagnostic_profile",
+        "request_response_enqueued",
+        "retirement_fatal",
+    ]
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -432,6 +512,7 @@ def test_repeated_admission_records_remain_explicitly_ambiguous() -> None:
         {"event": None},
         {"request_id": "7"},
         {"request_id": 1 << 64},
+        {"local_request_id": False},
         {"rank": True},
         {"peer_rank": []},
         {"pid": -1},

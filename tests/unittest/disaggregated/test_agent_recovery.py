@@ -8,6 +8,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from tensorrt_llm._torch.disaggregation import diagnostics, transceiver
 from tensorrt_llm._torch.disaggregation.native import transfer
 from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
     BindingsNixlTransferStatus,
@@ -82,9 +83,38 @@ def task():
     return transfer.SendTaskBase(transfer.DisaggregatedParams(disagg_request_id=73))
 
 
-def submit(sender, task, generation, peer="decode11"):
+def submit(sender, task, generation, peer="decode11", *, session=None):
     request = SimpleNamespace(op=transfer.TransferOp.WRITE, remote_name=peer, dst_descs=object())
-    return sender._submit_transfer(task, 11, request, agent_generation=generation)
+    return sender._submit_transfer(task, 11, request, agent_generation=generation, session=session)
+
+
+@pytest.mark.parametrize("local_id", [128, None], ids=["session", "standalone"])
+def test_recovery_timeout_does_not_report_transfer_key_as_local_id(
+    worker, monkeypatch: pytest.MonkeyPatch, local_id: int | None
+) -> None:
+    """Only a session supplies an executor-local ID for a failed direct write."""
+    sender = worker._sender
+    sender._agent_failed = False
+    sender._retirement_timeout_s = 0.001
+    sender._agent.submit_transfer_requests.return_value = Mock(
+        in_progress=True, wait=Mock(return_value=False)
+    )
+    sender._recovery_fatal_callback = transceiver._log_unproven_kv_transfer
+    emit = Mock()
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    monkeypatch.setattr(diagnostics, "emit_event", emit)
+    params = transfer.DisaggregatedParams(disagg_request_id=0)
+    task = transfer.SendTaskBase(params)
+    assert task._unique_rid == 0
+    monkeypatch.setattr(sender, "setup_session", Mock())
+    session = transfer.TxSession(local_id, params, sender) if local_id is not None else None
+
+    with pytest.raises(SystemExit, match="agent retirement timed out"):
+        submit(sender, task, 0, session=session)
+    emit.assert_called_once()
+    assert emit.call_args.args == ("retirement_fatal",)
+    assert emit.call_args.kwargs["request_id"] is None
+    assert emit.call_args.kwargs["local_request_id"] == local_id
 
 
 @pytest.mark.parametrize("released", [True, False])

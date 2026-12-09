@@ -22,9 +22,11 @@ import socket
 import traceback
 import uuid
 from contextlib import aclosing, asynccontextmanager
-from typing import AsyncGenerator, Callable, Optional
+from types import AsyncGeneratorType
+from typing import AsyncGenerator, Awaitable, Callable, Optional
 
 import aiohttp
+import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -71,11 +73,12 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
-from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
+from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
+                                                UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
                                                 stream_error_event)
-from tensorrt_llm.serve.router import Router
+from tensorrt_llm.serve.router import Router, ServerPreparationPending
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
@@ -121,6 +124,13 @@ _CLIENT_CLOSED_REQUEST_STATUS = 499
 
 class _ClientDisconnected(Exception):
     """The client closed its connection before the response started."""
+
+
+async def _wait_for_disconnect(request: Request, stopping: asyncio.Event) -> None:
+    """Wait on the parsed request's ASGI channel until disconnect or listener handoff."""
+    while not stopping.is_set():
+        if (await request.receive())["type"] == "http.disconnect":
+            return
 
 
 class RawRequestResponseHooks(ResponseHooks):
@@ -457,6 +467,70 @@ class OpenAIDisaggServer:
                 f"subagent:{uuid.uuid4()}")
         req.conversation_params.subagent_affinity_id = parent
 
+    @staticmethod
+    async def _await_context_request(
+        entry_point: Callable[[UCompletionRequest, Optional[ResponseHooks]],
+                              Awaitable[UCompletionResponseOrGenerator]],
+        req: UCompletionRequest, hooks: Optional[ResponseHooks], raw_req: Request,
+    ) -> UCompletionResponseOrGenerator:
+        """Observe disconnects before the response has started listening.
+
+        Cancellation drains the service's bounded control delivery, not physical retirement.
+        A stream that completed concurrently is closed rather than abandoned before its first read.
+
+        Args:
+            entry_point: Context-first service entry point.
+            req: Original client request.
+            hooks: Optional response/timing callbacks.
+            raw_req: Connection whose disconnect cancels the request.
+
+        Returns:
+            The service response or a stream whose cleanup is already active.
+
+        Raises:
+            _ClientDisconnected: The client disconnected during the prelude.
+            asyncio.CancelledError: The caller cancelled the handler.
+        """
+        stopping = asyncio.Event()
+        work = asyncio.create_task(entry_point(req, hooks))
+        disconnected = asyncio.create_task(_wait_for_disconnect(raw_req, stopping))
+        returned = False
+        try:
+            await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if disconnected.done():
+                disconnected.result()
+                raise _ClientDisconnected()
+            result = work.result()
+            returned = True
+            return result
+        finally:
+            stopping.set()
+            disconnected.cancel()
+            if not returned:
+                work.cancel()
+            settled = asyncio.gather(work, disconnected, return_exceptions=True)
+            cancelled_during_cleanup = False
+            with anyio.CancelScope(shield=True):
+                while not settled.done():
+                    try:
+                        await asyncio.shield(settled)
+                    except asyncio.CancelledError:
+                        cancelled_during_cleanup = True
+                        returned = False
+                if not returned and not work.cancelled() and work.exception() is None:
+                    result = work.result()
+                    if isinstance(result, AsyncGeneratorType):
+                        closing = asyncio.create_task(result.aclose())
+                        closed = asyncio.gather(closing, return_exceptions=True)
+                        while not closed.done():
+                            try:
+                                await asyncio.shield(closed)
+                            except asyncio.CancelledError:
+                                cancelled_during_cleanup = True
+                        closing.result()
+            if cancelled_during_cleanup:
+                raise asyncio.CancelledError
+
     def _wrap_entry_point(self,
                           entry_point: Callable,
                           request_type: type = UCompletionRequest,
@@ -522,10 +596,15 @@ class OpenAIDisaggServer:
         Returns a typed response for non-streaming requests, or an async
         generator of the worker's raw SSE bytes with Responses errors guarded.
         """
-        response_or_generator = await entry_point(req, hooks)
+        protected_context = self._service.context_cancellation_enabled
+        if protected_context:
+            response_or_generator = await self._await_context_request(
+                entry_point, req, hooks, raw_req)
+        else:
+            response_or_generator = await entry_point(req, hooks)
         if req.stream:
             stream = response_or_generator
-            if isinstance(req, ResponsesRequest):
+            if isinstance(req, ResponsesRequest) and not protected_context:
                 # A relayed Responses stream that fails ends with an
                 # `error` event, even before its first frame.
                 stream = guard_responses_stream(stream, stream_error_event)
@@ -533,7 +612,8 @@ class OpenAIDisaggServer:
             # stream that fails before it becomes an HTTP error, not a 200
             # whose body is cut off. Anthropic streams ping instead.
             if hold_headers_until_first_chunk:
-                stream = await self._start_stream(stream, raw_req)
+                stream = await self._start_stream(
+                    stream, raw_req, protected=protected_context)
             return stream
         return response_or_generator
 
@@ -559,7 +639,10 @@ class OpenAIDisaggServer:
             response_or_generator: UCompletionResponseOrGenerator) -> Response:
         """The HTTP response of the OpenAI routes."""
         if req.stream:
-            return StreamingResponse(
+            response_type = (ClosingStreamingResponse
+                             if self._service.context_cancellation_enabled
+                             else StreamingResponse)
+            return response_type(
                 content=response_or_generator,
                 media_type="text/event-stream")
         # by_alias: e.g. text.format.schema goes out under its wire name.
@@ -569,7 +652,7 @@ class OpenAIDisaggServer:
     @staticmethod
     async def _start_stream(
             stream: AsyncGenerator[str | bytes, None],
-            raw_request: Request) -> AsyncGenerator[str | bytes, None]:
+            raw_request: Request, *, protected: bool = False) -> AsyncGenerator[str | bytes, None]:
         """Pull a relayed stream's first chunk before the response headers go out.
 
         A worker that fails before its first chunk then raises here and becomes an
@@ -580,6 +663,7 @@ class OpenAIDisaggServer:
         Args:
             stream: The relayed response stream from the disaggregated service.
             raw_request: The client request whose disconnect cancels the wait.
+            protected: Finish the owned stream cleanup even on a repeated cancellation.
 
         Returns:
             `stream` itself when it is already exhausted; otherwise a started
@@ -589,15 +673,21 @@ class OpenAIDisaggServer:
             _ClientDisconnected: The client left before the first chunk;
                 `stream` is closed.
         """
-        async def wait_for_disconnect() -> None:
-            while True:
-                message = await raw_request.receive()
-                if message["type"] == "http.disconnect":
-                    return
-
+        stopping = asyncio.Event()
         first_chunk_task = asyncio.ensure_future(anext(stream))
-        disconnect_task = asyncio.create_task(wait_for_disconnect())
+        disconnect_task = asyncio.create_task(_wait_for_disconnect(raw_request, stopping))
         handed_off = False
+
+        async def close_unhanded_stream() -> None:
+            if not first_chunk_task.done():
+                first_chunk_task.cancel()
+            if not stopping.is_set() and not disconnect_task.done():
+                stopping.set()
+                disconnect_task.cancel()
+            # A generator cannot be closed while its first anext is running.
+            await asyncio.gather(first_chunk_task, disconnect_task, return_exceptions=True)
+            await stream.aclose()
+
         try:
             done, _ = await asyncio.wait(
                 (first_chunk_task, disconnect_task),
@@ -610,8 +700,13 @@ class OpenAIDisaggServer:
             except StopAsyncIteration:
                 return stream
 
+            stopping.set()
             disconnect_task.cancel()
-            await asyncio.gather(disconnect_task, return_exceptions=True)
+            stopped = asyncio.gather(disconnect_task, return_exceptions=True)
+            if protected:
+                await asyncio.shield(stopped)
+            else:
+                await stopped
 
             async def relay() -> AsyncGenerator[str | bytes, None]:
                 async with aclosing(stream):
@@ -626,14 +721,39 @@ class OpenAIDisaggServer:
             return relayed
         finally:
             if not handed_off:
-                for task in (first_chunk_task, disconnect_task):
-                    if not task.done():
-                        task.cancel()
-                # A generator cannot be closed while its first anext is running.
-                await asyncio.gather(first_chunk_task,
-                                     disconnect_task,
-                                     return_exceptions=True)
-                await stream.aclose()
+                if not protected:
+                    await close_unhanded_stream()
+                else:
+                    cancelled = False
+                    with anyio.CancelScope(shield=True):
+                        closing = asyncio.create_task(close_unhanded_stream())
+                        while not closing.done():
+                            try:
+                                await asyncio.shield(closing)
+                            except asyncio.CancelledError:
+                                cancelled = True
+                        closing.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
+
+    @staticmethod
+    async def _close_adapted_context_stream(
+        source: AsyncGenerator[str | bytes | None, None],
+        adapted: AsyncGenerator[str, None],
+    ) -> AsyncGenerator[str | None, None]:
+        """Retain source cleanup even before an adapter's first frame is consumed.
+
+        Args:
+            source: Protected OpenAI stream that owns CTX cancellation.
+            adapted: Anthropic framing of that same stream.
+
+        Yields:
+            An initial private sentinel, then unchanged Anthropic frames.
+        """
+        async with aclosing(source), aclosing(adapted):
+            yield None
+            async for frame in adapted:
+                yield frame
 
     async def anthropic_messages(self, request: AnthropicMessagesRequest,
                                  raw_request: Request) -> Response:
@@ -659,10 +779,19 @@ class OpenAIDisaggServer:
         disagg_request_id = getattr(raw_request.state, "disagg_request_id",
                                     None)
         if isinstance(openai_response, StreamingResponse):
+            protected = isinstance(openai_response, ClosingStreamingResponse)
+            adapted = reframe_openai_stream(openai_response.body_iterator,
+                                           model=request.model,
+                                           request_id=disagg_request_id,
+                                           shield_reader_close=protected)
+            if protected:
+                adapted = self._close_adapted_context_stream(
+                    openai_response.body_iterator, adapted)
+                await adapted.__anext__()
+                return ClosingStreamingResponse(content=adapted,
+                                                 media_type="text/event-stream")
             return StreamingResponse(
-                content=reframe_openai_stream(openai_response.body_iterator,
-                                              model=request.model,
-                                              request_id=disagg_request_id),
+                content=adapted,
                 media_type="text/event-stream",
             )
 
@@ -743,6 +872,8 @@ class OpenAIDisaggServer:
         elif isinstance(exception, aiohttp.ClientResponseError):
             self._perf_metrics_collector.http_exceptions.inc()
             status = exception.status or 502
+            if 300 <= status < 400:
+                raise HTTPException(status_code=502, detail="Unexpected worker redirect") from exception
             logger.error(
                 f"Upstream HTTP error {status} {exception.message}: ",
                 traceback.format_exc())
@@ -773,6 +904,9 @@ class OpenAIDisaggServer:
             self._perf_metrics_collector.http_exceptions.inc()
             logger.error(f"HTTPException {exception.status_code} {exception.detail}: ", traceback.format_exc())
             raise exception
+        elif isinstance(exception, ServerPreparationPending):
+            self._perf_metrics_collector.http_exceptions.inc()
+            raise HTTPException(status_code=503, detail=str(exception)) from exception
         elif isinstance(exception, NoGenerationSeatError):
             # Overload (no generation seat in time, or shutdown): the client
             # should retry, so 503 without a traceback.

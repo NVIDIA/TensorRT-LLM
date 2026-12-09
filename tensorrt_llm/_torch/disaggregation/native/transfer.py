@@ -28,7 +28,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Union
 
 import msgpack
 import numpy as np
@@ -1807,18 +1807,28 @@ class Sender(SenderBase):
         if retirement_event is not None and not retirement_event.wait(self._retirement_timeout_s):
             # Keep the handle and its memory rooted. Ordinary error cleanup
             # cannot safely recycle these buffers after retirement times out.
-            self._fail_agent_recovery(generation, getattr(task, "_unique_rid", -1), started_at)
+            # A standalone task has a transfer key, not an executor-local ID.
+            self._fail_agent_recovery(
+                generation, session.request_id if session is not None else -1, started_at
+            )
             raise SystemExit("NIXL agent retirement timed out")
         return completed, detail
 
-    def _fail_agent_recovery(self, generation: int, request_id: int, started_at: float) -> None:
+    def _fail_agent_recovery(
+        self,
+        generation: int,
+        local_request_id: int,
+        started_at: float,
+        *,
+        direction: Literal["send", "receive"] = "send",
+    ) -> None:
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
         assert callback is not None
         callback(
             QuiescenceFatalEvent(
-                request_id=request_id,
-                direction="send",
+                request_id=local_request_id,
+                direction=direction,
                 reason=f"NIXL agent {self._agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,
                 deadline=started_at + self._retirement_timeout_s,
@@ -1957,6 +1967,14 @@ class Sender(SenderBase):
         if on_submitted is not None:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 on_submitted()
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                disagg_diagnostics.observe_backend_submitted(
+                    task._unique_rid,
+                    self._instance_rank,
+                    peer_rank,
+                    task.slice_id if isinstance(task, KVSendTask) else None,
+                )
         try:
             if not status.wait():
                 # A non-success query is a logical transfer failure, but the

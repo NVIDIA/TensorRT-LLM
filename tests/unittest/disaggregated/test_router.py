@@ -19,7 +19,7 @@ import pytest
 from llmapi.apps.render_helpers import use_harmony_vocab
 from utils.llm_data import llm_datasets_root, llm_models_root
 
-from tensorrt_llm.llmapi.disagg_utils import RouterConfig
+from tensorrt_llm.llmapi.disagg_utils import RouterConfig, ServerRole
 from tensorrt_llm.runtime.kv_cache_hash import (hash_v1_block_key,
                                                 truncate_sha256_hash_to_int64)
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -44,6 +44,7 @@ from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
                                        KvCacheAwareRouter,
                                        KvCacheAwareServerState,
                                        LoadBalancingRouter, RoundRobinRouter,
+                                       ServerPreparationPending,
                                        block_key_hasher, create_router,
                                        responses_request_text)
 
@@ -1132,6 +1133,131 @@ async def test_kv_cache_aware_server_state_cancel_poll_task():
 
     assert state._poll_task is None
     assert state._poll_pending is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race",
+                         ["removed_before_encoding", "replaced_while_scoring"])
+async def test_protected_kv_placement_loses_admission(
+        monkeypatch: pytest.MonkeyPatch, race: str) -> None:
+    """Revoking admission mid-selection does not place or charge the request."""
+    router = KvCacheAwareRouter(ServerRole.CONTEXT,
+                                tokens_per_block=4,
+                                require_context_cancellation=True)
+    server = "ctx:8000"
+    request = CompletionRequest(model="m", prompt=[1, 2, 3, 4])
+    monkeypatch.setattr(
+        router, "_fetch_server_info",
+        mock.AsyncMock(
+            return_value={
+                "supports_logical_context_cancellation": True,
+                "kv_cache_hash_algo": KV_CACHE_HASH_ALGO_V1,
+                "tokens_per_block": 4,
+            }))
+    try:
+        assert await router.add_server(server, registration_id="old")
+        old = router._server_state[server]
+        assert isinstance(old, KvCacheAwareServerState)
+        with monkeypatch.context() as patch:
+            if race == "removed_before_encoding":
+                loop = asyncio.get_running_loop()
+                cache_salt = router._get_request_cache_salt
+
+                def retire_before_hash_lookup(
+                        req: CompletionRequest) -> str | None:
+                    asyncio.run_coroutine_threadsafe(
+                        router.remove_server(server), loop).result(5)
+                    return cache_salt(req)
+
+                patch.setattr(router, "_get_request_cache_salt",
+                              retire_before_hash_lookup)
+            else:
+
+                async def replace_before_charge(_hashes: list,
+                                                _algo: str) -> int:
+                    assert await router.add_server(server,
+                                                   registration_id="new")
+                    return 0
+
+                patch.setattr(old, "matched_tokens", replace_before_charge)
+            with pytest.raises(ServerPreparationPending):
+                await router.get_next_server(request)
+        assert not router._req_routing_table and not router._request_load_state
+        assert not router._pending_routed_blocks
+        assert old.num_active_requests() == 0
+        if race == "removed_before_encoding":
+            assert await router.add_server(server, registration_id="new")
+        assert router._server_state[server] is not old
+        with pytest.raises(ValueError, match="after excluding"):
+            await router.get_next_server(request, exclude_server=server)
+        assert (await router.get_next_server(request))[0] == server
+        await router.finish_request(request, success=False)
+    finally:
+        await router.close()
+
+
+@pytest.mark.asyncio
+async def test_kv_cache_aware_remove_stops_only_departed_poll(
+        mock_aiohttp_session: aiohttp.ClientSession) -> None:
+    """Removal cancels a real poll task without awaiting it under the router lock."""
+    router = KvCacheAwareRouter(server_role=None,
+                                servers=["removed", "retained"],
+                                tokens_per_block=32)
+    removed = router._server_state["removed"]
+    retained = router._server_state["retained"]
+    entered_removed, entered_retained = asyncio.Event(), asyncio.Event()
+    release, cancelled = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def removed_events(
+            _session: aiohttp.ClientSession) -> list[dict[str, object]]:
+        """Hold the real poll and acquire the router lock during its cancellation."""
+        entered_removed.set()
+        try:
+            await release.wait()
+            return [{"type": "stored", "blocks": [{"block_hash": 10}]}]
+        finally:
+            # Awaiting this task while holding the router lock would deadlock.
+            async with router._lock:
+                cancelled.set()
+
+    async def retained_events(
+            _session: aiohttp.ClientSession) -> list[dict[str, object]]:
+        """Keep the retained worker's poll pending until the test releases it."""
+        entered_retained.set()
+        await release.wait()
+        return [{"type": "stored", "blocks": [{"block_hash": 20}]}]
+
+    try:
+        with mock.patch.object(removed, "poll_events", side_effect=removed_events) as removed_poll, \
+                mock.patch.object(retained, "poll_events", side_effect=retained_events):
+            removed.schedule_poll_and_update(mock_aiohttp_session)
+            retained.schedule_poll_and_update(mock_aiohttp_session)
+            tasks = [removed._poll_task, retained._poll_task]
+            await asyncio.wait_for(asyncio.gather(entered_removed.wait(),
+                                                  entered_retained.wait()),
+                                   timeout=1)
+            # An already coalesced refresh must not restart the departed poll.
+            removed.schedule_poll_and_update(mock_aiohttp_session)
+            await asyncio.wait_for(router.remove_server("removed"), timeout=1)
+            await asyncio.wait_for(cancelled.wait(), timeout=1)
+            done, _ = await asyncio.wait({tasks[0]}, timeout=1)
+            assert tasks[0] in done
+            assert tasks[0].cancelled()
+            assert removed._poll_pending is False
+            assert router._server_state == {"retained": retained}
+            assert retained._poll_task is tasks[1]
+            assert not tasks[1].done()
+            release.set()
+            await asyncio.wait_for(tasks[1], timeout=1)
+            assert removed_poll.await_count == 1
+            assert removed._block_table(KV_CACHE_HASH_ALGO_V1) == set()
+            assert retained._block_table(KV_CACHE_HASH_ALGO_V1) == {20}
+    finally:
+        release.set()
+        await removed.cancel_poll_task()
+        await router.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def test_kv_cache_aware_server_state_remove_blocks_silent_on_missing():
@@ -3750,6 +3876,15 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
             return_value=msgpack.packb(payload, use_bin_type=True))
         return req
 
+    mixed = {
+        "role": "context",
+        "items": [[10, False]],
+        "context_admission": "old"
+    }
+    assert (await server.finish(_raw(mixed))).status_code == 400
+    coord.finish_batch.assert_not_awaited()
+    coord.finish.assert_not_awaited()
+
     assert (await server.finish(_raw({
         "role": "generation",
         "items": [],
@@ -4252,13 +4387,10 @@ async def test_coordinator_reaper_yields_during_large_stale_heap_drain(
 
         # Make every heap entry simultaneously due with live rid=0 at the front.
         due_dl = time.monotonic() - 1.0
-        _, live_seq, live_router = mixed_coord._reservation_deadlines[(
-            "generation", 0)]
-        mixed_coord._reservation_deadlines[("generation", 0)] = (
-            due_dl,
-            live_seq,
-            live_router,
-        )
+        key = ("generation", 0)
+        entry = mixed_coord._reservation_deadlines[key]
+        mixed_coord._reservation_deadlines[key] = entry._replace(
+            deadline=due_dl)
         mixed_coord._reservation_heap[:] = [
             (due_dl, seq, key)
             for _dl, seq, key in mixed_coord._reservation_heap
