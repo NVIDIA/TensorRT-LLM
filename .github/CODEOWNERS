@@ -518,12 +518,12 @@
 /tests/integration/defs/accuracy/modeling_v2/qwen4_exp @Wanli-Jiang @NVIDIA/trt-llm-modeling-fallback
 
 # Kimi K3
-/tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl @vsabavat @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/kimi_k3_vl @vsabavat @NVIDIA/trt-llm-modeling-fallback
-/tests/integration/defs/accuracy/modeling_v2/kimi_k3_vl @vsabavat @NVIDIA/trt-llm-modeling-fallback
-/tensorrt_llm/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @NVIDIA/trt-llm-modeling-fallback
-/tests/integration/defs/accuracy/modeling_v2/kimi_k31 @jasxu-nvidia @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
 
 # MiniMax M3
 /tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
