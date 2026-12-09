@@ -14,10 +14,11 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
-from tensorrt_llm.executor.result import SimpleTokenLogprobs, TokenLogprobs
+from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
                                             MultimodalParams,
                                             get_multimodal_item_metadata)
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
@@ -1185,8 +1186,15 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_bad_words = None
         self.py_no_repeat_ngram_size = None
         self.py_kv_hints: Optional[KvHintsSnapshot] = None
+        # Precomputed rows for some prompt positions; read-only and shared
+        # with child requests.
+        self.py_prompt_embeds: Optional[PromptEmbeds] = None
+        # The V2 KV cache manager's per-row block keys, filled on first use:
+        # (row positions, per-row keys or None).
+        self.py_prompt_embeds_key_memo: Optional[tuple[
+            list[int], list[Optional[bytes]]]] = None
         # The largest id of a prompt the prompt-tail transport restored
-        # (executor/prompt_tail.py) when recorded; None: admission scans it.
+        # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
@@ -1205,6 +1213,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Destination pages are reported once per allocation. Destroying the
         # allocation clears this flag so replay can report its new pages.
         self.py_connector_allocation_reported = False
+
+        # Survives allocation resets so a failed external read cannot keep
+        # restarting the request while the store still advertises its keys.
+        self.py_connector_load_failed: bool = False
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained
@@ -1584,6 +1596,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         child.py_disaggregated_params = deepcopy(self.py_disaggregated_params)
         child.py_conversation_params = deepcopy(self.py_conversation_params)
         child.py_kv_hints = self.py_kv_hints
+        child.py_prompt_embeds = self.py_prompt_embeds
         child.py_uncached_prefill_tokens = self.py_uncached_prefill_tokens
         child.py_disable_speculative_decoding = self.py_disable_speculative_decoding
         child.is_attention_dp_dummy = self.is_attention_dp_dummy
@@ -1950,7 +1963,7 @@ def executor_request_to_llm_request(
     # The int32 array skips a Python int per prompt token.
     input_tokens = (input_token_ids if input_token_ids is not None else
                     executor_request.get_input_token_ids_array())
-    # A frontend may have sent only the prompt tail (executor/prompt_tail.py); the
+    # A frontend may have sent only the prompt tail (llmapi/engine_client/prompt_tail.py); the
     # ids delivered to an attention-DP owner rank are that same tail.
     trimmed_prefix = inputs.prompt_trimmed_prefix
     prompt_token_bound = None
@@ -2151,6 +2164,7 @@ def executor_request_to_llm_request(
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints
+    llm_request.py_prompt_embeds = inputs.prompt_embeds
     llm_request.py_prompt_token_bound = prompt_token_bound
     if child_req_ids:
         for child_id in child_req_ids:

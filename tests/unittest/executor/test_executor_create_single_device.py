@@ -28,8 +28,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import tensorrt_llm.executor.executor as executor_module
-from tensorrt_llm.executor.executor import GenerationExecutor
+import tensorrt_llm.llmapi.engine_client.executor as executor_module
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.executor.utils import ProcessPoolExecutorSession
 
 

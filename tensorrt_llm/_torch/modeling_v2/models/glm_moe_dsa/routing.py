@@ -15,7 +15,7 @@ import os
 import re
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 from tensorrt_llm.quantization.modelopt_config import (
     canonicalize_quant_algo,
@@ -330,10 +330,6 @@ def route(
             raise NoTarget(
                 "MEGAMOE_TACTIC_AUTOTUNE=1 is not supported by the "
                 "GLM high-throughput MegaMoE kernels"
-            )
-        if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
-            raise NoTarget(
-                "GLM high-throughput does not support prefill_cuda_graph_backend='piecewise'"
             )
         # fmt: off
         # isort: off

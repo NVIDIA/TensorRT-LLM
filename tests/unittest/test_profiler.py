@@ -15,12 +15,16 @@
 """CPU contract tests for the shared profiler primitives."""
 
 import builtins
+import inspect
 import json
 import logging
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Barrier
 from types import TracebackType
 from typing import cast
 
@@ -76,6 +80,49 @@ def test_failed_metadata_keeps_named_scope(monkeypatch: pytest.MonkeyPatch) -> N
             result = 42
     assert result == 42
     assert sum(event.name == "named_without_metadata" for event in trace.events()) == 1
+
+
+@pytest.mark.parametrize("reuse", ["nested", "sequential", "threads"])
+def test_workflow_context_is_single_use(monkeypatch: pytest.MonkeyPatch, reuse: str) -> None:
+    """Only one caller may own a context; decorators create their own per call."""
+    select_regions(monkeypatch)
+    scope = profiler.record_function_with_metadata("single_use")
+    if reuse == "threads":
+        ready = Barrier(2)
+
+        def enter() -> bool:
+            ready.wait()
+            try:
+                with scope:
+                    return True
+            except RuntimeError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(lambda _: enter(), range(2))) == [False, True]
+    elif reuse == "nested":
+        with scope:
+            with pytest.raises(RuntimeError, match="single.use"):
+                with scope:
+                    pytest.fail("context entered twice")
+    else:
+        with scope:
+            pass
+        with pytest.raises(RuntimeError, match="single.use"):
+            with scope:
+                pytest.fail("context entered twice")
+
+
+def test_workflow_scope_alias_and_shared_tensor_descriptor() -> None:
+    """The workflow-specific API remains compatible and exposes one tensor schema."""
+    assert profiler.record_function_with_metadata is profiler.record_workflow_scope
+    value = torch.arange(6, dtype=torch.int64).reshape(2, 3).t()
+    assert profiler.tensor_metadata(value, "mpi.payload.") == {
+        "mpi.payload.shape": [3, 2],
+        "mpi.payload.dtype": "torch.int64",
+        "mpi.payload.stride": [1, 3],
+        "mpi.payload.device": "cpu",
+    }
 
 
 @pytest.mark.parametrize(
@@ -365,6 +412,119 @@ def test_contextmanager_decorator_preserves_arguments_and_result(
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
         assert wrapped(4, offset=2) == 6
     assert "decorated" in {event.name for event in trace.events()}
+
+
+@pytest.mark.parametrize(("active", "selected"), [(False, True), (True, False)])
+def test_inactive_workflow_decorator_bypasses_scope_construction(
+    monkeypatch: pytest.MonkeyPatch, active: bool, selected: bool
+) -> None:
+    """Disabled calls must bypass per-call profiler object and closure setup."""
+    select_regions(monkeypatch, *(("workflow",) if selected else ()))
+    result = object()
+    original = ValueError("workload failed")
+
+    @profiler.record_function_with_metadata("inactive_workflow")
+    def wrapped(value: object, *, fails: bool = False) -> object:
+        """Return the supplied object or raise the original body exception."""
+        if fails:
+            raise original
+        return value
+
+    def forbidden_scope(*args: object, **kwargs: object) -> None:
+        raise AssertionError("inactive call constructed a profiler scope")
+
+    monkeypatch.setattr(profiler, "_RecordFunctionWithMetadata", forbidden_scope)
+    context = (
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+        if active
+        else nullcontext()
+    )
+    with context:
+        assert wrapped(result) is result
+        with pytest.raises(ValueError) as caught:
+            wrapped(result, fails=True)
+    assert caught.value is original
+
+
+@pytest.mark.parametrize("selection", [frozenset(), frozenset({"kv"})])
+def test_startup_disabled_workflow_decorator_returns_original_function(
+    monkeypatch: pytest.MonkeyPatch, selection: frozenset[str]
+) -> None:
+    """Excluded startup regions must leave no decorator on each function call."""
+    select_regions(monkeypatch, *selection)
+    calls: list[str] = []
+    result = object()
+    original = ValueError("workload failed")
+
+    def forbidden_checker() -> bool:
+        calls.append("checker")
+        raise AssertionError("disabled decorator checked the profiler")
+
+    def forbidden_metadata(value: object, *, fails: bool = False) -> dict[str, str]:
+        calls.append("metadata")
+        raise AssertionError("disabled decorator evaluated metadata")
+
+    def operation(value: object, *, fails: bool = False) -> object:
+        """Preserve object identity and the selected body exception."""
+        if fails:
+            raise original
+        return value
+
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", forbidden_checker)
+    wrapped = profiler.record_function_with_metadata(
+        "startup_disabled", metadata_factory=forbidden_metadata
+    )(operation)
+    assert wrapped is operation
+    assert wrapped(result) is result
+    with pytest.raises(ValueError) as caught:
+        wrapped(result, fails=True)
+    assert caught.value is original
+    assert calls == []
+
+
+def test_workflow_decorator_tracks_live_selection_and_profiler_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A startup-selected callable must follow both runtime gates across calls."""
+    select_regions(monkeypatch, "workflow")
+    metadata_labels: list[str] = []
+    result = object()
+    original = ValueError("workload failed")
+
+    def metadata(value: object, *, label: str = "positional") -> dict[str, str]:
+        assert value is result
+        metadata_labels.append(label)
+        return {"label": label}
+
+    def operation(value: object, *, label: str = "positional") -> object:
+        """Return the sentinel or raise the original error for its failure label."""
+        if label == "failure":
+            raise original
+        return value
+
+    wrapped = profiler.record_function_with_metadata("live_workflow", metadata_factory=metadata)(
+        operation
+    )
+    assert inspect.unwrap(wrapped) is operation
+    assert inspect.signature(wrapped) == inspect.signature(operation)
+    assert wrapped(result) is result
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        select_regions(monkeypatch)
+        assert wrapped(result, label="unselected") is result
+        select_regions(monkeypatch, "workflow")
+        assert wrapped(result) is result
+        assert wrapped(result, label="selected") is result
+        with pytest.raises(ValueError) as caught:
+            wrapped(result, label="failure")
+        assert caught.value is original
+        select_regions(monkeypatch)
+        assert wrapped(result, label="deselected") is result
+
+    select_regions(monkeypatch, "workflow")
+    assert wrapped(result, label="profiler_stopped") is result
+    assert metadata_labels == ["positional", "selected", "failure"]
+    assert sum(event.name == "live_workflow" for event in trace.events()) == 3
 
 
 def test_metadata_failures_log_once_per_scope_at_warning_level(

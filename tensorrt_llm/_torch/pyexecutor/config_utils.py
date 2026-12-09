@@ -327,6 +327,26 @@ def resolve_hf_torch_dtype(config):
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class SSMStatePoolGeometry:
+    """Target-declared storage for one recurrent-state head, before TP sharding.
+
+    ``shape`` excludes the slot, layer, and head axes. ``dtype`` describes the
+    backing tensor; ``layout`` identifies the encoding consumed by the target.
+    """
+
+    layout: str
+    dtype: torch.dtype
+    shape: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        if not self.layout or len(self.shape) != 2 or any(d <= 0
+                                                          for d in self.shape):
+            raise ValueError(
+                "SSM state geometry requires a layout and two positive dimensions"
+            )
+
+
 def resolve_ssm_cache_dtype(config):
     """Return the dtype to use for hybrid SSM-style state cache allocations.
 
@@ -592,6 +612,7 @@ class MambaKVCacheParams:
     dtype: torch.dtype  # config.torch_dtype
     mamba_ssm_cache_dtype: Optional[
         torch.dtype]  # quant_config.mamba_ssm_cache_dtype
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_layer_masks(
         self,
@@ -635,16 +656,28 @@ class MambaKVCacheParams:
         ssm_dtype = (self.mamba_ssm_cache_dtype
                      if self.mamba_ssm_cache_dtype is not None else self.dtype)
         conv_bytes = conv_dim * (self.conv_kernel - 1) * conv_dtype.itemsize
-        ssm_bytes = (nheads * self.head_dim * self.state_size *
-                     ssm_dtype.itemsize)
+        geometry = self.ssm_state_pool_geometry
+        rows, columns = (geometry.shape if geometry is not None else
+                         (self.head_dim, self.state_size))
+        if geometry is not None and geometry.dtype != ssm_dtype:
+            raise ValueError(
+                "SSM state geometry dtype differs from the cache dtype")
+        ssm_bytes = nheads * rows * columns * ssm_dtype.itemsize
         state_bytes_per_layer = conv_bytes + ssm_bytes
         return state_bytes_per_layer
 
 
-def extract_mamba_kv_cache_params(config,
-                                  spec_config=None,
-                                  quant_config=None) -> MambaKVCacheParams:
-    """Return the cache geometry that the model class of ``config`` declares."""
+def extract_mamba_kv_cache_params(
+        config,
+        spec_config=None,
+        quant_config=None,
+        ssm_state_pool_geometry=None) -> MambaKVCacheParams:
+    """Return the cache geometry that the model class of ``config`` declares.
+
+    ``ssm_state_pool_geometry`` is the storage a modeling_v2 target declares
+    for the SSM plane (see ``SSMStatePoolGeometry``); ``None`` keeps the
+    declared plane shape.
+    """
     # Imported lazily: both modules import this one.
     from ..models.modeling_utils import (resolve_model_class,
                                          resolve_recurrent_state_spec)
@@ -663,8 +696,10 @@ def extract_mamba_kv_cache_params(config,
     if spec_config is not None:
         from ..speculative.utils import get_num_spec_layers
         num_draft_layers = get_num_spec_layers(spec_config) or 0
-    return mamba_params_from_recurrent_state_spec(
+    params = mamba_params_from_recurrent_state_spec(
         spec, num_draft_layers=num_draft_layers)
+    params.ssm_state_pool_geometry = ssm_state_pool_geometry
+    return params
 
 
 def build_mamba_kv_cache_params(config,
@@ -805,7 +840,7 @@ def is_qwen4_exp_multimodal_config(config_dict: dict) -> bool:
     """Return whether a checkpoint contains the composite vision model."""
     text_config = config_dict.get("text_config")
     vision_config = config_dict.get("vision_config")
-    return (config_dict.get("model_type") == "qwen4_exp"
+    return (config_dict.get("model_type") in ("qwen4_exp", "qwen4_moe")
             and config_dict.get("language_model_only") is not True
             and isinstance(text_config, dict) and bool(text_config)
             and isinstance(vision_config, dict) and bool(vision_config))
@@ -840,6 +875,7 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDict(
+    beam="BeamConfig",
     cosmos3="Cosmos3Config",
     cosmos3_omni=
     "Cosmos3Config",  # backward-compat alias for pre-rename checkpoints
@@ -850,6 +886,7 @@ _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDic
     deepseek_v32="DeepseekV3Config",
     kimi_k2="DeepseekV3Config",
     glm_moe_dsa="DeepseekV3Config",
+    inkling2="Inkling2Config",
     k3_dspark="K3DsparkConfig",
     kimi_k31="KimiK31Config",
     laguna="LagunaConfig",
@@ -1097,7 +1134,7 @@ def load_pretrained_config(model_name_or_path: str,
                              CheckpointFormat.MISTRAL_LARGE_3):
         from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
             MistralConfigLoader
-        return MistralConfigLoader().load(model_name_or_path).pretrained_config
+        return MistralConfigLoader().load_pretrained_config(model_name_or_path)
 
     config_dict, _ = transformers.PretrainedConfig.get_config_dict(
         model_name_or_path, **kwargs)
@@ -1106,13 +1143,7 @@ def load_pretrained_config(model_name_or_path: str,
     model_kwargs = kwargs.get("model_kwargs") or {}
     requested_architectures = model_kwargs.get("architectures") or architectures
 
-    if checkpoint_format in (CheckpointFormat.MISTRAL,
-                             CheckpointFormat.MISTRAL_LARGE_3):
-        from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
-            MistralConfigLoader
-        model_config = MistralConfigLoader().load(
-            model_name_or_path).pretrained_config
-    elif is_speculators_dspark_config(config_dict):
+    if is_speculators_dspark_config(config_dict):
         # A DSpark drafter in the vLLM speculators format: no top-level
         # model_type, and its auto_map needs the speculators package. Build
         # the backbone's config from the translation the spec config uses.
@@ -1219,7 +1250,8 @@ def load_pretrained_config(model_name_or_path: str,
         model_config.text_config.architectures = ["Qwen4ExpForCausalLM"]
         model_config.text_config.torch_dtype = resolved_dtype
         model_config.torch_dtype = resolved_dtype
-    elif model_type in ("qwen4_exp", "qwen4_exp_text"):
+    elif model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe",
+                        "qwen4_moe_text"):
         from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
         text_dict = dict(config_dict.get("text_config") or config_dict)
         quantization_config = _normalize_qwen4_exp_quantization_config(
