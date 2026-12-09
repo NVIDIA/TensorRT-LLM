@@ -25,12 +25,6 @@ from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
 #: The kind of the layers a ModelCore names no kind for (``breakdown_layer_kinds``).
 DEFAULT_LAYER_KIND = "layer"
 
-#: A summary metric line: ``E2E Breakdown <case> <metric> (ms): <value>``.
-METRIC_LINE = re.compile(
-    r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
-    r"(?P<value>[-+0-9.eE]+)$"
-)
-
 
 def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values)
@@ -225,22 +219,12 @@ def _metric_name(name: str) -> str:
 
 
 def metric_lines(result: Mapping[str, Any]) -> List[str]:
-    """Every case's summary metrics as :data:`METRIC_LINE` lines."""
+    """Every case's summary metrics, one ``E2E Breakdown <case> <metric> (ms): <value>`` line each."""
     return [
         f"E2E Breakdown {case} {metric} (ms): {value:.4f}"
         for case, case_result in result["cases"].items()
         for metric, value in summary_metrics(case_result).items()
     ]
-
-
-def parse_metric_lines(text: str) -> Dict[str, Dict[str, float]]:
-    """``{case: {metric: ms}}`` from the :data:`METRIC_LINE` lines of ``text``."""
-    parsed: Dict[str, Dict[str, float]] = defaultdict(dict)
-    for line in text.splitlines():
-        match = METRIC_LINE.match(line.strip())
-        if match is not None:
-            parsed[match["case"]][match["metric"]] = float(match["value"])
-    return dict(parsed)
 
 
 def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:

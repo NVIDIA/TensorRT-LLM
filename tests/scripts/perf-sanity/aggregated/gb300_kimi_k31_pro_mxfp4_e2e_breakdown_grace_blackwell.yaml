@@ -281,7 +281,7 @@ server_configs:
 # case (8 requests per rank) and of the AgentX con540 case, whose ranks hold about 20 requests of
 # the median length (a rank's KV cache takes 4.4M tokens), 16 here. The AgentX con540 generation
 # server also places its experts by an EPLB file and samples drafts with advanced_sampling_mode
-# no_topk; this one does neither.
+# no_topk: the next config.
 - name: kimi_k31_pro_mxfp4_dep16_gen_dflash2w5_breakdown
   model_name: kimi_k3.1_pro_mxfp4
   gpus: 16
@@ -324,6 +324,54 @@ server_configs:
     batch_size: 16
     input_len: 1
     kv_len: 220160
+
+# DEP16 disaggregated generation server of the AgentX con540 case (kimi_k31_pro_mxfp4__sm_103__dep),
+# with its static expert placement (the EPLB file of its perf-sanity case, 896 slots), its draft
+# sampling (advanced_sampling_mode no_topk) and its KV-balanced admission. In that case's replay
+# its ranks run 19 requests (18 to 20 in half the steps) of 172736 cached tokens (the median).
+- name: kimi_k31_pro_mxfp4_dep16_eplb896_gen_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 16
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912 TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 16
+  moe_expert_parallel_size: 16
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  disable_mm_encoder: true
+  max_batch_size: 32
+  max_num_tokens: 256
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.9
+    avg_seq_len: 140000
+  moe_config:
+    load_balancer: tests/scripts/perf-sanity/disaggregated/kimi-k31-pro-eplb/k31_dep16_eplb.yaml
+  attention_dp_config:
+    enable_kv_balanced_admission: true
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    advanced_sampling_mode: no_topk
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: decode_b19_kv172736
+    batch_size: 19
+    input_len: 1
+    kv_len: 172736
 
 # DEP16 disaggregated context server (kimi_k31_pro_mxfp4__sm_103__dep): of the AgentX con540 case.
 - name: kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown

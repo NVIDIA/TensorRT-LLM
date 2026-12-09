@@ -7159,8 +7159,8 @@ def buildMultiNodeSBSAConfigs() {
         4
     )
     // Kimi K3.1 Pro MXFP4 E2E breakdowns (dummy weights, no server or clients), one engine per
-    // split: the TEP8 engines on 2 nodes and the DEP16 engines on 4 nodes in slots 1 to 3, the TEP32
-    // engine on 8 nodes in slot 4.
+    // split: the TEP8 engines on 2 nodes in slots 1 to 3, the DEP16 engines on 4 nodes in slots 1
+    // to 4, the TEP32 engine on 8 nodes in slot 4.
     multiNodesSBSAConfigs += buildStageConfigs(
         "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-E2EBreakdown-Post-Merge-{split}_of_4",
         "auto:gb300-flex",
@@ -7173,7 +7173,7 @@ def buildMultiNodeSBSAConfigs() {
         "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-E2EBreakdown-Post-Merge-{split}_of_4",
         "auto:gb300-flex",
         "l0_gb300_multi_nodes_perf_sanity_node4_gpu16_e2e_breakdown",
-        3,
+        4,
         16,
         4
     )

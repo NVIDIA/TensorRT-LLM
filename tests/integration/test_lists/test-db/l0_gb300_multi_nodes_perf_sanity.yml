@@ -376,6 +376,8 @@ l0_gb300_multi_nodes_perf_sanity_node4_gpu16_e2e_breakdown:
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_breakdown] TIMEOUT (30)
   # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 disaggregated generation server
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_gen_dflash2w5_breakdown] TIMEOUT (30)
+  # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 EPLB disaggregated generation server of AgentX con540
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_eplb896_gen_dflash2w5_breakdown] TIMEOUT (30)
   # kimi-k3.1-pro mxfp4 E2E breakdown: DEP16 disaggregated context server
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_e2e_breakdown_grace_blackwell-kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_node8_gpu32_e2e_breakdown:

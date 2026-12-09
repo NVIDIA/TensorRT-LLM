@@ -310,11 +310,6 @@ def forward_end() -> None:
     probe(FORWARD_END)
 
 
-def is_recording() -> bool:
-    """Whether the probes currently record."""
-    return _active is not None
-
-
 @contextlib.contextmanager
 def recording(
     *,

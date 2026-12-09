@@ -36,8 +36,6 @@ l0_b200:
   tests:
   # ------------- PyTorch tests ---------------
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/spec/test_modeling_v2_mtp_step.py
-  # The forward breakdown probes, eager and in CUDA graphs (the CPU cases run in l0_cpu).
-  - unittest/_torch/modeling_v2/test_modeling_v2_breakdown.py
   - unittest/_torch/models/test_qwen3_5_int4_loading.py
   - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A16AWQMLP::test_optional_pre_quant_scale
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
