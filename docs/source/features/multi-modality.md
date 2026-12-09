@@ -46,6 +46,7 @@ these batches an item can receive a new key even when its pixels match its
 standalone output.
 
 Qwen3-VL and Cosmos3 select frames for each video independently.
+The cache key includes the source timing and sampling options for each clip.
 For clips that you already sampled, set
 `mm_processor_kwargs={"do_sample_frames": False}`.
 
