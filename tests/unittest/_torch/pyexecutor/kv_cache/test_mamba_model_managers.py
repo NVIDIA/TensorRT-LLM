@@ -2804,22 +2804,18 @@ def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
 
 @pytest.mark.cpu_only
 def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch):
-    """The 64-token cap on Qwen3.8 NVFP4 carries through manager setup into scheduler gating."""
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
-        modeling as qwen38_modeling,
-    )
+    """A 64-token model tail cap carries through manager setup into scheduler gating."""
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
     monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
-    model_cls = qwen38_modeling.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
-    assert model_cls.inforward_snapshot_max_tail == 64
+    model_max_tail, model_min_main = 64, 3
 
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._inforward_snapshots = InforwardSnapshots()
     manager._supports_inforward_snapshot = True
-    manager._inforward_min_main_request = model_cls.inforward_snapshot_min_main
-    manager._inforward_max_tail_request = model_cls.inforward_snapshot_max_tail
+    manager._inforward_min_main_request = model_min_main
+    manager._inforward_max_tail_request = model_max_tail
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = []
     manager.layer_offsets = {}

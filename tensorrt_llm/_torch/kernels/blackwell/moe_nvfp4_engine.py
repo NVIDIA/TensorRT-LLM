@@ -200,6 +200,15 @@ ROUTE_MAX_ROWS = 64
 _ROUTE_BAR = EPI_BAR + EPI_GROUPS  # named barrier: the epilogue warps release the activation loader
 
 
+def _tmem_alloc_cols(n_max: int, tile_k: int) -> int:
+    """Power-of-two TMEM columns one CTA claims for ``n_max`` rows/segment and ``tile_k`` K/stage."""
+    total = NUM_ACC * n_max + 8 * (tile_k // 64)
+    cols = 32
+    while cols < total:
+        cols *= 2
+    return cols
+
+
 def route_error(top_k: int, lists: int) -> Optional[str]:
     """Why the engine cannot route from ``lists`` candidate lists of ``top_k`` keys per token, or None."""
     if top_k < 1 or lists < 1:
@@ -2122,6 +2131,9 @@ def moe_nvfp4_engine(
     e, two_i, half_h = w31.shape
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
+    assert ctas_per_sm >= 1, f"ctas_per_sm must be >= 1, got {ctas_per_sm}"
+    max_ctas_per_sm = 512 // _tmem_alloc_cols(n_max, tile_k)
+    ctas_per_sm = min(ctas_per_sm, max_ctas_per_sm)
     per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
     if num_stages_override > 0:
         num_stages = num_stages_override
@@ -2158,10 +2170,22 @@ def moe_nvfp4_engine(
     ownk_rows, ownk_top_k, ownk_max_exp = 0, 10, 64
     route_args = ()
     if ownk_lg is not None:
+        assert ownk_lg.dim() == 2 and ownk_lg.dtype == torch.int16 and ownk_lg.shape[1] == 24
         ownk_rows = int(ownk_lg.shape[0])
         ownk_top_k = int(ownk_e2p.shape[1]) if ownk_e2p.dim() == 2 else 10
         ownk_max_exp = 64 if e <= 64 else 128
-        assert ownk_rows <= 1024 and ownk_lg.dtype == torch.int16 and ownk_lg.shape[1] == 24
+        assert 1 <= ownk_rows <= 1024
+        assert 1 <= ownk_top_k and 2 * ownk_top_k <= ownk_lg.shape[1], (
+            f"ownk_top_k={ownk_top_k} exceeds packed ownk_lg capacity "
+            f"({ownk_lg.shape[1]} int16 slots for IDs + weights)"
+        )
+        ownk_picks = ownk_rows * ownk_top_k
+        ownk_active = min(e, ownk_picks)
+        ownk_max_segs = ownk_active + (ownk_picks - ownk_active) // n_max
+        assert ownk_max_segs <= SEG_CAP, (
+            f"ownk batch ({ownk_rows} rows x top_k={ownk_top_k}, e={e}, n_max={n_max}) "
+            f"can require up to {ownk_max_segs} segments > SEG_CAP={SEG_CAP}"
+        )
         route_args = (
             Int64(ownk_lg.data_ptr()),
             Int64(0),
@@ -2184,7 +2208,9 @@ def moe_nvfp4_engine(
         assert e2p.numel() == m * route_top_k and num_padded.numel() == 1
         assert p2t.numel() == (cta_batch.numel() + 1) * tile
         sms = torch.cuda.get_device_properties(xq.device).multi_processor_count
-        p2t_copies = torch.empty((sms, p2t.numel()), dtype=torch.int32, device=xq.device)
+        p2t_copies = torch.empty(
+            (sms * ctas_per_sm, p2t.numel()), dtype=torch.int32, device=xq.device
+        )
         route_args = (
             Int64(candidates.data_ptr()),
             Int64(topk_ids.data_ptr()),
