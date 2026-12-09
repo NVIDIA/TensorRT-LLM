@@ -951,7 +951,8 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             min_main = max(
                 min_main, self._ple_conv_state_shape[-1], self._ple_ngram_context_shape[0]
             )
-        if self._hot_compact_index and self._qsa_tail_num_layers > 0:
+        hot_compact = getattr(self, "_hot_compact_index", False)
+        if hot_compact and getattr(self, "_qsa_tail_num_layers", 0) > 0:
             self._inforward_stage_qsa_tail_k = torch.zeros(
                 [rows, self._qsa_tail_num_layers, _C1_TAIL_TOKENS, self.qsa_index_dim],
                 dtype=QSA_INDEX_K_CACHE_DTYPE,
@@ -966,7 +967,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         snapshots.min_main = min_main
         logger.info(
             f"In-forward Mamba snapshots: PLE staging for layers {sorted(self._inforward_stage_ple)}, "
-            f"QSA C1 tail staging={self._qsa_tail_num_layers if self._hot_compact_index else 0} layers, "
+            f"QSA C1 tail staging={getattr(self, '_qsa_tail_num_layers', 0) if hot_compact else 0} layers, "
             f"at least {min_main} chunk tokens before the snapshot point"
         )
 

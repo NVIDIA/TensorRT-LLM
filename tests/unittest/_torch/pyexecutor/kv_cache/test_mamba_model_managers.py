@@ -2731,6 +2731,7 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
     manager._inforward_snapshots = InforwardSnapshots()
     manager.all_ssm_states = [torch.empty(1, 2, 1)]
     manager._inforward_min_main_request = 65
+    manager._hot_compact_index = False
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = [5, 9]
     manager.layer_offsets = {5: 0}  # layer 9 lives on another PP rank
@@ -2778,6 +2779,7 @@ def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
     manager._supports_inforward_snapshot = True
     manager._inforward_min_main_request = 1
     manager._inforward_max_tail_request = cap
+    manager._hot_compact_index = False
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = []
     manager.layer_offsets = {}
@@ -2816,6 +2818,7 @@ def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch)
     manager._supports_inforward_snapshot = True
     manager._inforward_min_main_request = model_min_main
     manager._inforward_max_tail_request = model_max_tail
+    manager._hot_compact_index = False
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = []
     manager.layer_offsets = {}
