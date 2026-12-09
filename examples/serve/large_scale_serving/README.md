@@ -1,7 +1,7 @@
 # Large-scale serving
 
-Several disaggregated TensorRT-LLM deployments behind one gateway, run on SLURM
-as a long-lived service rather than as a benchmark.
+Multiple TensorRT-LLM deployments (aggregated or disaggregated) behind one gateway,
+run on SLURM as a long-lived service rather than as a benchmark.
 
 This directory holds everything needed to bring that up. It exists because the
 hard part of serving at this scale is not any one server — it is that the
@@ -13,67 +13,69 @@ conversation has to keep landing on the machine that holds its KV cache.
                    │
             ┌──────┴───────┐
             │   gateway    │   conversation routing, health, draining
-            └──────┬───────┘   gateway.py, one CPU node, chained
+            └──────┬───────┘   gateway.py / gateway/, one CPU node, chained
       ┌────────┬───┴────┬────────┐
       │        │        │        │
-   inst a   inst b   inst c   inst d      fleetctl + serve.sh
+   inst a   inst b   inst c   inst d      slurm/fleetctl + slurm/serve.sh
       │                                   one SLURM job each
-  ┌───┴────────────────┐
-  │ proxy → 6×ctx 1×gen│                  disaggregated: prefill and
-  └────────────────────┘                  decode are separate workers
+  ┌───┴───────────────────────┐
+  │ trtllm-serve (aggregated) │           or disaggregated: proxy → N×ctx M×gen
+  └───────────────────────────┘
 ```
 
 ## Bring-up
 
 ```bash
 # 0. Say who may call the gateway, and what the fleet looks like.
-$EDITOR deployments/gateway_users.txt   # ships admitting nobody; add usernames
-$EDITOR deployments/fleet.yaml            # account, partition, image, model, instances
+$EDITOR deployments/gateway_users.txt   # gitignored; add usernames
+cp deployments/fleet.example.yaml deployments/fleet.yaml
+$EDITOR deployments/fleet.yaml          # account, partition, image, model, instances
 
 # 1. The gateway. Submit once; it re-submits itself (see "The chain" below).
 #    GW_ROOT is the only required setting; everything else defaults under it.
 #    sbatch exports the environment into the job, which is also how each
 #    setting reaches the successors.
 GW_ROOT=/scratch/.../users/$USER GW_ACCOUNT=<account> \
-    sbatch -o /scratch/.../users/$USER/gw/log/gateway.%j.out gateway.sbatch
+    sbatch -o /scratch/.../users/$USER/gw/log/gateway.%j.out slurm/gateway.sbatch
 #    -> writes GATEWAY_URL=http://<node>:8333 into its log
 
 # 2. The instances.
-./fleetctl --config deployments/fleet.yaml up
+./slurm/fleetctl --config deployments/fleet.yaml up
 
 # 3. Watch them arrive. Registration is by file drop, so this is the truth.
-./fleetctl --config deployments/fleet.yaml status
+./slurm/fleetctl --config deployments/fleet.yaml status
 curl -s http://<node>:8333/_gateway/fleet -H "x-api-key: <username>" | python3 -m json.tool
 ```
 
 Day-to-day:
 
 ```bash
-./fleetctl ... roll a     # replace one instance without dropping traffic
-./fleetctl ... down a     # stop one
-./fleetctl ... status     # what is running against what is configured
-python3 test_router.py    # 67 routing tests, no cluster needed
+./slurm/fleetctl ... roll a     # replace one instance without dropping traffic
+./slurm/fleetctl ... down a     # stop one
+./slurm/fleetctl ... status     # what is running against what is configured
+pytest tests/unittest/serve/large_scale_serving/  # pure stdlib CPU tests, no GPUs needed
 ```
 
 ## What is here
 
-| file | runs where | role |
+| path | runs where | role |
 |---|---|---|
-| `gateway.py` | one CPU node | the router: conversation stickiness, health, draining, the public API |
-| `gateway.sbatch` | login node | submits the gateway as a self-renewing chain |
-| `test_router.py` | anywhere | routing tests, pure stdlib, no GPUs |
-| `serve.sh` | login node | brings up **one** disaggregated deployment from one YAML |
-| `fleetctl` | login node | brings up **N** of them and keeps them at the configured count |
-| `fleetctl-remote` | the gateway's host | runs `fleetctl` over ssh, for a gateway that is not on the cluster |
-| `slurm-remote` | the gateway's host | runs `squeue` over ssh, so recovery can tell a requeued job from a gone one |
-| `FLEET.md` | — | why the fleet is shaped the way it is |
-| `NEW_CLUSTER.md` | — | checklist for standing this up somewhere it has not run |
-| `deployments/` | — | the inputs you edit |
-| `generated/` | — | per-instance YAMLs `fleetctl` derives; not checked in |
+| `gateway.py` + `gateway/` | one CPU node | the modular router/proxy package: conversation stickiness, health, draining, handover, admin API |
+| `slurm/gateway.sbatch` | login node | submits the gateway as a self-renewing chain |
+| `slurm/serve.sh` | login node | brings up **one** aggregated or disaggregated `trtllm-serve` deployment from one YAML |
+| `slurm/fleetctl` | login node | brings up **N** instances and keeps them at the configured count |
+| `slurm/fleetctl-remote` | the gateway's host | runs `fleetctl` over ssh, for a gateway that is not on the cluster |
+| `slurm/slurm-remote` | the gateway's host | runs `squeue` over ssh, so recovery can tell a requeued job from a gone one |
+| `slurm/fleet-sync` | the gateway's host | syncs remote fleet registration files over ssh |
+| `policies/` | gateway host | hot-reloaded custom routing policy plugins |
+| `tools/fake_serve.py` | anywhere | local mock backend for offline gateway testing |
+| `docs/FLEET.md` | — | why the fleet is shaped the way it is |
+| `docs/NEW_CLUSTER.md` | — | checklist for standing this up somewhere it has not run |
+| `deployments/` | — | example templates (`*.example.yaml`); site-specific YAMLs and `gateway_users.txt` are gitignored |
+| `tests/unittest/serve/large_scale_serving/` | anywhere | CPU-only unit and loopback-socket integration tests |
 
-`fleetctl` and `serve.sh` must stay in the same directory (`fleetctl` finds
-`serve.sh` next to itself), and `gateway.py` must stay one level above
-`deployments/` (`serve.sh` resolves it that way). The layout is load-bearing.
+`slurm/fleetctl` and `slurm/serve.sh` stay in the same directory (`fleetctl` finds
+`serve.sh` beside itself).
 
 ## The chain
 

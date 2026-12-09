@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Generic example fleet configuration for large-scale disaggregated serving on Slurm.
+# Generic example fleet configuration for large-scale serving on Slurm
+# (supports both aggregated `server:` and disaggregated `topology:`/`ctx:`/`gen:` instances).
 # Copy to deployments/fleet.yaml (gitignored) and fill in your cluster paths, image,
 # Slurm account/partition, and model checkpoint.
 

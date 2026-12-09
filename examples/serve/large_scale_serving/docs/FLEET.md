@@ -1,9 +1,9 @@
-# Running several disaggregated deployments as one pool
+# Running several TensorRT-LLM deployments as one pool
 
-`serve.sh` brings up one deployment. `fleetctl` runs several of them behind a
-single gateway, each configured on its own, and is what makes the gateway's
-conversation routing worth having: with one backend there is nothing to route
-between.
+`slurm/serve.sh` brings up one deployment (aggregated or disaggregated). `slurm/fleetctl`
+runs several of them behind a single gateway, each configured on its own, and is
+what makes the gateway's conversation routing worth having: with one backend
+there is nothing to route between.
 
 ```
 ./fleetctl up                bring up every instance that is not running

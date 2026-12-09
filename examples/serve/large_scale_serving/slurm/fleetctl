@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fleetctl -- run several disaggregated deployments as one pool.
+"""fleetctl -- run several TensorRT-LLM deployments (aggregated or disaggregated) as one pool.
 
 serve.sh already knows how to bring up one deployment: the container, the srun
 layout, the NIXL environment, the registration heartbeat. None of that is
