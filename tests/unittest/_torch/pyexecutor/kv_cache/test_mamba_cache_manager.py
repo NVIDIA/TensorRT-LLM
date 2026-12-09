@@ -96,6 +96,8 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import (
     ReplayHistory,
     ReplayStateUpdateMetadata,
     _advance_replay_state,
+    create_mamba2_state,
+    select_mamba2_state,
 )
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
@@ -8728,6 +8730,117 @@ def test_v2_hybrid_replay_update_skips_dummy_and_padding_rows(monkeypatch):
 
     assert policy.prev_num_accepted_tokens.tolist() == [13, 3, 13, 13]
     assert policy.cache_buf_idx.tolist() == [1, 0, 1, 1]
+
+
+@skip_no_cuda
+@pytest.mark.parametrize(
+    "dynamic",
+    [
+        {"draft_len_schedule": {1: 3, 2: 2, 3: 0}},
+        {"max_concurrency": 2},
+        {"acceptance_rate_window_size": 2, "acceptance_rate_threshold": 0.5},
+    ],
+)
+def test_dynamic_mamba_commits_accepted_prefix_before_plain_decode(monkeypatch, dynamic):
+    from tensorrt_llm._torch.modules.mamba.selective_state_update import selective_state_update
+
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_REPLAY", "1")
+    fixed = MTPDecodingConfig(max_draft_len=3)
+    assert select_mamba2_state(
+        spec_config=fixed, ssm_cache_dtype=torch.float32, stochastic_rounding=False
+    ).uses_replay
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        _resolve_legacy_replay_options,
+    )
+
+    config = MTPDecodingConfig(max_draft_len=3, **dynamic)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        create_mamba2_state(spec_config=config, use_replay=True)
+    with pytest.raises(ValueError, match="fixed draft width"):
+        _resolve_legacy_replay_options(
+            CppMambaHybridCacheManager, "nemotron_hybrid", config, torch.float32, False, True
+        )
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        spec_config=config,
+        use_replay_state_update=None,
+        mamba_ssm_cache_dtype=torch.float32,
+        max_batch_size=2,
+    )
+    try:
+        cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[0])
+        assert cache.intermediate_ssm is not None
+        cache.temporal.zero_()
+        cache.conv.zero_()
+        batch, width = 2, 3
+        _, heads, dim, dstate = cache.temporal.shape
+        slots = torch.arange(batch - 1, -1, -1, dtype=torch.int32, device="cuda")
+        # A and dt make this an exact running sum. A stale pool or a rejected
+        # third token would produce a different next output on both live slots.
+        x = torch.zeros(batch, width + 1, heads, dim, device="cuda")
+        x[:, :, 0, :2] = torch.tensor([[1, 0], [3, -2], [-100, 100], [0, 1]], device="cuda")
+        x[1] *= 2
+        dt = torch.ones_like(x)
+        a = torch.zeros(heads, dim, dstate, device="cuda")
+        zeros = torch.zeros(heads, dim, device="cuda")
+        bc = torch.ones(batch, width + 1, 1, dstate, device="cuda")
+        cache.intermediate_conv_window.copy_(
+            torch.arange(cache.intermediate_conv_window.numel(), device="cuda").reshape_as(
+                cache.intermediate_conv_window
+            )
+        )
+        reference = torch.zeros_like(cache.temporal)
+        # Each source row has four allocated steps even though this verify uses three.
+        verify_out = torch.empty_like(x[:, :width])
+        selective_state_update(
+            cache.temporal,
+            x[:, :width],
+            dt[:, :width],
+            a,
+            bc[:, :width],
+            bc[:, :width],
+            D=zeros,
+            dt_bias=zeros,
+            state_batch_indices=slots,
+            out=verify_out,
+            disable_state_update=True,
+            intermediate_states_buffer=cache.intermediate_ssm,
+            intermediate_state_indices=mgr.intermediate_state_indices[:batch],
+            cache_steps=cache.intermediate_ssm.shape[1],
+        )
+        mgr.update_mamba_states(
+            SimpleNamespace(num_contexts=0, num_seqs=batch),
+            torch.full_like(slots, 2),
+            state_indices=slots,
+        )
+        torch.testing.assert_close(cache.conv[slots.long()], cache.intermediate_conv_window[:, 1])
+
+        def decode(pool, step):
+            out = torch.empty_like(x[:, step])
+            selective_state_update(
+                pool,
+                x[:, step],
+                dt[:, step],
+                a,
+                bc[:, step],
+                bc[:, step],
+                D=zeros,
+                dt_bias=zeros,
+                state_batch_indices=slots,
+                out=out,
+            )
+            return out
+
+        for step in (0, 1):
+            decode(reference, step)
+        torch.testing.assert_close(cache.temporal, reference, rtol=0, atol=0)
+        expected = decode(reference, width)
+        actual = decode(cache.temporal, width)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(cache.temporal, reference, rtol=0, atol=0)
+        assert torch.argmax(actual.flatten(1), dim=1).tolist() == [0, 0]
+    finally:
+        mgr.shutdown()
 
 
 def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):

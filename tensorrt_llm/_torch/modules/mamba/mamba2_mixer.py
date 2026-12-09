@@ -16,7 +16,7 @@
 import functools
 import os
 import weakref
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import torch
 from einops import rearrange, repeat
@@ -49,6 +49,10 @@ from .selective_state_update import \
     selective_state_update as selective_state_update_native
 from .selective_state_update import selective_state_update_mtp_ssm_cache_trtllm
 from .ssd_combined import mamba_chunk_scan_combined
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.common import \
+        BaseMambaCacheManager
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
@@ -640,8 +644,11 @@ class Mamba2Mixer(nn.Module):
             ssm_states[state_indices_p] = current_ssm_states
 
         if num_decodes > 0:
-            is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
-            ) and spec_metadata is not None
+            mamba_manager = cast("BaseMambaCacheManager",
+                                 attn_metadata.kv_cache_manager)
+            is_target_verify = (spec_metadata is not None
+                                and spec_metadata.runtime_draft_len > 0
+                                and mamba_manager.is_speculative())
             if is_target_verify:
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \
@@ -831,7 +838,8 @@ class Mamba2Mixer(nn.Module):
                         launch_with_pdl=True,
                         **philox_kwargs,
                     )
-                elif self._use_mtp_custom_op and not use_stochastic_rounding:
+                elif (self._use_mtp_custom_op and not use_stochastic_rounding
+                      and draft_token_num == intermediate_ssm_states.shape[1]):
                     # Upstream TRT-LLM CUDA custom op for MTP SSM cache update.
                     # Does not support stochastic rounding.
                     # CUDA kernel requires contiguous dense inputs.
@@ -886,7 +894,7 @@ class Mamba2Mixer(nn.Module):
                         out=out_4d,
                         disable_state_update=True,
                         intermediate_states_buffer=intermediate_ssm_states,
-                        cache_steps=draft_token_num,
+                        cache_steps=intermediate_ssm_states.shape[1],
                         intermediate_state_indices=intermediate_state_indices,
                         **ssu_extra,
                         **philox_kwargs,

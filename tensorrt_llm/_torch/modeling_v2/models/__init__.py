@@ -21,5 +21,6 @@ from .kimi_k3_vl import routing as kimi_k3_vl_routing  # noqa: F401
 from .kimi_k31 import routing as kimi_k31_routing  # noqa: F401
 from .minimax_m3 import routing as minimax_m3_routing  # noqa: F401
 from .mistral_large4 import routing as mistral_large4_routing  # noqa: F401
+from .nemotron_h import routing as nemotron_h_routing  # noqa: F401
 from .qwen3_5 import routing as qwen3_5_routing  # noqa: F401
 from .qwen4_exp import routing as qwen4_exp_routing  # noqa: F401
