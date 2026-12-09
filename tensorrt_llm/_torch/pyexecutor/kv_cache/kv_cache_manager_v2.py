@@ -8010,7 +8010,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self.validate_completion_capacity(req)
         prompt_len = self._completion_prompt_len(req)
         limit = (
-            self._disagg_completion_limit(self._context_only_completion_end(prompt_len))
+            # A context-only request hands off after prefill and never decodes
+            # on this server, so its bound takes no generation lead.
+            self._disagg_completion_limit(
+                self._context_only_completion_end(prompt_len), grows=False
+            )
             if req.is_context_only_request
             else self._disagg_generation_limit(req, prompt_len)
         )
@@ -8207,7 +8211,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ledger blocks to reach `end`, plus the maximum generation lead if it `grows`.
 
         A request that `grows` is one whose decode steps can allocate ahead of
-        `end`; one finished on its transferred first token never does.
+        `end`. A context-only request, which hands off after prefill, and one
+        finished on its transferred first token never do.
         """
         capacity = end + (self._generation_kv_capacity_headroom if grows else 0)
         blocks = (capacity + self._ledger_tokens_per_block - 1) // self._ledger_tokens_per_block

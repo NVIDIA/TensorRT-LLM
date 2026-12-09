@@ -225,12 +225,13 @@ def _first_chunk(**overrides: object) -> SimpleNamespace:
 
 @pytest.mark.cpu_only
 def test_context_reservation_records_a_bound_once_it_fits() -> None:
-    # 16 prompt tokens + 1 base token in 4-token blocks: 5 blocks.
+    # 16 prompt tokens in 4-token blocks: 4 blocks. A context-only request takes
+    # no generation lead.
     manager = _context_reservation_manager(available=5)
     request = _first_chunk()
 
     assert manager.reserve_context_completion(request)
-    assert manager._disagg_completion_limits == {7: 5}
+    assert manager._disagg_completion_limits == {7: 4}
     # A recorded bound is not checked again on later passes.
     manager._get_storage_statistics.return_value = [SimpleNamespace(available=0)]
     assert manager.reserve_context_completion(request)
@@ -252,9 +253,11 @@ def test_helix_context_reservation_sizes_off_the_full_prompt(
     )
 
     assert manager.reserve_context_completion(request)
-    # 16 prompt tokens (20 with the output) + 1 base token in 8-token ledger blocks;
-    # sizing off the 8-token slice would reserve only 2.
-    assert manager._disagg_completion_limits == {7: 3}
+    # 16 prompt tokens in 8-token ledger blocks, plus for a full request the
+    # output and its 1-token lead (21 tokens); sizing off the 8-token slice
+    # would reserve one block fewer.
+    expected = 2 if is_context_only_request else 3
+    assert manager._disagg_completion_limits == {7: expected}
     assert manager._completion_blocks_required(request) == (2 if is_context_only_request else 3)
 
 
@@ -513,6 +516,43 @@ def test_request_ended_by_its_transferred_token_reserves_no_generation_lead(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "is_context_only_request, second_fits",
+    [(True, True), (False, False)],
+    ids=["context_only", "decodes"],
+)
+def test_context_only_request_reserves_no_generation_lead(
+    is_context_only_request: bool, second_fits: bool
+) -> None:
+    """A context-only request reserves its prompt and padding, not a generation lead.
+
+    Two idle 32-slot blocks, no drafts and no block reuse: each 32-token prompt
+    prefills into one block. A context-only request hands off after prefill and
+    never decodes here, so two of them fit side by side. A full request with two
+    output tokens still reserves its lead, two blocks, and the second waits.
+    """
+    manager = _context_reservation_manager(available=2)
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = 2
+    manager._completion_dummy_ids = set()
+    manager._generation_kv_capacity_headroom = 1
+    manager.kv_cache_map = {7: Mock(num_blocks=0), 8: Mock(num_blocks=0)}
+    first, second = (
+        _first_chunk(
+            py_request_id=request_id,
+            prompt_len=32,
+            max_new_tokens=2,
+            is_context_only_request=is_context_only_request,
+        )
+        for request_id in (7, 8)
+    )
+
+    assert manager.reserve_context_completion(first)
+    assert manager._disagg_completion_limits == {7: 1 if second_fits else 2}
+    assert manager.reserve_context_completion(second) is second_fits
+
+
+@pytest.mark.cpu_only
 def test_helix_padding_step_is_sized_in_ledger_blocks() -> None:
     """Under helix CP a generation dummy's step is counted in CP-scaled ledger blocks."""
     manager = _context_reservation_manager(available=1)
@@ -533,7 +573,7 @@ def test_helix_padding_step_is_sized_in_ledger_blocks() -> None:
 
 @pytest.mark.cpu_only
 def test_context_reservation_defers_without_recording() -> None:
-    manager = _context_reservation_manager(available=4)
+    manager = _context_reservation_manager(available=3)
 
     assert not manager.reserve_context_completion(_first_chunk())
     assert manager._disagg_completion_limits == {}
@@ -557,7 +597,7 @@ def test_reservation_disabled_with_an_empty_ledger() -> None:
 
 @pytest.mark.cpu_only
 def test_deferred_request_blocks_newcomers_but_not_admitted_decode() -> None:
-    manager = _context_reservation_manager(available=4)
+    manager = _context_reservation_manager(available=3)
     waiting = _first_chunk()
     later = _first_chunk(py_request_id=8, prompt_len=4)
     assert not manager.reserve_context_completion(waiting)
@@ -585,6 +625,8 @@ def test_conservative_headroom_is_capped_at_idle_capacity() -> None:
     manager = _context_reservation_manager(available=4)
     manager._disagg_completion_capacity = 4
     manager._completion_dummy_ids = set()
+    # Four prompt blocks plus the copy-on-write tail would be five.
+    manager.enable_block_reuse = True
     assert manager.reserve_context_completion(_first_chunk())
     assert manager._disagg_completion_limits == {7: 4}
 
@@ -607,8 +649,8 @@ def test_context_only_reservation_bound_covers_speculative_padding() -> None:
     manager._disagg_completion_capacity = 40
     manager._completion_dummy_ids = set()
     manager.num_extra_kv_tokens = 2
-    # 14 + 2 padding + 1 headroom = 17 tokens: five 4-token blocks, not four.
-    assert manager.reserve_context_completion(_first_chunk(prompt_len=14))
+    # 15 + 2 padding = 17 tokens: five 4-token blocks, not four.
+    assert manager.reserve_context_completion(_first_chunk(prompt_len=15))
     assert manager._disagg_completion_limits == {7: 5}
 
 
