@@ -1223,28 +1223,35 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
     assert executor._ended_groups == {}
 
 
-def test_ended_group_survivor_queued_in_another_microbatch_stays() -> None:
-    """Under PP a survivor queued in a microbatch other than the handled one is not retired yet."""
-    group = SequenceGroupState(error_sent=True, size=3)
+@pytest.mark.parametrize("pp", [True, False])
+def test_ended_group_survivor_queued_in_another_microbatch_stays(pp: bool) -> None:
+    """A survivor queued in a microbatch other than the handled one is not retired yet.
 
-    def survivor(request_id: int) -> types.SimpleNamespace:
+    Under PP that includes one still in prefill, whose queued chunk carries no inflight id.
+    """
+    group = SequenceGroupState(error_sent=True, size=4)
+
+    def survivor(request_id: int, prefilling: bool = False) -> types.SimpleNamespace:
         return types.SimpleNamespace(
             py_request_id=request_id,
             py_sequence_group=group,
             is_disagg_context_transmission_state=False,
             is_disagg_context_complete_state=False,
+            is_context_init_state=prefilling,
             state=LlmRequestState.GENERATION_IN_PROGRESS,
         )
 
-    queued, handled, idle = survivor(1), survivor(10), survivor(11)
-    executor = _make_stream_executor([queued, handled, idle])
+    queued, handled, idle, prefilling = survivor(1), survivor(10), survivor(11), survivor(12, True)
+    executor = _make_stream_executor([queued, handled, idle, prefilling])
     executor._ended_groups = {id(group): group}
-    executor.inflight_req_ids = {1, 10}
+    # Outside PP no microbatch is being handled: only request 1 has a step in flight.
+    executor.inflight_req_ids = {1, 10} if pp else {1}
 
-    survivors = PyExecutor._take_ended_group_survivors(executor, [10])
+    survivors = PyExecutor._take_ended_group_survivors(executor, [10] if pp else None)
 
-    assert survivors == [handled, idle]
-    assert executor.active_requests == [queued]
+    staying = [queued, prefilling] if pp else [queued]
+    assert survivors == [r for r in [handled, idle, prefilling] if r not in staying]
+    assert executor.active_requests == staying
     assert queued.state == LlmRequestState.GENERATION_IN_PROGRESS
 
 

@@ -15021,13 +15021,13 @@ class PyExecutor:
     @record_workflow_scope("trtllm::handle_responses")
     def _handle_responses(self,
                           emit_first_iter: bool = True,
-                          handled_inflight_ids: Iterable[int] = ()):
+                          handled_inflight_ids: Optional[Iterable[int]] = None):
         """Publish ready responses and retire completed requests.
 
         Args:
             emit_first_iter: Whether iteration-1 responses are emitted here.
-            handled_inflight_ids: Inflight ids of the PP microbatch being
-                handled; they leave ``inflight_req_ids`` after this call.
+            handled_inflight_ids: Under PP, inflight ids of the microbatch
+                being handled; they leave ``inflight_req_ids`` after this call.
         """
         new_responses = []
         requests_to_terminate = []
@@ -15202,7 +15202,8 @@ class PyExecutor:
                 ended_survivors)
 
     def _take_ended_group_survivors(
-            self, handled_inflight_ids: Iterable[int]) -> List[LlmRequest]:
+            self,
+            handled_inflight_ids: Optional[Iterable[int]]) -> List[LlmRequest]:
         """Take the surviving sequences of ended groups out of ``active_requests``.
 
         A group's error ended its client result, so a survivor emits nothing
@@ -15210,19 +15211,22 @@ class PyExecutor:
         transmission stays until the transfer completes, and one the context
         reap already terminated stays for its stats. One whose pipelined
         send still reads its blocks unpinned has the send cancelled and stays,
-        parked for the held-failure sweep, until the transfer lets go. Under
-        PP, one queued in a microbatch other than the handled one stays until
-        that microbatch is handled.
+        parked for the held-failure sweep, until the transfer lets go. One
+        with an inflight step other than the handled one stays, and so under
+        PP does one still in prefill, whose queued chunks carry no inflight
+        id; it retires once its last chunk's microbatch is handled.
 
         Args:
-            handled_inflight_ids: Inflight ids of the microbatch being handled.
+            handled_inflight_ids: Under PP, inflight ids of the microbatch
+                being handled; None outside PP.
 
         Returns:
             The survivors to terminate, marked complete.
         """
         ended_groups = self._ended_sequence_groups()
+        pp = handled_inflight_ids is not None
         inflight = getattr(self, "inflight_req_ids", ())
-        handled = set(handled_inflight_ids)
+        handled = set(handled_inflight_ids or ())
         survivors = []
         remaining = []
         for request in self.active_requests:
@@ -15231,7 +15235,8 @@ class PyExecutor:
                     or request.is_disagg_context_transmission_state
                     or request.is_disagg_context_complete_state
                     or (request.py_request_id in inflight
-                        and request.py_request_id not in handled)):
+                        and request.py_request_id not in handled)
+                    or (pp and request.is_context_init_state)):
                 remaining.append(request)
                 continue
             if self._transfer_owns_request_blocks(request):
