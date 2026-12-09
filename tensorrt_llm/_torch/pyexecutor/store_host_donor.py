@@ -1259,6 +1259,7 @@ class StoreHostDonor:
         refuses before allocating: refit to the new reading and try again, and
         skip the share if it still does not fit. Call with the node lock held.
         """
+        last: Optional[_NoRoom] = None
         for _ in range(_LATE_FIT_ATTEMPTS):
             if not self._fit_late_auto(reg, client=client):
                 return
