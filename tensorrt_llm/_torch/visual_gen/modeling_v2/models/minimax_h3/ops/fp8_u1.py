@@ -466,7 +466,7 @@ class Fp8U1Down(OpWrapper):
 
 
 class Fp8U1Norm(OpWrapper):
-    """BF16 rows of width 1..6144, with a contiguous norm-weight vector."""
+    """BF16 rows of even width 2..6144, with a contiguous norm-weight vector."""
 
     ARCHS = frozenset()
     note = "SM107 target; device qualification pending."
