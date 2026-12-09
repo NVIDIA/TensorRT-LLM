@@ -271,6 +271,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._joint_draft_manager = (
             draft_kv_cache_manager if self.enable_joint_kv_cache_reuse else None
         )
+        # The pool whose allocation refused last: recompute-pause asks it, not
+        # the target, whether a teardown frees GPU memory.
+        self._short_manager: KVCacheManagerV2 = kv_cache_manager
         self.cross_kv_cache_manager = cross_kv_cache_manager
         self.enable_prefix_aware_scheduling = enable_prefix_aware_scheduling
         self.enable_recompute_pause = enable_recompute_pause
@@ -2529,9 +2532,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         draft_manager = self._joint_draft_manager
         if draft_manager is None:
             if not self.kv_cache_manager.prepare_context(req):
+                self._short_manager = self.kv_cache_manager
                 return False
             if self._admit_unpaired_draft(req):
                 return True
+            self._short_manager = self.draft_kv_cache_manager
             # Mirror the joint branch below: a non-first chunk reaches a
             # refused admission with an ACTIVE target cache (prepare_context
             # just resumed it), and leaving it active pins its pages while the
@@ -2544,7 +2549,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
 
         if not req.is_first_context_chunk:
-            if self.kv_cache_manager.prepare_context(req) and draft_manager.prepare_context(req):
+            if not self.kv_cache_manager.prepare_context(req):
+                self._short_manager = self.kv_cache_manager
+            elif not draft_manager.prepare_context(req):
+                self._short_manager = draft_manager
+            else:
                 return True
             self._suspend_request(req)
             return False
@@ -2554,10 +2563,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         # landed between the probe and the claim.
         draft_reuse = draft_manager.prepare_context_cache(req, self._reuse_claim_limit(req))
         if draft_reuse is None:
+            self._short_manager = draft_manager
             self._free_kv_caches(req)
             return False
         common_reuse = self.kv_cache_manager.prepare_context_cache(req, draft_reuse)
         if common_reuse is None:
+            self._short_manager = self.kv_cache_manager
             self._free_kv_caches(req)
             return False
 
@@ -2592,6 +2603,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _try_allocate_context(self, req: LlmRequest, num_tokens: int) -> bool:
         """Admit one context chunk in both target and draft KV pools."""
         if not self.kv_cache_manager.resize_context(req, num_tokens):
+            self._short_manager = self.kv_cache_manager
             if self.enable_joint_kv_cache_reuse:
                 self._suspend_request(req)
             return False
@@ -2599,6 +2611,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         draft_manager = self._joint_draft_manager
         if draft_manager is None or draft_manager.try_allocate_draft_context(req, num_tokens):
             return True
+        self._short_manager = draft_manager
 
         if not self.kv_cache_manager.revert_allocate_context(req):
             # The target dropped its cache and rewound the shared cursor, so
@@ -2979,6 +2992,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
+                self._short_manager = self.kv_cache_manager
                 return False
         except RemoteMemError as error:
             # Its resume read pages a failed remote cache level took with it: no room brings them back.
@@ -2992,6 +3006,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         elif draft_manager.try_allocate_generation(req):
             return True
 
+        self._short_manager = self.draft_kv_cache_manager
         self.kv_cache_manager.revert_allocate_generation(req)
         return False
 
@@ -3144,16 +3159,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             and self._is_recompute_pause_candidate(victim, inflight_request_ids)
         ]
         # An active request holds its pages on GPU, so preempting it always
-        # frees GPU memory. A suspended request's pages move to the lower tier
-        # whenever that tier has room, so it is worth preempting only once the
-        # tier is full and its pages are stuck on GPU; take one only when no
-        # active request is left to give.
+        # frees GPU memory. Take a suspended request only when no active one is
+        # left, only under Helix, where every candidate is behind the requester,
+        # and only when a teardown may free GPU pages in the pool that refused
+        # (see `_short_pool_may_free_gpu`, which the generation ladder also
+        # asks). Without Helix the candidates include older requests, which
+        # would retake the pages and preempt the requester in turn.
         active = [
             victim
             for victim in candidates
             if self.kv_cache_manager.is_request_active(victim.py_request_id)
         ]
-        if active or not self.kv_cache_manager.has_cache_tier_below_gpu:
+        if active or not (self.has_cp_helix and self._short_pool_may_free_gpu()):
             candidates = active
         for victim in candidates:
             if not self._preempt_or_defer(victim, recompute_paused):
@@ -3443,7 +3460,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         # the durable marker. Partial-context requests still retain replay data.
         if req.is_generation_in_progress_state and req.py_multimodal_data is not None:
             return False
+        # A disaggregated generation request keeps only the identity of its prompt_embeds.
+        prompt_embeds = req.py_prompt_embeds
+        if prompt_embeds is not None and not prompt_embeds.prefillable:
+            return False
         return self._is_started_request(req)
+
+    def _short_pool_may_free_gpu(self) -> bool:
+        """Whether tearing down a suspended request may free GPU pages in the pool that refused.
+
+        Without a tier below GPU, suspended pages stay on GPU. With one, they
+        move down while it has room, so a teardown can help only while some GPU
+        page is still evictable. The check is pool-wide, not per victim.
+        """
+        manager = self._short_manager
+        return not manager.has_cache_tier_below_gpu or manager.has_evictable_gpu_pages()
 
     def _preempt_or_defer(self, req: LlmRequest, recompute_paused: RequestList) -> bool:
         """Give up *req*'s pages for another request, if they are free to give.
@@ -3539,7 +3570,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self.enable_recompute_pause:
             return req_it_end, False
 
+        def may_free_gpu(candidate: LlmRequest) -> bool:
+            nonlocal short_pool_may_free
+            if self.kv_cache_manager.is_request_active(candidate.py_request_id):
+                return True
+            if short_pool_may_free is None:
+                short_pool_may_free = self._short_pool_may_free_gpu()
+            return short_pool_may_free
+
         while True:
+            # The pool-wide answer is asked once per iteration, since the retry
+            # at the end of one can change it.
+            short_pool_may_free: bool | None = None
             victim_idx = None
             for i in range(recompute_pause_state.frontier - 1, req_it, -1):
                 if i in recompute_pause_state.victim_indices:
@@ -3547,8 +3589,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 candidate = requests_list[i]
                 was_evicted = any(evicted_req is candidate for evicted_req in evicted)
                 if (
-                    self.kv_cache_manager.can_evict or not was_evicted
-                ) and self._is_recompute_pause_candidate(candidate, inflight_request_ids):
+                    (self.kv_cache_manager.can_evict or not was_evicted)
+                    and self._is_recompute_pause_candidate(candidate, inflight_request_ids)
+                    and may_free_gpu(candidate)
+                ):
                     victim_idx = i
                     break
 
@@ -3558,6 +3602,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         candidate
                         for candidate in evicted
                         if self._is_recompute_pause_candidate(candidate, inflight_request_ids)
+                        and may_free_gpu(candidate)
                     ),
                     None,
                 )

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
+import torch
 from test_common.interface_checks import verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock
 
@@ -39,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MIN_GAIN_BLOCKS,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -517,6 +519,7 @@ def make_kv_cache_manager(
     first_new_block_fn=None,
     is_vswa=False,
     has_cache_tier_below_gpu=True,
+    gpu_evictable=True,
 ):
     mgr = Mock()
     mgr.kv_connector_manager = None
@@ -580,6 +583,8 @@ def make_kv_cache_manager(
     mgr.is_request_active.side_effect = lambda req_id: mgr.kv_cache_map[req_id].is_active
     # The default here has a cache tier below GPU, which leaves preemption off.
     mgr.has_cache_tier_below_gpu = has_cache_tier_below_gpu
+    # Whether a suspended request still has pages on GPU to give back.
+    mgr.has_evictable_gpu_pages.return_value = gpu_evictable
 
     def preempt_request(req):
         """Release the pages now, as the real one does with no connector.
@@ -870,6 +875,7 @@ class TestInflightPrefixWait:
         req.get_tokens_view.return_value = tokens
         req.cache_salt = None
         req.multimodal_hashes = None
+        req.py_prompt_embeds = None
         req.is_dummy_request = False
         req.is_dummy = False
         return req
@@ -1265,6 +1271,120 @@ class TestKVCacheFailuresGen:
         assert recompute_pause_state.victim_indices == {0}
         mgr.free_resources.assert_called_once_with(victim)
         mgr.try_allocate_generation.assert_called_once_with(current)
+
+    def test_recompute_pause_takes_suspended_victim_without_host_tier(self):
+        """Without a tier below GPU a suspended request keeps its pages there,
+        so tearing it down frees GPU memory even though nothing counts as
+        evictable."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _RecomputePauseState
+
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: True,
+            can_evict=False,
+            has_cache_tier_below_gpu=False,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        recompute_paused = []
+
+        req_it_end, success = sched._try_recompute_pause_for_gen(
+            current,
+            [current, suspended_tail],
+            req_it=0,
+            req_it_end=2,
+            recompute_pause_state=_RecomputePauseState(frontier=2),
+            evicted=[],
+            recompute_paused=recompute_paused,
+            inflight_request_ids=set(),
+        )
+
+        assert success
+        assert recompute_paused == [suspended_tail]
+        mgr.free_resources.assert_called_once_with(suspended_tail)
+
+    def test_recompute_pause_skips_suspended_victims_once_gpu_has_nothing_evictable(self):
+        """Once every suspended page sits below GPU, tearing a suspended
+        request down frees nothing there, so neither the frontier scan nor the
+        evicted fallback picks one."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _RecomputePauseState
+
+        evicted_victim = make_gen_request(0)
+        current = make_gen_request(1)
+        suspended_tail = make_gen_request(2)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: True,
+            can_evict=True,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[evicted_victim.py_request_id].is_active = False
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        evicted = [evicted_victim]
+        recompute_paused = []
+        recompute_pause_state = _RecomputePauseState(frontier=3)
+
+        req_it_end, success = sched._try_recompute_pause_for_gen(
+            current,
+            [evicted_victim, current, suspended_tail],
+            req_it=1,
+            req_it_end=3,
+            recompute_pause_state=recompute_pause_state,
+            evicted=evicted,
+            recompute_paused=recompute_paused,
+            inflight_request_ids=set(),
+        )
+
+        assert not success
+        assert req_it_end == 3
+        assert evicted == [evicted_victim]
+        assert recompute_paused == []
+        assert recompute_pause_state.victim_indices == set()
+        mgr.free_resources.assert_not_called()
+
+    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self):
+        """When the draft pool refuses, a suspended request whose target pages
+        sit below GPU still holds draft pages on GPU, so it is torn down."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_calls = []
+
+        def draft_alloc(req):
+            draft_calls.append(req.py_request_id)
+            return len(draft_calls) > 1
+
+        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=draft_alloc)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert ids(out.recompute_paused_requests) == [1]
+        draft_mgr.free_resources.assert_called_once_with(suspended_tail)
+
+    def test_recompute_pause_skips_suspended_victims_when_the_target_refused(self):
+        """When the target refuses with nothing evictable on GPU, evictable
+        draft pages do not justify a teardown."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            enable_joint_kv_cache_reuse=True,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.recompute_paused_requests) == []
+        mgr.free_resources.assert_not_called()
+        draft_mgr.free_resources.assert_not_called()
 
     def test_recompute_pause_does_not_shrink_scheduling_range(self):
         """Only the recompute victim is skipped; later work stays eligible."""
@@ -2600,6 +2720,60 @@ class TestContextPreemption:
         mgr.preempt_request.assert_not_called()
         for attribute, request_ids in expected.items():
             assert ids(getattr(out, attribute)) == request_ids
+
+    def test_helix_context_fallback_asks_the_draft_pool_when_it_refused(self):
+        """Under Helix, a context chunk the draft pool refuses may take a
+        suspended request whose target pages sit below GPU: its draft pages
+        are still on GPU."""
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr._has_cp_helix = True
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_helix_context_fallback_takes_a_suspended_request_without_a_host_tier(self):
+        """Under Helix without a tier below GPU, a suspended chunk behind the
+        blocked one still holds its pages on GPU, so it is the victim."""
+        mgr = make_kv_cache_manager(
+            enable_joint_kv_cache_reuse=True,
+            resize_context_fn=lambda req, n: False,
+            has_cache_tier_below_gpu=False,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_helix_context_fallback_skips_a_decode_suspended_earlier_in_the_pass(self):
+        """Under Helix with a host tier, a decode that could not grow suspends
+        itself; the context request behind it in this pass must not take it again."""
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            resize_context_fn=lambda req, n: False,
+            can_evict=True,
+            gpu_evictable=True,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        decode = make_gen_request(1)
+
+        out = sched.schedule_request([blocked, decode], set())
+
+        assert ids(out.paused_requests) == [1]
+        assert ids(out.recompute_paused_requests) == []
 
     def test_freed_pages_are_reserved_for_the_request_that_preempted(self):
         """No later context request may spend them first."""
@@ -5787,6 +5961,21 @@ def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:
     scheduler = make_scheduler(manager)
     assert not scheduler._is_evictable(request, set())
     assert not scheduler._is_recompute_pause_candidate(request, set())
+
+
+@pytest.mark.parametrize("copy", ["full", "peer_ranks", "identity_only"])
+def test_recompute_needs_prompt_embeds_rows(copy: str) -> None:
+    # A disaggregated generation request holds only the identity of its rows and
+    # cannot recompute its context; TP peers get the rows from rank 0 per chunk.
+    _, prompt_embeds = build_prompt_embeds([1, 2], torch.ones(2, 4))
+    request = make_gen_request(1)
+    request.py_prompt_embeds = {
+        "full": prompt_embeds,
+        "peer_ranks": prompt_embeds.for_peer_ranks(),
+        "identity_only": prompt_embeds.identity_only(),
+    }[copy]
+    scheduler = make_scheduler(make_kv_cache_manager(can_evict=True))
+    assert scheduler._is_recompute_pause_candidate(request, set()) == (copy != "identity_only")
 
 
 def test_pending_connector_load_does_not_self_evict_or_report_deadlock() -> None:
