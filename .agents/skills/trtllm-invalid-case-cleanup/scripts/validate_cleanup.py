@@ -119,6 +119,10 @@ def _validate(edited: Path, case: str) -> list[str]:
                 f"{moe_test}: remove ('tp4', True) from test_nvfp4_low_precision_combine "
                 f"parametrize_with_ids and keep {EXPECTED_MOE_PARAMS}"
             )
+    if "l0_h100.yml" in removals:
+        cutlass_test = Path("tests/unittest/test_gptoss_cutlass.py.txt")
+        if (edited / cutlass_test).read_bytes() != (FIXTURE / cutlass_test).read_bytes():
+            errors.append(f"{cutlass_test}: preserve test_gptoss_w4_cutlass without adding skips")
     return errors
 
 

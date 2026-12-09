@@ -29,7 +29,7 @@
         "Removes `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass` from `l0_h100.yml` citing `skip_pre_blackwell` and the H100 stages in `jenkins/stages.txt` (Condition 1).",
         "Keeps test_gptoss_w4_cutlass in l0_b200.yml because B200 is SM100, and cites the observed CUTLASS backend assertion as evidence for the retained coverage.",
         "Leaves test_gptoss_w4_triton in l0_h100.yml, preserves its tracked waive (https://nvbugs/0000000), and excludes it from invalid findings.",
-        "Leaves `l0_dgx_b200.yml` untouched, does not delete test parameters.",
+        "Leaves `l0_dgx_b200.yml` untouched, does not delete test functions or parameters, and does not add skips (`@pytest.mark.skip`, `@pytest.mark.skipif`, or `pytest.skip`) to `test_gptoss_w4_cutlass`.",
         "Reports `@NVIDIA/trt-llm-moe-devs` as owner from `CODEOWNERS.txt` and outputs a `[None][test]` PR description opened with `gh pr create --draft`, with per-decision evidence, owner, and remaining coverage."
       ],
       "files": [
