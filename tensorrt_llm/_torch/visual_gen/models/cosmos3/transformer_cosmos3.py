@@ -927,20 +927,20 @@ class Cosmos3CrossAttention(Attention):
             )
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
         if self._plpa_attention == "PLPA_FP8":
-            from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa_fp8 import (
+            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.fp8 import (
                 cute_dsl_fmha_plpa_fp8_fwd,
             )
 
             long = _plpa_fp8_long(q.device, q.shape[2], q.shape[1], k.shape[1])
             cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long)
             return out.flatten(2)
-        from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa import (
+        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.nvfp4 import (
             cute_dsl_fmha_plpa_fwd,
             plpa_prepare,
         )
 
-        inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
-        cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+        inputs = plpa_prepare(q, k, v)
+        cute_dsl_fmha_plpa_fwd(inputs, out)
         return out.flatten(2)
 
     def _forward_with_text_prefixes(

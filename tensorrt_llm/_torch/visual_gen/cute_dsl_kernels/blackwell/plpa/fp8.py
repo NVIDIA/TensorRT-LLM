@@ -29,9 +29,11 @@ from types import ModuleType
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
+    _check_cute_runtime_available,
+    _cute_dsl_import_error,
+)
 from tensorrt_llm.logger import logger
-
-from .fmha import _check_cute_runtime_available, _cute_dsl_import_error
 
 if _cute_dsl_import_error is None:
     import cutlass
@@ -39,12 +41,7 @@ if _cute_dsl_import_error is None:
     from cutlass import cute
     from cutlass.cute.runtime import from_dlpack
 
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.attention import (
-        fmha_plpa_fp8_long,
-        fmha_plpa_fp8_long_prepare,
-        fmha_plpa_fp8_short,
-        fmha_plpa_fp8_short_prepare,
-    )
+    from .kernels import fp8_long, fp8_long_prepare, fp8_short, fp8_short_prepare
 
 HEAD_DIM = 128
 
@@ -71,8 +68,8 @@ _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
 
 def _kernel(long: bool) -> "_Kernel":
     if long:
-        return _Kernel(fmha_plpa_fp8_long, fmha_plpa_fp8_long_prepare, True, True, True, True, 4)
-    return _Kernel(fmha_plpa_fp8_short, fmha_plpa_fp8_short_prepare, True, False, False, False, 6)
+        return _Kernel(fp8_long, fp8_long_prepare, True, True, True, True, 4)
+    return _Kernel(fp8_short, fp8_short_prepare, True, False, False, False, 6)
 
 
 def _view(tensor: torch.Tensor, dtype=None):

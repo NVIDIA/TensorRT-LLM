@@ -20,7 +20,7 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa_fp8 import (
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.fp8 import (
     cute_dsl_fmha_plpa_fp8_fwd,
 )
 
