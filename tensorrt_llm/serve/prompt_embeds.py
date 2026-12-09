@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 
+from tensorrt_llm.inputs.prompt_embeds import PLACEHOLDER_TOKEN_ID  # noqa: F401 (re-exported)
 from tensorrt_llm.inputs.utils import load_base64_tensor_sized
 
 if TYPE_CHECKING:
@@ -35,9 +36,6 @@ PROMPT_EMBEDS_MAX_BYTES_ENV = "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"
 DEFAULT_PROMPT_EMBEDS_MAX_BYTES = 16 * 1024 * 1024
 
 DISABLED_MESSAGE = "prompt_embeds requires the server to be started with --enable_prompt_embeds."
-
-# Token id at embedding positions; matches build_prompt_embeds' default.
-PLACEHOLDER_TOKEN_ID = 0
 
 
 @dataclass(frozen=True)
