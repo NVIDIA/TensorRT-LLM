@@ -1946,6 +1946,19 @@ def create_input_processor_with_hash(
                     **decoded
                 }
             }
+        refs = tuple(
+            (m, i) for m, count in item_counts.items() for i in range(count))
+        manifest = inputs.get("mm_item_order")
+        if manifest:
+            # Checked before the processor reads the order.
+            ordered_refs = tuple(
+                (entry["modality"], entry["index"]) for entry in manifest)
+            if media and (len(ordered_refs) != len(refs)
+                          or set(ordered_refs) != set(refs)):
+                raise ValueError(
+                    "Multimodal item references do not match the provided media"
+                )
+            refs = ordered_refs
         decoded_media = inputs.get("multi_modal_data") or {}
         hashing_supported = input_processor.multimodal_hashing_supported
         with MultimodalHasher.capture_settings(decoded_media) as settings:
@@ -1961,19 +1974,7 @@ def create_input_processor_with_hash(
                                               input_processor)
         if not isinstance(processed, dict):
             return prompt_ids, extra
-        refs = tuple(
-            (m, i) for m, count in item_counts.items() for i in range(count))
-        manifest = inputs.get("mm_item_order")
         prepared = get_multimodal_item_metadata(processed)
-        if manifest:
-            ordered_refs = tuple(
-                (entry["modality"], entry["index"]) for entry in manifest)
-            if media and (len(ordered_refs) != len(refs)
-                          or set(ordered_refs) != set(refs)):
-                raise ValueError(
-                    "Multimodal item references do not match the provided media"
-                )
-            refs = ordered_refs
         if prepared is None and refs and (manifest or len(media) == 1):
             prepared = MultimodalItemMetadata(refs)
             processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = prepared

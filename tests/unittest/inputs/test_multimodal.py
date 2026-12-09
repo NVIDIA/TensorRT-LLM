@@ -851,6 +851,7 @@ def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_p
     mocker.patch.object(registry.VideoMediaIO, "load_bytes", return_value=VideoData([frame], {}))
     media["image"] = [image]
     media["video"] = [VideoData([image], {}), b"clip"]
+    order.append({"modality": "video", "index": 1})
     with pytest.raises(ValueError, match="video inputs in one request must use one"):
         BaseLLM._preprocess(llm, inputs, SamplingParams())
 
@@ -900,6 +901,26 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(
     assert metadata.item_refs == (("video", 0), ("image", 0))
     assert metadata.output_embedding_lengths == (2, 2)
     assert processor.multimodal_hashing_supported is hashing_enabled
+
+
+@pytest.mark.parametrize(
+    "order", [[{"modality": "image", "index": 3}], [{"modality": "video", "index": 0}]]
+)
+def test_item_order_is_checked_before_the_processor_reads_it(order: list[dict]) -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # Index the items by the caller's order, as Nemotron-H does.
+            lengths = {"image": [2]}
+            assert [lengths[entry["modality"]][entry["index"]] for entry in inputs["mm_item_order"]]
+            return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
+
+    inputs = {
+        "prompt": "unused",
+        "multi_modal_data": {"image": [Image.new("RGB", (2, 2))]},
+        "mm_item_order": order,
+    }
+    with pytest.raises(ValueError, match="item references do not match the provided media"):
+        create_input_processor_with_hash(Processor())(inputs, None)
 
 
 def _process_mm_contract(
