@@ -1178,6 +1178,8 @@ def pytest_configure(config):
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
                                               default=None)
     if periodic and output_dir:
+        from .utils.phase_timeline_plugin import PhaseTimelinePlugin
+
         periodic_interval = config.getoption("--periodic-interval")
         periodic_batch_size = config.getoption("--periodic-batch-size")
         periodic_save_unfinished_test = config.getoption(
@@ -1209,6 +1211,11 @@ def pytest_configure(config):
 
         # Registration replays the historic pytest_configure hook.
         config.pluginmanager.register(reporter, 'periodic_junit')
+        config.pluginmanager.register(
+            PhaseTimelinePlugin(os.path.join(output_dir,
+                                             "phase_timeline.jsonl")),
+            'phase_timeline',
+        )
 
         print_info("PeriodicJUnitXML reporter registered")
         print_info(

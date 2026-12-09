@@ -72,6 +72,7 @@ _UNSUPPORTED_PARAM_FIELDS = (
     "mrope_position_ids_handle",
     "mrope_position_deltas_handle",
     "multimodal_input_layout",
+    "prompt_embeds",
 )
 # Engine result fields with no counterpart in the contract.
 _UNSUPPORTED_RESULT_FIELDS = (
