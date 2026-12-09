@@ -1687,7 +1687,30 @@ class StoreHostDonor:
                 self._mount_on(base, reg, fit=fit)
             else:
                 self._open_client(reg, fit=fit)
+        self._retire_idle_clients()
         self._late_done = True
+
+    def _retire_idle_clients(self) -> None:
+        """Close a startup client that lends nothing and holds no late segment.
+
+        A client opened only for an AUTO late share keeps its transfer buffer
+        even when the late pass found no room for that share. The pass runs
+        once, so release such a client when it ends.
+        """
+        with self._lock:
+            regs = list(self._registrations)
+        for reg in regs:
+            if (
+                reg.phase == "startup"
+                and reg.bytes == 0
+                and reg.own_client
+                and not any(other.store is reg.store and not other.own_client for other in regs)
+            ):
+                logger.info(
+                    f"{LOG_TAG}: closing the idle startup client on rank {self.rank}, NUMA node "
+                    f"{reg.share.numa_node}: the late pass lent nothing on it"
+                )
+                self._retire(reg)
 
     @property
     def has_late(self) -> bool:

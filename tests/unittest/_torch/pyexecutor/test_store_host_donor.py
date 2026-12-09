@@ -1302,6 +1302,43 @@ def test_auto_late_startup_client_final_check_enforces_the_configured_job_limit(
     assert donor.close()
 
 
+@pytest.mark.parametrize("late_mode", ["auto", "same_client"])
+@pytest.mark.parametrize("room_after_warmup", [False, True])
+def test_auto_late_retires_an_idle_startup_client(logs, late_mode, room_after_warmup):
+    # Startup has room, so a zero-byte client is opened for the AUTO late
+    # share. After warmup the job has no room left: the late pass lends
+    # nothing and must release that client and its transfer buffer.
+    limit, reserve = 1280 * GIB, 2 * (24 * GIB + 2560 * MIB)
+    used = {"now": 100 * GIB}
+    donor = auto_donor(
+        head=False,
+        late_mode=late_mode,
+        job=lambda: {"limit": None, "nonfile": None, "host_used": used["now"]},
+        job_memory_limit=limit,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    [client] = FakeStore.instances
+    assert client.calls == [("setup", 0)]
+    if not room_after_warmup:
+        used["now"] = limit - reserve
+    donor.register_late()
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    if room_after_warmup:
+        # The late share mounts on that client, which stays open until close().
+        assert [(r["numa_node"], r["client"]) for r in late] == [(0, "same")]
+        assert not client.closed
+    else:
+        assert late == []
+        assert client.closed
+        assert [(r["phase"], r["bytes"], r["ok"]) for r in records(logs, "RETIRED")] == [
+            ("startup", 0, True)
+        ]
+        assert donor.summary()["registrations"] == []
+    assert donor.close()
+    assert client.calls.count(("close",)) == 1
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "new_client"])
 def test_auto_late_final_check_keeps_the_socket_margin(logs, late_mode):
     # One local rank per socket: socket 0 keeps 1 GiB headroom plus the
