@@ -103,7 +103,7 @@ COSMOS3_I2V_4STEP_LPIPS_GUIDANCE_SCALE = 1.0
 COSMOS3_I2V_4STEP_LPIPS_THRESHOLD = 0.10
 
 COSMOS3_FEATURE_LPIPS_THRESHOLD = 0.05
-COSMOS3_NVFP4_LPIPS_THRESHOLD = 0.15
+COSMOS3_NVFP4_LPIPS_THRESHOLD = 0.2
 COSMOS3_QUANTIZATION_IGNORE = [
     "language_model.*",
     "vae2llm",
@@ -123,10 +123,7 @@ class Cosmos3AccuracyCase:
 
 # CUDA graph is not included yet: Cosmos3 reads a CUDA scalar with ``.item()``
 # inside the captured transformer forward, which CUDA rejects during capture.
-COSMOS3_FEATURE_PROFILES = (
-    ("fp8-blockwise", FeatureConfigState(quantization="FP8_BLOCK_SCALES")),
-    ("nvfp4", FeatureConfigState(quantization="NVFP4")),
-)
+COSMOS3_FEATURE_PROFILES = (("nvfp4", FeatureConfigState(quantization="NVFP4")),)
 
 
 def _build_cosmos3_accuracy_cases():

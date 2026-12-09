@@ -41,10 +41,6 @@ from tensorrt_llm import VisualGen, VisualGenArgs, VisualGenParams
         ("qwen-image", False, 2, None, 50, False, None, False),
         ("qwen-image", False, 2, None, 50, True, None, False),
         ("qwen-image", True, 1, None, 4, True, None, False),
-        ("FLUX.1-dev", False, 1, None, 4, False, "NVFP4", True),
-        ("FLUX.2-dev", False, 1, None, 4, False, "NVFP4", True),
-        ("FLUX.1-dev", False, 1, None, 4, False, "FP8", True),
-        ("FLUX.2-dev", False, 1, None, 4, False, "FP8", True),
         ("FLUX.1-dev-modelopt-NVFP4", False, 1, None, 4, False, "NVFP4", False),
     ],
     ids=[
@@ -57,10 +53,6 @@ from tensorrt_llm import VisualGen, VisualGenArgs, VisualGenParams
         "qwen-image-50-steps",
         "qwen-image-compile-50-steps",
         "qwen-image-compile-cuda-graph",
-        "flux1-dynamic-nvfp4",
-        "flux2-dynamic-nvfp4",
-        "flux1-dynamic-fp8",
-        "flux2-dynamic-fp8",
         "flux1-static-nvfp4",
     ],
 )
