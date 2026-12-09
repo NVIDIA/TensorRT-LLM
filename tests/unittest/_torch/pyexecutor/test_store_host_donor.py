@@ -1265,6 +1265,79 @@ def test_auto_late_final_check_enforces_the_configured_job_limit(logs, late_mode
 
 
 @pytest.mark.parametrize("late_mode", ["auto", "same_client"])
+@pytest.mark.parametrize("final_room", [512 * MIB, 1536 * MIB])
+def test_auto_late_startup_client_final_check_enforces_the_configured_job_limit(
+    logs, late_mode, final_room
+):
+    # No cgroup limit: only late_auto.job_memory_limit bounds the client opened
+    # for the AUTO late share. Its fit sees 2 GiB beyond the process reserve,
+    # enough for the 1 GiB transfer buffer and a granule; by the
+    # pre-allocation check that is down to 512 MiB (short of the buffer) or
+    # 1.5 GiB (the buffer, but not the granule left to lend).
+    limit, reserve = 1280 * GIB, 2 * (24 * GIB + 2560 * MIB)
+    used = {"now": limit - reserve - 2 * GIB}
+    donor = auto_donor(
+        head=False,
+        late_mode=late_mode,
+        job=lambda: {"limit": None, "nonfile": None, "host_used": used["now"]},
+        job_memory_limit=limit,
+    )
+    check = donor._check_headroom
+
+    def check_after_usage_rises(*args, **kwargs):
+        used["now"] = limit - reserve - final_room
+        return check(*args, **kwargs)
+
+    donor._check_headroom = check_after_usage_rises
+    donor.start_startup()
+    donor.wait_startup()
+    # The client is deferred before setup, not opened with a zero-byte segment.
+    assert FakeStore.instances == []
+    # Room returns before the late phase: the share gets a fitted client then.
+    donor._check_headroom = check
+    used["now"] = 100 * GIB
+    donor.register_late()
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
+    assert donor.close()
+
+
+@pytest.mark.parametrize("late_mode", ["auto", "new_client"])
+def test_auto_late_final_check_keeps_the_socket_margin(logs, late_mode):
+    # One local rank per socket: socket 0 keeps 1 GiB headroom plus the
+    # 2.5 GiB margin. The late fit reads 20 GiB there, the pre-allocation
+    # check 18 GiB: the share is refitted to the lower reading.
+    kept = shd.NODE_HEADROOM_BYTES + 2560 * MIB
+    late = {"phase": False, "reads": 0}
+
+    def meminfo(node):
+        free = 4096 * GIB
+        if node == 0 and late["phase"]:
+            late["reads"] += 1
+            free = 20 * GIB if late["reads"] == 1 else 18 * GIB
+        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
+
+    donor = auto_donor(head=False, late_mode=late_mode, meminfo=meminfo)
+    donor.start_startup()
+    donor.wait_startup()
+    late["phase"] = True
+    donor.register_late()
+    buffer = GIB if late_mode == "new_client" else 0
+    allocated = [
+        c[-1] if c[0] == "setup" else c[1]
+        for store in FakeStore.instances
+        for c in store.calls
+        if c[0] in ("setup", "mount")
+    ]
+    registered = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    # 18 GiB less the 3.5 GiB kept (and a new client's buffer), in whole granules.
+    lent = 13 * GIB if late_mode == "new_client" else 14 * GIB
+    assert [(r["numa_node"], r["bytes"]) for r in registered] == [(0, lent)]
+    assert allocated and all(size + buffer + kept <= 18 * GIB for size in allocated)
+    assert donor.close()
+
+
+@pytest.mark.parametrize("late_mode", ["auto", "same_client"])
 def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
     # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB
     # transfer buffer, the 1 GiB headroom and a granule.

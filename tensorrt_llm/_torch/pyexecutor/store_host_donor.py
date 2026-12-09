@@ -1059,13 +1059,15 @@ class StoreHostDonor:
                 self._held_since = None
 
     def _check_headroom(
-        self, node: int, size: int, client: bool = False, auto: bool = False
+        self, node: int, size: int, client: bool = False, auto: bool = False, spare: int = 0
     ) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
 
-        An ``auto`` (AUTO late) share must also fit the job bound it was sized
-        under, re-read now: ``late_auto.job_memory_limit`` against the host
-        memory in use, less the process reserve its fit kept.
+        An ``auto`` allocation (an AUTO late share, or the client opened only
+        for one) must also keep, re-read now, what its fit kept: the per-GPU
+        margin of this server's ranks on the socket, and the process reserve
+        under the job bound (``late_auto.job_memory_limit`` against the host
+        memory in use). ``spare`` is room it must leave on both on top.
 
         The registering thread is bound to ``node`` (``MPOL_BIND``), which keeps
         a segment mounted at ``cpu:<node>`` there. It also keeps a new client's
@@ -1077,13 +1079,14 @@ class StoreHostDonor:
         # Mooncake rounds a segment up to whole slabs, and opening a client
         # also allocates its transfer buffer under the binding.
         need = slab_rounded(size) + (self.local_buffer_size if client else 0)
+        kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
-        if obtainable is not None and obtainable < need + NODE_HEADROOM_BYTES:
+        if obtainable is not None and obtainable < need + kept:
             raise _NoRoom(
                 f"{LOG_TAG}: NUMA node {node} has {obtainable / _GIB:.1f} GiB free or "
                 f"reclaimable, short of {need / _GIB:.1f} GiB (share and transfer buffer) "
-                f"plus {NODE_HEADROOM_BYTES / _GIB:.0f} GiB headroom; refusing an "
+                f"plus {kept / _GIB:.1f} GiB kept free; refusing an "
                 "allocation that would invoke the OOM killer"
             )
         # The pinned pages also count against the job's memory cgroup, which
@@ -1099,7 +1102,7 @@ class StoreHostDonor:
             )
         if auto:
             bound = _job_bound(job, self.late_auto.job_memory_limit)
-            reserve = self._late_process_reserve()
+            reserve = self._late_process_reserve() + spare
             if bound.limited and (bound.room is None or need + reserve > bound.room):
                 room = (
                     f"unreadable {bound.unreadable}"
@@ -1107,16 +1110,23 @@ class StoreHostDonor:
                     else f"{bound.room / _GIB:.1f} GiB of room"
                 )
                 raise _NoRoom(
-                    f"{LOG_TAG}: {need / _GIB:.1f} GiB plus the {reserve / _GIB:.1f} GiB "
-                    f"process reserve does not fit the job memory bound ({room}); refusing "
-                    "an allocation over the configured job limit"
+                    f"{LOG_TAG}: {need / _GIB:.1f} GiB plus {reserve / _GIB:.1f} GiB kept for "
+                    f"this server's processes does not fit the job memory bound ({room}); "
+                    "refusing an allocation over the configured job limit"
                 )
         return info
 
     def _late_process_reserve(self) -> int:
         """Host memory an AUTO late share leaves for this server's processes."""
-        peak = self.late_auto_record["process_peak_per_gpu"]
-        return self.local_size * (peak + self.late_auto.margin_per_gpu)
+        auto = self.late_auto
+        head, _ = self._late_auto_head()
+        peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
+        return self.local_size * (peak + auto.margin_per_gpu)
+
+    def _socket_margin(self) -> int:
+        """Per-GPU margin of this server's ranks on one socket, kept free there."""
+        ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
+        return ranks_per_socket * self.late_auto.margin_per_gpu
 
     def _log_registered(self, reg: _Registration, seconds: float, before: Dict[str, int]) -> None:
         after = self._meminfo(reg.share.numa_node)
@@ -1234,14 +1244,11 @@ class StoreHostDonor:
         The room keeps ``buffer``, the headroom and the per-GPU margin of this
         server's ranks on the socket free. Both are None when unreadable.
         """
-        auto = self.late_auto
-        assert auto is not None
+        assert self.late_auto is not None
         obtainable = node_obtainable_bytes(self._meminfo(node))
         if obtainable is None:
             return None, None
-        ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
-        margin = ranks_per_socket * auto.margin_per_gpu
-        return obtainable, obtainable - buffer - NODE_HEADROOM_BYTES - margin
+        return obtainable, obtainable - buffer - NODE_HEADROOM_BYTES - self._socket_margin()
 
     def _open_client(self, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
@@ -1273,9 +1280,9 @@ class StoreHostDonor:
             f"{reg.share.numa_node}: room kept shrinking before setup ({last})"
         )
 
-    def _open_client_locked(self, reg: _Registration, auto: bool = False) -> None:
+    def _open_client_locked(self, reg: _Registration, auto: bool = False, spare: int = 0) -> None:
         node = reg.share.numa_node
-        before = self._check_headroom(node, reg.bytes, client=True, auto=auto)
+        before = self._check_headroom(node, reg.bytes, client=True, auto=auto, spare=spare)
         hostname = self._hostname()
         started = time.monotonic()
 
@@ -1467,7 +1474,9 @@ class StoreHostDonor:
                 if not self._late_auto_bootstrap_fits(share.numa_node):
                     continue
                 try:
-                    self._open_client_locked(reg)
+                    # Recheck what the fit kept, plus the granule it left to lend.
+                    granule = smallest_share(self.late_auto.granularity)
+                    self._open_client_locked(reg, auto=True, spare=granule)
                 except _NoRoom as error:
                     # Model loading runs alongside and took the room since the
                     # fit: defer this optional client the same way.
@@ -1494,12 +1503,9 @@ class StoreHostDonor:
             short.append(f"NUMA node {node}")
         bound = _job_bound(self._job_memory(), auto.job_memory_limit)
         if bound.limited:
-            head, _ = self._late_auto_head()
-            peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
             if (
                 bound.room is None
-                or bound.room - self.local_size * (peak + auto.margin_per_gpu)
-                < self.local_buffer_size + granule
+                or bound.room - self._late_process_reserve() < self.local_buffer_size + granule
             ):
                 short.append("the job bound")
         if short:
