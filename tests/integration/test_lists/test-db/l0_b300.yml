@@ -67,6 +67,9 @@ l0_b300:
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   # ------------- Visual Gen sparse attention (sm103) ---------------
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
+  # ------------- FLUX 3 (sm103): Prims-TS GEMMs, fused per-token AdaLN ---------------
+  - unittest/_torch/visual_gen/test_pertoken_adaln.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py -k "prims_ts"
   - unittest/_torch/kernels/serial
   # unittest/_torch/pyexecutor runs before merge on H100 (l0_h100) and post-merge in l0_dgx_b300 and
   # l0_gb300_multi_gpus. Here only the files with cases H100 skips: Blackwell-only paths and
@@ -358,8 +361,6 @@ l0_b300:
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]
-  # LoRA end to end (Qwen3, Qwen3-MoE, Nemotron-H NVFP4). Pre-merge runs the directory on H100
-  # (l0_h100) and the Blackwell-only Nemotron-H file on B200 (l0_b200).
   - unittest/_torch/modules/tests_lora_modules
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_prims_ts_bfloat16
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]

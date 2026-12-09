@@ -45,7 +45,12 @@ CONTRACTS = (
             "tensorrt_llm.serve.render.fingerprint",
             "tensorrt_llm.serve.render.prompt_types",
         ),
-        forbidden=("fastapi", "starlette", "tensorrt_llm.executor"),
+        forbidden=(
+            "fastapi",
+            "starlette",
+            "tensorrt_llm.executor",
+            "tensorrt_llm.llmapi.engine_client",
+        ),
         fix=(
             "Keep HTTP code in serve/render/api_router.py or _http.py and pass engine data "
             "in through RenderResources."
