@@ -496,6 +496,7 @@ l0_cpu:
   # test_musespark_chat_template.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
   - unittest/llmapi/apps/test_musespark_chat_template.py
   - unittest/llmapi/apps/test_musespark_serve_extensions.py
+  - unittest/llmapi/apps/test_qwen4_serve_extensions.py
   - unittest/llmapi/apps/test_musespark_tool_parser.py
   - unittest/llmapi/apps/test_openai_chat_disagg_multimodal.py
   - unittest/llmapi/apps/test_openai_chat_multimodal_prompt.py

@@ -320,7 +320,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
             return_value=True,
         ),
     ):
-        warmup._warmup_scheduled(Mock(), SimpleNamespace(context_swa_layer_limit=None))
+        warmup._warmup_scheduled(
+            Mock(), SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=False)
+        )
 
     assert observed == [
         ("_prewarm_fmha_libraries", None),
