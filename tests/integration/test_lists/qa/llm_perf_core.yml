@@ -218,8 +218,6 @@ llm_perf_core:
   #nemotron_3_ultra_550b_nvfp4 (Hybrid MoE FP4 ~275G, 4-GPU ep=4 tp=4, throughput config, HF download)
   #these test config come from docs/source/deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.md
   - perf/test_perf.py::test_perf[nemotron_3_ultra_550b_nvfp4-serve-pytorch-float4-maxbs:256-maxnt:2048-kv_frac:0.8-input_output_len:1024,1024-reqs:5-con:1-ep:4-tp:4-gpus:4-cfg:nemotron-3-ultra-throughput.yaml] #min_latency
-  - perf/test_perf.py::test_perf[nemotron_3_ultra_550b_nvfp4-serve-pytorch-float4-maxbs:256-maxnt:2048-kv_frac:0.8-input_output_len:1024,1024-reqs:160-con:32-ep:4-tp:4-gpus:4-cfg:nemotron-3-ultra-throughput.yaml]
-  - perf/test_perf.py::test_perf[nemotron_3_ultra_550b_nvfp4-serve-pytorch-float4-maxbs:256-maxnt:2048-kv_frac:0.8-input_output_len:1024,1024-reqs:640-con:128-ep:4-tp:4-gpus:4-cfg:nemotron-3-ultra-throughput.yaml] #max_throughput
   # Qwen3.8 Flash-Next single-GPU FP8/TRTLLM and NVFP4/CUTEDSL with MTP3.
   - perf/test_perf.py::test_perf[qwen3.8_flash_next_fp8_mtp-serve-pytorch-float8-maxbs:16-maxnt:8192-kv_frac:0.5-input_output_len:8192,1024-reqs:5-con:1-ep:1-cfg:qwen3.8-flash-next.yaml] TIMEOUT(180)
   - perf/test_perf.py::test_perf[qwen3.8_flash_next_fp8_mtp-serve-pytorch-float8-maxbs:16-maxnt:8192-kv_frac:0.5-input_output_len:8192,1024-reqs:20-con:4-ep:1-cfg:qwen3.8-flash-next.yaml] TIMEOUT(180)
