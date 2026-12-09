@@ -1792,6 +1792,35 @@ def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
 
 
 @pytest.mark.cpu_only
+def test_exaone4_5_image_input_gets_pixels_and_identity() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    # The Qwen2.5-VL HF processor stands in for the EXAONE 4.5 one, which
+    # transformers ships from 5.8.
+    processor = _make_qwen_media_processor("exaone4_5")
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    _, extra = create_input_processor_with_hash(processor)(
+        {
+            "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+            "multi_modal_data": {"image": [Image.fromarray(pixels)]},
+        },
+        SamplingParams(),
+    )
+    image = extra["multimodal_data"]["image"]
+    assert image["pixel_values"].shape == (16, 1536)
+    assert image["image_grid_thw"].tolist() == [[1, 4, 4]]
+    placed = extra["multimodal_input"]
+    assert (placed.multimodal_positions, placed.multimodal_lengths) == ([1], [4])
+    assert len(placed.multimodal_hashes) == 1
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize(
     "sizes",
