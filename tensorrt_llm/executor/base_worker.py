@@ -759,15 +759,19 @@ class BaseWorker(GenerationExecutor):
                         # Once the acceptance-rate cutoff turns speculation off
                         # it stays off: each later step of a linear decoder
                         # clears its drafts, context's included, and runs with
-                        # width 0. A tree or dynamic tree may not, and
-                        # attention DP ranks reach the cutoff independently.
+                        # width 0. A tree or dynamic tree may not. Attention
+                        # DP over several TP ranks gives the request to any
+                        # of them, and each reaches the cutoff on its own, so
+                        # the count drops only with one request owner. The
+                        # flag is the executor's, the one its router reads.
                         if (getattr(self.engine,
                                     "speculation_permanently_disabled", False)
                                 and engine.spec_config.is_linear_tree
                                 and not getattr(engine.spec_config,
                                                 "use_dynamic_tree", False)
-                                and not getattr(self.engine,
-                                                "enable_attention_dp", False)):
+                                and not (getattr(self.engine,
+                                                 "enable_attention_dp", False)
+                                         and self.engine.dist.tp_size > 1)):
                             lookahead = context_drafts = 0
                         # The executor finishes a request on the first token
                         # from context, except under beam search or with a KV

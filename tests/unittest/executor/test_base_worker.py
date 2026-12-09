@@ -1309,6 +1309,17 @@ def test_generation_mrope_budget_after_speculation_is_disabled():
                                         spec_config=spec_config),
                                     enqueue_request=Mock(return_value=42))
 
+    def use_mapping(ranks: int, attention_dp: bool, cached=None) -> None:
+        # As PyExecutor holds them: the flag of its own mapping, and the
+        # communicator of Distributed.get. Its cache key leaves the flag out,
+        # so `cached` is the flag of an earlier executor's mapping.
+        mapping = Mapping(
+            world_size=ranks,
+            tp_size=ranks,
+            enable_attention_dp=attention_dp if cached is None else cached)
+        worker.engine.dist = SimpleNamespace(mapping=mapping, tp_size=ranks)
+        worker.engine.enable_attention_dp = attention_dp
+
     def enqueued_max_tokens(context_drafts=None) -> int:
         # First decode position 4 + 11 = 15, the last of the 16-entry table:
         # the second token forwards it, and a draft token would forward 16.
@@ -1330,21 +1341,33 @@ def test_generation_mrope_budget_after_speculation_is_disabled():
         return worker.engine.enqueue_request.call_args.args[0].max_tokens
 
     # While speculation can resume, the draft token of a step is charged.
-    assert enqueued_max_tokens() == 1
-    # After the cutoff no step forwards a draft, context's included.
+    for attention_dp in (False, True):
+        use_mapping(1, attention_dp)
+        assert enqueued_max_tokens() == 1
+    # After the cutoff no step forwards a draft, context's included, when one
+    # rank owns the requests: attention DP off, or on with a single rank.
     worker.engine.speculation_permanently_disabled = True
+    for ranks, attention_dp in ((1, False), (1, True), (2, False)):
+        use_mapping(ranks, attention_dp)
+        assert enqueued_max_tokens() == 2
+        assert enqueued_max_tokens(context_drafts=[7]) == 2
+    # Attention DP over two ranks gives a request to either of them, and each
+    # reaches the cutoff on its own, so the count stays.
+    use_mapping(2, True)
+    assert enqueued_max_tokens() == 1
+    # The executor's own flag decides, as in its router, also when the
+    # communicator was cached for a mapping with the other value.
+    use_mapping(2, True, cached=False)
+    assert enqueued_max_tokens() == 1
+    use_mapping(2, False, cached=True)
     assert enqueued_max_tokens() == 2
-    assert enqueued_max_tokens(context_drafts=[7]) == 2
-    # A tree decoder keeps its width after the cutoff, and attention DP ranks
-    # reach the cutoff independently of the rank that takes the request.
+    # A tree decoder keeps its width after the cutoff.
+    use_mapping(1, False)
     spec_config.is_linear_tree = False
     assert enqueued_max_tokens() == 1
     spec_config.is_linear_tree = True
-    worker.engine.enable_attention_dp = True
-    assert enqueued_max_tokens() == 1
     # A dynamic MTP tree as deep as its draft budget reports a linear tree
     # and still runs the dynamic-tree worker, so it keeps the count as well.
-    worker.engine.enable_attention_dp = False
     dynamic_tree = MTPDecodingConfig(max_draft_len=1,
                                      max_total_draft_tokens=1,
                                      use_dynamic_tree=True,
