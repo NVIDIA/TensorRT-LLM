@@ -452,10 +452,11 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         for req in result.cancelled_requests:
             record = self._records.get((id(req), "recv"))
             if record is not None:
-                self._finish(
-                    record,
-                    "failed" if req.state == LlmRequestState.DISAGG_TRANS_ERROR else "cancelled",
+                failed = (
+                    req.state == LlmRequestState.DISAGG_TRANS_ERROR
+                    or record.status_id in getattr(result, "backend_failed_request_ids", ())
                 )
+                self._finish(record, "failed" if failed else "cancelled")
         for status_ids, outcome in (
             (result.completed_request_ids, "complete"),
             (result.error_request_ids, "failed"),
