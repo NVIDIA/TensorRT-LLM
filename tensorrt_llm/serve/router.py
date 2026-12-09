@@ -27,7 +27,8 @@ from blake3 import blake3
 from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
+                                                get_request_routing_id)
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
@@ -1916,6 +1917,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  enable_tokenization_cache: bool = False,
                  new_conversation_min_match_blocks: int = 32,
                  new_conversation_follow: str = "specific",
+                 active_kv_ttl_s: float = 0.0,
+                 active_kv_inflight_weight: float = 0.5,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -1930,6 +1933,31 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if new_conversation_follow not in ("specific", "always"):
             raise ValueError("new_conversation_follow must be 'specific' or "
                              f"'always', got {new_conversation_follow!r}")
+        if active_kv_ttl_s < 0:
+            raise ValueError("active_kv_ttl_s must be >= 0")
+        if active_kv_inflight_weight < 0:
+            raise ValueError("active_kv_inflight_weight must be >= 0")
+        self._active_kv_ttl_s = float(active_kv_ttl_s)
+        self._active_kv_inflight_weight = float(active_kv_inflight_weight)
+        self._active_kv_convs: OrderedDict[str, tuple[str, int,
+                                                      float]] = OrderedDict()
+        self._server_active_kv: dict[str, int] = {s: 0 for s in (servers or [])}
+        self._server_inflight_reqs: dict[str, int] = {
+            s: 0
+            for s in (servers or [])
+        }
+        self._req_inflight_server: dict[object, str] = {}
+        # Undo chain for failed requests (mirrors _conv_tokens_undo/_setter):
+        # req_key -> [kv_key, previous_entry_or_None, prev_req_key, next_req_key]
+        self._active_kv_undo: dict[object, list] = {}
+        self._active_kv_setter: dict[str, object] = {}
+        self._active_kv_records = 0
+        self._active_kv_placements = 0
+        if self._active_kv_ttl_s > 0:
+            logger.info(
+                "ConversationRouter: active-KV-aware placement enabled "
+                f"(ttl={self._active_kv_ttl_s:.1f}s, "
+                f"inflight_weight={self._active_kv_inflight_weight:.2f})")
         self._match_threshold = match_threshold
         self._use_token_ids = use_token_ids
         self._hash_skip_count = hash_skip_count
@@ -2051,6 +2079,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, set())
             if server not in self._server_content_load:
                 self._server_content_load[server] = 0
+            if server not in self._server_active_kv:
+                self._server_active_kv[server] = 0
+            if server not in self._server_inflight_reqs:
+                self._server_inflight_reqs[server] = 0
 
         # Evict sessions pointing to removed servers
         removed_servers = set(old_servers) - set(new_servers)
@@ -2060,9 +2092,230 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if entry is not None:
                     self._hash_trie.remove(conv_id, entry[1])
                 self._forget_conversation_content(conv_id)
+                self._active_kv_convs.pop(conv_id, None)
+                self._active_kv_setter.pop(conv_id, None)
             self._server_content_load.pop(removed, None)
+            self._server_active_kv.pop(removed, None)
+            self._server_inflight_reqs.pop(removed, None)
+        if removed_servers and self._active_kv_convs:
+            for cid in [
+                    k for k, v in self._active_kv_convs.items()
+                    if v[0] in removed_servers
+            ]:
+                self._active_kv_convs.pop(cid, None)
+                self._active_kv_setter.pop(cid, None)
 
         self._server_sessions = new_server_sessions
+
+    # ── active-KV resident tracking (TTL-bounded per-server working set) ──
+
+    def _get_active_kv_id(self, request: OpenAIRequest) -> Optional[str]:
+        """True conversation_id (preferred over subagent_affinity_id) for KV accounting."""
+        return get_request_conversation_id(
+            request) or self._get_conversation_id(request)
+
+    def _estimate_prompt_tokens_fast(self, request: OpenAIRequest) -> int:
+        """Fast O(messages) prompt-token estimate without large string joins."""
+        token_ids = self._try_extract_token_ids(request)
+        if token_ids is not None:
+            return max(sum(len(ids) for ids in token_ids), 1)
+        if isinstance(request, ChatCompletionRequest):
+            total_chars = 0
+            for msg in request.messages:
+                is_dict = isinstance(msg, dict)
+                content = msg.get("content") if is_dict else getattr(
+                    msg, "content", None)
+                if isinstance(content, str):
+                    total_chars += len(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict):
+                            t = part.get("text")
+                            if isinstance(t, str):
+                                total_chars += len(t)
+                        elif isinstance(part, str):
+                            total_chars += len(part)
+                rc = (msg.get("reasoning_content") if is_dict else getattr(
+                    msg, "reasoning_content", None))
+                if isinstance(rc, str):
+                    total_chars += len(rc)
+                tcalls = msg.get("tool_calls") if is_dict else getattr(
+                    msg, "tool_calls", None)
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        fn = (tc.get("function") if isinstance(tc, dict) else
+                              getattr(tc, "function", None))
+                        if fn is not None:
+                            args = (fn.get("arguments") if isinstance(fn, dict)
+                                    else getattr(fn, "arguments", None))
+                            if isinstance(args, str):
+                                total_chars += len(args)
+            tools = getattr(request, "tools", None)
+            if isinstance(tools, list) and tools:
+                for tool in tools:
+                    fn = (tool.get("function") if isinstance(tool, dict) else
+                          getattr(tool, "function", None))
+                    if fn is not None:
+                        desc = (fn.get("description") if isinstance(fn, dict)
+                                else getattr(fn, "description", None))
+                        if isinstance(desc, str):
+                            total_chars += len(desc)
+                        params = (fn.get("parameters") if isinstance(fn, dict)
+                                  else getattr(fn, "parameters", None))
+                        if params is not None:
+                            total_chars += len(str(params))
+            return max(total_chars // self.CHAR_PER_TOKEN, 1)
+        if isinstance(request, ResponsesRequest):
+            return max(
+                len(responses_request_text(request)) // self.CHAR_PER_TOKEN, 1)
+        prompt = getattr(request, "prompt", None)
+        if isinstance(prompt, str):
+            return max(len(prompt) // self.CHAR_PER_TOKEN, 1)
+        if isinstance(prompt, list):
+            if prompt and isinstance(prompt[0], str):
+                return max(
+                    sum(len(p) for p in prompt) // self.CHAR_PER_TOKEN, 1)
+            if prompt and isinstance(prompt[0], int):
+                return max(len(prompt), 1)
+            if prompt and isinstance(prompt[0], list):
+                return max(sum(len(p) for p in prompt), 1)
+        return max(len(self._extract_text(request)) // self.CHAR_PER_TOKEN, 1)
+
+    def _expire_active_kv(self, now: float) -> None:
+        cutoff = now - self._active_kv_ttl_s
+        while self._active_kv_convs:
+            kv_key, (srv, toks, ts) = next(iter(self._active_kv_convs.items()))
+            if ts < cutoff:
+                self._active_kv_convs.popitem(last=False)
+                if srv in self._server_active_kv:
+                    self._server_active_kv[srv] = max(
+                        0, self._server_active_kv[srv] - toks)
+                if self._active_kv_setter.get(kv_key) is None:
+                    self._active_kv_setter.pop(kv_key, None)
+            else:
+                break
+
+    def _record_active_kv(self,
+                          kv_key: Optional[str],
+                          server: str,
+                          tokens: Optional[int],
+                          req_key: Optional[object] = None,
+                          now: Optional[float] = None) -> None:
+        if self._active_kv_ttl_s <= 0 or not kv_key:
+            return
+        ts = time.monotonic() if now is None else now
+        self._active_kv_records += 1
+        if self._active_kv_records % 64 == 0:
+            self._expire_active_kv(ts)
+        toks = max(int(tokens or 1), 1)
+        prev = self._active_kv_convs.pop(kv_key, None)
+        if prev is not None:
+            old_srv, old_toks, _ = prev
+            if old_srv in self._server_active_kv:
+                self._server_active_kv[old_srv] = max(
+                    0, self._server_active_kv[old_srv] - old_toks)
+            # Monotonic high-water within TTL on the same server so a short
+            # tool/sub-turn never shrinks a 200k resident conversation to 5k.
+            if old_srv == server:
+                toks = max(old_toks, toks)
+        self._active_kv_convs[kv_key] = (server, toks, ts)
+        self._server_active_kv[server] = (
+            self._server_active_kv.get(server, 0) + toks)
+        if req_key is not None:
+            prev_req = self._active_kv_setter.get(kv_key)
+            if prev_req is not None and prev_req in self._active_kv_undo:
+                self._active_kv_undo[prev_req][3] = req_key
+            self._active_kv_undo[req_key] = [kv_key, prev, prev_req, None]
+            self._active_kv_setter[kv_key] = req_key
+
+    def _finish_active_kv(self, req_key: Optional[object],
+                          success: bool) -> None:
+        if req_key is None:
+            return
+        undo = self._active_kv_undo.pop(req_key, None)
+        if undo is None:
+            return
+        kv_key, previous, prev_req, next_req = undo
+        if success:
+            if prev_req is not None and prev_req in self._active_kv_undo:
+                self._active_kv_undo[prev_req][3] = None
+            if next_req is not None and next_req in self._active_kv_undo:
+                self._active_kv_undo[next_req][2] = None
+            elif self._active_kv_setter.get(kv_key) == req_key:
+                del self._active_kv_setter[kv_key]
+            return
+        if prev_req is not None and prev_req in self._active_kv_undo:
+            self._active_kv_undo[prev_req][3] = next_req
+        if next_req is not None and next_req in self._active_kv_undo:
+            later = self._active_kv_undo[next_req]
+            later[1], later[2] = previous, prev_req
+            return
+        if self._active_kv_setter.get(kv_key) != req_key:
+            return
+        cur = self._active_kv_convs.pop(kv_key, None)
+        if cur is not None and cur[0] in self._server_active_kv:
+            self._server_active_kv[cur[0]] = max(
+                0, self._server_active_kv[cur[0]] - cur[1])
+        if previous is not None and previous[0] in self._server_active_kv:
+            p_srv, p_toks, p_ts = previous
+            if time.monotonic() - p_ts <= self._active_kv_ttl_s:
+                self._active_kv_convs[kv_key] = previous
+                self._server_active_kv[p_srv] += p_toks
+        if prev_req is None:
+            self._active_kv_setter.pop(kv_key, None)
+        else:
+            self._active_kv_setter[kv_key] = prev_req
+
+    def _inc_inflight_req(self, req_key: Optional[object], server: str) -> None:
+        self._server_inflight_reqs[server] = (
+            self._server_inflight_reqs.get(server, 0) + 1)
+        if req_key is not None:
+            self._req_inflight_server[req_key] = server
+
+    def _dec_inflight_req(self, req_key: Optional[object]) -> None:
+        if req_key is None:
+            return
+        server = self._req_inflight_server.pop(req_key, None)
+        if server is not None and server in self._server_inflight_reqs:
+            self._server_inflight_reqs[server] = max(
+                0, self._server_inflight_reqs[server] - 1)
+
+    def _select_active_kv_least_loaded(self,
+                                       exclude_server: Optional[str] = None
+                                       ) -> Optional[str]:
+        candidates = [s for s in self._servers if s != exclude_server]
+        if not candidates:
+            return None
+        now = time.monotonic()
+        self._expire_active_kv(now)
+        kvs = {s: self._server_active_kv.get(s, 0) for s in candidates}
+        # Always use in-flight request count (identical dimension in coordinator & standalone).
+        infs = {s: self._server_inflight_reqs.get(s, 0) for s in candidates}
+        avg_kv = max(sum(kvs.values()) / len(candidates), 1.0)
+        avg_inf = max(sum(infs.values()) / len(candidates), 1.0)
+        w_inf = self._active_kv_inflight_weight
+        scores = {
+            s: (kvs[s] / avg_kv) + w_inf * (infs[s] / avg_inf)
+            for s in candidates
+        }
+        min_score = min(scores.values())
+        tied = [s for s in candidates if abs(scores[s] - min_score) <= 1e-12]
+        server = tied[self._rr_counter % len(tied)]
+        self._rr_counter += 1
+        self._active_kv_placements += 1
+        if self._active_kv_placements % 1000 == 0:
+            kv_vals = [self._server_active_kv.get(s, 0) for s in self._servers]
+            inf_vals = [
+                self._server_inflight_reqs.get(s, 0) for s in self._servers
+            ]
+            mean_kv = max(sum(kv_vals) / max(len(kv_vals), 1), 1.0)
+            logger.info(
+                f"ConversationRouter[active_kv]: placements={self._active_kv_placements} "
+                f"active_convs={len(self._active_kv_convs)} "
+                f"kv_Mtok min/avg/max={min(kv_vals)/1e6:.2f}/{mean_kv/1e6:.2f}/{max(kv_vals)/1e6:.2f} "
+                f"(max/avg={max(kv_vals)/mean_kv:.3f}) "
+                f"inflight min/max={min(inf_vals)}/{max(inf_vals)}")
+        return server
 
     # ── text extraction & block-hash prefix matching ──
 
@@ -2206,6 +2459,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._hash_trie.remove(conv_id, hashes)
         if server in self._server_sessions:
             self._server_sessions[server].discard(conv_id)
+        prev = self._active_kv_convs.pop(conv_id, None)
+        if prev is not None and prev[0] in self._server_active_kv:
+            self._server_active_kv[prev[0]] = max(
+                0, self._server_active_kv[prev[0]] - prev[1])
         self._forget_conversation_content(conv_id)
 
     # ── placement of new conversation_ids ──
@@ -2385,7 +2642,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if follow:
             server = self._session_table[match_id][0]
         else:
-            server = self._select_least_loaded(exclude_server)
+            if self._active_kv_ttl_s > 0:
+                server = self._select_active_kv_least_loaded(exclude_server)
+            else:
+                server = self._select_least_loaded(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2459,6 +2719,15 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if num_tokens is not None:
                     self._record_conversation_tokens_setter(
                         id(request), conv_id, previous)
+                if self._active_kv_ttl_s > 0:
+                    kv_toks = (num_tokens if num_tokens is not None else
+                               self._estimate_prompt_tokens_fast(request))
+                    kv_key = self._get_active_kv_id(request)
+                    self._record_active_kv(kv_key,
+                                           server,
+                                           kv_toks,
+                                           req_key=id(request))
+                self._inc_inflight_req(id(request), server)
                 await self._register_request(server, request)
                 self._add_content_load(server, request,
                                        weight if load is None else load)
@@ -2477,6 +2746,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if matched_id is not None:
                 server, _ = self._session_table[matched_id]
                 self._update_session(matched_id, server, block_hashes)
+                self._inc_inflight_req(id(request), server)
                 await self._register_request(server, request)
                 self._add_content_load(server, request, weight)
                 logger.debug(
@@ -2486,10 +2756,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "server_info": self._server_info.get(server, {})
                 }
 
-            server = self._select_least_loaded(exclude_server)
+            server = (self._select_active_kv_least_loaded(exclude_server)
+                      if self._active_kv_ttl_s > 0 else
+                      self._select_least_loaded(exclude_server))
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
+            self._inc_inflight_req(id(request), server)
             await self._register_request(server, request)
             self._add_content_load(server, request, weight)
             implicit_id = self._generate_implicit_id()
@@ -2507,7 +2780,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
+            self._dec_inflight_req(id(request))
             self._finish_conversation_tokens(id(request), success)
+            self._finish_active_kv(id(request), success)
             loads = {s: self._get_content_load(s) for s in self._servers}
             logger.debug(f"ConversationRouter: FINISH server={server}, "
                          f"content_loads={loads}")
@@ -2531,12 +2806,24 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         ``{"conversation_id", "num_tokens"}`` with a character-count token
         estimate for the backlog load, also for a request without a
         conversation_id, so that every request counts in tokens.
+        With ``active_kv_ttl_s > 0``: carries ``active_kv_tokens`` and true
+        ``active_kv_id`` so the coordinator maintains per-server active resident
+        KV totals without changing in-flight request-count load tracking.
         """
         conv_id = self._get_conversation_id(request)
         if not self._follow_every_match:
-            return conv_id
+            if self._active_kv_ttl_s <= 0:
+                return conv_id
+            return {
+                "conversation_id": conv_id,
+                "active_kv_id": self._get_active_kv_id(request),
+                "active_kv_tokens": self._estimate_prompt_tokens_fast(request),
+            }
         num_tokens, _ = self._request_tokens(request)
-        return {"conversation_id": conv_id, "num_tokens": num_tokens}
+        key = {"conversation_id": conv_id, "num_tokens": num_tokens}
+        if self._active_kv_ttl_s > 0:
+            key["active_kv_id"] = self._get_active_kv_id(request)
+        return key
 
     def content_routing_key(self, request: OpenAIRequest) -> dict:
         """Routing key carrying the content needed to place a new conversation."""
@@ -2547,6 +2834,11 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if self._follow_every_match:
             key["num_tokens"], key["block_tokens"] = self._request_tokens(
                 request)
+            if self._active_kv_ttl_s > 0:
+                key["active_kv_id"] = self._get_active_kv_id(request)
+        elif self._active_kv_ttl_s > 0:
+            key["active_kv_id"] = self._get_active_kv_id(request)
+            key["active_kv_tokens"] = self._estimate_prompt_tokens_fast(request)
         return key
 
     async def get_next_server_by_key(self,
@@ -2560,12 +2852,14 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         placement needs the request content.
         """
         conv_id = routing_key
-        content_hashes = num_tokens = block_tokens = None
+        content_hashes = num_tokens = block_tokens = active_kv_tokens = active_kv_id = None
         if isinstance(routing_key, dict):
             conv_id = routing_key.get("conversation_id")
             content_hashes = routing_key.get("block_hashes")
             num_tokens = routing_key.get("num_tokens")
             block_tokens = routing_key.get("block_tokens")
+            active_kv_tokens = routing_key.get("active_kv_tokens")
+            active_kv_id = routing_key.get("active_kv_id")
         self._validate_servers_available()
         async with self._lock:
             load = previous = None
@@ -2583,12 +2877,25 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                                         num_tokens,
                                                         block_tokens)
             else:
-                server = self._select_least_loaded(exclude_server)
+                if self._active_kv_ttl_s > 0:
+                    server = self._select_active_kv_least_loaded(exclude_server)
+                else:
+                    server = self._select_least_loaded(exclude_server)
                 if server is None:
                     raise ValueError(
                         f"No available servers after excluding {exclude_server}"
                     )
                 load = num_tokens
+            req_handle = ("req_id", req_id) if req_id is not None else None
+            kv_key = active_kv_id or conv_id
+            if self._active_kv_ttl_s > 0 and kv_key:
+                kv_toks = (active_kv_tokens
+                           if active_kv_tokens is not None else num_tokens)
+                self._record_active_kv(kv_key,
+                                       server,
+                                       kv_toks,
+                                       req_key=req_handle)
+            self._inc_inflight_req(req_handle, server)
             # The backlog when the key carries a token count, else 1
             # (request-count load: there is no request object at the
             # coordinator). Keyed by the disagg req_id -- the sole id crossing
@@ -2599,8 +2906,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if req_id is not None:
                 self._coord_pending[req_id] = (server, load)
                 if conv_id and num_tokens is not None:
-                    self._record_conversation_tokens_setter(("req_id", req_id),
-                                                            conv_id, previous)
+                    self._record_conversation_tokens_setter(
+                        req_handle, conv_id, previous)
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
@@ -2609,7 +2916,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if req_id is None:
             return
         async with self._lock:
-            self._finish_conversation_tokens(("req_id", req_id), success)
+            req_handle = ("req_id", req_id)
+            self._finish_conversation_tokens(req_handle, success)
+            self._finish_active_kv(req_handle, success)
+            self._dec_inflight_req(req_handle)
             pending = self._coord_pending.pop(req_id, None)
             if pending is None:
                 return
@@ -3181,7 +3491,10 @@ def create_router(
     if router_class is None:
         raise ValueError(f"Unsupported router type: {router_type}. "
                          f"Supported types are: {list(router_map.keys())}")
-    extra_args = router_config.args.copy() if router_config else {}
+    extra_args = dict(router_config.args) if router_config else {}
+    nested_args = extra_args.pop("args", None)
+    if isinstance(nested_args, dict):
+        extra_args = {**nested_args, **extra_args}
     if extra_args.get("max_requests_per_server") is not None:
         if router_class is not LoadBalancingRouter:
             raise ValueError("max_requests_per_server needs the load_balancing "
