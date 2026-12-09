@@ -352,6 +352,11 @@ add_tllm_gtest(
   ${fmha_test_libraries}
   LABELS
   "unit;kernel;host")
+include(tllm_cubin_archive)
+foreach(_fmha_test fmhaDsv4EpilogueFusionTest fmhaHead104Test
+                   fmhaMaskSelectionTest)
+  tllm_configure_cubin_lrodata_layout(${_fmha_test})
+endforeach()
 
 add_tllm_gtest(
   nvfp4ColdPageKernelsTest
