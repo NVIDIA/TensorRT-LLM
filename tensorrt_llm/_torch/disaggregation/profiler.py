@@ -472,7 +472,13 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         return self._transceiver.check_gen_transfer_complete()
 
     def reap_sync_receives(self) -> bool:
-        return self._transceiver.reap_sync_receives()
+        retired = self._transceiver.reap_sync_receives()
+        if self._records and self._observation_active() and retired:
+            # The reaper reports progress without IDs. Other receives may still own pages.
+            for record in list(self._records.values()):
+                if record.direction == "recv":
+                    self._observe_request_terminal(record, require_unowned=True)
+        return retired
 
     def cancel_gen_logically(
         self,
@@ -527,7 +533,11 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                             _profiler.warn_profiler_failure(
                                 "trtllm::kv_transfer", "kv", "send cancellation outcome", error
                             )
-                    elif req.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                    elif (
+                        req.state == LlmRequestState.DISAGG_TRANS_ERROR
+                        or getattr(req, "py_kv_receive_cancel_outcome", None)
+                        is ReceiveCancellation.FAILED
+                    ):
                         outcome = "failed"
                     self._finish(record, outcome)
         return cancelled
