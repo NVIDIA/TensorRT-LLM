@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -996,3 +997,97 @@ def test_the_first_units_inner_checks_go_ahead_of_every_other():
     ]
     # Outside a check: the scheduler's default, a worker's own jobs.
     assert priority.current_job_priority() == 0
+
+
+# ----------------------------------------------------------------- the job ledger
+
+
+def _beating(spool: Path) -> None:
+    """``spool`` as a live session leaves it: a watcher heart-beat now."""
+    paths = SpoolPaths(spool)
+    paths.ensure()
+    (paths.watchers / "w.json").write_text(json.dumps({"alive_epoch": time.time()}))
+
+
+def _finish(spool: Path, name: str, rc: int = 0) -> None:
+    """What the session leaves once job ``name`` ended: its record, log and receipt."""
+    paths = SpoolPaths(spool)
+    script = (paths.pending / f"{name}.sh").read_text()
+    token = re.search(r"token=(\S+)", script).group(1)
+    (paths.pending / f"{name}.sh").rename(paths.done / f"{name}.sh")
+    paths.record(name).write_text(json.dumps({"name": name, "token": token, "rc": rc}))
+    paths.log(name).write_text("ran once\n")
+    paths.receipt(name).write_text(f"{rc}\n")
+
+
+def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_again(
+    tmp_path, monkeypatch
+):
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandSpec
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.executor import SpoolCommandExecutor
+
+    spool = tmp_path / "spool"
+    _beating(spool)
+    evidence = tmp_path / "evidence" / "jobs"
+    queued: list[str] = []
+    real_queue = spoolctl.queue_job
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        real_queue(root, name, script, **kwargs)
+        _finish(root, name)
+        raise KeyboardInterrupt  # the process is lost once its job is queued
+
+    def attempt() -> tuple[str, object]:
+        # Each attempt is a new process: a new ledger and executor over the same directory.
+        jobs = ledger.JobLedger(evidence)
+        executor = SpoolCommandExecutor(spool, name_prefix="gate", poll_s=0.01)
+        with jobs.scope("check-core:e2e@tep8"):
+            report = ledger.name(12)  # a name the check draws before its job
+            return report, executor.execute(CommandSpec(argv=f"run-case --report {report}"))
+
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    with pytest.raises(KeyboardInterrupt):
+        attempt()
+    monkeypatch.setattr(spoolctl, "queue_job", real_queue)
+    report, result = attempt()
+    assert len(queued) == 1, queued
+    assert result.returncode == 0 and result.stdout == "ran once\n"
+    with ledger.JobLedger(evidence).scope("check-core:e2e@tep8") as again:
+        assert report == again.name(12)  # the same names, so the same command
+    assert not list(SpoolPaths(spool).pending.glob("*.sh"))
+
+
+def test_a_recorded_job_its_spool_does_not_hold_is_unknown_and_not_resubmitted(
+    tmp_path, monkeypatch
+):
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandSpec
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.executor import SpoolCommandExecutor
+
+    spool = tmp_path / "spool"
+    _beating(spool)
+    jobs = ledger.JobLedger(tmp_path / "jobs")
+    executor = SpoolCommandExecutor(spool, name_prefix="gate", poll_s=0.01)
+    real_queue = spoolctl.queue_job
+
+    def lost_before_queuing(*args, **kwargs):
+        raise KeyboardInterrupt  # recorded, then lost before the script reached the spool
+
+    monkeypatch.setattr(spoolctl, "queue_job", lost_before_queuing)
+    with pytest.raises(KeyboardInterrupt), jobs.scope("check-core:e2e@tp1"):
+        executor.execute(CommandSpec(argv="run-case"))
+    monkeypatch.setattr(spoolctl, "queue_job", real_queue)
+    with (
+        pytest.raises(ledger.JobUnknown, match="nothing resubmitted"),
+        jobs.scope("check-core:e2e@tp1"),
+    ):
+        executor.execute(CommandSpec(argv="run-case"))
+    assert not list(SpoolPaths(spool).pending.glob("*.sh"))
+    # Another command under the same record is unknown too, never a new job.
+    with (
+        pytest.raises(ledger.JobUnknown, match="another command"),
+        jobs.scope("check-core:e2e@tp1"),
+    ):
+        executor.execute(CommandSpec(argv="another-case"))

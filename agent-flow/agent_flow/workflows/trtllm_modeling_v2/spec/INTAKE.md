@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Intake: from a request to `task.yaml`
 
 Use this guide to turn a checkpoint and a request into a `trtllm-modeling-v2` task, whether your
-agent implements a local TP1 ModelCore directly or launches graph workers. Intake reads the
+agent implements a ModelCore directly or launches graph workers. Intake reads the
 checkout and writes files; it starts no GPU job. Name the deployments and features to deliver,
 not every possible combination. See the [workflow README](../README.md) for both execution paths.
 
@@ -364,10 +364,10 @@ as standing orders, so "no build is allowed" written for the intake stops the ru
 
 ## 9. Run the checks
 
-For a directly implemented local TP1 model, write the target's e2e test with
+For a directly implemented model, write the target's e2e test with
 `trtllm-modeling-v2 intake e2e --task task.yaml` (no GPU; it writes, and does not commit),
 commit it with the implementation and tests, then use
-[`accept` with a fresh workspace](../README.md#from-checkpoint-to-a-verified-local-tp1-model).
+[`accept` with a fresh workspace](../README.md#from-checkpoint-to-a-verified-model).
 It runs the checks itself; no planner, agent capability probe or graph dry run is needed.
 
 For a graph run, `trtllm-modeling-v2 --task task.yaml --workspace W --dry-run` resolves the

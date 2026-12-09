@@ -18,6 +18,7 @@ from agent_flow.console import print_message
 from ...checks import accuracy as accuracy_checks
 from ...checks import check_config, disagg, e2e
 from ...checks import verdict as check_result
+from ...infra.compute import ledger
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
     ACCURACY,
@@ -194,6 +195,10 @@ class CheckRunner:
                 f"{escape_markup(reason)}[/bold yellow]",
                 log,
             )
+            if ledger.active() is not None:
+                # An acceptance never submits a check again on its own: what the lost job
+                # did is unconfirmed, and the operator decides whether to run it again.
+                raise _SessionLost(f"{label} was lost to its session and is unconfirmed: {reason}")
             if lost_in_a_row > SESSION_LOSS_RERUNS:
                 raise _SessionLost(
                     f"{label} was lost to its session {lost_in_a_row} times in a row, "

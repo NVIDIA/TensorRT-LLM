@@ -24,6 +24,7 @@ the gates' policy over the spool:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import os
 import threading
@@ -32,7 +33,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from . import placement, spoolctl
+from ..files import read_json, write_json_atomic
+from . import ledger, placement, spoolctl
 from .commands import (
     TIMEOUT_RETURNCODE,
     CommandExecutor,
@@ -83,6 +85,11 @@ def current_job_priority() -> int:
     """The class this thread's jobs queue at; the scheduler's 0 by default (a worker's own jobs)."""
     priority = getattr(_local, "priority", None)
     return 0 if priority is None else int(priority)
+
+
+def _digest(script: str) -> str:
+    """What identifies a job's script: its text, which names its command, environment and needs."""
+    return hashlib.sha256(script.encode("utf-8")).hexdigest()
 
 
 class SpoolCommandExecutor(CommandExecutor):
@@ -198,9 +205,42 @@ class SpoolCommandExecutor(CommandExecutor):
         log = SpoolPaths(root).log(name)
         return log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
 
+    def _reattach(self, entry: Path, script: str) -> tuple[Path, str, str] | None:
+        """The job ``entry`` of an acceptance's ledger recorded: ``(spool, name, token)``.
+
+        ``None`` when nothing is recorded there: the job is to be recorded and queued.
+        Raises :class:`ledger.JobUnknown` when the record names another command, a spool
+        outside the pool, or a job its spool does not hold (no receipt, no pending or
+        running script).
+        """
+        saved = read_json(entry)
+        if saved is None:
+            if entry.exists():
+                raise ledger.JobUnknown(f"{entry} is unreadable")
+            return None
+        roots = {str(path.resolve()): path for path in self.pool}
+        root, name, token = saved.get("spool"), saved.get("name"), saved.get("token")
+        if saved.get("digest") != _digest(script):
+            raise ledger.JobUnknown(f"{entry} recorded another command than this check's")
+        if not isinstance(root, str) or root not in roots:
+            raise ledger.JobUnknown(f"{entry} names a spool outside this run's pool: {root}")
+        if not isinstance(name, str) or not isinstance(token, str):
+            raise ledger.JobUnknown(f"{entry} names no job")
+        paths = SpoolPaths(roots[root])
+        held = paths.receipt(name).exists() or any(
+            (directory / f"{name}.sh").exists() for directory in (paths.pending, paths.running)
+        )
+        if not held:
+            raise ledger.JobUnknown(
+                f"{entry} names {name}, which {root} holds no receipt, pending or running "
+                "script for"
+            )
+        return roots[root], name, token
+
     def execute(self, spec: CommandSpec) -> CommandResult:
-        name = self._name()
-        token = uuid.uuid4().hex
+        book = ledger.active()
+        name = self._name() if book is None else f"{self.name_prefix}-{book.name(24)}"
+        token = uuid.uuid4().hex if book is None else book.name(32)
         submitted = time.time()
         header = {
             "gpus": self.gpus,
@@ -213,11 +253,24 @@ class SpoolCommandExecutor(CommandExecutor):
             "priority": self.priority or None,
         }
         script = spoolctl.render_job(spec.rendered, header=header, cwd=spec.cwd, env=spec.env)
+        entry = book.entry() if book is not None else None
+        recorded = self._reattach(entry, script) if entry is not None else None
+        if recorded is not None:
+            root, name, token = recorded
+            if self.note is not None:
+                self.note(f"reattached to {name} on {root}, which an earlier attempt submitted")
+            return self._wait(root, name, token, spec, submitted)
         with self._pick_lock:
             root = self._pick(placement.JobNeeds.from_script(name, script), submitted)
             age = watcher_age(root, submitted)
             if age is None or age <= WATCHER_STALE_S:
                 root.mkdir(parents=True, exist_ok=True)
+                if entry is not None:
+                    # Recorded before it is queued: a process lost between the two leaves a
+                    # record its restart reports as unknown, never a second job.
+                    entry.parent.mkdir(parents=True, exist_ok=True)
+                    record = {"spool": str(root.resolve()), "name": name, "token": token}
+                    write_json_atomic(entry, {**record, "digest": _digest(script)})
                 spoolctl.queue_job(
                     root, name, script, owner=self.name_prefix, require_watcher=False
                 )
@@ -232,6 +285,12 @@ class SpoolCommandExecutor(CommandExecutor):
                 timed_out=True,
                 infrastructure=reason,
             )
+        return self._wait(root, name, token, spec, submitted)
+
+    def _wait(
+        self, root: Path, name: str, token: str, spec: CommandSpec, submitted: float
+    ) -> CommandResult:
+        """Wait for job ``name`` on ``root`` and turn its record into the command's result."""
         try:
             record = spoolctl.wait_for_job(
                 root,

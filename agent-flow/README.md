@@ -156,9 +156,9 @@ Ready-to-run workflows ship as subpackages of `agent_flow.workflows`:
   Launch via `modeling-bringup`.
 - [`trtllm-modeling-v2`: onboard a Modeling V2 checkpoint](agent_flow/workflows/trtllm_modeling_v2/README.md).
   Start with its own [intake guide](agent_flow/workflows/trtllm_modeling_v2/spec/INTAKE.md),
-  not the `modeling-bringup` task template below. An agent can implement a local TP1 model
-  directly and run `accept` on the committed checkout. Use the graph workflow for parallel
-  workers, multi-rank validation or disaggregated serving.
+  not the `modeling-bringup` task template below. An agent can implement the model directly
+  and run `accept` on the committed checkout, on one GPU or across the nodes of running compute
+  sessions. Use the graph workflow for parallel workers or disaggregated serving.
 - [`agent_flow.workflows.perf_analyze`](agent_flow/workflows/perf_analyze) —
   one-shot **diagnosis** of a `trtllm-serve` deployment (Benchmarker →
   Projector → Analyzer → Reporter): it serves the checkpoint, benchmarks one

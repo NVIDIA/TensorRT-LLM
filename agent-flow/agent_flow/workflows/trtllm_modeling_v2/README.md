@@ -6,19 +6,19 @@ SPDX-License-Identifier: Apache-2.0
 # trtllm-modeling-v2
 
 Onboard a Hugging Face checkpoint to TensorRT-LLM Modeling V2. For a new checkpoint in a
-known family that fits on one local GPU, your coding agent can implement the model directly;
-`accept` independently tests the committed result. Use the [graph workflow](#run-the-graph-workflow)
-when you want the flow to coordinate workers, or need multiple ranks, remote compute sessions or
-disaggregated serving. You choose the command. Performance tuning comes after delivery.
+known family, your coding agent can implement the model directly; `accept` independently
+tests the committed result, on one local GPU or across the nodes of running compute sessions.
+Use the [graph workflow](#run-the-graph-workflow) when you want the flow to coordinate workers,
+or need disaggregated serving. You choose the command. Performance tuning comes after delivery.
 
-## From checkpoint to a verified local TP1 model
+## From checkpoint to a verified model
 
 Give the agent the checkpoint, a TensorRT-LLM checkout with a matching native build, the GPU
 architecture, the requested workload and features, and an independent accuracy reference.
 For example:
 
 ```text
-Onboard <checkpoint> in <checkout> with trtllm-modeling-v2. It fits on one <GPU> at TP1.
+Onboard <checkpoint> in <checkout> with trtllm-modeling-v2 on <GPUs, nodes, parallelism>.
 Deliver the text core for <input/output lengths and concurrency>; no speculation or disaggregation.
 Use <benchmark, reference row and evaluation recipe>. Get the core loading and scoring first.
 Report the measured commit, score and threshold, delivered tests, elapsed time and anything unverified.
@@ -75,16 +75,25 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    trtllm-modeling-v2 accept --task "$TASK" --workspace "$RUN/accept-1"
    ```
 
-   `accept` writes evidence, not model code. It needs one local rank, only TP1 required checks,
-   no disaggregation, a resolvable commit audit base (`commit_policy.base_ref` if needed), and a
-   fresh evidence directory outside the checkout. It refuses, before using a GPU, a HEAD whose
+   `accept` writes evidence, not model code. It runs the task's required checks on one local
+   GPU, or through the task's compute sessions (`environment.kind: session_spool`), where a
+   member wider than a node, such as `tep8` on two 4-GPU nodes, runs as one engine across the
+   nodes of a running session. It uses the sessions that run and starts none, and it does not
+   verify disaggregated serving. It needs a resolvable commit audit base
+   (`commit_policy.base_ref` if needed) and an evidence directory outside the checkout. It
+   refuses, before using a GPU, a HEAD whose
    generated e2e test is missing or differs from what the task gives. Leave HEAD, the native
    build, inputs and weights fixed. It checks what the rank actually imported, runs the required
    checks and delivered tests,
    and confirms the final tree. **Exit 0 and `delivered` in `journal.md` mean success.** The
    individual results are in `contract_status.jsonl`. A boot, a debug `gate --tree` run or a
-   worker's report is not delivery. Keep failed or interrupted attempts; reconcile outstanding
-   work before starting another attempt in a new directory.
+   worker's report is not delivery. Every job `accept` submits is recorded in the evidence
+   directory before it is queued. If the process is lost (a dropped login, a rebooted host),
+   run the same command again: it keeps the verdicts already recorded and waits for a recorded
+   job that is still queued or running instead of submitting another. A job its session lost,
+   or a record it cannot find in its spool, is reported as unconfirmed and is never submitted
+   again; decide yourself whether to start over in a new directory. A changed HEAD or task
+   also needs a new directory.
 
 To validate the onboarding workflow itself, start from a checkout without this ModelCore. Time one
 run from the initial request to the first passing core accuracy check and to `delivered`. Record
@@ -255,7 +264,7 @@ readable; neither the file nor an existing `-best` branch is updated on resume.
 | Location | Responsibility |
 |---|---|
 | [`cli.py`](cli.py), [`spec/`](spec/) | CLI dispatch; task schema, derivation and configuration variants |
-| [`run/native_accept.py`](run/native_accept.py) | One-shot acceptance of a committed local TP1 implementation |
+| [`run/native_accept.py`](run/native_accept.py), [`infra/compute/ledger.py`](infra/compute/ledger.py) | One-shot acceptance of a committed implementation; the record of its jobs that a restart reattaches to |
 | [`agents/`](agents/) | Graph roles, turns, prompts and the packaged entry and features skills |
 | [`operators/`](operators/) | Optional survey output (`vocabulary.yaml`); locates accuracy references and launchers in the checkout |
 | [`run/workflow.py`](run/workflow.py), [`run/orchestrator.py`](run/orchestrator.py), [`run/graph.py`](run/graph.py), [`run/inbox.py`](run/inbox.py) | Lifecycle, scheduling, graph rules and operator feedback |

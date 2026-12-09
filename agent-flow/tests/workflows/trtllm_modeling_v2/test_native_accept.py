@@ -4,8 +4,10 @@
 """CPU tests for the boundary between an integrated checkout and acceptance."""
 
 import json
+import re
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2 import cli
 from agent_flow.workflows.trtllm_modeling_v2.checks import e2e
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
 from agent_flow.workflows.trtllm_modeling_v2.run import native_accept
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import STATE_FILENAME, load_state
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import completion, contract
@@ -223,3 +226,163 @@ def test_cold_cli_uses_measured_snapshot_then_delivery(
         assert contract.bringup_milestone(workspace).sha == head
         assert contract.latest_milestone(workspace).sha == head
     assert not (workspace / "graph.yaml").exists()
+
+
+class _Session:
+    """A session of two nodes of four on ``spool``: it answers each job as the e2e test does.
+
+    Its one thread moves every queued job to done with the generated test's results and
+    report and the snapshot's import line, as a watcher would; ``lose_after`` jobs in, it
+    ends the acceptance's process the moment that job is queued (the job runs on).
+    """
+
+    def __init__(self, spool: Path, tree: Path, lose_after: int | None = None) -> None:
+        from agent_flow.workflows.trtllm_modeling_v2.infra.compute.scheduler import SpoolPaths
+
+        self.paths = SpoolPaths(spool)
+        self.paths.ensure()
+        self.tree = tree
+        self.ran: list[str] = []
+        self.lose_after = lose_after
+
+    def beat(self) -> None:
+        (self.paths.watchers / "node0.json").write_text(
+            json.dumps({"alive_epoch": time.time(), "devices": ["0", "1", "2", "3"]})
+        )
+
+    def run_pending(self) -> None:
+        for script in sorted(self.paths.pending.glob("*.sh")):
+            name, text = script.stem, script.read_text()
+            body = text.split("\n", 2)[-1]
+            answer = e2e_answer(body) if "test_e2e[" in body else CommandResult(0, "ok\n")
+            out = answer.stdout + (
+                f"[mv2flow-resolve] module=tensorrt_llm origin={self.tree}/tensorrt_llm/__init__.py\n"
+            )
+            token = re.search(r"token=(\S+)", text).group(1)
+            script.rename(self.paths.done / script.name)
+            self.paths.log(name).write_text(out)
+            record = {"name": name, "token": token, "rc": answer.returncode}
+            self.paths.record(name).write_text(json.dumps(record))
+            self.paths.receipt(name).write_text(f"{answer.returncode}\n")
+            self.ran.append(name)
+
+
+def _two_nodes(task_file: Path, spool: Path) -> None:
+    spec = yaml.safe_load(task_file.read_text())
+    spec["parallel"] = "tep8"
+    spec["target"]["parallel_segment"] = "tp1"
+    spec["environment"].update(
+        kind="session_spool",
+        spool=str(spool),
+        gpus_per_node=4,
+        sessions=[{"name": "gates", "spool": str(spool), "nodes": 2}],
+        step_args=["--container-name=mv2flow"],
+    )
+    task_file.write_text(yaml.safe_dump(spec))
+
+
+def test_two_node_accept_reattaches_to_its_job_after_the_process_is_lost(
+    tmp_path: Path, repo: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks.delivery import Check
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import spoolctl
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    _two_nodes(task_file, spool)
+    head = _integrated(repo, task_file)
+    workspace = tmp_path / "evidence"
+    session = _Session(spool, workspace / "snapshots" / head)
+    session.beat()
+    real_queue = spoolctl.queue_job
+    queued: list[str] = []
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        real_queue(root, name, script, **kwargs)
+        if len(queued) == 1:
+            raise KeyboardInterrupt  # the acceptance's process is lost with its job queued
+
+    def wait(root, name, **kwargs):
+        session.beat()
+        session.run_pending()
+        return real_wait(root, name, **{**kwargs, "poll_s": 0.01})
+
+    real_wait = spoolctl.wait_for_job
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    monkeypatch.setattr(spoolctl, "wait_for_job", wait)
+    workflow_cls = native_accept.TrtllmModelingV2Workflow
+    monkeypatch.setattr(
+        native_accept,
+        "TrtllmModelingV2Workflow",
+        lambda path: workflow_cls(path, command_runner=healthy_smi()),
+    )
+    monkeypatch.setattr(
+        completion,
+        "tests_check",
+        lambda workflow, report, *, run=False: (
+            Check("tests", True, "test boundary") if run else None
+        ),
+    )
+    run = ["accept", "--task", str(task_file), "--workspace", str(workspace)]
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run)
+    assert len(queued) == 1 and not contract.ContractStatus.load(workspace).verdicts
+    with pytest.raises(SystemExit) as exit_code:
+        cli.main(run)
+    assert exit_code.value.code == 0
+    assert session.ran == queued, (session.ran, queued)
+    [verdict] = contract.ContractStatus.load(workspace).verdicts
+    assert (verdict.unit, verdict.gate, verdict.member) == ("core", "e2e", "tep8")
+    assert verdict.passed and verdict.imported == [head]
+    assert load_state(workspace / STATE_FILENAME).verdict == "delivered"
+
+
+def test_two_node_accept_never_resubmits_a_job_its_session_lost(
+    tmp_path: Path, repo: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import spoolctl
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.scheduler import SpoolPaths
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    _two_nodes(task_file, spool)
+    _integrated(repo, task_file)
+    workspace = tmp_path / "evidence"
+    session = _Session(spool, workspace / "snapshots" / "unused")
+    session.beat()
+    queued: list[str] = []
+    real_queue = spoolctl.queue_job
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        real_queue(root, name, script, **kwargs)
+
+    def lost(root, name, **kwargs):
+        # The session ended the job under it: nothing measured, no verdict.
+        paths = SpoolPaths(root)
+        (paths.pending / f"{name}.sh").rename(paths.done / f"{name}.sh")
+        token = kwargs.get("token")
+        paths.record(name).write_text(
+            json.dumps({"name": name, "token": token, "rc": 1, "reason": "node_lost"})
+        )
+        paths.receipt(name).write_text("1\n")
+        return {"name": name, "token": token, "rc": 1, "reason": "node_lost"}
+
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    monkeypatch.setattr(spoolctl, "wait_for_job", lost)
+    workflow_cls = native_accept.TrtllmModelingV2Workflow
+    monkeypatch.setattr(
+        native_accept,
+        "TrtllmModelingV2Workflow",
+        lambda path: workflow_cls(path, command_runner=healthy_smi()),
+    )
+    run = ["accept", "--task", str(task_file), "--workspace", str(workspace)]
+    with pytest.raises(SystemExit) as exit_code:
+        cli.main(run)
+    assert exit_code.value.code == 2 and len(queued) == 1
+    assert not contract.ContractStatus.load(workspace).verdicts
+    # Run again, it finds the lost job by its record and does not queue another.
+    with pytest.raises(SystemExit):
+        cli.main(run)
+    assert len(queued) == 1
