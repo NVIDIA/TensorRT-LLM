@@ -395,6 +395,15 @@ Action requests return both the rollout video and action trajectory in a tensor
 payload. Leave `format` as `auto` or request `safetensors` / `pt` explicitly;
 `mp4` and `avi` cannot carry the action tensor and are rejected.
 
+The length of an action request is given in frames, never in `seconds`: the
+frame rate is the embodiment's, so a request that sends `seconds` without
+`num_frames` is rejected. `num_frames` sets the length, and the request then has
+`num_frames - 1` action rows. Without it the length is
+`extra_params.action_chunk_size + 1`, else one more than the rows of the `action`
+trajectory in forward dynamics, else the embodiment's default (17 frames for most
+robots, 61 for `av` and `camera_pose`). A request longer than 7200 frames is
+rejected.
+
 Policy predicts an action trajectory and rollout from the first frame plus an
 instruction:
 

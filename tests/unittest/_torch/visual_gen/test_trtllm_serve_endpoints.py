@@ -2734,7 +2734,7 @@ class TestVideoGenerationAsync:
             json={
                 "prompt": "Pick up the block",
                 "size": "64x64",
-                "seconds": 1.0,
+                "num_frames": 9,
                 "fps": 8,
                 "extra_params": {"view_point": "ego_view"},
             },
@@ -3563,6 +3563,14 @@ class TestVideoFrameBudgetCap:
     generous enough for common workloads; clients hitting the cap can
     raise it at deployment time."""
 
+    def test_num_frames_bound_is_the_shared_constant(self):
+        from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest
+        from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
+
+        metadata = VideoGenerationRequest.model_fields["num_frames"].metadata
+        bounds = [m.le for m in metadata if hasattr(m, "le")]
+        assert bounds == [MAX_NUM_FRAMES] == [7200]
+
     @pytest.mark.parametrize(
         "field,value,boundary",
         [
@@ -3879,14 +3887,83 @@ class TestAsyncVideoTransport:
         assert content.headers["content-type"] == "video/x-msvideo"
 
 
-class TestTensorOnlyFormatResolution:
-    """A request whose result an encoder cannot carry must not be served as video."""
+@pytest.fixture()
+def frame_counted_video_client(tmp_path):
+    """Video client whose pipeline declares a parameter that makes it choose the
+    frame rate itself, so the route cannot turn ``seconds`` into frames."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+
+    specs = {
+        "own_rate": ExtraParamSchema(type="str", default=None, requires_num_frames=True),
+        "other": ExtraParamSchema(type="str", default=None),
+    }
+    gen = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
+    os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
+    client = _create_server(gen)
+    yield client
+    os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+
+
+@pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
+class TestSecondsNeedAServerSideFrameRate:
+    """``seconds`` is converted to frames at the request's or the default rate before
+    the pipeline runs; a request whose rate the pipeline picks cannot use it."""
 
     @staticmethod
     def _post(client, **body):
         return client.post(
             "/v1/videos/generations",
-            json={"prompt": "pick up the block", "size": "64x64", "seconds": 1.0, "fps": 8, **body},
+            json={"prompt": "pick up the block", "size": "64x64", "fps": 8, **body},
+            headers={"content-type": "application/json"},
+        )
+
+    def test_seconds_alone_is_rejected(self, frame_counted_video_client):
+        resp = self._post(
+            frame_counted_video_client, seconds=1.0, extra_params={"own_rate": "robot"}
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        _assert_llm_envelope(body, code=400, message_contains="own_rate")
+        # The message must name the way out, not just the refusal.
+        assert "num_frames" in body["message"]
+
+    def test_num_frames_is_accepted_with_or_without_seconds(self, frame_counted_video_client):
+        for length in ({"num_frames": 9}, {"num_frames": 9, "seconds": 1.0}):
+            resp = self._post(
+                frame_counted_video_client, extra_params={"own_rate": "robot"}, **length
+            )
+            assert resp.status_code == 200
+            assert frame_counted_video_client.mock_gen.last_params.num_frames == 9
+
+    def test_untriggered_request_converts_seconds(self, frame_counted_video_client):
+        """The declared parameter unset, or another one set: an ordinary video request."""
+        for extra_params in (None, {"own_rate": None}, {"other": "x"}):
+            resp = self._post(frame_counted_video_client, seconds=1.0, extra_params=extra_params)
+            assert resp.status_code == 200
+            assert frame_counted_video_client.mock_gen.last_params.num_frames == 8
+
+    def test_a_declared_default_triggers_it(self, checkpoint_policy_video_client):
+        """A checkpoint that selects Policy itself serves no request by ``seconds``."""
+        resp = self._post(checkpoint_policy_video_client, seconds=1.0)
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="action_mode")
+
+    def test_cosmos3_declares_it_for_action_mode(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_EXTRA_SPECS
+
+        declared = [k for k, spec in COSMOS3_EXTRA_SPECS.items() if spec.requires_num_frames]
+        assert declared == ["action_mode"]
+
+
+class TestTensorOnlyFormatResolution:
+    """A request whose result an encoder cannot carry must not be served as video."""
+
+    @staticmethod
+    def _post(client, **body):
+        length = {} if "num_frames" in body else {"seconds": 1.0}
+        return client.post(
+            "/v1/videos/generations",
+            json={"prompt": "pick up the block", "size": "64x64", "fps": 8, **length, **body},
             headers={"content-type": "application/json"},
         )
 
@@ -3937,6 +4014,7 @@ class TestTensorOnlyFormatResolution:
                 "format": "base64",
                 "role": "first_frame",
             },
+            num_frames=33,
             extra_params={"action": state},
         )
 

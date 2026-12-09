@@ -276,7 +276,8 @@ python cosmos3.py --model nvidia/Cosmos3-Edge-Policy-DROID \
 
 # Action — forward dynamics (first frame + action trajectory -> rollout video)
 # action_trajectory.json is a [T, D] list of lists; D is the embodiment's action
-# width (9 for av) and a mismatch is rejected.
+# width (9 for av) and a mismatch is rejected. The rollout is T + 1 frames long
+# unless --action_chunk_size or the request's num_frames says otherwise.
 python cosmos3.py --model nvidia/Cosmos3-Nano \
     --prompt_file prompts/action_forward_dynamics.json \
     --visual_gen_args ../../configs/cosmos3-nano-1gpu.yaml \

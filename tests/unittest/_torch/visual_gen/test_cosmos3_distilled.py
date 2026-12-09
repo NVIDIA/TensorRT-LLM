@@ -473,6 +473,27 @@ class TestInferModeResolution:
         for field in ("height", "width", "num_inference_steps", "guidance_scale", "frame_rate"):
             assert got[field] is None, field
 
+    def test_action_drops_a_length_the_caller_never_set(self):
+        """The executor merges the video table's ``num_frames`` into every request;
+        forwarding it would ask every action request for a video-length rollout."""
+        req = _fake_request("video", extra_params={"action_mode": "policy"})
+        assert req.params.num_frames == QWEN3_VIDEO_DEFAULTS["num_frames"]
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["num_frames"] is None
+
+    def test_action_keeps_an_explicit_length(self):
+        req = _fake_request(
+            "video",
+            num_frames=QWEN3_VIDEO_DEFAULTS["num_frames"],
+            extra_params={"action_mode": "policy"},
+        )
+        got = self._captured_forward_kwargs(_bare_pipeline(), req)
+        assert got["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
+
+    def test_video_keeps_its_materialised_length(self):
+        got = self._captured_forward_kwargs(_bare_pipeline(), _fake_request("video"))
+        assert got["num_frames"] == QWEN3_VIDEO_DEFAULTS["num_frames"]
+
     def test_deprecated_view_point_warns_and_is_not_forwarded(self):
         req = _fake_request(
             "video",

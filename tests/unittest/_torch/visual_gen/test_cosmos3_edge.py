@@ -1008,6 +1008,58 @@ class TestEdgeDefaults:
         assert request.action_chunk_size == 16
         assert request.frame_rate == 5.0
 
+    @pytest.mark.parametrize(
+        "length,expected",
+        [
+            ({}, (6, 5)),  # the rows sent
+            ({"num_frames": 4}, (4, 3)),
+            ({"action_chunk_size": 8}, (9, 8)),
+            ({"num_frames": 4, "action_chunk_size": 60}, (4, 3)),
+        ],
+    )
+    def test_action_length_and_size_come_from_the_request(self, monkeypatch, length, expected):
+        """The request's own length, its action rows and its reference's size reach the
+        resolver, whose answer the pipeline uses."""
+        pipeline = _bare_pipeline(QWEN3_RECIPE.name)
+        pipeline.action_gen = True
+        monkeypatch.setattr(pipeline, "_scheduler_for", lambda *args, **kwargs: object())
+        monkeypatch.setattr(pipeline_module, "action_reference_size", lambda **kwargs: (1080, 1920))
+        unset = dict.fromkeys(
+            (
+                "image",
+                "height",
+                "width",
+                "num_frames",
+                "num_inference_steps",
+                "guidance_scale",
+                "max_sequence_length",
+                "frame_rate",
+                "use_system_prompt",
+                "video",
+                "flow_shift",
+                "domain_id",
+                "raw_action_dim",
+                "action_chunk_size",
+                "use_state",
+                "action_resolution",
+                "action_fps",
+                "transfer_config",
+            )
+        )
+
+        request = pipeline._resolve_request(
+            **{**unset, **length},
+            enable_audio=False,
+            output_type="video",
+            action_mode=ACTION_MODE_FORWARD_DYNAMICS,
+            domain_name="av",
+            action=[[0.0] * 9 for _ in range(5)],
+        )
+
+        assert (request.num_frames, request.action_chunk_size) == expected
+        assert (request.height, request.width) == (480, 832)
+        assert (request.action_content_height, request.action_content_width) == (468, 832)
+
     def test_guidance_interval_resolves_for_visual_and_audio_modes(self) -> None:
         pipeline = _bare_pipeline(QWEN3_RECIPE.name)
 

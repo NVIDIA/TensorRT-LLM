@@ -172,6 +172,21 @@ def load_action_tensor(action: Any = None) -> torch.Tensor:
     return tensor
 
 
+def action_row_count(action: Any) -> int:
+    """Rows ``T`` of an action trajectory of shape ``[T, D]`` or ``[1, T, D]``."""
+    if isinstance(action, torch.Tensor):
+        shape = tuple(action.shape)
+    else:
+        shape = np.shape(action)
+    if len(shape) == 3 and shape[0] == 1:
+        shape = shape[1:]
+    if len(shape) != 2 or shape[0] == 0:
+        raise ValueError(
+            f"Cosmos3 action must have shape [T, D] with at least one row, got {tuple(shape)}."
+        )
+    return int(shape[0])
+
+
 def load_action_state(action: Any = None) -> torch.Tensor:
     """Load one current-state row for state-conditioned policy generation."""
     if action is None:

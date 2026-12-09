@@ -46,6 +46,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     resolve_checkpoint,
     select,
 )
+from tensorrt_llm.visual_gen.params import MAX_NUM_FRAMES
 
 pytestmark = pytest.mark.cpu_only
 
@@ -410,6 +411,153 @@ class TestRequest:
         r = _resolver().request(RequestParameters(action_mode="forward_dynamics", domain_name="av"))
         assert (r.frame_rate, r.action_fps, r.num_frames) == (10.0, 10.0, 61)
         assert r.preset_key == "av"
+
+    def test_action_length_follows_num_frames(self):
+        """``num_frames`` alone sets the rows, and is what ``action_chunk_size`` one
+        lower resolves to."""
+        by_frames, warnings, origins = _resolver()._resolve(
+            RequestParameters(action_mode="policy", domain_name="av", num_frames=9)
+        )
+        by_rows = _resolver().request(
+            RequestParameters(action_mode="policy", domain_name="av", action_chunk_size=8)
+        )
+        assert (by_frames.num_frames, by_frames.action_chunk_size) == (9, 8)
+        assert (by_rows.num_frames, by_rows.action_chunk_size) == (9, 8)
+        assert (origins["num_frames"], origins["action_chunk_size"]) == (REQUEST, REQUEST)
+        assert warnings == [
+            "Cosmos3 action_chunk_size=8 differs from recommended 60 for domain 'av'."
+        ]
+
+    @pytest.mark.parametrize("rows", [8, 9])
+    def test_action_rows_that_fit_num_frames_are_kept(self, rows):
+        r = _resolver().request(
+            RequestParameters(
+                action_mode="inverse_dynamics",
+                domain_name="av",
+                num_frames=9,
+                action_chunk_size=rows,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == (9, rows)
+
+    def test_num_frames_wins_over_action_rows_that_do_not_fit(self):
+        r, warnings, _ = _resolver()._resolve(
+            RequestParameters(
+                action_mode="forward_dynamics",
+                domain_name="av",
+                num_frames=5,
+                action_chunk_size=60,
+                action_rows=300,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == (5, 4)
+        assert warnings[0] == (
+            "Cosmos3 action_chunk_size=60 does not fit num_frames=5, which takes 4 or 5 "
+            "action rows; using action_chunk_size=4."
+        )
+
+    def test_a_state_row_leaves_one_row_count_per_length(self):
+        """The state row sits on frame 0, so the action rows cannot start there."""
+        r, warnings, _ = _resolver()._resolve(
+            RequestParameters(
+                action_mode="policy",
+                domain_name="av",
+                use_state=True,
+                num_frames=9,
+                action_chunk_size=9,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == (9, 8)
+        assert "which takes 8 action rows" in warnings[0]
+
+    def test_action_length_follows_the_rows_sent(self):
+        r, warnings, origins = _resolver()._resolve(
+            RequestParameters(action_mode="forward_dynamics", domain_name="av", action_rows=300)
+        )
+        assert (r.num_frames, r.action_chunk_size) == (301, 300)
+        assert origins["action_chunk_size"] == REQUEST
+        assert warnings == [
+            "Cosmos3 action_chunk_size=300 differs from recommended 60 for domain 'av'."
+        ]
+
+    def test_action_chunk_size_beats_the_rows_sent(self):
+        r = _resolver().request(
+            RequestParameters(
+                action_mode="forward_dynamics",
+                domain_name="av",
+                action_chunk_size=16,
+                action_rows=300,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == (17, 16)
+
+    def test_action_request_needs_a_frame_after_the_reference(self):
+        with pytest.raises(ValueError, match="needs num_frames >= 2, got 1"):
+            _resolver().request(
+                RequestParameters(action_mode="policy", domain_name="av", num_frames=1)
+            )
+
+    @pytest.mark.parametrize(
+        "length",
+        [
+            {"num_frames": MAX_NUM_FRAMES + 1},
+            {"action_chunk_size": MAX_NUM_FRAMES},
+            {"action_rows": MAX_NUM_FRAMES},
+        ],
+    )
+    def test_action_length_is_capped_however_it_is_stated(self, length):
+        request = RequestParameters(action_mode="forward_dynamics", domain_name="av", **length)
+        with pytest.raises(ValueError, match=f"resolves to {MAX_NUM_FRAMES + 1} frames"):
+            _resolver().request(request)
+
+    def test_the_longest_request_is_accepted(self):
+        action = RequestParameters(
+            action_mode="forward_dynamics", domain_name="av", action_rows=MAX_NUM_FRAMES - 1
+        )
+        assert _resolver().request(action).num_frames == MAX_NUM_FRAMES
+        video = RequestParameters(num_frames=MAX_NUM_FRAMES)
+        assert _resolver().request(video).num_frames == MAX_NUM_FRAMES
+
+    def test_video_length_is_capped(self):
+        with pytest.raises(ValueError, match=f"at most {MAX_NUM_FRAMES} are generated"):
+            _resolver().request(RequestParameters(num_frames=MAX_NUM_FRAMES + 1))
+
+    def test_action_frame_size_follows_the_reference(self):
+        """The bucket closest in shape to the reference, which is scaled down to fit it
+        and never up."""
+        r, _, origins = _resolver()._resolve(
+            RequestParameters(action_mode="policy", domain_name="av", reference_size=(1080, 1920))
+        )
+        assert (r.height, r.width) == (480, 832)
+        assert (r.action_content_height, r.action_content_width) == (468, 832)
+        assert (origins["height"], origins["width"]) == (DEFAULT, DEFAULT)
+        small = _resolver().request(
+            RequestParameters(action_mode="policy", domain_name="av", reference_size=(240, 320))
+        )
+        assert (small.height, small.width) == (544, 736)
+        assert (small.action_content_height, small.action_content_width) == (240, 320)
+
+    def test_action_frame_size_keeps_the_request_values(self):
+        r, _, origins = _resolver()._resolve(
+            RequestParameters(
+                action_mode="policy",
+                domain_name="av",
+                height=400,
+                reference_size=(1080, 1920),
+            )
+        )
+        assert (r.height, r.width) == (400, 832)
+        assert (r.action_content_height, r.action_content_width) == (400, 711)
+        assert (origins["height"], origins["width"]) == (REQUEST, DEFAULT)
+
+    def test_action_frame_size_stays_as_given_without_a_reference(self):
+        r = _resolver().request(RequestParameters(action_mode="policy", domain_name="av"))
+        assert (r.height, r.width) == (None, None)
+        assert (r.action_content_height, r.action_content_width) == (None, None)
+        r = _resolver().request(
+            RequestParameters(action_mode="policy", domain_name="av", height=400, width=600)
+        )
+        assert (r.height, r.width) == (400, 600)
 
     def test_overrides_are_tagged(self):
         _, _, origins = _resolver()._resolve(RequestParameters(is_transfer=True))

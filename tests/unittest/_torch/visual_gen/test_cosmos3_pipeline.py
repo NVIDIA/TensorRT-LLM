@@ -1487,7 +1487,7 @@ class TestCosmos3Action:
                 image=None,
                 height=self.ACTION_HEIGHT,
                 width=self.ACTION_WIDTH,
-                num_frames=NUM_FRAMES,
+                num_frames=NUM_FRAMES + 1,
                 guidance_scale=ACTION_GENERATION_DEFAULTS["guidance_scale"],
                 action_mode="inverse_dynamics",
                 domain_name="bridge_orig_lerobot",

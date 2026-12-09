@@ -94,6 +94,13 @@ class ExtraParamSchema(StrictBaseModel):
         "rather than hard-coded in the routes so the serving layer needs no "
         "per-model knowledge.",
     )
+    requires_num_frames: bool = Field(
+        default=False,
+        description="Setting this parameter makes the pipeline choose the request's "
+        "frame rate itself, so a length given as a duration cannot be converted to "
+        "frames before the pipeline runs. Serve rejects a request that sets this "
+        "parameter and gives its length as 'seconds' without 'num_frames'.",
+    )
 
 
 class RoleSpec(StrictBaseModel):

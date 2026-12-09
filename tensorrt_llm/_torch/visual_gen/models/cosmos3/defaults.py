@@ -786,9 +786,12 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         description=(
             "Action generation mode: policy, forward_dynamics, or inverse_dynamics. "
             "The predicted trajectory is not representable in a video container, so "
-            "an action request is served as a tensor payload."
+            "an action request is served as a tensor payload. Its frame rate is the "
+            "embodiment's, so its length is given in frames (num_frames or "
+            "action_chunk_size), not seconds."
         ),
         requires_tensor_output=True,
+        requires_num_frames=True,
     ),
     "domain_name": ExtraParamSchema(
         type="str",
@@ -817,8 +820,12 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         type="int",
         default=None,
         description=(
-            "Number of action tokens to generate (16 for most robots, 60 for av/camera_pose). "
-            "Inferred from domain_name preset when omitted."
+            "Number of action rows: generated in policy and inverse_dynamics, read from "
+            "action in forward_dynamics (16 for most robots, 60 for av/camera_pose). The "
+            "request is action_chunk_size + 1 frames long. When omitted: num_frames - 1 if "
+            "num_frames is set, else the rows of action in forward_dynamics, else the "
+            "domain_name preset. With num_frames set it must be num_frames - 1 or "
+            "num_frames; any other value is replaced by num_frames - 1 with a warning."
         ),
     ),
     "action": ExtraParamSchema(
@@ -826,7 +833,8 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         default=None,
         description=(
             "Action trajectory [T, D] for forward_dynamics, or the current model-space "
-            "state [D]/[1, D] for policy mode when use_state is true."
+            "state [D]/[1, D] for policy mode when use_state is true. A trajectory longer "
+            "than the request's action rows is cut; a shorter one repeats its last row."
         ),
     ),
     "use_state": ExtraParamSchema(

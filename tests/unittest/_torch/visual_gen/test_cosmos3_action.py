@@ -22,6 +22,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.action import (
     ACTION_MODE_POLICY,
     action_reference_frame_step,
     action_reference_size,
+    action_row_count,
     crop_action_latent,
     prepare_action_latents,
     resize_and_pad_action_image,
@@ -722,6 +723,25 @@ class TestPrepareActionLatents:
                 action_input=[0.1, 0.2],
                 use_state=True,
             )
+
+
+class TestActionRowCount:
+    @pytest.mark.parametrize(
+        "action",
+        [
+            [[0.0] * 9 for _ in range(5)],
+            torch.zeros(5, 9),
+            torch.zeros(1, 5, 9),
+            np.zeros((5, 9), dtype=np.float32),
+        ],
+    )
+    def test_counts_the_trajectory_rows(self, action):
+        assert action_row_count(action) == 5
+
+    @pytest.mark.parametrize("action", [[0.0] * 9, torch.zeros(0, 9), torch.zeros(2, 5, 9)])
+    def test_rejects_what_is_not_a_trajectory(self, action):
+        with pytest.raises(ValueError, match=r"must have shape \[T, D\]"):
+            action_row_count(action)
 
 
 class TestResizeAndPadActionImage:

@@ -29,6 +29,9 @@ from tensorrt_llm.llmapi.utils import StrictBaseModel, set_api_status
 
 MediaRole = Literal["reference", "first_frame", "last_frame"]
 
+MAX_NUM_FRAMES = 7200
+"""The most frames one video request may ask for: a minute of video at 120 fps."""
+
 
 @set_api_status("prototype")
 class MediaRef(StrictBaseModel):
