@@ -1085,6 +1085,7 @@ class CuTeDSLAttention(AttentionBackend):
         bf16 or fp16, on SM100/SM103."""
         return (
             self.support_kv_cache()
+            and self.head_dim in (32, 64, 128)
             and tokens_per_page in (8, 16, 32, 64, 128)
             and dtype in (None, torch.bfloat16, torch.float16)
             and get_sm_version() in (100, 103)

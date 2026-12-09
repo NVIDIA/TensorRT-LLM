@@ -21,6 +21,7 @@ Handles the specifics of no-KV-cache operation and fused QKV requirements.
 
 import functools
 import math
+from collections import OrderedDict
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Optional, Union
 
@@ -425,7 +426,9 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # recompile, the attention frames for every layer.
         self.is_dense_layer = self.layer_idx in self.dense_layers
         self._dtype = dtype
-        self._paged_kv_host_cache: dict[tuple[int, int, int, int], dict[str, torch.Tensor]] = {}
+        self._paged_kv_host_cache: OrderedDict[
+            tuple[int, int, int, int], dict[str, torch.Tensor]
+        ] = OrderedDict()
 
     @property
     def timestep_cutoff(self) -> Optional[float]:
@@ -711,7 +714,13 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 raise ValueError("K/V cache attention takes one video: batch_size must be 1.")
             if k is None and v is None:
                 # Fused QKV ``[1, S, H + 2 * H_kv, D]``: take Q, K and V as views, no copy.
-                kv_heads = (q.shape[2] - self.num_heads) // 2
+                expected_heads = self.num_heads + 2 * self.num_kv_heads
+                if q.dim() != 4 or q.shape[2] != expected_heads:
+                    raise ValueError(
+                        f"K/V cache attention expects fused qkv [1, S, {expected_heads}, D], "
+                        f"got {tuple(q.shape)}."
+                    )
+                kv_heads = self.num_kv_heads
                 k = q[:, :, self.num_heads : self.num_heads + kv_heads]
                 v = q[:, :, self.num_heads + kv_heads :]
                 q = q[:, :, : self.num_heads]
@@ -854,6 +863,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         page size and bf16 or fp16 K/V on the current GPU. Without one, the op would fall back
         to an unfused path that cannot read the cache."""
         dtype = dtype or self._dtype
+        if dtype is None:
+            raise ValueError("dtype must be specified for paged K/V cache kernel selection.")
         return (
             self.support_kv_cache()
             and dtype in (torch.bfloat16, torch.float16)
@@ -862,11 +873,13 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             )
         )
 
+    _PAGED_KV_HOST_CACHE_LIMIT: ClassVar[int] = 32
+
     def _paged_kv_host_tensors(
         self, kv_pool: torch.Tensor, batch_size: int, seq_len: int, max_kv_len: int
     ) -> dict[str, torch.Tensor]:
         """Host-side inputs of the op for one layer's pool and one causal block geometry. They
-        are fixed for that pair, so they are built once and reused, also under CUDA graphs."""
+        are reused through a bounded LRU cache, including while capturing CUDA graphs."""
         key = (kv_pool.data_ptr(), batch_size, seq_len, max_kv_len)
         tensors = self._paged_kv_host_cache.get(key)
         if tensors is None:
@@ -885,6 +898,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 "host_request_types": lengths(0),
             }
             self._paged_kv_host_cache[key] = tensors
+            if len(self._paged_kv_host_cache) > self._PAGED_KV_HOST_CACHE_LIMIT:
+                self._paged_kv_host_cache.popitem(last=False)
+        else:
+            self._paged_kv_host_cache.move_to_end(key)
         return tensors
 
     def forward_paged_kv(

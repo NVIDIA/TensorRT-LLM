@@ -21,6 +21,17 @@ from ...cache import ForwardPlan, PagedRolloutKVCache
 from .interface import AttentionBackend
 
 
+def validate_paged_query(backend: AttentionBackend, q: torch.Tensor, kv_pool: torch.Tensor) -> None:
+    """Validate [B, S, H, D] queries against backend heads and the K/V pool device."""
+    if q.dim() != 4 or q.shape[2:] != (backend.num_heads, backend.head_dim):
+        raise ValueError(
+            f"q shape {tuple(q.shape)} does not match backend num_heads={backend.num_heads}, "
+            f"head_dim={backend.head_dim}."
+        )
+    if q.device != kv_pool.device:
+        raise ValueError("q and the K/V cache pool must be on the same device.")
+
+
 def forward_over_paged_rollout(
     backend: AttentionBackend,
     layer_idx: int,
@@ -47,6 +58,12 @@ def forward_over_paged_rollout(
         )
     if attention_mask != PredefinedAttentionMask.FULL:
         raise NotImplementedError("K/V cache attention is full attention over the cache.")
+    pool = cache.kv_buffer(layer_idx)
+    validate_paged_query(backend, q, pool)
+    if k.dim() != 4 or v.dim() != 4:
+        raise ValueError("K/V cache attention takes 4D k and v tensors.")
+    if k.device != pool.device or v.device != pool.device:
+        raise ValueError("q, k, v and the K/V cache pool must be on the same device.")
     batch, num_rows, num_heads, head_dim = q.shape
     if batch != 1 or k.shape[0] != 1 or k.shape[1] != num_rows or v.shape != k.shape:
         raise ValueError("K/V cache attention takes one video: q, k, v of [1, S, heads, head_dim].")
@@ -74,7 +91,7 @@ def forward_over_paged_rollout(
     size, num_blocks = plan.causal_block_size, plan.num_causal_blocks
     out = backend.forward_paged_kv(
         q[0, :num_tokens].view(num_blocks, size, num_heads, head_dim),
-        cache.kv_buffer(layer_idx),
+        pool,
         cache.tables(plan),
     ).reshape(1, num_tokens, num_heads, head_dim)
     if num_tokens == num_rows:
