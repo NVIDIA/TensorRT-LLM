@@ -9,8 +9,10 @@ tool warms up the cases' batches instead: each runs once eagerly, which compiles
 the autotuner tunes the shapes the forward reaches; then the decode cases' CUDA graphs are captured
 with only the forward's start and end probes, and their replays give each decode case's reference
 time. Every case runs untimed forwards of its own before the timed ones. Prefill cases run
-eagerly, once with a bracket recording and once with every probe. Then the decode graphs are
-captured again with every probe, and their replays give the decode cases' breakdowns.
+eagerly, once with a bracket recording and once with the probes. Then the decode graphs are
+captured again with the probes, and their replays give the decode cases' breakdowns. The probes
+time every decoder layer, and the modules of a few layers of each layer kind
+(``cases.module_layers``).
 
 Every case starts from the same cache contents (seeded random bytes in every cache pool) and
 feeds seeded random token ids, so that data-dependent kernels (MoE routing, sparse attention
@@ -67,11 +69,13 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
 
 from .cases import (
+    DEFAULT_MODULE_LAYERS_PER_KIND,
     FORCE_ACCEPTED_TOKENS_ENV,
     BreakdownCase,
     check_pinned_acceptance,
     engine_llm_args,
     forced_acceptance,
+    module_layers,
     pinned_tokens_per_step,
 )
 
@@ -94,6 +98,7 @@ class RankSpec:
     warmup: int
     seed: int
     log_level: str
+    module_layers_per_kind: Optional[int]
 
 
 def _set_log_level(level: str) -> None:
@@ -167,16 +172,28 @@ def run_breakdown(
     seed: int = 0,
     load_format: str = "dummy",
     log_level: str = "info",
+    module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
 ) -> List[Dict[str, Any]]:
     """Measure ``cases`` on every rank of the engine ``config`` builds; one result per rank.
 
     The ranks are those of the launcher a serving LLM would use: the external MPI processes of
     ``trtllm-llmapi-launch``, or MPI workers spawned on this node; a single-rank engine runs in
     this process. ``log_level`` applies to this process and to rank 0; the other ranks keep theirs.
+    The modules of ``module_layers_per_kind`` layers of each layer kind are probed, of every layer
+    when None (``cases.module_layers``).
     """
     _set_log_level(log_level)
     llm_args = build_llm_args(model, config, cases, load_format=load_format)
-    spec = RankSpec(model, llm_args, tuple(cases), iterations, warmup, seed, log_level)
+    spec = RankSpec(
+        model,
+        llm_args,
+        tuple(cases),
+        iterations,
+        warmup,
+        seed,
+        log_level,
+        module_layers_per_kind,
+    )
     world_size = llm_args.parallel_config.world_size
     if get_spawn_proxy_process_env():
         session = create_mpi_comm_session(world_size)
@@ -196,7 +213,12 @@ def run_rank(spec: RankSpec) -> Dict[str, Any]:
     Every rank of the session runs it at once.
     """
     with _rank_environment(spec.llm_args, spec.log_level):
-        runner = BreakdownRunner(spec.model, spec.llm_args, seed=spec.seed)
+        runner = BreakdownRunner(
+            spec.model,
+            spec.llm_args,
+            seed=spec.seed,
+            module_layers_per_kind=spec.module_layers_per_kind,
+        )
         try:
             cases = runner.measure(spec.cases, iterations=spec.iterations, warmup=spec.warmup)
             return {
@@ -204,6 +226,9 @@ def run_rank(spec: RankSpec) -> Dict[str, Any]:
                 "tokens_per_decode_step": runner.tokens_per_decode_step,
                 "forced_acceptance": runner.forced_acceptance,
                 "layer_kinds": runner.layer_kinds(),
+                "module_layers": (
+                    None if runner.module_layers is None else sorted(runner.module_layers)
+                ),
                 "cases": cases,
             }
         finally:
@@ -327,7 +352,14 @@ def _vocab_size(model: torch.nn.Module) -> int:
 class BreakdownRunner:
     """This rank's engine, built as a serving worker builds it, and the cases' timed forwards."""
 
-    def __init__(self, model: str, llm_args: TorchLlmArgs, *, seed: int) -> None:
+    def __init__(
+        self,
+        model: str,
+        llm_args: TorchLlmArgs,
+        *,
+        seed: int,
+        module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
+    ) -> None:
         self.seed = seed
         self.llm_args = llm_args
         executor = None
@@ -385,9 +417,17 @@ class BreakdownRunner:
         self._cache_regions = cache_regions(self.kv_cache_manager)
         self._batch_stack = contextlib.ExitStack()
         self._unchecked_input_ids = False
+        # The decoder layers whose modules the probed forwards probe; the others are timed whole.
+        self.module_layers = module_layers(self.layer_kinds(), module_layers_per_kind)
         logger.info(
             f"E2E breakdown: {len(self._cache_regions)} cache pools, "
-            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill"
+            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill; "
+            "module probes in "
+            + (
+                "every layer"
+                if self.module_layers is None
+                else f"layers {sorted(self.module_layers)}, every other layer timed whole"
+            )
         )
 
     def layer_kinds(self) -> Dict[int, str]:
@@ -425,7 +465,7 @@ class BreakdownRunner:
                     reference[case.name] = self._eager_forwards(case, True, count, warmup)
                     probed[case.name] = self._eager_forwards(case, False, count, warmup)
             if decode:
-                logger.info("E2E breakdown: capturing the decode graphs with every probe")
+                logger.info("E2E breakdown: capturing the decode graphs with the probes")
                 recording = self._capture_decode_graphs(bracket=False)
                 for case in decode:
                     logger.info(f"E2E breakdown: {case.name}, probed graph replays")
@@ -594,7 +634,9 @@ class BreakdownRunner:
                 # On the forward's stream, which then clears the timestamp slots before its probes.
                 with (
                     torch.cuda.stream(self.executor.execution_stream),
-                    breakdown.recording(captured=False, bracket=bracket) as recording,
+                    breakdown.recording(
+                        captured=False, bracket=bracket, module_layers=self.module_layers
+                    ) as recording,
                 ):
                     self._forward(batch)
                 ran = recording.forwards()
@@ -761,9 +803,10 @@ class BreakdownRunner:
     def _capture_decode_graphs(self, *, bracket: bool) -> breakdown.Recording:
         """Capture the decode cases' CUDA graphs in place of any captured before.
 
-        With ``bracket`` the graphs fire the forward's start and end probes only, else every probe.
-        Graph warmup builds its requests in an empty KV cache, so CUDA graph padding requests are
-        freed first (releasing the graphs would only forget them) and allocated again afterwards.
+        With ``bracket`` the graphs fire the forward's start and end probes only, else the probes
+        of every layer and the module probes of ``module_layers``. Graph warmup builds its requests
+        in an empty KV cache, so CUDA graph padding requests are freed first (releasing the graphs
+        would only forget them) and allocated again afterwards.
         """
         executor = self.executor
         graph_runner = self._graphs.cuda_graph_runner
@@ -778,7 +821,9 @@ class BreakdownRunner:
         with (
             executor.warmup_scope(),
             torch.cuda.stream(stream),
-            breakdown.recording(captured=True, bracket=bracket) as recording,
+            breakdown.recording(
+                captured=True, bracket=bracket, module_layers=self.module_layers
+            ) as recording,
             distributed_warmup_guard(executor.dist, executor.dist.mapping),
         ):
             self._graphs.warmup_and_capture(self.resource_manager)

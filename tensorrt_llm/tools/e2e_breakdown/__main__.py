@@ -17,7 +17,19 @@ import yaml
 
 from tensorrt_llm.logger import severity_map
 
-from .cases import load_cases
+from .cases import DEFAULT_MODULE_LAYERS_PER_KIND, load_cases
+
+
+def _layers_per_kind(value: str) -> Optional[int]:
+    if value == "all":
+        return None
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if count < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is neither 'all' nor an integer >= 1")
+    return count
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -50,6 +62,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         choices=("dummy", "auto"),
         default="dummy",
         help="dummy: random weights of the checkpoint's shapes; auto: the checkpoint's weights",
+    )
+    parser.add_argument(
+        "--module-layers-per-kind",
+        type=_layers_per_kind,
+        default=DEFAULT_MODULE_LAYERS_PER_KIND,
+        help="decoder layers of each layer kind whose modules are probed, evenly spaced, or 'all'; "
+        "every layer is timed",
     )
     parser.add_argument(
         "--output", help="write the full breakdown, every layer included, to this JSON file"
@@ -85,6 +104,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         seed=args.seed,
         load_format=args.load_format,
         log_level=args.log_level,
+        module_layers_per_kind=args.module_layers_per_kind,
     )
     result = {"model": args.model, **aggregate(cases, rank_results)}
     print(format_table(result))

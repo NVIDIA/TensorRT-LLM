@@ -141,6 +141,7 @@ from tensorrt_llm._torch.modeling_v2.breakdown import (
     MOE,
     forward_end,
     forward_start,
+    layer_end,
     probe,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
@@ -3369,7 +3370,8 @@ class K31DecoderLayer(nn.Module):
         # Breakdown segments of a layer, one per module (``modeling_v2/breakdown.py``): MHC (the attention-residual
         # mix, its norm and the block snapshot; the mix kernel also adds the routed and shared outputs the previous
         # layer's MoE left pending), ATTN (KDA, with its pair exchange, or MLA + DSA), MHC (the mix before the MLP)
-        # and MOE (router, shared experts, and the routed experts with their dispatch and combine) or MLP.
+        # and MOE (router, shared experts, and the routed experts with their dispatch and combine) or MLP, whose probe
+        # is the layer's end.
         probe(MHC, self.layer_idx)
 
         if self.is_kda:
@@ -3409,19 +3411,19 @@ class K31DecoderLayer(nn.Module):
                 and not _k31_mix_persistent(prefix_sum.shape[0], 2)
             ):
                 # The next layer's pre-attention mix adds the MoE output to the residual.
-                probe(MOE, self.layer_idx)
+                layer_end(MOE, self.layer_idx)
                 return _K31PendingMoEParts(prefix_sum, routed_out, shared_out), num_snapshots
             if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                 # prefix + (routed + shared) in one kernel, bitwise to the two adds.
                 out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
-                probe(MOE, self.layer_idx)
+                layer_end(MOE, self.layer_idx)
                 return out, num_snapshots
             hidden_states = routed_out + shared_out
         else:
             hidden_states = self.mlp.low_m_forward(hidden_states)
 
         prefix_sum = prefix_sum + hidden_states
-        probe(MOE if self.is_moe else MLP, self.layer_idx)
+        layer_end(MOE if self.is_moe else MLP, self.layer_idx)
         return prefix_sum, num_snapshots
 
     def skip_forward(
@@ -7265,6 +7267,26 @@ class DecodeTarget:
         )
 
 
+def _breakdown_layer_kinds(llm: Any) -> Dict[int, str]:
+    """``breakdown_layer_kinds`` of the text model ``llm``: as ``_forward_layers`` decides it, a layer taps the
+    drafter's hidden state of its predecessor when that is a DFlash2 ``target_layer_ids`` layer."""
+    layers = llm.model.layers
+    targets = set()
+    if llm.draft_model is not None:
+        targets = set(getattr(llm.spec_config, "target_layer_ids", None) or ())
+    taps = {
+        layer.layer_idx
+        for previous, layer in zip(layers, layers[1:])
+        if previous.layer_idx in targets
+    }
+    return {
+        layer.layer_idx: ("kda" if layer.is_kda else "mla")
+        + ("_moe" if layer.is_moe else "_dense")
+        + ("_tap" if layer.layer_idx in taps else "")
+        for layer in layers
+    }
+
+
 class ModelingV2KimiK31ProMxfp4Sm103Dep(KimiK31ForConditionalGeneration):
     """Kimi K3.1 Pro MXFP4, sm_103, attention DP perf layout (DEP16, experts EP16)."""
 
@@ -7274,13 +7296,11 @@ class ModelingV2KimiK31ProMxfp4Sm103Dep(KimiK31ForConditionalGeneration):
         self._decode = DecodeTarget(self)
 
     def breakdown_layer_kinds(self) -> Dict[int, str]:
-        """The kind of each decoder layer, under which a forward breakdown sums the layer's segments
-        (``modeling_v2/breakdown.py``): its mixer (``kda`` or ``mla``) and its MLP (``moe`` or ``dense``)."""
-        return {
-            layer.layer_idx: ("kda" if layer.is_kda else "mla")
-            + ("_moe" if layer.is_moe else "_dense")
-            for layer in self.llm.model.layers
-        }
+        """The kind of each decoder layer, which groups the layers of one structure in a forward breakdown
+        (``modeling_v2/breakdown.py``): its mixer (``kda`` or ``mla``), its MLP (``moe`` or ``dense``), and ``_tap``
+        where the layer taps the DFlash2 drafter's hidden state of the layer before it (a ``target_layer_ids``
+        layer), which unfuses its first attention-residual mix."""
+        return _breakdown_layer_kinds(self.llm)
 
     def forward(
         self,

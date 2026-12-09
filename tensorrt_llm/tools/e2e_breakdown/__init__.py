@@ -12,8 +12,10 @@ caches, timed by the probes the target places in its forward
 
 A case is ``{name, batch_size, input_len, kv_len, iterations}`` (see :class:`BreakdownCase`):
 ``input_len: 1`` times a decode step's CUDA graph, a longer ``input_len`` an eager prefill chunk.
-For each case the tool prints the unprobed forward time (``forward``), the probed one and the
-time of each model segment and of each layer kind's segments; ``--output`` adds every layer.
+For each case the tool prints the unprobed forward time (``forward``), the probed one, the time of
+each model segment, of the decoder layers and of each module over them, and per layer kind its mean
+layer, its slowest layer and its modules' means; ``--output`` adds every layer. Every layer is
+timed; the modules of ``--module-layers-per-kind`` evenly spaced layers of each kind are probed.
 """
 
 from .cases import BreakdownCase, engine_llm_args, load_cases, parse_cases

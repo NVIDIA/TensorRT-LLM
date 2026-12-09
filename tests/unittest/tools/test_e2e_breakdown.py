@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """The cases, engine settings and report of ``tensorrt_llm/tools/e2e_breakdown``."""
 
+import argparse
 import json
 
 import pytest
 import yaml
 
+from tensorrt_llm._torch.modeling_v2.breakdown import LAYER
 from tensorrt_llm.tools.e2e_breakdown import report
+from tensorrt_llm.tools.e2e_breakdown.__main__ import _layers_per_kind
 from tensorrt_llm.tools.e2e_breakdown.cases import (
     FORCE_ACCEPTED_TOKENS_ENV,
     BreakdownCase,
@@ -15,6 +18,7 @@ from tensorrt_llm.tools.e2e_breakdown.cases import (
     engine_llm_args,
     forced_acceptance,
     load_cases,
+    module_layers,
     parse_cases,
     pinned_tokens_per_step,
 )
@@ -222,14 +226,49 @@ def test_check_pinned_acceptance():
     check_pinned_acceptance(cases, one_engine_spec_decode=False, forced=0.0)
 
 
+# Each kind's layers: a dense layer, ten MoE layers and a layer after a drafter tap.
+_KINDS = {0: "dense", **{layer: "moe" for layer in range(1, 11)}, 11: "tap"}
+
+
+@pytest.mark.parametrize(
+    "per_kind, chosen",
+    [
+        # The middle layer of each of per_kind equal runs; all of a kind with no more layers.
+        (3, {0, 2, 6, 9, 11}),
+        (4, {0, 2, 4, 7, 9, 11}),
+        (1, {0, 6, 11}),
+        (20, set(_KINDS)),
+        (None, None),
+    ],
+)
+def test_module_layers(per_kind, chosen):
+    assert module_layers(_KINDS, per_kind) == (None if chosen is None else frozenset(chosen))
+
+
+def test_module_layers_bounds_and_option():
+    # Without kinds, every layer's modules.
+    assert module_layers({}, 3) is None
+    with pytest.raises(ValueError, match=">= 1"):
+        module_layers(_KINDS, 0)
+    assert _layers_per_kind("all") is None
+    assert _layers_per_kind("6") == 6
+    for value in ("0", "two"):
+        with pytest.raises(argparse.ArgumentTypeError, match="neither 'all' nor an integer"):
+            _layers_per_kind(value)
+
+
 def _segments(scale):
-    """One forward's segments: model segments around two layers of different kinds."""
+    """One forward's segments: model segments around three layers of two kinds.
+
+    The modules of layers 0 and 1 are probed; layer 2 is timed whole.
+    """
     return [
         {"name": "embed", "layer": None, "ms": [0.1 * scale, 0.3 * scale]},
         {"name": "attn", "layer": 0, "ms": [1.0 * scale, 1.0 * scale]},
         {"name": "moe", "layer": 0, "ms": [2.0 * scale, 2.0 * scale]},
         {"name": "attn", "layer": 1, "ms": [3.0 * scale, 3.0 * scale]},
         {"name": "moe", "layer": 1, "ms": [4.0 * scale, 4.0 * scale]},
+        {"name": LAYER, "layer": 2, "ms": [5.0 * scale, 5.0 * scale]},
         {"name": "lm_head", "layer": None, "ms": [0.5 * scale, 0.5 * scale]},
         {"name": "end", "layer": None, "ms": [0.2 * scale, 0.2 * scale]},
     ]
@@ -239,7 +278,8 @@ def _rank_result(rank, forward_ms, probed_ms, scale):
     return {
         "rank": rank,
         "tokens_per_decode_step": 5,
-        "layer_kinds": {0: "kda_moe", 1: "mla-moe"},
+        "layer_kinds": {0: "kda_moe", 1: "mla-moe", 2: "kda_moe"},
+        "module_layers": [0, 1],
         "cases": {
             "decode_b1_kv8k": {
                 "forward_ms": forward_ms,
@@ -281,22 +321,47 @@ def test_aggregate(result):
         {"rank": 1, "forward_ms": 11.0, "probed_forward_ms": 12.5},
     ]
     assert case["model_segments_ms"] == pytest.approx({"embed": 0.3, "lm_head": 0.75, "end": 0.3})
-    # Each module's time over all layers.
-    assert case["modules_ms"] == pytest.approx({"attn": 6.0, "moe": 9.0})
+    assert result["module_layers"] == [0, 1]
+    # Every layer's time; the modules of a kind are those of its module-probed layers.
+    assert case["layers_ms"] == pytest.approx(22.5)
     assert case["layer_kinds"] == {
         "kda_moe": {
-            "layers": 1,
-            "total": pytest.approx(4.5),
+            "layers": 2,
+            "module_layers": [0],
+            "total_ms": pytest.approx(12.0),
+            "layer_ms": pytest.approx(6.0),
+            "slowest_layer": 2,
+            "slowest_ms": pytest.approx(7.5),
             "segments_ms": pytest.approx({"attn": 1.5, "moe": 3.0}),
         },
         "mla-moe": {
             "layers": 1,
-            "total": pytest.approx(10.5),
+            "module_layers": [1],
+            "total_ms": pytest.approx(10.5),
+            "layer_ms": pytest.approx(10.5),
+            "slowest_layer": 1,
+            "slowest_ms": pytest.approx(10.5),
             "segments_ms": pytest.approx({"attn": 4.5, "moe": 6.0}),
         },
     }
-    assert [layer["layer"] for layer in case["layers"]] == [0, 1]
-    assert case["layers"][1]["kind"] == "mla-moe"
+    # Each module over all layers: kda_moe's 12 ms split 1:2 as in layer 0, and mla-moe's layer.
+    assert case["modules_ms"] == pytest.approx({"attn": 4.0 + 4.5, "moe": 8.0 + 6.0})
+    assert sum(case["modules_ms"].values()) == pytest.approx(case["layers_ms"])
+    assert case["layers"] == [
+        {
+            "layer": 0,
+            "kind": "kda_moe",
+            "ms": pytest.approx(4.5),
+            "segments_ms": pytest.approx({"attn": 1.5, "moe": 3.0}),
+        },
+        {
+            "layer": 1,
+            "kind": "mla-moe",
+            "ms": pytest.approx(10.5),
+            "segments_ms": pytest.approx({"attn": 4.5, "moe": 6.0}),
+        },
+        {"layer": 2, "kind": "kda_moe", "ms": pytest.approx(7.5)},
+    ]
 
 
 def test_aggregate_tokens_per_step(result):
@@ -324,13 +389,30 @@ def test_aggregate_layers_without_a_kind():
     ranks[0]["layer_kinds"] = {}
     case = report.aggregate(parse_cases([_CASES[0]]), ranks)["cases"]["decode_b1_kv8k"]
     assert list(case["layer_kinds"]) == [report.DEFAULT_LAYER_KIND]
-    assert case["layer_kinds"][report.DEFAULT_LAYER_KIND]["layers"] == 2
+    assert case["layer_kinds"][report.DEFAULT_LAYER_KIND]["layers"] == 3
+    assert sum(case["modules_ms"].values()) == pytest.approx(case["layers_ms"])
+
+
+def test_aggregate_rejects_layers_without_a_probe_or_a_kind():
+    silent = _rank_result(0, [1.0], [1.0], 1.0)
+    measured = silent["cases"]["decode_b1_kv8k"]
+    measured["segments"] = [segment for segment in measured["segments"] if segment["layer"] != 2]
+    with pytest.raises(RuntimeError, match=r"decoder layers \[2\] fired no probe"):
+        report.aggregate(parse_cases([_CASES[0]]), [silent])
+    unnamed = _rank_result(0, [1.0], [1.0], 1.0)
+    del unnamed["layer_kinds"][2]
+    with pytest.raises(RuntimeError, match=r"decoder layers \[2\] have no kind"):
+        report.aggregate(parse_cases([_CASES[0]]), [unnamed])
 
 
 def test_aggregate_rejects_ranks_that_fired_different_probes():
     ranks = [_rank_result(0, [1.0], [1.0], 1.0), _rank_result(1, [1.0], [1.0], 1.0)]
     ranks[1]["cases"]["decode_b1_kv8k"]["segments"].pop()
     with pytest.raises(RuntimeError, match="different probes"):
+        report.aggregate(parse_cases([_CASES[0]]), ranks)
+    ranks = [_rank_result(0, [1.0], [1.0], 1.0), _rank_result(1, [1.0], [1.0], 1.0)]
+    ranks[1]["module_layers"] = [0]
+    with pytest.raises(RuntimeError, match="modules of different layers"):
         report.aggregate(parse_cases([_CASES[0]]), ranks)
     with pytest.raises(ValueError, match="no rank results"):
         report.aggregate(parse_cases([_CASES[0]]), [])
@@ -345,9 +427,11 @@ def test_summary_metrics(result):
         "embed",
         "lm_head",
         "end",
+        "layers",
         "layers_attn",
         "layers_moe",
         "kda_moe",
+        "kda_moe_slowest",
         "kda_moe_attn",
         "kda_moe_moe",
         "mla_moe",
@@ -355,7 +439,10 @@ def test_summary_metrics(result):
         "mla_moe_moe",
     ]
     assert metrics["forward"] == pytest.approx(11.0)
-    assert metrics["layers_moe"] == pytest.approx(9.0)
+    assert metrics["layers"] == pytest.approx(22.5)
+    assert metrics["layers_moe"] == pytest.approx(14.0)
+    assert (metrics["kda_moe"], metrics["kda_moe_slowest"]) == pytest.approx((6.0, 7.5))
+    assert metrics["kda_moe_moe"] == pytest.approx(3.0)
     assert metrics["mla_moe_moe"] == pytest.approx(6.0)
 
 
@@ -366,7 +453,7 @@ def test_summary_metrics_reject_two_metrics_of_one_name(result):
     # The layer kind "kda" with the segment "moe_attn" would also be "kda_moe_attn".
     kinds = {
         **case["layer_kinds"],
-        "kda": {"layers": 1, "total": 1.0, "segments_ms": {"moe_attn": 1.0}},
+        "kda": {"layers": 1, "layer_ms": 1.0, "segments_ms": {"moe_attn": 1.0}},
     }
     with pytest.raises(ValueError, match="'kda_moe_attn'"):
         report.summary_metrics({**case, "layer_kinds": kinds})
@@ -390,5 +477,10 @@ def test_format_table(result):
     )
     assert "after the last probe" in table
     assert "layers, by module" in table
-    assert "mla-moe x1" in table
+    lines = [line.strip() for line in table.splitlines()]
+    kda = lines.index(next(line for line in lines if line.startswith("kda_moe x2")))
+    assert lines[kda].endswith("slowest L2 7.500 ms")
+    assert lines[kda + 1] == "modules of L0: 4.500 ms"
+    # One layer: no slowest layer.
+    assert next(line for line in lines if line.startswith("mla-moe x1")).endswith("%")
     assert report.format_table(result, case="other") == ""

@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
@@ -16,6 +17,33 @@ _FIELDS = _REQUIRED + ("kv_len", "iterations")
 
 #: The environment variable that pins the draft tokens a speculative decoding step accepts.
 FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
+
+#: The layers of each kind whose modules a breakdown probes (:func:`module_layers`).
+DEFAULT_MODULE_LAYERS_PER_KIND = 6
+
+
+def module_layers(kinds: Mapping[int, str], per_kind: Optional[int]) -> Optional[FrozenSet[int]]:
+    """The decoder layers whose modules a breakdown probes; every other layer gets its time only.
+
+    Of each kind's layers (``kinds`` is the ModelCore's ``breakdown_layer_kinds()``) they are the
+    middle layers of ``per_kind`` equal runs, or all of a kind with no more layers. None, every
+    layer, when ``per_kind`` is None or the ModelCore names no kinds.
+    """
+    if per_kind is None or not kinds:
+        return None
+    if per_kind < 1:
+        raise ValueError(f"the module layers per kind must be >= 1, not {per_kind}")
+    by_kind: Dict[str, List[int]] = defaultdict(list)
+    for layer in sorted(kinds):
+        by_kind[kinds[layer]].append(layer)
+    chosen = set()
+    for layers in by_kind.values():
+        count = len(layers)
+        if count <= per_kind:
+            chosen.update(layers)
+        else:
+            chosen.update(layers[(2 * i + 1) * count // (2 * per_kind)] for i in range(per_kind))
+    return frozenset(chosen)
 
 
 @dataclass(frozen=True)

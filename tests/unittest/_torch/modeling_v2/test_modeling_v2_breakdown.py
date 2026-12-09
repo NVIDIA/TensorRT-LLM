@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The forward breakdown probes of ``tensorrt_llm/_torch/modeling_v2/breakdown.py``.
 
-The device-free cases check how a recording's probes split into forwards and segments, and that
-the probes do nothing outside a recording. The GPU cases check the timestamps of an eager forward
-and of a forward captured into a CUDA graph, which every replay of the graph rewrites.
+The device-free cases check how a recording's probes split into forwards and segments, which
+probes fire where a recording probes the modules of some layers only, and that the probes do
+nothing outside a recording. The GPU cases check the timestamps of an eager forward and of a
+forward captured into a CUDA graph, which every replay of the graph rewrites.
 """
 
 import types
@@ -16,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2 import breakdown
 from tensorrt_llm._torch.modeling_v2.breakdown import (
     FORWARD_END,
     FORWARD_START,
+    LAYER,
     ProbePoint,
     RecordedForward,
     Segment,
@@ -42,7 +44,17 @@ def _forward(metadata, input_ids=None):
     breakdown.forward_start(metadata, input_ids)
     torch.cuda._sleep(_SLEEP_CYCLES)
     breakdown.probe("mixer", 0)
-    breakdown.probe("mlp", 0)
+    breakdown.layer_end("mlp", 0)
+    breakdown.forward_end()
+
+
+def _layers_forward(metadata, num_layers):
+    """A forward of ``num_layers`` layers, each a ``mixer`` and an ``mlp`` segment."""
+    breakdown.forward_start(metadata)
+    breakdown.probe("embed")
+    for layer in range(num_layers):
+        breakdown.probe("mixer", layer)
+        breakdown.layer_end("mlp", layer)
     breakdown.forward_end()
 
 
@@ -99,11 +111,34 @@ def test_segments_of_rejects_what_is_not_one_forward_on_one_stream():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "name, layer, ends_layer, module_layers, recorded",
+    [
+        # Model-level probes and the probes of the module-probed layers end their segments.
+        ("embed", None, False, {1}, "embed"),
+        ("mixer", 1, False, {1}, "mixer"),
+        ("mlp", 1, True, {1}, "mlp"),
+        ("mixer", 0, False, None, "mixer"),
+        # In any other layer only the layer's end fires, and it ends the whole layer.
+        ("mixer", 0, False, {1}, None),
+        ("mlp", 0, True, {1}, LAYER),
+        ("mlp", 0, True, frozenset(), LAYER),
+    ],
+)
+def test_recorded_name(name, layer, ends_layer, module_layers, recorded):
+    assert (
+        breakdown.recorded_name(name, layer, ends_layer=ends_layer, module_layers=module_layers)
+        == recorded
+    )
+
+
+@pytest.mark.cpu_only
 def test_probes_do_nothing_outside_a_recording():
     assert not breakdown.is_recording()
     # The metadata is not read and nothing runs on a device: there may be none.
     breakdown.forward_start(object())
     breakdown.probe("mixer", 0)
+    breakdown.layer_end("mlp", 0)
     breakdown.forward_end()
     assert not breakdown.is_recording()
 
@@ -129,6 +164,26 @@ def test_eager_recording():
     assert all(s.ms >= 0 for s in segments)
     stamps = recording.timestamps_ns(forward)
     assert sum(s.ms for s in segments) == pytest.approx((stamps[-1] - stamps[0]) / 1e6)
+
+
+@_needs_gpu
+@pytest.mark.parametrize(
+    "module_layers, layer_segments",
+    [
+        (None, [("mixer", 0), ("mlp", 0), ("mixer", 1), ("mlp", 1), ("mixer", 2), ("mlp", 2)]),
+        ({1}, [(LAYER, 0), ("mixer", 1), ("mlp", 1), (LAYER, 2)]),
+        (set(), [(LAYER, 0), (LAYER, 1), (LAYER, 2)]),
+    ],
+)
+def test_recording_probes_the_modules_of_module_layers(module_layers, layer_segments):
+    with breakdown.recording(captured=False, module_layers=module_layers) as recording:
+        _layers_forward(_metadata(1, 0, 1), num_layers=3)
+    [forward] = recording.forwards()
+    assert [(s.name, s.layer) for s in recording.segments(forward)] == [
+        ("embed", None),
+        *layer_segments,
+        (FORWARD_END, None),
+    ]
 
 
 @_needs_gpu

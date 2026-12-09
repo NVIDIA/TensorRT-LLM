@@ -308,7 +308,8 @@ SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
 # server config's engine with dummy weights and times one forward of each case's batch, split at
 # the probes of the modeling_v2 target. It prints one line per case and metric, every metric a
 # time in ms: the unprobed forward, the probed forward and its probe overhead, the model
-# segments, and per layer kind its total and segments. Each uploads as d_eb_<metric>.
+# segments, the decoder layers and each module over all of them, and per layer kind its mean
+# layer, its slowest layer and its modules' means. Each uploads as d_eb_<metric>.
 E2E_BREAKDOWN_METRIC_LOG_QUERY = re.compile(
     r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
     r"(?P<value>[-+0-9.eE]+)$"

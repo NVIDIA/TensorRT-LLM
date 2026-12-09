@@ -147,6 +147,7 @@ from tensorrt_llm._torch.modeling_v2.breakdown import (
     MOE,
     forward_end,
     forward_start,
+    layer_end,
     probe,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
@@ -4220,7 +4221,7 @@ class K31DecoderLayer(nn.Module):
         # mix, its norm and the block snapshot; the mix kernel also adds a pending MoE output of the previous layer),
         # ATTN (KDA or MLA + DSA; with its o_proj and that o_proj's all-reduce where no push chain defers them), MHC
         # (the mix before the MLP; the push chain's o_proj and all-reduce run in its kernel) and MOE (router, routed
-        # and shared experts, and the fused tail with its collectives) or MLP.
+        # and shared experts, and the fused tail with its collectives) or MLP, whose probe is the layer's end.
         probe(MHC, self.layer_idx)
 
         if self.is_kda:
@@ -4290,7 +4291,7 @@ class K31DecoderLayer(nn.Module):
             if self._k31_pending_out:
                 pending = self.block_sparse_moe.forward_pending(hidden_states, prefix_sum)
                 if pending is not None:
-                    probe(MOE, self.layer_idx)
+                    layer_end(MOE, self.layer_idx)
                     return pending, num_snapshots
             moe_out = self.block_sparse_moe(
                 hidden_states,
@@ -4301,7 +4302,7 @@ class K31DecoderLayer(nn.Module):
                 if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                     # prefix + (routed + shared) in one kernel, bitwise to the two adds.
                     out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
-                    probe(MOE, self.layer_idx)
+                    layer_end(MOE, self.layer_idx)
                     return out, num_snapshots
                 moe_out = routed_out + shared_out
             hidden_states = moe_out
@@ -4309,7 +4310,7 @@ class K31DecoderLayer(nn.Module):
             hidden_states = self.mlp.low_m_forward(hidden_states)
 
         prefix_sum = prefix_sum + hidden_states
-        probe(MOE if self.is_moe else MLP, self.layer_idx)
+        layer_end(MOE if self.is_moe else MLP, self.layer_idx)
         return prefix_sum, num_snapshots
 
     @property
@@ -4406,7 +4407,7 @@ class K31DecoderLayer(nn.Module):
             if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                 # prefix + (routed + shared) in one kernel, bitwise to the two adds.
                 out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
-                probe(MOE, self.layer_idx)
+                layer_end(MOE, self.layer_idx)
                 return out, num_snapshots
             hidden_states = routed_out + shared_out
             last_segment = MOE
@@ -4428,7 +4429,7 @@ class K31DecoderLayer(nn.Module):
             last_segment = MLP
 
         prefix_sum = prefix_sum + hidden_states
-        probe(last_segment, self.layer_idx)
+        layer_end(last_segment, self.layer_idx)
         return prefix_sum, num_snapshots
 
     def skip_forward(
@@ -9022,6 +9023,26 @@ class DecodeTarget:
         )
 
 
+def _breakdown_layer_kinds(llm: Any) -> Dict[int, str]:
+    """``breakdown_layer_kinds`` of the text model ``llm``: as ``_forward_layers`` decides it, a layer taps the
+    drafter's hidden state of its predecessor when that is a DFlash2 ``target_layer_ids`` layer."""
+    layers = llm.model.layers
+    targets = set()
+    if llm.draft_model is not None:
+        targets = set(getattr(llm.spec_config, "target_layer_ids", None) or ())
+    taps = {
+        layer.layer_idx
+        for previous, layer in zip(layers, layers[1:])
+        if previous.layer_idx in targets
+    }
+    return {
+        layer.layer_idx: ("kda" if layer.is_kda else "mla")
+        + ("_moe" if layer.is_moe else "_dense")
+        + ("_tap" if layer.layer_idx in taps else "")
+        for layer in layers
+    }
+
+
 class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
     """Kimi K3.1 Pro MXFP4, sm_103, attention TP perf layouts (TEP8, TEP16 MoE TP4 x EP4, TEP32 MoE TP4 x EP8)."""
 
@@ -9034,13 +9055,11 @@ class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
         self._decode = DecodeTarget(self)
 
     def breakdown_layer_kinds(self) -> Dict[int, str]:
-        """The kind of each decoder layer, under which a forward breakdown sums the layer's segments
-        (``modeling_v2/breakdown.py``): its mixer (``kda`` or ``mla``) and its MLP (``moe`` or ``dense``)."""
-        return {
-            layer.layer_idx: ("kda" if layer.is_kda else "mla")
-            + ("_moe" if layer.is_moe else "_dense")
-            for layer in self.llm.model.layers
-        }
+        """The kind of each decoder layer, which groups the layers of one structure in a forward breakdown
+        (``modeling_v2/breakdown.py``): its mixer (``kda`` or ``mla``), its MLP (``moe`` or ``dense``), and ``_tap``
+        where the layer taps the DFlash2 drafter's hidden state of the layer before it (a ``target_layer_ids``
+        layer), which unfuses its first attention-residual mix."""
+        return _breakdown_layer_kinds(self.llm)
 
     def forward(
         self,

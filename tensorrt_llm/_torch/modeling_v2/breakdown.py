@@ -23,23 +23,28 @@ forward or a fused kernel, and each names the module its segment ends with: :dat
 :data:`MOE` or :data:`MLP`, :data:`MHC` (residual mixing, hyper-connections or attention
 residuals, with the norm fused into it) and :data:`COMM` (a collective the layer itself runs
 between two modules). A kernel that fuses work of two modules is counted in one segment, and a
-module's own collectives in its segment; the ModelCore's comments say which.
+module's own collectives in its segment; the ModelCore's comments say which. A layer's last
+probe is :func:`layer_end`, at the layer's end.
 
 The probes are not free, which is why only the breakdown tool records them: each one is a
 kernel launch eagerly and a kernel node in a graph, and it serializes the two kernels around it,
 so a programmatic dependent launch (PDL) across a probe loses its overlap. A ``bracket``
 recording fires only the start and end probes; its forward time is the reference the probed
-forward is compared against.
+forward is compared against. A recording can also probe the modules of some layers only
+(``module_layers``): every other layer fires just its :func:`layer_end`, which then ends
+:data:`LAYER`, the whole layer. Every layer still gets its time, from a fraction of the probes.
 
-A ModelCore may also define ``breakdown_layer_kinds()``, a ``{layer: kind}`` map under which the
-breakdown tool (``tensorrt_llm/tools/e2e_breakdown``) sums the layer segments of each kind.
+A ModelCore may also define ``breakdown_layer_kinds()``, a ``{layer: kind}`` map of every decoder
+layer that groups the layers of one structure: the breakdown tool
+(``tensorrt_llm/tools/e2e_breakdown``) reports the layers of each kind together and probes the
+modules of a few of them.
 """
 
 from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 import torch
 
@@ -59,6 +64,8 @@ MLP = "mlp"
 MHC = "mhc"
 #: A collective the layer runs between two modules.
 COMM = "comm"
+#: A whole decoder layer, whose modules the recording does not probe (:func:`layer_end`).
+LAYER = "layer"
 
 #: Probe slots of one recording: enough for a few dozen forwards of a model with hundreds of layers.
 DEFAULT_CAPACITY = 1 << 15
@@ -100,14 +107,25 @@ class Recording:
     ``captured=False`` keeps the probes of eager forwards and ignores those fired while the current
     stream captures a CUDA graph; ``captured=True`` keeps only the captured ones, so a capture call
     that also runs eager warmup forwards records just the graphs' probes. ``bracket=True`` keeps
-    only :data:`FORWARD_START` and :data:`FORWARD_END`.
+    only :data:`FORWARD_START` and :data:`FORWARD_END`. ``module_layers`` are the decoder layers
+    whose module probes fire, every layer's when None (see :func:`recorded_name`).
     """
 
-    def __init__(self, *, captured: bool, bracket: bool = False, capacity: int = DEFAULT_CAPACITY):
+    def __init__(
+        self,
+        *,
+        captured: bool,
+        bracket: bool = False,
+        module_layers: Optional[AbstractSet[int]] = None,
+        capacity: int = DEFAULT_CAPACITY,
+    ):
         from tensorrt_llm.bindings.internal.runtime import record_global_timer
 
         self.captured = captured
         self.bracket = bracket
+        self.module_layers: Optional[FrozenSet[int]] = (
+            None if module_layers is None else frozenset(module_layers)
+        )
         self.points: List[ProbePoint] = []
         self._capacity = capacity
         self._stamps = torch.zeros(capacity, dtype=torch.int64, device="cuda")
@@ -120,11 +138,19 @@ class Recording:
         layer: Optional[int],
         shape: Optional[Tuple[int, int, int]] = None,
         input_ids: Optional[torch.Tensor] = None,
+        *,
+        ends_layer: bool = False,
     ) -> None:
         if torch.cuda.is_current_stream_capturing() != self.captured:
             return
         if self.bracket and name not in (FORWARD_START, FORWARD_END):
             return
+        recorded = recorded_name(
+            name, layer, ends_layer=ends_layer, module_layers=self.module_layers
+        )
+        if recorded is None:
+            return
+        name = recorded
         index = len(self.points)
         if index >= self._capacity:
             raise RuntimeError(
@@ -181,6 +207,25 @@ class Recording:
         return segments_of(points, self.timestamps_ns(forward))
 
 
+def recorded_name(
+    name: str,
+    layer: Optional[int],
+    *,
+    ends_layer: bool,
+    module_layers: Optional[AbstractSet[int]],
+) -> Optional[str]:
+    """The segment a probe ends in a recording that probes the modules of ``module_layers`` (every
+    layer's when None), or None where it does not fire.
+
+    A model-level probe and the probes of those layers end the segment they name. In any other
+    layer only the layer's :func:`layer_end` (``ends_layer``) fires: it ends :data:`LAYER`, the
+    whole layer.
+    """
+    if layer is None or module_layers is None or layer in module_layers:
+        return name
+    return LAYER if ends_layer else None
+
+
 def split_forwards(points: List[ProbePoint]) -> List[RecordedForward]:
     """The complete forwards among ``points``: each runs from a :data:`FORWARD_START` to the next
     :data:`FORWARD_END`. Probes outside such a pair belong to no forward and are dropped."""
@@ -231,6 +276,19 @@ def probe(name: str, layer: Optional[int] = None) -> None:
     recording_._fire(name, layer)
 
 
+def layer_end(name: str, layer: int) -> None:
+    """End decoder layer ``layer`` here, the end of its segment ``name``: the layer's last probe.
+
+    Where the recording probes the layer's modules it ends ``name``; elsewhere it is the layer's
+    only probe and ends :data:`LAYER`, the whole layer. A no-op outside a :func:`recording` and
+    while ``torch.compile`` traces.
+    """
+    recording_ = _active
+    if recording_ is None or torch.compiler.is_compiling():
+        return
+    recording_._fire(name, layer, ends_layer=True)
+
+
 def forward_start(attn_metadata: Any, input_ids: Optional[torch.Tensor] = None) -> None:
     """Open a forward: the :data:`FORWARD_START` probe, tagged with the step's ``(requests, context
     requests, tokens)`` from ``attn_metadata``, by which a recording tells its forwards apart.
@@ -259,14 +317,21 @@ def is_recording() -> bool:
 
 @contextlib.contextmanager
 def recording(
-    *, captured: bool, bracket: bool = False, capacity: int = DEFAULT_CAPACITY
+    *,
+    captured: bool,
+    bracket: bool = False,
+    module_layers: Optional[AbstractSet[int]] = None,
+    capacity: int = DEFAULT_CAPACITY,
 ) -> Iterator[Recording]:
     """Record the probes the body's forwards fire: the eager ones, or with ``captured`` the ones
-    captured into CUDA graphs; with ``bracket`` only their start and end. Recordings do not nest."""
+    captured into CUDA graphs; with ``bracket`` only their start and end; with ``module_layers``
+    the module probes of those decoder layers only. Recordings do not nest."""
     global _active
     if _active is not None:
         raise RuntimeError("a breakdown recording is already active")
-    rec = Recording(captured=captured, bracket=bracket, capacity=capacity)
+    rec = Recording(
+        captured=captured, bracket=bracket, module_layers=module_layers, capacity=capacity
+    )
     _active = rec
     try:
         yield rec
