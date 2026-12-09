@@ -1411,8 +1411,9 @@ def hash_local_file(
 
 def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
     spec, payload = path.split(",", 1)
-    media_type, _, encoding = spec.partition(";")
-    if encoding != "base64":
+    # The media type can carry `name=value` parameters before the base64 marker.
+    media_type, *parameters = spec.split(";")
+    if parameters[-1:] != ["base64"] or not all("=" in p for p in parameters[:-1]):
         raise NotImplementedError("Only base64 data URLs are supported for now.")
     if mime_prefix and media_type and not media_type.lower().startswith(mime_prefix):
         raise ValueError(
@@ -1420,6 +1421,19 @@ def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
             f"match the expected {mime_prefix}* type for this content part"
         )
     return media_type, payload
+
+
+def decode_base64_image(item: Any) -> bytes | None:
+    """Return the bytes of a base64 string that names no path and holds an image."""
+    if not isinstance(item, str) or os.path.lexists(item):
+        return None
+    try:
+        # Like the HF loaders, ignore the line breaks of wrapped base64.
+        data = base64.b64decode("".join(item.split()), validate=True)
+        Image.open(BytesIO(data)).close()  # Reads the header only.
+    except (ValueError, OSError):
+        return None
+    return data
 
 
 def read_media_bytes(item: str | Path | bytes, *, limited: bool = False) -> bytes:

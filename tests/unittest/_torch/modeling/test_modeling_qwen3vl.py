@@ -1679,6 +1679,53 @@ def test_qwen3vl_image_digest_includes_device_normalization() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3vl_image_strings_match_the_decoded_image() -> None:
+    import base64
+    from io import BytesIO
+
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    image = Image.fromarray(np.random.default_rng(7).integers(0, 256, (64, 64, 3), dtype=np.uint8))
+    png = BytesIO()
+    image.save(png, format="PNG")
+    encoded = base64.b64encode(png.getvalue()).decode()
+
+    def patches_and_digest(source):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+                "multi_modal_data": {"image": [source]},
+            },
+            SamplingParams(),
+        )
+        pixels = extra["multimodal_data"]["image"]["pixel_values"]
+        return pixels.float().tolist(), extra["multimodal_input"].multimodal_hashes
+
+    expected = patches_and_digest(image)
+    # A data URL, one with a media type parameter, and the bare base64 string.
+    for prefix in ("data:image/png;base64,", "data:image/png;name=a.png;base64,", ""):
+        assert patches_and_digest(prefix + encoded) == expected
+    # A bare base64 string may be wrapped into lines.
+    assert patches_and_digest(encoded[:76] + "\n" + encoded[76:] + "\n") == expected
+    # A data URL whose extra part is no `name=value` parameter is still refused.
+    with pytest.raises(NotImplementedError, match="Only base64 data URLs"):
+        patches_and_digest("data:image/png;garbage;base64," + encoded)
+    # A string that is neither a file nor base64 image data keeps the file error.
+    for name in ("missing.png", "abcd"):
+        with pytest.raises(ValueError, match="file could not be read"):
+            patches_and_digest(name)
+
+
+@pytest.mark.cpu_only
 def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
