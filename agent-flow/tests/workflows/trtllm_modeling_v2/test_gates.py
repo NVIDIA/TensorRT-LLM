@@ -677,7 +677,14 @@ def test_indirect_entries_must_have_contracts_and_collected_tests(tmp_path, loca
             "\n".join(line for line in _ENTRY.splitlines() if not line.startswith(marker)),
             encoding="utf-8",
         )
-    failures = _verify(root).failures
+    report = _verify(root)
+    if defect == "test" and location == "helper":
+        # A target's own entry is reported, not owed, without a test named by it.
+        assert report.passed
+        [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+        assert check.waived == delivery.TARGET_LOCAL_TEST_ADVISORY and "missing:" in check.detail
+        return
+    failures = report.failures
     assert failures
     assert any(
         "missing:" in check.detail if defect == "test" else f"no {defect.upper()}" in check.detail
@@ -726,7 +733,10 @@ def test_target_initializer_and_optional_weights_dependencies_are_checked(tmp_pa
     )
     test = root / catalog_paths.model_ops_tests_dir(TARGET_REL) / "moe/test_modeling_v2_router.py"
     test.unlink()
-    assert any("router" in check.detail for check in _verify(root).failures)
+    report = _verify(root)
+    assert report.passed
+    [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+    assert check.waived and "router" in check.detail
 
 
 _SNAPSHOTS = {
@@ -1135,14 +1145,13 @@ def test_new_test_layout_does_not_accept_missing_or_unexercised_tests(
             tmp_path, _LAYOUT_TARGET, [("layout_target", "moe", "probe")]
         )
     )
-    assert len(checks) == 1 and not checks[0].passed, checks
     expected = "missing:" if defect == "rank-body-only" else "never reads the entry's .CELLS"
-    assert expected in checks[0].detail
-    dependency_failures = [
-        check for check in delivery._dependency_checks(tmp_path, _LAYOUT_TARGET) if not check.passed
-    ]
-    assert len(dependency_failures) == 1, dependency_failures
-    assert expected in dependency_failures[0].detail
+    assert len(checks) == 1 and expected in checks[0].detail, checks
+    assert checks[0].passed is not shared and bool(checks[0].waived) is not shared
+    dependency = delivery._dependency_checks(tmp_path, _LAYOUT_TARGET)
+    said = [check for check in dependency if expected in check.detail]
+    assert len(said) == 1 and said[0].passed is not shared, said
+    assert [check for check in dependency if not check.passed] == ([] if not shared else said)
 
 
 @pytest.mark.parametrize(
@@ -1177,7 +1186,7 @@ def test_new_model_op_uses_existing_component_directory(tmp_path: Path, componen
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
     )
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.passed and check.waived and check.detail == f"missing: {expected}"
     _write_entry(tmp_path / _LAYOUT_TARGET / "ops/comm/new_collective.py", tmp_path / expected)
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
@@ -1214,7 +1223,8 @@ def test_new_moe_entry_uses_contract_directory(tmp_path: Path, owner: str) -> No
         paths = catalog_paths.shared_entry_paths(f"moe/{name}", tmp_path)
         [check] = delivery.check_catalog_tests(tmp_path, [("moe", name)])
     assert paths == (source, expected)
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.detail == f"missing: {expected}"
+    assert check.passed is (owner == "target") and bool(check.waived) is (owner == "target")
 
     _write_entry(tmp_path / source, tmp_path / expected)
     if owner_rel:

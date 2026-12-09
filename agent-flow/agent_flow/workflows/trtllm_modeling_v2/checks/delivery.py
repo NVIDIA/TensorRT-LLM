@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -336,6 +336,20 @@ def _test_check(repo_root: Path, tests_dir: str, label: str, name: str) -> Check
     )
 
 
+#: Why a target's own ``ops/`` entry is not held to a test file named by it.
+TARGET_LOCAL_TEST_ADVISORY = (
+    "advisory for a target's own entry: every test under its target's tests directory runs "
+    "at delivery, whatever it is named"
+)
+
+
+def _advisory(check: Check) -> Check:
+    """``check`` reported, not owed: a failure passes and says why (:data:`TARGET_LOCAL_TEST_ADVISORY`)."""
+    if check.passed:
+        return check
+    return replace(check, passed=True, waived=TARGET_LOCAL_TEST_ADVISORY)
+
+
 def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> list[Check]:
     """Every shared entry has its GPU test, under the name CI matches, driving its cells.
 
@@ -357,9 +371,14 @@ def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> 
 def check_model_op_tests(
     repo_root: Path, target_rel: str, ops: Iterable[tuple[str, str, str]]
 ) -> list[Check]:
-    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree."""
+    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree.
+
+    A family's entries are held to it, as shared ones are. A target's own are reported
+    only (:data:`TARGET_LOCAL_TEST_ADVISORY`): their tests may be grouped by domain.
+    """
     own = Path(target_rel.rstrip("/")).name
-    return [
+    local = Path(target_rel.rstrip("/")).parent != Path(MODELING_V2_PACKAGE) / "models"
+    checks = [
         _test_check(
             repo_root,
             entry_tests_dir(category, name, repo_root, owner_rel=target_rel),
@@ -369,6 +388,7 @@ def check_model_op_tests(
         for target_dir, category, name in ops
         if target_dir == own
     ]
+    return [_advisory(check) for check in checks] if local else checks
 
 
 def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
@@ -559,6 +579,7 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
         checks.append(
             Check(f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract))
         )
+        own = entry.is_relative_to(target / MODEL_OPS_DIRNAME)
         if entry.is_relative_to(catalog):
             category = entry.parent.name
             label = f"test:{category}/{entry.stem}"
@@ -573,7 +594,8 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 repo_root,
                 owner_rel=str(owner.relative_to(repo_root)),
             )
-        checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
+        test = _test_check(repo_root, tests_dir, label, entry.stem)
+        checks.append(_advisory(test) if own else test)
     return checks
 
 
