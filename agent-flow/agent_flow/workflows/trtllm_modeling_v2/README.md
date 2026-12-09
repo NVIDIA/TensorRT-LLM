@@ -55,7 +55,20 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    Verify dimensions, weight keys, sharding and routing against the new checkpoint. Reuse family
    code or adapt a sibling's fast path; do not import a sibling ModelCore or V1 model code. Add [mirrored tests](../../../../tensorrt_llm/_torch/modeling_v2/README.md#testing-and-validation)
    for the new code and test the model with `modeling_v2="require"` so fallback cannot pass.
-   Commit the implementation and its tests; keep the checkout clean. No inner planner is needed.
+   Write the target's e2e test from the task, as a graph run does before its first turn:
+
+   ```bash
+   trtllm-modeling-v2 intake e2e --task "$TASK"
+   ```
+
+   It writes `test_e2e.py` and `e2e_cases.yaml` under
+   `tests/integration/defs/accuracy/modeling_v2/<family>/<target>/`, needs no GPU and commits
+   nothing. Do not edit them by hand; write them again after changing the task. To register the
+   target in CI, list its cases in `tests/integration/test_lists/test-db/` by case ID
+   (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`):
+   one or two flagship cases before merge, the rest after it; the whole file only when it has at
+   most two cases. Commit the implementation, its tests and these files; keep the checkout clean.
+   No inner planner is needed.
 3. **Accept that commit.** On the GPU host run:
 
    ```bash
@@ -64,8 +77,10 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
 
    `accept` writes evidence, not model code. It needs one local rank, only TP1 required checks,
    no disaggregation, a resolvable commit audit base (`commit_policy.base_ref` if needed), and a
-   fresh evidence directory outside the checkout. Leave HEAD, the native build, inputs and weights
-   fixed. It checks what the rank actually imported, runs the required checks and delivered tests,
+   fresh evidence directory outside the checkout. It refuses, before using a GPU, a HEAD whose
+   generated e2e test is missing or differs from what the task gives. Leave HEAD, the native
+   build, inputs and weights fixed. It checks what the rank actually imported, runs the required
+   checks and delivered tests,
    and confirms the final tree. **Exit 0 and `delivered` in `journal.md` mean success.** The
    individual results are in `contract_status.jsonl`. A boot, a debug `gate --tree` run or a
    worker's report is not delivery. Keep failed or interrupted attempts; reconcile outstanding

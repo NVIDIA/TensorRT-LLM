@@ -125,7 +125,8 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   member that answers the boot prompts (`generate`), scores the benchmark and, on a
   speculator, measures its acceptance, run by the target's generated e2e test
   (`tests/integration/defs/accuracy/modeling_v2/<family>/<target>/test_e2e.py`, from the spec,
-  written and committed by the flow before the first turn; CI runs the same file). Configuration
+  written and committed by the flow before the first turn, or by `intake e2e` for a target
+  built without a run; CI runs the same file). Configuration
   variants with `gates: [boot, accuracy]` get `boot` at members their benchmark skips (ordinary
   features run `e2e` on every member unless narrowed in `verification.<feature>.e2e.members`, which
   does not synthesize `boot` on omitted members); the spec's serve gets `serve` (and
@@ -363,7 +364,9 @@ as standing orders, so "no build is allowed" written for the intake stops the ru
 
 ## 9. Run the checks
 
-For a directly implemented local TP1 model, commit the implementation and tests, then use
+For a directly implemented local TP1 model, write the target's e2e test with
+`trtllm-modeling-v2 intake e2e --task task.yaml` (no GPU; it writes, and does not commit),
+commit it with the implementation and tests, then use
 [`accept` with a fresh workspace](../README.md#from-checkpoint-to-a-verified-local-tp1-model).
 It runs the checks itself; no planner, agent capability probe or graph dry run is needed.
 

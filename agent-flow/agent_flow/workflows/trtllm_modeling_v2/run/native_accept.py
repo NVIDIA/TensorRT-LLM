@@ -12,7 +12,7 @@ from typing import Sequence
 
 from ..infra.git import DEFAULT_BASE_REFS, resolve_base
 from .records.state import STAGE_EXECUTION, WorkflowState
-from .startup import bootstrap
+from .startup import bootstrap, e2e_tests
 from .validation import completion, contract
 from .validation.check_runner import CheckRunner
 from .workflow import TrtllmModelingV2Workflow
@@ -36,6 +36,13 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState) -> bool:
     base = (workflow.task_data.get("commit_policy") or {}).get("base_ref")
     if not resolve_base(repo, [base] if base else DEFAULT_BASE_REFS):
         raise ValueError("commit audit has no base; specify commit_policy.base_ref")
+    # Checked before preflight claims a device: accept measures what HEAD holds and writes nothing.
+    stale = e2e_tests.stale(repo, head, workflow.task_data)
+    if stale:
+        raise ValueError(
+            f"HEAD {head[:10]} does not hold the e2e test the spec gives ({'; '.join(stale)}): "
+            "run `trtllm-modeling-v2 intake e2e --task <task.yaml>` and commit what it writes"
+        )
     env = bootstrap.prepare_environment(workflow, state, None)
     if env is None or not bootstrap._check_processor(workflow, env, None):
         return False

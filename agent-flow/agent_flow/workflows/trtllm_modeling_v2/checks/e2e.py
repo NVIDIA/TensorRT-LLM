@@ -529,6 +529,21 @@ def render_cases(document: Mapping[str, Any]) -> str:
     return header + yaml.safe_dump(dict(document), sort_keys=False, width=100)
 
 
+def generated_files(family: str, target: str, document: Mapping[str, Any]) -> dict[str, str]:
+    """Every file the target's generated test needs, by repository path, with its text.
+
+    The test and its cases are wanted as written here; the packages above them
+    (their ``__init__.py``) only to exist.
+    """
+    test_path, cases_path = generated_paths(family, target)
+    return {
+        test_path: render_test(target),
+        cases_path: render_cases(document),
+        f"{target_dir(family, target)}/__init__.py": "",
+        f"{ACCURACY_ROOT}/{family}/__init__.py": "",
+    }
+
+
 def write_generated(
     repo: str | Path, family: str, target: str, document: Mapping[str, Any]
 ) -> list[str]:
@@ -537,18 +552,12 @@ def write_generated(
     The target's test directory gets an empty ``__init__.py`` when it has none.
     """
     root = Path(repo)
-    test_path, cases_path = generated_paths(family, target)
-    wanted = {test_path: render_test(target), cases_path: render_cases(document)}
-    package = f"{target_dir(family, target)}/__init__.py"
-    if not (root / package).is_file():
-        wanted[package] = ""
-    family_package = f"{ACCURACY_ROOT}/{family}/__init__.py"
-    if not (root / family_package).is_file():
-        wanted[family_package] = ""
     changed: list[str] = []
-    for rel, text in wanted.items():
+    for rel, text in generated_files(family, target, document).items():
         path = root / rel
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
+        if path.is_file() and (
+            rel.endswith("/__init__.py") or path.read_text(encoding="utf-8") == text
+        ):
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -762,6 +771,7 @@ __all__ = [
     "class_name",
     "commit_generated",
     "describe",
+    "generated_files",
     "generated_paths",
     "models_root",
     "node_id",

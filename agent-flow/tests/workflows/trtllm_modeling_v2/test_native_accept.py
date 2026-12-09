@@ -17,6 +17,7 @@ from agent_flow.workflows.trtllm_modeling_v2.run import native_accept
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import STATE_FILENAME, load_state
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import completion, contract
 from agent_flow.workflows.trtllm_modeling_v2.run.workspace import ownership
+from agent_flow.workflows.trtllm_modeling_v2.spec import intake
 
 from ._helpers import _git, e2e_answer, healthy_smi
 
@@ -76,6 +77,75 @@ def test_debug_flags_cannot_record(tmp_path: Path, option: list[str]) -> None:
     assert not (tmp_path / contract.STATUS_FILENAME).exists()
 
 
+def _integrated(repo: Path, task_file: Path) -> str:
+    """``repo`` as an agent leaves it: the target and its generated e2e test committed; HEAD."""
+    spec = yaml.safe_load(task_file.read_text())
+    spec["profile"] = "bringup"
+    spec.pop("agents", None)
+    task_file.write_text(yaml.safe_dump(spec))
+    _git(repo, "init", "-b", "main")
+    _git(repo, "commit", "--allow-empty", "-sm", "base")
+    _git(repo, "checkout", "-b", "target")
+    assert intake.main(["e2e", "--task", str(task_file)]) == 0
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-sm", "integrated target")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_intake_writes_the_generated_test_a_run_would(repo: Path, task_file: Path, capsys) -> None:
+    head = _integrated(repo, task_file)
+    _, cases_path = e2e.generated_paths("gpt_oss", "gpt_oss_120b__sm_103__tp1")
+    cases = yaml.safe_load((repo / cases_path).read_text())
+    assert [c["id"] for c in cases["cases"]] == ["core-e2e-tp1"]
+    assert cases["cases"][0]["llm"]["modeling_v2"] == "require"
+    # Written again from the same spec, nothing changes.
+    assert intake.main(["e2e", "--task", str(task_file)]) == 0
+    assert "already current" in capsys.readouterr().out
+    assert _git(repo, "status", "--porcelain") == "" and _git(repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("change", ["missing", "edited", "spec changed", "reformatted"])
+def test_accept_measures_only_the_generated_test_the_spec_gives(
+    tmp_path: Path, repo: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    _integrated(repo, task_file)
+    _, cases_path = e2e.generated_paths("gpt_oss", "gpt_oss_120b__sm_103__tp1")
+    if change == "missing":
+        _git(repo, "rm", "-q", cases_path)
+    elif change in ("edited", "reformatted"):
+        cases = yaml.safe_load((repo / cases_path).read_text())
+        if change == "edited":
+            cases["cases"][0]["llm"]["max_batch_size"] = 1
+        # Another formatter's spelling, with the same data when only reformatted.
+        (repo / cases_path).write_text(
+            "# reformatted\n" + yaml.safe_dump(cases, default_flow_style=True, width=60)
+        )
+        _git(repo, "add", cases_path)
+    else:
+        spec = yaml.safe_load(task_file.read_text())
+        spec["accuracy"]["evaluator_kwargs"] = {"apply_chat_template": True}
+        task_file.write_text(yaml.safe_dump(spec))
+    if change != "spec changed":
+        _git(repo, "commit", "-qsm", "after the generated test")
+
+    class Measured(Exception):
+        pass
+
+    def device(*args, **kwargs):
+        raise Measured
+
+    monkeypatch.setattr(native_accept.bootstrap, "prepare_environment", device)
+    run = ["accept", "--task", str(task_file), "--workspace", str(tmp_path / "evidence")]
+    if change == "reformatted":
+        with pytest.raises(Measured):
+            cli.main(run)
+        return
+    with pytest.raises(SystemExit) as exit_code:
+        cli.main(run)
+    assert exit_code.value.code == 2
+    assert not contract.ContractStatus.load(tmp_path / "evidence").verdicts
+
+
 @pytest.mark.parametrize(
     "case", ["pass", "no origin", "no score", "tests failed", "no tests", "head moved"]
 )
@@ -88,17 +158,8 @@ def test_cold_cli_uses_measured_snapshot_then_delivery(
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
     from agent_flow.workflows.trtllm_modeling_v2.run.orchestrator import GraphOrchestrator
 
-    _git(repo, "init", "-b", "main")
-    _git(repo, "commit", "--allow-empty", "-sm", "base")
-    _git(repo, "checkout", "-b", "target")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-sm", "integrated target")
-    head = _git(repo, "rev-parse", "HEAD")
+    head = _integrated(repo, task_file)
     workspace = tmp_path / "evidence"
-    spec = yaml.safe_load(task_file.read_text())
-    spec["profile"] = "bringup"
-    spec.pop("agents", None)
-    task_file.write_text(yaml.safe_dump(spec))
 
     def forbidden(*args, **kwargs):
         pytest.fail("native acceptance entered the agent/graph path")
