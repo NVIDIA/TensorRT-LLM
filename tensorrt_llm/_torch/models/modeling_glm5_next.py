@@ -188,14 +188,7 @@ def glm5_next_attention_mapping(mapping: Mapping | None) -> Mapping | None:
     same remap :class:`~tensorrt_llm._torch.attention.mla.MLA` applies."""
     if mapping is None or not mapping.enable_attention_dp:
         return mapping
-    return Mapping(
-        world_size=mapping.pp_size * mapping.tp_size,
-        tp_size=1,
-        pp_size=mapping.pp_size * mapping.tp_size,
-        rank=mapping.rank,
-        gpus_per_node=mapping.gpus_per_node,
-        enable_attention_dp=True,
-    )
+    return mapping.split_tp(mapping.tp_size, enable_attention_dp=True)
 
 
 class Glm5NextAllReduce(nn.Module):
@@ -485,6 +478,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     routes text and MTP tensors and excludes the vision namespace.
     """
 
+    supports_prompt_embeds = True
+
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
         # Avoid AUTO autotuning on TP decode; honor explicit user overrides.
@@ -619,9 +614,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         """Use Python NIXL to transfer the hybrid cache, including recurrent state."""
         return "PYTHON"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: QuantConfig | None = None,
@@ -631,6 +625,18 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
 
         params = get_glm5_next_cache_params(pretrained_config, quant_config=quant_config)
         return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the KDA state and the indexer state."""
+        from ..attention.backends.sparse.glm_kpool.cache_manager import Glm5NextCacheManager
+
+        return Glm5NextCacheManager
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
+        return True
 
     # -- whole-model materialization --------------------------------------
 

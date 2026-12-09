@@ -170,6 +170,19 @@ class KimiK2ToolParser(BaseToolParser):
             return []
         function_name = m.group("name")
 
+        if not self.current_tool_name_sent and function_name not in self._tool_indices:
+            # Use the same call boundary as the whole-text parser, including
+            # recovery when a malformed call precedes a complete call.
+            complete = self.tool_call_regex.search(current_text, match.start())
+            if complete is None:
+                return []
+            if complete.start() != match.start():
+                self._buffer = current_text[complete.start() :]
+                return []
+            logger.warning(f"Model attempted to call undefined function: {function_name}")
+            self._buffer = current_text[complete.end() :]
+            return []
+
         # Initialize state if this is the first tool call
         if self.current_tool_id == -1:
             self.current_tool_id = 0

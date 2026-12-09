@@ -91,6 +91,8 @@ def submit(sender, task, generation, peer="decode11"):
 def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, released):
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
+    if not released:
+        sender._peer_disconnect_failures = {"other0": 2}
     status = Mock(in_progress=False)
     status.wait.return_value, status.release.return_value = False, released
     status.last_status_str.return_value = "peer disconnected"
@@ -106,7 +108,11 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
     assert not sender._agent_failed
     assert sender._agent_generation == int(not released)
     assert old.shutdown.call_count == int(not released)
+    if released:
+        old.invalidate_remote_agent.assert_not_called()
+        assert not sender._deferred_remote_agents
     if not released:
+        assert sender._peer_disconnect_failures == {"other0": 2}
         replacement = transfer._create_nixl_agent.return_value
         transfer._create_nixl_agent.assert_called_once_with(
             "ctx0", rank=0, world_size=1, agent_buffer_size_mb=17, agent_bounce_params=None
@@ -123,6 +129,8 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
         in_progress=False, wait=Mock(return_value=True), release=Mock(return_value=True)
     )
     assert submit(sender, task, sender._agent_generation) == (True, None)
+    if not released:
+        assert sender._peer_disconnect_failures == {"other0": 2}
 
 
 @pytest.mark.parametrize("owner", ["receive", "write"])
@@ -403,7 +411,8 @@ def test_unpublished_receive_failure_waits_for_peer_retirement():
 
     def gather(local_vote):
         assert local_vote[3] == local_vote[-2] == [rid]
-        peer_vote = [[], [], [], [rid] if peer_drained else [], [], [], [1]]
+        # cancelled, failed, completed, retirable, verified, timed out, intents, agent ready
+        peer_vote = [[], [], [], [rid] if peer_drained else [], [], [], [], [1]]
         return [local_vote, peer_vote]
 
     node._gen_allgather = gather
@@ -444,11 +453,621 @@ def test_terminal_sets_are_built_once_per_poll(side):
     def vote(*args, **kwargs):
         assert args[6] == list(range(count + 1))
         assert intents.unions <= 1
+        # Both sides also vote timeouts and preserve failures ahead of the intents.
         return (
-            ([], [], [], args[6], set(), {count}, True)
+            ([], [], [], args[6], set(), set(), set(), {count}, True)
             if side == "gen"
-            else ([], [], [], args[6], {count}, True)
+            else ([], [], [], args[6], set(), set(), {count}, True)
         )
 
     node._consensus_outcome = vote
     getattr(node, f"_{side}_consensus_outcome")([], [0], [1], list(range(2, count)), [])
+
+
+def _disconnect_status() -> Mock:
+    status = Mock(in_progress=False)
+    status.wait.return_value = False
+    status.release.return_value = True
+    status.last_status_str.return_value = "NIXL_ERR_REMOTE_DISCONNECT"
+    return status
+
+
+def _ok_status() -> Mock:
+    return Mock(in_progress=False, wait=Mock(return_value=True), release=Mock(return_value=True))
+
+
+@pytest.mark.parametrize("sibling_succeeds", [False, True])
+def test_remote_disconnect_refreshes_peer_after_drain_and_single_flight_probe(
+    worker, task, monkeypatch, sibling_succeeds
+):
+    sender, agent = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    # An unrelated peer stays active while the disconnected peer drains and backs off.
+    unrelated = SimpleNamespace(remote_name="other0")
+    sibling = SimpleNamespace(remote_name="decode11")
+    with sender._peer_transfers((unrelated,)):
+        with sender._peer_transfers((sibling,)):
+            agent.submit_transfer_requests.return_value = _disconnect_status()
+            assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+            # Refresh waits for the in-flight sibling transfer to decode11 to drain.
+            agent.invalidate_remote_agent.assert_not_called()
+            agent.load_remote_agent.assert_not_called()
+            assert "decode11" in sender._deferred_remote_agents
+            with pytest.raises(transfer._TransferNotSubmittedError):
+                submit(sender, task, 0)
+            if sibling_succeeds:
+                sender._clear_peer_disconnect_failures_locked({"decode11"}, 0)
+                assert sender._peer_disconnect_failures == {"decode11": 1}
+            else:
+                sender._handle_peer_disconnect_locked("decode11", 0)
+                assert sender._peer_disconnect_failures == {"decode11": 1}
+        # Queued requests during the initial 1s backoff fail fast without probing.
+        agent.invalidate_remote_agent.assert_not_called()
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        assert sender._peer_transfer_counts == {"other0": 1}
+        assert not sender._agent_failed
+        assert sender._agent_generation == 0
+        agent.shutdown.assert_not_called()
+
+    # After backoff elapses, one probe refreshes decode11 while concurrent writes fail fast.
+    now[0] += transfer._PEER_DISCONNECT_BACKOFF_INITIAL_S
+    probe_checked = [False]
+
+    def probe_wait(*_args, **_kwargs):
+        assert "decode11" in sender._peer_probing
+        with pytest.raises(transfer._TransferNotSubmittedError, match="probing"):
+            submit(sender, task, 0)
+        # Healthy peers continue submitting while decode11 is probing.
+        assert submit(sender, task, 0, "other0") == (True, None)
+        probe_checked[0] = True
+        return True
+
+    def submit_side_effect(req):
+        if req.remote_name == "other0":
+            return _ok_status()
+        status = Mock(in_progress=False, release=Mock(return_value=True))
+        status.wait.side_effect = probe_wait
+        return status
+
+    agent.submit_transfer_requests.side_effect = submit_side_effect
+    assert submit(sender, task, 0) == (True, None)
+    assert probe_checked[0]
+    agent.invalidate_remote_agent.assert_called_once_with("decode11")
+    agent.load_remote_agent.assert_called_once_with("decode11", b"peer")
+    assert not sender._deferred_remote_agents
+    assert not sender._peer_probing
+    assert not sender._peer_disconnect_failures
+    assert sender._agent_generation == 0
+    agent.shutdown.assert_not_called()
+
+
+def test_repeated_remote_disconnect_uses_capped_exponential_backoff_without_rebuilding_agent(
+    worker, task, monkeypatch
+):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    old.submit_transfer_requests.side_effect = lambda req: (
+        _ok_status() if req.remote_name == "other0" else _disconnect_status()
+    )
+
+    expected_backoffs = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+    for idx, expected_backoff in enumerate(expected_backoffs, start=1):
+        assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+        assert sender._peer_disconnect_failures == {"decode11": idx}
+        assert not sender._peer_probing
+        assert sender._agent_generation == 0
+        assert not sender._agent_failed
+        old.shutdown.assert_not_called()
+
+        # Just before backoff expires, decode11 still fails fast while other0 stays healthy.
+        now[0] += expected_backoff - 0.1
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        assert submit(sender, task, 0, "other0") == (True, None)
+
+        # Once backoff expires, the next request refreshes and probes decode11.
+        now[0] += 0.2
+
+    assert old.invalidate_remote_agent.call_count == len(expected_backoffs) - 1
+    assert old.load_remote_agent.call_count == len(expected_backoffs) - 1
+    assert sender._agent_generation == 0
+    old.shutdown.assert_not_called()
+
+    # A new descriptor from the peer resets backoff and reloads immediately.
+    fresh = SimpleNamespace(instance_name="decode", instance_rank=11, transfer_engine_info=b"fresh")
+    monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=fresh))
+    sender._register_peer_rank(b"", [transfer.MessageType.REGISTER_RANK_INFO, b""])
+    assert not sender._peer_disconnect_failures
+    assert not sender._deferred_remote_agents
+    old.load_remote_agent.assert_called_with("decode11", b"fresh")
+
+
+def test_grouped_partial_success_clears_completed_peer_and_refreshes_disconnected_peer(
+    worker, task, monkeypatch
+):
+    sender, agent = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    sender._peer_disconnect_failures = {"other0": 2}
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    agent.submit_transfer_requests.side_effect = lambda req: (
+        _ok_status() if req.remote_name == "other0" else _disconnect_status()
+    )
+    group = transfer._TransferRequestGroup(
+        (
+            SimpleNamespace(op=transfer.TransferOp.WRITE, remote_name="other0", dst_descs=object()),
+            SimpleNamespace(
+                op=transfer.TransferOp.WRITE, remote_name="decode11", dst_descs=object()
+            ),
+        )
+    )
+    assert sender._submit_transfer(task, 11, group, agent_generation=0) == (
+        False,
+        "NIXL_ERR_REMOTE_DISCONNECT",
+    )
+    assert "other0" not in sender._peer_disconnect_failures
+    assert sender._peer_disconnect_failures == {"decode11": 1}
+    assert sender._deferred_remote_agents["decode11"] == (
+        b"peer",
+        transfer._PEER_DISCONNECT_BACKOFF_INITIAL_S,
+    )
+    assert sender._agent_generation == 0
+
+
+def test_same_peer_grouped_partial_success_advances_disconnect_backoff(worker, task, monkeypatch):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._peer_disconnect_failures = {"decode11": 2}
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    old.submit_transfer_requests.side_effect = [_ok_status(), _disconnect_status()]
+    group = transfer._TransferRequestGroup(
+        (
+            SimpleNamespace(
+                op=transfer.TransferOp.WRITE, remote_name="decode11", dst_descs=object()
+            ),
+            SimpleNamespace(
+                op=transfer.TransferOp.WRITE, remote_name="decode11", dst_descs=object()
+            ),
+        )
+    )
+    assert sender._submit_transfer(task, 11, group, agent_generation=0) == (
+        False,
+        "NIXL_ERR_REMOTE_DISCONNECT",
+    )
+    # Member 0's success must not clear decode11's prior count before member 1 disconnects.
+    assert sender._peer_disconnect_failures == {"decode11": 3}
+    assert sender._deferred_remote_agents["decode11"] == (b"peer", 4.0)
+    assert sender._agent_generation == 0
+    old.shutdown.assert_not_called()
+
+
+def test_stale_generation_finalizer_does_not_mutate_rebuilt_peer_state(worker, task):
+    sender = worker._sender
+    sender._agent_failed = False
+    sender._agent_generation = 1
+    sender._peer_disconnect_failures = {"decode11": 2}
+    # A sibling that completed on generation 0 finalizes after generation 1 is installed.
+    with sender._loaded_remote_agents_lock:
+        sender._clear_peer_disconnect_failures_locked({"decode11"}, 0)
+        assert sender._peer_disconnect_failures == {"decode11": 2}
+        sender._handle_peer_disconnect_locked("decode11", 0)
+        assert sender._peer_disconnect_failures == {"decode11": 2}
+        assert "decode11" not in sender._deferred_remote_agents
+
+
+def test_instance_probe_lease_wait_scaled_hold_and_rebuild_preservation(worker, task, monkeypatch):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def register(instance_name: str, rank: int, descriptor: bytes) -> None:
+        info = SimpleNamespace(
+            instance_name=instance_name, instance_rank=rank, transfer_engine_info=descriptor
+        )
+        monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=info))
+        sender._register_peer_rank(b"", [transfer.MessageType.REGISTER_RANK_INFO, b""])
+
+    register("decode", 0, b"d0")
+    register("decode", 1, b"d1")
+    register("decode", 2, b"d2")
+    register("other", 0, b"o0")
+    old.load_remote_agent.reset_mock()
+    old.invalidate_remote_agent.reset_mock()
+
+    def slow_disconnect_status(delay_s: float = 30.0) -> Mock:
+        status = Mock(in_progress=False, release=Mock(return_value=True))
+        status.last_status_str.return_value = "NIXL_ERR_REMOTE_DISCONNECT"
+
+        def wait(*_args, **_kwargs) -> bool:
+            now[0] += delay_s
+            return False
+
+        status.wait.side_effect = wait
+        return status
+
+    old.submit_transfer_requests.side_effect = lambda req: (
+        _ok_status() if req.remote_name in ("decode2", "other0") else slow_disconnect_status(30.0)
+    )
+
+    # First failure on decode0 (30s): schedules 1s backoff without activating the 9x hold yet.
+    assert submit(sender, task, 0, "decode0") == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert now[0] == 30.0
+    assert sender._peer_disconnect_failures == {"decode0": 1}
+    assert not getattr(sender, "_instance_probe_hold_until", {})
+
+    # Second failure on decode1 (30s): holds the whole "decode" instance for 9 * 30s = 270s.
+    assert submit(sender, task, 0, "decode1") == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert now[0] == 60.0
+    assert sender._peer_disconnect_failures == {"decode0": 1, "decode1": 1}
+    assert sender._instance_probe_hold_until["decode"] == 330.0
+
+    # Neither decode0 nor decode1 probes during the 270s hold.
+    now[0] = 100.0
+    for peer in ("decode0", "decode1"):
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0, peer)
+    old.load_remote_agent.assert_not_called()
+
+    # A normal write to a healthy sibling rank (decode2) succeeds without lifting the hold.
+    assert submit(sender, task, 0, "decode2") == (True, None)
+    assert sender._instance_probe_hold_until["decode"] == 330.0
+    for peer in ("decode0", "decode1"):
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0, peer)
+
+    # An unrelated local-agent rebuild preserves disconnect counts, deferrals, and the hold.
+    sender._agent_failed = True
+    assert worker._recover_transfer_agent(0)
+    replacement = worker._agent
+    assert replacement is not old
+    assert sender._agent_generation == 1
+    replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
+    assert "decode0" not in replayed_names
+    assert "decode1" not in replayed_names
+    assert {"decode2", "other0"} <= replayed_names
+    assert "decode0" not in sender._loaded_remote_agents
+    assert "decode1" not in sender._loaded_remote_agents
+    assert "decode0" in sender._deferred_remote_agents
+    assert "decode1" in sender._deferred_remote_agents
+    assert sender._peer_disconnect_failures == {"decode0": 1, "decode1": 1}
+    assert sender._instance_probe_hold_until["decode"] == 330.0
+    replacement.load_remote_agent.reset_mock()
+
+    # Still held just before 330s (270s after the 60s failure).
+    now[0] = 329.9
+    for peer in ("decode0", "decode1"):
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 1, peer)
+    replacement.load_remote_agent.assert_not_called()
+
+    # At 330s, decode0 probes; while decode0 holds the instance lease, decode1 is refused
+    # before reload while unrelated instance other0 continues normally.
+    now[0] = 330.0
+    checked_single_flight = [False]
+
+    def probe_wait(*_args, **_kwargs) -> bool:
+        assert "decode" in sender._instance_probing
+        with pytest.raises(transfer._TransferNotSubmittedError, match="probing"):
+            submit(sender, task, 1, "decode1")
+        assert replacement.load_remote_agent.call_args_list == [call("decode0", b"d0")]
+        assert submit(sender, task, 1, "decode2") == (True, None)
+        assert submit(sender, task, 1, "other0") == (True, None)
+        checked_single_flight[0] = True
+        return True
+
+    def replacement_submit(req):
+        if req.remote_name == "decode0":
+            status = Mock(in_progress=False, release=Mock(return_value=True))
+            status.wait.side_effect = probe_wait
+            return status
+        return _ok_status()
+
+    replacement.submit_transfer_requests.side_effect = replacement_submit
+    assert submit(sender, task, 1, "decode0") == (True, None)
+    assert checked_single_flight[0]
+    assert "decode" not in sender._instance_probe_hold_until
+    assert "decode" not in sender._instance_disconnect_failures
+    assert "decode0" not in sender._peer_disconnect_failures
+
+    # Lifting the hold lets decode1 probe and recover immediately.
+    assert submit(sender, task, 1, "decode1") == (True, None)
+    assert not sender._peer_disconnect_failures
+    assert not sender._deferred_remote_agents
+
+
+def test_disconnect_reload_failures_stay_peer_local_until_peer_is_heard_from(
+    worker, task, monkeypatch
+):
+    sender, agent = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._sessions_lock = threading.Lock()
+    sender._sessions = {}
+    sender._pre_cancelled_rids = {}
+    sender._retired_rids = {}
+    sender._peer_requests = {}
+    sender._peer_requests_timestamps = {}
+    sender._peer_requests_lock = threading.Lock()
+    sender._registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0])
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    # Peer was already heard from during registration before the disconnect.
+    sender._note_peer_heard("decode11")
+    agent.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert sender._deferred_remote_agents["decode11"] == (b"peer", 1.0)
+
+    agent.load_remote_agent.side_effect = RuntimeError("Connection refused")
+    expected_delays = [2.0, 4.0, 8.0, 16.0, 32.0]
+    next_retry = 1.0
+    for expected_delay in expected_delays:
+        now[0] = next_retry
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        sender._recover_agent.assert_not_called()
+        assert not sender._agent_failed
+        next_retry = now[0] + expected_delay
+        assert sender._deferred_remote_agents["decode11"] == (b"peer", next_retry)
+        now[0] = next_retry - 0.1
+        calls_before = agent.load_remote_agent.call_count
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        assert agent.load_remote_agent.call_count == calls_before
+
+    # Deliver a REQUEST_DATA before each counted reload, with one unheard reload in between:
+    # heard-fail (1), unheard-fail (stays peer-local without resetting load count),
+    # heard-fail (2), heard-fail (3 -> rebuild).
+    req_info = SimpleNamespace(
+        sender_req_id=99,
+        instance_name="decode",
+        instance_rank=11,
+        unique_rid=99,
+        context_first=False,
+        wants_no_submission_result=False,
+        slice_id=None,
+    )
+    monkeypatch.setattr(transfer.RecvReqInfo, "from_bytes", Mock(return_value=req_info))
+    monkeypatch.setattr(transfer, "_check_kv_result_report_token", Mock(return_value=b"tok"))
+
+    def deliver_request_data() -> None:
+        sender._respond_with_kv(b"", [transfer.MessageType.REQUEST_DATA, b"", b"tok"])
+
+    # 1st heard-fail
+    deliver_request_data()
+    now[0] = next_retry
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 1
+
+    # Unheard fail: stays peer-local and preserves _peer_load_failures == 1
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 1
+
+    # 2nd heard-fail
+    deliver_request_data()
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 2
+
+    # 3rd heard-fail escalates to the existing #22530 local-agent rebuild.
+    deliver_request_data()
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    assert sender._agent_failed
+    sender._recover_agent.assert_called_once_with(0)
+
+
+def test_single_late_heard_message_after_disconnect_does_not_trigger_rebuild(
+    worker, task, monkeypatch
+):
+    sender, agent = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._recover_agent = Mock()
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    sender._note_peer_heard("decode11")
+    agent.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+
+    # One late message arrives right after disconnect (e.g. just before SIGKILL), then silence.
+    sender._note_peer_heard("decode11")
+    agent.load_remote_agent.side_effect = RuntimeError("Connection refused")
+    for _ in range(5):
+        now[0] = sender._deferred_remote_agents["decode11"][1]
+        with pytest.raises(transfer._TransferNotSubmittedError):
+            submit(sender, task, 0)
+        sender._recover_agent.assert_not_called()
+        assert not sender._agent_failed
+
+
+def test_timed_out_probe_defers_peer_and_applies_backoff_and_hold(worker, task, monkeypatch):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._retirement_timeout_s = 30.0
+    sender._peer_instance_names = {"decode11": "decode", "other0": "other"}
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    # Initial released disconnect schedules a 1s backoff (attempt=1, instance_attempt=1).
+    old.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert sender._peer_disconnect_failures == {"decode11": 1}
+
+    # At t=1.0, the probe times out (in_progress=True, unretired), triggering a rebuild.
+    now[0] = 1.0
+
+    def slow_timeout_wait(*_args, **_kwargs) -> bool:
+        now[0] += sender._retirement_timeout_s
+        return False
+
+    timeout_status = Mock(in_progress=True)
+    timeout_status.wait.side_effect = slow_timeout_wait
+    timeout_status.last_status_str.return_value = "NIXL_IN_PROG"
+    old.submit_transfer_requests.return_value = timeout_status
+
+    def recover_after_drain(gen: int) -> bool:
+        timeout_status.in_progress = False
+        return worker._recover_transfer_agent(gen)
+
+    sender._recover_agent.side_effect = recover_after_drain
+
+    assert submit(sender, task, 0) == (False, "NIXL request awaits agent teardown")
+    replacement = worker._agent
+    assert replacement is not old
+    assert sender._agent_generation == 1
+    assert not sender._agent_failed
+    # decode11 stays deferred across the rebuild with backoff and 9x timeout hold applied.
+    replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
+    assert "decode11" not in replayed_names
+    assert "other0" in replayed_names
+    assert "decode11" in sender._deferred_remote_agents
+    assert sender._peer_disconnect_failures == {"decode11": 2}
+    assert sender._instance_probe_hold_until["decode"] == 31.0 + 9.0 * 30.0
+    replacement.load_remote_agent.reset_mock()
+
+    # Writes before the 9x hold expires fail fast without reloading or rebuilding again.
+    now[0] = 300.9
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 1)
+    replacement.load_remote_agent.assert_not_called()
+    assert sender._agent_generation == 1
+
+    # Once the hold expires, a successful probe clears the hold and failure count.
+    now[0] = 301.0
+    replacement.submit_transfer_requests.return_value = _ok_status()
+    assert submit(sender, task, 1) == (True, None)
+    assert not sender._peer_disconnect_failures
+    assert "decode" not in sender._instance_probe_hold_until
+
+
+@pytest.mark.parametrize(
+    ("wait_s", "drain_succeeded", "expect_replayed"),
+    [
+        (0.2, True, True),
+        (0.2, False, False),
+        (29.95, True, False),
+    ],
+)
+def test_fenced_probe_during_rebuild_handles_drain_outcome(
+    worker, task, monkeypatch, wait_s, drain_succeeded, expect_replayed
+):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._retirement_timeout_s = 30.0
+    sender._peer_instance_names = {"decode11": "decode", "other0": "other"}
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    # Initial released disconnect schedules a 1s backoff (attempt=1, instance_attempt=1).
+    old.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+
+    # At t=1.0, another thread fences _agent_failed while the probe is waiting; during
+    # rebuild drain, wait(timeout_ms=0) reports drain_succeeded for the fenced probe handle.
+    now[0] = 1.0
+    fenced_status = Mock(in_progress=True)
+    fenced_status.release.return_value = True
+
+    def fenced_wait(timeout_ms=0, **_kwargs) -> bool:
+        if timeout_ms > 0:
+            now[0] += wait_s
+            sender._agent_failed = True
+            return False
+        fenced_status.in_progress = False
+        return drain_succeeded
+
+    fenced_status.wait.side_effect = fenced_wait
+    fenced_status.last_status_str.return_value = "NIXL_IN_PROG"
+    old.submit_transfer_requests.return_value = fenced_status
+
+    assert submit(sender, task, 0) == (False, "NIXL request awaits agent teardown")
+    replacement = worker._agent
+    assert replacement is not old
+    assert sender._agent_generation == 1
+    assert not sender._agent_failed
+    replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
+    assert not getattr(sender, "_fenced_probe_statuses", {})
+
+    if expect_replayed:
+        assert "decode11" in replayed_names
+        assert "decode11" not in sender._deferred_remote_agents
+        assert "decode11" not in sender._peer_disconnect_failures
+        assert "decode" not in sender._instance_probe_hold_until
+        # Immediate writes to decode11 succeed on generation 1 without any 9x hold.
+        replacement.submit_transfer_requests.return_value = _ok_status()
+        assert submit(sender, task, 1) == (True, None)
+    else:
+        assert "decode11" not in replayed_names
+        assert sender._instance_probe_hold_until["decode"] == pytest.approx(
+            1.0 + wait_s + 9 * wait_s
+        )
+        assert sender._deferred_remote_agents["decode11"] == (
+            b"peer",
+            pytest.approx(1.0 + wait_s + 2.0),
+        )
+
+
+def test_rebuild_replay_clears_peer_load_failures(worker, task, monkeypatch):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = True
+    sender._peer_load_failures = {"decode11": 2}
+    sender._deferred_remote_agents["decode11"] = (b"peer", 0.0)
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    assert worker._recover_transfer_agent(0)
+    replacement = worker._agent
+    assert replacement is not old
+    assert "decode11" not in sender._peer_load_failures
+
+    # After a later disconnect and one late heard message, a single failed reload must not
+    # escalate to a local-agent rebuild.
+    sender._recover_agent = Mock()
+    replacement.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    sender._note_peer_heard("decode11")
+    replacement.load_remote_agent.side_effect = RuntimeError("Connection refused")
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 1)
+    assert sender._peer_load_failures == {"decode11": 1}
+    assert not sender._agent_failed
+    sender._recover_agent.assert_not_called()

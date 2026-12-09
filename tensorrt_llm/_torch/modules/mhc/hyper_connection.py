@@ -6,7 +6,10 @@
 import functools
 import os
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Union
+
+if TYPE_CHECKING:
+    from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
 
 import torch
 import triton
@@ -60,7 +63,7 @@ class HCState:
     residual: torch.Tensor
     post_mix: Optional[torch.Tensor] = None
     comb_mix: Optional[torch.Tensor] = None
-    x_prev: Optional[torch.Tensor] = None
+    x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"]] = None
     # V4.1 only: the *previous* sublayer's `pre` coefficients, which this
     # sublayer collapses with (`pre_mapping_lagged`). V4 leaves it None, so
     # `is_deferred` and both constructors behave exactly as before.
@@ -85,6 +88,10 @@ class HCState:
 
     def reduced_x_prev(self) -> Optional[torch.Tensor]:
         """``x_prev`` summed over the tensor-parallel group (all-reduced here if still partial)."""
+        from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
+
+        if isinstance(self.x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            self.x_prev = self.x_prev.finalize()
         if self.x_prev is not None and self.x_prev_allreduce is not None:
             self.x_prev = self.x_prev_allreduce(self.x_prev)
             self.x_prev_allreduce = None
@@ -100,7 +107,7 @@ class HCState:
         residual: torch.Tensor,
         post_mix: torch.Tensor,
         comb_mix: torch.Tensor,
-        x_prev: torch.Tensor,
+        x_prev: Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"],
         pre_mix: Optional[torch.Tensor] = None,
         coeff_event: Optional[torch.cuda.Event] = None,
         x_prev_allreduce: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
@@ -334,6 +341,16 @@ class mHC(nn.Module):
         super()._load_from_state_dict(*args, **kwargs)
         self.cache_derived_state()
 
+    def prewarm_boundary(self, max_tokens: int) -> int:
+        """Compile the CuTe DSL kernels of :meth:`_single_pass_boundary` for eager boundaries of up
+        to ``max_tokens`` tokens; returns how many were not compiled yet."""
+        if self._boundary_weight is None or os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+            return 0
+        kernel = _boundary_kernel(self.fn.device, self.hidden_size)
+        if kernel is None:
+            return 0
+        return kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+
     def _single_pass_boundary(
         self,
         x_prev: Optional[torch.Tensor],
@@ -363,7 +380,8 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(residual.device, self.hidden_size)
         tokens = residual.shape[0]
         deferred = do_multi_stream()
-        if not 0 < tokens <= (1023 if x_prev is not None else 4096) or (
+        limit = kernel.POST_UPDATE_MAX_TOKENS if x_prev is not None else kernel.COLLAPSE_MAX_TOKENS
+        if not 0 < tokens <= limit or (
             torch.cuda.is_current_stream_capturing()
             and not kernel.compiled(
                 self.hidden_size, x_prev is not None, self.sinkhorn_iters, tokens, deferred, mxfp8
@@ -819,7 +837,7 @@ class mHC(nn.Module):
 
     def split_hc_lagged(
         self,
-        x_prev: Optional[torch.Tensor],
+        x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"]],
         residual_prev: torch.Tensor,
         post_mix_prev: Optional[torch.Tensor],
         comb_mix_prev: Optional[torch.Tensor],
@@ -833,6 +851,7 @@ class mHC(nn.Module):
         nvfp4_scale: Optional[torch.Tensor] = None,
         residual_after_wait: bool = False,
         coefficients_release_after_wait: bool = False,
+        l2_prefetch: tuple = (),
     ) -> tuple:
         """Lagged boundary as a critical half and a coefficient half (decode-sized M).
 
@@ -851,7 +870,8 @@ class mHC(nn.Module):
         dependency wait (a split boundary), so their launch may release it from its own wait on.
 
         With ``allreduce`` (a :class:`~.mhc_lowm.LamportAllReduce`), ``x_prev`` is this rank's
-        tensor-parallel partial sum and the critical half all-reduces it in the same launch.
+        tensor-parallel partial sum and the critical half all-reduces it in the same launch; it
+        also reads the ``l2_prefetch`` tensors into L2 (see ``mhc_allreduce_post_collapse_norm``).
 
         Returns ``(residual, pre, post, comb, layer_input, coeff_event)``; ``residual`` is
         ``residual_prev`` itself when ``x_prev`` is None. ``mxfp8`` appends ``layer_input``'s
@@ -862,6 +882,8 @@ class mHC(nn.Module):
         """
         from .mhc_lowm import (
             MMA_SYNC_MAX_TOKENS,
+            MoeCombinePlane,
+            MoeSharedAdd,
             mhc_allreduce_post_collapse_norm,
             mhc_post_collapse_norm,
         )
@@ -869,6 +891,8 @@ class mHC(nn.Module):
         _join_sinkhorn()
         n = self.mult
         res_in = residual_prev.reshape(-1, n, self.hidden_size)
+        if allreduce is not None and isinstance(x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            x_prev = x_prev.finalize()
         # A resolved residual is complete before the critical half: above MMA_SYNC_MAX_TOKENS rows
         # its coefficients start beside it.
         early = (
@@ -894,6 +918,7 @@ class mHC(nn.Module):
                 allreduce,
                 mxfp8=mxfp8,
                 nvfp4_scale=nvfp4_scale,
+                l2_prefetch=l2_prefetch,
             )
         else:
             residual, layer_input, *quantized = mhc_post_collapse_norm(
