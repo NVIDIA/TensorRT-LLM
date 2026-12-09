@@ -1661,6 +1661,15 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
             "query": "Explain </tool_call> tags"
         }
 
+    @pytest.mark.parametrize("value", ["null", "42", '"text"', "[null, 1]"])
+    def test_non_object_call_is_skipped(self, sample_tools, value):
+        text = (f"<tool_call>{value}</tool_call>"
+                '<tool_call>{"name": "search_web", "arguments": '
+                '{"query": "AI"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == ["search_web"]
+
     def test_streaming_matches_whole_text_parse(self, sample_tools):
         text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
                 '{"location": "Seoul"}}</tool_call>')
