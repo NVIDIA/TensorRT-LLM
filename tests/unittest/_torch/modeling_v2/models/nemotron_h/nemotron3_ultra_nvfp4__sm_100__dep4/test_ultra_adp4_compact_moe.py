@@ -17,6 +17,7 @@ import statistics
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -346,7 +347,7 @@ def _check_calibration_guard(rank, records):
             "l0_ex_fc1_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
             "l0_ex_fc2_is": torch.ones(LOCAL_EXPERTS, device="cuda"),
         },
-        compact_moe=True,
+        unpad_prefill_moe=False,
         model_config=SimpleNamespace(mapping=rank.mapping),
     )
     if rank.rank == 1:
@@ -361,11 +362,19 @@ def _check_calibration_guard(rank, records):
 
     core.w["l0_ex_fc1_is"].fill_(1)
     weights.MODEL_WEIGHTS._check_loaded(core, core.dims)
-    weights.MODEL_WEIGHTS.check_compact_input_scales(core)
+    assert weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
     if rank.rank == 1:
         core.w["l0_ex_fc1_is"].fill_(2)
-    with pytest.raises(ValueError, match="across all expert-parallel ranks"):
-        weights.MODEL_WEIGHTS.check_compact_input_scales(core)
+    with patch.dict(os.environ):
+        os.environ.pop("TRTLLM_ULTRA_ADP4_COMPACT_MOE", None)
+        assert not weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
+        core.unpad_prefill_moe = True
+        with pytest.raises(ValueError, match="across all expert-parallel ranks"):
+            weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
+        core.unpad_prefill_moe = False
+        os.environ["TRTLLM_ULTRA_ADP4_COMPACT_MOE"] = "1"
+        with pytest.raises(ValueError, match="across all expert-parallel ranks"):
+            weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(core)
     records["calibration_guard"] = rank.comm.allgather(True)
     assert records["calibration_guard"] == [True] * rank.world
     rank.barrier()

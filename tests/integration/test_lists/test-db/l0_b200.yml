@@ -167,6 +167,7 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_sm100_mtp_row_pick.py
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/gemm/test_modeling_v2_cublas_scaled_mm.py
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/moe/test_modeling_v2_fp4_block_scale_moe_relu2.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/norm/test_modeling_v2_moe_add_rmsnorm.py
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_modeling_v2_mamba_chunk_scan_combined.py
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_modeling_v2_selective_state_update.py
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_stochastic_state_store.py

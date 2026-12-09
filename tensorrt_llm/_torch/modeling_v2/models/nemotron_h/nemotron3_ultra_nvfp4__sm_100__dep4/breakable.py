@@ -352,6 +352,9 @@ class BreakablePrefillTarget:
                 latent = reducescatter(partial, None, core.dp_group, core.dp_process_group)
                 out = cublas_mm(latent[:num_tokens], layer.fc2_lat)
                 main.wait_stream(side)
-                out = out + shared
+                x, residual = core.moe_output_norm(
+                    out, shared, residual, norm_next, self._eps, "breakable"
+                )
+                continue
             x, residual = flashinfer_fused_add_rmsnorm(out, residual, norm_next, self._eps)
         return x

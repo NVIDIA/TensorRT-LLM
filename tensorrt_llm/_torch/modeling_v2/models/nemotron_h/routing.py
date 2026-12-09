@@ -13,6 +13,7 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from .adp_moe_config import compact_moe_enabled
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -126,7 +127,7 @@ def route(
     if os.environ.get("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "0") == "1" and (
         not mapping.enable_attention_dp
         or moe_backend != "CUTEDSL"
-        or os.environ.get("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "0") != "1"
+        or not compact_moe_enabled(moe_backend)
         or llm_args.prefill_cuda_graph_backend.value != "disabled"
         or mpi_disabled()
     ):
