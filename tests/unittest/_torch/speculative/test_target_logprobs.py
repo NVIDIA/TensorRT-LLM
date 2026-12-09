@@ -249,3 +249,15 @@ def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(use_cu
     for a, b in zip(plain, scored):
         assert a.token_ids == b.token_ids
         assert len(b.logprobs) == len(b.token_ids)
+
+
+def test_first_token_scalar_logprob_converts_to_dict_with_unknown_rank():
+    """A scalar score from a speculative context worker keeps its value; its rank is unknown, not 1."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    params = SimpleNamespace(first_gen_log_probs=[-1.2], first_gen_tokens=[7])
+    dict_req = SimpleNamespace(py_logprobs_simple_format=False)
+    (entry,) = PyExecutor._first_gen_log_probs_in_request_format(dict_req, params)
+    assert entry[7].logprob == -1.2 and entry[7].rank is None

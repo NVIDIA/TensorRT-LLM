@@ -13410,7 +13410,9 @@ class PyExecutor:
             if simple and isinstance(entry, dict) and token in entry:
                 entry = entry[token].logprob
             elif not simple and isinstance(entry, (int, float)):
-                entry = {token: Logprob(logprob=entry, rank=1)}
+                # A scalar score cannot give the token's vocabulary rank (the sampled token need not be the
+                # argmax), so the rank is left unknown rather than guessed.
+                entry = {token: Logprob(logprob=entry, rank=None)}
             converted.append(entry)
         return converted
 
