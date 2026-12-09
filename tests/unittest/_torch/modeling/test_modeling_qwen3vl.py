@@ -1772,6 +1772,7 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
         _decode_only=False,
         _kv_connector_moves_kv=False,
         disable_overlap_scheduler=True,
+        speculation_permanently_disabled=False,
     )
     executor.model_engine = SimpleNamespace(
         model=model, original_max_total_draft_tokens=0, spec_config=None

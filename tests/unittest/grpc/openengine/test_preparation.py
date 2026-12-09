@@ -293,44 +293,109 @@ def test_prepared_long_video_decode_gets_the_aggregated_cap():
     assert prepared == aggregated == 128 + 1 - (5 + 96)
 
 
-def test_prepared_decode_ends_at_the_context_token_when_no_decode_step_fits():
-    from _torch.pyexecutor.llm_request_factory import make_llm_request
+@pytest.mark.parametrize("last", [127, 126])
+def test_prepared_decode_ends_at_the_context_token_when_no_decode_step_fits(last):
+    from unittest.mock import MagicMock
 
-    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from _torch.pyexecutor.llm_request_factory import make_llm_request
+    from transformers import PretrainedConfig
+
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.bindings import executor as trtllm
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
 
     llm, request, capture, _ = _fixture()
-    # The prompt ends at the last table position, so one draft token leaves no decode step.
-    positions = torch.tensor([0, 1, 1, 1, 127]).reshape(1, 1, 5).expand(3, 1, 5)
-    mrope_config = {"mrope_position_ids": positions, "mrope_position_deltas": torch.tensor([[123]])}
+    # The prompt ends at the table's last position or one before it. A step that forwards the
+    # draft token fits neither; an ordinary step fits the second.
+    positions = torch.tensor([0, 1, 1, 1, last]).reshape(1, 1, 5).expand(3, 1, 5)
+    deltas = torch.tensor([[last - 4]])
+    mrope_config = {"mrope_position_ids": positions, "mrope_position_deltas": deltas}
     capture["state"] = llm.input_processor.export_decode_state({"mrope_config": mrope_config})
     _handoff(request, _decode_preparation(request, llm, capture))
     params = _prepared_decode_from_request(request, llm).multimodal_params
     params.to_tensor("multimodal_data")
     config = {k: v.clone() for k, v in params.multimodal_data["mrope_config"].items()}
     params.release_handles()
-    dist = SimpleNamespace(mapping=SimpleNamespace(has_cp_helix=lambda: False))
-    executor = SimpleNamespace(dist=dist, sampler=SimpleNamespace(max_seq_len=128))
+    table = PretrainedConfig(max_position_embeddings=128)
+    engine = SimpleNamespace(
+        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=table)),
+        original_max_total_draft_tokens=1,
+        spec_config=MTPDecodingConfig(max_draft_len=1),
+    )
+    executor = MagicMock(
+        model_engine=engine,
+        kv_connector_manager=None,
+        _decode_only=False,
+        disable_overlap_scheduler=True,
+        speculation_permanently_disabled=False,
+    )
+    executor.sampler.max_seq_len = 128
+
+    def use_ranks(attention_dp=False, tp_size=1, pp_size=1):
+        # The executor's communicator is cached by a mapping key without the attention DP flag.
+        mapping = Mapping(world_size=tp_size * pp_size, tp_size=tp_size, pp_size=pp_size)
+        executor.enable_attention_dp = attention_dp
+        executor.dist = SimpleNamespace(mapping=mapping, tp_size=tp_size, has_pp=pp_size > 1)
+
     tokens = capture["prompt_token_ids"]
     generation_only = trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+    context_token_only = (1, trtllm.FinishReason.LENGTH)
 
-    def finish_reason(max_tokens, can_finish=True, **options):
+    def admit(max_tokens=128 - 5, beam_width=1, can_finish=True):
         # make_llm_request gives a generation-only request the context worker's first token.
         generation = make_llm_request(
-            1, generation_only, input_token_ids=tokens, max_tokens=max_tokens, **options
+            1,
+            generation_only,
+            input_token_ids=tokens,
+            max_tokens=max_tokens,
+            sampling_config=trtllm.SamplingConfig(beam_width),
         )
-        validate_mrope_positions(
-            generation, config, 128, 1, can_finish_disagg_on_first_token=can_finish
-        )
-        return PyExecutor._first_gen_token_finish_reason(executor, generation)
+        generation.py_multimodal_data = {"mrope_config": config}
+        executor.max_beam_width = beam_width
+        executor._can_finish_disagg_on_first_token = can_finish
+        PyExecutor._validate_request(executor, generation)
+        reason = PyExecutor._first_gen_token_finish_reason(executor, generation)
+        return generation.max_new_tokens, reason
 
-    for max_tokens in (1, 128 - 5):
-        assert finish_reason(max_tokens) == trtllm.FinishReason.LENGTH
-        # Beam search and a connector that moves KV need a decode step on this worker.
-        for options in ({"sampling_config": trtllm.SamplingConfig(2)}, {"can_finish": False}):
-            with pytest.raises(ValueError, match="M-RoPE positions from 128"):
-                finish_reason(max_tokens, **options)
+    shared = ({}, {"attention_dp": True}, {"tp_size": 2})
+    for cutoff, ranks in ((False, {}), *((True, layout) for layout in shared)):
+        # Until the acceptance-rate cutoff a step reserves its draft token. After it a linear
+        # decoder forwards none, so the ordinary step at the table's last position is admitted
+        # where the ranks do not split the requests: one rank with the attention DP flag on or
+        # off, or TP ranks that all run every request.
+        executor.speculation_permanently_disabled = cutoff
+        use_ranks(**ranks)
+        step_fits = cutoff and last == 126
+        assert admit(1) == context_token_only
+        assert admit() == ((2, None) if step_fits else context_token_only)
+        # Beam search and a connector that moves KV need a decode step on this worker, also
+        # for a one-token budget.
+        for needs_step in ({"beam_width": 2}, {"can_finish": False}):
+            for max_tokens in (1, 128 - 5):
+                if step_fits:
+                    assert admit(max_tokens, **needs_step)[0] == min(max_tokens, 2)
+                    continue
+                with pytest.raises(ValueError, match=f"M-RoPE positions from {last + 1}"):
+                    admit(max_tokens, **needs_step)
+    # Attention DP over two TP ranks gives each rank its own requests, and each reaches the
+    # cutoff on its own. Under pipeline parallelism only the last rank reaches it.
+    for ranks in ({"attention_dp": True, "tp_size": 2}, {"pp_size": 2}):
+        use_ranks(**ranks)
+        assert admit() == context_token_only
+    use_ranks()
+    # The full count stays for a dynamic tree after the cutoff, also for one as deep as its
+    # draft budget, which reports a linear tree.
+    for total in (2, 1):
+        engine.original_max_total_draft_tokens = total
+        engine.spec_config = MTPDecodingConfig(
+            max_draft_len=1,
+            max_total_draft_tokens=total,
+            use_dynamic_tree=True,
+            dynamic_tree_max_topK=2,
+        )
+        assert engine.spec_config.is_linear_tree == (total == 1)
+        assert admit() == context_token_only
 
 
 @pytest.mark.parametrize("max_tokens", [None, 8])
