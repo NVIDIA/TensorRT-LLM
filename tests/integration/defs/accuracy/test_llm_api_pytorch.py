@@ -3110,6 +3110,17 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                              eplb_config)
 
 
+class TestQwen3_14B(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "Qwen3/Qwen3-14B"
+
+    @skip_pre_hopper
+    def test_bf16_tp2_gsm8k(self):
+        with LLM(f"{llm_models_root()}/{self.MODEL_NAME}",
+                 dtype="bfloat16",
+                 tensor_parallel_size=2) as llm:
+            GSM8K(self.MODEL_NAME).evaluate(llm)
+
+
 class TestQwen3_8B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
 
