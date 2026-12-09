@@ -14,8 +14,8 @@
 # limitations under the License.
 """DeCo-Attention for sm_120a (RTX PRO 6000): the kernel family built on the warp-level MMAs (mma.sync).
 
-    workspace_size(b, s, h, device, pv, rank, bases)      # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
+    workspace_size(b, s, sk, h, device, pv, rank, bases)  # bytes of the caller's workspace for one call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q [B, S, H, 128], k, v [B, Sk, H, 128] -> the buffers
     attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -93,11 +93,18 @@ def _layout(
 
 
 def workspace_size(
-    b: int, s: int, h: int, device: torch.device | str, pv: str, rank: tuple[int, int], bases: str
+    b: int,
+    s: int,
+    sk: int,
+    h: int,
+    device: torch.device | str,
+    pv: str,
+    rank: tuple[int, int],
+    bases: str,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, rank and bases kind with the kernel of PV format
     pv on `device`."""
-    return _layout(pv, b, s, s, h, num_sms(device), rank, bases)[1]
+    return _layout(pv, b, s, sk, h, num_sms(device), rank, bases)[1]
 
 
 def prepare(

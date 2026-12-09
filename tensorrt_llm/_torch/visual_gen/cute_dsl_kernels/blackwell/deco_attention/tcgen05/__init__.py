@@ -14,8 +14,8 @@
 # limitations under the License.
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
-    workspace_size(b, s, h, device, pv, rank, bases)      # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
+    workspace_size(b, s, sk, h, device, pv, rank, bases)  # bytes of the caller's workspace for one call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q [B, S, H, 128], k, v [B, Sk, H, 128] -> the buffers
     attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -81,10 +81,17 @@ def max_comp_channels() -> int:
 
 
 def workspace_size(
-    b: int, s: int, h: int, device: torch.device | str, pv: str, rank: tuple[int, int], bases: str
+    b: int,
+    s: int,
+    sk: int,
+    h: int,
+    device: torch.device | str,
+    pv: str,
+    rank: tuple[int, int],
+    bases: str,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, PV format, rank and bases on `device`."""
-    return workspace_bytes(_KERNELS[pv].layout(b, s, s, h, rank, bases, num_sms(device)))
+    return workspace_bytes(_KERNELS[pv].layout(b, s, sk, h, rank, bases, num_sms(device)))
 
 
 def prepare(

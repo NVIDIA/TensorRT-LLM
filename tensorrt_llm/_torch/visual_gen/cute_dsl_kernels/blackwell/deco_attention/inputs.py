@@ -506,20 +506,21 @@ def basis_inputs(
     """Return the rows and grams arguments of prepare for a call. One of the two is None.
 
     A tagged sequence gets modality-weighted Grams from modality_grams at VISUAL_WEIGHT. An untagged sequence gets
-    sampled rows from sample_rows. The rows are one draw when Q and K have equal sample budgets and a pair of draws
-    otherwise. Both results are None without compensation channels.
+    sampled rows from sample_rows. The rows are one draw when Q and K have equal lengths and sample budgets and a
+    pair of draws otherwise. Both results are None without compensation channels.
 
     * rank is the rank (r_q, r_k) that rank_pair returns.
     * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
     * valid_seq_lens is the int32 [B] count of leading tokens per sample on the q device, or None without a mask.
-    * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at S.
+    * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at the
+      length of each. Cross-attention draws the rows of K over its own length and takes no tokens or token_tags.
     """
     if rank == (0, 0):
         return None, None
-    seq_len = q.shape[1]
-    min_rows = min(min_rows, seq_len)
+    seq_len, kv_seq_len = q.shape[1], k.shape[1]
     q_budget, k_budget = (
-        min(seq_len, sample_count(seq_len, rank, rate, min_rows)) for rate in (q_rate, k_rate)
+        min(n, sample_count(n, rank, rate, min(min_rows, n)))
+        for n, rate in ((seq_len, q_rate), (kv_seq_len, k_rate))
     )
     if token_tags is not None:
         if valid_seq_lens is not None:
@@ -529,10 +530,14 @@ def basis_inputs(
             q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=VISUAL_WEIGHT
         )
         return None, grams
-    rows = sample_rows(seq_len, q.device, rank, tokens, rate=q_rate, min_rows=min_rows)
-    if q_budget == k_budget:
+    rows = sample_rows(
+        seq_len, q.device, rank, tokens, rate=q_rate, min_rows=min(min_rows, seq_len)
+    )
+    if (kv_seq_len, k_budget) == (seq_len, q_budget):
         return rows, None
     return (
         rows,
-        sample_rows(seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min_rows),
+        sample_rows(
+            kv_seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min(min_rows, kv_seq_len)
+        ),
     ), None

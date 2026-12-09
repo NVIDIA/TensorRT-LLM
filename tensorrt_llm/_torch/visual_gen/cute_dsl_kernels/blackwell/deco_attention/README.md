@@ -5,7 +5,7 @@
 
 Attention kernels of DeCo-Attention in CuTe DSL, with their preparation. A call computes `softmax(q k^T / sqrt(128)) v`
 per head for BF16 `q`, `k`, `v` of shape [B, S, H, 128], the queries and keys of one sequence, and returns BF16
-[B, S, H, 128].
+[B, S, H, 128]. In cross-attention `k` and `v` hold another sequence of shape [B, Sk, H, 128].
 
 Every kernel runs the QK on NVFP4 Q' and K' of 128 head channels and r_q + r_k compensation channels, which
 compensate the quantization error of the scores: r_q channels for the rounding residual of Q and r_k for that of K.
@@ -48,7 +48,7 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | `max_comp_channels()` | The most compensation channels r_q + r_k of the current GPU: 64, or 128 with the 256-channel QK. |
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
-| `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
+| `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, kv_seq_len)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. `kv_seq_len` is the length of `k` and `v` in cross-attention. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
 | `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
@@ -63,6 +63,9 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
   every allocation is, and a view into one at an offset of a multiple of 128 elements. `out` is contiguous; `q`, `k`
   and `v` are contiguous or the slices of a fused projection `[B, S, Hq + 2 Hkv, 128]`, which the preparation reads
   in place at the projection's pitch.
+- **Cross-attention.** `k` and `v` may have a sequence length Sk of their own, with the batch and heads of `q`.
+  `workspace_size` then takes `kv_seq_len=Sk`. The default draw samples the rows of K over Sk, and a caller's
+  rows index each tensor in its own sequence. Such a call takes no `valid_seq_lens`.
 - **Workspace.** The caller owns it: a one-dimensional `uint8` tensor on the device of `q`, of at least
   `workspace_size(...)` bytes, at an address that is a multiple of 256. The same buffer can serve calls of
   different shapes. Each preparation writes its operands and scratch. A caller-supplied basis can be reused
