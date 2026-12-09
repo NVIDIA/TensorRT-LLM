@@ -33,10 +33,10 @@ __all__ = [
     "redact_addresses",
 ]
 
+_IPV6_ZONE_RE = re.compile(r"^(?:25)?[A-Za-z0-9_.-]+$")
 _IPV6_LITERAL_PAT = r"(?=[0-9a-fA-F:.]*:)[0-9a-fA-F:.]+(?:%(?:25)?[A-Za-z0-9_.-]+)?"
-_IPV6_LITERAL_FULL_RE = re.compile(rf"^{_IPV6_LITERAL_PAT}$")
 _SCHEME_CHAR_CLASS = r"[^\s\"'<>()\[\]{},;]"
-_IPV_ENTRY_PAT = rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?|(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?::\d+)?)"
+_IPV_ENTRY_PAT = rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?|(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?::\d+)?|{_IPV6_LITERAL_PAT})"
 _GRPC_ADDRESS_RE = re.compile(
     rf"(?:\b(?:ipv4|ipv6):(?:///)?(?:{_IPV_ENTRY_PAT}(?:,{_IPV_ENTRY_PAT})*|{_SCHEME_CHAR_CLASS}+)"
     rf"|\bdns:(?:{_SCHEME_CHAR_CLASS}|\[{_IPV6_LITERAL_PAT}\])+"
@@ -44,6 +44,7 @@ _GRPC_ADDRESS_RE = re.compile(
     rf"|(?<!\w)\[\s*{_IPV6_LITERAL_PAT}\s*\]:\d+\b"
     rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
+_MAX_IPV6_SCAN_CHARS = 64
 
 # Mapping from trtllm.engine.v1 ErrorCode to native-compatible HTTPStatus.
 _ERROR_CODE_HTTP_STATUS: dict[int, HTTPStatus] = {
@@ -94,7 +95,7 @@ _CLIENT_FAULT_CODES: frozenset[int] = frozenset(
 def _is_valid_ipv6_literal(text: str) -> bool:
     """Return True if ``text`` is a valid bare IPv6 literal with an optional RFC 6874 zone."""
     base, sep, zone = text.partition("%")
-    if sep and not zone:
+    if sep and not _IPV6_ZONE_RE.fullmatch(zone):
         return False
     try:
         ipaddress.IPv6Address(base)
@@ -152,7 +153,7 @@ def _append_host_variants(
         _append_ipv6_variants(host_part, exact_variants, ipv6_variants)
         return
     if ":" in host_part:
-        if _IPV6_LITERAL_FULL_RE.match(host_port):
+        if _is_valid_ipv6_literal(host_port):
             _append_ipv6_variants(host_port, exact_variants, ipv6_variants)
         return
     if len(host_part) >= 4:
@@ -182,7 +183,7 @@ def _add_endpoint_token(
         if ":" not in host_part:
             exact_variants.append(token)
             return
-    if ":" in token and _IPV6_LITERAL_FULL_RE.match(token):
+    if ":" in token and _is_valid_ipv6_literal(token):
         _append_ipv6_variants(token, exact_variants, ipv6_variants)
         return
     if len(token) >= 4:
@@ -198,6 +199,7 @@ def _redact_ipv6_variant(text: str, variant: str) -> str:
     ``node1:fd00::1``) or followed by punctuation (``fd00::1: refused``, ``fd00::1.``).
     """
     pattern = re.compile(re.escape(variant), flags=re.IGNORECASE)
+    has_zone = "%" in variant
 
     def _replace(match: re.Match[str]) -> str:
         start, end = match.span()
@@ -207,24 +209,43 @@ def _redact_ipv6_variant(text: str, variant: str) -> str:
             return match.group(0)
         if end < len(text):
             nxt = text[end]
-            if nxt == ":":
+            if nxt == ":" and not has_zone:
                 if end + 1 < len(text) and text[end + 1] == ":":
                     return match.group(0)
                 j = end + 1
-                while j < len(text) and (text[j].isalnum() or text[j] in "_-:."):
+                j_limit = min(len(text), end + _MAX_IPV6_SCAN_CHARS)
+                while j < j_limit and (text[j].isalnum() or text[j] in "_-:."):
                     j += 1
-                if j > end + 1 and _is_valid_ipv6_literal(text[start:j]):
+                ext = text[start:j].rstrip(":.")
+                if len(ext) > end - start and _is_valid_ipv6_literal(ext):
                     return match.group(0)
-            elif nxt == "." and end + 1 < len(text) and text[end + 1].isdigit():
-                return match.group(0)
+            elif nxt == "." and end + 1 < len(text):
+                if has_zone:
+                    if text[end + 1].isalnum() or text[end + 1] in "_-":
+                        return match.group(0)
+                elif text[end + 1].isdigit():
+                    return match.group(0)
         if start > 0 and text[start - 1] == ":":
             if start >= 2 and text[start - 2] == ":":
                 return match.group(0)
             i = start - 1
-            while i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_-:."):
+            i_limit = max(0, start - _MAX_IPV6_SCAN_CHARS)
+            while i > i_limit and (text[i - 1].isalnum() or text[i - 1] in "_-:."):
                 i -= 1
-            if i < start - 1 and _is_valid_ipv6_literal(text[i:end]):
-                return match.group(0)
+            prefix = text[i : start - 1]
+            if prefix:
+                # Inspect the full prefix first; if an outer non-IPv6 label precedes a real
+                # IPv6 prefix (e.g. "peer:2001:db8::1"), test colon-delimited suffixes of the
+                # prefix as well so "db8::1" does not corrupt "2001:db8::1".
+                if _is_valid_ipv6_literal(f"{prefix}:{text[start:end]}"):
+                    return match.group(0)
+                if ":" in prefix:
+                    sep_pos = prefix.find(":")
+                    while sep_pos != -1:
+                        suffix = prefix[sep_pos + 1 :]
+                        if suffix and _is_valid_ipv6_literal(f"{suffix}:{text[start:end]}"):
+                            return match.group(0)
+                        sep_pos = prefix.find(":", sep_pos + 1)
         return "<engine>"
 
     return pattern.sub(_replace, text)
@@ -240,7 +261,7 @@ def redact_addresses(text: str, target: str = "") -> str:
         is_scheme_target = target.startswith(
             ("unix:", "unix-abstract:", "dns:", "ipv4:", "ipv6:", "vsock:")
         )
-        is_bare_ipv6_target = not is_scheme_target and bool(_IPV6_LITERAL_FULL_RE.match(target))
+        is_bare_ipv6_target = not is_scheme_target and _is_valid_ipv6_literal(target)
         if is_bare_ipv6_target:
             _append_ipv6_variants(target, exact_variants, ipv6_variants)
         else:
@@ -248,8 +269,9 @@ def redact_addresses(text: str, target: str = "") -> str:
 
         if target.startswith("unix:///"):
             uds_path = target[len("unix://") :]
-            exact_variants.append(uds_path)
-            pre_regex_exact_paths.append(uds_path)
+            if len(uds_path) > 1:
+                exact_variants.append(uds_path)
+                pre_regex_exact_paths.append(uds_path)
         elif target.startswith("unix://"):
             rest = target[len("unix://") :]
             authority, slash, path_rest = rest.partition("/")
@@ -262,8 +284,9 @@ def redact_addresses(text: str, target: str = "") -> str:
         elif target.startswith("unix:"):
             uds_rest = target[len("unix:") :]
             if uds_rest.startswith("/"):
-                exact_variants.append(uds_rest)
-                pre_regex_exact_paths.append(uds_rest)
+                if len(uds_rest) > 1:
+                    exact_variants.append(uds_rest)
+                    pre_regex_exact_paths.append(uds_rest)
             elif len(uds_rest) >= 4:
                 anchored_variants.append(uds_rest)
         elif target.startswith("unix-abstract:"):
@@ -296,13 +319,19 @@ def redact_addresses(text: str, target: str = "") -> str:
                     )
 
         # Preserve exact scheme-prefixed targets (e.g. UDS paths with parentheses) and exact
-        # absolute UDS socket paths (which may embed IP:port substrings) before generic regex
-        # redaction, then run _GRPC_ADDRESS_RE before bare host:port / host variants so forms
-        # like "ipv4:10.0.0.1:9000" are replaced as a single unit when target is "10.0.0.1:9000".
+        # bare absolute UDS socket paths (not preceded by a unix: URI prefix, which
+        # _GRPC_ADDRESS_RE replaces as a single unit) before generic regex redaction, then
+        # run _GRPC_ADDRESS_RE before bare host:port / host variants so forms like
+        # "ipv4:10.0.0.1:9000" are replaced as a single unit when target is "10.0.0.1:9000".
         if is_scheme_target:
             text = re.sub(re.escape(target), "<engine>", text, flags=re.IGNORECASE)
         for uds_path in sorted(set(pre_regex_exact_paths), key=len, reverse=True):
-            text = re.sub(re.escape(uds_path), "<engine>", text, flags=re.IGNORECASE)
+            text = re.sub(
+                rf"(?<!unix:)(?<!unix://){re.escape(uds_path)}",
+                "<engine>",
+                text,
+                flags=re.IGNORECASE,
+            )
         text = _GRPC_ADDRESS_RE.sub("<engine>", text)
         if not is_bare_ipv6_target:
             text = re.sub(re.escape(target), "<engine>", text, flags=re.IGNORECASE)

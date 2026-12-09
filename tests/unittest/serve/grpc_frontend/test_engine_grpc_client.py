@@ -3649,12 +3649,36 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         == "peer fe80::1 and ::1:2 failed"
     )
     assert (
+        redact_addresses("connect to fe80::1:2: connection refused", "[fe80::1]:50051")
+        == "connect to fe80::1:2: connection refused"
+    )
+    assert (
+        redact_addresses("connect to 2001:db8::1:2.", "[2001:db8::1]:50051")
+        == "connect to 2001:db8::1:2."
+    )
+    assert (
+        redact_addresses("peer:2001:db8::1 refused", "[db8::1]:50051") == "peer:2001:db8::1 refused"
+    )
+    assert (
         redact_addresses("ns::1 and ::1ms and fe80::1%enp0s3", "[::1]:50051")
         == "ns::1 and ::1ms and fe80::1%enp0s3"
     )
     assert (
         redact_addresses("peer fe80::1%enp0s3 stayed", "ipv6:[fe80::1%en]:50051")
         == "peer fe80::1%enp0s3 stayed"
+    )
+    assert (
+        redact_addresses("peer fe80::1%eth0.vlan1 stayed", "ipv6:[fe80::1%eth0]:50051")
+        == "peer fe80::1%eth0.vlan1 stayed"
+    )
+    # Bare IPv4:port and hex-only host:port targets still redact bare host occurrences.
+    assert (
+        redact_addresses("connect to 10.0.0.1 failed", "10.0.0.1:50051")
+        == "connect to <engine> failed"
+    )
+    assert (
+        redact_addresses("DNS lookup failed for cafe.beef", "cafe.beef:50051")
+        == "DNS lookup failed for <engine>"
     )
     # Unbracketed ipv6: targets (::1, fd00::1, fe80::1%eth0) route through IPv6 variant logic.
     assert (
@@ -3669,6 +3693,14 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("peer fe80::1%25eth0 refused", "ipv6:fe80::1%eth0")
         == "peer <engine> refused"
     )
+    assert (
+        redact_addresses("dial fe80::1%eth0:50051 refused", "ipv6:[fe80::1%25eth0]:50051")
+        == "dial <engine>:50051 refused"
+    )
+    assert (
+        redact_addresses("fe80::1%eth0:refused", "ipv6:[fe80::1%eth0]:50051") == "<engine>:refused"
+    )
+    assert redact_addresses("peers ipv6:fd00::1,fd00::2 failed") == "peers <engine> failed"
     # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
     assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
     assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
@@ -3680,13 +3712,28 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("peer ipv4:///10.0.0.1:50051,10.0.0.2:50052 failed")
         == "peer <engine> failed"
     )
-    # Exact UDS socket paths containing embedded IP:port are redacted as a single unit.
+    # Exact UDS socket paths containing embedded IP:port are redacted as a single unit while
+    # preserving single-unit replacement across unix:/// vs unix:/ URI forms.
     assert (
         redact_addresses(
             "cannot open /run/private/10.0.0.1:50051.sock",
             "unix:///run/private/10.0.0.1:50051.sock",
         )
         == "cannot open <engine>"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/engine.sock refused",
+            "unix:///run/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/engine.sock refused",
+            "unix:/run/engine.sock",
+        )
+        == "dial <engine> refused"
     )
     # Non-IPv6 bracketed numbers must not be falsely redacted.
     assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
