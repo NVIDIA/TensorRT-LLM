@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from torch import nn
 
 from tensorrt_llm._utils import get_sm_version
@@ -8,6 +9,7 @@ from tensorrt_llm._utils import get_sm_version
 from ....catalog.activation.swiglu import swiglu
 from ....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
+from ..ops.quantized_gemm import h3_fp8_gate_up_swiglu_fp8
 from .linear import Linear, projection_shard_bounds
 
 
@@ -69,6 +71,31 @@ class GatedMLP(nn.Module):
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
 
+    def refresh_quantization_fusions(self) -> None:
+        """Re-evaluate BF16 fused gate_up + SwiGLU eligibility after quantization exclusions."""
+        enable = (
+            not self.gate_up_proj.has_any_quant
+            and not self.down_proj.has_fp8_block_scales
+            and not self.down_proj.has_fp8_qdq
+            and self.gate_up_proj.dtype == torch.bfloat16
+        )
+        self.fuse_bf16_gate_up_swiglu = bool(enable and h3_gate_up_swiglu.available())
+        self._fuse_gate_up_swiglu_static = (
+            self.fuse_bf16_gate_up_swiglu
+            and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
+        )
+
+    def prequant_fp8_input_scale(self) -> torch.Tensor | None:
+        """Return static FP8 input_scale when this MLP accepts pre-quantized FP8 input."""
+        proj = self.gate_up_proj
+        if (
+            proj.has_fp8_qdq
+            and not proj.force_dynamic_quantization
+            and proj.input_scale is not None
+        ):
+            return proj.input_scale
+        return None
+
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
             enabled=self._fuse_gate_up_swiglu_static and self.fuse_bf16_gate_up_swiglu,
@@ -77,6 +104,20 @@ class GatedMLP(nn.Module):
         )
 
     def forward(self, x):
+        if h3_fp8_gate_up_swiglu_fp8.can_use_module(
+            gate_up_proj=self.gate_up_proj,
+            down_proj=self.down_proj,
+            x=x,
+        ):
+            orig_shape = x.shape
+            mid_fp8 = h3_fp8_gate_up_swiglu_fp8(
+                x.reshape(-1, orig_shape[-1]),
+                self.gate_up_proj.weight,
+                self.gate_up_proj.input_scale,
+                self.gate_up_proj.weight_scale,
+                self.down_proj.input_scale,
+            )
+            return self.down_proj(mid_fp8.reshape(*orig_shape[:-1], mid_fp8.shape[-1]))
         if self._can_fuse_gate_up_swiglu_bf16(x):
             h = h3_gate_up_swiglu(x.reshape(-1, x.shape[-1]), self.gate_up_proj.weight)
             return self.down_proj(h.reshape(*x.shape[:-1], h.shape[-1]))

@@ -363,10 +363,12 @@ class Linear(nn.Module):
                 x, scale = native_fp8_per_tensor_quantize(x)
                 scale = scale.float()
             elif (
-                not torch.compiler.is_compiling()
-                and x.dtype == torch.bfloat16
+                x.dtype == torch.bfloat16
                 and x.is_contiguous()
-                and x.numel() >= 1 << 23
+                and x.is_cuda
+                and scale.dtype == torch.float32
+                and scale.numel() == 1
+                and x.numel() >= 1 << 20
             ):
                 x = fp8_static_quantize(x, scale)
             else:
@@ -389,9 +391,13 @@ class Linear(nn.Module):
     def _nvfp4(self, x, bias):
         orig = x.shape
         x = x.reshape(-1, orig[-1])
-        amax = x.abs().amax().float()
-        scale = (448.0 * 6.0) / amax
-        alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+        if self.input_scale is None or self.force_dynamic_quantization:
+            amax = x.abs().amax().float()
+            scale = (448.0 * 6.0) / amax
+            alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+        else:
+            scale = self.input_scale
+            alpha = self.alpha
         q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(

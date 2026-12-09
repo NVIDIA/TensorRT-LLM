@@ -15,7 +15,8 @@
 """Per-tensor static FP8 (E4M3) quantization of a bf16 activation.
 
 Bit-identical to ``static_quantize_e4m3_per_tensor``: both multiply by the correctly rounded
-reciprocal of the scale and round to nearest even, saturating at +-448.
+reciprocal of the scale and round to nearest even, saturating at +-448. Wrapped as an opaque
+``torch.library.custom_op`` so ``torch.compile`` preserves the single vectorized kernel.
 """
 
 import torch
@@ -23,17 +24,62 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-_BLOCK_SIZE = 16384
+_BLOCK_SIZE = 8192
 _NUM_WARPS = 8
 
 
 @triton.jit
 def _fp8_static_quant_kernel(x_ptr, scale_ptr, y_ptr, numel, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < numel
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid * BLOCK_SIZE
+    x_blk = x_ptr + base
+    y_blk = y_ptr + base
+    offs = tl.arange(0, BLOCK_SIZE)
     inv_scale = tldevice.rcp_rn(tl.load(scale_ptr).to(tl.float32))
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    tl.store(y_ptr + offsets, (x * inv_scale).to(y_ptr.dtype.element_ty), mask=mask)
+    if base + BLOCK_SIZE <= numel:
+        x = tl.load(x_blk + offs, eviction_policy="evict_first").to(tl.float32)
+        y = tl.minimum(tl.maximum(x * inv_scale, -448.0), 448.0).to(y_ptr.dtype.element_ty)
+        tl.store(y_blk + offs, y)
+    else:
+        rem = (numel - base).to(tl.int32)
+        mask = offs < rem
+        x = tl.load(x_blk + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        y = tl.minimum(tl.maximum(x * inv_scale, -448.0), 448.0).to(y_ptr.dtype.element_ty)
+        tl.store(y_blk + offs, y, mask=mask)
+
+
+@torch.library.custom_op(
+    "trtllm::visual_gen_fp8_static_quantize",
+    mutates_args=(),
+    device_types="cuda",
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+def _fp8_static_quant_op(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if input.dtype != torch.bfloat16 or not input.is_cuda:
+        raise ValueError(
+            f"visual_gen_fp8_static_quantize expects CUDA bfloat16 input, got {input.dtype} on {input.device}"
+        )
+    if scale.dtype != torch.float32 or scale.numel() != 1 or scale.device != input.device:
+        raise ValueError(
+            "visual_gen_fp8_static_quantize expects 1-element float32 scale on the input device"
+        )
+    output = torch.empty(input.shape, dtype=torch.float8_e4m3fn, device=input.device)
+    numel = input.numel()
+    if numel > 0:
+        _fp8_static_quant_kernel[(triton.cdiv(numel, _BLOCK_SIZE),)](
+            input, scale, output, numel, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS
+        )
+    return output
+
+
+@_fp8_static_quant_op.register_fake
+def _(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    del scale
+    return input.new_empty(input.shape, dtype=torch.float8_e4m3fn)
 
 
 def fp8_static_quant(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -46,11 +92,4 @@ def fp8_static_quant(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     Returns:
         A float8_e4m3fn tensor with the shape of ``input``.
     """
-    assert input.dtype == torch.bfloat16 and input.is_contiguous()
-    assert scale.dtype == torch.float32 and scale.numel() == 1
-    output = torch.empty_like(input, dtype=torch.float8_e4m3fn)
-    numel = input.numel()
-    _fp8_static_quant_kernel[(triton.cdiv(numel, _BLOCK_SIZE),)](
-        input, scale, output, numel, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS
-    )
-    return output
+    return torch.ops.trtllm.visual_gen_fp8_static_quantize(input, scale)
