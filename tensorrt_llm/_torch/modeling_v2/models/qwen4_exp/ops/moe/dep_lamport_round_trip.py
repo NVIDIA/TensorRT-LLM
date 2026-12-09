@@ -803,8 +803,9 @@ def build(
     buffer.view(torch.int16).fill_(_NEG_ZERO)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
-    # raised before it would leave its peers waiting there.
+    # Every rank reaches the readiness all-reduce, its own build failed or not: pre-allocate the
+    # 4-byte vote before fallible assembly so an OOM cannot prevent this rank from voting.
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     built, failure = None, None
     try:
         peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
@@ -813,8 +814,8 @@ def build(
         )
     except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
         failure = e
+        ok.zero_()
     # Every rank holds its buffers and both launches before any of them exchanges a row.
-    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     if failure is not None:
         raise RuntimeError(f"dep_lamport_round_trip: rank {rank} failed to build") from failure
