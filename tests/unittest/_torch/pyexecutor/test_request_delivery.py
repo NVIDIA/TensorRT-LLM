@@ -30,7 +30,7 @@ def _await_single(channel, request_id, timeout, *, shutdown=False, error=None, d
         timeout,
         is_shutdown=lambda: shutdown,
         read_error=lambda: error,
-        mark_error_delivered=(delivered or threading.Event()).set,
+        mark_error_delivered=lambda raised: (delivered or threading.Event()).set(),
     )
 
 

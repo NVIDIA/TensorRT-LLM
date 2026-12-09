@@ -264,6 +264,7 @@ def use_py_mamba_cache_manager() -> bool:
 class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     """Common recurrent views and snapshot planning, independent of algorithms."""
 
+    keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
 
     @property

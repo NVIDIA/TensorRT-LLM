@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import (Any, Collection, Coroutine, Dict, List, NamedTuple,
-                    Optional, Tuple, TypedDict, Union)
+from typing import (Any, Collection, Coroutine, Dict, Iterable, List,
+                    NamedTuple, Optional, Tuple, TypedDict, Union)
 from urllib.parse import urlparse
 
 import numpy as np
@@ -43,6 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -66,15 +68,6 @@ def load_base64_image(parsed_url: str) -> Image.Image:
     content = base64.b64decode(data)
     image = _load_and_convert_image(BytesIO(content))
     return image
-
-
-def load_base64_image_embeds(str_content: str) -> torch.Tensor:
-    content_bytes = base64.b64decode(str_content)
-    with BytesIO(content_bytes) as buf:
-        image_data: torch.Tensor = torch.load(buf,
-                                              weights_only=True,
-                                              map_location="cpu")
-    return image_data
 
 
 # A ``torch.save`` pickle of one tensor is a single call
@@ -489,16 +482,36 @@ def _b64decode_strict(text: str, strip_whitespace: bool = False) -> bytes:
     return b"".join(parts)
 
 
-def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
+def _check_values(tensor: torch.Tensor, max_abs: float) -> None:
+    """Reject NaN, Inf and values outside ``[-max_abs, max_abs]``."""
+    if tensor.numel():
+        # amin/amax propagate NaN and read a strided view in place; Python
+        # floats avoid rounding the bound to the tensor's dtype.
+        dims = tuple(range(tensor.dim()))
+        low = float(torch.amin(tensor, dim=dims))
+        high = float(torch.amax(tensor, dim=dims))
+        if not (-max_abs <= low and high <= max_abs):
+            raise ValueError(f"Tensor payload holds NaN, Inf or values "
+                             f"outside +-{max_abs}.")
+
+
+def load_base64_tensor(data: str,
+                       *,
+                       max_bytes: int,
+                       max_abs: Optional[float] = None) -> torch.Tensor:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
     See :func:`load_base64_tensor_sized`, which also returns the decoded size.
     """
-    return load_base64_tensor_sized(data, max_bytes=max_bytes)[0]
+    return load_base64_tensor_sized(data, max_bytes=max_bytes,
+                                    max_abs=max_abs)[0]
 
 
-def load_base64_tensor_sized(data: str, *,
-                             max_bytes: int) -> tuple[torch.Tensor, int]:
+def load_base64_tensor_sized(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> tuple[torch.Tensor, int]:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
     The payload is never unpickled: its archive and pickle are checked and the
@@ -518,6 +531,8 @@ def load_base64_tensor_sized(data: str, *,
         max_bytes: Upper bound on the decoded ``torch.save`` file, which
             holds about 1.5 KB of records besides the tensor's storage; a
             positive int of at most ``sys.maxsize``.
+        max_abs: If set, NaN, Inf and values whose magnitude exceeds it are
+            refused.
 
     Returns:
         The decoded tensor on CPU, and the size of the decoded ``torch.save``
@@ -575,20 +590,28 @@ def load_base64_tensor_sized(data: str, *,
         raise ValueError(f"Tensor payload is {len(content)} bytes, over the "
                          f"{max_bytes}-byte limit.")
     spec, storage = _read_tensor_archive(content, max_bytes)
-    return storage.view(spec.dtype).as_strided(spec.size, spec.stride,
-                                               spec.offset), len(content)
+    tensor = storage.view(spec.dtype).as_strided(spec.size, spec.stride,
+                                                 spec.offset)
+    if max_abs is not None:
+        _check_values(tensor, max_abs)
+    return tensor, len(content)
 
 
-async def async_load_base64_tensor(data: str, *,
-                                   max_bytes: int) -> torch.Tensor:
+async def async_load_base64_tensor(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> torch.Tensor:
     """Run :func:`load_base64_tensor` off the event loop.
 
     It runs on the media decode executor ``BaseMediaIO`` publishes, else on
     the loop's default executor.
     """
+    kwargs = {} if max_abs is None else {"max_abs": max_abs}
     return await BaseMediaIO._run_in_executor(load_base64_tensor,
                                               data,
-                                              max_bytes=max_bytes)
+                                              max_bytes=max_bytes,
+                                              **kwargs)
 
 
 def load_image(image: Union[str, Image.Image],
@@ -876,6 +899,25 @@ class ConversationMessage(TypedDict, total=False):
     tools: List[Dict[str, Any]]
 
 
+async def gather_or_cancel(*aws: Any) -> List[Any]:
+    """`asyncio.gather` that cancels the others when one fails, then raises."""
+    tasks = [asyncio.ensure_future(aw) for aw in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def close_pending_loads(items: Iterable[Any]) -> None:
+    """Close the never-started load coroutines among `items`."""
+    for item in items:
+        if asyncio.iscoroutine(item):
+            item.close()
+
+
 class MultimodalDataTracker:
     """Tracks and manages multimodal data for both sync and async processing."""
 
@@ -884,6 +926,7 @@ class MultimodalDataTracker:
         model_type: str,
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
         request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
+        charge_embeddings: bool = True,
     ):
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
@@ -898,6 +941,16 @@ class MultimodalDataTracker:
         # `add_data` (skipping `is_embedding=True` items — the interleave
         # manifest addresses raw payload only).
         self._item_order: list[dict[str, Union[str, int]]] = []
+        # The same entries for every item, embeddings included, in send
+        # order; `index` counts both kinds. Placeholder insertion follows it.
+        self._placeholder_order: list[dict[str, Union[str, int]]] = []
+        # Base64 characters charged for the request's embeddings parts so far.
+        self._embedding_payload_chars = 0
+        # Embeddings parts of this request that may decode at once, so one
+        # request cannot queue thousands of jobs on the shared media pool.
+        self.embedding_decode_slots = asyncio.Semaphore(8)
+        # Off when the request's media is discarded, not decoded.
+        self._charge_embeddings = charge_embeddings
         self._multimodal_server_config = multimodal_server_config if multimodal_server_config is not None else MultimodalServerConfig(
         )
         # Per-request override merged with the server default at media-load
@@ -915,8 +968,9 @@ class MultimodalDataTracker:
         """Retrieve all collected multimodal data and embeddings.
 
         All coroutines across all modalities (and across _data/_embeddings) are
-        gathered concurrently in a single asyncio.gather call, so e.g. image
-        downloads and video downloads overlap instead of running sequentially.
+        gathered concurrently, so e.g. image downloads and video downloads
+        overlap instead of running sequentially. The first failure cancels the
+        loads still running and is raised once they have stopped.
         """
 
         async def _retrieve(
@@ -929,7 +983,7 @@ class MultimodalDataTracker:
             if not pairs:
                 return None
             modality_keys, coroutines = zip(*pairs)
-            results = await asyncio.gather(*coroutines)
+            results = await gather_or_cancel(*coroutines)
             out: dict[str, list] = defaultdict(list)
             for modality, result in zip(modality_keys, results):
                 out[modality].append(result)
@@ -939,7 +993,7 @@ class MultimodalDataTracker:
             return None, None
         # _data and _embeddings also gathered concurrently
         with _time_input_processing("media_load"):
-            data_result, embed_result = await asyncio.gather(
+            data_result, embed_result = await gather_or_cancel(
                 _retrieve(self._data), _retrieve(self._embeddings))
         return data_result, embed_result
 
@@ -956,16 +1010,14 @@ class MultimodalDataTracker:
         Placeholder counts and `item_order` are unaffected; `add_data` builds
         both synchronously.
         """
-        self.discard_all()
+        self.close_pending()
         return None, None
 
-    def discard_all(self) -> None:
-        """Close the pending loads without running them, for a caller that raises instead."""
+    def close_pending(self) -> None:
+        """Close the parked loads without running them; see `discard_all_async`."""
         for pending in (self._data, self._embeddings):
             for items in pending.values():
-                for item in items:
-                    if asyncio.iscoroutine(item):
-                        item.close()
+                close_pending_loads(items)
             pending.clear()
 
     def retrieve_all_sync(
@@ -985,6 +1037,32 @@ class MultimodalDataTracker:
 
         return _retrieve(self._data), _retrieve(self._embeddings)
 
+    def charge_embedding_payload(self,
+                                 num_chars: int,
+                                 max_bytes: int,
+                                 *,
+                                 setting: Optional[str] = None,
+                                 min_part_bytes: int = 0) -> None:
+        """Charge a base64 embeddings payload against the request's byte limit.
+
+        Each payload counts as at least `min_part_bytes` decoded bytes, so the
+        limit also bounds how many parts a request carries. Raises
+        `ValueError` once the request's payloads together could decode to more
+        than `max_bytes`, before any of them is decoded. `setting` names where
+        the limit is configured, for the error message.
+        """
+        if not self._charge_embeddings:
+            return
+        self._embedding_payload_chars += max(num_chars, min_part_bytes * 4 // 3)
+        max_chars = 4 * ((max_bytes + 2) // 3)
+        if self._embedding_payload_chars > max_chars:
+            source = f" set by {setting}" if setting else ""
+            floor = (f"; each part counts as at least {min_part_bytes} bytes"
+                     if min_part_bytes else "")
+            raise ValueError(
+                f"Embedding payloads in this request exceed the {max_bytes}-"
+                f"byte limit{source}{floor}.")
+
     def add_data(self,
                  media_type: str,
                  data: Union[Coroutine, Any],
@@ -1000,6 +1078,11 @@ class MultimodalDataTracker:
                 "index": len(self._data[media_type]),
                 "placeholder": placeholder,
             })
+        self._placeholder_order.append({
+            "modality": media_type,
+            "index": current_count - 1,
+            "placeholder": placeholder,
+        })
         (self._embeddings
          if is_embedding else self._data)[media_type].append(data)
         if placeholder:
@@ -1030,13 +1113,33 @@ class MultimodalDataTracker:
         actually emits — preserving per-modality send order as the tie
         break.
         """
+        return self._in_prompt_order(self._item_order)
+
+    def placeholder_order(self,
+                          start: int = 0) -> List[Dict[str, Union[str, int]]]:
+        """`item_order`'s entries for every item, embeddings included.
+
+        Here `index` counts the item's modality across raw media and
+        embeddings alike. `start` drops the items added before it, so a
+        message can order only its own items.
+        """
+        return self._in_prompt_order(self._placeholder_order[start:])
+
+    def num_items(self) -> int:
+        """Number of items added so far, embeddings included."""
+        return len(self._placeholder_order)
+
+    def _in_prompt_order(
+        self, entries: List[Dict[str, Union[str, int]]]
+    ) -> List[Dict[str, Union[str, int]]]:
+        """Sort entries by the template's modality order, if it declares one."""
         prompt_order = MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(
             self._model_type)
         if not prompt_order:
-            return list(self._item_order)
+            return list(entries)
         rank = {m: i for i, m in enumerate(prompt_order)}
         return sorted(
-            self._item_order,
+            entries,
             key=lambda e:
             (rank.get(e["modality"], len(prompt_order)), e["index"]),
         )
@@ -1388,6 +1491,20 @@ def _openai_chat_messages(
     return messages
 
 
+def _strip_internal_message_keys(
+        conversation: list[ConversationMessage]) -> list[dict[str, Any]]:
+    """Return message copies without internal media or content_parts keys.
+
+    Native renderers may deep-copy messages, and pending media coroutines
+    cannot be deep-copied; ``content`` already holds any inserted placeholders.
+    """
+    return [{
+        key: value
+        for key, value in message.items()
+        if key not in ("media", "content_parts")
+    } for message in conversation]
+
+
 def apply_chat_template(
     *,
     model_type: str,
@@ -1445,13 +1562,7 @@ def apply_chat_template(
             raise ChatRejectedError(str(error)) from error
 
     if dispatch.kind == "deepseek_v41":
-        # The native renderer deep-copies messages; omit pending media coroutines
-        # and retain flattened content with its interleaved image placeholders.
-        messages = [{
-            key: value
-            for key, value in message.items()
-            if key not in ("media", "content_parts")
-        } for message in conversation]
+        messages = _strip_internal_message_keys(conversation)
         native_kwargs = dict(chat_template_kwargs or {})
         native_kwargs.update(tokenize=enable_tokenize,
                              add_generation_prompt=add_generation_prompt)
@@ -1476,10 +1587,13 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
         return tokenizer.apply_chat_template(
-            conversation,
+            _strip_internal_message_keys(conversation),
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,
@@ -1586,7 +1700,7 @@ def apply_mm_placeholders(
     placeholder_counts: Dict[str, int],
     mm_data_tracker: "MultimodalDataTracker",
     *,
-    item_order_start: int = 0,
+    placeholder_order_start: int = 0,
     content_format: Optional[ContentFormat] = None,
 ) -> None:
     """Insert this message's multimodal placeholders into its text, in place.
@@ -1623,7 +1737,8 @@ def apply_mm_placeholders(
             model_type,
             message["content"],
             placeholder_counts,
-            item_order=mm_data_tracker.item_order()[item_order_start:],
+            item_order=mm_data_tracker.placeholder_order(
+                placeholder_order_start),
         )
 
 
