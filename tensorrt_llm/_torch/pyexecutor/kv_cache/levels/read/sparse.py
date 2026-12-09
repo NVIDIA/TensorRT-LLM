@@ -29,7 +29,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     ROPE_DIM,
     RecordFormat,
 )
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import get_sm_version, prefer_pinned
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -45,8 +45,23 @@ if TYPE_CHECKING:
 _COPY_BLOCK_ROWS = 32
 _COPY_BLOCK_WIDTH = 128
 _DECODE_BLOCK_ROWS = 4
+_GATHER_GEN_BLOCK_PAIRS = 4
+_GATHER_CTX_BLOCK_KV = 4
+_GATHER_CTX_BLOCK_PAIRS = 1024
 #: Rows DeepSeek-V4's prefill scratch keeps behind its last numbered row, beyond the tail of one KV tile.
 _FMHA_SELECTION_PAD_ROWS = 4
+
+
+def _has_sm100_ptx() -> bool:
+    """Whether the current CUDA device supports SM100 E2M1/E4M3 PTX conversions."""
+    return get_sm_version() >= 100
+
+
+def _format_params(fmt: RecordFormat) -> tuple[int, int, int, int, bool]:
+    """Return (nope_dim, rope_dim, rope_offset, scale_offset, swizzled_scales) for a record format."""
+    if fmt is FP8ROPE:
+        return NOPE_DIM, ROPE_DIM, RECORD_ROPE_OFFSET, RECORD_SCALE_OFFSET, True
+    return DSV4_ROW_DIM, 0, DSV4_SCALE_OFFSET, DSV4_SCALE_OFFSET, False
 
 
 def cache_levels_of(metadata: object) -> Optional["CacheLevelsBatch"]:
@@ -304,6 +319,161 @@ def _fused_gather_two_level_gen_kernel(
                         tl.store(out_idx_ptr, -1)
 
 
+@triton.jit
+def _decode_u16_to_fp8x4_ptx_sm100(p16_u32, sc_u8):
+    """Decode four packed E2M1 nibbles with one E4M3 scale into four E4M3 bytes via SM100 PTX."""
+    sc32 = sc_u8.to(tl.uint32)
+    sc16 = (sc32 | (sc32 << 8)).to(tl.int32)
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+        .reg .b16 p16, sc16, r0, r1;
+        .reg .b8 b0, b1;
+        .reg .b32 h0, h1, sc2;
+        cvt.u16.u32 p16, $1;
+        cvt.u16.u32 sc16, $2;
+        mov.b16 {b0, b1}, p16;
+        cvt.rn.f16x2.e2m1x2 h0, b0;
+        cvt.rn.f16x2.e2m1x2 h1, b1;
+        cvt.rn.f16x2.e4m3x2 sc2, sc16;
+        mul.rn.f16x2 h0, h0, sc2;
+        mul.rn.f16x2 h1, h1, sc2;
+        cvt.rn.satfinite.e4m3x2.f16x2 r0, h0;
+        cvt.rn.satfinite.e4m3x2.f16x2 r1, h1;
+        mov.b32 $0, {r0, r1};
+        }
+        """,
+        constraints="=r,r,r",
+        args=[p16_u32, sc16],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _fused_gather_two_level_gen_ptx_kernel(
+    requests_ptr,
+    indices_ptr,
+    ti_stride0,
+    ti_stride1,
+    table0_ptr,
+    bt0_stride0,
+    bt0_stride1,
+    bt0_cols,
+    stride0,
+    offset0_rows,
+    level0_u32_ptr,
+    pool0_rows,
+    table1_ptr,
+    bt1_stride0,
+    bt1_stride1,
+    bt1_cols,
+    stride1,
+    offset1_rows,
+    pool1_ptr,
+    pool1_rows,
+    scratch_u32_ptr,
+    compact_ptr,
+    compact_stride0,
+    compact_col_offset,
+    num_pairs,
+    width,
+    rows_per_block,
+    HAS_LEVEL1: tl.constexpr,
+    NOPE_DIM_C: tl.constexpr,
+    ROPE_DIM_C: tl.constexpr,
+    RECORD_BYTES_C: tl.constexpr,
+    ROPE_OFFSET_C: tl.constexpr,
+    SCALE_OFFSET_C: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """SM100 fused generation gather over level-0 FP8 rows and level-1 NVFP4 records using PTX decode."""
+    ROW_DIM_C: tl.constexpr = NOPE_DIM_C + ROPE_DIM_C
+    NOPE_U32: tl.constexpr = NOPE_DIM_C // 4
+    ROPE_U32: tl.constexpr = ROPE_DIM_C // 4
+    ROW_U32: tl.constexpr = ROW_DIM_C // 4
+
+    u32_offs = tl.arange(0, NOPE_U32)
+    grp = u32_offs >> 2
+    if SWIZZLED_SCALES:
+        scale_offs = SCALE_OFFSET_C + 8 * (grp & 3) + (grp >> 2)
+    else:
+        scale_offs = SCALE_OFFSET_C + grp
+
+    base_pair = tl.program_id(0) * BLOCK_P
+    for p_idx in range(BLOCK_P):
+        pair = base_pair + p_idx
+        if pair < num_pairs:
+            q_row = pair // width
+            col = pair - q_row * width
+            out_idx_ptr = (
+                compact_ptr + q_row.to(tl.int64) * compact_stride0 + (compact_col_offset + col)
+            )
+            tok = tl.load(
+                indices_ptr + q_row.to(tl.int64) * ti_stride0 + col.to(tl.int64) * ti_stride1
+            )
+            req = tl.load(requests_ptr + q_row)
+            if (tok < 0) | (req < 0):
+                tl.store(out_idx_ptr, -1)
+            else:
+                blk = tok // rows_per_block
+                rem = tok - blk * rows_per_block
+                slot0 = tl.load(
+                    table0_ptr + req.to(tl.int64) * bt0_stride0 + blk.to(tl.int64) * bt0_stride1,
+                    mask=blk < bt0_cols,
+                    other=-1,
+                )
+                if slot0 >= 0:
+                    row0 = slot0.to(tl.int64) * stride0 + offset0_rows + rem
+                    if row0 < pool0_rows:
+                        src0_u32 = level0_u32_ptr + row0 * ROW_U32
+                        dst_u32 = scratch_u32_ptr + pair.to(tl.int64) * ROW_U32
+                        tl.store(dst_u32 + u32_offs, tl.load(src0_u32 + u32_offs))
+                        if ROPE_U32 > 0:
+                            r_u32 = tl.arange(0, ROPE_U32)
+                            tl.store(
+                                dst_u32 + NOPE_U32 + r_u32,
+                                tl.load(src0_u32 + NOPE_U32 + r_u32),
+                            )
+                        tl.store(out_idx_ptr, pair)
+                    else:
+                        tl.store(out_idx_ptr, -1)
+                else:
+                    if HAS_LEVEL1:
+                        slot1 = tl.load(
+                            table1_ptr
+                            + req.to(tl.int64) * bt1_stride0
+                            + blk.to(tl.int64) * bt1_stride1,
+                            mask=blk < bt1_cols,
+                            other=-1,
+                        )
+                        if slot1 >= 0:
+                            row1 = slot1.to(tl.int64) * stride1 + offset1_rows + rem
+                            if row1 < pool1_rows:
+                                rec_ptr = pool1_ptr + row1 * RECORD_BYTES_C
+                                rec_u16 = rec_ptr.to(tl.pointer_type(tl.uint16))
+                                p16 = tl.load(rec_u16 + u32_offs).to(tl.int32)
+                                sc_u8 = tl.load(rec_ptr + scale_offs)
+                                word32 = _decode_u16_to_fp8x4_ptx_sm100(p16, sc_u8)
+                                dst_u32 = scratch_u32_ptr + pair.to(tl.int64) * ROW_U32
+                                tl.store(dst_u32 + u32_offs, word32)
+                                if ROPE_U32 > 0:
+                                    r_u32 = tl.arange(0, ROPE_U32)
+                                    rope_src = (rec_ptr + ROPE_OFFSET_C).to(
+                                        tl.pointer_type(tl.int32)
+                                    )
+                                    tl.store(dst_u32 + NOPE_U32 + r_u32, tl.load(rope_src + r_u32))
+                                tl.store(out_idx_ptr, pair)
+                            else:
+                                tl.store(out_idx_ptr, -1)
+                        else:
+                            tl.store(out_idx_ptr, -1)
+                    else:
+                        tl.store(out_idx_ptr, -1)
+
+
 def fused_gather_two_level_gen(
     requests: torch.Tensor,
     indices: torch.Tensor,
@@ -328,18 +498,54 @@ def fused_gather_two_level_gen(
     num_pairs = num_rows * width
     if num_pairs == 0:
         return
-    if fmt is FP8ROPE:
-        nope_dim, rope_dim = NOPE_DIM, ROPE_DIM
-        rope_offset, scale_offset, swizzled_scales = RECORD_ROPE_OFFSET, RECORD_SCALE_OFFSET, True
-    else:
-        nope_dim, rope_dim = DSV4_ROW_DIM, 0
-        rope_offset, scale_offset, swizzled_scales = DSV4_SCALE_OFFSET, DSV4_SCALE_OFFSET, False
+    nope_dim, rope_dim, rope_offset, scale_offset, swizzled_scales = _format_params(fmt)
     record_bytes, row_dim = fmt.record_bytes, fmt.row_dim
     level0_u8 = level0.view(torch.uint8)
     pool1_u8 = pool1.view(torch.uint8)
     scratch_u8 = scratch.view(torch.uint8)
-    block_p = 4
-    _fused_gather_two_level_gen_kernel[(triton.cdiv(num_pairs, block_p),)](
+    block_p = _GATHER_GEN_BLOCK_PAIRS
+    grid = (triton.cdiv(num_pairs, block_p),)
+    if _has_sm100_ptx():
+        _fused_gather_two_level_gen_ptx_kernel[grid](
+            requests,
+            indices,
+            indices.stride(0),
+            indices.stride(1),
+            table0,
+            table0.stride(0),
+            table0.stride(1),
+            table0.shape[1],
+            stride0,
+            offset0_rows,
+            level0_u8.view(torch.int32),
+            level0_u8.numel() // row_dim,
+            table1,
+            table1.stride(0),
+            table1.stride(1),
+            table1.shape[1],
+            stride1,
+            offset1_rows,
+            pool1_u8,
+            pool1_u8.numel() // record_bytes,
+            scratch_u8.view(torch.int32),
+            compact,
+            compact.stride(0),
+            compact_col_offset,
+            num_pairs,
+            width,
+            rows_per_block,
+            HAS_LEVEL1=has_level1,
+            NOPE_DIM_C=nope_dim,
+            ROPE_DIM_C=rope_dim,
+            RECORD_BYTES_C=record_bytes,
+            ROPE_OFFSET_C=rope_offset,
+            SCALE_OFFSET_C=scale_offset,
+            SWIZZLED_SCALES=swizzled_scales,
+            BLOCK_P=block_p,
+            num_warps=1,
+        )
+        return
+    _fused_gather_two_level_gen_kernel[grid](
         requests,
         indices,
         indices.stride(0),
@@ -377,7 +583,256 @@ def fused_gather_two_level_gen(
         SCALE_OFFSET_C=scale_offset,
         SWIZZLED_SCALES=swizzled_scales,
         BLOCK_P=block_p,
-        num_warps=2,
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _fused_gather_two_level_ctx_ptx_kernel(
+    requests_ptr,
+    indices_ptr,
+    ti_stride0,
+    ti_stride1,
+    starts_ptr,
+    num_requests,
+    table0_ptr,
+    bt0_stride0,
+    bt0_stride1,
+    bt0_cols,
+    stride0,
+    offset0_rows,
+    level0_u32_ptr,
+    pool0_rows,
+    table1_ptr,
+    bt1_stride0,
+    bt1_stride1,
+    bt1_cols,
+    stride1,
+    offset1_rows,
+    pool1_ptr,
+    pool1_rows,
+    scratch_u32_ptr,
+    compact_ptr,
+    compact_stride0,
+    compact_col_offset,
+    total_kv,
+    num_pairs,
+    width,
+    rows_per_block,
+    kv_blocks,
+    HAS_LEVEL1: tl.constexpr,
+    NOPE_DIM_C: tl.constexpr,
+    ROPE_DIM_C: tl.constexpr,
+    RECORD_BYTES_C: tl.constexpr,
+    ROPE_OFFSET_C: tl.constexpr,
+    SCALE_OFFSET_C: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_PAIR: tl.constexpr,
+):
+    """Single-launch SM100 context gather: KV programs fill scratch rows and pair programs write flat offsets."""
+    pid = tl.program_id(0)
+    if pid < kv_blocks:
+        ROW_DIM_C: tl.constexpr = NOPE_DIM_C + ROPE_DIM_C
+        NOPE_U32: tl.constexpr = NOPE_DIM_C // 4
+        ROPE_U32: tl.constexpr = ROPE_DIM_C // 4
+        ROW_U32: tl.constexpr = ROW_DIM_C // 4
+
+        u32_offs = tl.arange(0, NOPE_U32)
+        grp = u32_offs >> 2
+        if SWIZZLED_SCALES:
+            scale_offs = SCALE_OFFSET_C + 8 * (grp & 3) + (grp >> 2)
+        else:
+            scale_offs = SCALE_OFFSET_C + grp
+
+        actual_total = tl.load(starts_ptr + num_requests).to(tl.int64)
+        base_g = pid * BLOCK_KV
+        for k_idx in range(BLOCK_KV):
+            g = base_g + k_idx
+            g_i64 = g.to(tl.int64)
+            if (g < total_kv) & (g_i64 < actual_total):
+                lo = 0
+                hi = num_requests
+                while lo + 1 < hi:
+                    mid = (lo + hi) >> 1
+                    if tl.load(starts_ptr + mid).to(tl.int64) <= g_i64:
+                        lo = mid
+                    else:
+                        hi = mid
+                req = lo
+                tok = (g_i64 - tl.load(starts_ptr + req).to(tl.int64)).to(tl.int32)
+                blk = tok // rows_per_block
+                rem = tok - blk * rows_per_block
+                slot0 = tl.load(
+                    table0_ptr + req.to(tl.int64) * bt0_stride0 + blk.to(tl.int64) * bt0_stride1,
+                    mask=blk < bt0_cols,
+                    other=-1,
+                )
+                if slot0 >= 0:
+                    row0 = slot0.to(tl.int64) * stride0 + offset0_rows + rem
+                    if row0 < pool0_rows:
+                        src0_u32 = level0_u32_ptr + row0 * ROW_U32
+                        dst_u32 = scratch_u32_ptr + g_i64 * ROW_U32
+                        tl.store(dst_u32 + u32_offs, tl.load(src0_u32 + u32_offs))
+                        if ROPE_U32 > 0:
+                            r_u32 = tl.arange(0, ROPE_U32)
+                            tl.store(
+                                dst_u32 + NOPE_U32 + r_u32,
+                                tl.load(src0_u32 + NOPE_U32 + r_u32),
+                            )
+                else:
+                    if HAS_LEVEL1:
+                        slot1 = tl.load(
+                            table1_ptr
+                            + req.to(tl.int64) * bt1_stride0
+                            + blk.to(tl.int64) * bt1_stride1,
+                            mask=blk < bt1_cols,
+                            other=-1,
+                        )
+                        if slot1 >= 0:
+                            row1 = slot1.to(tl.int64) * stride1 + offset1_rows + rem
+                            if row1 < pool1_rows:
+                                rec_ptr = pool1_ptr + row1 * RECORD_BYTES_C
+                                rec_u16 = rec_ptr.to(tl.pointer_type(tl.uint16))
+                                p16 = tl.load(rec_u16 + u32_offs).to(tl.int32)
+                                sc_u8 = tl.load(rec_ptr + scale_offs)
+                                word32 = _decode_u16_to_fp8x4_ptx_sm100(p16, sc_u8)
+                                dst_u32 = scratch_u32_ptr + g_i64 * ROW_U32
+                                tl.store(dst_u32 + u32_offs, word32)
+                                if ROPE_U32 > 0:
+                                    r_u32 = tl.arange(0, ROPE_U32)
+                                    rope_src = (rec_ptr + ROPE_OFFSET_C).to(
+                                        tl.pointer_type(tl.int32)
+                                    )
+                                    tl.store(dst_u32 + NOPE_U32 + r_u32, tl.load(rope_src + r_u32))
+    else:
+        pair_pid = pid - kv_blocks
+        offs = pair_pid * BLOCK_PAIR + tl.arange(0, BLOCK_PAIR)
+        mask = offs < num_pairs
+        q_row = offs // width
+        col = offs - q_row * width
+        tok = tl.load(
+            indices_ptr + q_row.to(tl.int64) * ti_stride0 + col.to(tl.int64) * ti_stride1,
+            mask=mask,
+            other=-1,
+        )
+        req = tl.load(requests_ptr + q_row, mask=mask, other=-1)
+        req_valid = (req >= 0) & (req < num_requests)
+        safe_req = tl.where(req_valid, req, 0)
+        start = tl.load(starts_ptr + safe_req, mask=mask & req_valid, other=0).to(tl.int64)
+        end = tl.load(starts_ptr + safe_req + 1, mask=mask & req_valid, other=0).to(tl.int64)
+        flat_idx = start + tok.to(tl.int64)
+        valid = (
+            mask
+            & req_valid
+            & (tok >= 0)
+            & (tok.to(tl.int64) < (end - start))
+            & (flat_idx < total_kv)
+        )
+        blk = tl.where(valid, tok // rows_per_block, 0)
+        rem = tl.where(valid, tok - blk * rows_per_block, 0)
+        slot0 = tl.load(
+            table0_ptr + safe_req.to(tl.int64) * bt0_stride0 + blk.to(tl.int64) * bt0_stride1,
+            mask=valid & (blk < bt0_cols),
+            other=-1,
+        )
+        row0 = slot0.to(tl.int64) * stride0 + offset0_rows + rem
+        found = (slot0 >= 0) & (row0 < pool0_rows)
+        if HAS_LEVEL1:
+            slot1 = tl.load(
+                table1_ptr + safe_req.to(tl.int64) * bt1_stride0 + blk.to(tl.int64) * bt1_stride1,
+                mask=valid & (slot0 < 0) & (blk < bt1_cols),
+                other=-1,
+            )
+            row1 = slot1.to(tl.int64) * stride1 + offset1_rows + rem
+            found = found | ((slot0 < 0) & (slot1 >= 0) & (row1 < pool1_rows))
+        out_val = tl.where(valid & found, flat_idx.to(tl.int32), -1)
+        tl.store(
+            compact_ptr + q_row.to(tl.int64) * compact_stride0 + (compact_col_offset + col),
+            out_val,
+            mask=mask,
+        )
+
+
+def fused_gather_two_level_ctx(
+    requests: torch.Tensor,
+    indices: torch.Tensor,
+    starts: torch.Tensor,
+    total: int,
+    rows_per_block: int,
+    table0: torch.Tensor,
+    stride0: int,
+    offset0_rows: int,
+    level0: torch.Tensor,
+    table1: torch.Tensor,
+    stride1: int,
+    offset1_rows: int,
+    pool1: torch.Tensor,
+    scratch: torch.Tensor,
+    compact: torch.Tensor,
+    compact_col_offset: int,
+    has_level1: bool,
+    fmt: RecordFormat,
+) -> None:
+    """Single-kernel SM100 context gather when all logical KV rows fit in scratch."""
+    num_rows, width = indices.shape
+    num_pairs = num_rows * width
+    num_requests = starts.shape[0] - 1
+    if total <= 0 or num_requests <= 0:
+        if num_pairs > 0:
+            compact[:, compact_col_offset : compact_col_offset + width].fill_(-1)
+        return
+    nope_dim, rope_dim, rope_offset, scale_offset, swizzled_scales = _format_params(fmt)
+    record_bytes, row_dim = fmt.record_bytes, fmt.row_dim
+    requests = requests.contiguous()
+    starts = starts.contiguous()
+    level0_u8 = level0.view(torch.uint8)
+    pool1_u8 = pool1.view(torch.uint8)
+    scratch_u8 = scratch.view(torch.uint8)
+    kv_blocks = triton.cdiv(total, _GATHER_CTX_BLOCK_KV)
+    pair_blocks = triton.cdiv(num_pairs, _GATHER_CTX_BLOCK_PAIRS)
+    _fused_gather_two_level_ctx_ptx_kernel[(kv_blocks + pair_blocks,)](
+        requests,
+        indices,
+        indices.stride(0),
+        indices.stride(1),
+        starts,
+        num_requests,
+        table0,
+        table0.stride(0),
+        table0.stride(1),
+        table0.shape[1],
+        stride0,
+        offset0_rows,
+        level0_u8.view(torch.int32),
+        level0_u8.numel() // row_dim,
+        table1,
+        table1.stride(0),
+        table1.stride(1),
+        table1.shape[1],
+        stride1,
+        offset1_rows,
+        pool1_u8,
+        pool1_u8.numel() // record_bytes,
+        scratch_u8.view(torch.int32),
+        compact,
+        compact.stride(0),
+        compact_col_offset,
+        total,
+        num_pairs,
+        width,
+        rows_per_block,
+        kv_blocks,
+        HAS_LEVEL1=has_level1,
+        NOPE_DIM_C=nope_dim,
+        ROPE_DIM_C=rope_dim,
+        RECORD_BYTES_C=record_bytes,
+        ROPE_OFFSET_C=rope_offset,
+        SCALE_OFFSET_C=scale_offset,
+        SWIZZLED_SCALES=swizzled_scales,
+        BLOCK_KV=_GATHER_CTX_BLOCK_KV,
+        BLOCK_PAIR=_GATHER_CTX_BLOCK_PAIRS,
+        num_warps=1,
     )
 
 
@@ -517,28 +972,59 @@ class CacheLevelsBatch:
         else:
             requests, table0 = metadata._cached_req_idx_ctx, metadata._cached_block_table_ctx
             table1, has_level1 = self.block_table[:num_contexts], self.ctx_has_level1
-            rows0, rows1 = self._source_rows(
-                requests,
-                topk_indices,
-                tokens_per_block,
-                (table0, page_scale * tokens_per_block, layer_offset),
-                (table1, self.reader.layout.row_offsets[local_layer]),
-                has_level1,
-            )
-            # Drop the layer before's scratch first, so the allocator can reuse it (see the NVFP4 context path).
+            starts = metadata.ctx_kv_indptr[: num_contexts + 1]
+            total = metadata.num_ctx_mla_kv_tokens
+            # Drop the previous layer's scratch first so the allocator can reuse it.
             metadata.nvfp4_mla_context_fp8_scratch = None
-            compact, scratch = self._fill_selected(
-                rows0,
-                rows1,
-                pool,
-                topk_indices,
-                requests,
-                metadata.ctx_kv_indptr[: num_contexts + 1],
-                metadata.num_ctx_mla_kv_tokens,
-                lambda rows: torch.empty(
-                    (rows, 1, pool.shape[-1]), dtype=pool.dtype, device=pool.device
-                ),
-            )
+            if _has_sm100_ptx() and total <= topk_indices.numel():
+                capacity = max(topk, max(total, 0))
+                scratch = torch.empty(
+                    (capacity, 1, pool.shape[-1]), dtype=pool.dtype, device=pool.device
+                )
+                compact = torch.empty(
+                    topk_indices.shape, dtype=torch.int32, device=topk_indices.device
+                )
+                fused_gather_two_level_ctx(
+                    requests,
+                    topk_indices,
+                    starts,
+                    total,
+                    tokens_per_block,
+                    table0,
+                    page_scale * tokens_per_block,
+                    layer_offset * tokens_per_block,
+                    pool,
+                    table1,
+                    self.reader.layout.rows_per_page,
+                    self.reader.layout.row_offsets[local_layer],
+                    self.reader.pool_bytes(),
+                    scratch,
+                    compact,
+                    0,
+                    self._reads_level1(has_level1),
+                    FP8ROPE,
+                )
+            else:
+                rows0, rows1 = self._source_rows(
+                    requests,
+                    topk_indices,
+                    tokens_per_block,
+                    (table0, page_scale * tokens_per_block, layer_offset),
+                    (table1, self.reader.layout.row_offsets[local_layer]),
+                    has_level1,
+                )
+                compact, scratch = self._fill_selected(
+                    rows0,
+                    rows1,
+                    pool,
+                    topk_indices,
+                    requests,
+                    starts,
+                    total,
+                    lambda rows: torch.empty(
+                        (rows, 1, pool.shape[-1]), dtype=pool.dtype, device=pool.device
+                    ),
+                )
             metadata.nvfp4_mla_context_fp8_scratch = scratch
         # Static sparse MLA treats the indices as row offsets from this pointer.
         forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
@@ -872,14 +1358,6 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
                 DSV4_RECORDS,
             )
         else:
-            rows0, rows1 = self._source_rows(
-                requests,
-                local_indices,
-                rows_per_block,
-                (metadata.compress_block_tables[ratio], rows_per_block, 0),
-                (self.block_table, layout.row_offsets[layer_id]),
-                has_level1,
-            )
             request_count = (
                 metadata.num_contexts
                 if input_type == AttentionInputType.context_only
@@ -891,19 +1369,52 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
             lengths = metadata.compressed_kv_lens_cuda[ratio][:request_count].to(torch.int64)
             starts = torch.zeros(request_count + 1, dtype=torch.int64, device=lengths.device)
             starts[1:] = torch.cumsum(lengths, 0)
-            # Sum(floor(kv_len / ratio)) <= floor(sum(kv_len) / ratio): a host-known bound of the rows to number.
-            compact, scratch = self._fill_selected(
-                rows0,
-                rows1,
-                level0,
-                local_indices,
-                requests,
-                starts,
-                total_raw_kv_tokens // ratio,
-                lambda rows: _alloc_dsv4_scratch(rows, local_indices.device),
-                _FMHA_SELECTION_PAD_ROWS,
-            )
-            global_indices[:, -width:] = compact
+            total = total_raw_kv_tokens // ratio
+            # Sum(floor(kv_len / ratio)) <= floor(sum(kv_len) / ratio): host-known upper bound on rows.
+            if _has_sm100_ptx() and total <= local_indices.numel():
+                capacity = max(width, max(total, 0) + _FMHA_SELECTION_PAD_ROWS)
+                scratch = _alloc_dsv4_scratch(capacity, local_indices.device)
+                fused_gather_two_level_ctx(
+                    requests,
+                    local_indices,
+                    starts,
+                    total,
+                    rows_per_block,
+                    metadata.compress_block_tables[ratio],
+                    rows_per_block,
+                    0,
+                    level0,
+                    self.block_table,
+                    layout.rows_per_page,
+                    layout.row_offsets[layer_id],
+                    self.reader.pool_bytes(),
+                    scratch,
+                    global_indices,
+                    global_indices.shape[1] - width,
+                    True,
+                    DSV4_RECORDS,
+                )
+            else:
+                rows0, rows1 = self._source_rows(
+                    requests,
+                    local_indices,
+                    rows_per_block,
+                    (metadata.compress_block_tables[ratio], rows_per_block, 0),
+                    (self.block_table, layout.row_offsets[layer_id]),
+                    has_level1,
+                )
+                compact, scratch = self._fill_selected(
+                    rows0,
+                    rows1,
+                    level0,
+                    local_indices,
+                    requests,
+                    starts,
+                    total,
+                    lambda rows: _alloc_dsv4_scratch(rows, local_indices.device),
+                    _FMHA_SELECTION_PAD_ROWS,
+                )
+                global_indices[:, -width:] = compact
         metadata.nvfp4_compress_fp8_scratch = scratch
         # Static sparse MLA treats the indices as row offsets from this pointer.
         forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
