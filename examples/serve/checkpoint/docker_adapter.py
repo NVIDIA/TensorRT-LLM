@@ -863,32 +863,55 @@ class Adapter:
             "Activated state differs from captured inventory",
         )
         self.get(target, "/ready", {})
-        receipt = {
+        self.require_unpublished()
+        staged = self.journal / "publication-staged.json"
+        _save(staged, self.publication_receipt(target), deadline=self.deadline)
+        _remaining(self.deadline)
+        # Under the adapter lock only the final name authorizes resolution. Never promote on recovery.
+        staged.rename(self.journal / "published.json")
+        _sync_dir(self.journal)
+        return {"target": target, "published": True}
+
+    def publication_receipt(self, target: str) -> dict:
+        return {
+            "version": 2,
             "attempt": self.attempt,
             "template": self.template,
             "target": target,
             "control_port": PORT,
         }
-        _save(self.journal / "published.json", receipt, deadline=self.deadline)
-        confirmation = self.journal / "publication-confirmed.json"
-        _save(confirmation, receipt, deadline=self.deadline)
-        _remaining(self.deadline)
-        # The final name attests to the observed on-time return of both receipt syncs,
-        # not to when persistence of the attestation itself finishes. If missing, fail closed.
-        confirmation.rename(self.journal / "publication-committed.json")
-        _sync_dir(self.journal)
-        return {"target": target, "published": True}
+
+    def require_unpublished(self) -> None:
+        # Legacy partial publications are not evidence of a never-published target.
+        _require(
+            not any(
+                _entry_exists(self.journal / name)
+                for name in (
+                    "published.json",
+                    "publication-confirmed.json",
+                    "publication-committed.json",
+                )
+            ),
+            "Cannot discard published target or replace its publication",
+        )
 
     def resolve(self, target: str) -> dict:
+        receipt = self.read("published.json")
+        expected = self.publication_receipt(target)
+        if "version" not in receipt:
+            del expected["version"]
+            _require(
+                receipt == self.read("publication-committed.json"), "Legacy publication unconfirmed"
+            )
+        else:
+            _require(
+                not _entry_exists(self.journal / "publication-committed.json"),
+                "Conflicting publication formats",
+            )
         _require(
-            self.read("published.json")
-            == self.read("publication-committed.json")
-            == {
-                "attempt": self.attempt,
-                "template": self.template,
-                "target": target,
-                "control_port": PORT,
-            },
+            receipt == expected
+            and not _entry_exists(self.journal / "publication-confirmed.json")
+            and not _entry_exists(self.journal / "publication-staged.json"),
             "Target not published",
         )
         self.destination(target)
@@ -920,9 +943,17 @@ class Adapter:
         return {"preflight_retired": True}
 
     def discard(self) -> dict:
-        _require(
-            not _entry_exists(self.journal / "published.json"), "Cannot discard published target"
-        )
+        self.require_unpublished()
+        if _entry_exists(self.journal / "publication-staged.json", regular=True):
+            target = self.read("target.json")["target"]
+            _require(
+                self.attempt != self.template
+                and _matches(_ID, target)
+                and self.read("restored.json")["stamp"]["container"] == target
+                and self.read("publication-staged.json") == self.publication_receipt(target)
+                and _entry_exists(self.journal / "create-intent", regular=True),
+                "Unconfirmed staged publication; keep the target fenced",
+            )
         if _entry_exists(self.journal / "discarded.json"):
             _require(not _entry_exists(self.broker_pending), "PageBroker transaction unconfirmed")
             _require(self.read("discarded.json") == {"template": self.template}, "Invalid receipt")

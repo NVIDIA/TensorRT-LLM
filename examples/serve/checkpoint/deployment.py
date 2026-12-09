@@ -576,7 +576,7 @@ def _retire_export(name: str, token: str, image: str, cid: str | None) -> None:
         obj["Id"] == cid
         and obj["Name"] == "/" + name
         and obj["Image"] == image
-        and obj["Config"]["Labels"].get(_EXPORT_LABEL) == token
+        and (obj["Config"]["Labels"] or {}).get(_EXPORT_LABEL) == token
         and obj["State"]["Status"] == "created"
         and obj["State"]["Running"] is False
         and obj["State"]["Pid"] == 0
@@ -584,6 +584,15 @@ def _retire_export(name: str, token: str, image: str, cid: str | None) -> None:
         raise ValueError("Export container ownership or stopped state is unconfirmed")
     if _docker("rm", cid, deadline=deadline) != cid:
         raise ValueError("Export container removal is unconfirmed")
+
+
+_SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def _error_detail(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        return f"{exc}: {exc.stderr[-4096:]}"
+    return str(exc)
 
 
 def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
@@ -604,6 +613,7 @@ def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
     name = "warp-export-" + token
     _write(root / "build/export-intent.json", {"name": name, "token": token, "image": image})
     cid = None
+    export_error: Exception | None = None
     try:
         result = _docker(
             "create",
@@ -622,8 +632,19 @@ def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
         _write(root / "build/export.json", {"id": cid, "image": image})
         for destination, src in _ASSETS.items():
             _docker("cp", "-L", f"{cid}:{src}", str(root / destination), deadline=deadline)
+    except _SETUP_ERRORS as exc:
+        export_error = exc
+        raise
     finally:
-        _retire_export(name, token, image, cid)
+        try:
+            _retire_export(name, token, image, cid)
+        except _SETUP_ERRORS as cleanup:
+            if export_error is not None:
+                raise ValueError(
+                    f"Export failed: {_error_detail(export_error)}; "
+                    f"export cleanup failed: {_error_detail(cleanup)}"
+                ) from cleanup
+            raise
     _write(
         root / "deployment.json",
         {
@@ -690,7 +711,7 @@ def _setup_locked(root: Path, gpu: str, storage: Path, deadline: float) -> dict:
     evidence = root / f"setup-{secrets.token_hex(8)}.json"
     try:
         health = _provision(root, gpu, storage, deadline)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except _SETUP_ERRORS as exc:
         _write(
             evidence,
             {
@@ -735,5 +756,5 @@ def main(argv: list[str] | None = None) -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except _SETUP_ERRORS as exc:
         sys.exit(f"WARP deployment: {exc}")

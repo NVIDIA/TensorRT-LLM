@@ -398,7 +398,7 @@ def test_elapsed_capture_deadline_prevents_host_capture(
 @pytest.mark.parametrize(
     "fault", ["preflight-get-failed", "deadline-after-journal", "prepare-reply-lost"]
 )
-def test_prepare_failure_discards_only_after_dispatch(
+def test_prepare_failure_does_not_discard_unconfirmed_source(
     capture, peers: Mock, tmp_path: Path, fault: str
 ) -> None:
     directory = tmp_path / TEMPLATE
@@ -430,8 +430,6 @@ def test_prepare_failure_discards_only_after_dispatch(
         call.engine(1234, KEY),
         call.engine().prepare(TEMPLATE, ANY, PROBE, before_dispatch=ANY, on_send=ANY),
     ]
-    if fault == "prepare-reply-lost":
-        expected.append(call.discard(TEMPLATE))
     if fault != "preflight-get-failed":
         assert pending.is_file()
         assert (directory / "prepare-not-sent.json").exists() == (fault == "deadline-after-journal")
@@ -439,6 +437,67 @@ def test_prepare_failure_discards_only_after_dispatch(
     else:
         assert not directory.exists()
     assert peers.mock_calls == expected
+
+
+@pytest.mark.parametrize("stop", ["custom_preflight", "custom_prepare", "custom_capture"])
+def test_custom_capture_process_death(coordinator: ModuleType, tmp_path: Path, stop: str) -> None:
+    # Exit at a durable claim without running capture's finally or unlocking in Python.
+    child = dedent("""
+        import os, sys
+        from pathlib import Path
+        from unittest.mock import Mock
+        sys.path.insert(0, sys.argv[1])
+        from coordinator import capture, _transaction
+        state, stop, template, source = Path(sys.argv[2]), *sys.argv[3:]
+        host = Mock(bundled=False)
+        host.call.return_value = {"source": source}
+        def prepare(*args, before_dispatch, on_send):
+            before_dispatch()
+            on_send()
+            return {"capture_deadline": 1.0}
+        host.engine.return_value.prepare.side_effect = prepare
+        with _transaction(state, state, template, "capture", 20, bundled=False) as save:
+            def claim(attempt, phase):
+                save(attempt, phase)
+                if phase == stop:
+                    os._exit(77)
+            capture(state, template, source, {"prompt_token_ids":[1], "expected_token_ids":[2,3]},
+                    host, "test", 20, claim=claim)
+    """)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            child,
+            str(Path(coordinator.__file__).parent),
+            str(tmp_path),
+            stop,
+            TEMPLATE,
+            SOURCE,
+        ],
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 77
+    pending = tmp_path / "pending-operation.json"
+    assert json.loads(pending.read_bytes())["command"] == stop
+    assert not (tmp_path / TEMPLATE / "prepare-not-sent.json").exists()
+    host = Mock(bundled=False)
+    host.call.return_value = {"contained": True}
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE, bundled=False)
+    if stop == "custom_prepare":
+        with pytest.raises(RuntimeError, match="outcome unconfirmed"), txn("reconcile", BUDGET):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        assert pending.is_file()
+    else:
+        with txn("reconcile", BUDGET):
+            coordinator._reconcile(tmp_path, tmp_path, TEMPLATE, BUDGET, host)
+        assert not pending.exists()
+    if stop == "custom_capture":
+        host.call.assert_called_once_with("discard", TEMPLATE, TEMPLATE, ANY)
+    else:
+        host.call.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["bundled", "custom", "custom-claim-sync-error"])

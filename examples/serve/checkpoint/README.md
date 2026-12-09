@@ -218,8 +218,9 @@ A separate prepare claim distinguishes that inspection from engine mutation. A r
 preflight does not stop the worker. Retiring a bundled preflight permanently retires its
 template so a delayed bind cannot act on a retry. Use a new source and template for a
 new capture. If a custom adapter's prepare was never sent, do not discard the source.
-Once prepare may have been dispatched, an
-uncertain result requires containment. A manifest alone is not usable. Restore
+For a custom adapter, a pre-dispatch claim can be retired without touching the source.
+Once prepare may have been sent, a lost reply keeps the source fenced. Only a
+confirmed engine prepare permits destructive containment. A manifest alone is not usable. Restore
 also requires the coordinator's record of an on-time capture commit. On failure the bundled
 coordinator keeps the attempt fenced for operator reconciliation. A custom adapter can
 confirm containment synchronously. Neither opens ingress on timeout. If publication might have occurred, do not blindly discard or
@@ -237,8 +238,10 @@ already confirmed publication or request containment of a recorded attempt. A ho
 publication without an on-time coordinator acknowledgment is not enough.
 An uncommitted capture manifest cannot be used, even after containment succeeds.
 For a bundled publish with no confirmed receipt, the adapter can contain an
-unpublished target under its deployment lock. It refuses to discard a target it
-already published. For a custom adapter, reconcile uses matching coordinator records
+unpublished target under its deployment lock. A matching staged receipt can be
+discarded, never promoted by recovery. An atomic rename commits publication.
+A committed receipt, ambiguous legacy publication or unverified target identity
+blocks destructive cleanup. For a custom adapter, reconcile uses matching coordinator records
 to confirm an acknowledged publication; it cannot resolve a live route or safely
 discard a target after a potentially successful publish.
 If the helper is still live, PageBroker transaction cleanup is uncertain, ownership

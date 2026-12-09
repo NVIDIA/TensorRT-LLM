@@ -167,7 +167,10 @@ def _export_container(mod: ModuleType, root: Path, cid: str) -> dict:
     }
 
 
-@pytest.mark.parametrize("fault", ["receipt", "lost-create", "late-create", "running", "foreign"])
+@pytest.mark.parametrize(
+    "fault",
+    ["receipt", "lost-create", "late-create", "running", "exited", "foreign", "both-errors"],
+)
 def test_export_failure_removes_only_verified_stopped_export(
     mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -188,8 +191,12 @@ def test_export_failure_removes_only_verified_stopped_export(
             assert args[-1] == intent["image"] == HOST
             if fault == "receipt":
                 return CID
+            if fault == "both-errors":
+                raise subprocess.CalledProcessError(1, "docker create", stderr="create diagnostic")
             raise TimeoutError("lost create reply")
         if args[:2] == ("container", "ls"):
+            if fault == "both-errors":
+                raise subprocess.CalledProcessError(1, "docker ls", stderr="lookup diagnostic")
             assert f"name=^/{intent['name']}$" in args and "--no-trunc" in args
             return "" if fault == "late-create" else CID
         assert args == ("rm", CID)
@@ -200,6 +207,8 @@ def test_export_failure_removes_only_verified_stopped_export(
         obj = _export_container(mod, root, cid)
         if fault == "running":
             obj["State"].update(Status="running", Running=True, Pid=1)
+        if fault == "exited":
+            obj["State"]["Status"] = "exited"
         if fault == "foreign":
             obj["Config"]["Labels"].clear()
         return obj
@@ -216,9 +225,16 @@ def test_export_failure_removes_only_verified_stopped_export(
     docker = Mock(side_effect=command)
     monkeypatch.setattr(mod, "_docker", docker)
     monkeypatch.setattr(mod, "_write", fail_receipt)
-    error = ValueError if fault in ("running", "foreign") else OSError
-    with pytest.raises(error, match="ownership|lost create|receipt unavailable"):
-        mod._install(root, GPU, trusted_parent / "storage", time.monotonic() + 20)
+    monkeypatch.setattr(mod, "_host", Mock(return_value=trusted_parent / "storage"))
+    error = ValueError if fault in ("running", "exited", "foreign", "both-errors") else OSError
+    with pytest.raises(
+        error, match="ownership|lost create|receipt unavailable|create diagnostic"
+    ) as failure:
+        mod.setup(root, GPU, allow_privileged_host_driver=True)
+    if fault == "both-errors":
+        report = json.loads(next(root.glob("setup-*.json")).read_bytes())
+        for detail in ("docker create", "create diagnostic", "docker ls", "lookup diagnostic"):
+            assert detail in report["error"] and detail in str(failure.value)
     calls = [c.args[0] for c in docker.call_args_list]
     assert ("rm" in calls) == (fault in ("receipt", "lost-create"))
     assert "cp" not in calls and not (root / "deployment.json").exists()
@@ -497,8 +513,9 @@ def test_probe_fails_closed_for_stale_socket_or_bad_response(
             mod._probe(cfg, time.monotonic() + 1)
 
 
+@pytest.mark.parametrize("removal_ack", [True, False])
 def test_setup_builds_once_and_rechecks_on_reuse(
-    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch
+    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch, removal_ack: bool
 ) -> None:
     root = trusted_parent / "installation"
     root.mkdir(mode=0o700)
@@ -544,7 +561,7 @@ def test_setup_builds_once_and_rechecks_on_reuse(
             dest.write_bytes(src.encode())
         elif cmd[0] == "rm":
             assert cmd == ["rm", "e" * 64]
-            return cmd[1]
+            return cmd[1] if removal_ack else ""
         elif cmd[:2] == ["container", "ls"]:
             return ""
         elif cmd[0] == "create":
@@ -575,6 +592,13 @@ def test_setup_builds_once_and_rechecks_on_reuse(
         with pytest.raises(FileNotFoundError, match="containerd socket"):
             mod.setup(root, GPU, allow_privileged_host_driver=True)
         assert not any(root.iterdir()) and not cmds
+    if not removal_ack:
+        with pytest.raises(ValueError, match="removal is unconfirmed"):
+            mod.setup(root, GPU, allow_privileged_host_driver=True)
+        assert copies == expected and (root / "build/export-intent.json").is_file()
+        assert not (root / "deployment.json").exists()
+        assert not any(c[0] == "start" or "--privileged" in c for c in cmds)
+        return
     first = mod.setup(root, GPU, allow_privileged_host_driver=True)
     new_argv = len(cmds)
     assert mod.setup(root, GPU, allow_privileged_host_driver=True) == first
