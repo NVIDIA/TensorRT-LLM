@@ -587,6 +587,63 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
         assert bound.multimodal_hashes == [[9] * 8]
 
 
+@pytest.mark.parametrize("decode_reuse", [False, True])
+def test_decode_places_resent_prompt_embeds_by_the_context_layout(decode_reuse):
+    import torch
+
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.inputs.prompt_embeds import (build_prompt_embeds,
+                                                   remap_prompt_embeds)
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._encode_only = False
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._check_arguments = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._tokenizer = None
+    llm._post_processor_hook = None
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=decode_reuse),
+        mm_encoder_only=False,
+        return_perf_metrics=False,
+        backend="pytorch")
+    sampling = SamplingParams(max_tokens=1)
+    llm._prepare_sampling_params = Mock(return_value=sampling)
+    ids, expanded = [1, 7, 2], [1, 7, 7, 2]
+    embeds, mask = torch.ones(1, 4), [False, False, True]
+    _, snapshot = build_prompt_embeds(ids, embeds, mask)
+    identity = remap_prompt_embeds(snapshot, ids, expanded,
+                                   [(1, 3)]).identity_only()
+    layout = MultimodalInputLayout(expanded, [2], [1], [2], [0, 1], [1], [2])
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  ctx_request_id=1,
+                                  first_gen_tokens=[3],
+                                  opaque_state=b"state",
+                                  multimodal_hashes=[[9] * 8],
+                                  multimodal_positions=[1],
+                                  multimodal_lengths=[2],
+                                  multimodal_input_layout=layout,
+                                  prompt_embeds=identity)
+    with patch.object(RequestOutput, "_from_generation_result"):
+        llm.generate_async(
+            {
+                "prompt_token_ids": ids,
+                "multi_modal_data": {
+                    "image": ["expired.png"]
+                },
+                "prompt_embeds": embeds,
+                "prompt_embeds_mask": mask
+            },
+            sampling,
+            disaggregated_params=handoff)
+    call = llm._executor.generate_async.call_args
+    assert call.args[0] == expanded
+    assert call.kwargs["prompt_embeds"] is identity
+
+
 @pytest.mark.parametrize("postproc", [False, True])
 def test_encoder_reply_preserves_digest_and_handles(postproc):
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,

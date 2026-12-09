@@ -1079,7 +1079,10 @@ class BaseLLM:
 
         if prompt_embeds is not None:
             if multimodal_params is not None:
-                multimodal_input = multimodal_params.multimodal_input
+                # Decode takes its prompt from the context's token layout and
+                # binds an item identity only with block reuse.
+                multimodal_input = multimodal_params.multimodal_input or getattr(
+                    disaggregated_params, "multimodal_input_layout", None)
                 spans = ((multimodal_item_spans(multimodal_input),
                           multimodal_run_spans(multimodal_input))
                          if multimodal_input is not None else ([], []))
