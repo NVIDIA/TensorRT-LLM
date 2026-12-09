@@ -46,7 +46,9 @@ def _check_priority_order(max_wait_s: float | None = None) -> None:
             low = llm.generate_async(prompt, short)
         else:
             low = llm.generate_async(prompt, short, priority=0.1)
-            wait_for_queue(llm, 1)
+        # RPC submission returns before the worker enqueues the request.
+        wait_for_queue(llm, 1)
+        if max_wait_s is not None:
             time.sleep(max_wait_s)
         high = llm.generate_async(prompt, short, priority=0.9)
         wait_for_queue(llm, 2)

@@ -353,10 +353,8 @@ def llm_get_stats_async_test_harness(
                             if drain_until is None:
                                 # Refetch worker snapshots before submitting the next request.
                                 drain_until = time.monotonic() + 0.5
-                            # A proxy iterator only drains its current RPC snapshot.
+                            # Drain every row in this snapshot, even if the fetch deadline passed.
                             stats_stream.set_timeout(0.01)
-                            if time.monotonic() >= drain_until:
-                                break
                 if not pytorch_backend or not received:
                     break
 
