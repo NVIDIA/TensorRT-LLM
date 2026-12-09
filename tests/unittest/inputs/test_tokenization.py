@@ -62,9 +62,15 @@ class TestTokenizePrompt:
         plain = tokenize_prompt(tokenizer, PROMPT, add_special_tokens=False)
         truncated = plain[-3:]
 
-        def run(truncate: Optional[int], expected: list) -> None:
+        def run(truncate: Optional[int], expected: list, sampling: bool = False) -> None:
             try:
                 for _ in range(300):
+                    if sampling:
+                        params = SamplingParams(stop=[PROMPT], bad=[PROMPT])
+                        params._setup_word_ids(tokenizer, add_special_tokens=False)
+                        assert params._stop_word_ids == [expected]
+                        assert params._bad_word_ids == [expected]
+                        continue
                     ids = tokenize_prompt(
                         tokenizer, PROMPT, add_special_tokens=False, truncate_prompt_tokens=truncate
                     )
@@ -74,6 +80,7 @@ class TestTokenizePrompt:
 
         threads = [threading.Thread(target=run, args=(3, truncated)) for _ in range(4)]
         threads += [threading.Thread(target=run, args=(None, plain)) for _ in range(4)]
+        threads += [threading.Thread(target=run, args=(None, plain, True)) for _ in range(4)]
         for thread in threads:
             thread.start()
         for thread in threads:

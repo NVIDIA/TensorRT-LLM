@@ -52,10 +52,9 @@ TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
 }
 
 
-# A fast tokenizer changes its own state to truncate (``enable_truncation``) and a later plain
-# call resets it, which fails with "Already borrowed" when another thread is encoding. Truncating
-# encodes therefore run on a private copy of the tokenizer, one at a time, so the shared
-# tokenizer is never modified.
+# Fast-tokenizer encodes can change truncation/padding state, which fails with
+# "Already borrowed" when another thread is encoding. Stateful encodes run on
+# a private copy under a lock so they cannot mutate the shared tokenizer.
 _TRUNCATING_COPIES: "weakref.WeakKeyDictionary[Any, Tuple[Any, threading.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -93,6 +92,7 @@ def tokenize_prompt(
     add_special_tokens: bool,
     truncate_prompt_tokens: Optional[int] = None,
     prefix_token_cache: Optional[PrefixTokenCache] = None,
+    private_fast_tokenizer: bool = False,
 ) -> List[int]:
     """Tokenize ``prompt`` the way the engine does for a text prompt.
 
@@ -105,16 +105,25 @@ def tokenize_prompt(
         prefix_token_cache: Optional prefix cache. It is consulted only when the
             tokenizer would be called exactly as the cache calls it: no special
             tokens added and no truncation.
+        private_fast_tokenizer: Serialize fast-tokenizer encodes on a private
+            copy, including plain encodes that reset truncation/padding state.
+            This bypasses the prefix cache.
     """
     if tokenizer is None:
         raise ValueError("tokenizer is required to tokenize string prompt")
-    if prefix_token_cache is not None and not add_special_tokens and truncate_prompt_tokens is None:
+    if (
+        prefix_token_cache is not None
+        and not add_special_tokens
+        and truncate_prompt_tokens is None
+        and not private_fast_tokenizer
+    ):
         with nvtx_range_debug("tokenize prompt"), nvtx_range_debug("prefix cache"):
             return prefix_token_cache.encode(tokenizer, prompt)
     kwargs = {}
     private = None
     if truncate_prompt_tokens is not None:
         kwargs = dict(truncation=True, max_length=truncate_prompt_tokens)
+    if truncate_prompt_tokens is not None or private_fast_tokenizer:
         private = _truncating_copy(tokenizer)
     with nvtx_range_debug("tokenize prompt"):
         if private is not None:

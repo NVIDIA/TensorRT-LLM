@@ -382,7 +382,9 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
         finish_reasons: list[str] = []
         submitted = 0
 
-        def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+        def complete(
+            prompt: str, sampling_params: "SamplingParams", prompt_tokens: int
+        ) -> SimpleNamespace:
             cluster.check()
             remaining = deadline - time.monotonic()
             if remaining <= 10:
@@ -408,9 +410,6 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
             assert choice.finish_reason in ("stop", "length"), choice
             finish_reasons.append(choice.finish_reason)
             assert response.usage is not None
-            prompt_tokens = len(
-                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
-            )
             assert response.usage.prompt_tokens == min(prompt_tokens, workload.input_len_mean)
             assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
@@ -436,7 +435,10 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
             nonlocal submitted
             assert not streaming
             submitted += 1
-            future = pool.submit(complete, prompt, sampling_params)
+            prompt_tokens = len(
+                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
+            )
+            future = pool.submit(complete, prompt, sampling_params, prompt_tokens)
 
             def result(timeout: float | None = None) -> SimpleNamespace:
                 remaining = deadline - time.monotonic()
