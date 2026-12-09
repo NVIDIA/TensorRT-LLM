@@ -2746,6 +2746,54 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         epg_errs = [e for e in MPI.COMM_WORLD.allgather(epg_err) if e is not None]
         assert not epg_errs, epg_errs
 
+        # 6h. Direct-P2P external-memory record_stream guard regression (cudaMallocAsync raises
+        #     "ptr not found in ptr_info" on PeerBuffers views): project_lookup must skip
+        #     record_stream on externally owned direct-P2P rows while still recording kv and
+        #     PyTorch-owned fallback alltoallv rows.
+        rs_counts = [2049, 2049]
+        g_rs = torch.Generator().manual_seed(7400 + rank)
+        rs_h = torch.cat(
+            [torch.randint(0, n, (2049, 1), dtype=torch.int64, generator=g_rs) for n in buckets],
+            dim=1,
+        ).to(device)
+        st_rs_p2p = staged_engram.precompute_lookup(rs_h, rs_counts, max_ctas=32, allow_p2p=True)
+        assert isinstance(st_rs_p2p.direct_p2p_info, tuple)
+        rs_chan = st_rs_p2p.direct_p2p_info[0]
+        assert isinstance(rs_chan, ep2_ctx_p2p.Ep2CtxP2pChannel)
+        peer_lo = rs_chan.local_ptr
+        peer_hi = peer_lo + 2 * rs_chan.slot_bytes + 256
+        orig_record_stream = torch.Tensor.record_stream
+        recorded_ptrs: list[int] = []
+
+        def _guarded_record_stream(self_t: torch.Tensor, s: torch.cuda.Stream) -> None:
+            ptr = int(self_t.data_ptr())
+            if peer_lo <= ptr < peer_hi:
+                raise RuntimeError("ptr not found in ptr_info")
+            recorded_ptrs.append(ptr)
+            orig_record_stream(self_t, s)
+
+        with patch.object(torch.Tensor, "record_stream", _guarded_record_stream):
+            kv_rs_p2p = staged_engram.project_lookup(st_rs_p2p).kv
+            staged_engram.sync_event.synchronize()
+            p2p_recorded = list(recorded_ptrs)
+            recorded_ptrs.clear()
+            st_rs_ref = staged_engram.precompute_lookup(
+                rs_h, rs_counts, max_ctas=32, allow_p2p=False
+            )
+            recorded_ptrs.clear()
+            kv_rs_ref = staged_engram.project_lookup(st_rs_ref).kv
+            staged_engram.sync_event.synchronize()
+            ref_recorded = list(recorded_ptrs)
+        rs_err: str | None = None
+        if not torch.equal(kv_rs_p2p, kv_rs_ref):
+            rs_err = f"rank {rank}: guarded record_stream direct-P2P WKV mismatch"
+        elif int(kv_rs_p2p.data_ptr()) not in p2p_recorded:
+            rs_err = f"rank {rank}: direct-P2P kv output was not recorded on Engram stream"
+        elif len(ref_recorded) < 2 or int(kv_rs_ref.data_ptr()) not in ref_recorded:
+            rs_err = f"rank {rank}: fallback alltoallv rows/kv were not recorded on Engram stream"
+        rs_errs = [e for e in MPI.COMM_WORLD.allgather(rs_err) if e is not None]
+        assert not rs_errs, rs_errs
+
         # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
         exchange = adp_exchange.EngramAdpExchange.create(
             mapping,

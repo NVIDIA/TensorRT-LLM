@@ -1019,7 +1019,8 @@ class DeepseekV41Engram(Engram):
                 device=rows.device,
             )
             stream.wait_stream(caller_stream)
-            rows.record_stream(stream)
+            if direct_info is None:
+                rows.record_stream(stream)
             kv.record_stream(stream)
             with torch.cuda.stream(stream):
                 self.kv_proj.forward_packed(rows, out=kv)
