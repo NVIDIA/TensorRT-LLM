@@ -203,8 +203,11 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
     return enabled
 
 
-def bind_mrope_delta_cache(model: nn.Module, num_seq_slots: int) -> torch.Tensor | None:
-    """Bind the same engine-owned delta pool to the target and any one-engine drafter."""
+def maybe_bind_mrope_delta_cache(model: nn.Module, num_seq_slots: int) -> torch.Tensor | None:
+    """Bind the same engine-owned delta pool to the target and any one-engine drafter.
+
+    Returns None without binding when neither uses mRoPE deltas.
+    """
     if not use_mrope(model):
         return None
     consumers = [

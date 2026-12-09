@@ -196,7 +196,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         model_class = self.get_trtllm_model_class()
         model = model_class(model_config, **kwargs).to("cuda")
         slots = max(self.get_kv_cache_config(s)["batch_size"] for s in self.get_scenarios())
-        multimodal.bind_mrope_delta_cache(model, slots)
+        multimodal.maybe_bind_mrope_delta_cache(model, slots)
 
         if load_weights:
             weight_mapper_class = self.get_weight_mapper_class()

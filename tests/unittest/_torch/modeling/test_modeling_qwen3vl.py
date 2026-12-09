@@ -641,7 +641,7 @@ def test_mrope_cache_covers_resident_and_dummy_slots(
 
 @pytest.mark.cpu_only
 def test_standalone_mrope_model_borrows_its_delta_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tensorrt_llm._torch.pyexecutor.engine.multimodal import bind_mrope_delta_cache
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import maybe_bind_mrope_delta_cache
 
     model = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase)
     assert model._mrope_deltas is None
@@ -651,10 +651,10 @@ def test_standalone_mrope_model_borrows_its_delta_cache(monkeypatch: pytest.Monk
     torch.testing.assert_close(
         config["mrope_rotary_cos_sin"], torch.stack((cos, sin), dim=-1).view(1, -1), rtol=0, atol=0
     )
-    cache = bind_mrope_delta_cache(model, 2)
+    cache = maybe_bind_mrope_delta_cache(model, 2)
     assert cache is not None and model._mrope_deltas is cache
     unfused = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase, disable_fuse_rope=True)
-    assert bind_mrope_delta_cache(unfused, 2) is None
+    assert maybe_bind_mrope_delta_cache(unfused, 2) is None
 
 
 @pytest.mark.cpu_only
