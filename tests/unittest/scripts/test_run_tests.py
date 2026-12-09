@@ -1246,14 +1246,14 @@ class RunExitCodeTest(unittest.TestCase):
         self.assertIs(regular.call_args.kwargs["rerun_policy"], policy)
         self.assertIs(isolated.call_args.kwargs["rerun_policy"], policy)
 
-    def test_only_pre_merge_stages_group_tests_by_model(self) -> None:
+    def test_pre_and_post_merge_stages_group_tests_by_model(self) -> None:
         output_dir = _tmp_dir(self)
         rendered = ("regular.txt", "isolate.txt", 1, 0, False)
         for stage, grouped in (
             ("DGX_B200-PyTorch-1", True),
             ("DGX_B200-4_GPUs-PyTorch-1-cbts", True),
-            ("DGX_B200-PyTorch-Post-Merge-1", False),
-            ("GB300-4_GPUs-PyTorch-Post-Merge-2", False),
+            ("DGX_B200-PyTorch-Post-Merge-1", True),
+            ("GB300-4_GPUs-PyTorch-Post-Merge-2", True),
         ):
             with self.subTest(stage=stage):
                 argv = [

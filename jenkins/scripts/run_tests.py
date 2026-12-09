@@ -131,8 +131,8 @@ def run(args):
         durations_path,
         collection_targets,
         output_dir=output_dir,
-        # Model grouping applies to pre-merge stages; post-merge stages keep plain least_duration.
-        split_by_model="Post-Merge" not in stage_name,
+        # Every single-node stage keeps the tests of one model in one shard, back to back.
+        split_by_model=True,
         follower_factor=follower_factor,
     )
     if regular_count == 0 and isolate_count == 0:
