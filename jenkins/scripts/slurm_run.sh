@@ -205,19 +205,27 @@ if [ "${useRunTests:-false}" = "true" ]; then
     for target in ${pytestTargets:-}; do
         runTestsArgs+=(--pytest-target "$target")
     done
-    "${runTestsArgs[@]}"
+    "${runTestsArgs[@]}" || pytest_exit_code=$?
 else
     # Multi-node and perf-sanity launches: pytestCommand carries the test list,
     # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
-    eval $pytestCommand
+    eval "$pytestCommand || pytest_exit_code=\$?"
 fi
-pytest_exit_code=$?
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     _drain_start_ms=$(_run_phase_now_ms)
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
+fi
+
+# Only single-task pytest failures are eligible for a TOT waive check. The refresh
+# also verifies report completeness; this file carries the compute-node GPU SM.
+if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "${SLURM_NTASKS:-1}" -eq 1 ] && \
+        { [ "$pytest_exit_code" -eq 1 ] || \
+          { [ "${useRunTests:-false}" = "true" ] && [ "$pytest_exit_code" -eq 4 ]; }; }; then
+    timeout 10s nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 \
+        > "$jobWorkspace/tot_waive_eligible.txt" || true
 fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"

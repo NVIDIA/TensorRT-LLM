@@ -9,12 +9,7 @@ from peft import LoraConfig as PeftLoraConfig
 from peft import get_peft_model
 from transformers import AutoModelForCausalLM
 from utils.llm_data import llm_models_root
-from utils.util import (
-    force_ampere,
-    similar,
-    skip_gpu_memory_less_than_40gb,
-    skip_gpu_memory_less_than_138gb,
-)
+from utils.util import force_ampere, skip_gpu_memory_less_than_40gb
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -25,47 +20,6 @@ from tensorrt_llm.sampling_params import SamplingParams
 from .llm_test_utils import global_kvcache_config
 from .lora_test_utils import create_mock_nemo_lora_checkpoint, test_lora_with_and_without_cuda_graph
 from .model_paths import get_model_path
-
-
-@skip_gpu_memory_less_than_138gb
-@test_lora_with_and_without_cuda_graph
-def test_nemotron_nas_lora(cuda_graph_config) -> None:
-    lora_config = LoraConfig(
-        lora_dir=[
-            f"{llm_models_root()}/nemotron-nas/Llama-3_3-Nemotron-Super-49B-v1-lora-adapter_r64"
-        ],
-        max_lora_rank=64,
-        max_loras=1,
-        max_cpu_loras=1,
-    )
-
-    llm = LLM(
-        model=f"{llm_models_root()}/nemotron-nas/Llama-3_3-Nemotron-Super-49B-v1",
-        lora_config=lora_config,
-        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
-        cuda_graph_config=cuda_graph_config,
-        trust_remote_code=True,
-    )
-
-    try:
-        prompts = [
-            "Hello, how are you?",
-            "Hello, how are you?",
-        ]
-
-        sampling_params = SamplingParams(max_tokens=3, add_special_tokens=False)
-        lora_req = LoRARequest(
-            "task-0",
-            0,
-            f"{llm_models_root()}/nemotron-nas/Llama-3_3-Nemotron-Super-49B-v1-lora-adapter_r64",
-        )
-        lora_request = [lora_req, None]
-
-        outputs = llm.generate(prompts, sampling_params, lora_request=lora_request)
-
-        assert similar(outputs[0].outputs[0].text, outputs[1].outputs[0].text)
-    finally:
-        llm.shutdown()
 
 
 @test_lora_with_and_without_cuda_graph

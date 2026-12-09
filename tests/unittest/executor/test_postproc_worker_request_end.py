@@ -30,19 +30,19 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm.bindings.executor import FinishReason
-from tensorrt_llm.executor.postproc_worker import PostprocWorker
-from tensorrt_llm.executor.postprocessor_hook import (
+from tensorrt_llm.executor.utils import ErrorResponse
+from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
     PostProcessorHookVerdict,
     apply_post_processor_hook,
     emit,
 )
-from tensorrt_llm.executor.result import (
+from tensorrt_llm.llmapi.engine_client.result import (
     CompletionOutput,
     DetokenizedGenerationResultBase,
     GenerationResult,
 )
-from tensorrt_llm.executor.utils import ErrorResponse
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only

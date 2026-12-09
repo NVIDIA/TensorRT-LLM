@@ -445,7 +445,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          **kwargs)
         self._dtype = self._config.torch_dtype
         self._tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(
-            model_path)
+            model_path, trust_remote_code=trust_remote_code)
         # The text-only path tokenizes with special tokens and the cache
         # without, so their ids match only for a tokenizer that adds none.
         self._init_tokenization_cache(
