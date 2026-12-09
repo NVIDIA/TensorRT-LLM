@@ -64,6 +64,18 @@ _KEY_ROW = 2 * HEAD_DIM + 16  # bytes per BF16 key row in shared memory (16 B ba
 LOG2E = 1.4426950408889634
 
 
+def _pow2_f16_pair(exponent: int) -> int:
+    """Both halves of a 32-bit word set to ``2**exponent`` as normal FP16."""
+    half = (exponent + 15) << 10
+    return half | (half << 16)
+
+
+def _pow2_bf16_pair(exponent: int) -> int:
+    """Both halves of a 32-bit word set to ``2**exponent`` as normal BF16."""
+    half = (exponent + 127) << 7
+    return half | (half << 16)
+
+
 def direct_decode_device_supported(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
 
@@ -435,6 +447,18 @@ def _kernel_type():
         )
 
     @dsl_user_op
+    def ld_shared_v4(addr: Int32, *, loc=None, ip=None):
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
     def st_shared_v4(
         addr: Int32, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None, ip=None
     ) -> None:
@@ -577,6 +601,41 @@ def _kernel_type():
         )
 
     @dsl_user_op
+    def e4m3_scale_f16x2(
+        byte: Int32, inv_scale_f16x2: int, scaled: bool, *, loc=None, ip=None
+    ) -> Int32:
+        """E4M3 byte broadcast to FP16x2, optionally scaled by ``2**-e`` (exact for ``e >= -4``)."""
+        if scaled:
+            return Int32(
+                asm(
+                    T.i32(),
+                    [
+                        Int32(byte).ir_value(loc=loc, ip=ip),
+                        Int32(inv_scale_f16x2).ir_value(loc=loc, ip=ip),
+                    ],
+                    "{\n\t.reg .b16 b;\n\t.reg .b32 h;\n\tcvt.u16.u32 b, $1;\n\t"
+                    "cvt.rn.f16x2.e4m3x2 h, b;\n\tprmt.b32 h, h, h, 0x1010;\n\t"
+                    "mul.rn.f16x2 $0, h, $2;\n\t}",
+                    "=r,r,r",
+                    side_effects=False,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(byte).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 b;\n\t.reg .b32 h;\n\tcvt.u16.u32 b, $1;\n\t"
+                "cvt.rn.f16x2.e4m3x2 h, b;\n\tprmt.b32 $0, h, h, 0x1010;\n\t}",
+                "=r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
     def swa_decode4(w: Int32, scale: Float32, *, loc=None, ip=None):
         """Four E4M3 channels (byte k = channel k) times ``scale`` -> two BF16 pairs."""
         out = asm(
@@ -624,7 +683,7 @@ def _kernel_type():
 
     @dsl_user_op
     def quantize_e4m3_bf16x2(
-        w: Int32, inv_scale: Float32, scale: Float32, scaled: bool, *, loc=None, ip=None
+        w: Int32, inv_scale_bf16x2: int, scale_bf16x2: int, scaled: bool, *, loc=None, ip=None
     ) -> Int32:
         """Both BF16 halves of ``w`` rounded RN/satfinite to E4M3 at ``scale`` (power of two)
         and widened back to BF16: ``E4M3(x * inv_scale) * scale``."""
@@ -634,21 +693,19 @@ def _kernel_type():
                     T.i32(),
                     [
                         Int32(w).ir_value(loc=loc, ip=ip),
-                        Float32(inv_scale).ir_value(loc=loc, ip=ip),
-                        Float32(scale).ir_value(loc=loc, ip=ip),
+                        Int32(inv_scale_bf16x2).ir_value(loc=loc, ip=ip),
+                        Int32(scale_bf16x2).ir_value(loc=loc, ip=ip),
                     ],
-                    "{\n\t.reg .b32 lo_u, hi_u, h;\n\t.reg .f32 f0, f1;\n\t"
+                    "{\n\t.reg .b32 t, h;\n\t.reg .f32 f0, f1;\n\t"
                     ".reg .b16 q8, h0, h1;\n\t"
-                    "shl.b32 lo_u, $1, 16;\n\tand.b32 hi_u, $1, 0xffff0000;\n\t"
-                    "mov.b32 f0, lo_u;\n\tmov.b32 f1, hi_u;\n\t"
-                    "mul.rn.f32 f0, f0, $2;\n\tmul.rn.f32 f1, f1, $2;\n\t"
-                    "cvt.rn.satfinite.e4m3x2.f32 q8, f1, f0;\n\t"
+                    "mul.rn.bf16x2 t, $1, $2;\n\t"
+                    "cvt.rn.satfinite.e4m3x2.bf16x2 q8, t;\n\t"
                     "cvt.rn.f16x2.e4m3x2 h, q8;\n\t"
                     "mov.b32 {h0, h1}, h;\n\t"
                     "cvt.f32.f16 f0, h0;\n\tcvt.f32.f16 f1, h1;\n\t"
-                    "mul.rn.f32 f0, f0, $3;\n\tmul.rn.f32 f1, f1, $3;\n\t"
-                    "cvt.rn.bf16x2.f32 $0, f1, f0;\n\t}",
-                    "=r,r,f,f",
+                    "cvt.rn.bf16x2.f32 t, f1, f0;\n\t"
+                    "mul.rn.bf16x2 $0, t, $3;\n\t}",
+                    "=r,r,r,r",
                     side_effects=False,
                     loc=loc,
                     ip=ip,
@@ -658,11 +715,9 @@ def _kernel_type():
             asm(
                 T.i32(),
                 [Int32(w).ir_value(loc=loc, ip=ip)],
-                "{\n\t.reg .b32 lo_u, hi_u, h;\n\t.reg .f32 f0, f1;\n\t"
+                "{\n\t.reg .b32 h;\n\t.reg .f32 f0, f1;\n\t"
                 ".reg .b16 q8, h0, h1;\n\t"
-                "shl.b32 lo_u, $1, 16;\n\tand.b32 hi_u, $1, 0xffff0000;\n\t"
-                "mov.b32 f0, lo_u;\n\tmov.b32 f1, hi_u;\n\t"
-                "cvt.rn.satfinite.e4m3x2.f32 q8, f1, f0;\n\t"
+                "cvt.rn.satfinite.e4m3x2.bf16x2 q8, $1;\n\t"
                 "cvt.rn.f16x2.e4m3x2 h, q8;\n\t"
                 "mov.b32 {h0, h1}, h;\n\t"
                 "cvt.f32.f16 f0, h0;\n\tcvt.f32.f16 f1, h1;\n\t"
@@ -673,6 +728,143 @@ def _kernel_type():
                 ip=ip,
             )
         )
+
+    @dsl_user_op
+    def main_decode8_e4m3_f16(
+        w: Int32, scale_f16x2: Int32, out_scale_f16x2: int, scaled: bool, *, loc=None, ip=None
+    ):
+        """Eight E2M1 channels scaled by ``scale_f16x2``, rounded RN/satfinite to E4M3 and
+        widened back to BF16 (optionally rescaled by ``out_scale_f16x2``). Exact for
+        ``swa_scale_exponent >= -4``, where every intermediate fits in normal FP16."""
+        rescale = (
+            "mul.rn.f16x2 h0, h0, $6;\n\tmul.rn.f16x2 h1, h1, $6;\n\t"
+            "mul.rn.f16x2 h2, h2, $6;\n\tmul.rn.f16x2 h3, h3, $6;\n\t"
+            if scaled
+            else ""
+        )
+        operands = [Int32(w).ir_value(loc=loc, ip=ip), Int32(scale_f16x2).ir_value(loc=loc, ip=ip)]
+        constraints = "=r,=r,=r,=r,r,r"
+        if scaled:
+            operands.append(Int32(out_scale_f16x2).ir_value(loc=loc, ip=ip))
+            constraints += ",r"
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            operands,
+            "{\n\t.reg .b8 b0, b1, b2, b3;\n\t.reg .b16 q0, q1, q2, q3, x0, x1, x2, x3, x4, x5, x6, x7;\n\t"
+            ".reg .b32 h0, h1, h2, h3;\n\t.reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;\n\t"
+            "mov.b32 {b0, b1, b2, b3}, $4;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h0, b0;\n\tcvt.rn.f16x2.e2m1x2 h1, b1;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h2, b2;\n\tcvt.rn.f16x2.e2m1x2 h3, b3;\n\t"
+            "mul.rn.f16x2 h0, h0, $5;\n\tmul.rn.f16x2 h1, h1, $5;\n\t"
+            "mul.rn.f16x2 h2, h2, $5;\n\tmul.rn.f16x2 h3, h3, $5;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f16x2 q0, h0;\n\tcvt.rn.satfinite.e4m3x2.f16x2 q1, h1;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f16x2 q2, h2;\n\tcvt.rn.satfinite.e4m3x2.f16x2 q3, h3;\n\t"
+            "cvt.rn.f16x2.e4m3x2 h0, q0;\n\tcvt.rn.f16x2.e4m3x2 h1, q1;\n\t"
+            "cvt.rn.f16x2.e4m3x2 h2, q2;\n\tcvt.rn.f16x2.e4m3x2 h3, q3;\n\t"
+            + rescale
+            + "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "mov.b32 {x4, x5}, h2;\n\tmov.b32 {x6, x7}, h3;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            "cvt.f32.f16 f4, x4;\n\tcvt.f32.f16 f5, x5;\n\tcvt.f32.f16 f6, x6;\n\tcvt.f32.f16 f7, x7;\n\t"
+            "cvt.rn.bf16x2.f32 $0, f1, f0;\n\tcvt.rn.bf16x2.f32 $1, f3, f2;\n\t"
+            "cvt.rn.bf16x2.f32 $2, f5, f4;\n\tcvt.rn.bf16x2.f32 $3, f7, f6;\n\t}",
+            constraints,
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
+    def main_decode8_e4m3_f32(
+        w: Int32, scale: Float32, out_scale_bf16x2: int, fmul2: bool, *, loc=None, ip=None
+    ):
+        """FP32-scaled fused E2M1 -> E4M3 -> BF16 decode for ``swa_scale_exponent < -4``
+        (where ``e4m3_scale * 2**-e`` can exceed FP16 max)."""
+        mul_block = (
+            "mov.b64 s2, {$5, $5};\n\t"
+            "mov.b64 p0, {f0, f1};\n\tmul.rn.f32x2 p0, p0, s2;\n\tmov.b64 {f0, f1}, p0;\n\t"
+            "mov.b64 p1, {f2, f3};\n\tmul.rn.f32x2 p1, p1, s2;\n\tmov.b64 {f2, f3}, p1;\n\t"
+            "mov.b64 p2, {f4, f5};\n\tmul.rn.f32x2 p2, p2, s2;\n\tmov.b64 {f4, f5}, p2;\n\t"
+            "mov.b64 p3, {f6, f7};\n\tmul.rn.f32x2 p3, p3, s2;\n\tmov.b64 {f6, f7}, p3;\n\t"
+            if fmul2
+            else "mul.rn.f32 f0, f0, $5;\n\tmul.rn.f32 f1, f1, $5;\n\t"
+            "mul.rn.f32 f2, f2, $5;\n\tmul.rn.f32 f3, f3, $5;\n\t"
+            "mul.rn.f32 f4, f4, $5;\n\tmul.rn.f32 f5, f5, $5;\n\t"
+            "mul.rn.f32 f6, f6, $5;\n\tmul.rn.f32 f7, f7, $5;\n\t"
+        )
+        decls = ".reg .b64 s2, p0, p1, p2, p3;\n\t" if fmul2 else ""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [
+                Int32(w).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+                Int32(out_scale_bf16x2).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+            ".reg .b16 q0, q1, q2, q3, x0, x1, x2, x3, x4, x5, x6, x7;\n\t"
+            ".reg .b32 h0, h1, h2, h3;\n\t.reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;\n\t"
+            + decls
+            + "mov.b32 {b0, b1, b2, b3}, $4;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h0, b0;\n\tcvt.rn.f16x2.e2m1x2 h1, b1;\n\t"
+            "cvt.rn.f16x2.e2m1x2 h2, b2;\n\tcvt.rn.f16x2.e2m1x2 h3, b3;\n\t"
+            "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "mov.b32 {x4, x5}, h2;\n\tmov.b32 {x6, x7}, h3;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            "cvt.f32.f16 f4, x4;\n\tcvt.f32.f16 f5, x5;\n\tcvt.f32.f16 f6, x6;\n\tcvt.f32.f16 f7, x7;\n\t"
+            + mul_block
+            + "cvt.rn.satfinite.e4m3x2.f32 q0, f1, f0;\n\tcvt.rn.satfinite.e4m3x2.f32 q1, f3, f2;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f32 q2, f5, f4;\n\tcvt.rn.satfinite.e4m3x2.f32 q3, f7, f6;\n\t"
+            "cvt.rn.f16x2.e4m3x2 h0, q0;\n\tcvt.rn.f16x2.e4m3x2 h1, q1;\n\t"
+            "cvt.rn.f16x2.e4m3x2 h2, q2;\n\tcvt.rn.f16x2.e4m3x2 h3, q3;\n\t"
+            "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "mov.b32 {x4, x5}, h2;\n\tmov.b32 {x6, x7}, h3;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            "cvt.f32.f16 f4, x4;\n\tcvt.f32.f16 f5, x5;\n\tcvt.f32.f16 f6, x6;\n\tcvt.f32.f16 f7, x7;\n\t"
+            "cvt.rn.bf16x2.f32 h0, f1, f0;\n\tcvt.rn.bf16x2.f32 h1, f3, f2;\n\t"
+            "cvt.rn.bf16x2.f32 h2, f5, f4;\n\tcvt.rn.bf16x2.f32 h3, f7, f6;\n\t"
+            "mul.rn.bf16x2 $0, h0, $6;\n\tmul.rn.bf16x2 $1, h1, $6;\n\t"
+            "mul.rn.bf16x2 $2, h2, $6;\n\tmul.rn.bf16x2 $3, h3, $6;\n\t}",
+            "=r,=r,=r,=r,r,f,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
+    def swa_decode4_e4m3(w: Int32, scale: Float32, fmul2: bool, *, loc=None, ip=None):
+        """Fused scaled-SWA decode rounded RN/satfinite to unit-scale E4M3 and widened to BF16."""
+        mul_block = (
+            "mov.b64 s2, {$3, $3};\n\t"
+            "mov.b64 p0, {f0, f1};\n\tmul.rn.f32x2 p0, p0, s2;\n\tmov.b64 {f0, f1}, p0;\n\t"
+            "mov.b64 p1, {f2, f3};\n\tmul.rn.f32x2 p1, p1, s2;\n\tmov.b64 {f2, f3}, p1;\n\t"
+            if fmul2
+            else "mul.rn.f32 f0, f0, $3;\n\tmul.rn.f32 f1, f1, $3;\n\t"
+            "mul.rn.f32 f2, f2, $3;\n\tmul.rn.f32 f3, f3, $3;\n\t"
+        )
+        decls = ".reg .b64 s2, p0, p1;\n\t" if fmul2 else ""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 2),
+            [Int32(w).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b16 lo, hi, q0, q1, x0, x1, x2, x3;\n\t"
+            ".reg .b32 h0, h1;\n\t.reg .f32 f0, f1, f2, f3;\n\t"
+            + decls
+            + "mov.b32 {lo, hi}, $2;\n\tcvt.rn.f16x2.e4m3x2 h0, lo;\n\tcvt.rn.f16x2.e4m3x2 h1, hi;\n\t"
+            "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            + mul_block
+            + "cvt.rn.satfinite.e4m3x2.f32 q0, f1, f0;\n\tcvt.rn.satfinite.e4m3x2.f32 q1, f3, f2;\n\t"
+            "cvt.rn.f16x2.e4m3x2 h0, q0;\n\tcvt.rn.f16x2.e4m3x2 h1, q1;\n\t"
+            "mov.b32 {x0, x1}, h0;\n\tmov.b32 {x2, x3}, h1;\n\t"
+            "cvt.f32.f16 f0, x0;\n\tcvt.f32.f16 f1, x1;\n\tcvt.f32.f16 f2, x2;\n\tcvt.f32.f16 f3, x3;\n\t"
+            "cvt.rn.bf16x2.f32 $0, f1, f0;\n\tcvt.rn.bf16x2.f32 $1, f3, f2;\n\t}",
+            "=r,=r,r,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 2, loc, ip)
 
     @dsl_user_op
     def swa_decode4_x2(w: Int32, scale: Float32, *, loc=None, ip=None):
@@ -1174,13 +1366,20 @@ def _kernel_type():
             # records rounded at unit scale (swa_fp8 rows are E4M3 already), and the RoPE'd query
             # rounded at 2**q_scale_exponent, each widened back to BF16.
             self.main_quantize = saturate
+            self.main_f16_path = saturate and self.swa_scale_exponent >= -4
             self.main_inv_scale = 2.0**-self.swa_scale_exponent
-            self.main_scale = 2.0**self.swa_scale_exponent
+            self.main_inv_scale_f16x2 = (
+                _pow2_f16_pair(-self.swa_scale_exponent) if self.main_f16_path else 0
+            )
+            self.main_scale_f16x2 = (
+                _pow2_f16_pair(self.swa_scale_exponent) if self.main_f16_path else 0
+            )
+            self.main_scale_bf16x2 = _pow2_bf16_pair(self.swa_scale_exponent) if saturate else 0
             self.swa_quantize = saturate and swa_scaled
             self.q_quantize = saturate
             self.q_scale_exponent = q_scale_exponent if saturate else 0
-            self.q_inv_scale = 2.0**-self.q_scale_exponent
-            self.q_scale = 2.0**self.q_scale_exponent
+            self.q_inv_scale_bf16x2 = _pow2_bf16_pair(-self.q_scale_exponent) if saturate else 0
+            self.q_scale_bf16x2 = _pow2_bf16_pair(self.q_scale_exponent) if saturate else 0
             self.inputs_ready = inputs_ready
             self.main_ready = main_ready and main_width > 0
             self.keys_as_m = keys_as_m
@@ -1517,9 +1716,30 @@ def _kernel_type():
                         st_shared_v4(dst + 16, o4, o5, o6, o7)
                 if const_expr(want & 2):
                     if kinds[i] == 2:
-                        s = e4m3_scale(scale_byte[i])
-                        o0, o1, o2, o3 = self._main8(data[i, 0], s)
-                        o4, o5, o6, o7 = self._main8(data[i, 1], s)
+                        if const_expr(self.main_f16_path):
+                            s16 = e4m3_scale_f16x2(
+                                scale_byte[i],
+                                self.main_inv_scale_f16x2,
+                                self.swa_scale_exponent != 0,
+                            )
+                            o0, o1, o2, o3 = main_decode8_e4m3_f16(
+                                data[i, 0],
+                                s16,
+                                self.main_scale_f16x2,
+                                self.swa_scale_exponent != 0,
+                            )
+                            o4, o5, o6, o7 = main_decode8_e4m3_f16(
+                                data[i, 1],
+                                s16,
+                                self.main_scale_f16x2,
+                                self.swa_scale_exponent != 0,
+                            )
+                        else:
+                            s = e4m3_scale(scale_byte[i])
+                            if const_expr(self.main_quantize):
+                                s = s * Float32(self.main_inv_scale)
+                            o0, o1, o2, o3 = self._main8(data[i, 0], s)
+                            o4, o5, o6, o7 = self._main8(data[i, 1], s)
                         st_shared_v4(dst, o0, o1, o2, o3)
                         st_shared_v4(dst + 16, o4, o5, o6, o7)
                 if const_expr(want & 4):
@@ -1528,36 +1748,20 @@ def _kernel_type():
                         st_shared_v4(dst + 16, Int32(0), Int32(0), Int32(0), Int32(0))
 
         @cute.jit
-        def _quantize_main_pair(self, word):
-            if const_expr(self.swa_scale_exponent != 0):
-                return quantize_e4m3_bf16x2(
-                    word, Float32(self.main_inv_scale), Float32(self.main_scale), True
-                )
-            return quantize_e4m3_bf16x2(word, Float32(1.0), Float32(1.0), False)
-
-        @cute.jit
         def _main8(self, w, s):
-            if const_expr(self.fmul2):
-                o0, o1, o2, o3 = main_decode8_x2(w, s)
-            else:
-                o0, o1, o2, o3 = main_decode8(w, s)
             if const_expr(self.main_quantize):
-                o0 = self._quantize_main_pair(o0)
-                o1 = self._quantize_main_pair(o1)
-                o2 = self._quantize_main_pair(o2)
-                o3 = self._quantize_main_pair(o3)
-            return o0, o1, o2, o3
+                return main_decode8_e4m3_f32(w, s, self.main_scale_bf16x2, self.fmul2)
+            if const_expr(self.fmul2):
+                return main_decode8_x2(w, s)
+            return main_decode8(w, s)
 
         @cute.jit
         def _swa4(self, w, s):
-            if const_expr(self.fmul2):
-                o0, o1 = swa_decode4_x2(w, s)
-            else:
-                o0, o1 = swa_decode4(w, s)
             if const_expr(self.swa_quantize):
-                o0 = quantize_e4m3_bf16x2(o0, Float32(1.0), Float32(1.0), False)
-                o1 = quantize_e4m3_bf16x2(o1, Float32(1.0), Float32(1.0), False)
-            return o0, o1
+                return swa_decode4_e4m3(w, s, self.fmul2)
+            if const_expr(self.fmul2):
+                return swa_decode4_x2(w, s)
+            return swa_decode4(w, s)
 
         @cute.jit
         def _part(
@@ -2645,11 +2849,12 @@ def _kernel_type():
 
         @cute.jit
         def _quantize_q_pair(self, word):
-            if const_expr(self.q_scale_exponent != 0):
-                return quantize_e4m3_bf16x2(
-                    word, Float32(self.q_inv_scale), Float32(self.q_scale), True
-                )
-            return quantize_e4m3_bf16x2(word, Float32(1.0), Float32(1.0), False)
+            return quantize_e4m3_bf16x2(
+                word,
+                self.q_inv_scale_bf16x2,
+                self.q_scale_bf16x2,
+                self.q_scale_exponent != 0,
+            )
 
         @cute.jit
         def _prepare_query(self, tidx, q_addr, sRope):
@@ -2666,9 +2871,14 @@ def _kernel_type():
                     if c < self.q_heads * 64:
                         if c % 64 < plain_chunks:
                             addr = q_addr + (c // 64) * _KEY_ROW + (c % 64) * 16
-                            for w in cutlass.range_constexpr(4):
-                                word = ld_shared_b32(addr + 4 * w)
-                                st_shared_b32(addr + 4 * w, self._quantize_q_pair(word))
+                            w0, w1, w2, w3 = ld_shared_v4(addr)
+                            st_shared_v4(
+                                addr,
+                                self._quantize_q_pair(w0),
+                                self._quantize_q_pair(w1),
+                                self._quantize_q_pair(w2),
+                                self._quantize_q_pair(w3),
+                            )
 
         @cute.jit
         def _rope_query(self, tidx, q_addr, sRope):
