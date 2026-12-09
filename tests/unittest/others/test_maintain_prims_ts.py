@@ -1475,7 +1475,7 @@ def test_upstream_main_recovery_rejects_tampered_proof(world: World, tamper: str
     }
     with pytest.raises(ValueError, match=expected[tamper]):
         m._recover_plan(args, world, m._plan_identity(args, world))
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] == "push" for call in world.git_calls)
 
 
