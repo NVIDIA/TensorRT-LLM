@@ -41,6 +41,10 @@ _MARKER = "injected-by-test_lazy_getattr_errors"
 CASES = [
     ("tensorrt_llm", "AutoConfig", "tensorrt_llm.models.automodel"),
     ("tensorrt_llm", "profiler", "tensorrt_llm.profiler"),
+    ("tensorrt_llm.llmapi", "LLM", "tensorrt_llm.llmapi.llm"),
+    ("tensorrt_llm.llmapi", "llm", "tensorrt_llm.llmapi.llm"),
+    ("tensorrt_llm._torch", "LLM", "tensorrt_llm._torch.llm"),
+    ("tensorrt_llm._torch", "llm", "tensorrt_llm._torch.llm"),
     (
         "tensorrt_llm._torch.models",
         "Starcoder2ForCausalLM",

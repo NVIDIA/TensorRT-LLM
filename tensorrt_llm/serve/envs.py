@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     TLLM_ENGINE_READY_TIMEOUT: Optional[str]
     TLLM_ENGINE_CONTROL_TIMEOUT: Optional[str]
     TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG: bool
+    TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -608,6 +609,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Include gRPC endpoint and session_id debug fields in server_info when set to "
             "1, true, yes, or on."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_MM_EMBEDS_MAX_BYTES",
+        "deploy",
+        _raw("TRTLLM_MM_EMBEDS_MAX_BYTES"),
+        default="unset (256 MiB)",
+        description=(
+            "Per-request byte limit on decoded image/video embedding payloads in chat and "
+            "Responses requests."
         ),
     ),
 )
