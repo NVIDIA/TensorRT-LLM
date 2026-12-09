@@ -697,6 +697,8 @@ class UlyssesAttention(AttentionBackend):
             return None
         if type(backend) is CuDNNAttention:
             return None
+        if type(backend) is not CuTeDSLAttention:
+            return f"{type(backend).__name__} has no CE head-group adapter"
         quant = backend.quant_attention_config
         # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
         # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
