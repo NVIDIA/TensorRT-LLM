@@ -37,6 +37,11 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
+from .components.fp8_scenario import (
+    FP8_SCENARIOS,
+    cleanup_fp8_transformer,
+    initialize_fp8_transformer,
+)
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -44,6 +49,7 @@ from .components.vae import (
     _prepare_vae_decoder,
     decode_audio,
     decode_video,
+    install_audio_vae_cuda_graph,
 )
 from .ops.vsa import build_h3_vsa_metadata
 from .packing import (
@@ -189,6 +195,8 @@ class H3PipelineBase(BasePipeline):
     ) -> Iterator[None]:
         """Back persistent H3 allocations while keeping warmup outside the pool."""
         config = self.pipeline_config
+        if getattr(self, "_h3_scenario", None) in FP8_SCENARIOS:
+            raise ValueError("Static FP8 H3 scenarios do not support sleep/wake")
         self._check_sleep_world_size()
         if config.cpu_offload_config.enable or config.cuda_graph.enable:
             raise ValueError(
@@ -370,6 +378,10 @@ class H3PipelineBase(BasePipeline):
     def post_load_weights(self) -> None:
         super().post_load_weights()
         self._configure_scheduler_shifts()
+        scenario = getattr(self, "_h3_scenario", None)
+        fp8_scenario = scenario in FP8_SCENARIOS
+        if fp8_scenario:
+            initialize_fp8_transformer(self.transformer, scenario)
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (
                 self.offloader.requested_components() if hasattr(self, "offloader") else set()
@@ -379,13 +391,23 @@ class H3PipelineBase(BasePipeline):
                 or getattr(self, "_sleep_manager", None) is not None
                 or "vae" in offloaded
             )
-            _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
+            if fp8_scenario:
+                if managed_vae:
+                    raise ValueError("FP8 H3 scenarios require resident VAE weights")
+                _prepare_vae_decoder(
+                    self.vae,
+                    fp8_ulysses_size=1 if scenario == "fp8_sm107_u1" else 4,
+                )
+            else:
+                _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
             removed = _prepare_audio_vae_decoder(self.audio_vae)
             if removed:
                 logger.info(
                     f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
                 )
+            if fp8_scenario:
+                install_audio_vae_cuda_graph(self.audio_vae, self.device)
 
     def _configure_scheduler_shifts(self):
         pass
@@ -756,6 +778,8 @@ class H3PipelineBase(BasePipeline):
         return stream
 
     def cleanup(self) -> None:
+        if getattr(self, "_h3_scenario", None) in FP8_SCENARIOS:
+            cleanup_fp8_transformer(self.transformer)
         self._audio_decode_stream = None
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None

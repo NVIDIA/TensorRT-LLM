@@ -82,8 +82,13 @@ def configure_u4_video_vae_post_load(
     """Convert Video VAE decoder transformer Linears to tiled FP8 on SM103/SM107 after weights load."""
     if not enable_fp8 or vae is None or not _is_supported_fp8_vae_cuda(device):
         return False
+    if getattr(vae.decoder, "_h3_fp8_prepared", False):
+        return True
+    if getattr(vae.decoder, "_fused_vae_norms_installed", False):
+        raise ValueError("FP8 VAE preparation requires the original separate Q/K/V modules")
     qtile = _VAE_FP8_QTILE_U4 if int(ulysses_size) >= 4 else _VAE_FP8_QTILE_U1
     prepare_fp8_decoder(vae.decoder, mlp_tile=_VAE_FP8_TILE, q_tile=qtile)
+    vae.decoder._h3_fp8_prepared = True
     logger.info(f"MiniMax-H3 FP8 U4 Video VAE decoder converted to FP8 (ulysses={ulysses_size})")
     return True
 
@@ -630,14 +635,32 @@ def install_fused_vae_ffn(
     return selected
 
 
-def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool = True) -> None:
+def _prepare_vae_decoder(
+    vae: TiledAutoencoderKLMiniMaxH3,
+    *,
+    cache_rope: bool = True,
+    fp8_ulysses_size: int | None = None,
+) -> None:
     """Prepare the FP16 video decoder, install fused CuTe-DSL/Triton/QuACK kernels, and calibrate tile batches."""
     vae.decoder._cache_rope_tables = cache_rope
     for module in vae.decoder.modules():
         if isinstance(module, torch.nn.Linear):
             module.to(torch.float16)
-    install_fused_vae_norms(vae.decoder, cross_block_fusion=True)
-    install_fused_vae_ffn(vae.decoder, backend="auto", tuned=False)
+    if fp8_ulysses_size is None:
+        install_fused_vae_norms(vae.decoder, cross_block_fusion=True)
+        install_fused_vae_ffn(vae.decoder, backend="auto", tuned=False)
+    else:
+        device = next(vae.decoder.parameters()).device
+        configure_u4_video_vae_pre_load(vae, device)
+        if not configure_u4_video_vae_post_load(vae, device, ulysses_size=fp8_ulysses_size):
+            raise ValueError("The admitted FP8 scenario requires a resident SM103/SM107 VAE")
+        if fp8_ulysses_size == 1:
+            vae.enable_tiling(
+                tile_sample_min_height=288,
+                tile_sample_min_width=272,
+                tile_sample_min_overlap_height=32,
+                tile_sample_min_overlap_width=32,
+            )
     vae.calibrate_tile_decode_memory()
 
 

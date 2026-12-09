@@ -4,14 +4,16 @@
 
 from __future__ import annotations
 
-import os
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from tensorrt_llm.logger import logger
 
-from .transformer import MiniMaxH3Transformer3DModel, MiniMaxH3TransformerBlock
+from ..ops import fp8_u1 as ops
+
+if TYPE_CHECKING:
+    from .transformer import MiniMaxH3Transformer3DModel
 
 __all__ = ["Fp8UlyssesMlpMixin", "initialize_block_ops"]
 
@@ -54,7 +56,7 @@ def _supported_shard(
     )
 
 
-class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
+class Fp8UlyssesMlpMixin(torch.nn.Module):
     """Replace the FFN epilogue on the compiled SM107 U4 path."""
 
     _u4_ffn_precision: _Precision | None = None
@@ -89,9 +91,9 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
             or torch.is_grad_enabled()
             or not _supported_shard(hidden_states, norm_hidden_states, mod, adaln_indices)
         ):
-            return self._stock_mlp_residual(hidden_states, norm_hidden_states, mod, adaln_indices)
-
-        from ..ops import fp8_u1 as ops
+            return Fp8UlyssesMlpMixin._stock_mlp_residual(
+                self, hidden_states, norm_hidden_states, mod, adaln_indices
+            )
 
         ff = self.ff
         gate, down = ff.gate_up_proj, ff.down_proj
@@ -196,13 +198,6 @@ def initialize_block_ops(transformer: MiniMaxH3Transformer3DModel) -> None:
     if block_dtypes != {torch.float8_e4m3fn, torch.bfloat16}:
         return
 
-    try:
-        # On other architectures the U4 pipeline can load without the optional SM107 kernels.
-        from ..ops import fp8_u1 as ops
-    except ImportError as error:
-        logger.warning(f"MiniMax-H3 U4 is using the stock FFN: {error}")
-        return
-
     gate_up_swiglu, projection_residual = ops.gate_up_swiglu, ops.projection_residual
     device_index = device.index
     assert device_index is not None
@@ -212,12 +207,13 @@ def initialize_block_ops(transformer: MiniMaxH3Transformer3DModel) -> None:
         return
 
     for precision, dtype in (("fp8", torch.float8_e4m3fn), ("bf16", torch.bfloat16)):
-        if precision == "fp8" and os.getenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM") == "1":
-            continue
         eligible = [
             block
             for block in blocks
-            if isinstance(block, Fp8UlyssesMlpMixin)
+            if (
+                isinstance(block, Fp8UlyssesMlpMixin)
+                or getattr(block, "_h3_scenario", None) == "fp8_sm103_107_u4"
+            )
             and block._u4_ffn_precision is None
             and _eligible(block, dtype, device)
         ]
