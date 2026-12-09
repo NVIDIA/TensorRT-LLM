@@ -5619,11 +5619,58 @@ _CD_FC2_TACTIC_MAP = {
 }
 
 
-def _dep_cd_exec_tables(core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, tile: int = 128):
-    fc1, fc2, fc2_fin = _dep_cd_runners(core, tile)
-    _fp4 = torch.float4_e2m1fn_x2
+def _load_fc12_bridge():
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import fc12_bridge
+
+    return fc12_bridge
+
+
+def _dep_cd_exec_tables(
+    core,
+    L,
+    xq,
+    xsf,
+    t2e,
+    t2lim,
+    p2e,
+    e2p,
+    live,
+    wts,
+    out,
+    tile: int = 128,
+    layer_idx: int | None = None,
+):
     m = xq.shape[0]
     p2e_use = p2e[: t2e.shape[0] * tile]
+    _layout = getattr(core, "_fc12_layouts", {}).get(L.fc1_w.data_ptr(), "up64_gate64")
+    _fc12_ready = getattr(core, "_fc12_ready", False)
+    if tile == 128 and (
+        _layout == "gate16_up16"
+        or (
+            _fc12_ready
+            and out is None
+            and m < int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
+        )
+    ):
+        _fb = getattr(core, "_fc12_bridge_mod", None)
+        if _fb is None:
+            _fb = _load_fc12_bridge()
+            core._fc12_bridge_mod = _fb
+        y = _fb.run_dep_fused_fc12(
+            core, L, xq, xsf, t2e, t2lim, p2e_use, live, tile=tile, layer_idx=layer_idx
+        )
+        if out is None:
+            return _Unfinalized(y, wts, e2p.view(m, core.topk))
+        moe_unpermute_inplace(
+            permuted_input=y,
+            output=out,
+            expanded_idx_to_permuted_idx=e2p.view(m, core.topk),
+            topk_scales=wts.float(),
+        )
+        return out
+    assert _layout == "up64_gate64", f"v34 fc1 requires up64_gate64 layout (got {_layout})"
+    fc1, fc2, fc2_fin = _dep_cd_runners(core, tile)
+    _fp4 = torch.float4_e2m1fn_x2
     _fc1_tac = _CD_FC1_TACTIC_MAP.get(
         os.environ.get("TRTLLM_QWEN4_EXP_CD_FC1_TACTIC", "128x256_1x1"),
         ((128, 256), (1, 1), False),
@@ -5767,7 +5814,9 @@ def _dep_cd_exec_ids(
         local_num_experts=core.local_experts,
         tile_tokens_dim=tile,
     )
-    return _dep_cd_exec_tables(core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, tile=tile)
+    return _dep_cd_exec_tables(
+        core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, tile=tile, layer_idx=layer_idx
+    )
 
 
 def _moe_layer_scalars_cd(
@@ -11191,7 +11240,7 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
         )
         v = st.views[g][layer]
         return _dep_cd_exec_tables(
-            core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile
+            core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile, layer_idx=layer
         )
     assert not _dep_cutedsl_moe_enabled(core), (
         "DEP_CUTEDSL_MOE weights cannot run TRTLLM-GEN prerouted"
@@ -11876,6 +11925,148 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     return ""
 
 
+def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
+    """Eagerly verify and preload SM103 fused FC1+SwiGLU+FC2 BEFORE CUDA graph capture."""
+    if getattr(core, "_fc12_ready", False):
+        return
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    dist = Distributed.get(core.mapping)
+    try:
+        fb = _load_fc12_bridge()
+        core._fc12_bridge_mod = fb
+    except Exception as e:
+        notes.append(f"DEP_FUSED_FC12 unavailable: {type(e).__name__}: {e}")
+        return
+    gate_max = fb.fc12_max_m()
+    fc12_rows = sorted(
+        g for g in a2a.routed if g < gate_max and int(a2a.states[g].tactics[g][0]) == 128
+    )
+    if not fc12_rows:
+        notes.append(f"DEP_FUSED_FC12 skipped: no routed rows < {gate_max} with tile=128")
+        return
+    max_g_served = max(a2a.routed)
+    dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
+    if max_g_served >= gate_max and not dual_copy:
+        notes.append(
+            f"DEP_FUSED_FC12 skipped: mixed buckets max_g={max_g_served} >= {gate_max}; "
+            "set TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY=1 to opt into dual weight copy"
+        )
+        return
+
+    L0 = core._decode._layers[0]
+    err = ""
+    worst_md = 0.0
+    worst_cos = 1.0
+    gen = torch.Generator(device=device)
+    gen.manual_seed(20261209 + core.dp_rank)
+    try:
+        for g in fc12_rows:
+            r = g // core.dp_size
+            x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(
+                torch.bfloat16
+            )
+            lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(
+                torch.bfloat16
+            )
+            use_fdisp = a2a.fused_disp is not None and r in a2a.fused_disp_bufs
+            if use_fdisp:
+                rxq, rxsf, rids, rwts = a2a.fused_disp_bufs[r]
+                _l0_lut = (
+                    core._eplb544_luts[0]
+                    if getattr(core, "_eplb544_luts", None) is not None
+                    else None
+                )
+                gx, gsf, gid, gw = a2a.fused_disp.run_fused(
+                    lg_t,
+                    x_t,
+                    L0.moe_gscale,
+                    r,
+                    rxq,
+                    rxsf,
+                    rids,
+                    rwts,
+                    lut_buf=_l0_lut,
+                    zc_par=0,
+                )
+            else:
+                ids_r, wts_r = renorm_moe_routing_op(
+                    lg_t, topk=core.topk, output_dtype=torch.bfloat16
+                )
+                ids_r = _eplb544_map_ids(
+                    core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
+                ).contiguous()
+                xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
+                xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
+                gx, gsf, gid, gw = a2a.comm.dispatch(
+                    xq_r, xsf_r, ids_r, wts_r.contiguous(), [r] * core.dp_size
+                )
+                gx = gx.view(xq_r.dtype)
+            # Reference: v34 dual-kernel -> fold_combine
+            core._fc12_ready = False
+            unfin_ref = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
+            ref = a2a.fold.run(r, r, None, unfin_ref, None, None, core.eps, close_cpp=False).clone()
+            torch.cuda.synchronize(device)
+            # Candidate: SM103 FC12 -> fold_combine across 2 consecutive epochs
+            core._fc12_ready = True
+            for _ep in range(2):
+                unfin_got = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
+                got = a2a.fold.run(r, r, None, unfin_got, None, None, core.eps, close_cpp=False)
+                torch.cuda.synchronize(device)
+                if not torch.isfinite(got).all():
+                    err = f"non-finite output at g={g} ep={_ep}"
+                    break
+                md = float((got.float() - ref.float()).abs().max().item())
+                ref_max = float(ref.float().abs().max().item())
+                cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        got.float().reshape(1, -1), ref.float().reshape(1, -1)
+                    ).item()
+                )
+                worst_md = max(worst_md, md)
+                worst_cos = min(worst_cos, cos)
+                if cos < 0.999 or md > max(0.35, 0.12 * ref_max):
+                    err = (
+                        f"mismatch at g={g} ep={_ep}: max_diff={md:.4g} "
+                        f"ref_max={ref_max:.4g} cos={cos:.6f}"
+                    )
+                    break
+            if err:
+                break
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+    finally:
+        core._fc12_ready = False
+        fb.clear_fc12_repacked(core, L0)
+
+    errs = [e for e in dist.tp_allgather(err) if e]
+    if errs:
+        notes.append(f"DEP_FUSED_FC12 rejected: {errs[0]}")
+        return
+
+    # Eagerly repack all layers (in-place when max_g_served < gate_max) and pre-allocate
+    # workspace before CUDA graph capture.
+    max_tiles = max(int(a2a.states[g].views[g][0][2].shape[0]) for g in fc12_rows)
+    preload_err = ""
+    try:
+        ok = fb.preload_core_fc12(core, max_g_served=max_g_served, max_m_hint=max_tiles * 128)
+        if not ok:
+            preload_err = "preload_core_fc12 returned False"
+    except Exception as e:
+        preload_err = f"{type(e).__name__}: {e}"
+    perrs = [e for e in dist.tp_allgather(preload_err) if e]
+    if perrs:
+        notes.append(f"DEP_FUSED_FC12 preload failed: {perrs[0]}")
+        return
+    core._fc12_ready = True
+    if core.mapping.rank == 0:
+        logger.info(
+            f"DEP_FUSED_FC12 engaged: rows={fc12_rows}, "
+            f"in_place={getattr(core, '_fc12_in_place', False)}, "
+            f"max_diff={worst_md:.4g}, cos={worst_cos:.6f}"
+        )
+
+
 def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     """`DP_MOE_A2A_LEVERS_ENV` at build (after the route front and the packed gather): `order` as
     set; `front` compiled and checked (`_dp_a2a_front_check`) at every own row count a CUDA-graph
@@ -11988,6 +12179,13 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     wide_rows = own_tables
     if want & {"fin", "inject"}:
         _dp_a2a_fold_build(core, a2a, want, own, device, notes)
+    if (
+        _dep_cutedsl_moe_enabled(core)
+        and os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "0") == "1"
+        and a2a.fold is not None
+        and a2a.routed
+    ):
+        _dp_a2a_fc12_build(core, a2a, device, notes)
     folded = {f for forms in a2a.fold_rows.values() for f in forms}
     a2a.levers = frozenset(
         ({"order"} & want)
