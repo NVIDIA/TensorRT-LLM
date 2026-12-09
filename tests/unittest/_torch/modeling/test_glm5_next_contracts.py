@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     glm5_next_tp_reduces,
 )
 from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
+    Glm5NextInputProcessor,
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
@@ -98,6 +99,10 @@ def test_registered_vlm_text_forward():
                 parameter.normal_(0, 0.05)
 
     assert isinstance(model.llm, Glm5NextForCausalLM)
+    # The model fuses exactly the token ids that the input processor declares.
+    processor = object.__new__(Glm5NextInputProcessor)
+    processor._config = config
+    assert model.multimodal_token_ids.tolist() == processor.get_mm_token_ids().tolist()
     assert len(model.llm.model.layers) == 1
     layer = model.llm.model.layers[0].self_attn
     assert isinstance(layer, Glm5NextSparseAttention)
