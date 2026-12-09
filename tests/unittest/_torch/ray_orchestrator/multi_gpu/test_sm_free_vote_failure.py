@@ -107,7 +107,7 @@ class VoteWorker:
 @pytest.mark.gpu2
 @pytest.mark.parametrize("fault", ["put_error", "missing_peer", "blocked_receiver"])
 def test_live_vote_failure_stops_worker_group(fault, setup_ray_cluster):
-    from tensorrt_llm.executor.ray.executor import RayExecutor
+    from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
     from tensorrt_llm.executor.utils import EngineDeadError
 
     worker = VoteWorker.options(runtime_env={"env_vars": {"TLLM_DISABLE_MPI": "1"}})

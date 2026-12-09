@@ -621,7 +621,7 @@ def test_activation_stops_every_rank_before_the_next_rendezvous(monkeypatch, fai
 def test_native_rendezvous_failure_stops_all_ray_workers(monkeypatch, asynchronous):
     ray = pytest.importorskip("ray")
 
-    from tensorrt_llm.executor.ray.executor import RayExecutor
+    from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 
     fabric = sfv._CudaFabric.__new__(sfv._CudaFabric)
     fabric._symm_mem = Mock()
