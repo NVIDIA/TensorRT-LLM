@@ -24,8 +24,9 @@ import torch
 from utils.util import skip_ray
 
 from tensorrt_llm import LLM
-from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.llmapi import RequestOutput
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import \
+    GenerationExecutorRpcProxy
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .llm_logprobs_test_utils import (check_llm_return_logprobs,
