@@ -1,0 +1,1243 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM &#8212; TensorRT LLM</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+<link href="../../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
+    <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../../_static/autodoc_pydantic.css" />
+    <link rel="stylesheet" type="text/css" href="../../_static/togglebutton.css?v=9c3e77be" />
+    <link rel="stylesheet" type="text/css" href="../../_static/config_selector.css?v=4351f35f" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=19d20f17" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
+<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+
+
+
+    <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../../_static/copybutton.js?v=65e89d2a"></script>
+    <script src="../../_static/config_selector.js?v=db50c9f4"></script>
+    <script>let toggleHintShow = 'Click to show';</script>
+    <script>let toggleHintHide = 'Click to hide';</script>
+    <script>let toggleOpenOnPrint = 'true';</script>
+    <script src="../../_static/togglebutton.js?v=b8b12719"></script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+    <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+
+    <link rel="icon" href="../../_static/favicon.png"/>
+
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html" />
+    <link rel="prev" title="Telemetry" href="../../developer-guide/telemetry.html" />
+
+
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="1.4.0rc6" />
+  
+    
+    <script src="../../_static/searchtools.js"></script>
+    <script src="../../_static/language_data.js"></script>
+    <script src="../../searchindex.js"></script>
+  
+
+
+  </head>
+
+  <body data-default-mode="">
+
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button type="button" class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation" aria-expanded="false" aria-controls="pst-primary-sidebar-modal">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button type="button" class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page" aria-expanded="false" aria-controls="pst-secondary-sidebar-modal">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal" tabindex="-1"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a>
+
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+
+
+
+<nav class="bd-docs-nav bd-links"
+     aria-label="Table of Contents">
+  <p class="bd-links__title" role="heading" aria-level="1">Table of Contents</p>
+  <div class="bd-toc-item navbar-nav"><p aria-level="2" class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../quick-start-guide.html">Quick Start Guide</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../installation/index.html">Installation</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/installation-guide.html">Installation Guide</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/build-from-source.html">Build from Source</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/containers.html">Container Images</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../supported-hardware.html">Supported Hardware</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Deployment Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/llm_api_examples.html">LLM Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference.html">Generate text</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_async.html">Generate text asynchronously</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_async_streaming.html">Generate text in streaming</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_distributed.html">Distributed LLM Generation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_guided_decoding.html">Generate text with guided decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_logits_processor.html">Control generated text using logits processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_multilora.html">Generate text with multiple LoRA adapters</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sparse_attention.html">Sparse Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_speculative_decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_compression.html">KV Cache Compression</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector.html">KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_vswa.html">KV Cache Connector under VSWA</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_offloading.html">KV Cache Offloading</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_runtime.html">Runtime Configuration Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/visual_gen_examples.html">VisualGen Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/api_walkthrough.html">API walkthrough</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/trtllm_serve_examples.html">Online Serving Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/aiperf_client.html">Aiperf Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/aiperf_client_for_multimodal.html">Aiperf Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_chat_client.html">Curl Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_chat_client_for_multimodal.html">Curl Chat Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_completion_client.html">Curl Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_responses_client.html">Curl Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/deepseek_r1_reasoning_parser.html">Deepseek R1 Reasoning Parser</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_chat_client.html">OpenAI Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_chat_client_for_multimodal.html">OpenAI Chat Client for Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client.html">OpenAI Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client_for_lora.html">Openai Completion Client For Lora</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client_json_schema.html">OpenAI Completion Client with JSON Schema</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_responses_client.html">OpenAI Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/prometheus_metrics.html">Prometheus Metrics</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Models</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../models/supported-models.html">Supported Models</a></li>
+
+
+
+<li class="toctree-l1"><a class="reference internal" href="../../models/visual-generation.html">Visual Generation (Beta)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../models/adding-new-model.html">Adding a New Model</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">CLI Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../commands/trtllm-bench.html">trtllm-bench</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../commands/trtllm-eval.html">trtllm-eval</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../llm-api/index.html">LLM API Introduction</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../llm-api/reference.html">API Reference</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LLM.html">LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AsyncLLM.html">AsyncLLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/GuidedDecodingParams.html">GuidedDecodingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SamplingParams.html">SamplingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintAction.html">KvHintAction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintsEnvelope.html">KvHintsEnvelope</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintsInput.html">KvHintsInput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DisaggregatedParams.html">DisaggregatedParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ConversationParams.html">ConversationParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DisaggScheduleStyle.html">DisaggScheduleStyle</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/BlockReuseConfig.html">BlockReuseConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvCacheConfig.html">KvCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KVEventsConfig.html">KVEventsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MambaStateConfig.html">MambaStateConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvCacheRetentionConfig.html">KvCacheRetentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CudaGraphConfig.html">CudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DecodeCudaGraphConfig.html">DecodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EncodeCudaGraphConfig.html">EncodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EncodeExtraInputSpec.html">EncodeExtraInputSpec</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MoeConfig.html">MoeConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EagleDecodingConfig.html">EagleDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/Eagle3DecodingConfig.html">Eagle3DecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MTPDecodingConfig.html">MTPDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SchedulerConfig.html">SchedulerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CapacitySchedulerPolicy.html">CapacitySchedulerPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CheckpointIOPolicy.html">CheckpointIOPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CheckpointFormat.html">CheckpointFormat</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QuantConfig.html">QuantConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QuantAlgo.html">QuantAlgo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CalibConfig.html">CalibConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RequestError.html">RequestError</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MpiCommSession.html">MpiCommSession</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ContextChunkingPolicy.html">ContextChunkingPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DynamicBatchConfig.html">DynamicBatchConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CacheTransceiverConfig.html">CacheTransceiverConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/NGramDecodingConfig.html">NGramDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PARDDecodingConfig.html">PARDDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DFlashDecodingConfig.html">DFlashDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DSparkDecodingConfig.html">DSparkDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SADecodingConfig.html">SADecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SAEnhancerConfig.html">SAEnhancerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/UserProvidedDecodingConfig.html">UserProvidedDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TorchCompileConfig.html">TorchCompileConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DraftTargetDecodingConfig.html">DraftTargetDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QSASparseAttentionConfig.html">QSASparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ReorderRequestPolicyConfig.html">ReorderRequestPolicyConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DeepSeekSparseAttentionConfig.html">DeepSeekSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DeepSeekV4SparseAttentionConfig.html">DeepSeekV4SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MiniMaxM3SparseAttentionConfig.html">MiniMaxM3SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SparseKvCacheOffloadConfig.html">SparseKvCacheOffloadConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SchedulingParams.html">SchedulingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SkipSoftmaxAttentionConfig.html">SkipSoftmaxAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ColdPageQuantizationCompressionConfig.html">ColdPageQuantizationCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TriAttentionKvCacheCompressionConfig.html">TriAttentionKvCacheCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PrometheusMetricsConfig.html">PrometheusMetricsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PromptTokenCacheConfig.html">PromptTokenCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PrefillCudaGraphBackend.html">PrefillCudaGraphBackend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ThinkingBudgetLogitsProcessor.html">ThinkingBudgetLogitsProcessor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/add_thinking_budget_logits_processor.html">add_thinking_budget_logits_processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MultimodalConfig.html">MultimodalConfig</a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Features</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../features/feature-combination-matrix.html">Feature Combination Matrix</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/disagg-serving.html">Disaggregated Serving</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/reranking.html">Reranking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kvcache.html">KV Cache System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/locality-domains.html">Locality Domains</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-compression.html">KV Cache Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/long-sequence.html">Long Sequences</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/additional-outputs.html">Additional Outputs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/post-processor-hook.html">Post-Processing Hook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/speculative-decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/helix.html">Helix Parallelism</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-connector.html">KV Cache Connector</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sparse-attention.html">Sparse Attention</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/prefix-tokenization-cache.html">Prefix-Tokenization Cache</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/overview.html">Architecture Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/api-change.html">LLM API Change Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/telemetry.html">Telemetry</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog18_Optimizing_MoE_Communication_with_One_Sided_AlltoAll_Over_NVLink.html">Optimizing MoE Communication with One-Sided AlltoAll Over NVLink</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog17_Sparse_Attention_in_TensorRT-LLM.html">Sparse Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html">Accelerating Long-Context Inference with Skip Softmax Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog15_Optimizing_DeepSeek_V32_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek-V3.2 on NVIDIA Blackwell GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog14_Scaling_Expert_Parallelism_in_TensorRT-LLM_part3.html">Scaling Expert Parallelism in TensorRT LLM (Part 3: Pushing the Performance Boundary)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html">Inference Time Compute Implementation in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog12_Combining_Guided_Decoding_and_Speculative_Decoding.html">Combining Guided Decoding and Speculative Decoding: Making CPU and GPU Cooperate Seamlessly</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog11_GPT_OSS_Eagle3.html">Running GPT-OSS-120B with Eagle3 Speculative Decoding on GB200/B200 (TensorRT LLM)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog10_ADP_Balance_Strategy.html">ADP Balance Strategy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog09_Deploying_GPT_OSS_on_TRTLLM.html">Running a High Performance GPT-OSS-120B Inference Server with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog08_Scaling_Expert_Parallelism_in_TensorRT-LLM_part2.html">Scaling Expert Parallelism in TensorRT LLM (Part 2: Performance Status and Optimization)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog07_NGram_performance_Analysis_And_Auto_Enablement.html">N-Gram Speculative Decoding in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog06_Llama4_maverick_eagle_guide.html">How to launch Llama4 Maverick + Eagle3 TensorRT LLM server</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog05_Disaggregated_Serving_in_TensorRT-LLM.html">Disaggregated Serving in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog04_Scaling_Expert_Parallelism_in_TensorRT-LLM.html">Scaling Expert Parallelism in TensorRT LLM (Part 1: Design and Implementation of Large-scale EP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog03_Optimizing_DeepSeek_R1_Throughput_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek R1 Throughput on NVIDIA Blackwell GPUs: A Deep Dive for Developers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog02_DeepSeek_R1_MTP_Implementation_and_Optimization.html">DeepSeek R1 MTP Implementation and Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs.html">Pushing Latency Boundaries: Optimizing DeepSeek-R1 Performance on NVIDIA B200 GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Best_perf_practice_on_DeepSeek-R1_in_TensorRT-LLM.html">How to get best performance on DeepSeek-R1 in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../H200launch.html">H200 achieves nearly 12,000 tokens/sec on Llama2-13B with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../XQA-kernel.html">New XQA-kernel provides 2.4x more Llama-70B throughput within the same latency budget</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../H100vsA100.html">H100 has 4.6x A100 Performance in TensorRT LLM, achieving 10,000 tok/s at 100ms to first token</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Falcon180B-H200.html">Falcon-180B on a single H200 GPU with INT4 AWQ, and 6.7x faster Llama-70B over A100</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quantization-in-TRT-LLM.html">Speed up inference with SOTA quantization techniques in TRT-LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Quick Links</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/releases">Releases</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM">Github Code</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/issues?q=is%3Aissue%20state%3Aopen%20label%3Aroadmap">Roadmap</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Migration</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../legacy/tensorrt-backend-removal.html">Migration Guide: TensorRT Backend Removed</a></li>
+</ul>
+</div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+  </div>
+
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-house"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<section class="tex2jax_ignore mathjax_ignore" id="deco-attention-accurate-and-fast-4-bit-attention-for-video-generation-in-tensorrt-llm">
+<h1>DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM<a class="headerlink" href="#deco-attention-accurate-and-fast-4-bit-attention-for-video-generation-in-tensorrt-llm" title="Link to this heading">#</a></h1>
+<p>By NVIDIA TensorRT-LLM team</p>
+<p><em>An algorithm-system co-design that makes NVFP4 attention fast and accurate for video generation without model retraining or calibration.</em></p>
+<p><strong>Paper</strong>: <a class="reference external" href="https://arxiv.org/abs/2611.32035">DeCo-Attention: Decompose to Compensate for Low-Precision Attention</a></p>
+<p><strong>Table of Contents</strong></p>
+<ul class="simple">
+<li><p><a class="reference internal" href="#introduction">Introduction</a></p></li>
+<li><p><a class="reference internal" href="#background">Background</a></p>
+<ul>
+<li><p><a class="reference internal" href="#attention-cost-in-video-generation">Attention Cost in Video Generation</a></p></li>
+<li><p><a class="reference internal" href="#low-precision-tensor-cores">Low-Precision Tensor Cores</a></p></li>
+<li><p><a class="reference internal" href="#attention-pipeline">Attention Pipeline</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#error-analysis-of-4-bit-attention">Error Analysis of 4-Bit Attention</a></p>
+<ul>
+<li><p><a class="reference internal" href="#rounding-error-of-nvfp4">Rounding Error of NVFP4</a></p></li>
+<li><p><a class="reference internal" href="#softmax-amplification">Softmax Amplification</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#deco-attention-method">DeCo-Attention Method</a></p>
+<ul>
+<li><p><a class="reference internal" href="#overview">Overview</a></p></li>
+<li><p><a class="reference internal" href="#algorithm-design">Algorithm Design</a></p>
+<ul>
+<li><p><a class="reference internal" href="#principal-residual-compensation">Principal Residual Compensation</a></p></li>
+<li><p><a class="reference internal" href="#hadamard-rotation-and-v-smoothing">Hadamard Rotation and V Smoothing</a></p></li>
+<li><p><a class="reference internal" href="#preparation-optimization">Preparation Optimization</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#kernel-design">Kernel Design</a></p>
+<ul>
+<li><p><a class="reference internal" href="#i-expcast">I-ExpCast</a></p></li>
+<li><p><a class="reference internal" href="#row-sum-in-the-pv-mma">Row Sum in the PV MMA</a></p></li>
+<li><p><a class="reference internal" href="#lazy-rescale">Lazy Rescale</a></p></li>
+</ul>
+</li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#results">Results</a></p>
+<ul>
+<li><p><a class="reference internal" href="#speedup">Speedup</a></p></li>
+<li><p><a class="reference internal" href="#accuracy">Accuracy</a></p></li>
+<li><p><a class="reference internal" href="#co-design-ablation-study">Co-Design Ablation Study</a></p></li>
+</ul>
+</li>
+<li><p><a class="reference internal" href="#usage-in-tensorrt-llm-visualgen">Usage in TensorRT-LLM VisualGen</a></p></li>
+<li><p><a class="reference internal" href="#conclusion-and-future-work">Conclusion and Future Work</a></p></li>
+<li><p><a class="reference internal" href="#acknowledgements">Acknowledgements</a></p></li>
+</ul>
+<section id="introduction">
+<h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
+<p><a class="reference external" href="https://arxiv.org/abs/2611.32035">DeCo-Attention</a> (Decompose to Compensate) is a low-precision attention for video diffusion transformers in TensorRT-LLM VisualGen. The query-key product runs in <a class="reference external" href="https://arxiv.org/abs/2509.25149">NVFP4</a>, the 4-bit floating-point format of NVIDIA Blackwell and Rubin GPUs, while the generated videos stay close to the output of BF16 attention. Existing checkpoints run unchanged, without retraining or calibration data. Figure 1 places the kernel among existing attention kernels on <a class="reference external" href="https://arxiv.org/abs/2503.20314">Wan2.2</a> and gives the key results. The two stars mark DeCo-Attention, which is the fastest kernel and holds the error of the kernels that keep QK in FP8. A 4-bit query-key product therefore moves the Pareto frontier of accuracy and speed.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_key_results.png" alt="Mean relative L2 error over all layers of Wan2.2 against the attention time on GB300, one point per attention kernel, beside the key results of DeCo-Attention" width="1000">
+</p>
+<p align="center"><sub><em>Figure 1. Mean relative L2 error over all layers of Wan2.2 against the attention time of one call on GB300, with one point per kernel and the key results of DeCo-Attention on Wan2.2 beside the plot. Kernels toward the lower left are both faster and more accurate.</em></sub></p>
+<p>Figure 2 shows what the error means for the generated videos. Each clip shows one prompt and seed under three attention kernels. MiniMax-H3 runs with the 8-step LoRA of <a class="reference external" href="https://huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs">MiniMax-H3-Acc-LoRAs</a> throughout this blog. On GB300, DeCo-Attention runs NVFP4 QK with FP8 PV. The middle clip, the uncompensated NVFP4 QK of TensorRT-LLM, drifts from the BF16 video, while DeCo-Attention follows the BF16 reference and preserves its output fidelity.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_demo_wan22_fp8pv.gif" alt="Wan2.2: BF16 attention, the NVFP4 QK and FP8 PV attention of TensorRT-LLM, DeCo-Attention" width="860">
+</p>
+<p align="center"><sub><em>Wan2.2</em></sub></p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_demo_minimax_h3_fp8pv.gif" alt="MiniMax-H3: BF16 attention, the NVFP4 QK and FP8 PV attention of TensorRT-LLM, DeCo-Attention" width="860">
+</p>
+<p align="center"><sub><em>MiniMax-H3</em></sub></p>
+<p>On RTX PRO 6000, DeCo-Attention runs both products in NVFP4. The middle clip, the fully 4-bit <a class="reference external" href="https://arxiv.org/abs/2505.11594">SageAttention3</a>, drifts from the BF16 video, while DeCo-Attention follows the BF16 reference and preserves its output fidelity.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_demo_hunyuan15_nvfp4pv.gif" alt="HunyuanVideo-1.5: BF16 attention, SageAttention3, DeCo-Attention with NVFP4 PV" width="860">
+</p>
+<p align="center"><sub><em>HunyuanVideo-1.5</em></sub></p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_demo_longcat_nvfp4pv.gif" alt="LongCat-Video: BF16 attention, SageAttention3, DeCo-Attention with NVFP4 PV" width="860">
+</p>
+<p align="center"><sub><em>LongCat-Video</em></sub></p>
+<p align="center"><sub><em>Figure 2. Demo clips as reduced GIF previews of the videos generated in the original model pipelines, with BF16 attention on the left, the baseline in the middle, and DeCo-Attention on the right.</em></sub></p>
+<p>This blog explains how DeCo-Attention works and why. The sections below cover where the error of a 4-bit attention comes from, how the compensation removes most of that error, and how the kernels turn the FP4 tensor-core rate into kernel speedup. The derivations and the full experiments are in the paper.</p>
+</section>
+<section id="background">
+<h2>Background<a class="headerlink" href="#background" title="Link to this heading">#</a></h2>
+<section id="attention-cost-in-video-generation">
+<h3>Attention Cost in Video Generation<a class="headerlink" href="#attention-cost-in-video-generation" title="Link to this heading">#</a></h3>
+<p>Attention takes most of the generation time. A video diffusion transformer denoises the latent of a whole clip over tens of steps, and every self-attention layer attends over all tokens of the clip at a cost quadratic in the token count. An 81-frame 720p clip of Wan2.2 has 75,600 tokens, and generating the clip takes 302.7 s on GB300, with attention at 67.6% of every denoising step. Therefore, any large end-to-end gain has to come from attention.</p>
+</section>
+<section id="low-precision-tensor-cores">
+<h3>Low-Precision Tensor Cores<a class="headerlink" href="#low-precision-tensor-cores" title="Link to this heading">#</a></h3>
+<p>The tensor cores execute matrix multiply-accumulates (MMAs) in several number formats, at a rate that rises as the precision falls. BF16 is the usual format of attention in diffusion models. Hopper introduced FP8 MMAs, whose E4M3 elements have four exponent bits and three mantissa bits. Blackwell and Rubin added MMAs in block-scaled FP4 formats such as NVFP4. NVFP4 elements are E2M1 with two exponent bits and one mantissa bit, an FP8 scale per block of 16 elements, and an FP32 scale per tensor. A block-scaled MMA multiplies NVFP4 operands directly on the tensor cores. On GB300 and VR200, FP4 MMAs run at 2 to 3x the FP8 rate and 6 to 9x the BF16 rate. Running the two matrix products of attention in FP4 is therefore the most direct way to speed up attention.</p>
+</section>
+<section id="attention-pipeline">
+<h3>Attention Pipeline<a class="headerlink" href="#attention-pipeline" title="Link to this heading">#</a></h3>
+<p>For one head, attention computes two matrix products with a softmax between the two products (Figure 3). The QK product gives the scores, the softmax turns the scores into attention weights, and the PV product gives the output.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_attention_pipeline.png" alt="The three stages of attention: QK MMA, softmax, PV MMA" width="700">
+</p>
+<p align="center"><sub><em>Figure 3. The three stages of attention for one head and the units that run each stage.</em></sub></p>
+<p>The two products run on the tensor cores and can use the low-precision formats, whereas the softmax runs on the special-function unit and the ALU. In low precision, the softmax limits attention in two ways.</p>
+<ul class="simple">
+<li><p><strong>The softmax becomes the latency bottleneck.</strong> Once both products run in low precision, the kernel waits on the exponential. The exponential runs on the special-function unit at far fewer scores per cycle than the MMAs and hides the FP4 speed.</p></li>
+<li><p><strong>The softmax amplifies the quantization error.</strong> With one mantissa bit, rounding changes an E2M1 element by up to 1/4 against 1/16 in FP8. The exponential amplifies this error of Q and K in the scores.</p></li>
+</ul>
+<p>TensorRT-LLM VisualGen already ships an NVFP4 QK, FP8 PV attention, and the next section shows what the 4-bit QK costs without compensation. In this blog, a pair such as NVFP4 / FP8 names the formats of the two products, QK first and PV second.</p>
+</section>
+</section>
+<section id="error-analysis-of-4-bit-attention">
+<h2>Error Analysis of 4-Bit Attention<a class="headerlink" href="#error-analysis-of-4-bit-attention" title="Link to this heading">#</a></h2>
+<p>Which part of attention produces the error? We quantize one product at a time and measure the relative L2 error of the attention output against FP32 attention, on the hard layers and over all layers of Wan2.2 (Figure 4(a)). The hard layers are the three layers of Wan2.2 where per-tensor FP8 attention is least accurate. In the same format, rounding Q and K costs several times the accuracy of rounding P and V. On the hard layers, an NVFP4 QK alone gives an error of 30.1%, and an NVFP4 PV alone gives 7.1%. Therefore, the problem to solve is reducing the error of the QK product.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_motivation.png" alt="Quantization error per product and format, and share of the energy of K held by r directions" width="620">
+</p>
+<p align="center"><sub><em>Figure 4. Panel (a) gives the relative L2 error of the attention output on Wan2.2 when only Q and K or only P and V are quantized, where the formats marked with a star use the per-block scales of SageAttention. Panel (b) gives the share of the energy of K held by the first r directions, over the heads of Wan2.2, for three choices of directions, the principal directions of K, the shared basis of Q and K, and the largest channels.</em></sub></p>
+<p>Two properties of attention explain why the QK product is this sensitive.</p>
+<ul class="simple">
+<li><p>An NVFP4 QK starts with a large rounding error. The error comes from the floating-point format itself, and neither finer scales nor a rotation removes the error.</p></li>
+<li><p>The softmax then amplifies the error of the scores.</p></li>
+</ul>
+<section id="rounding-error-of-nvfp4">
+<h3>Rounding Error of NVFP4<a class="headerlink" href="#rounding-error-of-nvfp4" title="Link to this heading">#</a></h3>
+<p>A floating-point format with <em>t</em> mantissa bits rounds every element that lands in its normal range with a relative error up to 2<sup>−(<em>t</em>+1)</sup>, whatever the scale of the element (Figure 5). FP8 (E4M3) has three mantissa bits and NVFP4 (E2M1) has one, which allows a change of up to 1/16 of an element in FP8 and up to 1/4 in NVFP4. An element below the smallest normal value of the format loses more, since the subnormal codes are evenly spaced, and the smallest elements round to zero.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_mantissa_bits.png" alt="Representable values of FP8 and FP4 elements between 1 and 4" width="900">
+</p>
+<p align="center"><sub><em>Figure 5. The representable values of an FP8 element and an FP4 element between 1 and 4, and where the value 1.3 rounds in each format.</em></sub></p>
+<p>Finer scales only decide where the representable range sits, and a rotation only changes which values are rounded. Neither adds mantissa bits, and the relative error of every element stays. Figure 4(a) shows the effect directly for the two formats with the same per-block scales, where a floating-point FP8 QK has an error of 12.6% on the hard layers against 1.0% for an integer INT8 QK, and NVFP4 has the finest scales and the largest error. Q and K also hold outliers in a few channels, whose large values carry large absolute rounding errors.</p>
+</section>
+<section id="softmax-amplification">
+<h3>Softmax Amplification<a class="headerlink" href="#softmax-amplification" title="Link to this heading">#</a></h3>
+<p>A quantized kernel computes the scores from the rounded Q and K. The score of key <em>j</em> therefore carries an error <em>e</em><sub>j</sub>, the quantized score minus the exact score <em>s</em><sub>j</sub>, and the softmax sees <em>s</em><sub>j</sub> + <em>e</em><sub>j</sub> in place of <em>s</em><sub>j</sub>, which multiplies every attention weight by the exponential of the score error of that key before the weights are normalized again.</p>
+<div class="math notranslate nohighlight">
+\[\tilde p_j = \frac{p_j \exp(e_j)}{\sum_l p_l \exp(e_l)} \approx p_j (1 + e_j - \bar e), \qquad \bar e = \sum_l p_l e_l\]</div>
+<p>The approximation holds while the errors are small, where exp(<em>x</em>) ≈ 1 + <em>x</em>, and leads to two conclusions.</p>
+<ul class="simple">
+<li><p>An error that all keys of a query share cancels, because such an error moves <em>e</em><sub>j</sub> and <em>ē</em> alike.</p></li>
+<li><p>A weight changes in proportion to the centered error <em>e</em><sub>j</sub> − <em>ē</em>, which means an error of 0.1 changes the weight by about 10%.</p></li>
+</ul>
+<p>The approximation breaks as a centered error approaches 1.0, where exp(<em>e</em><sub>j</sub>) grows much faster than 1 + <em>e</em><sub>j</sub>. With an NVFP4 QK the centered errors do exceed 1.0, and the exponential amplifies the errors until the attention output tracks the wrong keys. Figure 6 shows one query on a hard layer of Wan2.2, where without compensation the top key loses about 60% of the weight, the second key gains about 70%, and the two swap places. With the compensation, the errors stay within about a third and the weights stay near the first-order line.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_score_error.png" alt="Weight change against the centered score error for one query" width="520">
+</p>
+<p align="center"><sub><em>Figure 6. Relative change of the attention weight of each key against its centered score error for one query of Wan2.2, without and with compensation. The marker size indicates the weight of the key.</em></sub></p>
+<p>The PV product is not followed by an exponential. The rounding errors of P and V therefore add up in the output without amplification, which is why attention tolerates a low-precision PV much better.</p>
+</section>
+</section>
+<section id="deco-attention-method">
+<h2>DeCo-Attention Method<a class="headerlink" href="#deco-attention-method" title="Link to this heading">#</a></h2>
+<section id="overview">
+<h3>Overview<a class="headerlink" href="#overview" title="Link to this heading">#</a></h3>
+<p>The background and the analysis leave two problems for 4-bit attention. The rounding error of the QK product is large and the softmax amplifies it, and the softmax itself becomes the bottleneck once both products are fast. DeCo-Attention is a co-design of an algorithm and a kernel. Each half solves one of the two problems. The algorithm is principal residual compensation, which makes the 4-bit QK product accurate. The compensation decomposes the rounding error of Q and K and adds the main part of that error back inside the same 4-bit matrix product, without a second product, retraining, or calibration data. The kernel, written in CuTe DSL, removes the softmax bottleneck with three optimizations, which turns the speed of the 4-bit product into faster attention. Figure 7 shows the two halves of the design.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_overview.png" alt="Overview of DeCo-Attention: preparation per head and the attention kernel per tile" width="1000">
+</p>
+<p align="center"><sub><em>Figure 7. The preparation in (a) runs once per head. The attention kernel in (b) runs per tile of queries and keys.</em></sub></p>
+<ul class="simple">
+<li><p>The preparation rotates Q and K by a Hadamard matrix H and rounds both to NVFP4. The preparation then projects the rounding residuals on a basis B of a few principal directions estimated from 1/256 of the tokens and appends the projections as extra channels next to the rounded ones. V is smoothed by subtracting the block means.</p></li>
+<li><p>The kernel computes the scores S together with the compensation in one NVFP4 MMA over the extended operands. I-ExpCast then forms the probabilities P without the special-function unit. The PV MMA runs over the smoothed V and a column of ones, which returns the row sum l with the output. The lazy rescale skips most rescales. One high-precision MMA adds the block means of V back.</p></li>
+</ul>
+<p>With both halves, DeCo-Attention is the fastest attention kernel of our comparison on GB300, VR200, and RTX PRO 6000, while its accuracy and its generation quality reach those of methods that keep QK in FP8. The next two sections describe the algorithm and the kernel in turn.</p>
+</section>
+<section id="algorithm-design">
+<h3>Algorithm Design<a class="headerlink" href="#algorithm-design" title="Link to this heading">#</a></h3>
+<p>Earlier low-precision attention, such as <a class="reference external" href="https://arxiv.org/abs/2410.02367">SageAttention</a> and <a class="reference external" href="https://arxiv.org/abs/2609.15810">VC-Attention</a>, reduces the quantization error by smoothing Q and K or by finer scales. A floating-point element keeps the same relative rounding error at any scale, however. The rounding error of Q and K therefore stays in the scores. An accurate 4-bit QK cannot come from better scales alone, and the rounding error itself has to be treated. DeCo-Attention treats this error numerically, by splitting the error of the 4-bit score into terms and adding the main part back inside the QK product.</p>
+<section id="principal-residual-compensation">
+<h4>Principal Residual Compensation<a class="headerlink" href="#principal-residual-compensation" title="Link to this heading">#</a></h4>
+<p>Rounding a tensor <em>x</em> gives a low-precision tensor <em>x̂</em> and leaves a residual δ<em>x</em> = <em>x</em> − <em>x̂</em>, which is known exactly after the rounding. For a query <em>q</em> and a key <em>k</em>, the exact score therefore has four terms.</p>
+<div class="math notranslate nohighlight">
+\[q \cdot k = \hat q \cdot \hat k + \delta q \cdot \hat k + \hat q \cdot \delta k + \delta q \cdot \delta k\]</div>
+<p>A 4-bit kernel computes only the first of the four terms. The two first-order terms, δ<em>q</em> · <em>k̂</em> and <em>q̂</em> · δ<em>k</em>, hold most of the error of the 4-bit score, and the second-order term δ<em>q</em> · δ<em>k</em> is small enough to leave out. Adding the two first-order terms back exactly would take two more full-width matrix products, which costs more than running QK in FP8. A cheaper compensation has to know where the first-order error lies.</p>
+<p>Take the Q-side term of one query and add up the squared term over all keys. This sum can be written as one contribution per principal direction of the keys, where the principal directions are the eigenvectors <em>u</em><sub>m</sub> of the Gram matrix of the quantized keys and λ<sub>m</sub> are the eigenvalues.</p>
+<div class="math notranslate nohighlight">
+\[\sum_j (\delta q \cdot \hat k_j)^2 = \sum_{m=1}^{d} \lambda_m (\delta q\ u_m)^2\]</div>
+<p>Each direction contributes the eigenvalue λ<sub>m</sub> times the squared component of the residual along the direction. The eigenvalue λ<sub>m</sub> is itself a sum of squares, the squared components of all keys along the direction, and this sum is the energy of K that Figure 4(b) plots. The energy is strongly concentrated. On Wan2.2, the 32 leading eigenvectors hold a median of 74.3% of the energy of K over the heads, while the 32 largest channels hold 46.9%. The error therefore concentrates in a few leading directions, which are the directions to compensate.</p>
+<p>DeCo-Attention keeps each first-order term along the <em>r</em> leading eigenvectors and computes the kept part inside the QK product, as Figure 8 shows. The first line of Figure 8(a) repeats the decomposition of the exact score. The second line approximates a first-order term in an orthonormal basis of the head, where most of the sum over the <em>d</em> directions lies along the leading eigenvectors of the keys. With <em>B</em><sub>K</sub> holding the <em>r</em> leading eigenvectors, the term becomes a dot product of <em>r</em> numbers, and the K-side term is treated the same way along the <em>r</em> leading eigenvectors <em>B</em><sub>Q</sub> of the queries. The third line appends the two dot products as extra channels of the same product. Figure 8(b) shows the extended operands, whose product <em>q</em>′ · <em>k</em>′ gives the quantized score plus both corrections in one block-scaled NVFP4 MMA. With <em>r</em> = 32, a head of 128 channels grows to 192 without a second matrix product.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_compensation_method.png" alt="Principal residual compensation as equations, and the extended operands with the terms of their product" width="1000">
+</p>
+<p align="center"><sub><em>Figure 8. Principal residual compensation, as three equations in (a) and as the extended operands with the three terms of their product in (b).</em></sub></p>
+<p>More directions remove more error, but every direction adds two channels to the operands. A larger <em>r</em> therefore means more data to load for each tile and, beyond a point, more MMAs for the QK product, which costs memory traffic and tensor-core time. Figure 9(a) shows the accuracy side of the trade-off on Wan2.2 and MiniMax-H3. The first 16 directions remove most of the error, and the step to 32 still helps on the hard layers. A step to 64 would take a third MMA per tile on GB300. DeCo-Attention therefore uses <em>r</em> = 32 on every model and GPU as the trade-off between accuracy and cost. Figure 9(b) splits the QK error that remains after the compensation into parts. The largest part is the first-order error in the dropped directions, which a larger <em>r</em> would reduce, and the second-order term is the smallest, which justifies leaving the term out.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_compensated_error.png" alt="Kernel error against the number of directions, the parts of the remaining QK error, and the error per compensation term" width="1000">
+</p>
+<p align="center"><sub><em>Figure 9. Panel (a) gives the kernel error with FP8 PV against the number of compensated directions r. Panel (b) gives the three parts of the QK error that remain after the compensation with r = 32 on Wan2.2, each measured as the relative L2 error that part alone causes. Panel (c) gives the kernel error on Wan2.2 with FP8 PV when the compensation adds neither term, one term, or both terms. All four cases of (c) use the Hadamard rotation and V smoothing.</em></sub></p>
+<p>The two first-order terms are also not equally important, because the softmax passes on only the differences of the score errors between the keys of a query. In the K-side term, the residuals of different keys are multiplied by the whole query and do not cancel. In the Q-side term, the same residual δ<em>q</em> meets every key, and only the differences between keys remain. Figure 9(c) confirms the ordering of the two terms, since the K-side term alone removes most of the error and the Q-side term adds the rest.</p>
+</section>
+<section id="hadamard-rotation-and-v-smoothing">
+<h4>Hadamard Rotation and V Smoothing<a class="headerlink" href="#hadamard-rotation-and-v-smoothing" title="Link to this heading">#</a></h4>
+<p>Two further techniques complete the algorithm, with the full details in the paper.</p>
+<ul class="simple">
+<li><p>Before rounding, DeCo-Attention rotates Q and K by a normalized Hadamard matrix with random row signs, which leaves the scores unchanged. The rotation makes the values of a block similar in size, which lowers the rounding error. The rotation also spreads the residuals evenly over all directions, which makes the error along a direction proportional to the eigenvalue of the direction, independent of the input.</p></li>
+<li><p>For the PV product, DeCo-Attention applies V smoothing, introduced by VC-Attention. The mean of the V values over each block of keys is subtracted from V before rounding and added back by one high-precision MMA, which keeps the attention output unbiased.</p></li>
+</ul>
+</section>
+<section id="preparation-optimization">
+<h4>Preparation Optimization<a class="headerlink" href="#preparation-optimization" title="Link to this heading">#</a></h4>
+<p>The rotation, the rounding, the principal directions, the projections, and the smoothing of V together form the preparation, which runs before the attention kernel for every head of every call. The principal directions depend on the data, so DeCo-Attention estimates them at run time, and two optimizations keep this estimate cheap.</p>
+<ul class="simple">
+<li><p>One basis <em>B</em> replaces <em>B</em><sub>K</sub> and <em>B</em><sub>Q</sub>, since Q and K project the same activations and the leading subspaces of Q and K overlap by 0.75 on Wan2.2, against 0.25 for unrelated subspaces. One eigendecomposition per head then serves both operands at almost no loss, 2.80% error on the hard layers of Wan2.2 against 2.91% with separate bases.</p></li>
+<li><p>The basis is estimated from a random sample of 1/256 of the tokens, at least 64, which costs almost no kernel accuracy.</p></li>
+</ul>
+<p>With Q<sub>S</sub> and K<sub>S</sub> holding the sampled tokens of Q and K, the two optimizations give one matrix per head.</p>
+<div class="math notranslate nohighlight">
+\[G = \frac{K_S^\top K_S}{\mathrm{tr}(K_S^\top K_S)} + \frac{Q_S^\top Q_S}{\mathrm{tr}(Q_S^\top Q_S)}\]</div>
+<p>Each Gram matrix is divided by its trace so that Q and K weigh equally, and the <em>r</em> leading eigenvectors of <em>G</em> form the basis <em>B</em>.</p>
+<p>In the implementation, the whole preparation is fused into a short chain of kernels, linear in the sequence length where attention is quadratic. On Wan2.2 the chain takes 1.55 ms on GB300 and 1.05 ms on VR200 and adds only 2.7% to 3.6% to the attention time.</p>
+</section>
+</section>
+<section id="kernel-design">
+<h3>Kernel Design<a class="headerlink" href="#kernel-design" title="Link to this heading">#</a></h3>
+<p>An accurate 4-bit QK is half of the work. With both matrix products in low precision, the kernel no longer waits on the tensor cores but on the softmax between the products, and mostly on the exponential. The exponential runs on the special-function unit (SFU) through MUFU instructions, at far fewer scores per cycle than the tensor cores. Earlier kernels lower this cost at a price. <a class="reference external" href="https://arxiv.org/abs/2603.05451">FlashAttention-4</a> emulates part of the exponentials on the fused multiply-add (FMA) units, which takes many more instructions. ExpCast, from VC-Attention, and <a class="reference external" href="https://arxiv.org/abs/2609.04105">Direct-P</a> build the code of each probability from a linear function of the score, which is fast, but neither rounds to the nearest code nor covers the subnormal codes.</p>
+<p>We implement the kernels of DeCo-Attention in CuTe DSL for GB300, VR200, and RTX PRO 6000. The format of the PV product depends on the GPU, FP8 on GB300 and VR200 where a 4-bit PV would gain little speed, and NVFP4 on RTX PRO 6000. The kernels shorten the softmax with I-ExpCast, the row sum in the PV MMA, and the lazy rescale.</p>
+<section id="i-expcast">
+<h4>I-ExpCast<a class="headerlink" href="#i-expcast" title="Link to this heading">#</a></h4>
+<p>I-ExpCast, our improved ExpCast, does not use the MUFU instructions and rounds its result to the nearest code. One multiply-add builds the bit pattern of an approximation of each probability from the score, which a hardware conversion then rounds to the nearest FP8 or FP4 code. The whole step takes three instructions per pair of scores and nearly matches the exact exponential.</p>
+<p>The idea is to form each probability in FP16 and leave the final rounding to a hardware conversion. FP16 has ten mantissa bits and represents every value of E4M3 and of E2M1 exactly. A conversion from FP16 therefore rounds the FP16 value to the nearest code of either format, subnormal codes included. The FP16 value itself approximates the exact probability to within 6%. What remains is to produce the FP16 value cheaply. Let <em>x</em> be the base-2 logarithm of a scaled probability, which is a linear function of the score. Read as an integer, the FP16 bit pattern of 2<sup><em>x</em></sup> is close to a linear function of <em>x</em>.</p>
+<div class="math notranslate nohighlight">
+\[\mathrm{bits}_{\mathrm{FP16}}\big(2^x\big) \approx 1024 (x + 15)\]</div>
+<p>I-ExpCast evaluates this linear function in the subnormal range of FP32, where the values are evenly spaced and the bit pattern of a value is the multiple of the spacing. One FMA therefore maps a score to the bit pattern and rounds the pattern to an integer in the same step. A saturating pack then narrows the pattern to the 16 bits of FP16, and the last step converts the FP16 value to E4M3 or E2M1.</p>
+<div class="math notranslate nohighlight">
+\[\hat p_j = \mathcal{Q}\Big(\mathrm{sat}_{16}\big(\mathrm{bits}_{\mathrm{FP32}}(a s_j + c)\big)\Big)\]</div>
+<p>The same routine serves FP8 and FP4 probabilities, and Figure 10 compares the decoded probabilities with the exact ones. I-ExpCast stays close to the exact exponential over the whole range including the subnormal codes, where ExpCast drops to zero. Direct-P departs from the exact value over much of the range. With exact scores and only P rounded to FP4, the Direct-P codes give an error of 5.06% over all layers of Wan2.2 against 1.90% for I-ExpCast.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_p_codes.png" alt="Decoded value of P over the exact value, for each way of forming the codes" width="480">
+</p>
+<p align="center"><sub><em>Figure 10. Ratio of the decoded probability to the exact probability for each way of forming the codes, for (a) FP8 and (b) FP4 probabilities.</em></sub></p>
+<p>Inside the kernel, the way of forming P shows directly in the time (Figure 11). Computing the exponential on the SFU takes 21.5% longer with FP8 PV and 34.3% longer with NVFP4 PV. The polynomial of FlashAttention-4, which replaces the SFU for one eighth of the score pairs, is slower still, 25.7% longer with FP8 PV, because it takes 13 instructions per score pair against 4 on the SFU. ExpCast is close in time, 3.6% longer than I-ExpCast. Direct-P needs the fewest instructions for this step. The Direct-P bar (†) times the released Direct-P kernel as a whole, which is a different implementation from the other bars and takes 40.2% longer than the NVFP4-PV kernel of DeCo-Attention.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_forming_p.png" alt="Kernel time per way of forming the probabilities" width="760">
+</p>
+<p align="center"><sub><em>Figure 11. Kernel time of one Wan2.2 call on GB300 for each way of forming the probabilities.</em></sub></p>
+</section>
+<section id="row-sum-in-the-pv-mma">
+<h4>Row Sum in the PV MMA<a class="headerlink" href="#row-sum-in-the-pv-mma" title="Link to this heading">#</a></h4>
+<p>The softmax needs the sum of each row of probabilities, and computing the sum next to the exponentials adds work where the kernel is already limited. Since the tensor cores have spare capacity, a column of ones appended to V lets the PV MMA return the row sum of P with the output, which moves the work to the tensor cores.</p>
+<p>Figure 12 compares this row sum with a sum on the ALU. An ALU sum of the same E4M3 values gives the same error and takes 7.2% longer. The row sum in the PV MMA therefore costs nothing in accuracy. A sum of the probabilities before the rounding to E4M3 is also slower and slightly less accurate. The output is the PV product divided by the row sum. When the row sum uses the unrounded P while the product uses the rounded P, the attention weights no longer sum to one and the output is biased.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_row_sum.png" alt="Row sum of P in the PV MMA and on the ALU" width="520">
+</p>
+<p align="center"><sub><em>Figure 12. Attention time of a Wan2.2 call and relative L2 error (%) of the kernel with FP8 PV on GB300 without V smoothing, with the row sum of P in the PV MMA and on the ALU.</em></sub></p>
+</section>
+<section id="lazy-rescale">
+<h4>Lazy Rescale<a class="headerlink" href="#lazy-rescale" title="Link to this heading">#</a></h4>
+<p>The online softmax rescales the accumulated output whenever a new tile raises the running row maximum. The lazy rescale moves the base only when the new maximum exceeds the base by more than <em>T</em> in the log2 domain of the scores, a factor of 2<sup><em>T</em></sup> in the exponential scale, which skips most rescales. A larger <em>T</em> skips more of them but costs accuracy, and how much depends on the format of P.</p>
+<p>An FP8 P is the more sensitive of the two. FP8 has a fixed range, and a larger <em>T</em> keeps more of that range free at the top for probabilities that grow above the base. That leaves less room at the bottom for the small probabilities. At <em>T</em> = 8, which FlashAttention-4 uses, probabilities below 2<sup>−9</sup> of the base underflow to zero, and the error over all layers of Wan2.2 is 4.50% (Figure 13). With <em>T</em> = 4, probabilities survive down to 2<sup>−13</sup> and the error is 3.73%, against 3.70% with a rescale at every tile, while the kernel runs within 0.5% of the time of <em>T</em> = 8.</p>
+<p>An NVFP4 P hardly reacts to <em>T</em>. NVFP4 has two levels of scale, a global scale and one scale per block of 16 keys. The room for the probabilities that grow above the base, up to a factor of 2<sup><em>T</em></sup>, comes out of these scales. The global scale grows by 2<sup><em>T</em></sup> and every block scale shrinks by the same factor, which the block scale can absorb because it is an FP8 number with a wide range of its own. Inside a block, the largest probability still maps to the largest 4-bit value, which keeps the full 4-bit range in use at every <em>T</em>. FP8 lacks a block scale, and the room for <em>T</em> is taken from the values themselves. The error with NVFP4 PV therefore changes only in the second decimal from <em>T</em> = 0 to <em>T</em> = 8.</p>
+<p>DeCo-Attention therefore uses <em>T</em> = 4 for both formats, as the balance of accuracy and speed.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_lazy_rescale_threshold.png" alt="Kernel time and error at three thresholds of the lazy rescale" width="520">
+</p>
+<p align="center"><sub><em>Figure 13. Attention time of a Wan2.2 call and relative L2 error (%) of the kernels with FP8 PV and NVFP4 PV on GB300 at three thresholds T of the lazy rescale.</em></sub></p>
+</section>
+</section>
+</section>
+<section id="results">
+<h2>Results<a class="headerlink" href="#results" title="Link to this heading">#</a></h2>
+<p>We evaluate DeCo-Attention at the kernel level and end to end. At the kernel level, we measure the error on attention calls captured from the models and the attention time, and end to end we measure video quality in the original model pipelines, and the generation times of Wan2.2 and MiniMax-H3 in TensorRT-LLM VisualGen. The quality results cover Wan2.2, <a class="reference external" href="https://arxiv.org/abs/2510.22200">LongCat-Video</a>, <a class="reference external" href="https://arxiv.org/abs/2511.18870">HunyuanVideo-1.5</a>, and MiniMax-H3, and the GPUs are GB300, VR200, and RTX PRO 6000. An ablation at the end of this section shows what each half of the co-design contributes.</p>
+<section id="speedup">
+<h3>Speedup<a class="headerlink" href="#speedup" title="Link to this heading">#</a></h3>
+<p>Figure 14 gives the speed of the kernels and of the whole generation, with DeCo-Attention running FP8 PV on GB300 and VR200 and NVFP4 PV on RTX PRO 6000. On Wan2.2, the DeCo kernel runs 2.13x, 2.49x, and 2.82x faster than the fastest BF16 kernel on the three GPUs, excluding the preparation step, and the whole generation runs 1.55x, 1.68x, and 1.80x faster, while on MiniMax-H3 the speedups are similar.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_speedup.png" alt="Kernel-level and end-to-end speedup on GB300, VR200 and RTX PRO 6000" width="1000">
+</p>
+<p align="center"><sub><em>Figure 14. Speedup of the attention kernel over the fastest BF16 kernel, excluding the preparation step, in (a) and of the whole generation in TensorRT-LLM VisualGen over BF16 attention in (b). The SageAttention and VC-Attention bars show the FP8-QK kernels of both methods on GB300 and VR200 and the 4-bit kernels on RTX PRO 6000.</em></sub></p>
+<p>DeCo-Attention is the fastest of the compared attention kernels on every GPU. On GB300 and VR200 the DeCo kernel is 1.44x and 1.65x faster than the fastest prior method, VC-Attention, with the generation 1.22x and 1.32x faster, and on RTX PRO 6000, where SageAttention3 is the fastest prior method, the DeCo kernel is 1.08x faster at the kernel level and 1.09x end to end.</p>
+</section>
+<section id="accuracy">
+<h3>Accuracy<a class="headerlink" href="#accuracy" title="Link to this heading">#</a></h3>
+<p>Figure 15 gives the kernel error on the hard layers and over all layers of Wan2.2 and MiniMax-H3. With FP8 PV, DeCo-Attention has the lowest error of all kernels with an FP8 or a 4-bit QK on the hard layers of both models, and over all layers the DeCo error lies between the errors of VC-Attention and <a class="reference external" href="https://arxiv.org/abs/2411.10958">SageAttention2</a> with an FP8 QK. With NVFP4 PV, DeCo-Attention has the lowest error of the fully 4-bit kernels. On the hard layers of Wan2.2, the DeCo error is about a quarter of the error of SageAttention3 and of the 4-bit VC-Attention, and below that of SageAttention2 with an FP8 QK.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_kernel_accuracy.png" alt="Kernel-level error on Wan2.2 and MiniMax-H3 with FP8 PV and with NVFP4 PV" width="1000">
+</p>
+<p align="center"><sub><em>Figure 15. Kernel-level accuracy as the relative L2 error of the attention output against FP32 attention, where lower is better, for the kernels with FP8 PV in (a) and with NVFP4 PV in (b). The SageAttention and VC-Attention bars show the FP8-QK kernels of both methods in (a) and the 4-bit kernels in (b). BF16 attention has an error of 0.15% to 0.17%.</em></sub></p>
+<p>For the end-to-end quality we generate videos for the 100 prompts of <a class="reference external" href="https://arxiv.org/abs/2410.13720">MovieGen Bench</a> and compare each video with the BF16-attention video for the same prompt and seed (Figure 16). PSNR and SSIM are higher when two videos agree more, while LPIPS tracks what a viewer notices and is lower. A diffusion model amplifies any numeric difference along the sampling trajectory, which is why even two BF16 kernels do not produce identical videos. The BF16 row scores the BF16 attention of cuDNN against the reference and shows the scale.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_e2e_quality.png" alt="End-to-end quality on four video models against BF16 attention" width="1000">
+</p>
+<p align="center"><sub><em>Figure 16. End-to-end quality on four video models against BF16 attention, as the mean over 100 prompts. QK/PV gives the bit widths of the two products, and DeCo-Attention is in bold. Blue cells mark the best PSNR, SSIM, and LPIPS within each group with a 4-bit QK. SageAttention2 and VC-Attention use the default INT8 QK on B200, and the rows with an FP8 QK run on GB300. The means marked † are reported by VC-Attention.</em></sub></p>
+<p>With FP8 PV, DeCo-Attention reaches the quality of the FP8-QK methods. DeCo-Attention is more accurate than MXFP8 and than SageAttention2 with an FP8 QK on every model. Against VC-Attention with an FP8 QK, DeCo-Attention is more accurate on Wan2.2 and LongCat-Video and less on the other two models. Compared with the existing NVFP4 QK, FP8 PV attention, the compensation gains about 3 to 5 dB of PSNR on every model. DeCo-Attention also narrows the gap of a 4-bit QK to INT8-QK attention, from 5 to 6 dB of PSNR behind VC-Attention with an INT8 QK to 1 to 3 dB. The INT8-QK methods need the INT8 tensor cores of B200, whereas DeCo-Attention runs on the FP4 tensor cores of GB300, VR200, and RTX PRO 6000. With NVFP4 PV, DeCo-Attention has better PSNR and LPIPS than SageAttention3 and the 4-bit VC-Attention on every model, and the fully NVFP4 DeCo kernel also matches SageAttention2 with an FP8 QK on every model, with both products in 4 bits.</p>
+</section>
+<section id="co-design-ablation-study">
+<h3>Co-Design Ablation Study<a class="headerlink" href="#co-design-ablation-study" title="Link to this heading">#</a></h3>
+<p>The results above come from the compensation and the kernel optimizations together. Figure 17 shows why the two require careful algorithm and system co-design.</p>
+<p align="center">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_codesign_ablation.png" alt="Time, speedup, SM clock and error as the pieces are added" width="1000">
+</p>
+<p align="center"><sub><em>Figure 17. The pieces of DeCo-Attention added one at a time to the kernel with FP8 PV on GB300, with the time of one Wan2.2 call, the speedup over BF16 attention, the SM clock under the power limit, and the error on the hard layers. The FP8-QK reference is the same kernel with an uncompensated FP8 QK and one scale per tensor.</em></sub></p>
+<p>The ablation gives three conclusions:</p>
+<ul class="simple">
+<li><p><strong>A 4-bit QK needs compensation.</strong> The NVFP4 QK, FP8 PV attention of TensorRT-LLM has an error of 30.56% on the hard layers, and the compensation lowers the error to 2.92%.</p></li>
+<li><p><strong>The softmax bottleneck has to be removed to turn the 4-bit QK into real speedup.</strong> With compensation only, the softmax bounds the kernel and hides the gain of the 4-bit QK, 79.0 ms against 82.1 ms for the same kernel with an FP8 QK. I-ExpCast, the row sum in the PV MMA, and the lazy rescale bring the kernel to 55.8 ms. The optimized kernel also does more work per cycle and draws more power, which lowers the SM clock under the power limit from 2017 to 1582 MHz and gives back part of the gain.</p></li>
+<li><p><strong>The kernel optimizations must not cost accuracy.</strong> I-ExpCast and the lazy rescale change the numerics of the softmax, yet the error stays between 2.92% and 2.95% through all three additions. I-ExpCast rounds to the nearest code, subnormal codes included, which is what lets the two combine. V smoothing comes last and costs 2.2 ms while lowering the error to 2.80%.</p></li>
+</ul>
+<p>Neither half is enough alone, which is why DeCo-Attention co-designs the compensation algorithm with the kernel. The compensation alone gives an accurate 4-bit QK that is hardly faster than an FP8 QK. The kernel optimizations alone gain less, because with an FP8 QK the slower FP8 MMAs bound the kernel earlier. The same four changes speed up the FP8-QK reference by 1.20x against 1.36x with the NVFP4 QK, or 1.67x at a fixed clock, which leaves the full DeCo kernel 1.17x faster than the optimized FP8-QK reference. <strong>Together, the two halves bring out both the accuracy and the speed of 4-bit attention, giving a kernel that is more accurate on the hard layers than the FP8-QK reference and runs close to the time of its MMAs.</strong></p>
+<p>Both halves are also general. The compensation needs no training, calibration, or model-specific code, and the softmax optimizations work for FP8 and FP4 probabilities alike. Both therefore carry over to other models and attention kernels.</p>
+</section>
+</section>
+<section id="usage-in-tensorrt-llm-visualgen">
+<h2>Usage in TensorRT-LLM VisualGen<a class="headerlink" href="#usage-in-tensorrt-llm-visualgen" title="Link to this heading">#</a></h2>
+<p>DeCo-Attention is integrated into TensorRT-LLM VisualGen as an attention backend and was added in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/22614">#22614</a>. The kernels are written in CuTe DSL with FP8 PV for GB300 and VR200 and NVFP4 PV for RTX PRO 6000, and run on existing checkpoints of Wan2.2, HunyuanVideo-1.5, and MiniMax-H3. DeCo-Attention is selected by <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> in the quantized attention configuration of VisualGen and does not need calibration or model-specific code. The following YAML enables DeCo-Attention with FP8 PV.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">attention_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CUTEDSL</span>
+<span class="w">  </span><span class="nt">quant_attention_config</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">deco_attention</span>
+<span class="w">    </span><span class="nt">qk_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">nvfp4</span>
+<span class="w">    </span><span class="nt">v_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fp8</span>
+</pre></div>
+</div>
+<p>For NVFP4 PV, set <code class="docutils literal notranslate"><span class="pre">v_dtype</span></code> to <code class="docutils literal notranslate"><span class="pre">nvfp4</span></code>. Pass the file to the server with <code class="docutils literal notranslate"><span class="pre">--visual_gen_args</span></code>.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span>Wan-AI/Wan2.2-T2V-A14B-Diffusers<span class="w"> </span>--visual_gen_args<span class="w"> </span>config.yml
+</pre></div>
+</div>
+<p>The same configuration in Python:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">args</span> <span class="o">=</span> <span class="n">VisualGenArgs</span><span class="p">(</span>
+    <span class="n">model</span><span class="o">=</span><span class="s2">"Wan-AI/Wan2.2-T2V-A14B-Diffusers"</span><span class="p">,</span>
+    <span class="n">attention_config</span><span class="o">=</span><span class="n">AttentionConfig</span><span class="p">(</span>
+        <span class="n">backend</span><span class="o">=</span><span class="s2">"CUTEDSL"</span><span class="p">,</span>
+        <span class="n">quant_attention_config</span><span class="o">=</span><span class="n">DeCoQuantAttentionConfig</span><span class="p">(</span>
+            <span class="n">qk_dtype</span><span class="o">=</span><span class="s2">"nvfp4"</span><span class="p">,</span>
+            <span class="n">v_dtype</span><span class="o">=</span><span class="s2">"fp8"</span><span class="p">,</span>
+        <span class="p">),</span>
+    <span class="p">),</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+<p>NVFP4 QK with FP8 PV runs on SM100, SM103, SM107, and SM120, which covers B200, GB300, VR200, and RTX PRO 6000, while NVFP4 PV runs on SM120 only and is not yet enabled on GB300. The kernels run self-attention with a head dimension of 128 and at least 8,192 tokens, and other calls fall back to unquantized attention. All options of the quantized attention are described in the <a class="reference internal" href="../../features/visualgen-quantized-attention.html"><span class="std std-doc">VisualGen quantized attention guide</span></a>.</p>
+</section>
+<section id="conclusion-and-future-work">
+<h2>Conclusion and Future Work<a class="headerlink" href="#conclusion-and-future-work" title="Link to this heading">#</a></h2>
+<p>DeCo-Attention shows that the 4-bit tensor cores can serve the QK product of attention without giving up the quality of the generated video. The rounding error of a 4-bit QK lies mostly along a few principal directions. Compensating that error inside the same matrix product makes the 4-bit QK accurate, while softmax optimizations turn the speed of the FP4 MMAs into kernel speedup. The result is the fastest attention kernel of our comparison on GB300, VR200, and RTX PRO 6000, at the generation quality of FP8-QK methods. Three directions of future work remain.</p>
+<ul class="simple">
+<li><p>The principal directions are estimated at run time for every head of every call, which adds 2.7% to 3.6% to the attention time, and reducing this cost matters most in low-latency scenarios.</p></li>
+<li><p>The kernels target the self-attention of video diffusion models today, and bringing DeCo-Attention to LLM inference with a KV cache is the next step.</p></li>
+<li><p>We will keep improving the integration in TensorRT-LLM VisualGen and bring DeCo-Attention to more models and use cases.</p></li>
+</ul>
+</section>
+<section id="acknowledgements">
+<h2>Acknowledgements<a class="headerlink" href="#acknowledgements" title="Link to this heading">#</a></h2>
+<p>DeCo-Attention is a joint effort across several NVIDIA teams, from the algorithm and the numerical analysis to the CuTe DSL kernels, the integration in TensorRT-LLM VisualGen, and the evaluation. We thank everyone who took part in this work, and the colleagues who reviewed the work and shared feedback along the way.</p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="../../developer-guide/telemetry.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Telemetry</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+
+
+              
+                <dialog id="pst-secondary-sidebar-modal" tabindex="-1"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#introduction">Introduction</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#background">Background</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-cost-in-video-generation">Attention Cost in Video Generation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#low-precision-tensor-cores">Low-Precision Tensor Cores</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-pipeline">Attention Pipeline</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#error-analysis-of-4-bit-attention">Error Analysis of 4-Bit Attention</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rounding-error-of-nvfp4">Rounding Error of NVFP4</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#softmax-amplification">Softmax Amplification</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deco-attention-method">DeCo-Attention Method</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#overview">Overview</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#algorithm-design">Algorithm Design</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#principal-residual-compensation">Principal Residual Compensation</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#hadamard-rotation-and-v-smoothing">Hadamard Rotation and V Smoothing</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#preparation-optimization">Preparation Optimization</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#kernel-design">Kernel Design</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#i-expcast">I-ExpCast</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#row-sum-in-the-pv-mma">Row Sum in the PV MMA</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#lazy-rescale">Lazy Rescale</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#results">Results</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#speedup">Speedup</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#accuracy">Accuracy</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#co-design-ablation-study">Co-Design Ablation Study</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage-in-tensorrt-llm-visualgen">Usage in TensorRT-LLM VisualGen</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#conclusion-and-future-work">Conclusion and Future Work</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#acknowledgements">Acknowledgements</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
+<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+<a class="footer-brand logo" href="https://www.nvidia.com">
+  <img src="../../_static/nvidia-logo-horiz-rgb-1c-blk-for-screen.svg" class="logo__image only-light" alt="NVIDIA"/>
+  <img src="../../_static/nvidia-logo-horiz-rgb-1c-wht-for-screen.svg" class="logo__image only-dark" alt="NVIDIA"/>
+</a></div>
+      
+        <div class="footer-item">
+
+<div class="footer-links">
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-policy/">Privacy Policy</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-center/">Your Privacy Choices</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/terms-of-service/">Terms of Service</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/accessibility/">Accessibility</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/company-policies/">Corporate Policies</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/product-security/">Product Security</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/contact/">Contact</a>
+  
+  
+  
+</div>
+</div>
+      
+        <div class="footer-item">
+
+
+
+
+  <p class="copyright">
+    
+      Copyright © 2025, NVidia.
+      <br/>
+    
+  </p>
+</div>
+      
+        <div class="footer-item">
+<div class="extra_footer">
+  
+  <p>Last updated on December 08, 2026.</p>
+  
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
+  
+</div></div>
+      
+    </div>
+  
+  
+  
+</div>
+
+  </footer>
+  </body>
+</html>

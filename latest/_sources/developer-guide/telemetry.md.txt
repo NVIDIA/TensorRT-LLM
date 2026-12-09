@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-422 captured fields.
+426 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -149,8 +149,9 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_compression_config.mixed_precision_last_n` | `int` | `value` |  |
 | `kv_cache_compression_config.normalize_scores` | `bool` | `value` |  |
 | `kv_cache_compression_config.nvfp4_residual_dim` | `literal` | `categorical` | `0`, `64` |
-| `kv_cache_compression_config.quant` | `literal` | `categorical` | `nvfp4` |
+| `kv_cache_compression_config.quant` | `literal` | `categorical` | `nvfp4`, `turboquant` |
 | `kv_cache_compression_config.skip_rope_quantization` | `bool` | `value` |  |
+| `kv_cache_compression_config.turboquant_bits` | `float` | `value` |  |
 | `kv_cache_config.attention_dp_events_gather_period_ms` | `int` | `value` |  |
 | `kv_cache_config.avg_seq_len` | `int\|none` | `value` |  |
 | `kv_cache_config.block_reuse_config.drop_extended_turns` | `bool` | `value` |  |
@@ -191,7 +192,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.kv_pool_rebalance_config.moving_average_decay` | `float` | `value` |  |
 | `kv_cache_config.kv_pool_rebalance_config.ratio_tolerance` | `float` | `value` |  |
 | `kv_cache_config.kv_pool_rebalance_config.target_ratio_update_interval` | `int` | `value` |  |
-| `kv_cache_config.mamba_ssm_cache_dtype` | `literal` | `categorical` | `auto`, `float16`, `bfloat16`, `float32` |
+| `kv_cache_config.mamba_ssm_cache_dtype` | `literal` | `categorical` | `auto`, `float16`, `bfloat16`, `float32`, `int8` |
 | `kv_cache_config.mamba_ssm_philox_rounds` | `int` | `value` |  |
 | `kv_cache_config.mamba_ssm_stochastic_rounding` | `bool` | `value` |  |
 | `kv_cache_config.mamba_state_config.periodic_snapshot_interval` | `int` | `value` |  |
@@ -256,9 +257,11 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.load_balancer.layer_updates_per_iter` | `int` | `value` |  |
 | `moe_config.load_balancer.mode` | `literal` | `categorical` | `standard`, `per_layer_dynamic` |
 | `moe_config.load_balancer.num_slots` | `int\|none` | `value` |  |
+| `moe_config.load_balancer.planner` | `literal` | `categorical` | `halo_q`, `halo_r` |
 | `moe_config.load_balancer.warmup_placement.count_every_steps` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.deadline_step` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.decay` | `float` | `value` |  |
+| `moe_config.load_balancer.warmup_placement.drift_alpha` | `float` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.interval_steps` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.max_migrations` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.max_moved_fraction` | `float` | `value` |  |
@@ -268,6 +271,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.load_balancer.warmup_placement.min_rows` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.planner` | `literal` | `categorical` | `lpt`, `cost` |
 | `moe_config.load_balancer.warmup_placement.start_step` | `int` | `value` |  |
+| `moe_config.load_balancer.warmup_placement.step_ema` | `float` | `value` |  |
 | `moe_config.max_num_tokens` | `int\|none` | `value` |  |
 | `moe_config.megamoe_fuse_shared_expert` | `bool` | `value` |  |
 | `moe_config.use_low_precision_moe_combine` | `bool` | `value` |  |

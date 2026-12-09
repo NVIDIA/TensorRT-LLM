@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -379,6 +379,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -407,6 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -419,6 +421,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -555,6 +558,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -577,12 +581,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -594,6 +601,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -601,13 +609,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -734,6 +742,12 @@ actively evolving and may change in future releases.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">black-forest-labs/FLUX.2-dev</span></code></p></td>
 <td><p>Text-to-Image</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">black-forest-labs/flux-3-image-klein-base</span></code></p></td>
+<td><p>Text-to-Image, Image-to-Image</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">black-forest-labs/flux-3-image-klein</span></code></p></td>
+<td><p>Text-to-Image, Image-to-Image</p></td>
+</tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">Wan-AI/Wan2.1-T2V-1.3B-Diffusers</span></code></p></td>
 <td><p>Text-to-Video</p></td>
 </tr>
@@ -806,7 +820,7 @@ actively evolving and may change in future releases.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v</span></code></p></td>
 <td><p>Text-to-Video</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MiniMaxAI/MiniMax-H3</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MiniMaxAI/MiniMax-H3</span></code>*</p></td>
 <td><p>Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">zai-org/GLM-Image</span></code></p></td>
@@ -815,6 +829,7 @@ actively evolving and may change in future releases.</p>
 </tbody>
 </table>
 </div>
+<p>* The published <a class="reference external" href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE">MiniMax-H3 checkpoint license</a> restricts use by territory. Obtain legal approval before downloading or running the weights.</p>
 <p>Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via <code class="docutils literal notranslate"><span class="pre">model_index.json</span></code> (or <code class="docutils literal notranslate"><span class="pre">modular_model_index.json</span></code> for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The <code class="docutils literal notranslate"><span class="pre">AutoPipeline</span></code> registry selects the appropriate pipeline class automatically.</p>
 <section id="feature-matrix">
 <h3>Feature Matrix<a class="headerlink" href="#feature-matrix" title="Link to this heading">#</a></h3>
@@ -878,6 +893,44 @@ actively evolving and may change in future releases.</p>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
 <td><p>No</p></td>
+</tr>
+<tr class="row-even"><td><p><strong>FLUX 3 Klein Base</strong></p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-odd"><td><p><strong>FLUX 3 Klein</strong></p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>No</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+<td><p>Yes</p></td>
 </tr>
 <tr class="row-even"><td><p><strong>Wan 2.1</strong></p></td>
 <td><p>Yes</p></td>
@@ -993,7 +1046,7 @@ actively evolving and may change in future releases.</p>
 <td><p>No</p></td>
 <td><p>No</p></td>
 </tr>
-<tr class="row-even"><td><p><strong>MiniMax-H3</strong></p></td>
+<tr class="row-even"><td><p><strong>MiniMax-H3</strong>†</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
@@ -1012,7 +1065,7 @@ actively evolving and may change in future releases.</p>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
 </tr>
-<tr class="row-odd"><td><p><strong>FastH3</strong></p></td>
+<tr class="row-odd"><td><p><strong>FastH3</strong>‡</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
@@ -1151,6 +1204,8 @@ actively evolving and may change in future releases.</p>
 <p>* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with <code class="docutils literal notranslate"><span class="pre">parallel_config.tp_layout:</span> <span class="pre">token_sharded</span></code>; see <a class="reference internal" href="#multi-gpu-parallelism">Multi-GPU Parallelism</a>.</p>
 <p>** SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see <a class="reference internal" href="#seacache">SeaCache</a>.</p>
 <p>*** With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.enable</span></code> to use Cache-DiT with them. See <a class="reference internal" href="../features/visualgen-cuda-graph.html"><span class="std std-doc">VisualGen CUDA Graphs</span></a>.</p>
+<p>† MiniMax-H3 Ulysses supports <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>, <code class="docutils literal notranslate"><span class="pre">FA4</span></code>, unquantized <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code>, <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> without a quantized recipe or <code class="docutils literal notranslate"><span class="pre">skip_softmax</span></code>, and <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> with DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>); other recipes fail at load. On <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention on MiniMax-H3 is restricted to SM100 and SM103.</p>
+<p>‡ FastH3 runs text-to-video only on one GPU with VSA (<code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> by default, or <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> on Blackwell up to 4096 tiles) using the checkpoint’s <code class="docutils literal notranslate"><span class="pre">fastvideo_inference.json</span></code> schedule.</p>
 <p>SOL-Attn is a runtime sparse-attention feature of the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> and <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backends (bfloat16 self-attention with <code class="docutils literal notranslate"><span class="pre">head_dim=128</span></code> on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, <code class="docutils literal notranslate"><span class="pre">Wan</span> <span class="pre">2.1</span> <span class="pre">VSA</span></code>. See <a class="reference internal" href="../features/visualgen-sparse-attention.html"><span class="std std-doc">VisualGen Sparse Attention</span></a> for both.</p>
 </section>
 </section>
@@ -1278,50 +1333,31 @@ and Tensor Parallelism are not enabled for this pipeline yet.</p>
 <span class="p">]</span>
 </pre></div>
 </div>
-<p>FLUX.2 and Qwen-Image-Edit accept a list of reference images on <code class="docutils literal notranslate"><span class="pre">image_reference</span></code>.</p>
+<p>FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on <code class="docutils literal notranslate"><span class="pre">image_reference</span></code>.</p>
 <p>The same fields carry references over <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>; see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve"><code class="docutils literal notranslate"><span class="pre">examples/visual_gen/serve/</span></code></a> for request examples.</p>
 </section>
 </section>
-<section id="minimax-h3-notes">
-<h2>MiniMax-H3 Notes<a class="headerlink" href="#minimax-h3-notes" title="Link to this heading">#</a></h2>
-<p>Base H3 and FastH3 use V1 by default during rollout. Set <code class="docutils literal notranslate"><span class="pre">TLLM_VISUALGEN_MODELING2_H3=1</span></code> before starting VisualGen to use V2.</p>
-<p>MiniMax-H3 parallel VAE uses independent spatial tiles via
-<code class="docutils literal notranslate"><span class="pre">parallel_config.parallel_vae_size</span></code>, with size from 1 through the world size (<code class="docutils literal notranslate"><span class="pre">tp_size</span> <span class="pre">*</span> <span class="pre">ulysses_size</span></code>).
-Tile geometry and blending follow the loaded Diffusers VAE.</p>
-<p>Tensor parallelism shards the DiT attention and gated MLP weights via
-<code class="docutils literal notranslate"><span class="pre">parallel_config.tp_size</span></code>. The text encoder, AdaLN modulation, and media
-input/output projections remain replicated. TP can be combined with Ulysses;
-Ulysses supports VANILLA, FA4, TRTLLM, FLASHINFER, and CUTEDSL with <code class="docutils literal notranslate"><span class="pre">deco_attention</span></code>. CFG, ring, and Attention2D parallelism
-are not supported. See the
-<a class="reference download internal" download="" href="../_downloads/54a187886958d25dd9f5731db40b976d/minimax-h3-bf16-tp2.yaml"><span class="xref download myst">2-GPU TP config</span></a>.</p>
+<section id="flux-3-notes">
+<h2>FLUX 3 Notes<a class="headerlink" href="#flux-3-notes" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>Text-to-video (T2VA), first/last-frame-to-video (FL2VA), and reference-to-video
-with audio (Ref2VA) are supported on one GPU. Enable Ref2VA with
-<code class="docutils literal notranslate"><span class="pre">pipeline_config:</span> <span class="pre">{workflow:</span> <span class="pre">ref2va}</span></code>; it requires <code class="docutils literal notranslate"><span class="pre">transformer_ref/</span></code> weights.
-Pass image, video, and audio inputs through the existing reference slots with
-role <code class="docutils literal notranslate"><span class="pre">reference</span></code>. Audio requires an image or video reference. See the
-<span class="xref myst">Ref2VA example</span>
-for input limits, ordering, and media dependencies.</p></li>
-<li><p>MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
-model-specific restriction, not a general VisualGen backend requirement.</p></li>
-<li><p>For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See <a class="reference internal" href="../features/visualgen-quantized-attention.html"><span class="std std-doc">VisualGen quantized attention</span></a>.</p></li>
-<li><p>The published <a class="reference external" href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE">MiniMax-H3 checkpoint license</a>
-restricts use by territory. Obtain legal approval before downloading or running the weights.</p></li>
-<li><p>FastH3 uses the MiniMax-H3 transformer architecture with a
-distilled 8-step V2 checkpoint. Model-specific VSA is the supported inference path
-for this checkpoint and is selected by default with the TRTLLM backend and the
-checkpoint’s sparsity (80% for V2). Explicit incompatible backends
-or sparse attention algorithms are rejected. Dense attention omits the trained
-compression gate and is not equivalent to this checkpoint’s VSA inference.
-The example reads nine sigma-grid points (eight transformer forwards) from
-<code class="docutils literal notranslate"><span class="pre">fastvideo_inference.json</span></code> and uses its trained DMD ladder with video/audio
-scheduler shifts of 10/3. Changing only the step count is not equivalent.
-For single-GPU text-to-video with audio, see
-<code class="docutils literal notranslate"><span class="pre">fasth3-bf16-trtllm-vsa-1gpu.yaml</span></code>. To use CUTEDSL instead, set
-<code class="docutils literal notranslate"><span class="pre">attention_config.backend:</span> <span class="pre">CUTEDSL</span></code> in that config.
-Both backends preserve the trained compression gate and dense text/audio routes.
-CUTEDSL VSA requires supported Blackwell hardware and at most 4096 tiles;
-unsupported shapes fail explicitly rather than silently running dense attention.</p></li>
+<li><p>FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
+upsample offline with <code class="docutils literal notranslate"><span class="pre">black-forest-labs/flux-3-image-klein-pup</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pipeline_config.variant:</span> <span class="pre">nvfp4</span></code> or <code class="docutils literal notranslate"><span class="pre">fp8r</span></code> loads BFL’s pre-quantized transformer weights.
+Loading by Hugging Face ID downloads both variants. To download one, fetch
+<code class="docutils literal notranslate"><span class="pre">modular_model_index.json</span></code>, <code class="docutils literal notranslate"><span class="pre">transformer/config.json</span></code>, <code class="docutils literal notranslate"><span class="pre">text_encoder/*</span></code>, <code class="docutils literal notranslate"><span class="pre">vae/*</span></code> and
+<code class="docutils literal notranslate"><span class="pre">variants/&lt;variant&gt;/*</span></code>, then pass the local directory.</p></li>
+<li><p>SOL-Attn is recommended with <code class="docutils literal notranslate"><span class="pre">tau:</span> <span class="pre">1.0</span></code> and <code class="docutils literal notranslate"><span class="pre">disabled_until_timestep:</span> <span class="pre">0.96</span></code>. It requires
+<code class="docutils literal notranslate"><span class="pre">parallel_config.ulysses_size:</span> <span class="pre">1</span></code>.</p></li>
+<li><p>For VC-Attention, set <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">vc_attention</span></code> with <code class="docutils literal notranslate"><span class="pre">repair_budget:</span> <span class="pre">0.005</span></code> to run faster
+than the default tile means at unchanged quality; see <a class="reference internal" href="../features/visualgen-quantized-attention.html#vc-attention-in-the-trtllm-backend"><span class="std std-ref">VC-Attention</span></a>.
+The tile means require <code class="docutils literal notranslate"><span class="pre">parallel_config.ulysses_size:</span> <span class="pre">1</span></code>.</p></li>
+<li><p>The checkpoints ship only <code class="docutils literal notranslate"><span class="pre">modular_model_index.json</span></code>, so <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> needs
+<code class="docutils literal notranslate"><span class="pre">--visual_gen_args</span></code> or <code class="docutils literal notranslate"><span class="pre">--enable_visual_gen</span></code>.</p></li>
+<li><p>16-bit grayscale PNG references without alpha are rejected; rescale them to 8 bits first.</p></li>
+<li><p>Each request takes one prompt and returns one image (<code class="docutils literal notranslate"><span class="pre">n</span></code> / <code class="docutils literal notranslate"><span class="pre">num_images_per_prompt</span></code> must be 1),
+and requests are not dynamically batched.</p></li>
+<li><p>Under Ulysses, <code class="docutils literal notranslate"><span class="pre">ulysses_size</span></code> must divide the output and total reference token counts (one
+token per 16x16 pixels, after reference resizing).</p></li>
 </ul>
 </section>
 <section id="optimizations">
@@ -1340,6 +1376,42 @@ unsupported shapes fail explicitly rather than silently running dense attention.
 </pre></div>
 </div>
 <p>Omit <code class="docutils literal notranslate"><span class="pre">quant_config</span></code> for BF16/FP16 baseline.</p>
+<section id="layer-and-step-exclusions">
+<h4>Layer and step exclusions<a class="headerlink" href="#layer-and-step-exclusions" title="Link to this heading">#</a></h4>
+<p>Use <code class="docutils literal notranslate"><span class="pre">ignore</span></code> to keep selected Linear layers, including attention projections,
+in BF16/FP16 at every step:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">quant_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">quant_algo</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">FP8_BLOCK_SCALES</span>
+<span class="w">  </span><span class="nt">dynamic</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">ignore</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"transformer_blocks.0.*"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"transformer_blocks.2.*"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"transformer_blocks.4.*"</span><span class="p p-Indicator">]</span>
+</pre></div>
+</div>
+<p>Or use <code class="docutils literal notranslate"><span class="pre">ignore_steps</span></code> to run all Linear layers without quantization at selected steps:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">quant_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">quant_algo</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NVFP4</span>
+<span class="w">  </span><span class="nt">dynamic</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">ignore_steps</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">0</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1</span><span class="p p-Indicator">]</span>
+</pre></div>
+</div>
+<p>Nonempty layer and step exclusion lists cannot be combined. Step 0 is the first
+denoising step. In two-stage generation, numbering continues across stages:
+with 8 steps in Stage 1, <code class="docutils literal notranslate"><span class="pre">ignore_steps:</span> <span class="pre">[9]</span></code> selects Stage 2’s second step.
+Each new generation starts at 0; indices outside the actual total step count
+raise an error.</p>
+<p>Step exclusions require a BF16/FP16 checkpoint and load-time quantization (<code class="docutils literal notranslate"><span class="pre">dynamic:</span> <span class="pre">true</span></code>).
+Pre-quantized checkpoints are not supported. Step exclusions cannot be combined
+with diffusion caching or runtime LoRA fusion.
+With Python <code class="docutils literal notranslate"><span class="pre">LinearQuantConfig</span></code>, a nonempty <code class="docutils literal notranslate"><span class="pre">ignore_steps</span></code> list enables load-time
+quantization automatically; without it, typed configurations retain static loading.
+They retain both BF16 and quantized Linear weights: roughly 1.5 times the BF16
+weight storage for FP8, or 1.3 times for NVFP4 including scales, before auxiliary
+buffers and loading peaks. These ratios describe weights, not total pipeline memory.
+LoRA-modified stages also retain their own changed weights.
+LTX-2 refinement follows its native LoRA precision policy: NVFP4 LoRA targets
+can use merged BF16 weights.</p>
+<p>Attention kernels use the same numbering with their own <code class="docutils literal notranslate"><span class="pre">ignore_steps</span></code> list;
+see <a class="reference internal" href="../features/visualgen-quantized-attention.html#layer-and-step-exclusions"><span class="std std-ref">attention layer and step exclusions</span></a>.</p>
+</section>
 <section id="wan-vae-nvfp4">
 <h4>Wan VAE NVFP4<a class="headerlink" href="#wan-vae-nvfp4" title="Link to this heading">#</a></h4>
 <p>The VAE can represent a substantial fraction of end-to-end latency in distilled
@@ -1419,6 +1491,17 @@ for a Wan 2.2 VAE NVFP4 calibration and checkpoint-generation recipe.</p>
 </div>
 <p>The loader accepts safetensors adapters that use Comfy/Kohya-style <code class="docutils literal notranslate"><span class="pre">lora_down</span></code> / <code class="docutils literal notranslate"><span class="pre">lora_up</span></code> keys or PEFT-style <code class="docutils literal notranslate"><span class="pre">lora_A</span></code> / <code class="docutils literal notranslate"><span class="pre">lora_B</span></code> keys. It applies <code class="docutils literal notranslate"><span class="pre">.alpha</span></code> tensors when present, and reads <code class="docutils literal notranslate"><span class="pre">lora_alpha</span></code> from a colocated <code class="docutils literal notranslate"><span class="pre">adapter_config.json</span></code> for PEFT adapters. <code class="docutils literal notranslate"><span class="pre">scale</span></code> multiplies the resulting alpha/rank factor.</p>
 <p>By default, <code class="docutils literal notranslate"><span class="pre">strict=True</span></code> raises when adapter tensors cannot be matched, have unsupported shapes, or partially apply to the selected transformer component. Set <code class="docutils literal notranslate"><span class="pre">target_components</span></code> explicitly for pipelines with multiple transformer components. Runtime LoRA cannot target a transformer component with weight quantization enabled, and startup fusion does not support per-request adapter switching.</p>
+</section>
+<section id="static-fp8-block-fusions-wan">
+<h3>Static FP8 Block Fusions (Wan)<a class="headerlink" href="#static-fp8-block-fusions-wan" title="Link to this heading">#</a></h3>
+<p>For Wan 2.1 and Wan 2.2 text-to-video checkpoints with static per-tensor FP8 linear layers, <code class="docutils literal notranslate"><span class="pre">pipeline_config:</span> <span class="pre">{enable_fp8_block_fusions:</span> <span class="pre">true}</span></code> fuses each transformer block’s epilogues: the projection biases and the FFN GELU run in cuBLASLt GEMM epilogues (GELU with FP8 output), and the gated residual, LayerNorm/AdaLN and FP8 quantization between projections run in one row kernel. With the FP8 Q/K/V producer on SM107, attention also writes FP8 output for <code class="docutils literal notranslate"><span class="pre">to_out</span></code>. The key defaults to <code class="docutils literal notranslate"><span class="pre">false</span></code> and takes <code class="docutils literal notranslate"><span class="pre">true</span></code> or <code class="docutils literal notranslate"><span class="pre">false</span></code> only.</p>
+<p>The key belongs to <code class="docutils literal notranslate"><span class="pre">WanPipeline</span></code> (Wan 2.1 / 2.2 T2V and Wan 2.2 TI2V-5B). The image-to-video and FastWan pipelines do not register it and reject it at load as an unknown <code class="docutils literal notranslate"><span class="pre">pipeline_config</span></code> key.</p>
+<p>The fusions apply only when every site supports them: static per-tensor FP8 on the cuBLAS path, a hidden size that is a multiple of 1024 up to 8192, and no tensor parallelism, VSA, per-token timestep embeddings (TI2V-5B) or async Ulysses. Blocks that do not qualify run unfused, and a warning lists the reasons with their block counts.</p>
+<p>Accuracy was validated end to end on Rubin (SM107) with the Wan 2.2 T2V A14B static FP8 checkpoint and the per-tensor FP8 attention recipe on the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> backend. The fusions also run on other GPUs with FP8 GEMMs and with BF16 attention; there they are covered by unit tests against the unfused block only.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">pipeline_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enable_fp8_block_fusions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
 </section>
 <section id="quantized-attention">
 <h3>Quantized Attention<a class="headerlink" href="#quantized-attention" title="Link to this heading">#</a></h3>
@@ -1625,14 +1708,14 @@ transformer and <code class="docutils literal notranslate"><span class="pre">cac
 <h3>Multi-GPU Parallelism<a class="headerlink" href="#multi-gpu-parallelism" title="Link to this heading">#</a></h3>
 <p>Configured under <code class="docutils literal notranslate"><span class="pre">VisualGenArgs.parallel_config</span></code>. Modes can be combined:</p>
 <ul class="simple">
-<li><p><strong>CFG Parallelism</strong> (<code class="docutils literal notranslate"><span class="pre">cfg_size:</span> <span class="pre">2</span></code>): Splits positive/negative guidance prompts across GPUs. FLUX uses embedded guidance without a separate negative prompt path; CFG parallelism is not applicable to FLUX or the distilled FastWan 2.2 model.</p></li>
+<li><p><strong>CFG Parallelism</strong> (<code class="docutils literal notranslate"><span class="pre">cfg_size:</span> <span class="pre">2</span></code>): Splits positive/negative guidance prompts across GPUs. FLUX.1 and FLUX.2 use embedded guidance without a separate negative prompt path; CFG parallelism is not applicable to them, to the distilled FLUX 3 Klein or to the distilled FastWan 2.2 model. FLUX 3 Klein Base uses it when <code class="docutils literal notranslate"><span class="pre">guidance_scale</span></code> is not 1.</p></li>
 <li><p><strong>Ulysses Parallelism</strong> (<code class="docutils literal notranslate"><span class="pre">ulysses_size:</span> <span class="pre">N</span></code>): Splits the sequence dimension across GPUs for longer sequences.</p>
 <ul>
 <li><p><strong>Async Ulysses A2A pipeline</strong> (<code class="docutils literal notranslate"><span class="pre">async_ulysses:</span> <span class="pre">true</span></code> in <code class="docutils literal notranslate"><span class="pre">parallel_config</span></code>): Overlaps per-rank V/Q/K projection compute with the cross-rank all-to-all on a dedicated side stream. Requires <code class="docutils literal notranslate"><span class="pre">ulysses_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> and an NVLink-connected GPU domain (uses PyTorch <code class="docutils literal notranslate"><span class="pre">_SymmetricMemory</span></code> with CUDA IPC for peer pushes; not currently supported across nodes without MNNVL). Currently wired for WAN, LTX-2 and MiniMax-H3 self-attention. MiniMax-H3 async is validated in BF16 only; FP8/NVFP4 combinations remain unvalidated.</p></li>
 </ul>
 </li>
 <li><p><strong>Parallel VAE</strong> (<code class="docutils literal notranslate"><span class="pre">parallel_vae_size:</span> <span class="pre">N</span></code>): Parallelizes the final VAE decode (constraint: <code class="docutils literal notranslate"><span class="pre">parallel_vae_size</span> <span class="pre">≤</span> <span class="pre">world_size</span></code>). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.</p></li>
-<li><p><strong>Context Parallel (CP)</strong> — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (<code class="docutils literal notranslate"><span class="pre">FA4</span></code>, or <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> without <code class="docutils literal notranslate"><span class="pre">deco_attention</span></code>). CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = <code class="docutils literal notranslate"><span class="pre">cp_size</span> <span class="pre">·</span> <span class="pre">ulysses_size</span></code>. The CP degree depends on the implementation below:</p>
+<li><p><strong>Context Parallel (CP)</strong> — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (<code class="docutils literal notranslate"><span class="pre">FA4</span></code>, <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> without DeCo-Attention, <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> or <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code>); with the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> per-tensor FP8 recipe on SM107, CP layers run on <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = <code class="docutils literal notranslate"><span class="pre">cp_size</span> <span class="pre">·</span> <span class="pre">ulysses_size</span></code>. The CP degree depends on the implementation below:</p>
 <ul>
 <li><p><strong>Attention2D</strong> (<code class="docutils literal notranslate"><span class="pre">attn2d_size:</span> <span class="pre">[N,</span> <span class="pre">M]</span></code>): Shards the sequence axis across an <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">×</span> <span class="pre">M</span></code> device mesh (CP degree = <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">·</span> <span class="pre">M</span></code>; total SP degree = <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">·</span> <span class="pre">M</span> <span class="pre">·</span> <span class="pre">ulysses_size</span></code>).</p></li>
 <li><p><strong>Ring Attention</strong> (<code class="docutils literal notranslate"><span class="pre">ring_size:</span> <span class="pre">N</span></code>): Shards the sequence axis across a 1D ring of <code class="docutils literal notranslate"><span class="pre">N</span></code> ranks, streaming K/V blocks (CP degree = <code class="docutils literal notranslate"><span class="pre">N</span></code>; total SP degree = <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">·</span> <span class="pre">ulysses_size</span></code>; mutually exclusive with Attention2D).</p></li>
@@ -1699,7 +1782,7 @@ for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
 audio, and parameter addresses. Full-model sleep coverage is FP8 text-to-video/audio
 with pinned backing; keyframe-conditioned, Ref2VA, and non-FP8 sleep configurations remain
 unvalidated. The checkpoint-backed regression is
-<code class="docutils literal notranslate"><span class="pre">tests/integration/defs/visual_gen/test_minimax_h3_sleep.py</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">tests/integration/defs/visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py</span></code>.</p>
 </section>
 </section>
 <section id="developer-guide">
@@ -1848,13 +1931,15 @@ unvalidated. The checkpoint-backed regression is
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#reference-inputs">Reference Inputs</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#minimax-h3-notes">MiniMax-H3 Notes</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flux-3-notes">FLUX 3 Notes</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optimizations">Optimizations</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#quantization">Quantization</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#layer-and-step-exclusions">Layer and step exclusions</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#wan-vae-nvfp4">Wan VAE NVFP4</a></li>
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-lora">Runtime LoRA</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#static-fp8-block-fusions-wan">Static FP8 Block Fusions (Wan)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#quantized-attention">Quantized Attention</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cuda-graphs">CUDA Graphs</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-caching">Step Caching</a><ul class="nav section-nav flex-column">
@@ -1974,9 +2059,9 @@ unvalidated. The checkpoint-backed regression is
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       

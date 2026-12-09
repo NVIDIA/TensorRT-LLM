@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -379,6 +379,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -407,6 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -419,6 +421,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -555,6 +558,7 @@
 <li class="toctree-l1"><a class="reference internal" href="guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -577,12 +581,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -594,6 +601,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -601,13 +609,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -843,6 +851,24 @@ Existing workflows using <code class="docutils literal notranslate"><span class=
 <p><code class="docutils literal notranslate"><span class="pre">backend</span></code> selects the communication library used to transfer the KV cache. Set it to <code class="docutils literal notranslate"><span class="pre">NIXL</span></code>, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.</p>
 <p><code class="docutils literal notranslate"><span class="pre">max_tokens_in_buffer</span></code> is best left unset. It bounds how many KV transfers a generation worker admits concurrently, and the built-in default is derived from the model’s maximum sequence length, so a small hand-written value only throttles the transfer path.</p>
 <p><code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms</span></code> bounds the KV transfer wait. The default is <code class="docutils literal notranslate"><span class="pre">60000</span></code>. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.</p>
+<p>Native multimodal encoder outputs can be published and consumed independently of
+serving protocols. The current path is validated for single-rank Qwen3-VL
+image encoding. <code class="docutils literal notranslate"><span class="pre">tensorrt_llm._torch.disaggregation.encoder_output</span></code> defines the
+input context, encoded-media reference, and local output ownership helpers.
+<code class="docutils literal notranslate"><span class="pre">NixlEncoderCache</span></code> in <code class="docutils literal notranslate"><span class="pre">encoder_nixl</span></code> transfers outputs across hosts using NIXL;
+the caller supplies the peer-transfer callback. Consumers validate the original
+input and model identity before preparing native <code class="docutils literal notranslate"><span class="pre">MultimodalParams</span></code>.
+A claimed output is single-use. Unclaimed outputs can be released idempotently;
+uncertain transfers quarantine their buffers until process exit; normal close
+does not reclaim them.
+Receive quotas bound in-flight and quarantined transfers, not tensors retained
+by successfully admitted generation requests.</p>
+<p>Single-rank context workers keep polling pending native sends during shutdown.
+Ordinary idle workers retain their configured polling interval.
+With the C++ transceiver, setting <code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms:</span> <span class="pre">null</span></code> removes the
+transfer deadline; an orphaned send can then keep shutdown waiting indefinitely.
+The sender-future polling interval does not impose an overall deadline. Use a
+finite transfer timeout when a bounded transfer wait is required.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p>The C++ cache transceiver (<code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">CPP</span></code>, or <code class="docutils literal notranslate"><span class="pre">null</span></code>) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with <code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code> and KV cache manager V2 on both the context and the generation worker.</p>
@@ -939,14 +965,15 @@ when routing requests to the generation servers, the disaggregated server will m
 <li><p>A request with <code class="docutils literal notranslate"><span class="pre">previous_response_id</span></code> is rejected with a 400, because a stored response lives in one worker’s memory and a later request may reach another worker. Send the earlier turns in <code class="docutils literal notranslate"><span class="pre">input</span></code> instead.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">store</span></code> is ignored: nothing is persisted, and the server logs a warning once when a client asks for it.</p></li>
 </ul>
-<p>One limitation applies to <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> on every server, disaggregated or not:</p>
+<p>Two limitations apply to <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> on every server, disaggregated or not:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">parallel_tool_calls:</span> <span class="pre">false</span></code>, and a <code class="docutils literal notranslate"><span class="pre">tool_choice</span></code> other than <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">none</span></code> on non-Harmony models, are accepted but not enforced. The server logs a warning once.</p></li>
+<li><p>A <code class="docutils literal notranslate"><span class="pre">tool_choice</span></code> other than <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">none</span></code> on non-Harmony models is accepted but not enforced. The server logs a warning once.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">parallel_tool_calls:</span> <span class="pre">false</span></code> ends generation after the first tool call only when the tool parser declares the text that ends one call, as the DeepSeek DSML parsers (<code class="docutils literal notranslate"><span class="pre">deepseek_v32</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v4</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v41</span></code>) do. With other tool parsers, and on Harmony models, it is accepted but not enforced, and the server logs a warning once.</p></li>
 </ul>
 </section>
 <section id="launching-disaggregated-servers-on-slurm-clusters">
 <h4>Launching disaggregated servers on SLURM clusters<a class="headerlink" href="#launching-disaggregated-servers-on-slurm-clusters" title="Link to this heading">#</a></h4>
-<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
+<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
 </section>
 </section>
 <section id="multiple-instances">
@@ -1081,6 +1108,41 @@ when routing requests to the generation servers, the disaggregated server will m
 <p>A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator’s <code class="docutils literal notranslate"><span class="pre">/cluster_info</span></code> with bounded retry (up to <code class="docutils literal notranslate"><span class="pre">--server_start_timeout</span></code> seconds) and exits with an error rather than coming up and returning <code class="docutils literal notranslate"><span class="pre">Cluster</span> <span class="pre">is</span> <span class="pre">not</span> <span class="pre">ready</span></code> for every request.</p>
 </div>
 </section>
+</section>
+<section id="deepseek-v4-1-dspark-context-kv">
+<span id="deepseek-v41-dspark-context-kv"></span><h3>DeepSeek-V4.1 DSpark context KV<a class="headerlink" href="#deepseek-v4-1-dspark-context-kv" title="Link to this heading">#</a></h3>
+<p>For ordinary native KV transfer, enable the same DSpark configuration on both
+context and generation workers, with KV cache manager V2 and the Python/NIXL
+transceiver:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">context_servers</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">speculative_config</span><span class="p">:</span><span class="w"> </span><span class="nl">&amp;dspark</span>
+<span class="w">    </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DSpark</span>
+<span class="w">    </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+<span class="w">  </span><span class="nt">cache_transceiver_config</span><span class="p">:</span><span class="w"> </span><span class="nl">&amp;transceiver</span>
+<span class="w">    </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NIXL</span>
+<span class="w">    </span><span class="nt">transceiver_runtime</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">PYTHON</span>
+<span class="nt">generation_servers</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">speculative_config</span><span class="p">:</span><span class="w"> </span><span class="nv">*dspark</span>
+<span class="w">  </span><span class="nt">cache_transceiver_config</span><span class="p">:</span><span class="w"> </span><span class="nv">*transceiver</span>
+</pre></div>
+</div>
+<p>The context worker computes draft KV, and generation reads those pages directly
+from the target’s KV cache manager after transfer. With decoder bounded replay,
+the pages are request-private and context rebuilds the retained draft window
+after a prefix hit. With decoder bounded replay disabled, the draft pages
+can participate in prefix reuse.</p>
+<p>Launch context ranks with <code class="docutils literal notranslate"><span class="pre">--server_role</span> <span class="pre">context</span></code>, or set
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_ROLE=context</span></code> before creating a context worker in Python or when
+launching the ranks separately. Without an MoE load balancer
+(<code class="docutils literal notranslate"><span class="pre">moe_config.load_balancer</span></code>), context workers omit the draft head and MoE weights.
+Context workers skip DSpark confidence scheduling. Generation workers can enable
+it with a cost table calibrated for their topology and CUDA graph sizes.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">bounded_replay_on_generation:</span> <span class="pre">false</span></code> (the default), a generation-only
+DSpark configuration leaves the prompt’s draft KV unset. Native transfer rejects
+the mismatched layout at handoff. To migrate, enable the same DSpark configuration
+on both roles or disable it on both, and run the same TensorRT-LLM release on every
+worker. Restart generation workers after updating the context workers because
+generation caches the failed handshake per context endpoint.</p>
 </section>
 <section id="deepseek-v4-1-context-decoder-weights">
 <span id="deepseek-v41-context-decoder-weights"></span><h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
@@ -1226,16 +1288,19 @@ worker shifts later stages, and a stage left short of its fill target ends the w
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC</span></code>. A schedule requires <code class="docutils literal notranslate"><span class="pre">n=1</span></code> requests and one generation
 worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
 transitions are logged as <code class="docutils literal notranslate"><span class="pre">[BENCH-STAGE]</span></code>. Under Slurm, set it inside the container (<code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128</span> <span class="pre">...</span></code>); <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--export</span></code> splits comma-separated values.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_GPU_KEEPALIVE</span></code>: If set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, a generation worker that is waiting at the benchmark fill gate (<code class="docutils literal notranslate"><span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE</span></code>) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p></li>
 </ul>
 <p>There are some other useful environment variables that may help when encountering failures or performance issues.</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT</span></code>: TensorRT-LLM now initializes common NCCL communicators with graph
-mixing support off by default to reduce launch overhead for CUDA graph-captured NCCL operations.
-This assumes the communicator is not used by parallel graph launches or by uncaptured NCCL calls
-while a graph launch is outstanding. Set <code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=1</span></code> to restore NCCL’s default
-graph mixing behavior if your workload needs it. For more details, see the
+<li><p><code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT</span></code>: Controls NCCL support for overlapping CUDA-graph-captured NCCL
+launches with parallel graph launches or uncaptured NCCL calls on the same communicator.
+Unset or <code class="docutils literal notranslate"><span class="pre">1</span></code> (default) allows graph mixing on common TensorRT-LLM NCCL communicators because
+serving workloads can capture multiple CUDA graphs and mix captured graphs with eager
+collectives. Setting <code class="docutils literal notranslate"><span class="pre">0</span></code> disables graph mixing and can reduce captured-graph NCCL launch
+overhead, but is safe only when no uncaptured NCCL call or parallel graph launch on an
+unserialized stream can overlap an outstanding graph launch (generation-only serving does not
+by itself guarantee nonoverlapping launches). For more details, see the
 <a class="reference external" href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support">NCCL_GRAPH_MIXING_SUPPORT documentation</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">UCX_MAX_RNDV_RAILS</span></code>: With the default value 2, UCX attempts to use two InfiniBand (IB) NIC devices per GPU for Rendezvous (RNDV) transfers. When both the context and generation instances enable tensor- and expert-parallel (TEP), multiple TP ranks may transfer KV cache concurrently. Because each TP rank can use up to two NIC devices, some NIC devices can be shared across GPUs, causing contention and reduced throughput. Setting UCX_MAX_RNDV_RAILS=1 can reduce contention in this case.</p></li>
 </ul>
@@ -1310,9 +1375,11 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.</
 <p><em>Q. Does TRT-LLM support using GPU direct RDMA for inter-node KV Cache transfer?</em></p>
 <p>A. Yes, TRT-LLM supports using GPU direct RDMA for inter-node KV cache transfer.</p>
 <p><em>Q. How do I debug a suspected hang from overlapping NCCL graph operations?</em></p>
-<p>A. TensorRT-LLM turns graph mixing support off by default for common NCCL communicators. To check if
-a hang might be related to NCCL graph mixing support, set <code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=1</span></code> to restore
-NCCL’s default graph mixing behavior.</p>
+<p>A. Common NCCL communicators allow graph mixing by default (<code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT</span></code> unset or
+<code class="docutils literal notranslate"><span class="pre">1</span></code>). If <code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=0</span></code> is set in your environment, unset it or set
+<code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=1</span></code> to check whether disabling graph mixing caused the hang
+(generation-only serving does not by itself guarantee nonoverlapping graph and non-graph
+launches).</p>
 <p><em>Q. What causes the substantial bandwidth fluctuations in kvCache transfers, especially during the first few requests following service initialization?</em></p>
 <p>A. The communication for kvCache transfer between executors are established dynamically. The connection establishment process incurs significant overhead, which explains the apparently lower kvCache transfer bandwidth observed during the initial requests after service startup. This lower bandwidth reflects the inclusion of connection establishment overhead. When conducting benchmarks, it is recommended to perform a warm-up phase to ensure accurate performance measurements.</p>
 <p><em>Q. When my servers are running on different NVLink domains, some servers hang or have a lower performance. How to fix that?</em></p>
@@ -1490,6 +1557,7 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-external-coordinator">Example: external coordinator</a></li>
 </ul>
 </li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-dspark-context-kv">DeepSeek-V4.1 DSpark context KV</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-context-decoder-weights">DeepSeek-V4.1 context decoder weights</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#generation-slot-preemption-prototype">Generation slot preemption (prototype)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deferred-kv-cache-release-on-generation-servers-prototype">Deferred KV cache release on generation servers (prototype)</a></li>
@@ -1598,9 +1666,9 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       
