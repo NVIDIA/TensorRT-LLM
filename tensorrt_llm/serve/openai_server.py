@@ -3651,7 +3651,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
+                materialize_logit_bias=not self._takes_request_data(),
+                # The generator that takes request data is the external-engine
+                # facade (ServeEngineLLM).
+                external_engine=self._takes_request_data())
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,

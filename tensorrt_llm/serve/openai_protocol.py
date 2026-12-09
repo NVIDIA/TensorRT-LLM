@@ -893,12 +893,12 @@ class CompletionRequest(OpenAIBaseModel):
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(
-            self,
-            vocab_size: Optional[int] = None,
-            gather_generation_logits: bool = False,
-            backend: Optional[str] = None,
-            materialize_logit_bias: bool = True) -> SamplingParams:
+    def to_sampling_params(self,
+                           vocab_size: Optional[int] = None,
+                           gather_generation_logits: bool = False,
+                           backend: Optional[str] = None,
+                           materialize_logit_bias: bool = True,
+                           external_engine: bool = False) -> SamplingParams:
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -925,12 +925,23 @@ class CompletionRequest(OpenAIBaseModel):
                 "disaggregated serving; only the generated tokens' logprobs "
                 "are returned.",
                 key="completion_echo_prompt_logprobs_disaggregated")
+            echo_prompt_logprobs = False
+        # Nor from an external engine (trtllm.engine.v1): whether it returns
+        # prompt logprobs, and for the whole prompt, depends on the
+        # capabilities it declares, and a request beyond them fails.
+        if echo_prompt_logprobs and external_engine:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs from an "
+                "external engine; only the generated tokens' logprobs are "
+                "returned.",
+                key="completion_echo_prompt_logprobs_external_engine")
+            echo_prompt_logprobs = False
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
-            prompt_logprobs=(sampling_logprobs if echo_prompt_logprobs
-                             and not is_disagg_worker else None),
+            prompt_logprobs=(sampling_logprobs
+                             if echo_prompt_logprobs else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,

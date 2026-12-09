@@ -135,6 +135,17 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_disaggregated_workers(
     assert warning_once.call_count == (1 if expected_prompt_logprobs is None else 0)
 
 
+def test_echo_with_logprobs_skips_prompt_logprobs_on_an_external_engine():
+    # The external-engine (trtllm.engine.v1) client rejects a request for prompt logprobs the
+    # engine's capabilities do not declare, so echo asks an external engine for none.
+    request = CompletionRequest(model="m", prompt="The sky is", echo=True, logprobs=1)
+    with patch.object(logger, "warning_once") as warning_once:
+        params = request.to_sampling_params(backend="pytorch", external_engine=True)
+    assert params.logprobs == 1
+    assert params.prompt_logprobs is None
+    assert warning_once.call_count == 1
+
+
 def test_echoed_requests_note_the_internal_context_logits_once():
     # Every echoed completion with logprobs asks for prompt logprobs (lm-eval sends tens of
     # thousands), so the note that context logits are computed for them is logged once.
@@ -503,3 +514,45 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
     assert logprobs["tokens"] == ["hello", "hi", "ok"]
     assert logprobs["token_logprobs"] == [None, -1.0, -0.25]
     assert logprobs["text_offset"] == [0, 5, 7]
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_the_completion_route_asks_an_external_engine_for_no_prompt_logprobs(
+    serve_env, monkeypatch
+):
+    # The generator that takes request data is the external-engine facade, whose client rejects
+    # a request for prompt logprobs the engine's capabilities do not declare. The echoed prompt
+    # then reports no logprobs, and the generated tokens' offsets start after its text.
+    server = serve_env.build_openai_server(AggConfig())
+    monkeypatch.setattr(type(server.generator), "takes_request_data", True, raising=False)
+    server.generator.script(
+        ScriptedOutput(
+            steps=(
+                ScriptedStep(
+                    text="ok",
+                    token_ids=(7,),
+                    logprobs=({7: Logprob(logprob=-0.25, rank=1)},),
+                    finish_reason="length",
+                ),
+            ),
+        )
+    )
+    client = serve_env.client(server.app)
+
+    response = client.post(
+        "/v1/completions",
+        json={
+            "model": "fake-model",
+            "prompt": "hello hi",
+            "echo": True,
+            "logprobs": 1,
+            "max_tokens": 1,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert server.generator.generate_calls[0].sampling_params.prompt_logprobs is None
+    logprobs = response.json()["choices"][0]["logprobs"]
+    assert logprobs["tokens"] == ["ok"]
+    assert logprobs["token_logprobs"] == [-0.25]
+    assert logprobs["text_offset"] == [8]
