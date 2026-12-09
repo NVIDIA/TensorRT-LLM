@@ -14,6 +14,7 @@ l0_cpu:
       backend: generic
       orchestrator: mpi
   tests:
+  - unittest/_torch/sampler/test_beam_search.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_reporting.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_prefill_fullgraph.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py
@@ -49,6 +50,12 @@ l0_cpu:
   - disaggregated/test_aiperf_gate.py::test_non_request_records_excluded_from_denominator
   - disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout
   - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
+  - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process
+  - disaggregated/test_server_start_timeout.py::test_terminate_kills_process_group
+  - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_carries_remaining_budget_across_phases
+  - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_expires_at_budget_and_runs_teardown
+  - disaggregated/test_server_start_timeout.py::test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_timeout
+  - disaggregated/test_server_start_timeout.py::test_http_status_probe_enforces_total_timeout_on_trickle_response
   # Kimi K3 disagg parity harness self-test (comparison logic only, no GPUs).
   - test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest
   # Disagg cancellation stress harness: marathon config validation and attach-mode
@@ -75,11 +82,12 @@ l0_cpu:
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_rejects_an_unhealthy_orchestrator[timeout]
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_external_cluster_log_scanner_trips_on_pattern
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_log_only_thread_sends_probe_and_stops
-  - examples/visual_gen/test_media_deps_install.py::test_install_ffmpeg_via_apt_installs_ffmpeg
   # ModelExpress accuracy-canary guard (reference entries and worker argv, no GPUs):
   # catches a pruned reference before the post-merge canary does.
   - model_express/test_model_express_accuracy.py::test_mx_accuracy_cases_have_references
   - unittest/test_s3_output.py
+  - unittest/test_mmmu_accuracy.py
+  - unittest/test_multimodal_accuracy.py
   - unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
   # Covers the cpu_only cases of tests/unittest/_torch/attention/. On this CPU-only list,
   # pytest_ignore_collect in tests/unittest/conftest.py drops every file without a
@@ -137,12 +145,33 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_routing.py
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_generic_calls_audit.py
-  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, and the text-only
-  # admission hook.
+  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, text-only
+  # admission hook, and layer-prefix schedule checks.
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_text_only.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_text_only.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_layer_prefix.py
+  # Qwen3.8-27B routing, checkpoint mapping, state-pool geometry, cache manager and admission hook
+  # use synthetic configs and tensors on the CPU.
+  - unittest/_torch/modeling_v2/models/qwen3_5/test_routing.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_weights.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_prefill_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_engram_hash.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_swa_tables.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_launch.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_hooks.py
+  # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
   - unittest/_torch/sampler/test_stop_criteria.py
@@ -151,17 +180,24 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k31
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
+  - unittest/_torch/executor/test_profile_window_filenames.py
+  - unittest/_torch/executor/test_workflow_profiler.py
+  - unittest/test_profiler.py
   - unittest/_torch/disaggregation
   - unittest/_torch/peft
   - unittest/_torch/memory
   - unittest/_torch/modeling
-  # ModelingV2 routing, sharding and Beam component, diagnostic and checkpoint-layout
-  # checks run on CPU. Mixed CPU/GPU modules select only cpu_only-marked cases here.
+  # ModelingV2 and Beam CPU checks cover routing, components, checkpoints and serving.
+  # Mixed CPU/GPU modules select only cpu_only-marked cases here.
   - unittest/_torch/modeling_v2/models/beam/test_component_contracts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout_nvfp4.py
+  - unittest/_torch/modeling_v2/models/beam/test_engine_contracts.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_target_contracts.py
   - unittest/_torch/modeling_v2/models/beam/test_diagnostic_mode.py
   - unittest/_torch/modeling_v2/models/beam/test_component_support.py
+  - unittest/_torch/modeling_v2/models/beam/test_loading_contracts.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving.py
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
   - unittest/_torch/modeling_v2/test_modeling_v2_native_loader.py
@@ -215,6 +251,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__dep16
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moeep8
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moetp2ep4
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_k3_sm107_routing.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/dspark/test_k3_unified_draft_binding.py
@@ -230,11 +267,17 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_kda_metadata.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_situ/test_k3r_situ.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_rms_norm_gated/test_k3r_rms_norm_gated.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_mla_decode/test_k3r_mla_helpers.py
   # MiniMax-M3 sm_107 tp2 target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention/test_modeling_v2_m3_block_table_contract.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention/test_modeling_v2_m3_n_valid_contract.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/spec/test_modeling_v2_m3_wide_draft_logits.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_draft_attention_bcg_route.py
+  # mistral_large4 targets' cpu_only tests (weight manifests, engine configs, tiny-config
+  # slicing and loading). Run with -m cpu_only, this entry collects only the marked files; the
+  # rest of unittest/_torch/modeling_v2 needs a GPU. Cases that read the checkpoint skip when it
+  # is not under LLM_MODELS_ROOT.
+  - unittest/_torch/modeling_v2/models/mistral_large4
   - unittest/_torch/models/test_minimax_m3.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
   # only them. The comm tests run 2 to 8 ranks.
@@ -248,14 +291,12 @@ l0_cpu:
   # what runs it.
   - unittest/_torch/misc/test_xgrammar_structural_tag.py
   - unittest/_torch/misc/test_grammar_matcher.py
+  - unittest/_torch/misc/test_guided_decoder_bitmask.py
   - unittest/_torch/misc/test_tekken_guided_decoding.py
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
-  # Every test in it is cpu_only, so l0_b200's unittest/_torch/kv_cache_compression entry
-  # (-m "not cpu_only") runs none of them.
-  - unittest/_torch/kv_cache_compression/test_quantization_for_cold_page.py
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
@@ -290,6 +331,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor.py
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_token_order.py
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor_kernels.py
+  - unittest/_torch/visual_gen/test_attention_deco.py::test_deco_standalone_sample_rows_cpu
   - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_cache_dit.py
@@ -299,6 +341,12 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_flux2_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
+  - unittest/_torch/visual_gen/test_flux3_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_packed.py
+  - unittest/_torch/visual_gen/test_flux3_pipeline.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py
+  - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
   - unittest/_torch/visual_gen/test_flux_infer.py
   - unittest/_torch/visual_gen/test_cosmos3_guardrails.py
   - unittest/_torch/visual_gen/test_cosmos3_example_prompts.py
@@ -306,11 +354,8 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_ltx2_pipeline.py
   - unittest/_torch/visual_gen/test_ltx23_registry.py
   - unittest/_torch/visual_gen/test_ltx23_pipeline_config.py
+  - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_ltx23_retake_initialization.py
-  - unittest/_torch/visual_gen/test_minimax_h3_pipeline.py
-  - unittest/_torch/visual_gen/test_minimax_h3_vsa.py
-  - unittest/_torch/visual_gen/test_minimax_h3_tiled_vae.py
-  - unittest/_torch/visual_gen/test_minimax_h3_scheduler_packing.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
@@ -324,6 +369,12 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flashinfer_prefill.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_trtllm_context_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_tiled_vae.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_v2_fusion.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ffn_swiglu.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_vae.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_minimax_h3_scheduler_packing.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_ltx2_transformer.py
@@ -363,6 +414,9 @@ l0_cpu:
   - unittest/_torch/weight_sharing
   - unittest/api_stability
   - unittest/bindings
+  - unittest/contracts/test_engine_v1_contract.py
+  - unittest/executor/test_zmq_wire.py
+  - unittest/executor/test_zmq_wire_disagg.py
   - unittest/disaggregated
   - unittest/docs/test_llmapi_reference_docs.py
   - unittest/dynamo
@@ -381,6 +435,8 @@ l0_cpu:
   - unittest/executor/test_rpc_worker_mixin.py
   - unittest/executor/test_rpc_response_registration.py
   - unittest/executor/test_sleep_collective_rpc_guards.py
+  - unittest/executor/test_checkpoint_lifecycle.py
+  - unittest/llmapi/test_checkpoint_serving.py
   - unittest/executor/test_shutdown_retry_contracts.py
   - unittest/executor/test_rpc_proxy_submit_order.py
   - unittest/executor/test_stats_serializer.py
@@ -389,6 +445,8 @@ l0_cpu:
   - unittest/executor/test_stop_word_side_output_trim.py
   - unittest/executor/test_stop_word_streaming_text.py
   - unittest/executor/test_ray_stub.py
+  - unittest/executor/test_engine_wire_cpp.py
+  - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py
   - unittest/executor/test_llm_result_unpickle.py
@@ -400,6 +458,9 @@ l0_cpu:
   - unittest/grpc/openengine/test_image_routing.py
   - unittest/grpc/openengine/test_multimodal.py
   - unittest/grpc/openengine/test_preparation.py
+  - unittest/grpc/openengine/test_encoder.py
+  - unittest/grpc/openengine/test_encoder_nixl.py
+  - unittest/grpc/openengine/test_encoder_serving.py
   - unittest/grpc/openengine/test_node.py
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py
@@ -436,6 +497,7 @@ l0_cpu:
   # test_musespark_chat_template.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
   - unittest/llmapi/apps/test_musespark_chat_template.py
   - unittest/llmapi/apps/test_musespark_serve_extensions.py
+  - unittest/llmapi/apps/test_qwen4_serve_extensions.py
   - unittest/llmapi/apps/test_musespark_tool_parser.py
   - unittest/llmapi/apps/test_openai_chat_disagg_multimodal.py
   - unittest/llmapi/apps/test_openai_chat_multimodal_prompt.py
@@ -503,6 +565,7 @@ l0_cpu:
   - unittest/llmapi/test_mpi_stop.py
   - unittest/llmapi/test_mpi_stop_launcher.py
   - unittest/llmapi/test_reasoning_parser.py
+  - unittest/llmapi/test_beam_reasoning_parser.py
   - unittest/llmapi/test_request_priority.py
   - unittest/llmapi/test_rl_control_auth.py
   - unittest/llmapi/test_rlhf_utils.py
@@ -513,6 +576,7 @@ l0_cpu:
   - unittest/llmapi/test_serve_cli_no_mutation.py
   - unittest/llmapi/test_serve_frontend_affinity.py
   - unittest/llmapi/test_serve_context_only_settings.py
+  - unittest/llmapi/test_serve_auto_reasoning_parser.py
   - unittest/llmapi/test_serve_multi_frontend_helpers.py
   - unittest/llmapi/test_serve_multi_frontend_route_gate.py
   - unittest/llmapi/test_serve_tokenization_owners.py

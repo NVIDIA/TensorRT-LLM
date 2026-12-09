@@ -538,6 +538,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "test_modeling_v2_mnnvl_mcast_workspace_op_matrix.py",
         "kimi_k3_nvfp4__sm_107__dep16/test_k3_megamoe.py",
         "ops/comm/test_core_allreduce.py",
+        "ops/comm/test_k3_lamport_ar_ull.py",
         "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
         *files("kernels/k3r_comm"),
     }

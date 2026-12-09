@@ -42,7 +42,9 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.render import RenderResources, render_conversation_with_media
 
 
-def _chat_route_request(request: KVCacheTruncateRequest, extension: Any) -> ChatCompletionRequest:
+def _chat_route_request(
+    request: KVCacheTruncateRequest, extension: Any, res: Any = None
+) -> ChatCompletionRequest:
     """The chat request the chat route renders ``request``'s messages from.
 
     The model's serving extension derives chat-template kwargs from request-level fields (a
@@ -59,7 +61,7 @@ def _chat_route_request(request: KVCacheTruncateRequest, extension: Any) -> Chat
     if request.reasoning_effort is not None:
         fields["reasoning_effort"] = request.reasoning_effort
     chat_request = ChatCompletionRequest(**fields)
-    extension.apply_chat_extensions(chat_request)
+    extension.apply_chat_extensions_with_resources(chat_request, res)
     return chat_request
 
 
@@ -184,13 +186,14 @@ class ResourceGovernor:
     async def _truncate_kv_cache(self, request: KVCacheTruncateRequest) -> Response:
         try:
             ensure_request_chat_template_allowed(request, self.allow_request_chat_template)
-            extension = self._render_resources().extension
+            res = self._render_resources()
+            extension = res.extension
             tool_dicts = (
                 None
                 if request.tools is None
                 else [extension.serialize_tool(tool) for tool in request.tools]
             )
-            chat_request = _chat_route_request(request, extension)
+            chat_request = _chat_route_request(request, extension, res)
 
             messages_to_retain = (
                 await self._convert_messages(
