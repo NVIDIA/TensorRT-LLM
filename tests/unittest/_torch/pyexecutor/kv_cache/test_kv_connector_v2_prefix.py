@@ -564,7 +564,9 @@ class TestRetainedGenerationAllocation:
     def test_a_failed_growth_keeps_the_retained_allocation_for_the_next_try(self):
         manager, _ = self.make(retained=1, draft_slots=3, resize_ok=False)
 
-        assert not manager.try_allocate_generation(SimpleNamespace(py_request_id=5))
+        assert not manager.try_allocate_generation(
+            SimpleNamespace(py_request_id=5, py_beam_width=1)
+        )
 
         assert manager._retained_generation_allocations == {5: 1}
         assert manager._allocated_draft_lens == {}

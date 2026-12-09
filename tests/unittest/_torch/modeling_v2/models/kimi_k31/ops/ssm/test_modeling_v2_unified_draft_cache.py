@@ -413,6 +413,7 @@ class _Cache:
 
     def __init__(self, capacity=0):
         self.capacity, self.is_active = capacity, True
+        self.beam_width = 1
 
     def resize(self, capacity, history_length=None):
         if capacity is not None:
@@ -465,6 +466,7 @@ class _Generation:
         manager.kv_cache_map = {7: self.cache}
         self.req = SimpleNamespace(
             py_request_id=7,
+            py_beam_width=1,
             py_draft_tokens=[],
             py_num_accepted_draft_tokens=0,
             py_rewind_len=0,
