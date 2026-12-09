@@ -4,11 +4,18 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from typing_extensions import override
 
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
+        MambaHybridCacheManagerV2 as _SnapshotManagerBase,
+    )
+else:
+    _SnapshotManagerBase = object
 
 
 class _KDAMidchunkSnapshot(NamedTuple):
@@ -23,7 +30,7 @@ class _KDAMidchunkSnapshot(NamedTuple):
     slot: int | None
 
 
-class KDAMidchunkSnapshotMixin:
+class KDAMidchunkSnapshotMixin(_SnapshotManagerBase):
     """Manage pending snapshot pages for KDA managers whose prefill supports them."""
 
     _kda_midchunk_snapshot_alignment: int | None = None
