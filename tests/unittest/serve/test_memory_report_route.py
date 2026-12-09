@@ -169,3 +169,9 @@ def test_concurrent_requests_share_one_gather(serve_env):
 def test_not_served_without_memory_monitor_config():
     server = SimpleNamespace(generator=SimpleNamespace(args=SimpleNamespace()))
     openai_server.OpenAIServer._register_memory_report_route(server)
+
+
+def test_visual_gen_registration_tolerates_generator_without_args(monkeypatch):
+    monkeypatch.delenv("TLLM_MEM_MONITOR", raising=False)
+    server = SimpleNamespace(generator=SimpleNamespace(), _is_visual_gen=True)
+    openai_server.OpenAIServer._register_memory_report_route(server)

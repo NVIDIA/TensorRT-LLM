@@ -1645,7 +1645,7 @@ class OpenAIServer(_VideoRoutesMixin):
         from tensorrt_llm._torch.memory.monitor.settings import (
             full_mode_in, full_mode_requested)
 
-        args = self.generator.args
+        args = getattr(self.generator, "args", None)
         is_visual_gen = getattr(self, "_is_visual_gen", False)
         if is_visual_gen:
             if not full_mode_requested():
