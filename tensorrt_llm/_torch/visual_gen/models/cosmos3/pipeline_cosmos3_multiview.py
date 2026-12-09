@@ -235,6 +235,14 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                 "Cosmos3MultiviewPipeline (multi-camera Cosmos3, e.g. "
                 "nvidia/Cosmos3-Nano-Transfer-Auto). Remove the cache config."
             )
+        parallel = getattr(pipeline_config, "parallel", None)
+        parallel_vae_size = getattr(parallel, "parallel_vae_size", 1)
+        if parallel_vae_size > 1:
+            raise NotImplementedError(
+                f"Parallel VAE (parallel_vae_size={parallel_vae_size}) is not supported for "
+                "Cosmos3MultiviewPipeline (multi-camera Cosmos3, e.g. "
+                "nvidia/Cosmos3-Nano-Transfer-Auto). Set parallel_config.parallel_vae_size to 1."
+            )
         # Read from the checkpoint's root config.json by load_multiview_attention, which
         # must run before any weights are loaded.
         self.multiview_attention: Optional[Cosmos3MultiviewAttentionPolicy] = None
@@ -570,47 +578,67 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             len(request.views), request.num_frames, request.height, request.width
         )
         _, cond_ids, uncond_ids = self.build_prompts(request)
-        # Every rank decodes the camera media on its own; all ranks agree on the outcome
-        # before the VAE encode (collective under a parallel VAE) and the transformer
-        # collectives, so a failure on one rank raises on every rank.
+        has_control = request.has_control
+
+        def encode_and_text_inputs(
+            control_pixels: Sequence[torch.Tensor], target_pixels: Sequence[torch.Tensor]
+        ) -> Tuple[Optional[torch.Tensor], torch.Tensor, List[Tuple[str, MultiviewTextInputs]]]:
+            control_latents = self.encode_views(control_pixels) if has_control else None
+            target_latents = self.encode_views(target_pixels)
+            text_branches = [("cond", self._text_inputs(cond_ids))]
+            if request.guidance_scale != 1.0:
+                text_branches.append(("uncond", self._text_inputs(uncond_ids)))
+            return control_latents, target_latents, text_branches
+
+        def denoise_inputs(
+            control_x0: Optional[torch.Tensor], target_x0: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            num_latent_frames = latent_shape[1]
+            target_condition_frames = camera_major_frames(
+                list(request.condition_latent_frames), len(request.views), num_latent_frames
+            )
+            if has_control:
+                items_x0 = [control_x0, target_x0]
+                items_condition_frames = [None, target_condition_frames]
+            else:
+                items_x0 = [target_x0]
+                items_condition_frames = [target_condition_frames]
+            state = self.initial_state(request.seed, items_x0, items_condition_frames)
+            sigmas, timesteps = flow_unipc_schedule(
+                request.num_inference_steps,
+                request.flow_shift,
+                num_train_timesteps=self.num_train_timesteps,
+                config_shift=self.config_flow_shift,
+            )
+            timesteps = timesteps.to(self.device)
+            noisy_frame_mask = torch.ones(
+                1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
+            )
+            noisy_frame_mask[:, :, target_condition_frames] = 0
+            return state, sigmas, timesteps, noisy_frame_mask
+
+        # Every rank decodes the camera media, VAE-encodes it (this pipeline has no parallel
+        # VAE), builds the caption inputs and the initial state, schedule and noisy-frame mask
+        # on its own; all ranks agree on the outcome before the transformer collectives, so a
+        # failure on one rank raises on every rank.
         prepare_error = None
-        control_levels, target_levels = [], []
+        model_inputs = None
         try:
             control_levels, target_levels = self.prepare_view_media(request)
+            control_x0, target_x0, branches = encode_and_text_inputs(control_levels, target_levels)
+            # Release the per-camera uint8 pixels (host memory) before denoising.
+            del control_levels, target_levels
+            model_inputs = (control_x0, target_x0, branches, *denoise_inputs(control_x0, target_x0))
         except Exception as exc:
             prepare_error = exc
-        synchronize_media_prepare_status(prepare_error)
-        has_control = request.has_control
-        control_x0 = self.encode_views(control_levels) if has_control else None
-        target_x0 = self.encode_views(target_levels)
-        # Release the per-camera uint8 pixels (host memory) before denoising.
-        del control_levels, target_levels
-        num_latent_frames = latent_shape[1]
-        target_condition_frames = camera_major_frames(
-            list(request.condition_latent_frames), len(request.views), num_latent_frames
-        )
-        if has_control:
-            items_x0 = [control_x0, target_x0]
-            items_condition_frames = [None, target_condition_frames]
-        else:
-            items_x0 = [target_x0]
-            items_condition_frames = [target_condition_frames]
-        state = self.initial_state(request.seed, items_x0, items_condition_frames)
-        sigmas, timesteps = flow_unipc_schedule(
-            request.num_inference_steps,
-            request.flow_shift,
-            num_train_timesteps=self.num_train_timesteps,
-            config_shift=self.config_flow_shift,
-        )
-        timesteps = timesteps.to(self.device)
-        noisy_frame_mask = torch.ones(
-            1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
-        )
-        noisy_frame_mask[:, :, target_condition_frames] = 0
-
-        branches = [("cond", self._text_inputs(cond_ids))]
-        if request.guidance_scale != 1.0:
-            branches.append(("uncond", self._text_inputs(uncond_ids)))
+        # Dropping the local reference on exit, raised or not, keeps the error's traceback (and
+        # the tensors its frames hold) out of a reference cycle with this frame.
+        try:
+            synchronize_media_prepare_status(prepare_error)
+        finally:
+            prepare_error = None
+        control_x0, target_x0, branches, state, sigmas, timesteps, noisy_frame_mask = model_inputs
+        del model_inputs
 
         timer.mark_denoise_start()
         sampler = FlowUniPCMultistepSampler(sigmas, timesteps)
@@ -638,7 +666,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         num_control = control_x0.numel() if has_control else 0
         final_target = state[num_control:].view(item_shape)
         num_views = len(request.views)
-        # Only the decoding ranks (rank 0, or the VAE ranks) decode; the others get None.
+        # Only rank 0 decodes (this pipeline has no parallel VAE); the others get None.
         video = self.decode_latents(
             final_target, lambda latent: self.decode_views(latent, num_views, request.num_frames)
         )
@@ -999,7 +1027,40 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         step_index: int,
         **kwargs,
     ) -> torch.Tensor:
-        """``u + g * (c - u)`` over the conditional and unconditional branch velocities."""
+        """``u + g * (c - u)`` over the conditional and unconditional branch velocities.
+
+        With CFG parallelism (``cfg_size == 2``) and both branches, each CFG rank runs only its
+        own branch and the velocities are all-gathered over the CFG group before the combine.
+        """
+        vgm = self.pipeline_config.visual_gen_mapping
+        if vgm is not None and vgm.cfg_size == 2 and len(branches) == 2:
+            name = "cond" if vgm.is_cfg_conditional else "uncond"
+
+            def forward_fn(
+                local_state: torch.Tensor,
+                _extra_latents: dict,
+                index: int,
+                t: torch.Tensor,
+                text: MultiviewTextInputs,
+                _extras: dict,
+            ) -> torch.Tensor:
+                return self.branch_velocity(
+                    local_state, t, text, branch=name, step_index=index, **kwargs
+                )
+
+            velocity, _, _, _ = self._denoise_step_cfg_parallel(
+                latents=state,
+                extra_stream_latents={},
+                step_index=step_index,
+                timestep=timestep,
+                local_embeds=dict(branches)[name],
+                forward_fn=forward_fn,
+                guidance_scale=guidance,
+                guidance_rescale=0.0,
+                seq_parallel_size=vgm.seq_size,
+                local_extras={},
+            )
+            return velocity
         velocities = {
             name: self.branch_velocity(
                 state, timestep, text, branch=name, step_index=step_index, **kwargs

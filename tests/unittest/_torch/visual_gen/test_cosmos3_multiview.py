@@ -62,6 +62,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     MULTIVIEW_RECIPE,
     NEMOTRON_DENSE_RECIPE,
     QWEN3_RECIPE,
+    Cosmos3CrossAttention,
     Cosmos3FusedQKRMSNorm,
     Cosmos3VFMTransformer,
     NemotronRMSNorm,
@@ -1198,41 +1199,114 @@ def _mapping(**sizes) -> SimpleNamespace:
 
 @pytest.mark.cpu_only
 class TestMultiviewParallelism:
-    def test_one_gpu_passes(self):
-        validate_multiview_parallelism(_mapping())
-        validate_multiview_parallelism(None)
-
     @pytest.mark.parametrize(
-        "sizes,match",
+        "sizes",
         [
-            (dict(cfg_size=2), "CFG or Ulysses"),
-            (dict(ulysses_size=2), "CFG or Ulysses"),
-            (dict(cfg_size=2, ulysses_size=2), "CFG or Ulysses"),
-            (dict(tp_size=2), "tensor parallelism"),
-            (dict(ring_size=2), "context parallelism"),
-            (dict(attn2d_row_size=2), "context parallelism"),
+            {},
+            dict(cfg_size=2),
+            dict(ulysses_size=2),
+            dict(ulysses_size=8),
+            dict(cfg_size=2, ulysses_size=4),
         ],
     )
-    def test_multi_gpu_layouts_raise(self, sizes, match):
-        with pytest.raises(NotImplementedError, match=match):
-            validate_multiview_parallelism(_mapping(**sizes))
+    def test_supported_layouts_pass(self, sizes) -> None:
+        validate_multiview_parallelism(_mapping(**sizes), 32, 8)
+        validate_multiview_parallelism(None, 32, 8)
+
+    @pytest.mark.parametrize("ulysses_size,warns", [(1, False), (2, False), (4, True), (8, True)])
+    def test_ulysses_above_two_warns_experimental(self, monkeypatch, ulysses_size, warns) -> None:
+        messages = []
+        monkeypatch.setattr(
+            transformer_cosmos3.logger,
+            "warning_once",
+            lambda message, *args, **kwargs: messages.append(message),
+        )
+        validate_multiview_parallelism(_mapping(ulysses_size=ulysses_size), 32, 8)
+        if warns:
+            assert len(messages) == 1
+            assert f"ulysses_size={ulysses_size} is experimental" in messages[0]
+        else:
+            assert messages == []
 
     @pytest.mark.parametrize(
-        "mapping_kwargs,match",
+        "sizes,error,match",
         [
-            (dict(world_size=2, cfg_size=2), "CFG or Ulysses"),
-            (dict(world_size=4, ulysses_size=4), "CFG or Ulysses"),
-            (dict(world_size=2, tp_size=2), "tensor parallelism"),
-            (dict(world_size=2, ring_size=2), "context parallelism"),
-            (dict(world_size=2, attn2d_row_size=2), "context parallelism"),
+            (dict(cfg_size=3), ValueError, "cfg_size 1 or 2"),
+            (dict(tp_size=2), NotImplementedError, "tensor parallelism"),
+            (dict(ring_size=2), NotImplementedError, "context parallelism"),
+            (dict(attn2d_row_size=2), NotImplementedError, "context parallelism"),
+            (dict(ulysses_size=2, attn2d_col_size=2), NotImplementedError, "context parallelism"),
+            (dict(ulysses_size=16), ValueError, "divisible by ulysses_size"),
+            (dict(ulysses_size=3), ValueError, "divisible by ulysses_size"),
         ],
     )
-    def test_transformer_construction_rejects_multi_gpu_layouts(self, mapping_kwargs, match):
+    def test_unsupported_layouts_raise(self, sizes, error, match) -> None:
+        with pytest.raises(error, match=match):
+            validate_multiview_parallelism(_mapping(**sizes), 32, 8)
+
+    @pytest.mark.parametrize(
+        "mapping_kwargs,error,match",
+        [
+            # The reduced config has 4 query and 2 KV heads.
+            (dict(world_size=4, ulysses_size=4), ValueError, "divisible by ulysses_size"),
+            (dict(world_size=2, tp_size=2), NotImplementedError, "tensor parallelism"),
+            (dict(world_size=2, ring_size=2), NotImplementedError, "context parallelism"),
+            (dict(world_size=2, attn2d_row_size=2), NotImplementedError, "context parallelism"),
+            (dict(world_size=3, cfg_size=3), ValueError, "cfg_size 1 or 2"),
+        ],
+    )
+    def test_transformer_construction_rejects_unsupported_layouts(
+        self, mapping_kwargs, error, match
+    ) -> None:
         model_config = _model_config(_reduced_multiview_config())
         # No process group: the mapping only carries the sizes.
         model_config.visual_gen_mapping = VisualGenMapping(rank=0, **mapping_kwargs)
-        with pytest.raises(NotImplementedError, match=match):
+        with pytest.raises(error, match=match):
             Cosmos3VFMTransformer(model_config)
+
+    def test_ulysses_head_block_is_the_process_group_rank(self, monkeypatch) -> None:
+        # all_to_all_4d delivers the head block of the rank within the process group; the
+        # caption K/V slice reads its rank from that same group.
+        ulysses_group = object()
+        attend = object()
+        captured = {}
+        exchanges = []
+
+        def all_to_all_4d(x, scatter_dim, gather_dim, process_group):
+            assert process_group is ulysses_group
+            exchanges.append((scatter_dim, gather_dim))
+            return x
+
+        def local_heads(q, k, v, k_captions, v_captions, plan, *, rank, world_size, attend):
+            captured.update(rank=rank, world_size=world_size, attend=attend)
+            return q
+
+        def group_query(name, value):
+            def query(group=None):
+                assert group is ulysses_group, f"{name} must query the Ulysses group"
+                return value
+
+            return query
+
+        monkeypatch.setattr(transformer_cosmos3, "all_to_all_4d", all_to_all_4d)
+        monkeypatch.setattr(transformer_cosmos3, "multiview_attention_local_heads", local_heads)
+        monkeypatch.setattr(torch.distributed, "get_rank", group_query("get_rank", 3))
+        monkeypatch.setattr(torch.distributed, "get_world_size", group_query("get_world_size", 4))
+        attention = SimpleNamespace(
+            _visual_gen_mapping=SimpleNamespace(
+                ulysses_group=ulysses_group, ulysses_rank=1, ulysses_size=4
+            ),
+            # The kernel chosen at construction (multiview_attention_kernel).
+            _multiview_attend=attend,
+        )
+        q = torch.randn(1, 6, 2, 8)
+        out = Cosmos3CrossAttention._multiview_ulysses_attention(
+            attention, q, q.clone(), q.clone(), None, None, plan=None
+        )
+        assert captured == dict(rank=3, world_size=4, attend=attend)
+        # q, k, v sequence -> heads (scatter heads, gather tokens), then the inverse exchange.
+        assert exchanges == [(2, 1)] * 3 + [(1, 2)]
+        assert torch.equal(out, q.flatten(-2))
 
 
 class TestStrictWeightLoading:

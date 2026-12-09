@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import TimestepEmbedding
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.distributed import all_to_all_4d
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
@@ -51,6 +52,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     build_multiview_attention_plan,
     flatten_per_view_captions,
     multiview_attention,
+    multiview_attention_local_heads,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
     embed_multiview_vision_tokens,
@@ -116,28 +118,54 @@ def _resolve_cosmos3_cross_attention_backend(
     return backend
 
 
-def validate_multiview_parallelism(visual_gen_mapping: Optional[Any]) -> None:
-    """Reject the parallel layouts the multiview transformer does not run: it runs on one GPU.
+def validate_multiview_parallelism(
+    visual_gen_mapping: Optional[Any], num_attention_heads: int, num_kv_heads: int
+) -> None:
+    """Reject the parallel layouts the multiview transformer does not run.
+
+    Supported: CFG parallelism of degree 1 or 2 (one caption branch per CFG rank) and
+    Ulysses sequence parallelism whose degree divides both head counts. A Ulysses degree
+    above 2 is experimental and logs a warning once.
+
+    Args:
+        visual_gen_mapping: the pipeline's ``VisualGenMapping``; ``None`` runs on one GPU.
+        num_attention_heads: the transformer's query head count.
+        num_kv_heads: the transformer's key/value head count.
 
     Raises:
-        NotImplementedError: on CFG, Ulysses, tensor or context parallelism.
+        ValueError: on a CFG degree above 2 or head counts not divisible by the Ulysses degree.
+        NotImplementedError: on tensor parallelism or context parallelism (ring, Attention2D).
     """
     if visual_gen_mapping is None:
         return
     vgm = visual_gen_mapping
-    if vgm.cfg_size > 1 or vgm.ulysses_size > 1:
-        raise NotImplementedError(
-            "Cosmos3 multiview runs on one GPU; it does not support CFG or Ulysses "
-            f"parallelism (cfg_size={vgm.cfg_size}, ulysses_size={vgm.ulysses_size})."
+    if vgm.cfg_size > 2:
+        raise ValueError(
+            f"Cosmos3 multiview supports cfg_size 1 or 2 (conditional and unconditional "
+            f"caption branch), got cfg_size={vgm.cfg_size}."
         )
     if vgm.tp_size > 1:
         raise NotImplementedError(
-            f"Cosmos3 multiview does not support tensor parallelism (tp_size={vgm.tp_size})."
+            f"Cosmos3 multiview does not support tensor parallelism (tp_size={vgm.tp_size}); "
+            "use Ulysses and/or CFG parallelism."
         )
     if vgm.cp_size > 1:
         raise NotImplementedError(
             "Cosmos3 multiview does not support context parallelism (ring_size="
-            f"{vgm.ring_size}, attn2d_size={vgm.attn2d_row_size}x{vgm.attn2d_col_size})."
+            f"{vgm.ring_size}, attn2d_size={vgm.attn2d_row_size}x{vgm.attn2d_col_size}); "
+            "use Ulysses and/or CFG parallelism."
+        )
+    ulysses_size = vgm.ulysses_size
+    if num_attention_heads % ulysses_size or num_kv_heads % ulysses_size:
+        raise ValueError(
+            f"Cosmos3 multiview Ulysses: num_attention_heads ({num_attention_heads}) and "
+            f"num_kv_heads ({num_kv_heads}) must be divisible by ulysses_size ({ulysses_size})."
+        )
+    if ulysses_size > 2:
+        logger.warning_once(
+            f"Cosmos3 multiview with ulysses_size={ulysses_size} is experimental; the validated "
+            "layouts are ulysses_size 1 or 2, each with cfg_size 1 or 2.",
+            key=("cosmos3_multiview_ulysses_size", ulysses_size),
         )
 
 
@@ -858,6 +886,7 @@ class Cosmos3CrossAttention(Attention):
             model_config.attention.backend = original_backend
         vgm = model_config.visual_gen_mapping
         self._sequence_parallel = vgm is not None and vgm.seq_size > 1
+        self._visual_gen_mapping = vgm
         self._multiview_attend = (
             multiview_attention_kernel(self.attn_backend)
             if recipe.multiview
@@ -874,6 +903,42 @@ class Cosmos3CrossAttention(Attention):
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head RMSNorm on 4D tensors [B, S, H, D]."""
         return self.norm_q(q), self.norm_k(k)
+
+    def _multiview_ulysses_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        plan: Cosmos3MultiviewAttentionPlan,
+    ) -> torch.Tensor:
+        """Ulysses multiview attention: ``[1, S/P, H, D]`` local tokens -> ``[1, S/P, H*D]``.
+
+        The sequence all-to-all gives every rank all tokens of its block of heads; the
+        unchanged multiview attention runs there on the real tokens with the rank's slice of
+        the replicated caption K/V, and the inverse all-to-all returns the local tokens.
+        The sequence group is the Ulysses group (``validate_multiview_parallelism``).
+        """
+        group = self._visual_gen_mapping.ulysses_group
+        q, k, v = (
+            all_to_all_4d(x.contiguous(), scatter_dim=2, gather_dim=1, process_group=group)
+            for x in (q, k, v)
+        )
+        out = multiview_attention_local_heads(
+            q,
+            k,
+            v,
+            k_und,
+            v_und,
+            plan,
+            # The head block all_to_all_4d delivered: the rank within the process group.
+            rank=torch.distributed.get_rank(group=group),
+            world_size=torch.distributed.get_world_size(group=group),
+            attend=self._multiview_attend,
+        )
+        out = all_to_all_4d(out, scatter_dim=1, gather_dim=2, process_group=group)
+        return out.flatten(-2)
 
     def _forward_with_text_prefixes(
         self,
@@ -978,7 +1043,12 @@ class Cosmos3CrossAttention(Attention):
         if multiview_plan is not None:
             # The passes are merged by log-sum-exp, so they run on the LSE-returning kernel
             # chosen at construction (multiview_attention_kernel).
-            out = multiview_attention(q, k, v, k_und, v_und, multiview_plan, self._multiview_attend)
+            if self._sequence_parallel:
+                out = self._multiview_ulysses_attention(q, k, v, k_und, v_und, multiview_plan)
+            else:
+                out = multiview_attention(
+                    q, k, v, k_und, v_und, multiview_plan, self._multiview_attend
+                )
             return self.to_out[0](out)
 
         if self._sequence_parallel:
@@ -1424,7 +1494,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
 
         vgm = model_config.visual_gen_mapping
         if self.recipe.multiview:
-            validate_multiview_parallelism(vgm)
+            validate_multiview_parallelism(vgm, self.num_attention_heads, self.num_kv_heads)
 
         self.sharder = SequenceSharder.from_vgm(
             vgm,

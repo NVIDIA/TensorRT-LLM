@@ -123,7 +123,7 @@ See `examples/visual_gen/configs/`:
 - [cosmos3-super-4gpu.yaml](../../configs/cosmos3-super-4gpu.yaml) — default for 4 Blackwell GPUs (B200 / B300), CFG + Ulysses + parallel VAE
 - [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
-- `cosmos3-nano-transfer-auto-1gpu.yaml` — 1 GPU, multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy).
+- `cosmos3-nano-transfer-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-transfer-auto-4gpu.yaml` (4 GPU, CFG 2 x Ulysses 2) — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -361,6 +361,17 @@ SAMPLE=/path/to/Cosmos3-Nano-Transfer-Auto/assets/sample_data/daytime_scene
 CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
 python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Transfer-Auto \
     --visual_gen_args ../../configs/cosmos3-nano-transfer-auto-1gpu.yaml \
+    --cameras $CAMERAS \
+    --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+    --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+    --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+    --negative_prompt_file $SAMPLE/captions/negative_prompt.txt \
+    --model_mode image2video --height 480 --width 832 --num_frames 61 --seed 0 \
+    --guidance_scale 3 --output_dir multiview_output
+
+# The same request on one node with 4 GPUs (CFG 2 x Ulysses 2): only the config changes.
+python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Transfer-Auto \
+    --visual_gen_args ../../configs/cosmos3-nano-transfer-auto-4gpu.yaml \
     --cameras $CAMERAS \
     --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
     --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \

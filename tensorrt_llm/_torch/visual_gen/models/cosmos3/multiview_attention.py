@@ -394,3 +394,62 @@ def multiview_attention(
         rows = group.query_index
         out[rows] = merge_attention_outputs(out[rows], lse[rows], block, block_lse)
     return out.flatten(-2).unsqueeze(0)
+
+
+def multiview_attention_local_heads(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_captions: torch.Tensor,
+    v_captions: torch.Tensor,
+    plan: Cosmos3MultiviewAttentionPlan,
+    *,
+    rank: int,
+    world_size: int,
+    attend: AttentionWithLse = attention_with_lse,
+) -> torch.Tensor:
+    """One Ulysses rank's share of :func:`multiview_attention`: every token, a block of heads.
+
+    Args:
+        q: ``[1, S, H / P, D]`` generation queries of the rank's heads after the sequence
+            all-to-all; ``S >= plan.num_gen_tokens``, rows past ``plan.num_gen_tokens`` are
+            sequence-parallel padding.
+        k, v: ``[1, S, H_kv / P, D]`` generation keys and values, same layout.
+        k_captions, v_captions: ``[1, N_captions, H_kv, D]`` caption keys and values with
+            every head, replicated on all ranks.
+        plan: :func:`build_multiview_attention_plan` of this sample, in global coordinates.
+        rank, world_size: the Ulysses rank ``r`` and degree ``P``; the rank holds query heads
+            ``[r * H / P, (r + 1) * H / P)`` and key/value heads
+            ``[r * H_kv / P, (r + 1) * H_kv / P)``.
+        attend: unmasked attention returning its log-sum-exp (:data:`AttentionWithLse`).
+
+    Returns:
+        ``[1, S, H / P, D]``: the attention of the real tokens, then zero rows for the padding.
+        Padding rows are never keys.
+    """
+    num_gen = plan.num_gen_tokens
+    padded_len, local_heads, head_dim = q.shape[1], q.shape[2], q.shape[3]
+    if padded_len < num_gen:
+        raise ValueError(
+            f"Cosmos3 multiview Ulysses attention expects at least {num_gen} gathered "
+            f"generation tokens, got {padded_len}."
+        )
+    kv_heads = k.shape[2]
+    if k_captions.shape[2] != kv_heads * world_size:
+        raise ValueError(
+            f"Cosmos3 multiview Ulysses attention: caption K/V must carry all "
+            f"{kv_heads * world_size} key/value heads, got {k_captions.shape[2]}."
+        )
+    start = rank * kv_heads
+    out = multiview_attention(
+        q[:, :num_gen],
+        k[:, :num_gen],
+        v[:, :num_gen],
+        k_captions[:, :, start : start + kv_heads],
+        v_captions[:, :, start : start + kv_heads],
+        plan,
+        attend,
+    ).view(1, num_gen, local_heads, head_dim)
+    if padded_len > num_gen:
+        out = torch.cat([out, out.new_zeros(1, padded_len - num_gen, local_heads, head_dim)], dim=1)
+    return out
