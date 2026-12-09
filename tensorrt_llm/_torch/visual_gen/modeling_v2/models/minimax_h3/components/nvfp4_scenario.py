@@ -21,12 +21,13 @@ from ..ops.nvfp4_producers import (
 )
 from ..ops.ulysses_packed_fp8 import ulysses_packed_fp8_all_to_all
 from ..ops.ulysses_qkv import exchange_shards
+from .cudnn_prefix import configure_refiner_prefix
 
 
 def _attentions(transformer):
+    # The token refiner keeps the family attention, as the recipe does; only the main blocks
+    # take the fused producer and the pre-quantized cuDNN attention.
     for block in transformer.transformer_blocks:
-        yield block.attn
-    for block in transformer.token_refiner.refiner_blocks:
         yield block.attn
 
 
@@ -36,7 +37,7 @@ def configure_nvfp4_transformer(transformer):
             module.nvfp4_backends = "cublaslt"
     transformer._supports_key_padding_mask = True
     transformer._requires_trailing_padding = True
-    transformer.token_refiner._supports_key_padding_mask = True
+    configure_refiner_prefix(transformer)
     for attn in _attentions(transformer):
         attn._h3_scenario = "nvfp4_sm107_u1_u4"
         attn._nvfp4_workspace = None

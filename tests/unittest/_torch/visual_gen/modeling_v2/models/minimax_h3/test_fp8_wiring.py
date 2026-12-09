@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU control-flow probes; GPU operator numerics are covered by the op suites."""
+"""Stub-only CPU control-flow probes.
+
+Each test executes functions extracted from the family source by AST against stub namespaces;
+no real module, op, tensor or attribute is checked. GPU behaviour is covered by the op suites
+and the scenario device tests."""
 
 import ast
 import builtins

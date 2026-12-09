@@ -110,7 +110,8 @@ def test_selector_leaves_sm100_and_nonmatching_configs_unchanged(monkeypatch):
 
 @pytest.mark.parametrize("size,packed_output", [(1, True), (4, True), (4, False)])
 def test_nvfp4_attention_wires_prefix_and_packed_exchange(monkeypatch, size, packed_output):
-    """Catch omitted exchange, a local/global prefix mixup and output requantization."""
+    """Stub-only: every op is mocked. Catch omitted exchange, a local/global prefix mixup and
+    output requantization; the device tests cover the real ops."""
     rows, heads, dim = 3, 4, 128
     projection = Mock(return_value=torch.zeros(1, rows, 64))
     projection.input_scale = torch.ones(1)
