@@ -30,7 +30,10 @@ conversation (the chat route overlaps media loading with rendering).
 
 Control-token spellings in the messages, tools or documents are encoded as text
 (see :mod:`.control_tokens`). Such a prompt comes back as token ids, with no
-``text``, also from a caller that did not ask for tokenization.
+``text``, also from a caller that did not ask for tokenization. A forced
+named-tool prefix is still encoded as usual, so on such a prompt a forced
+function name that spells a control token, which the prefix would repeat, is
+refused.
 """
 
 from __future__ import annotations
@@ -330,7 +333,8 @@ def _encode_control_tokens_as_text(
         render,
         rendered,
         _inputs_to_mark(kwargs),
-        # The forced prefix is written by the server, so it is encoded as usual.
+        # Encoded as usual: the server writes the forced prefix, and render_conversation refuses
+        # a ``forced_tool_name`` that spells a control token.
         suffix=forced_prefix or "",
         add_special_tokens=add_special_tokens,
         truncate_prompt_tokens=truncate_prompt_tokens,
@@ -357,6 +361,7 @@ async def render_conversation(
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
     injected_chat_template_kwargs: Any = None,
     forced_prefix: Optional[str] = None,
+    forced_tool_name: Optional[str] = None,
     tokenize: bool = False,
     prefer_native_ids: bool = False,
     add_special_tokens: bool = False,
@@ -377,6 +382,11 @@ async def render_conversation(
     ``renders_from_loaded_media``); others render without it. Such a renderer returns
     token ids, which ``truncate_prompt_tokens`` truncates even when ``tokenize`` is off; a
     truncation that would cut the media's tokens raises ``ValueError``.
+
+    ``forced_tool_name`` is the function that ``forced_prefix`` calls; a caller that builds the
+    prefix from a request's function name passes it. The prefix is encoded as usual, so when
+    control-token text is encoded as text, a name that spells a control token raises
+    ``ValueError``: the prefix would make it the token, while its copy in ``tools`` stays text.
     """
     native_ids = (tokenize or prefer_native_ids) and _prompt_is_native_ids(
         res,
@@ -411,6 +421,16 @@ async def render_conversation(
         )
     tokens = _control_tokens(res, kwargs) if isinstance(rendered, str) else None
     if tokens is not None:
+        spelled = (
+            tokens.pattern.search(forced_tool_name)
+            if forced_prefix is not None and forced_tool_name is not None
+            else None
+        )
+        if spelled is not None:
+            raise ValueError(
+                f"tool_choice cannot force the function {forced_tool_name!r}: its name spells "
+                f"the control token {spelled.group(0)!r}."
+            )
         # Renders again and tokenizes: CPU work that scales with the prompt.
         as_text = await asyncio.to_thread(
             _encode_control_tokens_as_text,

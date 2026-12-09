@@ -2881,6 +2881,7 @@ class OpenAIServer(_VideoRoutesMixin):
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
+                        forced_tool_name=forced_tool_name,
                         prefer_native_ids=not any(
                             message.get("media") for message in conversation),
                         add_special_tokens=request.add_special_tokens,
