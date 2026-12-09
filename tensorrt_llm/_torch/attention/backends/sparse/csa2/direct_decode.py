@@ -44,7 +44,6 @@ its keys and sends its partial outputs with ``st.async``; not bitwise to the two
 """
 
 import functools
-import struct
 
 import torch
 
@@ -63,14 +62,6 @@ MAIN_ROW_BYTES = 288
 _THREADS = 256
 _KEY_ROW = 2 * HEAD_DIM + 16  # bytes per BF16 key row in shared memory (16 B bank shift)
 LOG2E = 1.4426950408889634
-
-
-def _bf16_pair(value: float) -> int:
-    """Both halves of a 32-bit word set to ``value``, which BF16 represents exactly."""
-    bits = struct.unpack("<I", struct.pack("<f", value))[0]
-    if bits & 0xFFFF:
-        raise ValueError(f"{value} is not a BF16 value")
-    return bits & 0xFFFF0000 | bits >> 16
 
 
 def direct_decode_device_supported(device: torch.device) -> bool:
@@ -632,22 +623,6 @@ def _kernel_type():
         return words(out, 4, loc, ip)
 
     @dsl_user_op
-    def clamp_bf16x2(w: Int32, limit: int, *, loc=None, ip=None) -> Int32:
-        """Both BF16 halves of ``w`` clamped to ``[-limit, limit]``, ``limit`` a BF16 pair."""
-        return Int32(
-            asm(
-                T.i32(),
-                [Int32(w).ir_value(loc=loc, ip=ip), Int32(limit).ir_value(loc=loc, ip=ip)],
-                "{\n\t.reg .b32 n;\n\txor.b32 n, $2, 0x80008000;\n\t"
-                "min.bf16x2 $0, $1, $2;\n\tmax.bf16x2 $0, $0, n;\n\t}",
-                "=r,r,r",
-                side_effects=False,
-                loc=loc,
-                ip=ip,
-            )
-        )
-
-    @dsl_user_op
     def quantize_e4m3_bf16x2(
         w: Int32, inv_scale: Float32, scale: Float32, scaled: bool, *, loc=None, ip=None
     ) -> Int32:
@@ -1195,11 +1170,13 @@ def _kernel_type():
             self.swa_scaled = swa_scaled
             self.swa_scale_exponent = 0 if swa_scaled else swa_scale_exponent
             # ``saturate`` (PrimTS): the operands match PrimTS's packed kernels' E4M3 domain:
-            # MAIN keys clamped at 448 * 2**e in the SWA rows' domain, scaled SWA records clamped
-            # at 448 (swa_fp8 rows are E4M3 already), and the RoPE'd query rounded RN/satfinite to
-            # E4M3 at 2**q_scale_exponent and widened back to BF16. BF16 pairs, 0 for no clamp.
-            self.main_limit = _bf16_pair(448.0 * 2.0**self.swa_scale_exponent) if saturate else 0
-            self.swa_limit = _bf16_pair(448.0) if saturate and swa_scaled else 0
+            # MAIN keys rounded RN/satfinite to E4M3 at 2**e in the SWA rows' domain, scaled SWA
+            # records rounded at unit scale (swa_fp8 rows are E4M3 already), and the RoPE'd query
+            # rounded at 2**q_scale_exponent, each widened back to BF16.
+            self.main_quantize = saturate
+            self.main_inv_scale = 2.0**-self.swa_scale_exponent
+            self.main_scale = 2.0**self.swa_scale_exponent
+            self.swa_quantize = saturate and swa_scaled
             self.q_quantize = saturate
             self.q_scale_exponent = q_scale_exponent if saturate else 0
             self.q_inv_scale = 2.0**-self.q_scale_exponent
@@ -1551,16 +1528,24 @@ def _kernel_type():
                         st_shared_v4(dst + 16, Int32(0), Int32(0), Int32(0), Int32(0))
 
         @cute.jit
+        def _quantize_main_pair(self, word):
+            if const_expr(self.swa_scale_exponent != 0):
+                return quantize_e4m3_bf16x2(
+                    word, Float32(self.main_inv_scale), Float32(self.main_scale), True
+                )
+            return quantize_e4m3_bf16x2(word, Float32(1.0), Float32(1.0), False)
+
+        @cute.jit
         def _main8(self, w, s):
             if const_expr(self.fmul2):
                 o0, o1, o2, o3 = main_decode8_x2(w, s)
             else:
                 o0, o1, o2, o3 = main_decode8(w, s)
-            if const_expr(self.main_limit != 0):
-                o0 = clamp_bf16x2(o0, self.main_limit)
-                o1 = clamp_bf16x2(o1, self.main_limit)
-                o2 = clamp_bf16x2(o2, self.main_limit)
-                o3 = clamp_bf16x2(o3, self.main_limit)
+            if const_expr(self.main_quantize):
+                o0 = self._quantize_main_pair(o0)
+                o1 = self._quantize_main_pair(o1)
+                o2 = self._quantize_main_pair(o2)
+                o3 = self._quantize_main_pair(o3)
             return o0, o1, o2, o3
 
         @cute.jit
@@ -1569,9 +1554,9 @@ def _kernel_type():
                 o0, o1 = swa_decode4_x2(w, s)
             else:
                 o0, o1 = swa_decode4(w, s)
-            if const_expr(self.swa_limit != 0):
-                o0 = clamp_bf16x2(o0, self.swa_limit)
-                o1 = clamp_bf16x2(o1, self.swa_limit)
+            if const_expr(self.swa_quantize):
+                o0 = quantize_e4m3_bf16x2(o0, Float32(1.0), Float32(1.0), False)
+                o1 = quantize_e4m3_bf16x2(o1, Float32(1.0), Float32(1.0), False)
             return o0, o1
 
         @cute.jit
@@ -2774,10 +2759,11 @@ def direct_sparse_decode(
     ``main_ready``): a later launch over the same main slots of the same pool takes them from there
     instead of decoding them (same values).
 
-    ``saturate`` attends the operands as PrimTS's packed kernels see them: MAIN clamped to
-    ``±448 * 2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA records), scaled SWA
-    records to ``±448`` and the RoPE'd query rounded RN/satfinite to E4M3 at ``2**e_q``
-    (``q_fp8_scale_exponent``) and widened back to BF16, matching both saturation and underflow.
+    ``saturate`` attends the operands as PrimTS's packed kernels see them: MAIN rounded
+    RN/satfinite to E4M3 at ``2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA
+    records), scaled SWA records rounded at unit scale, and the RoPE'd query rounded at
+    ``2**e_q`` (``q_fp8_scale_exponent``), each widened back to BF16 to match both saturation
+    and underflow.
     """
     import cuda.bindings.driver as cuda
     import cutlass

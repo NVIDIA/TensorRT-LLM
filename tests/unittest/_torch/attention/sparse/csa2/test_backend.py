@@ -1001,6 +1001,85 @@ def test_prims_ts_generation_query_underflow_agrees_across_direct_decode_rows(
 
 
 @skip_prims_ts_unsupported
+@pytest.mark.parametrize("heads", [16, 8])
+@torch.inference_mode()
+def test_prims_ts_generation_main_underflow_agrees_across_direct_decode_rows(
+    heads: int, swa_fp8_storage_exponent, q_fp8_exponent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Small MAIN components below PrimTS's SWA-domain E4M3 subnormal threshold underflow to
+    zero in both a 16-row direct-decode step and a 17-row packed step.
+
+    With ``TRTLLM_CSA2_SWA_FP8_AMAX=1792`` (SWA scale 4) and unit Q scale, two live MAIN rows
+    hold ``±1/512`` in the first 432 non-RoPE channels (exact NVFP4: E2M1 ``±1`` times scale
+    ``1/512``) and ``±6`` in channel 432, with Q equal to 128 on ``:432`` and 0 at channel 432.
+    Dividing ``±1/512`` by 4 gives ``±1/2048``, below half the smallest E4M3 subnormal, so both
+    paths lose the MAIN logits and the ``±6`` values cancel to zero; keeping BF16 MAIN in the
+    direct decode would yield about ``+2.87`` at channel 432.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    swa_fp8_storage_exponent(2)
+    q_fp8_exponent(0)
+    rows = direct_decode.MAX_ROWS
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    sink = torch.zeros(heads, device="cuda")
+    direct = []
+    forward_direct = CSA2TrtllmAttention._forward_direct
+
+    def record(self, *args, **kwargs):
+        direct.append(args[1].num_tokens)
+        return forward_direct(self, *args, **kwargs)
+
+    monkeypatch.setattr(CSA2TrtllmAttention, "_forward_direct", record)
+
+    def step(count: int, seed: int) -> tuple[torch.Tensor, ...]:
+        torch.manual_seed(seed)
+        return (
+            torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 128, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 512, 512, device="cuda", dtype=torch.bfloat16),
+            torch.ones(count, 128, device="cuda", dtype=torch.bool),
+            torch.ones(count, 512, device="cuda", dtype=torch.bool),
+        )
+
+    direct_step, packed_step = step(rows, 545), step(rows + 1, 546)
+    for q, swa, main, swa_valid, main_valid in (direct_step, packed_step):
+        q[0] = 0.0
+        q[0, :, :432] = 128.0
+        swa[0] = 0.0
+        swa_valid[0] = True
+        main[0] = 0.0
+        main[0, 5, :432] = 1.0 / 512.0
+        main[0, 6, :432] = -1.0 / 512.0
+        main[0, 5, 432] = 6.0
+        main[0, 6, 432] = -6.0
+        main_valid[0] = False
+        main_valid[0, 5] = True
+        main_valid[0, 6] = True
+
+    def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        q, swa, main, swa_valid, main_valid = inputs
+        args = _inputs(
+            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        )
+        metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
+        if attn.direct_decode_applies(q.flatten(1), metadata, args):
+            out = attn.forward(q.flatten(1), None, None, metadata, forward_args=args)
+        else:
+            out = _helper_forward(attn, q.flatten(1), metadata, args)
+        return out.view(q.shape[0], heads, 512)[0].float()
+
+    expected = request_zero(packed_step)
+    assert direct == []
+    actual = request_zero(direct_step)
+    assert direct == [rows]
+    torch.testing.assert_close(expected, torch.zeros_like(expected), atol=5e-2, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=5e-2, rtol=0)
+
+
+@skip_prims_ts_unsupported
 @torch.inference_mode()
 def test_prims_ts_large_plan_query_counts_once_in_workspace(
     monkeypatch: pytest.MonkeyPatch,
