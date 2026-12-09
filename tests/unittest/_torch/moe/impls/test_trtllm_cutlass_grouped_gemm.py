@@ -112,21 +112,23 @@ def _w4a8_model_config(
     dtype: torch.dtype,
     quant_config: QuantConfig,
     mapping: Mapping | None = None,
-    max_num_tokens: int = 8192,
+    max_num_tokens: int | None = None,
 ) -> ModelConfig:
     pretrained_config = PretrainedConfig()
     pretrained_config.num_experts = num_experts
     pretrained_config.hidden_size = hidden_size
     pretrained_config.intermediate_size = intermediate_size
     pretrained_config.torch_dtype = dtype
-    return ModelConfig(
+    model_config_kwargs = dict(
         pretrained_config=pretrained_config,
         mapping=mapping or Mapping(),
         quant_config=quant_config,
         moe_backend="CUTLASS",
         moe_tactic="trtllm.cutlass.grouped_gemm.w4a8_awq",
-        max_num_tokens=max_num_tokens,
     )
+    if max_num_tokens is not None:
+        model_config_kwargs["max_num_tokens"] = max_num_tokens
+    return ModelConfig(**model_config_kwargs)
 
 
 @pytest.fixture
