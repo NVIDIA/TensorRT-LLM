@@ -87,6 +87,9 @@ class AttentionBackend(ABC):
     via ``**kwargs``.
     """
 
+    num_heads: int
+    head_dim: int
+
     def __call__(self, *args, **kwargs) -> torch.Tensor:
         return self.forward(*args, **kwargs)
 

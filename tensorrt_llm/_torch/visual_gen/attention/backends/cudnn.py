@@ -48,7 +48,7 @@ from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 from ....attention.backends.interface import PredefinedAttentionMask
 from ...cache import ForwardPlan, PagedKVTables
 from .interface import AttentionBackend, AttentionTensorLayout, as_fused_qkv, is_fused_qkv
-from .paged_rollout import forward_over_paged_rollout
+from .paged_rollout import forward_over_paged_rollout, validate_paged_query
 
 # cuDNN Frontend offers its opt-in FROST engines only when this variable is truthy
 # (``cudnn/engines/manifest.py: opt_in_engines_enabled``). The SM120 FP8 SDPA engine is one.
@@ -668,6 +668,7 @@ class CuDNNAttention(AttentionBackend):
         and page list. See ``AttentionBackend.forward_paged_kv``."""
         if self.quant_dtype is not None:
             raise NotImplementedError("cuDNN paged K/V attention runs unquantized only.")
+        validate_paged_query(self, q, kv_pool)
         if q.stride(3) != 1:
             raise ValueError("q must be contiguous along head_dim.")
         if q.dtype != kv_pool.dtype:
