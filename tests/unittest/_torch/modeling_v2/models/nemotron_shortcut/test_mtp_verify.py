@@ -150,7 +150,11 @@ def test_gdp_verify_promotes_each_requests_accepted_prefix():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires token-sparse index kernels")
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires SM100, SM103 or SM107 token-sparse index kernels",
+)
 @pytest.mark.parametrize("case", ["over_topk", "short", "short_mixed"])
 def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
     batch, width, page_size, topk, dim = 2, 3, 32, 2048, 128

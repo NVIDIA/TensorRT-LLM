@@ -16,7 +16,7 @@ from .block_scaled import nvfp4_roundtrip
 class Nvfp4MaskedGemm(OpWrapper):
     """Project each expert's active prefix; inactive output rows are unspecified."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="64-value K tile with empty experts and distinct calibration scalars",

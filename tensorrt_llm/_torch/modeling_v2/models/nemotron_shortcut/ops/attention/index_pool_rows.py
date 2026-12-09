@@ -56,7 +56,7 @@ class IndexPoolRows(OpWrapper):
     `host_kv_cache_pool_mapping[layer, 1]`. `indices` int32 `[N, topk]`, contiguous.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
