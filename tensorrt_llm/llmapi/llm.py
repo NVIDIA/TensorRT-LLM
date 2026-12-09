@@ -333,8 +333,8 @@ def _read_config_eos_token_id(
 
 def _place_prompt_embeds(
         prompt_embeds: PromptEmbeds, original_ids: Sequence[int],
-        expanded_ids: List[int],
-        multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
+        expanded_ids: List[int], multimodal_params: Optional[MultimodalParams],
+        disaggregated_params: Optional[DisaggregatedParams]) -> PromptEmbeds:
     """Move the positions from ``original_ids`` onto ``expanded_ids``.
 
     ``original_ids`` are a copy of the submitted ids, taken before input
@@ -351,7 +351,9 @@ def _place_prompt_embeds(
                 "input processing changed (for example with "
                 "truncate_prompt_tokens); pass the final ids instead.")
         return prompt_embeds
-    multimodal_input = multimodal_params.multimodal_input
+    # Without block reuse, decode can have a layout but no bound identity.
+    multimodal_input = multimodal_params.multimodal_input or getattr(
+        disaggregated_params, "multimodal_input_layout", None)
     spans = ((multimodal_item_spans(multimodal_input),
               multimodal_run_spans(multimodal_input))
              if multimodal_input is not None else ([], []))
@@ -1134,10 +1136,11 @@ class BaseLLM:
             unsubmitted_exports: List[MultimodalParams] = []
             if (isinstance(inputs, PreprocessedInputs)
                     and prompt_embeds is not None
+                    and inputs.encoder_input_token_ids is None
                     and disaggregated_params is None):
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
-                encoder_input_token_ids = inputs.encoder_input_token_ids
+                encoder_input_token_ids = None
                 if multimodal_params is not None:
                     self._validate_prepared_media(multimodal_params)
             else:
@@ -1150,7 +1153,8 @@ class BaseLLM:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
                                                      submitted_ids,
                                                      prompt_token_ids,
-                                                     multimodal_params)
+                                                     multimodal_params,
+                                                     disaggregated_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
                 # The context result carries the identity; resent rows must match
                 # it, and the worker gets only the identity.
@@ -1233,6 +1237,9 @@ class BaseLLM:
                 _postproc_params.postproc_args.num_prompt_tokens = len(
                     prompt_token_ids)
         except BaseException:
+            if (isinstance(inputs, PreprocessedInputs)
+                    and inputs.prompt_embeds is not None):
+                multimodal_params = inputs.multimodal_params
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
             raise
@@ -1763,7 +1770,8 @@ class BaseLLM:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
                                                      submitted_ids,
                                                      prompt_token_ids,
-                                                     multimodal_params)
+                                                     multimodal_params,
+                                                     disaggregated_params)
         except BaseException:
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
