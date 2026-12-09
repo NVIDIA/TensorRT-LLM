@@ -5,10 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Intake: from a request to `task.yaml`
 
-For the agent that receives the user's request and launches the workflow. Intake decides what
-every later hour costs: a spec that runs gates eager, gates members a model does not fit or
-multiplies variants will be slow however good the roles are, and `notes` are the only thing every
-role reads about the model. Intake writes files and reads the tree; it starts no GPU job.
+Use this guide to turn a checkpoint and a request into a `trtllm-modeling-v2` task, whether your
+agent implements a local TP1 ModelCore directly or launches graph workers. Intake reads the
+checkout and writes files; it starts no GPU job. Name the deployments and features to deliver,
+not every possible combination. See the [workflow README](../README.md) for both execution paths.
 
 ## 1. Read before writing
 
@@ -40,17 +40,18 @@ trtllm-modeling-v2 intake derive --checkpoint <ckpt> --repo <trtllm checkout> \
     --out <dir>
 ```
 
-It writes `task.derived.yaml` and `derive.report.md` (every value the goal did not state and where
-it came from). With a `site.yaml` pass
-`--site` instead of `--repo`. Edit the derived spec; copy `task.example.yaml` only for what the
-goal words cannot say.
+This writes `task.derived.yaml`, its per-unit `llm_api/` options and `derive.report.md` (defaults,
+where they came from and open questions). With `--repo` the draft assumes `environment.kind: local`;
+pass `--site <site.yaml>` instead for a prepared environment. A successful `intake derive` means
+it wrote the draft, not that the draft is ready to run. Fill in missing values using
+[task.example.yaml](../task.example.yaml) before handing the task to either execution path.
 
 - A goal that names features gets those: a drafter or vision tower the checkpoint carries and the
   request does not ask for is left out (`derive.report.md` says so). Name it to build it.
 - `kv=` lists the KV dtypes in one word: the first is every gate's, each other one a variant
   (`gates: [accuracy]`) judged against the unit's own score.
-- Derive asks rather than guesses (and stops until the spec answers): `model_key` when
-  `config.json` names no model.
+- The report flags a missing model ID (`accuracy.model_key`) or GPU architecture (`arch`).
+  Resolve these in the spec before launch; writing the draft does not validate the environment.
 
 ## 3. Map the request
 
@@ -232,13 +233,23 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   One test's datasets run in order on one load of the engine; another stage is another test.
   Another evaluation is a test of the tree, named with `pytest`, written to the tree's own
   harness (`accuracy_core.py`, its references).
-- **Protocol.** Score the benchmark (GSM8K by default) under the protocol its references row was
-  measured under: few-shot completion, or for a model that only works chat-formatted
-  `accuracy.evaluator_kwargs` (accuracy_core's `extra_evaluator_kwargs`, as the tree's own test
-  of the model passes them: `{apply_chat_template: true, fewshot_as_multiturn: true,
+- **Protocol.** Score the benchmark under the recipe that produced its references row for this
+  checkpoint and weight format. Before running, fix the dataset and sample count, the few-shot
+  count and formatting (plain completion or the checkpoint's chat template, including how example
+  turns are represented), decoding settings, input and output limits, stop conditions and the
+  score filter. Check the model card, the tokenizer and the tree's accuracy test of the model
+  or its family; `intake derive` does not infer the whole recipe. State what the evaluator takes
+  in `accuracy.evaluator_kwargs` (accuracy_core's `extra_evaluator_kwargs`, as the tree's own
+  test passes them: `{apply_chat_template: true, fewshot_as_multiturn: true,
   chat_template_kwargs: {enable_thinking: false}}` for a thinking model scored without
-  thinking). The task's sizes are `accuracy_core.py`'s (for GSM8K, 1319 questions, 4096 input
-  and 256 output tokens, seed 0).
+  thinking). The generated e2e test otherwise runs `accuracy_core.py`'s task as it is (for
+  GSM8K, 1319 questions, 4096 input and 256 output tokens, seed 0, the mean of its filters).
+  A recipe that changes those, like the
+  [GPT-OSS 120B GSM8K test](../../../../../tests/integration/defs/accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py)
+  (chat template, multi-turn examples, an 8192-token output budget and `flexible-extract`), is
+  a test of the tree, named with `pytest`, rather than a case of the generated test. Those
+  settings are not defaults for other models. A run with another prompt or filter is another
+  measurement; do not lower the floor to make the numbers agree.
 - **What fails a check.** Nothing generated, a benchmark under `accuracy_core`'s hypothesis
   test against its references row, or an acceptance at or below 1.0 or under its floor: the
   golden rule is the benchmark score close to its reference. Kernel entries are judged by
@@ -268,8 +279,12 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   keeps its score as the unit's anchor there (`anchors.json`), and every later benchmark of the
   unit at that member is held to it, as a variant is to its unit's score. Commit the row to the
   run's branch: each check measures a snapshot of a commit and reads its anchor table there, and
-  preflight refuses an uncommitted one.
-- **Staging.** A benchmark's dataset is staged from preflight on, beside the first turns: the spec's
+  preflight refuses an uncommitted one. A placeholder or the candidate's own score is useful for
+  bring-up; neither independently establishes checkpoint accuracy. For that claim use a matched,
+  independently measured reference, or report it as unverified.
+- **Staging.** For `accept`, supply `accuracy.dataset_path` or have the benchmark's data under
+  `$LLM_MODELS_ROOT/datasets/`: it stages nothing. A graph run stages a benchmark's dataset from
+  preflight on, beside the first turns: the spec's
   `accuracy.dataset_path`, else the copy under `$LLM_MODELS_ROOT/datasets/` (where the tree's
   `accuracy_core.py` reads it), else a download into the workspace. A check waits for one being
   staged, and reads it through a models root that holds it; one that could not be staged runs
@@ -299,9 +314,10 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   `environment.step_args`, and a `TMPDIR` that is a directory of each node: README, "anything
   wider than one node". Preflight refuses a spec whose gates sessions hold too few nodes.
 
-## 7. Agents: yours
+## 7. Agents for the graph workflow
 
-The roles run on your harness, model and reasoning effort. Write all three into the spec:
+Skip this section for `accept`: it verifies an integrated checkout without starting roles.
+For a graph run the roles use your harness, model and reasoning effort. Write all three into the spec:
 
 ```yaml
 agents:
@@ -345,9 +361,13 @@ Nothing about the intake itself: what intake may or may not do, launch blockers,
 provenance and questions for the user belong in your own summary beside the spec. Notes are read
 as standing orders, so "no build is allowed" written for the intake stops the run's own builds.
 
-## 9. Dry run, then launch
+## 9. Run the checks
 
-`trtllm-modeling-v2 --task task.yaml --workspace W --dry-run` resolves the spec, probes the host
-and the agents, and journals the contract and the checks behind each feature, without an agent
-turn. Then launch. Once it runs, steer it only through `feedback` (the README's "While it runs"):
-cancelling the run's own jobs proves nothing and costs them again.
+For a directly implemented local TP1 model, commit the implementation and tests, then use
+[`accept` with a fresh workspace](../README.md#from-checkpoint-to-a-verified-local-tp1-model).
+It runs the checks itself; no planner, agent capability probe or graph dry run is needed.
+
+For a graph run, `trtllm-modeling-v2 --task task.yaml --workspace W --dry-run` resolves the
+spec, probes the host and agent CLIs, and journals the contract. The probe can run short agent
+turns; the planner and implementation workers do not start. Omit `--dry-run` to launch. Once
+running, steer it with `feedback` rather than cancelling jobs it submitted.

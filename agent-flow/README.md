@@ -7,13 +7,14 @@ to build small orchestration harnesses.
 
 ## Prerequisites
 
-`agent-flow` drives the official **Claude Code** or **Codex** command-line
-tool through its SDK. The `pip install` below pulls in the Python SDKs,
-but the CLIs themselves must be installed and signed in beforehand. Set up
-whichever backend(s) you plan to use:
+Workflows that start agents drive the official **Claude Code** or **Codex** command-line
+tool through its SDK. The `pip install` below pulls in the Python SDKs; install and sign in
+to whichever CLI backends you plan to launch:
 
 1. Install **Claude Code**: https://code.claude.com/docs/en/overview#get-started
 2. Install **Codex**: https://developers.openai.com/codex/quickstart
+
+The standalone `trtllm-modeling-v2 accept` command does not start an agent or need a CLI login.
 
 ## Installation
 
@@ -142,8 +143,7 @@ pre-commit run -a
 
 ## Workflows
 
-Ready-to-run multi-agent workflows ship as subpackages of
-`agent_flow.workflows`:
+Ready-to-run workflows ship as subpackages of `agent_flow.workflows`:
 
 - [`agent_flow.workflows.agent_team`](agent_flow/workflows/agent_team) —
   generic plan ↔ build harness (PlanDrafter ↔ PlanReviewer [↔ Human] →
@@ -154,6 +154,11 @@ Ready-to-run multi-agent workflows ship as subpackages of
   verbatim, and only swaps the prompt bundle (source boundary, validation
   policy, attention/MoE/full-model scope, accuracy-gate framework).
   Launch via `modeling-bringup`.
+- [`trtllm-modeling-v2`: onboard a Modeling V2 checkpoint](agent_flow/workflows/trtllm_modeling_v2/README.md).
+  Start with its own [intake guide](agent_flow/workflows/trtllm_modeling_v2/spec/INTAKE.md),
+  not the `modeling-bringup` task template below. An agent can implement a local TP1 model
+  directly and run `accept` on the committed checkout. Use the graph workflow for parallel
+  workers, multi-rank validation or disaggregated serving.
 - [`agent_flow.workflows.perf_analyze`](agent_flow/workflows/perf_analyze) —
   one-shot **diagnosis** of a `trtllm-serve` deployment (Benchmarker →
   Projector → Analyzer → Reporter): it serves the checkpoint, benchmarks one

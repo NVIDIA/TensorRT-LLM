@@ -21,6 +21,8 @@ TRT-LLM is a large codebase (~500K lines) with many reusable abstractions. The m
 
 **Rule of thumb**: Spend 30 minutes reading existing code before writing 1 line of new code.
 
+**For Modeling V2 onboarding**, follow the [family router, ModelCore and weight loader](../../../tensorrt_llm/_torch/modeling_v2/README.md#adding-a-family-or-a-modelcore), not the `_torch/models/` examples below. Read a sibling as a reference, not a runtime dependency. The [onboarding guide](../../../agent-flow/agent_flow/workflows/trtllm_modeling_v2/README.md) links the task schema and the skills for entries and runtime features. Trace the paths your checkpoint needs; no timed survey is required.
+
 ## MANDATORY: Ignore the TensorRT backend, focus on the PyTorch backend
 
 ## Step-by-Step Exploration Workflow
