@@ -820,7 +820,7 @@ def run_diffusion_worker(
     in_client_process: bool = False,
     parent_pid: Optional[int] = None,
     use_client_store: bool = False,
-    executor_factory: Callable[..., DiffusionExecutor] = DiffusionExecutor,
+    executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
 ):
     """Entry point for worker process.
 
@@ -832,7 +832,7 @@ def run_diffusion_worker(
     ``master_addr:master_port`` that stays alive until this worker exits.
 
     ``executor_factory``: Builds the executor this worker runs; called with
-    ``DiffusionExecutor``'s arguments.
+    ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -896,6 +896,8 @@ def run_diffusion_worker(
             device_id=torch.device(f"cuda:{device_id}") if torch.cuda.is_available() else None,
         )
 
+        if executor_factory is None:
+            executor_factory = DiffusionExecutor
         executor = executor_factory(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
