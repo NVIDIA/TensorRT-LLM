@@ -33,12 +33,12 @@ __all__ = [
 ]
 
 _IPV6_LITERAL_PAT = r"(?=[0-9a-fA-F:.]*:)[0-9a-fA-F:.]+(?:%(?:25)?[A-Za-z0-9_.-]+)?"
-_SCHEME_TOKEN_CHAR = r"[^\s\"'<>()\[\]{},;]"
+_SCHEME_CHAR_CLASS = r"[^\s\"'<>()\[\]{},;]"
 _IPV_ENTRY_PAT = rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?|(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?::\d+)?)"
 _GRPC_ADDRESS_RE = re.compile(
-    rf"(?:\b(?:ipv4|ipv6):(?:///)?(?:{_IPV_ENTRY_PAT}(?:,{_IPV_ENTRY_PAT})*|{_SCHEME_TOKEN_CHAR}+)"
-    rf"|\bdns:(?:{_SCHEME_TOKEN_CHAR}|\[{_IPV6_LITERAL_PAT}\])+"
-    rf"|\b(?:unix|unix-abstract|vsock):{_SCHEME_TOKEN_CHAR}+"
+    rf"(?:\b(?:ipv4|ipv6):(?:///)?(?:{_IPV_ENTRY_PAT}(?:,{_IPV_ENTRY_PAT})*|{_SCHEME_CHAR_CLASS}+)"
+    rf"|\bdns:(?:{_SCHEME_CHAR_CLASS}|\[{_IPV6_LITERAL_PAT}\])+"
+    rf"|\b(?:unix|unix-abstract|vsock):{_SCHEME_CHAR_CLASS}+"
     rf"|(?<!\w)\[\s*{_IPV6_LITERAL_PAT}\s*\]:\d+\b"
     rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
