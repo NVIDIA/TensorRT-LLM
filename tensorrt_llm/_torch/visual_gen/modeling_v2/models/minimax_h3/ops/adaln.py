@@ -9,7 +9,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import Fp
 from ..kernels import adaln_cute, adaln_nvfp4_cute, fused_adaln
 from .quantized_gemm import tunable_fp4_quantize
 
-_ADALN_NVFP4_CUTE_AVAILABLE = bool(adaln_nvfp4_cute.adaln_nvfp4_cute_available())
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
     """Extend ``mod`` to ``M_ROWS`` rows without zero-filling (avoids FillFunctor<BFloat16>)."""
@@ -196,8 +195,8 @@ class H3GateResNormModFinal(OpWrapper):
 
 def adaln_nvfp4_cute_supports(x: torch.Tensor) -> bool:
     return (
-        _ADALN_NVFP4_CUTE_AVAILABLE
-        and x.is_cuda
+        x.is_cuda
+        and adaln_nvfp4_cute.adaln_nvfp4_cute_available(x.device)
         and x.dtype == torch.bfloat16
         and x.ndim in (2, 3)
         and (x.ndim == 2 or x.shape[0] == 1)

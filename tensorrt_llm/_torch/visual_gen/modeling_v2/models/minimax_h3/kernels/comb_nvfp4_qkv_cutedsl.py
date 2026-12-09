@@ -38,8 +38,6 @@ from typing import NamedTuple
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -57,13 +55,6 @@ try:
     _CUTE_AVAILABLE = True
 except ImportError:
     _CUTE_AVAILABLE = False
-
-try:
-    _IS_SM100_DATACENTER: bool = bool(
-        _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
-    )
-except Exception:
-    _IS_SM100_DATACENTER = False
 
 K_DIM = 5376
 K_HALF = K_DIM // 2  # 2688
@@ -1550,27 +1541,6 @@ if _CUTE_AVAILABLE:
             descriptors_ptr=descriptors_ptr,
         )
 
-    _SCRATCH_LOCK = threading.Lock()
-    _SCRATCH_CACHE: dict[tuple[int, int], _ScratchBuffers] = {}
-
-    def _get_scratch(
-        device_idx: int, stream_id: int, rows: int, device: torch.device
-    ) -> _ScratchBuffers:
-        # Never cache graph-pool allocations made during CUDA graph capture.
-        if torch.cuda.is_current_stream_capturing():
-            return _alloc_scratch(rows, device)
-        key = (device_idx, stream_id)
-        entry = _SCRATCH_CACHE.get(key)
-        if entry is not None and entry.max_rows >= rows:
-            return entry
-        with _SCRATCH_LOCK:
-            entry = _SCRATCH_CACHE.get(key)
-            if entry is not None and entry.max_rows >= rows:
-                return entry
-            entry = _alloc_scratch(rows, device, existing=entry)
-            _SCRATCH_CACHE[key] = entry
-            return entry
-
     _COMPILE_LOCK = threading.Lock()
     _COMPILED: dict[tuple[int, int], object] = {}
 
@@ -1636,12 +1606,12 @@ if _CUTE_AVAILABLE:
 
 
 def comb_nvfp4_qkv_cutedsl_available(device: torch.device | None = None) -> bool:
-    """Return True when SM100/SM103 Blackwell CuTe-DSL fused NVFP4 QKV kernel is usable."""
-    if not _IS_SM100_DATACENTER:
+    """Return True when SM100 Blackwell CuTe-DSL fused NVFP4 QKV kernel is usable."""
+    if not _CUTE_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None and device.type != "cuda":
         return False
-    return True
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def comb_nvfp4_qkv_cutedsl_weight_shape_ok(b_shape: tuple[int, ...], b_sf_numel: int) -> bool:
@@ -1788,7 +1758,7 @@ def _comb_nvfp4_qkv_cutedsl_op(
     with torch.cuda.device(a_c.device):
         raw_stream = torch.cuda.current_stream(a_c.device).cuda_stream
         stream = cuda.CUstream(raw_stream)
-        scratch = _get_scratch(device_idx, raw_stream, rows, a_c.device)
+        scratch = _alloc_scratch(rows, a_c.device)
         fn = _get_compiled(device_idx, strip_tail, stream)
         fn(
             I32(rows),

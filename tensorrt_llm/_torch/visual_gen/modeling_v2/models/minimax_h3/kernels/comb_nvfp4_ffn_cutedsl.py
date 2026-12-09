@@ -33,8 +33,6 @@ import threading
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
 try:
     import cutlass
     import cutlass.cute as cute
@@ -51,13 +49,6 @@ try:
     _CUTE_AVAILABLE = True
 except ImportError:
     _CUTE_AVAILABLE = False
-
-try:
-    _IS_SM100_DATACENTER: bool = bool(
-        _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
-    )
-except Exception:
-    _IS_SM100_DATACENTER = False
 
 # Fixed MiniMax-H3 FFN geometry and r02 2-CTA tile configuration
 K = 5376
@@ -1386,11 +1377,11 @@ if _CUTE_AVAILABLE:
 
 def comb_nvfp4_ffn_cutedsl_available(device: torch.device | None = None) -> bool:
     """Return True when SM100 Blackwell CuTe-DSL NVFP4 gate_up+SwiGLU+NVFP4 kernel is usable."""
-    if not _IS_SM100_DATACENTER:
+    if not _CUTE_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None and device.type != "cuda":
         return False
-    return True
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def comb_nvfp4_ffn_cutedsl_weight_shape_ok(b_shape: tuple[int, ...], b_sf_numel: int) -> bool:

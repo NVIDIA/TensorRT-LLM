@@ -37,8 +37,6 @@ import threading
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
 try:
     import cutlass
     import cutlass.cute as cute
@@ -61,13 +59,6 @@ try:
     _CUTE_AVAILABLE = True
 except ImportError:
     _CUTE_AVAILABLE = False
-
-try:
-    _IS_SM100_DATACENTER: bool = bool(
-        _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
-    )
-except Exception:
-    _IS_SM100_DATACENTER = False
 
 VEC = 16
 CLC_STAGES = 1
@@ -884,33 +875,20 @@ if _CUTE_AVAILABLE:
                 _COMPILED_GEMM[key] = fn
         return fn
 
-
-_SCRATCH_LOCK = threading.Lock()
-_STAGED_SFB_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
-
-
-def _get_staged_sfb(device: torch.device, device_idx: int, numel: int) -> torch.Tensor:
-    key = (device_idx, numel)
-    buf = _STAGED_SFB_SCRATCH.get(key)
-    if buf is not None:
-        return buf
-    if torch.cuda.is_current_stream_capturing():
-        return torch.empty((numel,), dtype=torch.uint8, device=device)
-    with _SCRATCH_LOCK:
-        buf = _STAGED_SFB_SCRATCH.get(key)
-        if buf is None:
-            buf = torch.empty((numel,), dtype=torch.uint8, device=device)
-            _STAGED_SFB_SCRATCH[key] = buf
-    return buf
+    _Nvfp4GemmKF.h3_nvfp4_gemm_kf_kernel.set_name_prefix(
+        _Nvfp4GemmKF.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
 
 def nvfp4_gemm_kf_available(device: torch.device | None = None) -> bool:
     """Return True when SM100 Blackwell CuTe-DSL NVFP4 GEMM kernel is usable."""
-    if not _IS_SM100_DATACENTER:
+    if not _CUTE_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None and device.type != "cuda":
         return False
-    return True
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def nvfp4_gemm_kf_staged_numel(n: int, k: int) -> int:
@@ -972,7 +950,7 @@ def pack_sfb_kf(b_sf: torch.Tensor, n: int, k: int) -> torch.Tensor:
     if n % 896 != 0 or k % 64 != 0:
         raise ValueError(f"pack_sfb_kf requires n % 896 == 0 and k % 64 == 0, got n={n}, k={k}")
     staged_numel = nvfp4_gemm_kf_staged_numel(n, k)
-    if b_sf.is_cuda and _IS_SM100_DATACENTER:
+    if b_sf.is_cuda and nvfp4_gemm_kf_available(b_sf.device):
         b_sf_c = _ensure_sf_u8_32(b_sf)
         staged = torch.empty((staged_numel,), dtype=torch.uint8, device=b_sf_c.device)
         device_idx = (
@@ -1120,7 +1098,9 @@ def _nvfp4_gemm_kf_op(
 
     device_idx = a_c.device.index if a_c.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(a_c.device):
-        staged_sfb = _get_staged_sfb(a_c.device, device_idx, nvfp4_gemm_kf_staged_numel(n, k))
+        staged_sfb = torch.empty(
+            (nvfp4_gemm_kf_staged_numel(n, k),), dtype=torch.uint8, device=a_c.device
+        )
         pack_fn = _get_compiled_pack_sfb(device_idx, n, k, b_sf_c, staged_sfb)
         pack_fn(b_sf_c, staged_sfb)
         args = (a_c, a_sf_c, b_c, staged_sfb, alpha_c, out)

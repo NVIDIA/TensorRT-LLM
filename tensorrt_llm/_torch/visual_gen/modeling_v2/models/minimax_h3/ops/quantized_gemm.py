@@ -95,6 +95,8 @@ def _flashinfer_fp4_quantize_op(
         )
         act_sf = act_sf.reshape(expected_sf_shape)
         return act_fp4, act_sf
+    except torch.cuda.OutOfMemoryError:
+        raise
     except Exception:
         logger.warning(
             f"FlashInfer FP4 quantize failed for input shape {input.shape}, "
@@ -286,7 +288,7 @@ class H3Nvfp4GateUpSwiGLUNvfp4(OpWrapper):
         alpha: torch.Tensor,
         out_input_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.can_use(a_fp4, a_sf, b_fp4, b_sf, alpha, out_input_scale):
+        if h3_nvfp4_gate_up_swiglu_nvfp4.can_use(a_fp4, a_sf, b_fp4, b_sf, alpha, out_input_scale):
             return nvfp4_gate_up_swiglu_nvfp4_cutedsl(
                 a_fp4, a_sf, b_fp4, b_sf, alpha, out_input_scale
             )
@@ -523,7 +525,9 @@ class H3Nvfp4QkvQkNormRope(OpWrapper):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.can_use(a_fp4, a_sf, b_fp4, b_sf, alpha, weight_q, weight_k, cos, sin):
+        if h3_nvfp4_qkv_qk_norm_rope.can_use(
+            a_fp4, a_sf, b_fp4, b_sf, alpha, weight_q, weight_k, cos, sin
+        ):
             return nvfp4_qkv_qk_norm_rope_cutedsl(
                 a_fp4, a_sf, b_fp4, b_sf, alpha, weight_q, weight_k, cos, sin
             )

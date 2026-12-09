@@ -37,8 +37,6 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -1490,12 +1488,12 @@ if _CUTE_AVAILABLE:
 
 
 def adaln_nvfp4_cute_available(device: torch.device | None = None) -> bool:
-    """Return True when SM100+ Blackwell CuTe-DSL AdaLN+NVFP4 kernels are usable."""
+    """Return True when SM100 Blackwell CuTe-DSL AdaLN+NVFP4 kernels are usable."""
     if not _CUTE_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None and device.type != "cuda":
         return False
-    return get_sm_version() >= 100
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def _ensure_aligned_32(t: torch.Tensor) -> torch.Tensor:
