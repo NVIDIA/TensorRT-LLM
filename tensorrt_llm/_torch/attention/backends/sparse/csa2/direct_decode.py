@@ -52,7 +52,7 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
-from .params import swa_fp8_scale_exponent
+from .params import q_fp8_scale_exponent, swa_fp8_scale_exponent
 
 #: Largest query-row count per rank the direct decode serves (a cluster of up to 8 CTAs per row).
 MAX_ROWS = 16
@@ -1122,6 +1122,7 @@ def _kernel_type():
             swa_scaled: bool = True,
             swa_scale_exponent: int = 0,
             saturate: bool = False,
+            q_scale_exponent: int = 0,
         ):
             self.q_heads = q_heads or heads
             self.heads = heads
@@ -1141,11 +1142,13 @@ def _kernel_type():
             # SWA rows carry UE8M0 scales per 32 channels (528 B) or are E4M3(x / 2**e) (512 B).
             self.swa_scaled = swa_scaled
             self.swa_scale_exponent = 0 if swa_scaled else swa_scale_exponent
-            # ``saturate`` (PrimTS): decoded keys are clamped where PrimTS's packed kernels round
-            # them RN/satfinite to E4M3 in the SWA rows' domain: MAIN at 448 * 2**e and scaled SWA
-            # records at 448; swa_fp8 rows are E4M3 already. BF16 pairs, 0 for no clamp.
+            # ``saturate`` (PrimTS): the operands are clamped where PrimTS's packed kernels round
+            # them RN/satfinite to E4M3: MAIN keys at 448 * 2**e in the SWA rows' domain, scaled
+            # SWA records at 448 (swa_fp8 rows are E4M3 already), and the RoPE'd query at
+            # 448 * 2**q_scale_exponent. BF16 pairs, 0 for no clamp.
             self.main_limit = _bf16_pair(448.0 * 2.0**self.swa_scale_exponent) if saturate else 0
             self.swa_limit = _bf16_pair(448.0) if saturate and swa_scaled else 0
+            self.q_limit = _bf16_pair(448.0 * 2.0**q_scale_exponent) if saturate else 0
             self.inputs_ready = inputs_ready
             self.main_ready = main_ready and main_width > 0
             self.keys_as_m = keys_as_m
@@ -1923,8 +1926,8 @@ def _kernel_type():
                     self._store_coefs(tidx, sSink, sRope, sink_v, rope_v)
                 cp_async_wait_all()
                 cute.arch.sync_threads()
-                if const_expr(self.q_rope):
-                    self._rope_query(tidx, q_addr, sRope)
+                if const_expr(self.q_rope or self.q_limit != 0):
+                    self._prepare_query(tidx, q_addr, sRope)
                     cute.arch.sync_threads()
                 self._part(
                     tidx,
@@ -2071,8 +2074,8 @@ def _kernel_type():
             if const_expr(self.rows_out):
                 if tidx == 0:
                     bulk_store_global(image_src, k_addr, cta_image_bytes)
-            if const_expr(self.q_rope and not self.pre_main):
-                self._rope_query(tidx, q_addr, sRope)
+            if const_expr((self.q_rope or self.q_limit != 0) and not self.pre_main):
+                self._prepare_query(tidx, q_addr, sRope)
                 cute.arch.sync_threads()
             if const_expr(self.keys_as_m):
                 self._keys_as_m_attention(
@@ -2601,9 +2604,28 @@ def _kernel_type():
             return bf16_pair(v0 * inv, v1 * inv), bf16_pair(v2 * inv, v3 * inv)
 
         @cute.jit
+        def _prepare_query(self, tidx, q_addr, sRope):
+            """The query's RoPE (``q_rope``) and clamp (``q_limit``), in shared memory. The clamp
+            of the rotated channels follows their rotation; the other channels are clamped by
+            other stores, so one barrier after this call orders both."""
+            if const_expr(self.q_rope):
+                self._rope_query(tidx, q_addr, sRope)
+            if const_expr(self.q_limit != 0):
+                # Chunks of 16 bytes, 64 per head; with RoPE the last 8 hold the rotated channels.
+                plain_chunks: cutlass.Constexpr = 56 if self.q_rope else 64
+                for i in cutlass.range_constexpr(ceil_div(self.q_heads * 64, _THREADS)):
+                    c = tidx + _THREADS * i
+                    if c < self.q_heads * 64:
+                        if c % 64 < plain_chunks:
+                            addr = q_addr + (c // 64) * _KEY_ROW + (c % 64) * 16
+                            for w in cutlass.range_constexpr(4):
+                                word = ld_shared_b32(addr + 4 * w)
+                                st_shared_b32(addr + 4 * w, clamp_bf16x2(word, self.q_limit))
+
+        @cute.jit
         def _rope_query(self, tidx, q_addr, sRope):
             """The query's interleaved RoPE on its last 64 channels, in shared memory, as
-            mla_rope_inplace computes it (FP32, one BF16 rounding)."""
+            mla_rope_inplace computes it (FP32, one BF16 rounding), clamped to ``q_limit``."""
             rope_n: cutlass.Constexpr = ceil_div(self.q_heads * 32, _THREADS)
             for i in cutlass.range_constexpr(rope_n):
                 pair = tidx + _THREADS * i
@@ -2614,7 +2636,10 @@ def _kernel_type():
                 # mla_rope_inplace's contraction (verified bitwise on 51M values).
                 x = fma_rn(c, a, -mul_rn(sn, b))
                 y = fma_rn(sn, a, mul_rn(c, b))
-                st_shared_b32(addr, bf16_pair(x, y))
+                word = bf16_pair(x, y)
+                if const_expr(self.q_limit != 0):
+                    word = clamp_bf16x2(word, self.q_limit)
+                st_shared_b32(addr, word)
 
     return DirectSparseDecode
 
@@ -2685,9 +2710,10 @@ def direct_sparse_decode(
     ``main_ready``): a later launch over the same main slots of the same pool takes them from there
     instead of decoding them (same values).
 
-    ``saturate`` decodes the keys as PrimTS's packed kernels see them: MAIN clamped to
-    ``±448 * 2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA records) and scaled
-    SWA records to ``±448``, where those kernels round them RN/satfinite to E4M3.
+    ``saturate`` attends the operands as PrimTS's packed kernels see them: MAIN clamped to
+    ``±448 * 2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA records), scaled SWA
+    records to ``±448`` and the RoPE'd query to ``±448 * 2**e_q`` (``q_fp8_scale_exponent``),
+    where those kernels round them RN/satfinite to E4M3.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -2839,6 +2865,7 @@ def direct_sparse_decode(
         swa_scaled,
         0 if swa_scaled else swa_fp8_scale_exponent(),
         bool(saturate),
+        q_fp8_scale_exponent() if saturate else 0,
     )
     key = (q.device.index, *config)
     swa_index_type = cutlass.Int64 if swa_index64 else cutlass.Int32

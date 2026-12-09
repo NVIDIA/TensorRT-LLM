@@ -851,6 +851,81 @@ def test_prims_ts_generation_keys_agree_across_direct_decode_rows(
 
 
 @skip_prims_ts_unsupported
+@pytest.mark.parametrize("heads", [16, 8])
+@pytest.mark.parametrize("exponent", [-2, 0])
+@torch.inference_mode()
+def test_prims_ts_generation_query_range_agrees_across_direct_decode_rows(
+    heads: int, exponent: int, q_fp8_exponent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A query beyond PrimTS's Q range attends the same keys in a 16-row generation step, which
+    takes the direct decode, and in a 17-row one, whose packed kernels round Q RN/satfinite to
+    E4M3 at ``448 * 2**e_q``.
+
+    Request 0's Q is ``(1.75 * L, L)`` on two 16-channel groups (``L = 448 * 2**e_q``), against
+    two in-range MAIN rows of 4 and of 6 on those groups: unclamped, the row of 4 wins
+    (1.75 * 4 > 6); clamped to ``L``, the row of 6.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    q_fp8_exponent(exponent)
+    limit = 448.0 * 2.0**exponent
+    rows = direct_decode.MAX_ROWS
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    sink = torch.zeros(heads, device="cuda")
+    direct = []
+    forward_direct = CSA2TrtllmAttention._forward_direct
+
+    def record(self, *args, **kwargs):
+        direct.append(args[1].num_tokens)
+        return forward_direct(self, *args, **kwargs)
+
+    monkeypatch.setattr(CSA2TrtllmAttention, "_forward_direct", record)
+
+    def step(count: int, seed: int) -> tuple[torch.Tensor, ...]:
+        torch.manual_seed(seed)
+        return (
+            torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 128, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 512, 512, device="cuda", dtype=torch.bfloat16),
+            torch.ones(count, 128, device="cuda", dtype=torch.bool),
+            torch.ones(count, 512, device="cuda", dtype=torch.bool),
+        )
+
+    direct_step, packed_step = step(rows, 541), step(rows + 1, 542)
+    for q, swa, main, _, _ in (direct_step, packed_step):
+        q[0] = 0.0
+        q[0, :, :16] = 1.75 * limit
+        q[0, :, 16:32] = limit
+        swa[0] = 0.0
+        main[0] = 0.0
+        main[0, 5, :16] = 4.0
+        main[0, 6, 16:32] = 6.0
+
+    def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        q, swa, main, swa_valid, main_valid = inputs
+        args = _inputs(
+            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        )
+        metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
+        if attn.direct_decode_applies(q.flatten(1), metadata, args):
+            out = attn.forward(q.flatten(1), None, None, metadata, forward_args=args)
+        else:
+            out = _helper_forward(attn, q.flatten(1), metadata, args)
+        return out.view(q.shape[0], heads, 512)[0].float()
+
+    expected = request_zero(packed_step)
+    assert direct == []
+    actual = request_zero(direct_step)
+    assert direct == [rows]
+    # The row of 6 wins in both: its channels carry it, the row of 4's are near zero.
+    torch.testing.assert_close(expected[:, 16:32], torch.full_like(expected[:, 16:32], 6.0))
+    assert expected[:, :16].abs().amax() < 0.05
+    torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
+
+
+@skip_prims_ts_unsupported
 @torch.inference_mode()
 def test_prims_ts_large_plan_query_counts_once_in_workspace(
     monkeypatch: pytest.MonkeyPatch,

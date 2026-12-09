@@ -16,6 +16,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._utils import get_sm_version
 
 if TYPE_CHECKING:
@@ -933,7 +934,8 @@ def _gptj_rope_e4m3_small_m_kernel(
     sine = tl.load(CS + trig + 32)[None, :]
     base = (token * HEADS + heads[:, None]).to(tl.int64) * HEAD_DIM
     if PDL:
-        tl.extra.cuda.gdc_wait()
+        # The memory clobber keeps the Q loads below the wait.
+        gdc_wait_with_memory_clobber()
     plain = tl.load(Q + base + tl.arange(0, HEAD_DIM)[None, :], valid, 0.0).to(tl.float32)
     rope = base + (HEAD_DIM - 64) + tl.arange(0, 64)[None, :]
     x, y = tl.split(tl.reshape(tl.load(Q + rope, valid, 0.0).to(tl.float32), (BLOCK_H, 32, 2)))
