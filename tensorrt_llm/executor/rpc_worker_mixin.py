@@ -15,7 +15,7 @@
 
 import asyncio
 import time
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event
 from typing import AsyncGenerator, Optional
 
@@ -162,15 +162,15 @@ class RpcWorkerMixin:
             self._postproc_futures.append(fut)
 
         def _collect_postproc_outputs() -> None:
-            # IpcQueue.get() has no timeout, so poll the underlying socket
-            # (the same pattern as IpcQueue.drain) to keep the loop observing
-            # the stop events; a live PostprocWorker also forwards a None
-            # sentinel on shutdown, either wakes the loop.
+            # Bounded get() keeps the loop observing stop events even if invalid
+            # frames are dropped; a live PostprocWorker also forwards a None
+            # sentinel on shutdown.
             self._postproc_collector.setup_lazily()
             while not (self.shutdown_event.is_set() or self._postproc_collector_stop.is_set()):
-                if not self._postproc_collector.socket.poll(timeout=1000):
+                try:
+                    batch = self._postproc_collector.get(timeout=1.0)
+                except Empty:
                     continue
-                batch = self._postproc_collector.get()
                 if batch is None:
                     break
                 # fetch_responses drains _response_queue batch-wise; Output

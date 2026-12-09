@@ -140,7 +140,7 @@ class _FakeIpcQueue:
     def setup_lazily(self) -> None:
         pass
 
-    def get(self) -> None:
+    def get(self, timeout=None) -> None:
         # The shutdown sentinel: the collector thread exits at once.
         return None
 
@@ -458,6 +458,51 @@ def test_submit_rejection_preserves_transport_error_route(
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
+
+
+def test_postproc_collector_stops_promptly_after_unauthenticated_frame() -> None:
+    """Postproc collector uses bounded get() and exits on shutdown after invalid frames."""
+    import time
+
+    import zmq
+
+    worker = _RpcWorkerStub([])
+    worker.postproc_config = SimpleNamespace(
+        num_postprocess_workers=1, postprocess_tokenizer_dir=None, post_processor_hook=None
+    )
+    worker._postproc_collector_stop = Event()
+    worker._postproc_futures = []
+    raw_ctx = zmq.Context()
+    raw_push = raw_ctx.socket(zmq.PUSH)
+    raw_push.setsockopt(zmq.LINGER, 0)
+    try:
+        with patch("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool):
+            worker.init_postproc_workers()
+        raw_push.connect(worker._postproc_collector.address_endpoint)
+        raw_push.send(b"unauthenticated" * 16)
+        time.sleep(0.2)
+        assert worker._postproc_collector_thread.is_alive()
+        worker._postproc_collector_stop.set()
+        worker._postproc_collector_thread.join(timeout=3.0)
+        assert not worker._postproc_collector_thread.is_alive()
+    finally:
+        worker._postproc_collector_stop.set()
+        if worker._postproc_collector_thread is not None:
+            worker._postproc_collector_thread.join(timeout=3.0)
+            worker._postproc_collector_thread = None
+        raw_push.close()
+        raw_ctx.term()
+        for queue in worker._postproc_input_queues or []:
+            if queue.socket is not None:
+                queue.socket.setsockopt(zmq.LINGER, 0)
+            queue.close()
+        worker._postproc_input_queues = None
+        if worker._postproc_collector is not None:
+            if worker._postproc_collector.socket is not None:
+                worker._postproc_collector.socket.setsockopt(zmq.LINGER, 0)
+            worker._postproc_collector.close()
+            worker._postproc_collector = None
+        worker._postproc_pool = None
 
 
 @pytest.mark.parametrize("rpc_enabled", [False, True], ids=["ipc", "rpc"])

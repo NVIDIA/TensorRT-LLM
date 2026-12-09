@@ -21,7 +21,7 @@ import pickle  # nosec B403
 import threading
 import time
 import traceback
-from queue import Queue
+from queue import Empty, Queue
 from typing import Any, Callable, NamedTuple, Optional
 
 import zmq
@@ -36,6 +36,8 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 # Linger applied by ZeroMqQueue.close() to a socket still at zmq's infinite
 # default, so closing never waits forever for a peer that has exited.
 CLOSE_LINGER_MS = 1000
+MAX_MSG_SIZE_ENV_VAR = "TLLM_IPC_MAX_MSG_SIZE"
+_MAX_INT64 = (1 << 63) - 1
 # Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
@@ -45,6 +47,34 @@ SERVE_ENGINE_FRAME_MAGIC = 0x53
 SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5))
 # 6-byte header + 32-byte HMAC-SHA256.
 SERVE_ENGINE_MIN_FRAME_SIZE = 38
+
+
+class HmacVerificationError(RuntimeError):
+    """Raised when an inbound IPC frame fails HMAC-SHA256 verification."""
+
+
+def _resolve_max_msg_size(max_msg_size: Optional[int]) -> Optional[int]:
+    """Resolve and validate the optional positive zmq.MAXMSGSIZE byte limit."""
+    if max_msg_size is None:
+        raw_env = os.environ.get(MAX_MSG_SIZE_ENV_VAR)
+        if raw_env is None or not raw_env.strip():
+            return None
+        try:
+            resolved = int(raw_env.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"{MAX_MSG_SIZE_ENV_VAR} must be a positive integer, got {raw_env!r}"
+            ) from exc
+    else:
+        if isinstance(max_msg_size, bool) or not isinstance(max_msg_size, int):
+            raise ValueError(
+                f"max_msg_size must be a positive integer, got {max_msg_size!r}"
+            )
+        resolved = max_msg_size
+    if resolved <= 0 or resolved > _MAX_INT64:
+        raise ValueError(
+            f"max_msg_size must be between 1 and {_MAX_INT64}, got {resolved}")
+    return resolved
 
 
 class RawServeEngineFrame(NamedTuple):
@@ -67,6 +97,10 @@ class ZeroMqQueue:
     _zmq_thread_id: Optional[int] = None
     _serve_engine_wire_enabled = False
     _serve_engine_wire_strict = False
+    _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
+    parse_gate: Optional[Callable[[], None]] = None
+    is_async: bool = False
+    name: Optional[str] = None
 
     def __init__(self,
                  address: Optional[tuple[str, Optional[bytes]]] = None,
@@ -77,7 +111,8 @@ class ZeroMqQueue:
                  name: Optional[str] = None,
                  use_hmac_encryption: bool = True,
                  serve_engine_wire_enabled: bool = False,
-                 serve_engine_wire_strict: bool = False):
+                 serve_engine_wire_strict: bool = False,
+                 max_msg_size: Optional[int] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -90,6 +125,9 @@ class ZeroMqQueue:
                 frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
+            max_msg_size (int, optional): Optional maximum inbound ZeroMQ frame size in bytes
+                enforced via ``zmq.MAXMSGSIZE``. When omitted, uses ``TLLM_IPC_MAX_MSG_SIZE`` if
+                set; otherwise leaves the socket unbounded. Must be a positive integer when set.
         '''
 
         if not use_hmac_encryption:
@@ -97,10 +135,12 @@ class ZeroMqQueue:
                 "use_hmac_encryption HMAC encryption is always required. Turning off HMAC encryption risks security vulnerability of unauthorized data serialization and deserialization. "
             )
 
+        self.max_msg_size = _resolve_max_msg_size(max_msg_size)
         self.socket_type = socket_type
         self.address_endpoint = address[
             0] if address is not None else "tcp://127.0.0.1:*"
         self.is_server = is_server
+        self.is_async = is_async
         self.context = zmq.Context() if not is_async else zmq.asyncio.Context()
         self.poller = None
         self.socket = None
@@ -109,6 +149,8 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
+        if self.max_msg_size is not None:
+            self.socket.setsockopt(zmq.MAXMSGSIZE, self.max_msg_size)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
@@ -231,19 +273,55 @@ class ZeroMqQueue:
         """
         self._zmq_thread_id = None
 
-    def poll(self, timeout: int) -> bool:
+    def poll(self, timeout: float) -> bool:
         """
         Parameters:
-            timeout (int): Timeout in seconds
+            timeout (float): Timeout in seconds
         """
         self.setup_lazily()
         self._check_thread_safety()
 
-        events = dict(self.poller.poll(timeout=timeout * 1000))
-        if self.socket in events and events[self.socket] == zmq.POLLIN:
+        if self._staged_message is not None:
             return True
-        else:
-            return False
+
+        if (self.is_async or not self.use_hmac_encryption
+                or self.parse_gate is not None):
+            events = dict(self.poller.poll(timeout=timeout * 1000))
+            return bool(events.get(self.socket, 0) & zmq.POLLIN)
+
+        deadline = None if timeout < 0 else time.monotonic() + timeout
+        while True:
+            if deadline is None:
+                remaining_ms = -1
+            else:
+                remaining_s = deadline - time.monotonic()
+                remaining_ms = (max(1, math.ceil(remaining_s * 1000))
+                                if remaining_s > 0 else 0)
+            events = dict(self.poller.poll(timeout=remaining_ms))
+            if not (events.get(self.socket, 0) & zmq.POLLIN):
+                return False
+            try:
+                valid, data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+                continue
+            if valid:
+                assert data is not None
+                if self._is_hmac_valid(data):
+                    self._staged_message = (data, identity)
+                    return True
+                logger.warning(
+                    f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
+                    f"on queue [{self.name}]")
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+
+    def _pop_staged_message(self) -> Optional[tuple[bytes, Optional[bytes]]]:
+        staged = self._staged_message
+        if staged is not None:
+            self._staged_message = None
+        return staged
 
     def put(self, obj: Any, routing_id: Optional[bytes] = None):
         self.setup_lazily()
@@ -353,22 +431,54 @@ class ZeroMqQueue:
         """
         self.setup_lazily()
         self._check_thread_safety()
-        if timeout is not None:
-            # ``zmq.Socket.poll`` takes timeout in milliseconds; convert
-            # from seconds. ``poll`` returns 0 when the timeout fires
-            # without any event on the socket.
-            if not self.socket.poll(timeout=int(timeout * 1000)):
-                from queue import Empty
+        if timeout is None:
+            return self._recv_data()
+        staged = self._pop_staged_message()
+        if staged is not None:
+            _, result = self._verify_and_parse(staged[0],
+                                               staged[1],
+                                               wait_parse_gate=True,
+                                               hmac_verified=True,
+                                               return_identity=False)
+            return result
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining_s = deadline - time.monotonic()
+            remaining_ms = (max(1, math.ceil(remaining_s *
+                                             1000)) if remaining_s > 0 else 0)
+            if not self.socket.poll(timeout=remaining_ms):
                 raise Empty()
-        return self._recv_data()
+            try:
+                valid, obj = self._recv_one(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                if time.monotonic() >= deadline:
+                    raise Empty()
+                continue
+            if valid:
+                return obj
+            if time.monotonic() >= deadline:
+                raise Empty()
 
     def drain(self) -> list[Any]:
         """Non-blocking drain: return all currently available messages without waiting."""
         self.setup_lazily()
         self._check_thread_safety()
         results = []
+        staged = self._pop_staged_message()
+        if staged is not None:
+            _, result = self._verify_and_parse(staged[0],
+                                               staged[1],
+                                               wait_parse_gate=True,
+                                               hmac_verified=True,
+                                               return_identity=False)
+            results.append(result)
         while self.socket.poll(timeout=0):
-            results.append(self._recv_data())
+            try:
+                valid, obj = self._recv_one(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            if valid:
+                results.append(obj)
         return results
 
     async def get_async(self) -> Any:
@@ -401,34 +511,14 @@ class ZeroMqQueue:
         # which can cause message drops
         deadline = asyncio.get_event_loop().time() + timeout
         while True:
+            dropped = False
             if self.socket.get(zmq.EVENTS) & zmq.POLLIN:
                 try:
-                    if self.socket_type == zmq.ROUTER:
-                        identity, data = await self.socket.recv_multipart(
-                            flags=zmq.NOBLOCK)
-                        self._last_identity = identity
-                        obj = self._parse_data(data)
-                        if return_identity:
-                            return obj, identity
-                        else:
-                            return obj
-                    else:
-                        if self.use_hmac_encryption:
-                            data = await self.socket.recv(flags=zmq.NOBLOCK)
-                            obj = self._parse_data(data)
-                        elif self._serve_engine_wire_strict:
-                            from .zmq_wire.transport import StrictProtoWireError
-                            raise StrictProtoWireError(
-                                "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
-                            )
-                        else:
-                            obj = await self.socket.recv_pyobj(flags=zmq.NOBLOCK
-                                                               )
-
-                        if return_identity:
-                            return obj, None
-                        else:
-                            return obj
+                    valid, result = await self._recv_one_async(
+                        flags=zmq.NOBLOCK, return_identity=return_identity)
+                    if valid:
+                        return result
+                    dropped = True
                 except zmq.Again as exc:
                     # Readiness can become stale. PyZMQ's failed receive Future
                     # retains its exception; break the traceback cycle so it
@@ -440,6 +530,8 @@ class ZeroMqQueue:
                 (deadline - asyncio.get_event_loop().time()) * 1000)
             if remaining_ms <= 0:
                 raise asyncio.TimeoutError()
+            if dropped and (self.socket.get(zmq.EVENTS) & zmq.POLLIN):
+                continue
             # Use async poller to wait for data without busy-polling on a
             # fixed interval, which avoids latency spikes from sleep(0.01)
             async_poller = zmq.asyncio.Poller()
@@ -460,6 +552,7 @@ class ZeroMqQueue:
         message addressed to a peer that has already exited cannot block
         teardown forever. A linger set explicitly by the caller is kept.
         """
+        self._staged_message = None
         if getattr(self, "socket", None):
             if self.socket.getsockopt(zmq.LINGER) < 0:
                 self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
@@ -469,10 +562,18 @@ class ZeroMqQueue:
             self.context.term()
             self.context = None
 
-    def _verify_hmac(self, data: bytes, actual_hmac: bytes) -> bool:
+    def _verify_hmac(self, data: bytes | memoryview,
+                     actual_hmac: bytes | memoryview) -> bool:
         """Verify the HMAC of received pickle data."""
         expected_hmac = hmac.new(self.hmac_key, data, hashlib.sha256).digest()
         return hmac.compare_digest(expected_hmac, actual_hmac)
+
+    def _is_hmac_valid(self, data: bytes) -> bool:
+        """Return True iff data carries a valid trailing 32-byte HMAC-SHA256."""
+        if len(data) < 32 or not self.hmac_key:
+            return False
+        view = memoryview(data)
+        return self._verify_hmac(view[:-32], view[-32:])
 
     def _sign_data(self, data_before_encoding: bytes) -> bytes:
         """Generate HMAC for data."""
@@ -501,27 +602,32 @@ class ZeroMqQueue:
             return self._sign_data(data)
         return data
 
-    def _parse_data(self, data: bytes) -> Any:
+    def _parse_data(self, data: bytes, *, _hmac_verified: bool = False) -> Any:
         """Parse data and optionally verify HMAC signature."""
+        if self.use_hmac_encryption:
+            if not _hmac_verified and not self._is_hmac_valid(data):
+                if (self._serve_engine_wire_enabled and data
+                        and data[0] == SERVE_ENGINE_FRAME_MAGIC):
+                    from .zmq_wire.transport import FrameAuthError
+                    raise FrameAuthError("HMAC verification failed")
+                raise HmacVerificationError("HMAC verification failed")
+            if self._serve_engine_wire_enabled:
+                raw = self._parse_serve_engine_frame(data, _hmac_verified=True)
+                if raw is not None:
+                    return raw
+            return pickle.loads(data[:-32])  # nosec B301
+
         if self._serve_engine_wire_enabled:
             raw = self._parse_serve_engine_frame(data)
             if raw is not None:
                 return raw
-        if self.use_hmac_encryption:
-            # Split data and HMAC
-            message_data = data[:-32]
-            actual_hmac = data[-32:]
-
-            # Verify HMAC
-            if not self._verify_hmac(message_data, actual_hmac):
-                raise RuntimeError("HMAC verification failed")
-
-            return pickle.loads(message_data)  # nosec B301
-        else:
-            return pickle.loads(data)  # nosec B301
+        return pickle.loads(data)  # nosec B301
 
     def _parse_serve_engine_frame(
-            self, data: bytes) -> Optional["RawServeEngineFrame"]:
+            self,
+            data: bytes,
+            *,
+            _hmac_verified: bool = False) -> Optional["RawServeEngineFrame"]:
         """Return an authenticated serve_engine.v1 frame, or None for a pickled message.
 
         The HMAC of a serve_engine.v1 frame is verified before the frame is returned. Frames
@@ -533,13 +639,12 @@ class ZeroMqQueue:
         if (self.use_hmac_encryption and data
                 and data[0] == SERVE_ENGINE_FRAME_MAGIC):
             from .zmq_wire.transport import FrameAuthError, FrameFormatError
+            if not _hmac_verified and not self._is_hmac_valid(data):
+                raise FrameAuthError("HMAC verification failed")
             if len(data) < SERVE_ENGINE_MIN_FRAME_SIZE:
                 raise FrameFormatError(
                     f"Truncated serve_engine frame: {len(data)}B < minimum "
                     f"{SERVE_ENGINE_MIN_FRAME_SIZE}B")
-            if not self.hmac_key or not self._verify_hmac(
-                    data[:-32], data[-32:]):
-                raise FrameAuthError("HMAC verification failed")
             if data[1] not in SERVE_ENGINE_CHANNEL_TAGS:
                 raise FrameFormatError(
                     f"Unknown serve_engine channel_tag {data[1]!r} in frame")
@@ -681,32 +786,145 @@ class ZeroMqQueue:
         else:
             await self.socket.send(data)
 
-    def _recv_data(self, return_identity: bool = False) -> Any:
-        """Receive data using appropriate API based on socket type."""
+    def _socket_recv_sync(self, flags: int = 0) -> bytes:
+        """Read a single ZMQ frame synchronously without event-loop yielding."""
+        if isinstance(self.socket, zmq.Socket):
+            return zmq.Socket.recv(self.socket, flags=flags)
+        return self.socket.recv(flags=flags)
+
+    def _drain_extra_frames(self) -> int:
+        """Drain any unexpected trailing frames of an already-received multipart message."""
+        extra = 0
+        while self.socket.getsockopt(zmq.RCVMORE):
+            self._socket_recv_sync(flags=zmq.NOBLOCK)
+            extra += 1
+        return extra
+
+    def _recv_raw_frame(
+        self,
+        *,
+        flags: int = 0,
+    ) -> tuple[bool, Optional[bytes], Optional[bytes]]:
+        """Atomically consume one ZMQ message, rejecting unexpected multipart arity."""
         if self.socket_type == zmq.ROUTER:
-            identity, data = self.socket.recv_multipart()
-            self._last_identity = identity  # Store for replies
+            identity = self._socket_recv_sync(flags=flags)
+            if not self.socket.getsockopt(zmq.RCVMORE):
+                logger.warning(
+                    f"Dropping malformed single-frame IPC message on ROUTER queue [{self.name}]"
+                )
+                return False, None, None
+            data = self._socket_recv_sync(flags=zmq.NOBLOCK)
+            if self.socket.getsockopt(zmq.RCVMORE):
+                extra = self._drain_extra_frames()
+                logger.warning(
+                    f"Dropping malformed multipart IPC message ({2 + extra} frames) "
+                    f"on ROUTER queue [{self.name}]")
+                return False, None, None
+            return True, data, identity
+
+        data = self._socket_recv_sync(flags=flags)
+        if self.socket.getsockopt(zmq.RCVMORE):
+            extra = self._drain_extra_frames()
+            logger.warning(
+                f"Dropping malformed multipart IPC message ({1 + extra} frames) "
+                f"on queue [{self.name}]")
+            return False, None, None
+        return True, data, None
+
+    def _verify_and_parse(
+        self,
+        data: bytes,
+        identity: Optional[bytes],
+        *,
+        wait_parse_gate: bool,
+        hmac_verified: bool,
+        return_identity: bool,
+    ) -> tuple[bool, Any]:
+        if wait_parse_gate:
             self._wait_for_parse_gate()
-            obj = self._parse_data(data)
-            if return_identity:
-                return obj, identity
-            return obj
-        else:
-            if self.use_hmac_encryption:
-                data = self.socket.recv()
-                self._wait_for_parse_gate()
-                obj = self._parse_data(data)
-            elif self._serve_engine_wire_strict:
+        if self.use_hmac_encryption and not hmac_verified:
+            if not self._is_hmac_valid(data):
+                logger.warning(
+                    f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
+                    f"on queue [{self.name}]")
+                return False, None
+            hmac_verified = True
+        obj = self._parse_data(data, _hmac_verified=hmac_verified)
+        if self.socket_type == zmq.ROUTER:
+            self._last_identity = identity
+            return True, (obj, identity) if return_identity else obj
+        return True, (obj, None) if return_identity else obj
+
+    def _recv_one(self,
+                  *,
+                  flags: int = 0,
+                  return_identity: bool = False) -> tuple[bool, Any]:
+        if self.socket_type != zmq.ROUTER and not self.use_hmac_encryption:
+            if self._serve_engine_wire_strict:
                 from .zmq_wire.transport import StrictProtoWireError
                 raise StrictProtoWireError(
                     "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
                 )
-            else:
-                obj = self.socket.recv_pyobj()
+            obj = self.socket.recv_pyobj(flags=flags)
+            return True, (obj, None) if return_identity else obj
 
-            if return_identity:
-                return obj, None
-            return obj
+        valid, data, identity = self._recv_raw_frame(flags=flags)
+        if not valid:
+            return False, None
+        assert data is not None
+        return self._verify_and_parse(data,
+                                      identity,
+                                      wait_parse_gate=True,
+                                      hmac_verified=False,
+                                      return_identity=return_identity)
+
+    async def _recv_one_async(
+            self,
+            *,
+            flags: int = 0,
+            return_identity: bool = False) -> tuple[bool, Any]:
+        if self.socket_type != zmq.ROUTER and not self.use_hmac_encryption:
+            if self._serve_engine_wire_strict:
+                from .zmq_wire.transport import StrictProtoWireError
+                raise StrictProtoWireError(
+                    "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
+                )
+            obj = await self.socket.recv_pyobj(flags=flags)
+            return True, (obj, None) if return_identity else obj
+
+        if flags & zmq.NOBLOCK:
+            valid, data, identity = self._recv_raw_frame(flags=zmq.NOBLOCK)
+        else:
+            while True:
+                try:
+                    valid, data, identity = self._recv_raw_frame(
+                        flags=zmq.NOBLOCK)
+                    break
+                except zmq.Again:
+                    await self.socket.poll(flags=zmq.POLLIN)
+        if not valid:
+            return False, None
+        assert data is not None
+        return self._verify_and_parse(data,
+                                      identity,
+                                      wait_parse_gate=False,
+                                      hmac_verified=False,
+                                      return_identity=return_identity)
+
+    def _recv_data(self, return_identity: bool = False) -> Any:
+        """Receive data using appropriate API based on socket type."""
+        staged = self._pop_staged_message()
+        if staged is not None:
+            _, result = self._verify_and_parse(staged[0],
+                                               staged[1],
+                                               wait_parse_gate=True,
+                                               hmac_verified=True,
+                                               return_identity=return_identity)
+            return result
+        while True:
+            valid, result = self._recv_one(return_identity=return_identity)
+            if valid:
+                return result
 
     def _wait_for_parse_gate(self):
         if self.parse_gate is not None:
@@ -714,28 +932,11 @@ class ZeroMqQueue:
 
     async def _recv_data_async(self, return_identity: bool = False) -> Any:
         """Async version of _recv_data."""
-        if self.socket_type == zmq.ROUTER:
-            identity, data = await self.socket.recv_multipart()
-            self._last_identity = identity  # Store for replies
-            obj = self._parse_data(data)
-            if return_identity:
-                return obj, identity
-            return obj
-        else:
-            if self.use_hmac_encryption:
-                data = await self.socket.recv()
-                obj = self._parse_data(data)
-            elif self._serve_engine_wire_strict:
-                from .zmq_wire.transport import StrictProtoWireError
-                raise StrictProtoWireError(
-                    "Strict serve_engine ZMQ mode forbids unencrypted recv_pyobj()"
-                )
-            else:
-                obj = await self.socket.recv_pyobj()
-
-            if return_identity:
-                return obj, None
-            return obj
+        while True:
+            valid, result = await self._recv_one_async(
+                return_identity=return_identity)
+            if valid:
+                return result
 
     def notify_with_retry(self, message, max_retries=5, timeout=1):
         """

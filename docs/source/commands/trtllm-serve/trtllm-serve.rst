@@ -109,6 +109,11 @@ A server can still have request handlers running when it is told to stop, for ex
    * It applies to the LLM, embedding and multimodal-encoder servers of ``trtllm-serve``, in every frontend process.
    * The gRPC servers (``--grpc``) and the VisualGen server do not use it, and the disaggregated router keeps its own ``--request_timeout`` for the requests it forwards.
 
+Inbound IPC Frame Size Limit
+----------------------------
+
+``ZeroMqQueue`` leaves ``zmq.MAXMSGSIZE`` unbounded by default so existing callers that send large serialized payloads or batches continue unchanged. To cap each inbound ZeroMQ frame's size in bytes before Python receives it, set ``TLLM_IPC_MAX_MSG_SIZE=<bytes>`` (a positive integer) in the environment before starting ``trtllm-serve`` or pass ``max_msg_size=<bytes>`` to ``ZeroMqQueue``. Size the limit above the largest expected serialized IPC frame or batch: libzmq rejects inbound frames exceeding ``zmq.MAXMSGSIZE`` and disconnects the sending peer. This option bounds individual frame sizes rather than total queued memory across multiple frames.
+
 Inference Endpoints
 -------------------
 
