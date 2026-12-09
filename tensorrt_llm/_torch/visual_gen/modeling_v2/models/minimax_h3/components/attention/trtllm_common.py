@@ -10,8 +10,6 @@ from collections.abc import Callable
 import torch
 from torch.nn import functional as F
 
-from .fmha_registry import H3FmhaRegistry
-
 
 @torch.compile
 def pack_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -121,7 +119,7 @@ def trim_host_prefix(
 
 
 class H3TrtllmAttentionBase:
-    """Shared head geometry, metadata state and FMHA registry state for TRTLLM adapters."""
+    """Shared head geometry and metadata state for TRTLLM attention adapters."""
 
     heads_first = False
     takes_token_tags = False
@@ -135,7 +133,7 @@ class H3TrtllmAttentionBase:
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
     ) -> None:
-        """Initialize shared TRTLLM attention geometry and provider state.
+        """Initialize shared TRTLLM attention geometry and metadata state.
 
         Args:
             num_heads: Local query head count.
@@ -151,7 +149,6 @@ class H3TrtllmAttentionBase:
         self.head_dim = head_dim
         self.layer_idx = layer_idx
         self.metadata_state = attention_metadata_state
-        self.fmha = H3FmhaRegistry()
 
     def support_fused_qkv(self) -> bool:
         return False

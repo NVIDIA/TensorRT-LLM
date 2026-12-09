@@ -31,6 +31,7 @@ from .....catalog.attention.prims_routed_attention import (
     prims_routed_attention,
     supports_dense_sage_profile,
 )
+from .fmha_registry import H3FmhaRegistry
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     dense_prefix,
@@ -118,6 +119,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )
+        self.fmha = H3FmhaRegistry()
         self.recipe = recipe
         self.sparse = sparse_params
         self.skip_softmax = isinstance(sparse_params, H3SkipSoftmax)
@@ -312,22 +314,25 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
         )
         self.sparse = sparse_params
         self.recipe = attention_config.quant_attention_config if attention_config else None
-        needs_dense = sparse_params.disabled_until_timestep is not None or layer_idx in (
-            sparse_params.dense_layers or ()
-        )
+        dense_only = layer_idx in (sparse_params.dense_layers or ())
+        needs_dense = sparse_params.disabled_until_timestep is not None or dense_only
         if needs_dense and dense_attention is None:
             raise ValueError(
                 "H3TrtllmSolAttention requires dense_attention when disabled_until_timestep or "
                 "dense_layers includes this layer."
             )
         self._dense = dense_attention
-        self._routed = H3PrimsRoutedAttention(
-            layer_idx=layer_idx,
-            num_heads=num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=head_dim,
-            recipe=self.recipe,
-            attention_metadata_state=attention_metadata_state,
+        self._routed = (
+            None
+            if dense_only
+            else H3PrimsRoutedAttention(
+                layer_idx=layer_idx,
+                num_heads=num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=head_dim,
+                recipe=self.recipe,
+                attention_metadata_state=attention_metadata_state,
+            )
         )
 
     @torch.compiler.disable
@@ -408,6 +413,8 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
         q, k, v = require_separate_qkv(q, k, v)
         sol_routes = self._sol_routes(q, k, v, timestep)
         if sol_routes is not None:
+            if self._routed is None:
+                raise RuntimeError("TRTLLM SOL routed delegate was not built for this layer.")
             return self._routed._run_routed(
                 q, k, v, sol_routes, skip_threshold_active=False
             ).flatten(2)

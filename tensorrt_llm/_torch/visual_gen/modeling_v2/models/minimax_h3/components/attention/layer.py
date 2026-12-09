@@ -30,7 +30,7 @@ from ...ops.vsa import H3VSAMetadata, h3_vsa_attention
 from ..linear import Linear, shard_bounds
 from ..norm import PerHeadRMSNorm
 from ..ulysses_attention import wrap_parallel_attention
-from .dense_attention import create_h3_attention
+from .dispatch import create_h3_attention
 
 
 class QKVMode(str, Enum):

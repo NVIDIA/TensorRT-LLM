@@ -19,6 +19,7 @@ from .....catalog.attention.trtllm_context_attention import (
     TrtllmContextWorkspace,
     trtllm_context_attention,
 )
+from .fmha_registry import H3FmhaRegistry
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     resolve_skip_softmax_params,
@@ -111,6 +112,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )
+        self.fmha = H3FmhaRegistry()
         self.quant_mode = int(quant_config.layer_quant_mode) if quant_config is not None else 0
         self.recipe = attention_config.quant_attention_config if attention_config else None
         self.sparse = sparse_params

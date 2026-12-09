@@ -27,7 +27,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     takes_token_tags,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
-    dense_attention as dense_module,
+    dispatch as dispatch_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
     H3SkipSoftmax,
@@ -242,7 +242,7 @@ def test_h3_attention_resolver_rejects_unknown_and_overlapping_claims(monkeypatc
         pass
 
     monkeypatch.setattr(
-        dense_module, "h3_attention_classes", lambda: (H3VanillaAttention, _DuplicateVanilla)
+        dispatch_module, "h3_attention_classes", lambda: (H3VanillaAttention, _DuplicateVanilla)
     )
     with pytest.raises(RuntimeError, match="H3VanillaAttention, _DuplicateVanilla"):
         resolve_h3_attention_cls(AttentionConfig(backend="VANILLA"))
@@ -391,6 +391,36 @@ def test_trtllm_sol_skips_dense_delegate_when_not_needed(monkeypatch):
                 layer_idx=layer_idx,
                 module_name="attn",
             )
+
+    monkeypatch.setattr(FMHA_LIBS["prims_ts"], "is_available", staticmethod(lambda layer: True))
+    monkeypatch.setattr(
+        FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
+    )
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts,-prims_ts_block_sparse")
+    dense_only_sol = create_h3_attention(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
+                backend="TRTLLM",
+                quant_attention_config=fp8,
+                sparse_attention_config=SolAttentionConfig(
+                    tau=0.5, thresh_type="exact", dense_layers=[0]
+                ),
+            )
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(dense_only_sol, H3TrtllmSolAttention)
+    assert isinstance(dense_only_sol._dense, H3PrimsDenseAttention)
+    assert dense_only_sol._routed is None
+    assert not hasattr(dense_only_sol, "fmha")
+    dense_out = torch.ones(1, 8, 256, dtype=torch.bfloat16)
+    monkeypatch.setattr(dense_only_sol._dense, "forward", lambda *a, **kw: dense_out)
+    assert torch.equal(
+        dense_only_sol.forward(q, q, q, batch_size=1, seq_len=8, timestep=0.5), dense_out
+    )
 
 
 @pytest.mark.cpu_only

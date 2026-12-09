@@ -6,10 +6,8 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
-    prims_dense_attention as prims_dense,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
-    prims_routed_attention as prims_routed,
+    prims_dense,
+    prims_routed,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.fmha_registry import (
     H3FmhaRegistry,

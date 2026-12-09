@@ -323,6 +323,26 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     )
     assert torch.count_nonzero(padded_out[:, valid:]) == 0
 
+    padded_sparse = attention.forward(
+        q,
+        k,
+        v,
+        batch_size=1,
+        seq_len=321,
+        valid_seq_len=valid,
+        discard_padded_queries=True,
+        timestep=0.5,
+    )
+    torch.testing.assert_close(
+        padded_sparse[:, :valid],
+        attention.forward(
+            q[:, :valid], k[:, :valid], v[:, :valid], batch_size=1, seq_len=valid, timestep=0.5
+        ),
+        atol=0,
+        rtol=0,
+    )
+    assert torch.count_nonzero(padded_sparse[:, valid:]) == 0
+
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
     fp8_sol = create_h3_attention(
@@ -352,6 +372,10 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     )
     assert not torch.equal(fp8_sparse, fp8_dense)
 
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_attention import (
+        sol_attention,
+    )
+
     cute_sol = create_h3_attention(
         DiffusionModelConfig(
             attention=AttentionConfig.model_construct(
@@ -369,5 +393,10 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     cute_dense_out = cute_sol.forward(q, k, v, timestep=0.6)
     torch.testing.assert_close(cute_dense_out, cute_dense.forward(q, k, v), atol=0, rtol=0)
     cute_sparse_out = cute_sol.forward(q, k, v, timestep=0.5)
-    assert torch.isfinite(cute_sparse_out).all()
+    torch.testing.assert_close(
+        cute_sparse_out,
+        sol_attention(q, k, v, tau=0.5, thresh_type="exact", sm_scale=128**-0.5),
+        atol=0,
+        rtol=0,
+    )
     assert not torch.equal(cute_sparse_out, cute_dense_out)
