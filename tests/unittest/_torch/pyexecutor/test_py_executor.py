@@ -1202,19 +1202,50 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
         channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
         return channel.await_any(0, **_NO_SHUTDOWN)
 
-    for request_id, is_child, reopened in [(10, True, False), (1, False, True)]:
+    # The parent's first termination only pauses it, which is no retirement.
+    for request_id, is_child, finished, reopened in [
+        (1, False, False, False),
+        (10, True, True, False),
+        (1, False, True, True),
+    ]:
         PyExecutor._do_terminate_request(
             executor,
             types.SimpleNamespace(
                 py_request_id=request_id,
                 is_child=is_child,
                 parent_request_id=1 if is_child else None,
-                is_finished=True,
+                is_finished=finished,
+                state=LlmRequestState.GENERATION_IN_PROGRESS,
                 py_sequence_group=group,
             ),
         )
         assert bool(late_token()) is reopened
     assert executor._ended_groups == {}
+
+
+def test_ended_group_survivor_queued_in_another_microbatch_stays() -> None:
+    """Under PP a survivor queued in a microbatch other than the handled one is not retired yet."""
+    group = SequenceGroupState(error_sent=True, size=3)
+
+    def survivor(request_id: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            py_sequence_group=group,
+            is_disagg_context_transmission_state=False,
+            is_disagg_context_complete_state=False,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+        )
+
+    queued, handled, idle = survivor(1), survivor(10), survivor(11)
+    executor = _make_stream_executor([queued, handled, idle])
+    executor._ended_groups = {id(group): group}
+    executor.inflight_req_ids = {1, 10}
+
+    survivors = PyExecutor._take_ended_group_survivors(executor, [10])
+
+    assert survivors == [handled, idle]
+    assert executor.active_requests == [queued]
+    assert queued.state == LlmRequestState.GENERATION_IN_PROGRESS
 
 
 def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:

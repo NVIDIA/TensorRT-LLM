@@ -5,6 +5,7 @@
 import json
 from collections.abc import Generator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -25,6 +26,8 @@ _CHUNK_TOKENS = 1024
 _IMAGE_TOKEN_ID = 151655
 # Earliest tied step seen across engines (B200: step 4 of "Describe the image in detail.").
 _MIN_MATCHED_TOKENS = 4
+# Bound on a tied token's score across outputs. B200 flips differed by at most 0.133.
+_TIE_SCORE_TOLERANCE = 0.25
 # One max_seq_len gives every engine the same decode CUDA graphs.
 _COMMON = dict(model=_MODEL_DIR, trust_remote_code=True, max_batch_size=4, max_seq_len=16384)
 
@@ -72,20 +75,57 @@ def _generate(llm: LLM, inputs: dict, params: SamplingParams, **kwargs: str) -> 
 
 
 def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None:
-    """Token ids match, but a bf16 step (0.125) may flip a tied top-2 pair after the floor."""
+    """Token ids match, but a bf16 step (0.125) may flip a tied top-2 pair after the floor.
+
+    The flipped pair must be tied in both outputs, with each token scoring alike in both.
+    """
     got, want = output.outputs[0].token_ids, reference.outputs[0].token_ids
     step = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
     if step is None:
         assert got == want
         return
+    flipped = {got[step], want[step]}
 
-    def is_tied_flip(out: RequestOutput) -> bool:
+    def tied_scores(out: RequestOutput) -> dict[int, float] | None:
         top = sorted(out.outputs[0].logprobs[step].items(), key=lambda kv: -kv[1].logprob)[:2]
-        (a, lp_a), (b, lp_b) = top
-        return {a, b} == {got[step], want[step]} and lp_a.logprob - lp_b.logprob <= 0.125
+        scores = {token: logprob.logprob for token, logprob in top}
+        tied = set(scores) == flipped and max(scores.values()) - min(scores.values()) <= 0.125
+        return scores if tied else None
 
-    tied = is_tied_flip(output) and is_tied_flip(reference)
-    assert step >= _MIN_MATCHED_TOKENS and tied, (step, got, want)
+    got_scores, want_scores = tied_scores(output), tied_scores(reference)
+    tied = (
+        got_scores is not None
+        and want_scores is not None
+        and all(abs(got_scores[t] - want_scores[t]) <= _TIE_SCORE_TOLERANCE for t in flipped)
+    )
+    assert step >= _MIN_MATCHED_TOKENS and tied, (step, got, want, got_scores, want_scores)
+
+
+def _fake_output(flip_token: int, scores: dict[int, float]) -> SimpleNamespace:
+    """Five tokens whose last is ``flip_token``, with top-2 scores at that step."""
+    logprobs = [{}] * 4 + [{token: SimpleNamespace(logprob=lp) for token, lp in scores.items()}]
+    return SimpleNamespace(
+        outputs=[SimpleNamespace(token_ids=[1, 2, 3, 4, flip_token], logprobs=logprobs)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("got_scores", "want_scores", "accepted"),
+    [
+        ({323: -0.6933, 11: -0.6933}, {323: -0.6683, 11: -0.7183}, True),
+        # Tied in both, but the pair scores differently across outputs.
+        ({323: -0.70, 11: -0.71}, {323: -2.31, 11: -2.30}, False),
+    ],
+)
+def test_tied_flip_needs_alike_scores(
+    got_scores: dict[int, float], want_scores: dict[int, float], accepted: bool
+) -> None:
+    output, reference = _fake_output(11, got_scores), _fake_output(323, want_scores)
+    if accepted:
+        _assert_same_tokens(output, reference)
+    else:
+        with pytest.raises(AssertionError):
+            _assert_same_tokens(output, reference)
 
 
 def _load_inputs(llm: LLM, prompt: str, images: list[str]) -> dict:

@@ -5894,7 +5894,9 @@ class PyExecutor:
                     scheduled_requests, executed_batch.guided_batch_id)
                 self._handle_canceled_requests()
 
-                finished_requests = self._handle_responses()
+                finished_requests = self._handle_responses(
+                    handled_inflight_ids=scheduled_requests.
+                    added_inflight_req_ids)
                 # Complete ctx send sessions AFTER responses are created so
                 # _handle_responses sees the request before it is terminated.
                 self.disagg.reap_context_sends(0)
@@ -14190,10 +14192,13 @@ class PyExecutor:
             request.py_encoder_output = None
             request.py_encoder_output_ready_event = None
         group = getattr(request, "py_sequence_group", None)
-        group_ended_and_retired = (group is not None
-                                   and (group.size == 1
-                                        or group.retire(request.py_request_id))
-                                   and group.error_sent is True)
+        # A request terminated only to be paused resumes later: not retired.
+        group_ended_and_retired = (
+            group is not None
+            and (request.is_finished
+                 or request.state == LlmRequestState.DISAGG_TRANS_ERROR)
+            and (group.size == 1 or group.retire(request.py_request_id))
+            and group.error_sent is True)
         if group_ended_and_retired:
             self._ended_sequence_groups().pop(id(group), None)
         if self.gather_all_responses or self.dist.rank == 0:
@@ -15014,8 +15019,16 @@ class PyExecutor:
 
     @nvtx_range("_handle_responses")
     @record_workflow_scope("trtllm::handle_responses")
-    def _handle_responses(self, emit_first_iter: bool = True):
-        """Publish ready responses and retire completed requests."""
+    def _handle_responses(self,
+                          emit_first_iter: bool = True,
+                          handled_inflight_ids: Iterable[int] = ()):
+        """Publish ready responses and retire completed requests.
+
+        Args:
+            emit_first_iter: Whether iteration-1 responses are emitted here.
+            handled_inflight_ids: Inflight ids of the PP microbatch being
+                handled; they leave ``inflight_req_ids`` after this call.
+        """
         new_responses = []
         requests_to_terminate = []
         # Requests terminated by the coordinator's context reap (DISAGG_CONTEXT_COMPLETE);
@@ -15029,8 +15042,9 @@ class PyExecutor:
             )
 
         # Usually empty, which leaves the loop below untouched.
-        ended_survivors = (self._take_ended_group_survivors()
-                           if self._ended_sequence_groups() else [])
+        ended_survivors = (
+            self._take_ended_group_survivors(handled_inflight_ids)
+            if self._ended_sequence_groups() else [])
         batch_token_time = self.perf_manager.get_timestamp()
         gpu_times_cache = {}
         check_preemption = self._has_pending_preemption()
@@ -15187,7 +15201,8 @@ class PyExecutor:
         return (requests_to_terminate + requests_finished_by_transfer +
                 ended_survivors)
 
-    def _take_ended_group_survivors(self) -> List[LlmRequest]:
+    def _take_ended_group_survivors(
+            self, handled_inflight_ids: Iterable[int]) -> List[LlmRequest]:
         """Take the surviving sequences of ended groups out of ``active_requests``.
 
         A group's error ended its client result, so a survivor emits nothing
@@ -15195,19 +15210,28 @@ class PyExecutor:
         transmission stays until the transfer completes, and one the context
         reap already terminated stays for its stats. One whose pipelined
         send still reads its blocks unpinned has the send cancelled and stays,
-        parked for the held-failure sweep, until the transfer lets go.
+        parked for the held-failure sweep, until the transfer lets go. Under
+        PP, one queued in a microbatch other than the handled one stays until
+        that microbatch is handled.
+
+        Args:
+            handled_inflight_ids: Inflight ids of the microbatch being handled.
 
         Returns:
             The survivors to terminate, marked complete.
         """
         ended_groups = self._ended_sequence_groups()
+        inflight = getattr(self, "inflight_req_ids", ())
+        handled = set(handled_inflight_ids)
         survivors = []
         remaining = []
         for request in self.active_requests:
             if (id(getattr(request, "py_sequence_group",
                            None)) not in ended_groups
                     or request.is_disagg_context_transmission_state
-                    or request.is_disagg_context_complete_state):
+                    or request.is_disagg_context_complete_state
+                    or (request.py_request_id in inflight
+                        and request.py_request_id not in handled)):
                 remaining.append(request)
                 continue
             if self._transfer_owns_request_blocks(request):
