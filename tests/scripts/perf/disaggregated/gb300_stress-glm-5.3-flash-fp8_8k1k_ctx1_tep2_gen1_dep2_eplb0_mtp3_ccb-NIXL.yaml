@@ -10,6 +10,12 @@ metadata:
   precision: fp8
   supported_gpus:
   - GB300
+  accuracy:
+    datasets:
+    - dataset_name: gsm8k_local
+      expected_value: 0.93
+      threshold_type: hypothesis_test
+      filter_type: flexible-extract
 benchmark:
   mode: e2e
   use_nv_sa_benchmark: false
