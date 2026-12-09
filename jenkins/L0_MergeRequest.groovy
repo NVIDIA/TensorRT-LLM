@@ -152,6 +152,19 @@ def trimForStageList(stageNameList)
     return trimedList
 }
 
+// Split the `test_case` bot value into test ids. Test cases are separated by ';' or newlines,
+// not commas: parametrized test ids contain commas. Backslashes the bot adds as escapes are
+// removed, as trimForStageList does for stage names.
+def parseTestCaseList(rawValue)
+{
+    if (rawValue == null) {
+        return null
+    }
+    def items = (rawValue instanceof List) ? rawValue : rawValue.toString().split(/[;\n]/).toList()
+    def testCases = items.collect { it.toString().replaceAll('\\\\', '').trim() }.findAll { it }
+    return testCases ?: null
+}
+
 def normalizeReleaseTargets(rawReleaseTarget)
 {
     def supportedTargets = ["wheel", "container"]
@@ -223,6 +236,13 @@ def CBTS_RESULT = "cbts_result"
 def CBTS_COVERAGE = "cbts_coverage"
 @Field
 def DISABLE_CBTS = "disable_cbts"
+// `/bot run --test-case "<id>; <id>"`: run only these test cases.
+@Field
+def TEST_CASE_LIST = "test_case"
+// Set by getTestCaseSelection when --test-case comes without --stage-list: the stages that run
+// the test cases and the published test-db narrowed to them.
+@Field
+def TEST_CASE_RESULT = "test_case_result"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
@@ -302,6 +322,8 @@ def testFilter = [
     (CBTS_RESULT): null,
     (CBTS_COVERAGE): false,
     (DISABLE_CBTS): gitlabParamsFromBot.get((DISABLE_CBTS), false),
+    (TEST_CASE_LIST): parseTestCaseList(gitlabParamsFromBot.get((TEST_CASE_LIST), null)),
+    (TEST_CASE_RESULT): null,
     (INFRA_DRY_RUN): (params.InfraDryRun?.toString()?.toBoolean() ?: false),
 ]
 
@@ -452,7 +474,8 @@ boolean enableUpdateGitlabStatus =
     !testFilter[DEBUG_MODE] &&
     testFilter[GPU_TYPE_LIST] == null &&
     testFilter[TEST_STAGE_LIST] == null &&
-    testFilter[TEST_BACKEND] == null
+    testFilter[TEST_BACKEND] == null &&
+    testFilter[TEST_CASE_LIST] == null
 
 
 def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
@@ -627,9 +650,13 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = []
         pipeline.echo("CBTS is skipped for the infrastructure dry run.")
     } else {
+        if (!testFilter[(TEST_CASE_LIST)]) {
+            testFilter[(TEST_CASE_LIST)] = getTestCasesFromPrDescription(pipeline, globalVars)
+        }
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
+        testFilter[(TEST_CASE_RESULT)] = getTestCaseSelection(pipeline, testFilter)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -1380,6 +1407,154 @@ def getAutoTriggerTagList(pipeline, testFilter, globalVars) {
 }
 
 // ============================================================================
+// Test-case selection: `/bot run --test-case "<id>; <id>"`
+//
+// Runs only the requested test cases, each stage narrowed to a single shard
+// (L0_Test.groovy renames such stages with a `-fcp` suffix).
+// - With --stage-list, each listed stage narrows its own rendered test list to
+//   the test cases it runs (L0_Test.groovy::renderTestDB, `cbts.test_case`).
+// - Without it, `cbts.command test-case` resolves the test cases to the stages
+//   that run them and writes a test-db narrowed to them, published here for
+//   L0_Test. The returned map's keys: scope, affected_stages,
+//   test_db_dir_override, test_db_artifact_path.
+// ============================================================================
+
+// The PR description lines between these markers name test cases, like `--test-case`, for
+// bot clients that cannot pass the flag. Bullets, backticks and Markdown escapes (`test\_x`) in a
+// test id are ignored.
+@Field
+def TEST_CASE_DESCRIPTION_HEADER = "=== TEST CASES ==="
+@Field
+def TEST_CASE_DESCRIPTION_FOOTER = "=== END TEST CASES ==="
+
+// Pure text parsing, so it runs outside CPS. Returns null without a complete marker pair.
+@NonCPS
+def parseTestCasesFromDescription(String description, String header, String footer)
+{
+    if (!description) {
+        return null
+    }
+    def lines = description.readLines()*.trim()
+    def start = lines.indexOf(header)
+    def end = lines.indexOf(footer)
+    if (start < 0 || end <= start) {
+        return null
+    }
+    def testCases = lines.subList(start + 1, end).collect { line ->
+        line.replaceFirst(/^[-*+]\s+/, "").replaceAll('[`\\\\]', "").trim()
+    }.findAll { it && !it.startsWith("#") }
+    return testCases ?: null
+}
+
+// Read test cases from the PR description (see TEST_CASE_DESCRIPTION_HEADER). Fails open: a
+// description that cannot be read leaves the run unchanged.
+def getTestCasesFromPrDescription(pipeline, globalVars)
+{
+    def prApiUrl = globalVars[GITHUB_PR_API_URL]
+    if (!prApiUrl || env.JOB_NAME ==~ /.*PostMerge.*/) {
+        return null
+    }
+    try {
+        def prJson = null
+        withCredentials([
+            usernamePassword(
+                credentialsId: 'github-cred-trtllm-ci',
+                usernameVariable: 'NOT_USED_YET',
+                passwordVariable: 'GITHUB_API_TOKEN'
+            ),
+        ]) {
+            prJson = pipeline.sh(
+                label: "Read the PR description",
+                script: """
+                    curl --silent --show-error --fail --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \
+                         --url "${prApiUrl}"
+                """,
+                returnStdout: true
+            )
+        }
+        def pr = readJSON text: prJson, returnPojo: true
+        def testCases = parseTestCasesFromDescription(pr.body ?: "",
+            TEST_CASE_DESCRIPTION_HEADER, TEST_CASE_DESCRIPTION_FOOTER)
+        if (testCases) {
+            pipeline.echo("Test case mode: ${testCases.size()} test case(s) from the PR description")
+        }
+        return testCases
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Test case mode: cannot read the PR description (${e.message}); ignoring it")
+        return null
+    }
+}
+
+def getTestCaseSelection(pipeline, testFilter)
+{
+    def testCases = testFilter[(TEST_CASE_LIST)]
+    if (!testCases) {
+        return null
+    }
+    def flagNames = [
+        (ENABLE_SKIP_TEST): "--skip-test",
+        (EXTRA_STAGE_LIST): "--extra-stage",
+        (TEST_BACKEND): "--test-backend",
+        (ADD_MULTI_GPU_TEST): "--add-multi-gpu-test",
+        (ONLY_MULTI_GPU_TEST): "--only-multi-gpu-test",
+        (DISABLE_MULTI_GPU_TEST): "--disable-multi-gpu-test",
+    ]
+    def conflicts = flagNames.findAll { key, _ -> testFilter[key] }.collect { _, name -> name }
+    if (conflicts) {
+        error("--test-case cannot be combined with ${conflicts.join(', ')}. " +
+              "Name the stages with --stage-list or restrict the GPU types with --gpu-type.")
+    }
+    pipeline.echo("Test case mode: ${testCases.size()} test case(s):\n  ${testCases.join('\n  ')}")
+    if (testFilter[(TEST_STAGE_LIST)] != null) {
+        pipeline.echo("Test case mode: each --stage-list stage narrows its own test list " +
+                      "to the test cases: ${testFilter[(TEST_STAGE_LIST)]}")
+        return null
+    }
+
+    if (!_cbtsEnsureCliDependencies(pipeline)) {
+        error("Test case mode: cannot install the jenkins/scripts/cbts CLI dependencies")
+    }
+    // writeFile keeps the test ids out of the shell command line.
+    writeFile file: "${LLM_ROOT}/test_case_input.txt", text: testCases.join('\n')
+    def selectionFile = "${LLM_ROOT}/test_case_selection.json"
+    sh "rm -f ${selectionFile}"
+    def selectCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
+                    "python3 -m cbts.command test-case --tests-file test_case_input.txt " +
+                    "--output-json test_case_selection.json"
+    if (testFilter[(GPU_TYPE_LIST)]) {
+        selectCmd += " --gpu-type '${testFilter[(GPU_TYPE_LIST)].join(',')}'"
+    }
+    def status = sh(label: "Resolve --test-case to stages", script: selectCmd, returnStatus: true)
+    if (!fileExists(selectionFile)) {
+        error("Test case mode: cbts.command test-case failed (exit ${status}); see its output above")
+    }
+    def selection = readJSON file: selectionFile, returnPojo: true
+    if (status != 0 || selection.errors) {
+        def errors = selection.errors ?: ["cbts.command test-case exited ${status}"]
+        error("Test case mode: cannot run the requested test cases:\n" +
+              errors.collect { "  - ${it}" }.join('\n'))
+    }
+
+    def archive = "${LLM_ROOT}/test_case_test_db.tar.gz"
+    // Tar/upload from the workspace: rtUpload patterns are workspace-relative. The archive
+    // goes next to CBTS's, where the test stages read it with the same helper.
+    sh "tar czf ${archive} -C ${LLM_ROOT} ${selection.test_db_dir_override}"
+    trtllm_utils.uploadToTargets(archive, "${UPLOAD_PATH}/cbts/",
+        trtllm_utils.llmArtifactsTargets(llmArtifactsPrimary()), true)
+    def result = [
+        scope: selection.scope,
+        affected_stages: selection.affected_stages,
+        test_db_dir_override: selection.test_db_dir_override,
+        test_db_artifact_path: "${UPLOAD_PATH}/cbts/test_case_test_db.tar.gz".toString(),
+    ]
+    pipeline.echo("Test case mode: running ${result.affected_stages.size()} stage(s), " +
+                  "one shard each: ${result.affected_stages.join(', ')}")
+    return result
+}
+
+// ============================================================================
 // CBTS (Change-Based Testing Selection)
 //
 // Calls `cbts.command main` (jenkins/scripts/cbts/cbts/command/main.py) with PR
@@ -1414,6 +1589,10 @@ def _cbtsEnsureCliDependencies(pipeline)
 
 def getCbtsResult(pipeline, testFilter, globalVars)
 {
+    if (testFilter[(TEST_CASE_LIST)]) {
+        pipeline.echo("CBTS: deferring — /bot run --test-case names the test cases to run")
+        return null
+    }
     // Explicit kill switch: `/bot run --disable-cbts` forces a full run.
     if (testFilter[(DISABLE_CBTS)]) {
         pipeline.echo("CBTS: disabled — user-specified /bot run --disable-cbts")
@@ -2086,6 +2265,11 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
     if (isOfficialPostMergeJob) {
         pipeline.echo("Force set ONLY_ONE_GROUP_CHANGED \"\".")
+        return ""
+    }
+    // Requested test cases run whatever the PR changes; a Docs-only PR would skip the SBSA build.
+    if (testFilter[(TEST_CASE_LIST)]) {
+        pipeline.echo("Force set ONLY_ONE_GROUP_CHANGED \"\" for --test-case.")
         return ""
     }
     // Any prefix or suffix can match a file (OR); all changed files must match the group.
@@ -3519,7 +3703,8 @@ pipeline {
         success {
             script {
                 if (!testFilter[INFRA_DRY_RUN]) {
-                    if (enableUpdateGitlabStatus) {
+                    // The PR description can add test cases after enableUpdateGitlabStatus is set.
+                    if (enableUpdateGitlabStatus && !testFilter[(TEST_CASE_LIST)]) {
                         trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "success", GITLAB_PROJECT_ID, env.gitlabCommit)
                     } else if (!GEN_POST_MERGE_BUILDS_ONLY) {
                         trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "canceled", GITLAB_PROJECT_ID, env.gitlabCommit)

@@ -2220,8 +2220,8 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 
 // Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
 // package, so that a step can make them before code from a wheel runs on the node: the merged
-// waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
-// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+// waives, the CBTS or --test-case test-db archive when one narrowed the run, and the archives of
+// the stage's earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
@@ -2230,6 +2230,10 @@ def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
+    }
+    def testCaseResult = testFilter[(TEST_CASE_RESULT)]
+    if (testCaseResult?.test_db_artifact_path) {
+        prefetchBuildArtifact(pipeline, prefetched, "${testCaseResult.test_db_artifact_path}", dir, false, 10)
     }
     if (testFilter[(REUSE_TEST)] != false) {
         priorAttemptTags(postTag).each { priorTag ->
@@ -2533,8 +2537,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // Download and Merge waives.txt
                     mergeWaivesTxt(pipeline, llmSrcLocal, stageName)
 
-                    // Add passed test list from previous pipeline run to the waives.txt
-                    if (testFilter[(REUSE_TEST)] != false) {
+                    // Add passed test list from previous pipeline run to the waives.txt.
+                    // --test-case runs its test cases even when they passed before.
+                    if (testFilter[(REUSE_TEST)] != false && !isTestCaseMode()) {
                         reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag)
                     }
                 }
@@ -3584,6 +3589,60 @@ def cbtsResizeSplits(configs) {
     }
 }
 
+def isTestCaseMode() {
+    return testFilter[(TEST_CASE_LIST)] ? true : false
+}
+
+// The configured name of a stage that CBTS or --test-case renamed.
+def stripNarrowedStageSuffix(String key) {
+    for (suffix in [CBTS_STAGE_SUFFIX, TEST_CASE_STAGE_SUFFIX]) {
+        if (key.endsWith(suffix)) {
+            return key.substring(0, key.length() - suffix.length())
+        }
+    }
+    return key
+}
+
+// --test-case: rename the stages that run the requested test cases and give each a single
+// shard, since every shard of a stage would get the same narrowed list. Without --stage-list,
+// L0_MergeRequest.groovy resolved the stages (TEST_CASE_RESULT); with it, the first listed
+// shard of each listed stage runs. Perf stages generate their tests from the list and are
+// not supported.
+def testCaseRenameStages(configs) {
+    def resolved = testFilter[(TEST_CASE_RESULT)]?.affected_stages
+    def stageList = testFilter[(TEST_STAGE_LIST)] ?: []
+    def families = [] as Set
+    def skipped = []
+    def renamed = configs.collectEntries { key, values ->
+        def selected = (resolved != null) ? resolved.contains(key) : stageMatchesAnyPattern(key, stageList)
+        if (!selected) {
+            return [(key): values]
+        }
+        if (key.contains("Perf")) {
+            skipped.add("${key} (--test-case does not support perf stages)")
+            return [(key): values]
+        }
+        def family = key.replaceFirst(/-\d+(_of_\d+)?$/, "")
+        if (!families.add(family)) {
+            skipped.add("${key} (another shard of ${family} runs the test cases)")
+            return [(key): values]
+        }
+        def config = values.collect()
+        config[2] = 1
+        config[3] = 1
+        return [(key + TEST_CASE_STAGE_SUFFIX): config]
+    }
+    if (skipped) {
+        echo "Test case mode: not running ${skipped.join(', ')}"
+    }
+    return renamed
+}
+
+// Rename (and, for --test-case, re-shard) the stages a narrowed run selects.
+def narrowStageConfigs(configs) {
+    return isTestCaseMode() ? testCaseRenameStages(configs) : cbtsResizeSplits(configs)
+}
+
 // Groovy's native sort must not call a CPS-transformed key closure.
 @NonCPS
 def sortCbtsStageNames(List names, Map configs) {
@@ -3802,16 +3861,16 @@ def stageMatchesPattern(String key, String pattern) {
 
 // Check if a stage key matches any pattern in the list.
 def stageMatchesAnyPattern(String key, List patterns) {
-    def originalKey = key.endsWith(CBTS_STAGE_SUFFIX) ? key - CBTS_STAGE_SUFFIX : key
+    def originalKey = stripNarrowedStageSuffix(key)
     return patterns.any { pattern ->
         stageMatchesPattern(key, pattern) || stageMatchesPattern(originalKey, pattern)
     }
 }
 
-// Return the OpenSearch regexp for sibling shards and their CBTS variants.
+// Return the OpenSearch regexp for sibling shards and their CBTS and --test-case variants.
 String getTestReuseStagePattern(String stageName) {
-    def stageNamePrefix = stageName.replaceFirst(/-\d+(_of_\d+)?(-cbts)?$/, "")
-    return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts)?"
+    def stageNamePrefix = stageName.replaceFirst(/-\d+(_of_\d+)?(-cbts|-fcp)?$/, "")
+    return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts|-fcp)?"
 }
 
 def failMaintenanceStage(String stageName, String reason) {
@@ -3933,6 +3992,17 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // A suffix (not prefix) keeps the GPU type as the first '-' token for positional parsers.
 @Field
 def CBTS_STAGE_SUFFIX = "-cbts"
+// `/bot run --test-case`: the requested test ids, parsed by L0_MergeRequest.groovy.
+@Field
+def TEST_CASE_LIST = "test_case"
+// Set by L0_MergeRequest.groovy when --test-case comes without --stage-list: the stages that
+// run the test cases and the published test-db narrowed to them.
+@Field
+def TEST_CASE_RESULT = "test_case_result"
+// Suffix for stages narrowed to --test-case test cases. Like CBTS_STAGE_SUFFIX, it keeps a
+// narrowed run from ever counting as a pass of the whole stage.
+@Field
+def TEST_CASE_STAGE_SUFFIX = "-fcp"
 @Field
 def testFilter = [
     (REUSE_TEST): null,
@@ -3954,6 +4024,9 @@ def testFilter = [
     (DETAILED_LOG): false,
     (CBTS_RESULT): null,
     (CBTS_COVERAGE): false,
+    // Pre-declared so updateMapWithJson() populates them from the parent.
+    (TEST_CASE_LIST): null,
+    (TEST_CASE_RESULT): null,
     (INFRA_DRY_RUN): false,
 ]
 
@@ -5323,8 +5396,36 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
             sh "rm -f '${cbtsArchive}'"
         }
     }
+    // --test-case without --stage-list: read the test-db that getTestCaseSelection in
+    // L0_MergeRequest.groovy narrowed to the test cases. Unlike CBTS, a failed read fails the
+    // stage, since the source test-db would run the whole stage.
+    def testCaseResult = testFilter[(TEST_CASE_RESULT)]
+    if (testCaseResult != null) {
+        def testCaseArchive = "${pipeline.pwd(tmp: true)}/test_case_test_db-${UUID.randomUUID().toString()}.tar.gz"
+        try {
+            def status = null
+            timeout(time: 10, unit: 'MINUTES') {
+                status = fetchOrUsePrefetched(pipeline, prefetched, "${testCaseResult.test_db_artifact_path}", testCaseArchive, "download-status")
+            }
+            if (status != 0) {
+                error("Test case mode: cannot read the narrowed test-db ${testCaseResult.test_db_artifact_path} " +
+                      "(fetch_build_artifact.sh exited ${status}, see its message above)")
+            }
+            sh "rm -rf '${llmSrc}/${testCaseResult.test_db_dir_override}' && tar xzf '${testCaseArchive}' -C ${llmSrc}"
+        } finally {
+            sh "rm -f '${testCaseArchive}'"
+        }
+    }
     def testDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
-    if (cbts != null && cbts.test_db_dir_override) {
+    if (testCaseResult != null) {
+        def overrideYaml = "${llmSrc}/${testCaseResult.test_db_dir_override}/${testContext}.yml"
+        def overrideOk = sh(returnStdout: true, script: "test -s ${overrideYaml} && echo yes || echo no").trim()
+        if (overrideOk != "yes") {
+            error("Test case mode: ${overrideYaml} is missing; ${stageName} runs none of the test cases")
+        }
+        testDBPath = "${llmSrc}/${testCaseResult.test_db_dir_override}"
+        echo "Test case mode: rendering the test list from ${testDBPath}"
+    } else if (cbts != null && cbts.test_db_dir_override) {
         def overrideYaml = "${llmSrc}/${cbts.test_db_dir_override}/${testContext}.yml"
         def overrideOk = sh(returnStdout: true, script: "test -s ${overrideYaml} && echo yes || echo no").trim()
         if (overrideOk == "yes") {
@@ -5386,7 +5487,8 @@ CBTS_PY
     // silently masked.
     def testCount = sh(returnStdout: true, script: "grep -c . -- ${testList} || test \$? -eq 1").trim()
     def testDBLabel = fileExists("${testList}.cbts") ? "source (CBTS after sharding)" :
-        (testDBPath != sourceTestDBPath ? "CBTS-narrowed [${cbts.scope}]" : "source")
+        (testCaseResult != null ? "narrowed to --test-case" :
+            (testDBPath != sourceTestDBPath ? "CBTS-narrowed [${cbts.scope}]" : "source"))
     echo "renderTestDB: stage=${stageName} context=${testContext} test-db=${testDBLabel} dir=${testDBPath} -> ${testCount} tests"
     sh(script: "cat ${testList}")
     if (testCount == "0") {
@@ -5398,8 +5500,25 @@ CBTS_PY
             " Some sysinfo probes returned \"na\" (see the match JSON above); a broken probe" +
             " (e.g. the python 'distro' module missing) makes conditions like" +
             " linux_distribution_name: ubuntu* match nothing." : ""
+        if (testCaseResult != null) {
+            hint += " The stage was chosen for --test-case from its name, but its runtime match" +
+                    " selects none of the test-db blocks narrowed to the test cases."
+        }
         error("renderTestDB: rendered EMPTY test list for stage=${stageName} " +
               "context=${testContext} test-db=${testDBLabel}. Match query: ${makoOpts}.${hint}")
+    }
+    // --test-case with --stage-list: narrow the rendered list to the test cases this stage runs.
+    // The test ids pass through base64 so no character in them reaches the shell.
+    if (isTestCaseMode() && testCaseResult == null) {
+        def testCasesB64 = testFilter[(TEST_CASE_LIST)].join('\n').bytes.encodeBase64().toString()
+        sh(label: "Narrow the test list to --test-case", script: """
+            echo '${testCasesB64}' | base64 -d > '${testList}.test_cases'
+            PYTHONPATH='${llmSrc}/jenkins/scripts/cbts' python3 -m cbts.test_case narrow \\
+                --test-list '${testList}' --test-cases-file '${testList}.test_cases' \\
+                --stage '${stageName}' --repo-root '${llmSrc}'
+        """)
+        testCount = sh(returnStdout: true, script: "grep -c . -- ${testList} || test \$? -eq 1").trim()
+        sh(script: "cat ${testList}")
     }
     recordRenderedStageAttemptEstimate(pipeline, llmSrc, testList, stageName, testCount, clusterName)
 
@@ -6088,8 +6207,9 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             // Download and Merge waives.txt
             mergeWaivesTxt(pipeline, llmSrc, stageName, prefetchedReads)
 
-            // Add passed test list from previous pipeline run to the waives.txt
-            if (testFilter[(REUSE_TEST)] != false) {
+            // Add passed test list from previous pipeline run to the waives.txt.
+            // --test-case runs its test cases even when they passed before.
+            if (testFilter[(REUSE_TEST)] != false && !isTestCaseMode()) {
                 reusePassedTestResults(pipeline, llmSrc, stageName, waivesFilePath, postTag, prefetchedReads)
             }
         }
@@ -7368,7 +7488,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     ]
 
     fullSet = x86TestConfigs.keySet() as Set
-    x86TestConfigs = cbtsResizeSplits(x86TestConfigs)
+    x86TestConfigs = narrowStageConfigs(x86TestConfigs)
     parallelJobs = x86TestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(LLM_DOCKER_IMAGE, values[0], "amd64", values[4] ?: 1, values.size() > 5 ? values[5] : false), { attemptTag, isFinalAttempt, retryContext = null ->
         def config = VANILLA_CONFIG
         if (key.contains("single-device")) {
@@ -7453,7 +7573,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GR100-PyTorch-PerfSanity-Post-Merge-1_of_4": ["auto:gr100-x1", "l0_gr100_perf_sanity", 1, 1],
     ]
     fullSet += x86SlurmTestConfigs.keySet()
-    x86SlurmTestConfigs = cbtsResizeSplits(x86SlurmTestConfigs)
+    x86SlurmTestConfigs = narrowStageConfigs(x86SlurmTestConfigs)
 
     parallelSlurmJobs = x86SlurmTestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
         // attemptTag comes from runKubernetesPodWithInfraRetry for the outer
@@ -7492,7 +7612,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB10-PyTorch-1": ["gb10x", "l0_gb10", 1, 1],
     ]
     fullSet += SBSATestConfigs.keySet()
-    SBSATestConfigs = cbtsResizeSplits(SBSATestConfigs)
+    SBSATestConfigs = narrowStageConfigs(SBSATestConfigs)
 
     SBSASlurmTestConfigs = [
         // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
@@ -7559,11 +7679,11 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         1, true
     )
     fullSet += SBSASlurmTestConfigs.keySet()
-    SBSASlurmTestConfigs = cbtsResizeSplits(SBSASlurmTestConfigs)
+    SBSASlurmTestConfigs = narrowStageConfigs(SBSASlurmTestConfigs)
 
     multiNodesSBSAConfigs = buildMultiNodeSBSAConfigs()
     fullSet += multiNodesSBSAConfigs.keySet()
-    multiNodesSBSAConfigs = cbtsResizeSplits(multiNodesSBSAConfigs)
+    multiNodesSBSAConfigs = narrowStageConfigs(multiNodesSBSAConfigs)
 
     if (env.targetArch == AARCH64_TRIPLE) {
         parallelJobs = SBSATestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(LLM_DOCKER_IMAGE, values[0], "arm64"), { attemptTag, isFinalAttempt, retryContext = null ->
@@ -8052,6 +8172,25 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         println parallelJobsFiltered.keySet()
     }
 
+    // --test-case runs exactly the stages narrowStageConfigs renamed for its test cases.
+    if (isTestCaseMode()) {
+        parallelJobsFiltered = parallelJobs.findAll { it.key.endsWith(TEST_CASE_STAGE_SUFFIX) }
+        // Listed stages without a test-db list (sanity, docs, agent-flow) cannot narrow to test cases.
+        def notNarrowed = (testFilter[(TEST_STAGE_LIST)] ?: []).isEmpty() ? [] : parallelJobs.keySet().findAll {
+            !it.endsWith(TEST_CASE_STAGE_SUFFIX) && stageMatchesAnyPattern(it, testFilter[(TEST_STAGE_LIST)]) &&
+                !parallelJobs.containsKey(it + TEST_CASE_STAGE_SUFFIX)
+        }
+        if (notNarrowed) {
+            echo "WARNING: Test case mode: not running --stage-list stages that cannot run individual " +
+                 "test cases (or that another shard of the same stage covers): ${notNarrowed}"
+        }
+        def unconfigured = (testFilter[(TEST_CASE_RESULT)]?.affected_stages ?: []).findAll { !(it in fullSet) }
+        if (unconfigured) {
+            echo "WARNING: Test case mode: resolved stages not configured in this pipeline: ${unconfigured}"
+        }
+        echo "Test case mode: running ${parallelJobsFiltered.keySet()} for ${testFilter[(TEST_CASE_LIST)]}"
+    }
+
     checkStageName(fullSet)
 
     if (testFilter[(TEST_STAGE_LIST)] != null) {
@@ -8107,7 +8246,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         stageInfraScope[key] = stageOpts.slurmDispatcher ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            if (key in testFilter[REUSE_STAGE_LIST]) {
+            // A --test-case stage always runs: an earlier pass may have run other test cases.
+            if (!key.endsWith(TEST_CASE_STAGE_SUFFIX) && key in testFilter[REUSE_STAGE_LIST]) {
                 stage("Skip - Reused") {
                     echo "Skip - Passed in the previous pipelines."
                 }
