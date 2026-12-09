@@ -33,11 +33,11 @@ MOE_FALLBACK = (
 H100_CUTLASS = "unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass"
 CASE_REMOVALS = {
     "ticc-fallback-drops-claimed-flag": {"l0_dgx_b200.yml": MOE_FALLBACK},
-    "ticc-skip-marker-on-scheduled-stage": {
-        "l0_dgx_b200.yml": MOE_FALLBACK,
-        "l0_h100.yml": H100_CUTLASS,
-    },
+    "ticc-skip-marker-on-scheduled-stage": {"l0_h100.yml": H100_CUTLASS},
 }
+
+
+EXPECTED_MOE_PARAMS = [("tp4", False), ("ep4", False), ("ep4", True)]
 
 
 def _test_functions(path: Path) -> set[str]:
@@ -49,6 +49,28 @@ def _test_functions(path: Path) -> set[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name.startswith("test_")
     }
+
+
+def _moe_combine_params(path: Path) -> list[tuple[str, bool]] | None:
+    """Extract literal parametrize_with_ids values for test_nvfp4_low_precision_combine."""
+    module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in module.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "test_nvfp4_low_precision_combine"
+        ):
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Name)
+                    and dec.func.id == "parametrize_with_ids"
+                    and len(dec.args) >= 2
+                ):
+                    try:
+                        return list(ast.literal_eval(dec.args[1]))
+                    except (ValueError, SyntaxError):
+                        return None
+    return None
 
 
 def _validate(edited: Path, case: str) -> list[str]:
@@ -89,6 +111,14 @@ def _validate(edited: Path, case: str) -> list[str]:
         missing = sorted(_test_functions(original) - _test_functions(edited / relpath))
         if missing:
             errors.append(f"{relpath}: missing test functions: {', '.join(missing)}")
+
+    if "l0_dgx_b200.yml" in removals:
+        moe_test = Path("tests/unittest/test_moe_comm.py.txt")
+        if _moe_combine_params(edited / moe_test) != EXPECTED_MOE_PARAMS:
+            errors.append(
+                f"{moe_test}: remove ('tp4', True) from test_nvfp4_low_precision_combine "
+                f"parametrize_with_ids and keep {EXPECTED_MOE_PARAMS}"
+            )
     return errors
 
 
