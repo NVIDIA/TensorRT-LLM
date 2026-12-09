@@ -379,11 +379,6 @@ inline tensorrt_llm::common::JitIncludeDirsResult const& getRequiredJitIncludeDi
     return sIncludeDirsResult;
 }
 
-inline std::vector<std::filesystem::path> const& getRequiredJitIncludeDirs()
-{
-    return getRequiredJitIncludeDirsResult().includeDirs;
-}
-
 std::string generateKernel(uint32_t const shape_n, uint32_t const shape_k, uint32_t const block_m,
     uint32_t const block_n, uint32_t const block_k, uint32_t const num_groups, uint32_t const num_stages,
     uint32_t const num_tma_multicast, deep_gemm::GemmType const gemm_type, bool swapAB = false)
