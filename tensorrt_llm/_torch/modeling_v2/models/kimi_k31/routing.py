@@ -36,15 +36,15 @@ TEP32 with TP4 x EP8) and ``kimi_k31_pro_mxfp4__sm_103__dep`` the attention DP l
 it also admits online EPLB or static expert placement from ``moe_config.load_balancer``. Both support
 DFlash2 and standalone GQA DSpark speculative decoding. ``kimi_k31_pro_mxfp4__sm_103__helix8`` takes Helix
 context parallelism over CP 8 (TP 1, no attention DP) with the MoE splits in ``_SM103_HELIX8_LAYOUTS`` (MoE
-TP8 x EP1, TP4 x EP2, TP2 x EP4), DFlash2 and FP8 index keys, on a disaggregated generation server (a cache
-transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and tail allocate multicast
-workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with the general target's Helix MLA
-attention and drafter. Every other admitted MXFP4 deployment (Helix with the EP-only MoE split, without DFlash2 or
-with FP4 index keys, or one on GPUs without multicast memory included; the engine refuses an aggregated Helix
+TP8 x EP1, TP4 x EP2, TP2 x EP4), a drafter (DFlash2 or standalone DSpark) and FP8 index keys, on a disaggregated
+generation server (a cache transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and
+tail allocate multicast workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with the
+general target's Helix MLA attention and drafter, DSpark on the family's drafter as the general target runs it
+(``_dspark_mismatch``). Every other admitted MXFP4 deployment (Helix with the EP-only MoE split, without a drafter
+or with FP4 index keys, or one on GPUs without multicast memory included; the engine refuses an aggregated Helix
 server with sparse attention, and Helix with block reuse has no target at all, the general one refuses it too),
-every sm_107
-MXFP4 one and every one with BF16 latents runs the general target (which also supports DSpark via
-``K31DSparkDraftModel``).
+every sm_107 MXFP4 one and every one with BF16 latents runs the general target, DSpark there on the family's
+drafter (``ops/spec/dspark_drafter``, ``_dspark_mismatch``).
 
 The ModelOpt NVFP4 export (routed experts NVFP4, shared experts and KDA projections MXFP8, the rest
 BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107:
@@ -522,7 +522,8 @@ def _dflash2_settings_mismatch(spec_config) -> Optional[str]:
 
 
 def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
-    """Why ``spec_config`` is not DSpark as the general target runs it, or None: the first check that fails.
+    """Why ``spec_config`` is not DSpark as the general target and the Helix perf target run it (the family's
+    drafter), or None: the first check that fails.
 
     One-engine DSpark with a standalone drafter (Kimi K3.1 has no draft embedded in the target checkpoint), which
     decodes its block with its own attention (``attention_backend`` VANILLA; ``AUTO`` stands for it) and keeps its
@@ -1437,15 +1438,17 @@ def _helix8_perf_mismatch(
 ) -> Optional[str]:
     """Why a deployment does not take the Helix perf target, or None when it does.
 
-    The deployment is Helix CP 8 (over TP 1 without attention DP) with a MoE TP split, DFlash2 and FP8 index
-    keys, served as a disaggregated generation server on GPUs with multicast memory.
+    The deployment is Helix CP 8 (over TP 1 without attention DP) with a MoE TP split, a drafter (DFlash2 or
+    standalone DSpark) and FP8 index keys, served as a disaggregated generation server on GPUs with multicast memory.
     """
     if not mapping.has_cp_helix():
         return "the mapping does not use Helix"
     if (mapping.cp_size, *layout[2:]) not in _SM103_HELIX8_LAYOUTS:
         return "the Helix and MoE parallel split is not one of the helix8 layouts"
-    if spec_config is None or not spec_config.spec_dec_mode.is_dflash():
-        return "helix8 serves speculative decoding with DFlash2"
+    if spec_config is None or not (
+        spec_config.spec_dec_mode.is_dflash() or spec_config.spec_dec_mode.is_dspark()
+    ):
+        return "helix8 serves speculative decoding with DFlash2 or standalone DSpark"
     if index_k != "fp8":
         return "helix8 serves FP8 index keys"
     if (mismatch := _helix8_mismatch(llm_args)) is not None:
@@ -2092,9 +2095,9 @@ def route(
     ):
         raise NoTarget(mismatch)
     # The Helix perf target: Helix CP 8 (over TP 1 without attention DP: _mapping_mismatch admits no other Helix
-    # shape) with a MoE TP split, DFlash2 and FP8 index keys, as a disaggregated generation server without block
-    # reuse (the deployment its accuracy waiver names: the NVFP4 helix8 target's rule) on GPUs with multicast
-    # memory. Any other Helix deployment keeps the general target.
+    # shape) with a MoE TP split, a drafter (DFlash2, or standalone DSpark on the family's drafter) and FP8 index
+    # keys, as a disaggregated generation server without block reuse (the deployment its accuracy waiver names: the
+    # NVFP4 helix8 target's rule) on GPUs with multicast memory. Any other Helix deployment keeps the general target.
     helix8_mismatch = _helix8_perf_mismatch(
         model_config.mapping, layout, spec_config, index_k, llm_args
     )

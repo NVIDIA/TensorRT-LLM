@@ -638,6 +638,8 @@ def test_k31_near_misses_do_not_match(monkeypatch, case, mode):
 
 
 _HELIX8_NO_REUSE = dict(config_kwargs=dict(mapping=_helix(8)), kv=dict(enable_block_reuse=False))
+# Helix CP 8 with a MoE TP split: a layout of the Helix perf target (``_HELIX8_CASES``).
+_HELIX8_MOE_TP4 = dict(_helix(8), moe_tp_size=4, moe_ep_size=2)
 _DISAGG = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
 
 # Settings a user sets (the arguments, an environment variable, the layout) that the MXFP4 targets
@@ -1092,6 +1094,38 @@ _DSPARK_REFUSED = {
         ),
         "no max_concurrency",
     ),
+    # The Helix perf target builds the family's drafter, so its layouts are under the same checks.
+    "helix8-perf-attention-backend-trtllm": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(changes=dict(attention_backend="TRTLLM")),
+            ),
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "helix8-perf-query-heads": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(layer=dict(num_attention_heads=36, num_key_value_heads=6)),
+            ),
+        ),
+        "its 36 query heads over the 8 Helix ranks",
+    ),
+    "helix8-perf-disagg-rejection-sampling": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(changes=dict(use_rejection_sampling=True)),
+            ),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
 }
 
 
@@ -1172,8 +1206,9 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
 
 
-# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, DFlash2
-# and FP8 index keys, as a disaggregated generation server without block reuse, runs the Helix perf target; the
+# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, a drafter
+# (DFlash2, or standalone DSpark on the family's drafter) and FP8 index keys, as a disaggregated generation server
+# without block reuse, runs the Helix perf target; the
 # EP-only split, no drafter, FP4 index keys and sm_107 keep the general target.
 _HELIX8_CASES = {
     "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
@@ -1183,6 +1218,12 @@ _HELIX8_CASES = {
     "no-drafter": ((10, 3), (4, 2), None, "fp8", _TARGET),
     "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _TARGET),
     "sm107": ((10, 7), (4, 2), _DFLASH2, "fp8", _TARGET),
+    "dspark-moe-tp8-ep1": ((10, 3), (8, 1), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-tp4-ep2": ((10, 3), (4, 2), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-tp2-ep4": ((10, 3), (2, 4), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-ep8": ((10, 3), (1, 8), _DSPARK, "fp8", _TARGET),
+    "dspark-fp4-index-keys": ((10, 3), (4, 2), _DSPARK, "fp4", _TARGET),
+    "dspark-sm107": ((10, 7), (4, 2), _DSPARK, "fp8", _TARGET),
 }
 
 
@@ -1317,6 +1358,26 @@ def test_k31_helix8_keeps_the_general_target_on_a_context_server(monkeypatch):
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
     monkeypatch.setattr(routing, "server_role", lambda: "generation")
     assert _qualified(modeling_v2_resolve(config, args)) == _HELIX8_TARGET
+
+
+def test_k31_helix8_dspark_keeps_the_family_drafter(monkeypatch):
+    """The Helix perf target builds the family's DSpark drafter, as the general target does: a disaggregated
+    generation server routes there too, and the model loader builds no separate draft KV cache for it (the
+    drafter's context lives in the unified draft cache; the target keeps the family's hooks)."""
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    spec_config = _dspark()
+    changes = dict(
+        _HELIX8_NO_REUSE,
+        config_kwargs=dict(mapping=_HELIX8_MOE_TP4, spec_config=spec_config),
+        cache_transceiver_config=_DISAGG,
+        patch=dict(_mnnvl_missing=lambda *_: False),
+    )
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **args))
+    assert _qualified(target) == _HELIX8_TARGET
+    disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+    assert not spec_config._allow_separate_draft_kv_cache
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---
