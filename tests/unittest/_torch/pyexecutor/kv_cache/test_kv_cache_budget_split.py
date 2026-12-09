@@ -15,19 +15,28 @@
 """Tests for KV cache budget splitting between target and draft managers."""
 
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import Mock
+from typing import cast
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+import torch
+from test_common.host_cache_manager import make_host_cache_manager
+from test_common.interface_checks import mock_target
+from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.pyexecutor._util import (
     _STANDALONE_DRAFT_TOKENS_PER_BLOCK,
     CacheCost,
     KvCacheCreator,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import uses_vswa_kv_cache_layout
+from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import (
     DFlashDecodingConfig,
@@ -35,6 +44,7 @@ from tensorrt_llm.llmapi.llm_args import (
     Eagle3DecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
+    RemoteCacheConfig,
 )
 from tensorrt_llm.mapping import CpType, Mapping
 
@@ -45,6 +55,71 @@ GB = 1 << 30
 
 # Budgets that back an offload tier reserved in full at manager construction.
 OFFLOAD_TIER_BUDGET_ATTRS = ("host_cache_size", "disk_cache_size")
+
+
+def _record_token_cost(side_effect: Callable[..., object]):
+    return mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_cache_size_per_token"
+    )(
+        patch.object(
+            KVCacheManagerV2, "get_cache_size_per_token", autospec=True, side_effect=side_effect
+        )
+    )
+
+
+def _record_request_cost(side_effect: Callable[..., object]):
+    return mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_cache_bytes_per_request"
+    )(
+        patch.object(
+            KVCacheManagerV2, "get_cache_bytes_per_request", autospec=True, side_effect=side_effect
+        )
+    )
+
+
+def _budget_creator(
+    kv_cache_config: KvCacheConfig,
+    *,
+    mapping: Mapping,
+    max_num_tokens: int,
+    max_seq_len: int,
+    max_batch_size: int = 1,
+    manager_cls: type = KVCacheManagerV2,
+    target_model_config: object = None,
+    draft_config: object = None,
+    speculative_config: object = None,
+    is_disagg: bool = False,
+) -> KvCacheCreator:
+    """Initialize the creator with the cache manager selected by the test."""
+    with patch.object(KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=manager_cls):
+        return KvCacheCreator(
+            model_engine=SimpleNamespace(
+                model=SimpleNamespace(model_config=target_model_config),
+                cuda_graph_batch_sizes=[],
+                cuda_graph_padding_enabled=False,
+            ),
+            mapping=mapping,
+            net_max_seq_len=max_seq_len,
+            kv_connector_manager=None,
+            max_num_tokens=max_num_tokens,
+            max_beam_width=1,
+            tokens_per_block=64,
+            max_seq_len=max_seq_len,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            llm_args=SimpleNamespace(
+                cache_transceiver_config=None,
+                disable_overlap_scheduler=False,
+                enable_locality_domains=False,
+                kv_cache_compression_config=None,
+                sleep_config=None,
+            ),
+            speculative_config=speculative_config,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=is_disagg,
+            draft_config=draft_config,
+        )
 
 
 def _make_creator(
@@ -63,27 +138,19 @@ def _make_creator(
     manager pays per batch regardless of token count. The draft mock receives
     the component-wise ``total - target`` values directly.
     """
-    c = object.__new__(KvCacheCreator)
-
-    c._kv_cache_config = KvCacheConfig(
-        max_gpu_total_bytes=max_gpu_total_bytes,
-        host_cache_size=host_cache_size,
-        disk_cache_size=disk_cache_size,
-        disk_cache_path=disk_cache_path,
+    c = _budget_creator(
+        KvCacheConfig(
+            max_gpu_total_bytes=max_gpu_total_bytes,
+            host_cache_size=host_cache_size,
+            disk_cache_size=disk_cache_size,
+            disk_cache_path=disk_cache_path,
+        ),
+        mapping=Mock(cp_config={}),
+        max_num_tokens=0,
+        max_seq_len=1024,
+        manager_cls=KVCacheManager,
     )
-    c._tokens_per_block = 64
-    c._max_seq_len = 1024
-    c._max_num_tokens = 0
-    c._max_batch_size = 1
-    c._max_beam_width = 1
-    c._is_disagg = False
-    c._cache_transceiver_config = None
-    c._speculative_config = None
-    c._mapping = Mock()
-    c._draft_config = None
     c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
-    c._llm_args = SimpleNamespace(kv_cache_compression_config=None, sleep_config=None)
-    c._disable_overlap_scheduler = False
 
     c._kv_cache_manager_cls = Mock()
     c._is_kv_cache_manager_v2 = False
@@ -104,7 +171,6 @@ def _make_creator(
             intercept=total_kv_intercept - target_kv_intercept,
         )
     )
-
     return c
 
 
@@ -214,7 +280,6 @@ class TestSplitGpuBudgetForDraft:
             def get_num_attention_layers(self):
                 return 1
 
-        creator = object.__new__(KvCacheCreator)
         target_kv_config = KvCacheConfig(
             enable_block_reuse=False,
             max_attention_window=[16384],
@@ -224,55 +289,50 @@ class TestSplitGpuBudgetForDraft:
         draft_model_config = DraftModelConfig()
         draft_kv_configs = []
 
-        class DraftCostKVCacheManager(KVCacheManagerV2):
-            @staticmethod
-            def get_cache_size_per_token(model_config, *args, **kwargs):
-                if model_config is target_model_config:
-                    return 10
-                draft_kv_configs.append(kwargs["kv_cache_config"])
-                return KVCacheManagerV2.get_cache_size_per_token(model_config, *args, **kwargs)
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
 
-        creator._kv_cache_config = target_kv_config
-        creator._tokens_per_block = 64
-        creator._max_seq_len = 16384
-        creator._max_batch_size = 1
-        creator._max_num_tokens = 128
-        creator._max_beam_width = 1
-        creator._kv_connector_manager = None
-        creator._cache_transceiver_config = None
-        creator._llm_args = SimpleNamespace(kv_cache_compression_config=None, sleep_config=None)
-        creator._mapping = Mock(enable_attention_dp=False, tp_size=1)
-        creator._mapping.has_cp_helix.return_value = False
-        creator._mapping.pp_layers.return_value = [0]
-        creator._mapping.is_last_pp_rank.return_value = True
-        creator._speculative_config = SimpleNamespace(
-            spec_dec_mode=mode,
-            max_draft_len=1,
-            max_total_draft_tokens=0,
-            tokens_per_gen_step=1,
-            use_dynamic_tree=False,
-            _use_shared_kv_cache=False,
+        def get_cache_size_per_token(model_config, *args, **kwargs):
+            if model_config is target_model_config:
+                return 10
+            draft_kv_configs.append(kwargs["kv_cache_config"])
+            return original_get_cache_size_per_token(model_config, *args, **kwargs)
+
+        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
+        mapping.has_cp_helix.return_value = False
+        mapping.pp_layers.return_value = [0]
+        mapping.is_last_pp_rank.return_value = True
+        draft_model_config.mapping = mapping
+        creator = _budget_creator(
+            target_kv_config,
+            mapping=mapping,
+            max_num_tokens=128,
+            max_seq_len=16384,
+            manager_cls=KVCacheManagerV2,
+            target_model_config=target_model_config,
+            draft_config=draft_model_config,
+            speculative_config=SimpleNamespace(
+                spec_dec_mode=mode,
+                max_draft_len=1,
+                max_total_draft_tokens=0,
+                tokens_per_gen_step=1,
+                use_dynamic_tree=False,
+                _use_shared_kv_cache=False,
+            ),
         )
-        creator._model_engine = SimpleNamespace(
-            model=SimpleNamespace(model_config=target_model_config)
-        )
-        creator._draft_config = draft_model_config
-        draft_model_config.mapping = creator._mapping
-        creator._kv_cache_manager_cls = DraftCostKVCacheManager
-        creator._is_disagg = False
         creator._should_create_separate_draft_kv_cache = Mock(return_value=True)
         creator._get_effective_draft_config = Mock(return_value=draft_model_config)
         creator._get_num_draft_layers = Mock(return_value=1)
         get_manager_cls = mocker.patch(
             "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
-            return_value=DraftCostKVCacheManager,
+            return_value=KVCacheManagerV2,
         )
 
         # The draft layer stores 64 bytes/token in a fixed 512-token window.
         # Generation retains one additional 64-token boundary block and the
         # 128-token context budget consumes two more blocks.
         # Leaking the target's 16K window would instead count it as 64 bytes/token.
-        cost = creator._get_kv_size_per_token()
+        with _record_token_cost(get_cache_size_per_token):
+            cost = creator._get_kv_size_per_token()
         usable_slots = 11
         configured_slots = math.ceil(usable_slots / float(np.float32(0.95)))
         assert cost == CacheCost(slope=10, intercept=configured_slots * 64 * 64)
@@ -342,47 +402,37 @@ class TestSplitGpuBudgetForDraft:
         mode.is_dspark.return_value = False
         costed_windows: list[tuple[object, list[int] | None]] = []
 
-        class RecordingKVCacheManager(KVCacheManagerV2):
-            @staticmethod
-            def get_cache_size_per_token(
-                model_config: object, *args: object, **kwargs: object
-            ) -> tuple[int, int]:
-                costed_windows.append(
-                    (model_config, kwargs["kv_cache_config"].max_attention_window)
-                )
-                return KVCacheManagerV2.get_cache_size_per_token(model_config, *args, **kwargs)
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
+
+        def get_cache_size_per_token(
+            model_config: object, *args: object, **kwargs: object
+        ) -> tuple[int, int]:
+            costed_windows.append((model_config, kwargs["kv_cache_config"].max_attention_window))
+            return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
         max_batch_size = 2
-        creator = object.__new__(KvCacheCreator)
-        creator._kv_cache_config = target_kv_config
-        creator._llm_args = SimpleNamespace(sleep_config=None)
-        creator._tokens_per_block = 64
-        creator._max_seq_len = 16384
-        creator._max_batch_size = max_batch_size
-        creator._max_num_tokens = 128
-        creator._max_beam_width = 1
-        creator._mapping = Mock(enable_attention_dp=False, tp_size=1)
-        creator._mapping.has_cp_helix.return_value = False
-        creator._mapping.pp_layers.return_value = [0, 1, 2, 3]
-        creator._mapping.is_last_pp_rank.return_value = True
-        # Neutral speculative fields: _get_generation_kv_capacity reads them
-        # to size the generation headroom; these values keep it at the
-        # non-speculative baseline of one token so the window math below stays
-        # the point of the test.
-        creator._speculative_config = SimpleNamespace(
-            spec_dec_mode=mode,
-            max_total_draft_tokens=0,
-            max_draft_len=0,
-            tokens_per_gen_step=1,
+        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
+        mapping.has_cp_helix.return_value = False
+        mapping.pp_layers.return_value = [0, 1, 2, 3]
+        mapping.is_last_pp_rank.return_value = True
+        draft_model_config.mapping = mapping
+        # Keep generation headroom at one token to isolate the window math.
+        creator = _budget_creator(
+            target_kv_config,
+            mapping=mapping,
+            max_num_tokens=128,
+            max_seq_len=16384,
+            max_batch_size=max_batch_size,
+            manager_cls=KVCacheManagerV2,
+            target_model_config=target_model_config,
+            draft_config=draft_model_config,
+            speculative_config=SimpleNamespace(
+                spec_dec_mode=mode,
+                max_total_draft_tokens=0,
+                max_draft_len=0,
+                tokens_per_gen_step=1,
+            ),
         )
-        creator._model_engine = SimpleNamespace(
-            model=SimpleNamespace(model_config=target_model_config)
-        )
-        creator._draft_config = draft_model_config
-        draft_model_config.mapping = creator._mapping
-        creator._kv_cache_manager_cls = RecordingKVCacheManager
-        creator._is_disagg = False
-        creator._cache_transceiver_config = None
         creator._should_create_separate_draft_kv_cache = Mock(return_value=True)
         creator._get_effective_draft_config = Mock(return_value=draft_model_config)
         creator._get_num_draft_layers = Mock(return_value=1)
@@ -391,10 +441,11 @@ class TestSplitGpuBudgetForDraft:
         mocker.patch(
             "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
             autospec=True,
-            return_value=RecordingKVCacheManager,
+            return_value=KVCacheManagerV2,
         )
 
-        target_kv, draft_kv = creator._get_target_and_draft_cache_costs()
+        with _record_token_cost(get_cache_size_per_token):
+            target_kv, draft_kv = creator._get_target_and_draft_cache_costs()
 
         # K and V, 8 heads x 128 dims, bf16.
         layer_bytes_per_token = 2 * 8 * 128 * 2
@@ -459,28 +510,28 @@ class TestSplitGpuBudgetForDraft:
         target_model_config = TargetModelConfig()
         costed_windows: list[list[int] | None] = []
 
-        class RecordingKVCacheManager(KVCacheManagerV2):
-            @staticmethod
-            def get_cache_size_per_token(
-                model_config: object, *args: object, **kwargs: object
-            ) -> tuple[int, int]:
-                costed_windows.append(kwargs["kv_cache_config"].max_attention_window)
-                return KVCacheManagerV2.get_cache_size_per_token(model_config, *args, **kwargs)
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
+
+        def get_cache_size_per_token(
+            model_config: object, *args: object, **kwargs: object
+        ) -> tuple[int, int]:
+            costed_windows.append(kwargs["kv_cache_config"].max_attention_window)
+            return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
         max_batch_size = 2
-        creator = object.__new__(KvCacheCreator)
-        creator._kv_cache_config = KvCacheConfig()
-        creator._tokens_per_block = 64
-        creator._max_seq_len = 16384
-        creator._max_batch_size = max_batch_size
-        creator._max_num_tokens = 128
-        creator._speculative_config = None
-        creator._is_disagg = False
-        # The second of two pipeline ranks: it holds global layers 2 and 3.
-        creator._mapping = Mock(enable_attention_dp=False, tp_size=1)
-        creator._mapping.pp_layers.return_value = [2, 3]
+        # The second of two pipeline ranks holds global layers 2 and 3.
+        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
+        mapping.pp_layers.return_value = [2, 3]
+        creator = _budget_creator(
+            KvCacheConfig(),
+            mapping=mapping,
+            max_num_tokens=128,
+            max_seq_len=16384,
+            max_batch_size=max_batch_size,
+        )
 
-        target_kv = creator._per_manager_cache_cost(RecordingKVCacheManager, target_model_config)
+        with _record_token_cost(get_cache_size_per_token):
+            target_kv = creator._per_manager_cache_cost(KVCacheManagerV2, target_model_config)
 
         # K and V, 8 heads x 128 dims, bf16.
         layer_bytes_per_token = 2 * 8 * 128 * 2
@@ -506,6 +557,7 @@ class TestSplitGpuBudgetForDraft:
         c._is_encoder_decoder = Mock(return_value=False)
         c._kv_connector_manager = None
         c._is_disagg = False
+        c._disable_overlap_scheduler = False
         c._max_num_tokens = 8192
         c._max_beam_width = 1
         c._execution_stream = None
@@ -528,6 +580,8 @@ class TestSplitGpuBudgetForDraft:
         c._get_effective_draft_config = Mock(return_value=effective_draft_config)
         c._get_num_draft_layers = Mock(return_value=2)
         c._model_engine.model.model_config.pretrained_config.num_hidden_layers = 40
+        # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
+        c._model_engine.model.draft_model.draft_kv_dtype = None
         c._fallback_if_unsupported_kv_cache_manager_v2 = Mock(
             side_effect=lambda manager_cls, *_: manager_cls
         )
@@ -681,61 +735,53 @@ def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
     drafter_mapping = helix.repurpose_helix_cp_to_tp()
     drafter_mapping.enable_attention_dp = False
 
-    class DraftModelConfig:
-        quant_config = None
-        sparse_attention_config = None
-        mapping = drafter_mapping
-        pretrained_config = SimpleNamespace(
+    draft_model_config = ModelConfig(
+        mapping=drafter_mapping,
+        pretrained_config=PretrainedConfig(
             num_hidden_layers=5,
             hidden_size=7168,
             num_attention_heads=64,
             num_key_value_heads=16,
             head_dim=64,
             torch_dtype=None,
-        )
-
-        def get_num_attention_layers(self):
-            return 5
+        ),
+    )
 
     target_model_config = SimpleNamespace(
         is_encoder_decoder=False, pretrained_config=SimpleNamespace()
     )
-    draft_model_config = DraftModelConfig()
     seen = []
 
-    class ProbeKVCacheManager(KVCacheManagerV2):
-        @staticmethod
-        def get_cache_size_per_token(model_config, *args, **kwargs):
-            if model_config is target_model_config:
-                return 0
-            seen.append((args, kwargs))
-            return KVCacheManagerV2.get_cache_size_per_token(model_config, *args, **kwargs)
+    original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
 
-    c = object.__new__(KvCacheCreator)
-    c._kv_cache_config = KvCacheConfig()
-    c._tokens_per_block = 64
-    c._max_seq_len = 16384
-    c._max_batch_size = 1
-    c._max_num_tokens = 8192
-    c._max_beam_width = 1
-    c._cache_transceiver_config = None
-    c._llm_args = SimpleNamespace(kv_cache_compression_config=None, sleep_config=None)
-    c._mapping = helix
-    c._speculative_config = DSparkDecodingConfig(max_draft_len=7)
-    c._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=target_model_config))
+    def get_cache_size_per_token(model_config, *args, **kwargs):
+        if model_config is target_model_config:
+            return 0
+        seen.append((args, kwargs))
+        return original_get_cache_size_per_token(model_config, *args, **kwargs)
+
+    c = _budget_creator(
+        KvCacheConfig(),
+        mapping=helix,
+        max_num_tokens=8192,
+        max_seq_len=16384,
+        manager_cls=KVCacheManagerV2,
+        target_model_config=target_model_config,
+        draft_config=draft_model_config,
+        speculative_config=DSparkDecodingConfig(max_draft_len=7),
+        is_disagg=True,
+    )
     c._draft_model_engine = None
-    c._draft_config = draft_model_config
-    c._kv_cache_manager_cls = ProbeKVCacheManager
-    c._is_disagg = True
     c._is_encoder_decoder = Mock(return_value=False)
     c._should_create_separate_draft_kv_cache = Mock(return_value=True)
     c._get_num_draft_layers = Mock(return_value=5)
     mocker.patch(
         "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
-        return_value=ProbeKVCacheManager,
+        return_value=KVCacheManagerV2,
     )
 
-    cost = c._get_kv_size_per_token()
+    with _record_token_cost(get_cache_size_per_token):
+        cost = c._get_kv_size_per_token()
 
     assert len(seen) == 1
     args, kwargs = seen[0]
@@ -1106,6 +1152,371 @@ class TestBuildManagersBudgetGates:
         assert getattr(target_config, budget_attr) is None
         assert getattr(draft_config, budget_attr) is None
 
+    @pytest.mark.parametrize("estimating_kv_cache", [False, True])
+    def test_only_final_managers_get_the_remote_config(
+        self, estimating_kv_cache, tmp_path, monkeypatch
+    ):
+        """A probe neither claims remote memory nor donates. The final draft manager gets the config for its host
+        tier sizing only (TestRemoteLevelOwnership)."""
+
+        monkeypatch.setattr(
+            remote_donor,
+            "start_donation",
+            (Mock()),
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB,
+            host_cache_size=20 * GB,
+            remote_cache_config={
+                "directory": str(tmp_path),
+                "level": {"size": 4 * GB},
+                "donor": {"size": 4 * GB},
+            },
+        )
+
+        c.build_managers({}, estimating_kv_cache=estimating_kv_cache)
+
+        for config in self._configs_passed_to_managers(c):
+            assert (config.remote_cache_config is None) == estimating_kv_cache
+
+    def _gen_style_donation(
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        host_cache_size: int | None = 0,
+        host_cache_bind_to_gpu_numa_node: bool = False,
+        recorded_kwargs: list[dict] | None = None,
+    ):
+        """A donation-only (GEN-style) creator whose donation start and manager constructions are recorded in order."""
+
+        events = []
+        donor = Mock()
+
+        def fake_start_donation(config, device, **kwargs):
+            if recorded_kwargs is not None:
+                recorded_kwargs.append(kwargs)
+            events.append("donation")
+            return donor
+
+        monkeypatch.setattr(
+            remote_donor,
+            "start_donation",
+            fake_start_donation,
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB,
+            host_cache_size=host_cache_size,
+            host_cache_bind_to_gpu_numa_node=host_cache_bind_to_gpu_numa_node,
+            remote_cache_config={"directory": str(tmp_path), "donor": {"size": 4 * GB}},
+        )
+        c._create_kv_cache_manager.side_effect = lambda *args, **kwargs: (
+            events.append(("target", kwargs["remote_donor"])) or Mock()
+        )
+        return c, donor, events
+
+    def test_donation_starts_before_the_estimation_and_moves_to_the_final_manager(
+        self, tmp_path, monkeypatch
+    ):
+        """Clients wait for donors, so the donation must not wait for the estimation's warmup.
+
+        It starts before the estimation probe exists, survives the probe's teardown and goes to the final target
+        manager, which owns it from then on: one donation per rank, never closed in between."""
+        c, donor, events = self._gen_style_donation(tmp_path, monkeypatch)
+        resources = {}
+
+        c.build_managers(resources, estimating_kv_cache=True)
+        assert events == ["donation", ("target", None)]
+        c.teardown_managers(resources)
+        c.build_managers(resources, estimating_kv_cache=False)
+
+        assert events == ["donation", ("target", None), ("target", donor)]
+        # The draft only waits for the target's donation (TestRemoteLevelOwnership); the target owns it.
+        assert c._create_one_model_draft_kv_cache_manager.call_args.kwargs["remote_donor"] is donor
+        assert c._remote_donor is None
+        c.close_remote_donor()
+        donor.close.assert_not_called()
+
+    def test_a_failed_draft_build_shuts_the_target_down(self, tmp_path, monkeypatch):
+        """Nothing holds the target manager until build_managers returns, so its donation would leak."""
+        c, donor, _ = self._gen_style_donation(tmp_path, monkeypatch)
+        targets = []
+        c._create_kv_cache_manager.side_effect = lambda *args, **kwargs: (
+            targets.append(Mock()) or targets[-1]
+        )
+        c._create_one_model_draft_kv_cache_manager.side_effect = RuntimeError("draft OOM")
+        resources = {}
+
+        with pytest.raises(RuntimeError, match="draft OOM"):
+            c.build_managers(resources, estimating_kv_cache=False)
+
+        targets[-1].shutdown.assert_called_once_with()
+        assert resources == {}
+
+    @staticmethod
+    def _published_donor(directory: str):
+        """A real donation published in `directory` by a transport that allocates nothing."""
+
+        class PublishingTransport(remote_donor.DonorTransport):
+            kind = "test"
+
+            def start(self, donor: remote_donor.RemoteMemDonor) -> None:
+                donor._publish([], ["segment 0 1"], "test")
+
+        donor = remote_donor.RemoteMemDonor(
+            directory, 1 << 30, PublishingTransport(), chunk_bytes=1 << 30
+        )
+        donor.start()
+        return donor
+
+    @staticmethod
+    def _target_owning(donor):
+        """A final target manager that owns `donor`, with the real shutdown()."""
+        target = make_host_cache_manager()
+        target._remote_donor = donor
+        target._shutdown_caches = Mock()
+        return target
+
+    @pytest.mark.parametrize("estimation", [True, False], ids=["estimation", "no_estimation"])
+    def test_a_failed_draft_build_marks_the_targets_donation(
+        self, estimation, tmp_path, monkeypatch
+    ):
+        """Peers waiting for expected_num_donors stop at the failure marker; an unmarked withdrawal makes them wait the
+        full donor_wait_timeout_s. Without the estimation the target starts the donation itself."""
+
+        directory = str(tmp_path / "rendezvous")
+        remote_donor.ensure_rendezvous_directory(directory)
+        early = self._published_donor(directory) if estimation else None
+        monkeypatch.setattr(
+            remote_donor,
+            "start_donation",
+            (lambda config, device, **kwargs: early),
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._skip_est = not estimation
+        c.configure_kv_cache_capacity = Mock()
+        c._kv_cache_config = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB,
+            host_cache_size=0,
+            remote_cache_config={"directory": directory, "donor": {"size": 1 << 30}},
+        )
+        c._create_kv_cache_manager.side_effect = lambda estimating, **kwargs: (
+            Mock()
+            if estimating
+            else self._target_owning(kwargs["remote_donor"] or self._published_donor(directory))
+        )
+        resources = {}
+        if estimation:
+            c.build_managers(resources, estimating_kv_cache=True)
+            resources.clear()  # the probe's teardown
+        c._create_one_model_draft_kv_cache_manager.side_effect = RuntimeError("draft OOM")
+
+        with pytest.raises(RuntimeError, match="draft OOM"):
+            c.build_managers(resources, estimating_kv_cache=False)
+
+        published, failed = remote_donor.scan_donors(directory)
+        assert published == []
+        assert len(failed) == 1 and "draft OOM" in failed[0]["error"]
+        c.close_remote_donor(
+            RuntimeError("creator cleanup")
+        )  # the creator's failure path marks nothing twice
+        assert len(remote_donor.scan_donors(directory)[1]) == 1
+        assert "draft OOM" in remote_donor.scan_donors(directory)[1][0]["error"]
+
+    def test_without_estimation_the_draft_waits_for_the_targets_own_donation(
+        self, tmp_path, monkeypatch
+    ):
+        """Skipping the estimation (TRTLLM_SKIP_KV_CACHE_ESTIMATION, sparse-offload decode workers), the target starts
+        the donation itself; a separate draft that does not get it charges the donation a second time."""
+        c, _, _ = self._gen_style_donation(tmp_path, monkeypatch)
+        c._skip_est = True
+        c.configure_kv_cache_capacity = Mock()
+        own = Mock()
+        c._create_kv_cache_manager.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            remote_donor=own
+        )
+
+        c.build_managers({}, estimating_kv_cache=False)
+
+        assert c._create_one_model_draft_kv_cache_manager.call_args.kwargs["remote_donor"] is own
+        error = RuntimeError("rebind failed")
+        c.close_remote_donor(error)  # a later startup failure still marks it
+        own.close.assert_called_once_with(error)
+
+    def test_the_cross_manager_waits_for_the_targets_donation(self, tmp_path):
+        """Without the estimation (always for encoder-decoder) the target starts its donation in the background. The
+        cross manager sizes its automatic host tier from free host memory, so it waits for the donation first."""
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        events = []
+        donor = Mock()
+        donor.wait_started.side_effect = lambda: events.append("donation placed")
+        c._create_cross_kv_cache_manager = Mock(
+            side_effect=lambda *args, **kwargs: events.append("cross manager") or Mock()
+        )
+        config = KvCacheConfig(max_gpu_total_bytes=10 * GB)
+
+        c._build_secondary_managers(False, 1024, False, config, None, config, None, donor)
+
+        assert events == ["donation placed", "cross manager"]
+        donor.close.assert_not_called()  # the target owns it
+
+    def test_cross_manager_neither_claims_nor_donates(self, tmp_path):
+        """The self-attention manager owns the rank's remote level and donation; a cross manager with the config would
+        donate and claim a second time."""
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB,
+            cross_kv_cache_fraction=0.5,
+            remote_cache_config={
+                "directory": str(tmp_path),
+                "level": {"size": 4 * GB},
+                "donor": {"size": 4 * GB},
+            },
+        )
+        self_config, cross_config = c._split_kv_cache_budget_for_cross()
+        assert self_config.remote_cache_config is not None
+        assert cross_config.remote_cache_config is None
+
+    def test_donation_is_placed_before_the_estimation_takes_host_memory(
+        self, tmp_path, monkeypatch
+    ):
+        """A GEN node of two 176 GiB fabric donates (xb2): the second one fits at the default 24 GiB reserve only
+        before the estimation takes 44 GiB of the node's host memory; started after it, it is 44 GiB short."""
+        import contextlib
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import host_memory
+
+        node_gib = 176.0 + 176.0 + 24.0
+        room = {0: node_gib - 176.0}  # the co-located rank's donation is placed already
+
+        def place(n_chunks):
+            def create(node):
+                room[node] -= 1.0
+                return object()
+
+            handles, _ = host_memory.place_chunks(
+                n_chunks,
+                [0],
+                create,
+                chunk_gib=1.0,
+                reserve_gib=24.0,
+                node_lock=lambda node: contextlib.nullcontext(True),
+                meminfo=lambda node: {"MemFree": room[node]},
+                compact=Mock(),
+                contiguous=lambda node: 0.0,
+                sleep=lambda seconds: None,
+                clock=lambda: 0.0,
+            )
+            return len(handles)
+
+        placed = []
+        monkeypatch.setattr(
+            remote_donor,
+            "start_donation",
+            (lambda config, device, **kwargs: placed.append(place(176)) or Mock()),
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB,
+            host_cache_size=0,
+            remote_cache_config={"directory": str(tmp_path), "donor": {"size": 176 * GB}},
+        )
+
+        def manager(*args, **kwargs):
+            if args[0]:  # the estimation probe and its warmup
+                room[0] -= 44.0
+            return Mock()
+
+        c._create_kv_cache_manager.side_effect = manager
+        resources = {}
+        c.build_managers(resources, estimating_kv_cache=True)
+        c.teardown_managers(resources)
+        c.build_managers(resources, estimating_kv_cache=False)
+
+        assert placed == [176]
+        # The same donation placed after the estimation comes up 44 GiB short.
+        room[0] = node_gib - 176.0 - 44.0
+        assert place(176) == 132
+
+    def test_donation_no_manager_took_over_is_closed(self, tmp_path, monkeypatch):
+        c, donor, _ = self._gen_style_donation(tmp_path, monkeypatch)
+        c.build_managers({}, estimating_kv_cache=True)
+
+        error = RuntimeError("warmup failed")
+        c.close_remote_donor(error)
+
+        donor.close.assert_called_once_with(error)
+        assert c._remote_donor is None
+
+    def test_the_estimation_probe_waits_for_the_donation_to_be_placed(self, tmp_path, monkeypatch):
+        """The donation starts on a thread; the probe and its warmup take host memory only once it is placed."""
+        c, donor, events = self._gen_style_donation(tmp_path, monkeypatch)
+        donor.wait_started.side_effect = lambda: events.append("placed")
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        assert events == ["donation", "placed", ("target", None)]
+
+    def test_a_failure_after_the_hand_over_still_marks_the_donation(self, tmp_path, monkeypatch):
+        """Once the final target manager owns the donation, a later startup failure (rebind_resources) still leaves its
+        failure marker: the manager's shutdown alone would withdraw it unmarked."""
+        c, donor, _ = self._gen_style_donation(tmp_path, monkeypatch)
+        resources = {}
+        c.build_managers(resources, estimating_kv_cache=True)
+        c.teardown_managers(resources)
+        c.build_managers(resources, estimating_kv_cache=False)
+        assert c._remote_donor is None
+
+        error = RuntimeError("rebind failed")
+        c.close_remote_donor(error)
+
+        donor.close.assert_called_once_with(error)
+        c.close_remote_donor(error)  # once only
+        donor.close.assert_called_once_with(error)
+
+    def test_without_estimation_the_manager_starts_the_donation(self, tmp_path, monkeypatch):
+        c, _, events = self._gen_style_donation(tmp_path, monkeypatch)
+
+        c.build_managers({}, estimating_kv_cache=False)
+
+        assert events == [("target", None)]
+
+    @pytest.mark.parametrize(
+        "bind_host_tier, host_cache_size, expected_prefer",
+        [
+            (True, 0, True),
+            (True, None, False),
+            (True, 20 * GB, False),
+            (False, 20 * GB, True),
+        ],
+    )
+    def test_early_donation_respects_strict_host_tier_binding(
+        self,
+        bind_host_tier: bool,
+        host_cache_size: int | None,
+        expected_prefer: bool,
+        tmp_path,
+        monkeypatch,
+    ) -> None:
+        recorded_kwargs: list[dict] = []
+        c, _, _ = self._gen_style_donation(
+            tmp_path,
+            monkeypatch,
+            host_cache_size=host_cache_size,
+            host_cache_bind_to_gpu_numa_node=bind_host_tier,
+            recorded_kwargs=recorded_kwargs,
+        )
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        assert recorded_kwargs == [{"prefer_gpu_numa_node": expected_prefer}]
+
     def test_gpu_budget_split_stays_skipped_during_estimation(self, tmp_path):
         """Estimation sizes GPU pools from max_tokens, so it keeps the budget whole."""
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
@@ -1115,6 +1526,108 @@ class TestBuildManagersBudgetGates:
         target_config, _ = self._configs_passed_to_managers(c)
         assert target_config.max_gpu_total_bytes == 10 * GB
         c._needs_gpu_kv_cache_budget_split.assert_not_called()
+
+
+class TestRemoteLevelOwnership:
+    """One claim and one donation per rank: the target manager makes both, a separate draft manager neither.
+
+    A draft that claimed too would take a second ``cache_size`` from donors sized for one per rank.
+    """
+
+    @staticmethod
+    def _add_remote_level(
+        is_draft, tmp_path, monkeypatch, transport="nixl", *, donation_prefers_gpu_node: bool = True
+    ):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+        transport_cls = Mock(options_from=remote_donor.DONOR_TRANSPORTS[transport].options_from)
+        monkeypatch.setitem(remote_donor.DONOR_TRANSPORTS, transport, transport_cls)
+        donor_cls = Mock()
+        donor_cls.transport_cls = transport_cls
+        monkeypatch.setattr(
+            remote_donor,
+            "RemoteMemDonor",
+            (donor_cls),
+        )
+        monkeypatch.setattr(
+            kv_cache_manager_v2,
+            "RemoteCacheTierConfig",
+            (Mock()),
+        )
+        monkeypatch.setattr(kv_cache_manager_v2.torch.cuda, "current_device", lambda: 0)
+        manager = make_host_cache_manager()
+        manager.is_draft = is_draft
+        manager._donation_prefers_gpu_node = donation_prefers_gpu_node
+        config = RemoteCacheConfig(
+            directory=str(tmp_path),
+            level={"size": 4 * GB},
+            donor={"size": 4 * GB},
+            transport={"kind": transport},
+        )
+        tiers = []
+        manager._add_remote_level(config, tiers)
+        return manager, tiers, donor_cls
+
+    def test_target_claims_and_donates(self, tmp_path, monkeypatch):
+        manager, tiers, donor_cls = self._add_remote_level(False, tmp_path, monkeypatch)
+        assert len(tiers) == 1
+        donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is True
+        manager._remote_donor.start_in_background.assert_called_once_with()
+
+    def test_strict_host_tier_disables_donation_gpu_numa_preference(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        _, _, donor_cls = self._add_remote_level(
+            False, tmp_path, monkeypatch, donation_prefers_gpu_node=False
+        )
+        donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is False
+
+    @pytest.mark.parametrize(
+        "transport, options",
+        [
+            ("nixl", {"ucx_devices": None}),
+            ("fabric", {"reserve_bytes": 24 * GB, "compact_host_memory": False}),
+        ],
+    )
+    def test_each_donor_gets_its_transport_options(self, transport, options, tmp_path, monkeypatch):
+        _, _, donor_cls = self._add_remote_level(False, tmp_path, monkeypatch, transport)
+        # The transport is made from its own options, apart from the donation it reaches.
+        donor_cls.transport_cls.assert_called_once_with(**options)
+        assert donor_cls.call_args.args[2] is donor_cls.transport_cls.return_value
+
+    def test_target_takes_over_a_donation_started_before_it(self, tmp_path, monkeypatch):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+        start_donation = Mock()
+        monkeypatch.setattr(
+            remote_donor,
+            "start_donation",
+            (start_donation),
+        )
+        monkeypatch.setattr(
+            kv_cache_manager_v2,
+            "RemoteCacheTierConfig",
+            (Mock()),
+        )
+        early = Mock()
+        manager = make_host_cache_manager()
+        manager._remote_donor = early
+        config = RemoteCacheConfig(
+            directory=str(tmp_path), level={"size": 4 * GB}, donor={"size": 4 * GB}
+        )
+        tiers = []
+        manager._add_remote_level(config, tiers)
+        start_donation.assert_not_called()
+        assert manager._remote_donor is early
+        assert len(tiers) == 1
+
+    def test_draft_neither_claims_nor_donates(self, tmp_path, monkeypatch):
+        manager, tiers, donor_cls = self._add_remote_level(True, tmp_path, monkeypatch)
+        assert tiers == []
+        donor_cls.assert_not_called()
+        assert manager._remote_donor is None
 
 
 class TestExternalDrafterKvDtype:
@@ -1138,7 +1651,7 @@ class TestExternalDrafterKvDtype:
     FP8_SLOPE = DRAFT_LAYERS * HEAD_DIM  # 2880 -- what the split wrongly charged
     BF16_SLOPE = FP8_SLOPE * 2  # 5760 -- what the pool actually costs
 
-    def _creator(self, mocker, draft_quant_config):
+    def _creator(self, mocker, fixture_request: pytest.FixtureRequest, draft_quant_config):
         class DraftModelConfig:
             quant_config = draft_quant_config
             sparse_attention_config = None
@@ -1165,57 +1678,52 @@ class TestExternalDrafterKvDtype:
         draft_model_config = DraftModelConfig()
         seen_draft_model_configs = []
 
-        class ProbeKVCacheManager(KVCacheManagerV2):
-            @staticmethod
-            def get_cache_size_per_token(model_config, *args, **kwargs):
-                if model_config is target_model_config:
-                    return 0
-                seen_draft_model_configs.append(model_config)
-                return KVCacheManagerV2.get_cache_size_per_token(model_config, *args, **kwargs)
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
 
-        c = object.__new__(KvCacheCreator)
-        c._kv_cache_config = KvCacheConfig(dtype="fp8")
-        c._tokens_per_block = 64
-        c._max_seq_len = 16384
-        c._max_batch_size = 1
-        c._max_beam_width = 1
-        # Read by _build_managers on the draft path (_util.py); the cost
-        # assertions below are per-token, so the value only has to exist.
-        c._max_num_tokens = 8192
-        c._max_beam_width = 1
-        c._cache_transceiver_config = None
-        c._llm_args = SimpleNamespace(kv_cache_compression_config=None, sleep_config=None)
-        c._mapping = Mock(enable_attention_dp=True, tp_size=1)
-        c._mapping.has_cp_helix.return_value = False
-        c._mapping.pp_layers.return_value = list(range(self.DRAFT_LAYERS))
-        c._mapping.is_last_pp_rank.return_value = True
-        # The real config, not Mock() or SimpleNamespace: a bare Mock answers True
-        # to every predicate, and a SimpleNamespace needs a new attribute stubbed
-        # each time the cost path reads one more spec-config field.
-        c._speculative_config = DSparkDecodingConfig(max_draft_len=4)
-        c._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=target_model_config))
-        c._draft_config = draft_model_config
-        draft_model_config.mapping = c._mapping
-        c._kv_cache_manager_cls = ProbeKVCacheManager
-        c._is_disagg = True
-        c._cache_transceiver_config = None
+        def get_cache_size_per_token(model_config, *args, **kwargs):
+            if model_config is target_model_config:
+                return 0
+            seen_draft_model_configs.append(model_config)
+            return original_get_cache_size_per_token(model_config, *args, **kwargs)
+
+        mapping = Mock(cp_config={}, enable_attention_dp=True, tp_size=1)
+        mapping.has_cp_helix.return_value = False
+        mapping.pp_layers.return_value = list(range(self.DRAFT_LAYERS))
+        mapping.is_last_pp_rank.return_value = True
+        draft_model_config.mapping = mapping
+        c = _budget_creator(
+            KvCacheConfig(dtype="fp8"),
+            mapping=mapping,
+            max_num_tokens=8192,
+            max_seq_len=16384,
+            manager_cls=KVCacheManagerV2,
+            target_model_config=target_model_config,
+            draft_config=draft_model_config,
+            speculative_config=DSparkDecodingConfig(max_draft_len=4),
+            is_disagg=True,
+        )
         c._is_encoder_decoder = Mock(return_value=False)
         c._should_create_separate_draft_kv_cache = Mock(return_value=True)
         c._get_num_draft_layers = Mock(return_value=self.DRAFT_LAYERS)
         mocker.patch(
             "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
-            return_value=ProbeKVCacheManager,
+            return_value=KVCacheManagerV2,
         )
+        recorder = _record_token_cost(get_cache_size_per_token)
+        recorder.start()
+        fixture_request.addfinalizer(recorder.stop)
         return c, draft_model_config, seen_draft_model_configs
 
-    def test_inherited_fp8_kv_algo_is_dropped_from_the_draft_cost(self, mocker):
+    def test_inherited_fp8_kv_algo_is_dropped_from_the_draft_cost(
+        self, mocker, request: pytest.FixtureRequest
+    ):
         from tensorrt_llm.models.modeling_utils import QuantConfig
         from tensorrt_llm.quantization.mode import QuantAlgo
 
         # What the args-level kv_cache_config.dtype sync puts on the drafter.
         inherited = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
         assert inherited.quant_mode.has_fp8_kv_cache()
-        c, draft_model_config, seen = self._creator(mocker, inherited)
+        c, draft_model_config, seen = self._creator(mocker, request, inherited)
 
         cost = c._get_kv_size_per_token()
 
@@ -1234,7 +1742,9 @@ class TestExternalDrafterKvDtype:
         assert draft_model_config.quant_config is inherited
         assert inherited.quant_mode.has_fp8_kv_cache()
 
-    def test_inherited_nvfp4_kv_algo_is_dropped_from_the_draft_cost(self, mocker):
+    def test_inherited_nvfp4_kv_algo_is_dropped_from_the_draft_cost(
+        self, mocker, request: pytest.FixtureRequest
+    ):
         """An NVFP4 target's KV algo must not reach a standalone drafter's pool.
 
         The drafter reads a BF16 pool; an NVFP4 pool sends it to the context
@@ -1245,7 +1755,7 @@ class TestExternalDrafterKvDtype:
 
         inherited = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
         assert inherited.quant_mode.has_fp4_kv_cache()
-        c, draft_model_config, seen = self._creator(mocker, inherited)
+        c, draft_model_config, seen = self._creator(mocker, request, inherited)
 
         cost = c._get_kv_size_per_token()
 
@@ -1257,12 +1767,12 @@ class TestExternalDrafterKvDtype:
         assert draft_model_config.quant_config is inherited
         assert inherited.quant_mode.has_fp4_kv_cache()
 
-    def test_cost_and_allocation_paths_agree(self, mocker):
+    def test_cost_and_allocation_paths_agree(self, mocker, request: pytest.FixtureRequest):
         """Both call sites must resolve the draft config through one helper."""
         from tensorrt_llm.models.modeling_utils import QuantConfig
         from tensorrt_llm.quantization.mode import QuantAlgo
 
-        c, _, seen = self._creator(mocker, QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
+        c, _, seen = self._creator(mocker, request, QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
         c._get_kv_size_per_token()
 
         allocation_config = c._get_draft_kv_model_config()
@@ -1271,13 +1781,13 @@ class TestExternalDrafterKvDtype:
             == allocation_config.quant_config.quant_mode.has_fp8_kv_cache()
         )
 
-    def test_non_external_drafter_is_untouched(self, mocker):
+    def test_non_external_drafter_is_untouched(self, mocker, request: pytest.FixtureRequest):
         """MTP/Eagle3 share the target's layout, so nothing is neutralized."""
         from tensorrt_llm.models.modeling_utils import QuantConfig
         from tensorrt_llm.quantization.mode import QuantAlgo
 
         inherited = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
-        c, draft_model_config, _ = self._creator(mocker, inherited)
+        c, draft_model_config, _ = self._creator(mocker, request, inherited)
         # A real non-external config, not a patched predicate:
         # MTP_EAGLE_ONE_MODEL shares the target's KV layout, exactly the case
         # this asserts is untouched. Swapped whole rather than by assigning
@@ -1302,10 +1812,12 @@ class TestStandaloneDrafterPageSize:
 
     KEPT_AND_REPLACED = [(64, 64), (128, _STANDALONE_DRAFT_TOKENS_PER_BLOCK)]
 
-    def _creator(self, mocker, target_tokens_per_block):
+    def _creator(self, mocker, fixture_request: pytest.FixtureRequest, target_tokens_per_block):
         from tensorrt_llm.models.modeling_utils import QuantConfig
 
-        c, draft_model_config, _ = TestExternalDrafterKvDtype()._creator(mocker, QuantConfig())
+        c, draft_model_config, _ = TestExternalDrafterKvDtype()._creator(
+            mocker, fixture_request, QuantConfig()
+        )
         c._tokens_per_block = target_tokens_per_block
         # Read by the draft manager-class resolution on both the cost and the
         # allocation path; the resolution itself is not under test here.
@@ -1329,9 +1841,14 @@ class TestStandaloneDrafterPageSize:
         ],
     )
     def test_standalone_drafter_keeps_a_target_page_size_its_kernels_accept(
-        self, mocker, spec_config, target_tokens_per_block, draft_tokens_per_block
+        self,
+        mocker,
+        request: pytest.FixtureRequest,
+        spec_config,
+        target_tokens_per_block,
+        draft_tokens_per_block,
     ):
-        c, _ = self._creator(mocker, target_tokens_per_block)
+        c, _ = self._creator(mocker, request, target_tokens_per_block)
         c._speculative_config = spec_config
         assert c._get_draft_tokens_per_block() == draft_tokens_per_block
 
@@ -1345,19 +1862,24 @@ class TestStandaloneDrafterPageSize:
     )
     @pytest.mark.parametrize("target_tokens_per_block", [64, 128])
     def test_draft_layers_of_the_target_keep_the_target_page_size(
-        self, mocker, spec_config, target_tokens_per_block
+        self, mocker, request: pytest.FixtureRequest, spec_config, target_tokens_per_block
     ):
         """MTP/Eagle3 draft layers run on the target's attention metadata."""
-        c, _ = self._creator(mocker, target_tokens_per_block)
+        c, _ = self._creator(mocker, request, target_tokens_per_block)
         c._speculative_config = spec_config
         assert c._get_draft_tokens_per_block() == target_tokens_per_block
 
     @pytest.mark.parametrize("target_tokens_per_block, draft_tokens_per_block", KEPT_AND_REPLACED)
     def test_cost_charges_the_draft_page_size(
-        self, mocker, target_tokens_per_block, draft_tokens_per_block
+        self,
+        mocker,
+        request: pytest.FixtureRequest,
+        target_tokens_per_block,
+        draft_tokens_per_block,
     ):
-        c, _ = self._creator(mocker, target_tokens_per_block)
-        size_spy = mocker.spy(KVCacheManagerV2, "get_cache_size_per_token")
+        c, _ = self._creator(mocker, request, target_tokens_per_block)
+        # The recorder installed by _creator already tracks these calls.
+        size_recorder = cast(Mock, KVCacheManagerV2.get_cache_size_per_token)
         bytes_spy = mocker.spy(KVCacheManagerV2, "get_cache_bytes_per_request")
         quota_spy = mocker.spy(KVCacheManagerV2, "get_cache_quota_per_request")
 
@@ -1367,15 +1889,19 @@ class TestStandaloneDrafterPageSize:
             include_request_cost=True,
         )
 
-        for spy in (size_spy, bytes_spy, quota_spy):
+        for spy in (size_recorder, bytes_spy, quota_spy):
             assert spy.call_count == 1, spy
             assert spy.call_args.kwargs["tokens_per_block"] == draft_tokens_per_block, spy
 
     @pytest.mark.parametrize("target_tokens_per_block, draft_tokens_per_block", KEPT_AND_REPLACED)
     def test_allocation_uses_the_page_size_the_cost_charged(
-        self, mocker, target_tokens_per_block, draft_tokens_per_block
+        self,
+        mocker,
+        request: pytest.FixtureRequest,
+        target_tokens_per_block,
+        draft_tokens_per_block,
     ):
-        c, draft_model_config = self._creator(mocker, target_tokens_per_block)
+        c, draft_model_config = self._creator(mocker, request, target_tokens_per_block)
         draft_model_config.sparse_attention_config = None
         c._model_engine.max_cuda_graph_batch_size = 1
         c._skip_est = False
@@ -1385,7 +1911,7 @@ class TestStandaloneDrafterPageSize:
         c._disable_overlap_scheduler = False
         c._joint_kv_cache_reuse = False
         create = mocker.patch("tensorrt_llm._torch.pyexecutor._util._create_kv_cache_manager")
-        size_spy = mocker.spy(KVCacheManagerV2, "get_cache_size_per_token")
+        size_recorder = cast(Mock, KVCacheManagerV2.get_cache_size_per_token)
 
         c._create_one_model_draft_kv_cache_manager(c._max_seq_len)
         c._get_kv_size_per_token()
@@ -1393,7 +1919,7 @@ class TestStandaloneDrafterPageSize:
         assert create.call_count == 1
         allocated = create.call_args.kwargs["tokens_per_block"]
         assert allocated == draft_tokens_per_block
-        assert size_spy.call_args.kwargs["tokens_per_block"] == allocated
+        assert size_recorder.call_args.kwargs["tokens_per_block"] == allocated
 
 
 class TestMambaEffectiveTpSize:
@@ -1476,6 +2002,186 @@ class TestMambaEffectiveTpSize:
         assert params.get_states_bytes_per_layer(
             replicated
         ) == 16 * params.get_states_bytes_per_layer(helix)
+
+
+class TestInt8RecurrentStatePool:
+    """Target-declared recurrent storage reaches validation and memory budgeting."""
+
+    @staticmethod
+    def _geometry():
+        """A target-declared geometry of Qwen3.8-27B's size (260 rows of 128 bytes per head).
+        Built here: shared code and its tests do not import a target."""
+        import torch
+
+        from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+
+        return SSMStatePoolGeometry(layout="test", dtype=torch.int8, shape=(260, 128))
+
+    @staticmethod
+    def _tp1() -> SimpleNamespace:
+        return SimpleNamespace(
+            tp_size=1, cp_size=1, enable_attention_dp=False, has_cp_helix=lambda: False
+        )
+
+    def test_budget_counts_the_int8_pool_bytes(self) -> None:
+        """Qwen3.8-27B's Gated-DeltaNet geometry: 48 value heads of 128x128, 16 key heads."""
+        import torch
+
+        from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+        def params(ssm_dtype, geometry=None):
+            return MambaKVCacheParams(
+                state_size=128,
+                conv_kernel=4,
+                num_heads=48,
+                n_groups=16,
+                head_dim=128,
+                mamba_layer_mask=[True],
+                target_full_attention_layer_mask=[False],
+                num_mamba_layers=1,
+                num_draft_layers=0,
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=ssm_dtype,
+                ssm_state_pool_geometry=geometry,
+            )
+
+        conv_bytes = (48 * 128 + 2 * 16 * 128) * (4 - 1) * 2
+        int8 = params(torch.int8, self._geometry()).get_states_bytes_per_layer(self._tp1())
+        assert int8 == conv_bytes + 48 * 260 * 128
+        # Twice the bytes of an int8 state plus 4 bytes per row: the bf16 pool's size plus
+        # the scales.
+        bf16 = params(torch.bfloat16).get_states_bytes_per_layer(self._tp1())
+        assert int8 - bf16 == 48 * 128 * 4
+        # A generic int8 tensor does not imply the target's int16-code layout.
+        assert params(torch.int8).get_states_bytes_per_layer(self._tp1()) == (
+            conv_bytes + 48 * 128 * 128
+        )
+        for dtype in (torch.float16, torch.float32):
+            assert params(dtype).get_states_bytes_per_layer(self._tp1()) == (
+                conv_bytes + 48 * 128 * 128 * dtype.itemsize
+            )
+        with pytest.raises(ValueError, match="geometry dtype"):
+            params(torch.float32, self._geometry()).get_states_bytes_per_layer(self._tp1())
+
+    @staticmethod
+    def _model_config(target):
+        import torch
+
+        return SimpleNamespace(
+            pretrained_config=SimpleNamespace(model_type="qwen3_5_text"),
+            torch_dtype=torch.bfloat16,
+            modeling_v2_target=target,
+            quant_config=SimpleNamespace(),
+        )
+
+    def test_int8_is_refused_without_a_modeling_v2_target(self) -> None:
+        from tensorrt_llm._torch.pyexecutor.model_loader import (
+            validate_and_set_mamba_ssm_cache_dtype,
+        )
+
+        config = self._model_config(target=None)
+        with pytest.raises(ValueError, match="selected target to declare"):
+            validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        # Other dtypes are unaffected.
+        validate_and_set_mamba_ssm_cache_dtype(config, "bfloat16")
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            type("UnrelatedTarget", (), {}),
+            type(
+                "DecliningTarget",
+                (),
+                {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: None)},
+            ),
+        ],
+    )
+    def test_int8_is_refused_for_an_unsupported_target(self, target) -> None:
+        from tensorrt_llm._torch.pyexecutor.model_loader import (
+            validate_and_set_mamba_ssm_cache_dtype,
+        )
+
+        with pytest.raises(ValueError, match="selected target to declare"):
+            validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
+
+    def test_int8_is_accepted_when_the_selected_target_declares_geometry(self) -> None:
+        import torch
+
+        from tensorrt_llm._torch.pyexecutor.model_loader import (
+            validate_and_set_mamba_ssm_cache_dtype,
+        )
+
+        geometry = self._geometry()
+        target = type(
+            "Target",
+            (),
+            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
+        )
+        config = self._model_config(target=target)
+        validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.int8
+        assert config.ssm_state_pool_geometry == geometry
+
+    def test_loader_accepts_a_frozen_model_config(self) -> None:
+        """`ModelConfig.from_pretrained` returns a frozen config, and the layer-wise
+        benchmarks' `Runner.create_kv_cache_manager` passes it straight to the loader."""
+        import torch
+
+        from tensorrt_llm._torch.model_config import ModelConfig
+        from tensorrt_llm._torch.pyexecutor.model_loader import (
+            validate_and_set_mamba_ssm_cache_dtype,
+        )
+
+        config = ModelConfig(
+            pretrained_config=SimpleNamespace(model_type="qwen3_next", torch_dtype=torch.bfloat16)
+        )
+        config._frozen = True
+        validate_and_set_mamba_ssm_cache_dtype(config, "auto")
+        assert config.ssm_state_pool_geometry is None
+        validate_and_set_mamba_ssm_cache_dtype(config, "float32")
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    def test_loader_rejects_a_geometry_with_the_wrong_storage_dtype(self) -> None:
+        from dataclasses import replace
+
+        import torch
+
+        from tensorrt_llm._torch.pyexecutor.model_loader import (
+            validate_and_set_mamba_ssm_cache_dtype,
+        )
+
+        geometry = replace(self._geometry(), dtype=torch.float32)
+        target = type(
+            "Target",
+            (),
+            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
+        )
+        with pytest.raises(ValueError, match="geometry dtype"):
+            validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
+
+    def test_the_legacy_python_manager_refuses_int8(self) -> None:
+        """Only the V2 hybrid manager lays out the int8 pool; the guard runs before any
+        allocation."""
+        import torch
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+            PythonMambaCacheManager,
+        )
+
+        with pytest.raises(NotImplementedError, match="only by the V2 Mamba cache manager"):
+            PythonMambaCacheManager(
+                d_state=128,
+                d_conv=4,
+                num_heads=48,
+                n_groups=16,
+                head_dim=128,
+                num_layers=1,
+                max_batch_size=1,
+                spec_state_size=0,
+                mapping=Mapping(),
+                dtype=torch.bfloat16,
+                ssm_cache_dtype=torch.int8,
+            )
 
 
 def _v2_model_config(num_layers=24, layer_types=None, sliding_window=None):
@@ -1937,22 +2643,22 @@ class TestPerRequestWeightedSplit:
         """
         recorded = {}
 
-        class RecordingV2(KVCacheManagerV2):
-            @classmethod
-            def get_cache_size_per_token(cls, model_config, mapping, *args, **kwargs):
-                key = "draft_token" if kwargs.get("is_draft") else "target_token"
-                recorded[key] = KVCacheManagerV2.get_cache_size_per_token(
-                    model_config, mapping, *args, **kwargs
-                )
-                return recorded[key]
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
+        original_get_cache_bytes_per_request = KVCacheManagerV2.get_cache_bytes_per_request
 
-            @classmethod
-            def get_cache_bytes_per_request(cls, model_config, mapping, *args, **kwargs):
-                key = "draft_req" if kwargs.get("is_draft") else "target_req"
-                recorded[key] = KVCacheManagerV2.get_cache_bytes_per_request(
-                    model_config, mapping, *args, **kwargs
-                )
-                return recorded[key]
+        def get_cache_size_per_token(model_config, mapping, *args, **kwargs):
+            key = "draft_token" if kwargs.get("is_draft") else "target_token"
+            recorded[key] = original_get_cache_size_per_token(
+                model_config, mapping, *args, **kwargs
+            )
+            return recorded[key]
+
+        def get_cache_bytes_per_request(model_config, mapping, *args, **kwargs):
+            key = "draft_req" if kwargs.get("is_draft") else "target_req"
+            recorded[key] = original_get_cache_bytes_per_request(
+                model_config, mapping, *args, **kwargs
+            )
+            return recorded[key]
 
         max_seq_len = 65536
         total_budget = 40 * GB
@@ -1963,7 +2669,7 @@ class TestPerRequestWeightedSplit:
         # windows exist only in the model's layer_types schedule. Both the
         # affine costing (via _derive_v2_layer_type_attention_windows) and the
         # per-request estimate derive them from there.
-        c._kv_cache_manager_cls = RecordingV2
+        c._kv_cache_manager_cls = KVCacheManagerV2
         c._max_seq_len = max_seq_len
         c._max_batch_size = 256
         c._max_num_tokens = 8192
@@ -2011,10 +2717,14 @@ class TestPerRequestWeightedSplit:
         mocker.patch(
             "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
             autospec=True,
-            return_value=RecordingV2,
+            return_value=KVCacheManagerV2,
         )
 
-        target_config, draft_config = c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+        with (
+            _record_token_cost(get_cache_size_per_token),
+            _record_request_cost(get_cache_bytes_per_request),
+        ):
+            target_config, draft_config = c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
 
         assert draft_config is not None
         assert target_config.max_gpu_total_bytes + draft_config.max_gpu_total_bytes == total_budget
@@ -2059,22 +2769,22 @@ class TestPerRequestWeightedSplit:
         """
         recorded = {}
 
-        class RecordingV2(KVCacheManagerV2):
-            @classmethod
-            def get_cache_size_per_token(cls, model_config, mapping, *args, **kwargs):
-                key = "draft_token" if kwargs.get("is_draft") else "target_token"
-                recorded[key] = KVCacheManagerV2.get_cache_size_per_token(
-                    model_config, mapping, *args, **kwargs
-                )
-                return recorded[key]
+        original_get_cache_size_per_token = KVCacheManagerV2.get_cache_size_per_token
+        original_get_cache_bytes_per_request = KVCacheManagerV2.get_cache_bytes_per_request
 
-            @classmethod
-            def get_cache_bytes_per_request(cls, model_config, mapping, *args, **kwargs):
-                key = "draft_req" if kwargs.get("is_draft") else "target_req"
-                recorded[key] = KVCacheManagerV2.get_cache_bytes_per_request(
-                    model_config, mapping, *args, **kwargs
-                )
-                return recorded[key]
+        def get_cache_size_per_token(model_config, mapping, *args, **kwargs):
+            key = "draft_token" if kwargs.get("is_draft") else "target_token"
+            recorded[key] = original_get_cache_size_per_token(
+                model_config, mapping, *args, **kwargs
+            )
+            return recorded[key]
+
+        def get_cache_bytes_per_request(model_config, mapping, *args, **kwargs):
+            key = "draft_req" if kwargs.get("is_draft") else "target_req"
+            recorded[key] = original_get_cache_bytes_per_request(
+                model_config, mapping, *args, **kwargs
+            )
+            return recorded[key]
 
         max_seq_len = 65536
         mirror_bytes = 67_174_400  # 1025 blocks * 64 tokens * 1024 B/token
@@ -2083,7 +2793,7 @@ class TestPerRequestWeightedSplit:
         del c._get_draft_cache_cost
         c._kv_cache_config.enable_block_reuse = False
         c._kv_cache_config.max_attention_window = [8192] * 23 + [max_seq_len]
-        c._kv_cache_manager_cls = RecordingV2
+        c._kv_cache_manager_cls = KVCacheManagerV2
         c._max_seq_len = max_seq_len
         c._max_batch_size = 64
         c._max_num_tokens = 8192
@@ -2128,12 +2838,12 @@ class TestPerRequestWeightedSplit:
         mocker.patch(
             "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_manager_cls",
             autospec=True,
-            return_value=RecordingV2,
+            return_value=KVCacheManagerV2,
         )
         # Size the budget so exactly slope_budget remains after the reserved
         # intercepts (the draft is a plain full-attention layer: intercept 0).
         _, target_intercept = KVCacheManagerV2.get_cache_size_per_token(
-            target_model_config,
+            (target_model_config),
             _v2_mapping(),
             tokens_per_block=64,
             max_seq_len=max_seq_len,
@@ -2145,7 +2855,11 @@ class TestPerRequestWeightedSplit:
         total_budget = target_intercept + slope_budget
         c._kv_cache_config.max_gpu_total_bytes = total_budget
 
-        target_config, draft_config = c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+        with (
+            _record_token_cost(get_cache_size_per_token),
+            _record_request_cost(get_cache_bytes_per_request),
+        ):
+            target_config, draft_config = c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
 
         assert target_config.max_gpu_total_bytes + draft_config.max_gpu_total_bytes == total_budget
         _, draft_intercept = recorded["draft_token"]

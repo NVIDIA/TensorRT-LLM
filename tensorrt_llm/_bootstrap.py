@@ -70,6 +70,7 @@ _UNIFIED_CACHE_ENV_VARS = (
     "CUTE_DSL_CACHE_DIR",
     "DG_JIT_CACHE_DIR",
     _TRTLLM_DG_CACHE_ENV,
+    "TRTLLM_GEN_JIT_CACHE_DIR",
     "CUDA_CACHE_PATH",
 )
 
@@ -86,6 +87,7 @@ def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
         "CUTE_DSL_CACHE_DIR": os.path.join(cache_root, "cute_dsl"),
         "DG_JIT_CACHE_DIR": os.path.join(cache_root, "deep_gemm"),
         _TRTLLM_DG_CACHE_ENV: os.path.join(cache_root, "trtllm_deep_gemm"),
+        "TRTLLM_GEN_JIT_CACHE_DIR": os.path.join(cache_root, "trtllm_gen"),
         "CUDA_CACHE_PATH": os.path.join(cache_root, "cuda"),
     }
 
@@ -99,6 +101,17 @@ def _setup_unified_cache() -> None:
 
     if os.environ.get(_TRTLLM_DG_CACHE_ENV):
         os.environ.setdefault(_TRTLLM_DG_DUMP_CUBIN_ENV, "1")
+
+
+def _setup_jit_share() -> None:
+    """Share JIT kernel builds across processes (``TLLM_JIT_SHARE_DIR``).
+
+    Runs before :func:`_setup_unified_cache`, so that DeepGEMM's disk cache
+    defaults to the shared directory rather than to ``TRTLLM_CACHE_DIR``.
+    """
+    from . import _jit_share
+
+    _jit_share.install()
 
 
 def _set_numexpr_thread_default() -> None:
@@ -285,8 +298,11 @@ def _setup_vendored_triton_kernels():
 
 def _prepare_environment() -> None:
     """Phase 1: environment and library preparation, before the Torch import."""
+    # The legacy NCCL process group honors the CUDA device selected by each worker.
+    os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()
+    _setup_jit_share()
     _setup_unified_cache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()

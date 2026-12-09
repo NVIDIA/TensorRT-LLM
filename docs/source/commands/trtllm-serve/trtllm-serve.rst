@@ -23,10 +23,13 @@ The server also supports the following endpoints:
 - ``/start_profile`` (prototype)
 - ``/stop_profile`` (prototype)
 - ``/v1/chat/completions/render`` and ``/v1/completions/render`` (prototype, enabled with ``TRTLLM_ENABLE_RENDER_ENDPOINTS=1``)
+- ``/memory_report`` (prototype; served in the memory monitor's full mode, ``TLLM_MEM_MONITOR=1`` or ``memory_monitor_config.mode: full``, when ``TRTLLM_RUNTIME_CONTROL_API_KEY`` is set and there is a single serving frontend, with requests signed like the runtime-control endpoints and without needing sleep mode; returns every rank's GPU memory report, see :doc:`../../features/memory-monitor` and :doc:`../../features/sleep-wakeup`)
 
 The ``metrics`` endpoint provides runtime-iteration statistics such as GPU memory use and inflight-batching details. The ``start_profile`` and ``stop_profile`` endpoints control iteration-scoped profiling of the backend engine; see :ref:`runtime-profiling-endpoints` below. The render endpoints return the prompt token ids that the server would use for a request, without running the model; see :doc:`render-endpoints`.
 
 For encoder-only models (BERT-style classifiers, reward models, text-embedding models), the ``trtllm-serve embeddings`` subcommand starts a server that exposes an OpenAI-compatible ``/v1/embeddings`` endpoint with native dynamic batching. See :doc:`Embeddings <../../features/embeddings>` for details.
+
+For reranker models, the ``trtllm-serve rerank`` subcommand exposes ``/rerank``, ``/v1/rerank``, and Cohere-compatible ``/v2/rerank`` endpoints. See :doc:`Reranking <../../features/reranking>` for details.
 
 Starting a Server
 -----------------
@@ -87,8 +90,10 @@ At high concurrency a single serving process is host-bound: one asyncio event lo
 .. note::
 
    * Pass ``--num_serve_frontends 1`` (or set ``num_serve_frontends: 1`` in the ``--config`` YAML) to run a single frontend.
-   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor`` or ``--enable_sleep_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
-   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` describes the frontend that answered, and each frontend writes its own per-request perf metrics file.
+   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor``, ``--enable_sleep_mode`` or ``--enable_checkpoint_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
+   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` checks the frontend that answered as well as shared startup readiness when affinity is enabled, and each frontend writes its own per-request perf metrics file.
+   * Attached HTTP frontends accept requests only after the launcher answers ``/health`` (any HTTP status, so authentication middleware does not block startup), and exit if the launcher exits first. ``TLLM_FRONTEND_READY_TIMEOUT`` (300 seconds by default) bounds each launcher-owned wait for the attached frontends to initialize and, with frontend affinity enabled, for all their ports to listen. With affinity enabled, ``/health`` does not report 200 on any frontend until this wait completes, for static disaggregated configurations as well as disaggregated-cluster registration. It does not impose a separate deadline on an attached frontend waiting for the launcher. After startup, an attached frontend shuts down if the launcher's ``/health`` fails three consecutive checks after it has once returned 200.
+   * During serving, forwarding has a 120-second timeout. A forwarding timeout returns HTTP 504 with ``x-should-retry: false``, but the request may still execute; this is not cancellation or an exactly-once guarantee. Clients that ignore the header or retry manually can repeat an operation. A late ``/kv_cache_events`` or ``/metrics`` call can consume data without delivering it to the caller.
    * ``SO_REUSEPORT`` would also let a second server of the same user join the port and take part of its traffic, so the launcher refuses a port that another server already uses.
    * Every extra frontend is a full Python process that imports TensorRT LLM and loads the tokenizer, so budget host memory accordingly.
 
@@ -183,6 +188,8 @@ Then, start the server with the configuration file:
    trtllm-serve Qwen/Qwen2-VL-7B-Instruct \
        --config ./config.yml
 
+For Cosmos3 Reasoner text, image and video requests, see the `Cosmos3 Reasoner serving examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/models/core/cosmos3>`_. Start with ``trtllm-serve <model>`` without VisualGen flags. For static-FP8 Nano and Super checkpoints, include the root ``hf_quant_config.json`` alongside the checkpoint weights.
+
 Multimodal Chat API
 ~~~~~~~~~~~~~~~~~~~
 
@@ -255,11 +262,12 @@ TRT-LLM multimodal supports the following modalities and data types (depending o
    Media URLs may be ``http(s)`` URLs or base64 ``data:`` URLs. A ``file://``
    URI or a bare filesystem path is read from the server's own filesystem, so it
    is refused unless the server is started with
-   ``TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=<directory>``; then only regular files whose
+   ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>``; then only regular files whose
    resolved path is inside that directory are read. This applies to
    ``image_url``, ``video_url`` and ``audio_url`` parts. A deployment whose
    clients send local paths today must set the variable to the directory
-   that holds those files.
+   that holds those files. VisualGen references sent with ``format='path'``
+   follow the same variable.
 
 .. note::
    To convert images to base64-encoded format, use the utility function
@@ -278,12 +286,17 @@ model.
 
      {"role": "user", "content": [
          {"type": "text", "text": "What's in this image?"},
-         {"type": "image_embeds", "image_embeds": {"data": "{image_embeddings_base64}"}}}
+         {"type": "image_embeds", "image_embeds": {"data": "{image_embeddings_base64}", "image_grid_thw": [1, 68, 120]}}
      ]}
 
 .. note::
    The contents of `image_embeddings_base64` can be generated by base64-encoding
    the result of serializing a tensor via `torch.save`.
+   `image_grid_thw` is the image's grid `[1, h, w]` from the model's image
+   processor (here a 1920x1080 image for Qwen3-VL). Models that use mRoPE, such as
+   Qwen2.5-VL and Qwen3-VL, need it; LLaVA-NeXT ignores it. For Qwen2.5-VL and
+   Qwen3-VL, an image handle from a TRT-LLM standalone encoder already has this
+   grid as `metadata["image_grid_thw"]`.
 
 **Video**
 
@@ -433,6 +446,46 @@ Example output:
         }
     ]
 
+Queue statistics
+~~~~~~~~~~~~~~~~
+
+``numQueuedRequests`` and the ``numQueued*`` fields of ``inflightBatchingStats``
+report the requests that the row's iteration did not schedule:
+
+- ``numQueuedContextRequests`` and ``numQueuedCtxTokens``: requests with prompt
+  tokens still to prefill, and the number of those tokens. A request that is not
+  admitted yet counts its whole prompt; an admitted request counts its remaining
+  context tokens.
+- ``numQueuedGenRequests`` and ``numQueuedGenKvTokens``: generation-only requests
+  of disaggregated serving that have not started generating, and their context
+  lengths in tokens.
+- ``numQueuedRequests``: ``numQueuedContextRequests + numQueuedGenRequests``.
+
+The counts cover the request queue, the waiting queue that holds requests until
+they are admitted, and admitted requests that are not scheduled yet. Each request
+is counted once. Cancelled requests and the requests that the iteration scheduled
+or paused are not counted.
+
+Records without a forward pass
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A row with ``"isQueueSnapshot": true`` belongs to a record that the engine took
+without running a forward pass. It reports the queues at that time; its
+``iterLatencyMS`` and step timings are ``0`` and are not measurements. Rows of
+measured iterations do not have the key. There are two kinds of such records:
+
+- Idle heartbeat: while the engine has no work, it exports one record per second.
+  A heartbeat that has not been retrieved is replaced by the next one.
+- Queue snapshot: when an iteration schedules nothing while requests are queued,
+  the engine exports the queued counts. An unchanged snapshot is exported at most
+  once per second.
+
+The record that the engine exports at startup, before any request, also has
+``iterLatencyMS`` ``0`` and is not marked.
+
+The Prometheus collector applies a marked row like any other row;
+``iteration_latency_seconds``, for example, becomes ``0``.
+
 Attention-DP statistics
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -444,6 +497,15 @@ retain cached blocks even when it schedules no requests. If a rank did not
 measure KV statistics for an iteration, its JSON row has ``kvCacheStats: null``;
 absence does not mean an empty cache. ``TLLM_METRICS_ALL_RANKS`` is not required for this
 attention-DP fanout.
+
+Each row's queued counts are those of its rank. Requests in the request queue and
+the waiting queue are not assigned to a rank yet; rank 0's row reports them
+together with rank 0's own admitted requests. The other rows report the requests
+assigned to their rank that are not scheduled yet. The rows of one record share
+``iter`` and ``timestamp``, and the sum of their queued counts is the backlog of
+the whole engine. An idle heartbeat has one row per rank. A queue snapshot has
+rows only for the ranks with scheduled or queued work. ``isQueueSnapshot`` and the
+timings are rank 0's and are the same on every row of a record.
 
 The shared Prometheus collector uses ``dp_rank`` on KV-cache and rank-local
 inflight-batching metrics. It takes the rank from ``attentionDpRank``, falls back
@@ -466,14 +528,43 @@ per iteration.
 
 Top-level request counts, queue, memory, iteration latency, batch configuration,
 average decoded tokens, and speculative-decoding measurements remain owned by
-rank 0 in the collector. They are not sums of rank-local measurements. The
-separate ``kvCacheIterationStats`` deltas retain their producer ownership and
-are attached only to rank 0 by attention-DP fanout.
+rank 0 in the collector. They are not sums of rank-local measurements:
+``num_requests_waiting`` is rank 0's ``numQueuedRequests``, the requests not
+assigned to a rank yet plus rank 0's own backlog, without the backlog of the
+other ranks. The separate ``kvCacheIterationStats`` deltas retain their producer
+ownership and are attached only to rank 0 by attention-DP fanout.
 
 When updating dashboards, retain ``dp_rank`` to inspect individual ranks or
 aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.
+
+Speculative decoding counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trtllm_spec_decode_num_drafts_total`` counts request verification rounds that
+contain draft tokens. Together with ``trtllm_spec_decode_num_accepted_tokens_total``,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:
+
+.. code-block:: text
+
+   (
+     1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+       / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+   )
+   and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) > 0)
+
+The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 ``specDecodingStats`` report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.
+
+With attention DP, the Prometheus collector updates these three counters from
+rank 0's speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0's requests.
 
 .. _runtime-profiling-endpoints:
 
@@ -500,7 +591,7 @@ Start a profile window. All fields in the JSON body are optional.
      - Description
    * - ``output_dir``
      - string
-     - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise ``/tmp``. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
+     - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.

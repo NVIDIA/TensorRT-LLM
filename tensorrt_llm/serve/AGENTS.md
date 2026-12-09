@@ -23,8 +23,9 @@ Name files and symbols here, never line numbers.
   `tests/unittest/api_stability/references/trtllm_serve_routes.yaml`. A route change
   regenerates it and needs the API review committee.
   Check: `tests/unittest/api_stability/test_serve_routes.py`.
-- Middleware order matters: `add_middleware` inserts at the front, so the last one added is
-  outermost. Do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
+- Middleware: register built-in middleware in `serve/middleware/register.py`, which both apps
+  call. Order matters (`add_middleware` inserts at the front, so the last one added is
+  outermost); do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
 - Import directions between layers are tests; a PR that creates a package adds its contract.
   Check: `tests/unittest/serve/test_layering.py`.
 - VisualGen serve tests live under a path that contains `visual_gen/`
@@ -46,6 +47,12 @@ Name files and symbols here, never line numbers.
   re-exports public names only, lists them in `__all__` (or `_LAZY_NAMES` in
   `commands/serve.py`), warns once with `FutureWarning`, and has its rows in
   `tests/unittest/serve/test_shim_identity.py`.
+- `OpenAIDisaggServer` (`serve/openai_disagg_server.py`) is subclassed outside the repository
+  (NeMo-RL). Keep its constructor `(config, req_timeout_secs=..., coordinator_url=None)`,
+  `self.app` with every route registered when `__init__` returns,
+  `__call__(host, port, sockets=None)`, `_wrap_entry_point`, `_handle_exception` and
+  `_perf_metrics_collector.http_exceptions`, or agree the change with the NeMo-RL owners
+  first. Check: `tests/unittest/disaggregated/test_disagg_server_contract.py`.
 - `mock.patch("old.module.name")` does not follow moved code. Grep the tests for every moved
   name, including `monkeypatch.setattr(module, "name", ...)` and dotted paths split across lines.
 

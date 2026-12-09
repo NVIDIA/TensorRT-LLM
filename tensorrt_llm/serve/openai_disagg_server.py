@@ -21,8 +21,8 @@ import signal
 import socket
 import traceback
 import uuid
-from contextlib import asynccontextmanager
-from typing import Callable, Optional
+from contextlib import aclosing, asynccontextmanager
+from typing import AsyncGenerator, Callable, Optional
 
 import aiohttp
 import uvicorn
@@ -44,6 +44,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
+                                                  anthropic_chat_error_response,
                                                   anthropic_error_response,
                                                   convert_anthropic_request,
                                                   convert_chat_response,
@@ -55,9 +56,11 @@ from tensorrt_llm.serve.cluster_storage import (
     validate_http_cluster_storage_scope)
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
+from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
+from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -68,13 +71,13 @@ from tensorrt_llm.serve.openai_protocol import (
     UCompletionResponse, ensure_request_chat_template_allowed)
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
-                                             PerfMetricsMiddleware,
                                              combine_disagg_metrics)
-from tensorrt_llm.serve.responses_utils import (ServerArrivalTimeMiddleware,
+from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
                                                 stream_error_event)
 from tensorrt_llm.serve.router import Router
+from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -110,6 +113,16 @@ _CLOCK_SYNC_TOTAL_BUDGET_SECONDS = 15.0
 # aligned to well under a millisecond, so discarding a noisier estimate is
 # strictly better than applying it.
 _CLOCK_SYNC_MAX_DELAY_SECONDS = 0.010
+
+# nginx's "client closed request" status, for a request whose client left
+# before its response started. No client reads it; it only labels the request
+# for middleware.
+_CLIENT_CLOSED_REQUEST_STATUS = 499
+
+
+class _ClientDisconnected(Exception):
+    """The client closed its connection before the response started."""
+
 
 class RawRequestResponseHooks(ResponseHooks):
     def __init__(self, raw_req: Request, queue_latency_metric,
@@ -218,6 +231,23 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
 
 
 class OpenAIDisaggServer:
+    """OpenAI- and Anthropic-compatible frontend of disaggregated serving.
+
+    Extension surface used outside this repository (NeMo-RL subclasses this
+    class): the constructor (config, req_timeout_secs=...,
+    coordinator_url=None) with self.app built and every route registered when
+    it returns; __call__(host, port, sockets=None); _wrap_entry_point;
+    _handle_exception; and _perf_metrics_collector.http_exceptions. Agree a
+    change to any of them with the NeMo-RL owners first; the contract test is
+    tests/unittest/disaggregated/test_disagg_server_contract.py.
+    """
+    # Per-request hooks class instantiated by the entry-point wrapper.
+    # Subclasses may substitute a ResponseHooks implementation with the same
+    # constructor signature to observe the request lifecycle (e.g. relay
+    # context-leg fields onto the final response) without overriding the
+    # wrapper itself.
+    response_hooks_cls = RawRequestResponseHooks
+
     def __init__(self,
                  config: DisaggServerConfig,
                  req_timeout_secs: int = 180,
@@ -250,9 +280,13 @@ class OpenAIDisaggServer:
         if config.disagg_cluster_config:
             validate_http_cluster_storage_scope(
                 config.disagg_cluster_config.cluster_uri, config.hostname)
-            self._disagg_cluster_storage = create_cluster_storage(
-                config.disagg_cluster_config.cluster_uri,
-                config.disagg_cluster_config.cluster_name)
+            # This app serves only an HTTP cluster storage; an etcd one is used
+            # by the coordinator alone.
+            if not config.disagg_cluster_config.cluster_uri.startswith(
+                    "etcd://"):
+                self._disagg_cluster_storage = create_cluster_storage(
+                    config.disagg_cluster_config.cluster_uri,
+                    config.disagg_cluster_config.cluster_name)
         # The server doesn't build routers -- the coordinator object does:
         # DisaggCoordinatorService (owner) or CoordinatorClient (delegating). The
         # server just reads .ctx_router / .gen_router off whichever it holds.
@@ -300,11 +334,12 @@ class OpenAIDisaggServer:
         self.app.router.route_class = KvHintsRoute
 
         if self._collect_perf_metrics:
-            self.app.add_middleware(
-                PerfMetricsMiddleware,
-                expose_headers=self._expose_perf_metrics,
-                writer=self._perf_metrics_writer)
-        self.app.add_middleware(ServerArrivalTimeMiddleware)
+            register_middlewares(self.app,
+                                 collect_perf_metrics=True,
+                                 expose_perf_metrics=self._expose_perf_metrics,
+                                 perf_metrics_writer=self._perf_metrics_writer)
+        else:
+            register_middlewares(self.app, collect_perf_metrics=False)
 
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
@@ -419,54 +454,187 @@ class OpenAIDisaggServer:
 
         # Give parent-only requests an independent conversation identity.
         if req.conversation_params is None:
-            req.conversation_params = ConversationParams(
-                conversation_id=f"subagent:{uuid.uuid4()}")
+            req.conversation_params = ConversationParams.for_one_request(
+                f"subagent:{uuid.uuid4()}")
         req.conversation_params.subagent_affinity_id = parent
 
-    def _wrap_entry_point(self, entry_point: Callable, request_type: type = UCompletionRequest) -> Callable:
+    def _wrap_entry_point(self,
+                          entry_point: Callable,
+                          request_type: type = UCompletionRequest,
+                          hold_headers_until_first_chunk: bool = True) -> Callable:
         # Bind the concrete request model per route so FastAPI validates against it.
         # The bare Union UCompletionRequest (no discriminator) makes Pydantic try
         # CompletionRequest first and 400 every chat body, so override the wrapper's
         # annotation with request_type (as openai_server.py does).
+        # hold_headers_until_first_chunk=False returns a stream at once, for a
+        # caller that keeps it alive until the first chunk (/v1/messages pings).
         @tracing.trace_span("disaggregated_request")
         async def wrapper(req: request_type, raw_req: Request) -> Response:
+            hooks: Optional[RawRequestResponseHooks] = None
             try:
-                self._perf_metrics_collector.total_requests.inc()
-                if req.stream:
-                    self._perf_metrics_collector.stream_requests.inc()
-                else:
-                    self._perf_metrics_collector.nonstream_requests.inc()
-                try:
-                    ensure_request_chat_template_allowed(
-                        req, self._allow_request_chat_template)
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
-                self._extract_conversation_id(
-                    req, raw_req,
-                    self._config.conversation_affinity_header_for_subagents)
-                hooks = RawRequestResponseHooks(
-                    raw_req, self._perf_metrics_collector.queue_latency_seconds,
-                    self._collect_perf_metrics)
-                response_or_generator = await entry_point(req, hooks)
-                self._perf_metrics_collector.total_responses.inc()
-                if req.stream:
-                    stream = response_or_generator
-                    if isinstance(req, ResponsesRequest):
-                        # A relayed Responses stream that fails early ends with
-                        # an `error` event; other protocols end on a sentinel.
-                        stream = guard_responses_stream(stream,
-                                                        stream_error_event)
-                    return StreamingResponse(
-                        content=stream,
-                        media_type="text/event-stream")
-                # by_alias: e.g. text.format.schema goes out under its wire name.
-                return JSONResponse(
-                    content=response_or_generator.model_dump(by_alias=True))
+                hooks = self._prepare_request(req, raw_req)
+                response_or_generator = await self._run_entry_point(
+                    entry_point, req, hooks, raw_req,
+                    hold_headers_until_first_chunk)
+                self._finish_request(req, hooks)
+                return self._serialize_response(req, response_or_generator)
+            except _ClientDisconnected:
+                # The upstream stream is already closed; end the request
+                # quietly instead of raising into the ASGI server.
+                return Response(status_code=_CLIENT_CLOSED_REQUEST_STATUS)
             except Exception as e:
                 # Usually raises; returns a Response for worker errors that
                 # carry a machine-readable code (context_length_exceeded).
-                return self._handle_exception(e)
+                return self._finish_failed_request(e, req, hooks)
         return wrapper
+
+    def _prepare_request(self, req: UCompletionRequest,
+                         raw_req: Request) -> RawRequestResponseHooks:
+        """Account for a request and check it before any worker is involved.
+
+        Counts the request, applies the chat-template permission (HTTPException
+        400), resolves the conversation identity from the headers and builds
+        the per-request hooks.
+        """
+        self._perf_metrics_collector.total_requests.inc()
+        if req.stream:
+            self._perf_metrics_collector.stream_requests.inc()
+        else:
+            self._perf_metrics_collector.nonstream_requests.inc()
+        try:
+            ensure_request_chat_template_allowed(
+                req, self._allow_request_chat_template)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        self._extract_conversation_id(
+            req, raw_req,
+            self._config.conversation_affinity_header_for_subagents)
+        return self.response_hooks_cls(
+            raw_req, self._perf_metrics_collector.queue_latency_seconds,
+            self._collect_perf_metrics)
+
+    async def _run_entry_point(
+            self, entry_point: Callable, req: UCompletionRequest,
+            hooks: RawRequestResponseHooks, raw_req: Request,
+            hold_headers_until_first_chunk: bool = True
+    ) -> UCompletionResponseOrGenerator:
+        """Run the service and start its stream before counting a response.
+
+        Returns a typed response for non-streaming requests, or an async
+        generator of the worker's raw SSE bytes with Responses errors guarded.
+        """
+        response_or_generator = await entry_point(req, hooks)
+        if req.stream:
+            stream = response_or_generator
+            if isinstance(req, ResponsesRequest):
+                # A relayed Responses stream that fails ends with an
+                # `error` event, even before its first frame.
+                stream = guard_responses_stream(stream, stream_error_event)
+            # Hold the headers until the first chunk: a chat or completion
+            # stream that fails before it becomes an HTTP error, not a 200
+            # whose body is cut off. Anthropic streams ping instead.
+            if hold_headers_until_first_chunk:
+                stream = await self._start_stream(stream, raw_req)
+            return stream
+        return response_or_generator
+
+    def _finish_request(self, req: UCompletionRequest,
+                        hooks: RawRequestResponseHooks) -> None:
+        """Account for a request the service answered."""
+        self._perf_metrics_collector.total_responses.inc()
+
+    def _finish_failed_request(
+            self, error: Exception, req: UCompletionRequest,
+            hooks: Optional[RawRequestResponseHooks]) -> Optional[Response]:
+        """Answer a failed request through _handle_exception.
+
+        Must be called while ``error`` is being handled: _handle_exception logs
+        with traceback.format_exc(). Raises HTTPException in most cases, returns
+        a JSONResponse for worker errors that carry a machine-readable code, and
+        returns None after an engine fatal error (SIGINT already sent).
+        """
+        return self._handle_exception(error)
+
+    def _serialize_response(
+            self, req: UCompletionRequest,
+            response_or_generator: UCompletionResponseOrGenerator) -> Response:
+        """The HTTP response of the OpenAI routes."""
+        if req.stream:
+            return StreamingResponse(
+                content=response_or_generator,
+                media_type="text/event-stream")
+        # by_alias: e.g. text.format.schema goes out under its wire name.
+        return JSONResponse(
+            content=response_or_generator.model_dump(by_alias=True))
+
+    @staticmethod
+    async def _start_stream(
+            stream: AsyncGenerator[str | bytes, None],
+            raw_request: Request) -> AsyncGenerator[str | bytes, None]:
+        """Pull a relayed stream's first chunk before the response headers go out.
+
+        A worker that fails before its first chunk then raises here and becomes an
+        HTTP error response instead of a 200 whose body is cut off. The returned
+        relay is already started, so closing it before its first chunk still closes
+        `stream` and releases the request's routing state.
+
+        Args:
+            stream: The relayed response stream from the disaggregated service.
+            raw_request: The client request whose disconnect cancels the wait.
+
+        Returns:
+            `stream` itself when it is already exhausted; otherwise a started
+            relay that yields the first chunk and then the rest of `stream`.
+
+        Raises:
+            _ClientDisconnected: The client left before the first chunk;
+                `stream` is closed.
+        """
+        async def wait_for_disconnect() -> None:
+            while True:
+                message = await raw_request.receive()
+                if message["type"] == "http.disconnect":
+                    return
+
+        first_chunk_task = asyncio.ensure_future(anext(stream))
+        disconnect_task = asyncio.create_task(wait_for_disconnect())
+        handed_off = False
+        try:
+            done, _ = await asyncio.wait(
+                (first_chunk_task, disconnect_task),
+                return_when=asyncio.FIRST_COMPLETED)
+            if disconnect_task in done:
+                disconnect_task.result()
+                raise _ClientDisconnected()
+            try:
+                first_chunk = first_chunk_task.result()
+            except StopAsyncIteration:
+                return stream
+
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+
+            async def relay() -> AsyncGenerator[str | bytes, None]:
+                async with aclosing(stream):
+                    yield b""  # Consumed below to enter the cleanup scope.
+                    yield first_chunk
+                    async for chunk in stream:
+                        yield chunk
+
+            relayed = relay()
+            await anext(relayed)
+            handed_off = True
+            return relayed
+        finally:
+            if not handed_off:
+                for task in (first_chunk_task, disconnect_task):
+                    if not task.done():
+                        task.cancel()
+                # A generator cannot be closed while its first anext is running.
+                await asyncio.gather(first_chunk_task,
+                                     disconnect_task,
+                                     return_exceptions=True)
+                await stream.aclose()
 
     async def anthropic_messages(self, request: AnthropicMessagesRequest,
                                  raw_request: Request) -> Response:
@@ -478,13 +646,14 @@ class OpenAIDisaggServer:
                                             400)
 
         try:
+            # The reframed stream pings until the first chunk, so its headers go
+            # out at once; a failure before that chunk ends in an error event.
             openai_response = await self._wrap_entry_point(
-                self._service.openai_chat_completion)(chat_request, raw_request)
+                self._service.openai_chat_completion,
+                hold_headers_until_first_chunk=False)(chat_request,
+                                                      raw_request)
         except HTTPException as e:
-            error_type = ("invalid_request_error"
-                          if 400 <= e.status_code < 500 else "api_error")
-            return anthropic_error_response(str(e.detail), error_type,
-                                            e.status_code)
+            return anthropic_chat_error_response(str(e.detail), e.status_code)
 
         # The reply is named after the disaggregated request rather than the
         # worker's own id for it (see anthropic_message_id).
@@ -506,9 +675,10 @@ class OpenAIDisaggServer:
                            or payload.get("error") or json.dumps(payload))
             except (json.JSONDecodeError, AttributeError, TypeError):
                 message = "Internal server error"
-            error_type = ("invalid_request_error"
-                          if 400 <= status < 500 else "api_error")
-            return anthropic_error_response(str(message), error_type, status)
+            # The context phase never streams, so a context worker's over-length
+            # rejection arrives here, before any stream, for a streamed request
+            # too.
+            return anthropic_chat_error_response(str(message), status)
 
         try:
             chat_response = ChatCompletionResponse(
@@ -604,6 +774,12 @@ class OpenAIDisaggServer:
             self._perf_metrics_collector.http_exceptions.inc()
             logger.error(f"HTTPException {exception.status_code} {exception.detail}: ", traceback.format_exc())
             raise exception
+        elif isinstance(exception, NoGenerationSeatError):
+            # Overload (no generation seat in time, or shutdown): the client
+            # should retry, so 503 without a traceback.
+            self._perf_metrics_collector.http_exceptions.inc()
+            logger.warning(f"Generation request rejected: {exception}")
+            raise HTTPException(status_code=503, detail=str(exception)) from exception
         elif isinstance(exception, UnusedChatTemplateKwargsError):
             # Raised while this server tokenizes a chat request for routing.
             # It is a client mistake (a chat_template_kwargs key the template
@@ -635,7 +811,29 @@ class OpenAIDisaggServer:
                                 port=port,
                                 log_level=logger.level,
                                 timeout_keep_alive=keep_alive_timeout)
-        await create_uvicorn_server(config).serve(sockets=sockets)
+        server = create_uvicorn_server(config)
+        if not isinstance(self._coordinator, DisaggCoordinatorService):
+            await server.serve(sockets=sockets)
+            return
+        watcher = asyncio.create_task(
+            self._fail_seat_waiters_at_shutdown(server))
+        try:
+            await server.serve(sockets=sockets)
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    async def _fail_seat_waiters_at_shutdown(self,
+                                             server: uvicorn.Server) -> None:
+        """Fail the requests waiting for a generation seat once shutdown begins.
+
+        uvicorn's graceful shutdown waits for every request in flight, so the
+        lifespan teardown that also fails them would run only after they got a
+        seat or their KV transfer deadline (as in ``CoordinatorServer``).
+        """
+        while not server.should_exit:
+            await asyncio.sleep(SHUTDOWN_POLL_S)
+        await self._coordinator.fail_seat_waiters()
 
     async def _sync_server_clock(self, server: str):
         """ Sync the ctx/gen server's steady clock with the disagg-server's steady clock (in case NTP service is not running).

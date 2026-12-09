@@ -49,6 +49,8 @@ class Stage:
 
 @dataclass
 class Block:
+    # The test-db context (top-level YAML key) holding the block, i.e. the test list a stage
+    # names. A YAML file may hold several contexts; for a single-context file this is its stem.
     yaml_stem: str
     block_index: int
     condition: dict
@@ -60,6 +62,10 @@ class Block:
 # the lookup must hit either form so we normalize on both sides.
 _TEST_ID_SUFFIX_RE = re.compile(r"\s+(SKIP|TIMEOUT)\b.*$")
 
+# ISOLATION is an execution directive, not part of the pytest identity. Match
+# only the trailing token so a quoted -k expression containing it stays intact.
+_TEST_ID_ISOLATION_SUFFIX_RE = re.compile(r"\s+ISOLATION$")
+
 # Strip leading `full:<gpu>/` platform prefix used in waives.txt.
 _TEST_ID_PREFIX_RE = re.compile(r"^full:[^/]+/")
 
@@ -67,7 +73,7 @@ _TEST_ID_PREFIX_RE = re.compile(r"^full:[^/]+/")
 def normalize_test_id(test_id: str) -> str:
     """Canonical form for cross-referencing test-db YAML and waives.txt.
 
-    Strips trailing `SKIP`/`TIMEOUT` annotations, trailing `# comment`, and
+    Strips trailing `SKIP`/`TIMEOUT`/`ISOLATION` annotations, trailing `# comment`, and
     leading `full:<gpu>/` prefix. `YAMLIndex` indexes both the raw and the
     normalized form; `rules.waives_rule` looks up by this normalization.
     """
@@ -75,6 +81,7 @@ def normalize_test_id(test_id: str) -> str:
     s = _TEST_ID_SUFFIX_RE.sub("", s).strip()
     if "#" in s:
         s = s.split("#", 1)[0].strip()
+    s = _TEST_ID_ISOLATION_SUFFIX_RE.sub("", s)
     return _TEST_ID_PREFIX_RE.sub("", s)
 
 
@@ -82,7 +89,7 @@ def normalize_test_id(test_id: str) -> str:
 # spec. Used to peel `-k "..."` / `-m "..."` off so the bare path/node-id can
 # be indexed as an additional lookup key — that lets a fine-grained waive id
 # match a coarse YAML entry like `dir/x.py -k "deepseek"`.
-_PYTEST_OPTION_RE = re.compile(r"\s+-[a-zA-Z]\b")
+_PYTEST_OPTION_RE = re.compile(r"\s+(?:-[a-zA-Z]\b|--[a-zA-Z][\w-]*\b)")
 
 
 def _strip_pytest_options(s: str) -> str:
@@ -90,6 +97,7 @@ def _strip_pytest_options(s: str) -> str:
 
     `dir/x.py -k "deepseek"`        -> `dir/x.py`
     `x.py::test_y -m "gpu1"`        -> `x.py::test_y`
+    `dir --ignore=dir/other`       -> `dir`
     `x.py`                          -> `x.py`  (unchanged)
     """
     m = _PYTEST_OPTION_RE.search(s)
@@ -130,6 +138,7 @@ def _iter_parent_ids(test_id: str):
 _K_VALUE_RE = re.compile(r'\s+-k\s+"([^"]*)"')
 _M_FLAG_RE = re.compile(r"\s+-m\b")
 _K_RESERVED_WORDS = {"and", "or", "not"}
+_IGNORE_VALUE_RE = re.compile(r"""\s+--ignore(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))""")
 
 
 def _extract_k_keyword(entry: str) -> Optional[str]:
@@ -141,8 +150,9 @@ def _extract_k_keyword(entry: str) -> Optional[str]:
 def _entry_applies_to_waive(entry: str, waive_id: str) -> bool:
     """Best-effort check: would this entry's pytest options run the waived test.
 
-    Skips ancestor-level entries whose `-k` filter excludes the waive (e.g.
-    `file.py -k "weights"` shouldn't match a `test_biases[a]` waive).
+    Skips entries whose `--ignore` paths contain the waived test or whose
+    `-k` filter excludes it (e.g. `file.py -k "weights"` shouldn't match a
+    `test_biases[a]` waive).
 
     `-k "<expr>"`: extract identifier tokens, drop boolean operators, accept
                    if any remaining token appears in waive id.
@@ -150,9 +160,13 @@ def _entry_applies_to_waive(entry: str, waive_id: str) -> bool:
                    from the test id string alone).
     No options:    always accept.
     """
+    for match in _IGNORE_VALUE_RE.finditer(entry):
+        ignored_path = next(path for path in match.groups() if path is not None)
+        if _target_in_filter_subtree(_entry_target(waive_id), ignored_path.removeprefix("./")):
+            return False
     kw = _extract_k_keyword(entry)
     if kw is None:
-        return True  # no -k → unconstrained
+        return True
     tokens = re.findall(r"[A-Za-z_]\w*", kw)
     real = [t for t in tokens if t.lower() not in _K_RESERVED_WORDS]
     if not real:
@@ -247,9 +261,14 @@ class YAMLIndex:
         return idx
 
     def _load_one(self, yml_path: Path) -> None:
-        yaml_stem = yml_path.stem
+        """Index every test-db context (top-level key) that `yml_path` defines."""
         data = yaml.safe_load(yml_path.read_text()) or {}
-        blocks_data = data.get(yaml_stem, []) or []
+        for context, blocks_data in data.items():
+            if context != "version" and isinstance(blocks_data, list):
+                self._load_context(context, blocks_data)
+
+    def _load_context(self, yaml_stem: str, blocks_data: list) -> None:
+        """Index the blocks of context `yaml_stem` and map each of their tests to its blocks."""
         for i, block_data in enumerate(blocks_data):
             if not isinstance(block_data, dict):
                 continue
@@ -285,53 +304,35 @@ class YAMLIndex:
                     if head:
                         self._yaml_first_components.add(head)
 
-    def find_match_for_waive(self, waive_id: str) -> Optional[tuple[str, list[Block]]]:
-        """Walk up the pytest parent chain; first level with a match wins.
+    def find_matches_for_waive(
+        self, waive_id: str, *, per_context: bool = False
+    ) -> list[tuple[Block, str]]:
+        """Return each matching block and its most-specific filter prefix.
 
-        Returns (level, blocks) for the first level whose YAML index has at
-        least one matching entry, or None when even the root level misses.
-
-        Detail:
-            (level, blocks): `level` is the YAML target string where the match
-                            was found; `blocks` are the affected blocks at
-                            that level.
-            None:            no level matched all the way to the root —
-                            caller should treat as fallback (CBTS exits,
-                            baseline runs).
-
-        An entry "matches" at a level when its target (after stripping pytest
-        options) equals the level AND its `-k` filter (if any) actually applies
-        to the waive id.
+        Walk from the test id toward its ancestors, retaining every block at
+        the first matching level. With ``per_context``, continue searching for
+        contexts without a match so a narrower registration in one test list
+        cannot hide a broader registration in another.
         """
-        # Step 1+2: normalize the waive id, strip [params] to get the start.
-        #   `file.py::TestC::test_m[a-b]` → `file.py::TestC::test_m`
-        #   `file.py::TestC::test_m`      → unchanged (already at function level)
-        #   `file.py::TestC`              → unchanged (class)
-        #   `file.py`                     → unchanged (file)
-        target = _strip_pytest_options(normalize_test_id(waive_id))
-        if "[" in target:
-            target = target.rsplit("[", 1)[0]
-
-        # Step 3: walk up until something matches.
-        for level in [target, *_iter_parent_ids(target)]:
-            candidates = self._test_to_blocks.get(level, [])
-            matched: list[Block] = []
-            seen_keys: set[tuple[str, int]] = set()
-            for block in candidates:
+        target = _entry_target(waive_id)
+        matches: list[tuple[Block, str]] = []
+        matched_contexts: set[str] = set()
+        for level in (target, *_iter_parent_ids(target)):
+            matched_blocks: dict[tuple[str, int], Block] = {}
+            for block in self._test_to_blocks.get(level, []):
                 key = (block.yaml_stem, block.block_index)
-                if key in seen_keys:
+                if block.yaml_stem in matched_contexts or key in matched_blocks:
                     continue
-                # Verify at least one entry in this block has canonical
-                # target == level AND its -k constraint (if any) applies to
-                # the waive. Canonical = strip pytest options and [params].
-                for raw in block.tests:
-                    if _entry_target(raw) == level and _entry_applies_to_waive(raw, waive_id):
-                        matched.append(block)
-                        seen_keys.add(key)
-                        break
-            if matched:
-                return level, matched
-        return None
+                if any(
+                    _entry_target(entry) == level and _entry_applies_to_waive(entry, waive_id)
+                    for entry in block.tests
+                ):
+                    matched_blocks[key] = block
+            matches.extend((block, level) for block in matched_blocks.values())
+            if matched_blocks and not per_context:
+                break
+            matched_contexts.update(stem for stem, _ in matched_blocks)
+        return matches
 
     def git_path_to_yaml_key(self, git_path: str) -> Optional[str]:
         """Translate a repo-relative git path to its YAML namespace form.
@@ -433,6 +434,14 @@ _STAGE_ENTRY_RE = re.compile(
 # Used to track which cpu_arch bucket the stage entries below belong to.
 _MAP_OPEN_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[\s*$")
 
+# Literal calls to the Groovy stage generator, including optional execution/schedule args.
+_STAGE_BUILDER_RE = re.compile(
+    r'(?P<var>\w+)\s*\+=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
+    r'\s*"[^"]+"\s*,\s*"(?P<yml>[^"]+)"\s*,'
+    r"\s*(?P<total_splits>\d+)\s*,\s*(?P<gpu_count>\d+)\s*,\s*\d+"
+    r"(?:\s*,\s*(?:true|false|\d+))*\s*\)"
+)
+
 
 def _classify_map_var(var_name: str) -> Optional[str]:
     """Map a Groovy variable name to cpu_arch bucket, or None if unknown."""
@@ -522,10 +531,10 @@ def parse_stages_from_groovy(
     stages: dict[str, Stage] = {}
     current_arch: Optional[str] = None
 
-    for line in groovy_path.read_text().splitlines():
-        # Skip commented-out lines: disabled stage configs must not be parsed.
-        if line.lstrip().startswith("//"):
-            continue
+    source = "\n".join(
+        line for line in groovy_path.read_text().splitlines() if not line.lstrip().startswith("//")
+    )
+    for line in source.splitlines():
         open_match = _MAP_OPEN_RE.search(line.rstrip())
         if open_match:
             # Reset on every map opening — including unfamiliar ones — so a
@@ -553,6 +562,25 @@ def parse_stages_from_groovy(
             total_splits=int(m.group("total_splits") or 1),
             mako=derive_mako_from_stage(stage_name),
         )
+
+    for match in _STAGE_BUILDER_RE.finditer(source):
+        prefix = match.group("stage")
+        if not include_post_merge and "Post-Merge" in prefix:
+            continue
+        for split_id in range(1, int(match.group("total_splits")) + 1):
+            stage_name = (
+                prefix.replace("{split}", str(split_id))
+                if "{split}" in prefix
+                else f"{prefix}-{split_id}"
+            )
+            stages[stage_name] = Stage(
+                name=stage_name,
+                yaml_stem=match.group("yml"),
+                cpu_arch=_classify_map_var(match.group("var")) or "x86",
+                split_id=split_id,
+                total_splits=int(match.group("total_splits")),
+                mako=derive_mako_from_stage(stage_name),
+            )
     return stages
 
 
@@ -735,19 +763,16 @@ def write_filtered_test_db(
 ) -> None:
     """Generate a tmp test-db dir narrowed by CBTS Layer 3.
 
-    Each output YAML contains ONLY the blocks listed in `block_filters` for
-    that stem, with each affected block's `tests:` array filtered to entries
-    in the per-block filter prefix subtree. Unaffected blocks and unaffected
-    YAML files are dropped entirely.
+    Each output YAML is `<context>.yml` for one affected test-db context and
+    contains ONLY the blocks listed in `block_filters` for that context, with
+    each affected block's `tests:` array filtered to entries in the per-block
+    filter prefix subtree. Unaffected blocks and unaffected contexts are
+    dropped entirely.
 
     Two narrowing checks per entry:
       1. Subtree match — entry's target lives under at least one filter prefix
-      2. -k keyword guard — if the entry uses `func -k "K"`, drop it unless
-         `K` would actually run at least one of the waives that resolved to
-         the matching prefix(es). Without this guard, a parent-chain fallback
-         (e.g. waive `func[CUTLASS-fp8-tp4]` -> prefix `func`) over-includes
-         every `-k` variant of `func` even though only `-k "CUTLASS"` would
-         pick up the waived test at runtime.
+      2. Options guard — keep the entry if its `--ignore` paths and `-k` filter
+         allow at least one of the test IDs associated with the matching prefixes.
 
     Why drop unaffected blocks rather than write them through unchanged:
     Layer 3's contract is "only run tests touched by the affected blocks". If
@@ -758,7 +783,7 @@ def write_filtered_test_db(
 
     `block_filters` keys: (yaml_stem, block_index) of affected blocks.
     Values: {filter_prefix: {waive_id, ...}} — prefix governs subtree match;
-    waive ids are consulted by the -k keyword guard above.
+    waive ids are consulted by the options guard above.
 
     Safety: if filtering would empty an affected block's tests, the original
     tests are kept (prevents silent skip from typo'd waive ids or granularity
@@ -769,46 +794,69 @@ def write_filtered_test_db(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     affected_stems = {stem for stem, _ in block_filters}
+    context_files = find_context_files(src_dir)
     for stem in sorted(affected_stems):
-        src = src_dir / f"{stem}.yml"
-        if not src.exists():
+        src = context_files.get(stem)
+        if src is None:
             continue
         data = yaml.safe_load(src.read_text()) or {}
-
-        for ctx_key, ctx_blocks in list(data.items()):
-            if not isinstance(ctx_blocks, list):
+        ctx_blocks = data.get(stem)
+        if not isinstance(ctx_blocks, list):
+            continue
+        new_blocks = []
+        for i, block_data in enumerate(ctx_blocks):
+            if not isinstance(block_data, dict):
                 continue
-            new_blocks = []
-            for i, block_data in enumerate(ctx_blocks):
-                if not isinstance(block_data, dict):
+            key = (stem, i)
+            if key not in block_filters:
+                # Drop unaffected blocks (see docstring rationale).
+                continue
+            original = block_data.get("tests") or []
+            prefix_to_waives = block_filters[key]
+            kept = []
+            for t in original:
+                matched_waives: set[str] = set()
+                for prefix, waives in prefix_to_waives.items():
+                    if _entry_in_filter_subtree(t, prefix):
+                        matched_waives |= waives
+                if not matched_waives:
                     continue
-                key = (stem, i)
-                if key not in block_filters:
-                    # Drop unaffected blocks (see docstring rationale).
-                    continue
-                original = block_data.get("tests") or []
-                prefix_to_waives = block_filters[key]
-                kept = []
-                for t in original:
-                    matched_waives: set[str] = set()
-                    for prefix, waives in prefix_to_waives.items():
-                        if _entry_in_filter_subtree(t, prefix):
-                            matched_waives |= waives
-                    if not matched_waives:
-                        continue
-                    # -k keyword guard: drop entries whose `-k` filter
-                    # excludes every matching waive. Entries without `-k`
-                    # are always kept (`_entry_applies_to_waive` returns
-                    # True when no keyword is present).
-                    if any(_entry_applies_to_waive(t, w) for w in matched_waives):
-                        kept.append(t)
-                # Safety: empty filter result → fallback to original (prevents
-                # silent skip from typo'd waive ids or granularity mismatch).
-                if kept:
-                    block_data["tests"] = kept
-                new_blocks.append(block_data)
-            data[ctx_key] = new_blocks
+                # Keep entries whose options allow at least one matching waive.
+                if any(_entry_applies_to_waive(t, w) for w in matched_waives):
+                    kept.append(t)
+            # Safety: empty filter result → fallback to original (prevents
+            # silent skip from typo'd waive ids or granularity mismatch).
+            if kept:
+                block_data["tests"] = kept
+            new_blocks.append(block_data)
 
-        (output_dir / src.name).write_text(
-            yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-        )
+        write_context_file(output_dir, data, stem, new_blocks)
+
+
+def find_context_files(test_db_dir: Path) -> dict[str, Path]:
+    """Map each test-db context (top-level key) to the YAML file that defines it.
+
+    A file may define several contexts, so a context is not looked up by file name.
+    """
+    files: dict[str, Path] = {}
+    for yml_path in sorted(test_db_dir.glob("*.yml")):
+        data = yaml.safe_load(yml_path.read_text()) or {}
+        for context, blocks in data.items():
+            if context != "version" and isinstance(blocks, list):
+                files[context] = yml_path
+    return files
+
+
+def write_context_file(output_dir: Path, source_data: dict, context: str, blocks: list) -> None:
+    """Write `<context>.yml` holding only the `version` key and `context`.
+
+    A stage finds its narrowed test list by its context name: renderTestDB looks for
+    `<testList>.yml` in the override directory.
+    """
+    out: dict = {}
+    if "version" in source_data:
+        out["version"] = source_data["version"]
+    out[context] = blocks
+    (output_dir / f"{context}.yml").write_text(
+        yaml.safe_dump(out, sort_keys=False, default_flow_style=False)
+    )

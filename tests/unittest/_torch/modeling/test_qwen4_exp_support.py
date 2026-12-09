@@ -3,6 +3,7 @@
 
 import json
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -156,6 +157,144 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
     assert config.text_config.architectures == ["Qwen4ExpForCausalLM"]
     assert config.vision_config.model_type == "qwen4_exp_vision"
     assert config.vision_config.out_hidden_size == config.text_config.hidden_size
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("language_model_only", [False, True])
+def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_only) -> None:
+    """Resolve qwen4_moe release checkpoints through AutoConfig and load_pretrained_config."""
+    from transformers import AutoConfig
+
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
+
+    text_config = {**_text_config_dict(), "model_type": "qwen4_moe_text"}
+    text_config.pop("architectures")
+    config_dict = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    auto_config = AutoConfig.from_pretrained(str(tmp_path))
+    assert isinstance(auto_config, Qwen4ExpConfig)
+    assert resolve_top_level_model_type(auto_config) == "qwen4_exp"
+
+    config = load_pretrained_config(str(tmp_path))
+
+    if language_model_only:
+        assert isinstance(config, Qwen4ExpTextConfig)
+        assert config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForCausalLM"]
+        assert resolve_top_level_model_type(config) == "qwen4_exp_text"
+    else:
+        assert isinstance(config, Qwen4ExpConfig)
+        assert config.model_type == "qwen4_exp"
+        assert config.text_config.model_type == "qwen4_exp_text"
+        assert config.architectures == ["Qwen4ExpForConditionalGeneration"]
+        assert config.vision_config.model_type == "qwen4_exp_vision"
+        assert resolve_top_level_model_type(config) == "qwen4_exp"
+
+
+@pytest.mark.cpu_only
+def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
+    """Resolve qwen4_moe to the same multimodal placeholders as qwen4_exp."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
+
+    for modality in ("image", "video"):
+        assert registry.is_valid("qwen4_moe", modality)
+        assert registry.get_placeholder("qwen4_moe", modality) == registry.get_placeholder(
+            "qwen4_exp", modality
+        )
+    assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
+        "qwen4_exp"
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("language_model_only", [False, True])
+def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only: bool) -> None:
+    """Preserve layer and top-level MTP exclusions in both checkpoint loader modes.
+
+    Args:
+        tmp_path: Directory for the synthetic checkpoint configuration.
+        language_model_only: Whether to load only the checkpoint's text model.
+    """
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import _normalize_qwen35_exclude_modules
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    text_config = _text_config_dict()
+    config_dict = {
+        "model_type": "qwen4_exp",
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_exp_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+        "quantization_config": {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": [
+                "model.language_model.layers.0.mlp.shared_expert.down_proj",
+                "model.visual.blocks.0.attn.qkv",
+                "mtp.layers.0.mlp.shared_expert.down_proj",
+                "mtp.layers.0.self_attn.q_proj",
+                "mtp.fc_embedding",
+                "mtp.fc_hidden",
+                "mtp.hyper_connection_mixer.input_mix_weight_down",
+                "mtp.hyper_connection_mixer.input_mix_weight_up",
+            ],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    model_config = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    _normalize_qwen35_exclude_modules(model_config)
+
+    quant_config = model_config.quant_config
+    mtp_layer = text_config["num_hidden_layers"]
+    assert quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+    assert quant_config.is_module_excluded_from_quantization(
+        "model.layers.0.mlp.shared_expert.down_proj"
+    )
+    assert not quant_config.is_module_excluded_from_quantization("model.visual.blocks.0.attn.qkv")
+    assert not quant_config.is_module_excluded_from_quantization("model.layers.0.mlp.experts")
+    assert not quant_config.is_module_excluded_from_quantization(
+        f"model.layers.{mtp_layer}.mlp.experts"
+    )
+    assert quant_config.is_module_excluded_from_quantization(
+        f"model.layers.{mtp_layer}.mlp.shared_expert.down_proj"
+    )
+    assert quant_config.is_module_excluded_from_quantization(
+        f"model.layers.{mtp_layer}.self_attn.q_proj"
+    )
+    for module_name in (
+        "fc_embedding",
+        "fc_hidden",
+        "shared_head.hyper_connection_mixer.input_mix_weight_down",
+        "shared_head.hyper_connection_mixer.input_mix_weight_up",
+    ):
+        assert quant_config.is_module_excluded_from_quantization(
+            f"model.layers.{mtp_layer}.{module_name}"
+        )
 
 
 def test_vision_attention_does_not_inherit_text_sparse_config(monkeypatch) -> None:
@@ -486,7 +625,7 @@ def test_model_forward_aborts_unconsumed_ple_prefetch(monkeypatch) -> None:
     monkeypatch.setattr(
         Qwen4ExpModel,
         "_prepare_ple_state",
-        lambda *args, **kwargs: (object(), object(), object()),
+        lambda *args, **kwargs: (object(), object(), object(), object()),
     )
 
     with pytest.raises(RuntimeError, match="simulated layer failure"):
@@ -719,6 +858,42 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
 
 
+@pytest.mark.parametrize(
+    "is_draft,payload",
+    [(False, 2 * 64 + 12), (True, 64 + 12)],
+    ids=["target", "separate-mtp-draft"],
+)
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft: bool, payload: int) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    fields = _text_config_dict()
+    fields["layer_types"] *= 2
+    fields["num_hidden_layers"] = len(fields["layer_types"])
+    config = Qwen4ExpTextConfig.from_dict(fields)
+
+    def slope(sparse: QSASparseAttentionConfig | None) -> int:
+        model_config = SimpleNamespace(
+            pretrained_config=config, quant_config=None, sparse_attention_config=sparse
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config,
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            max_batch_size=2,
+            tokens_per_block=32,
+            kv_cache_config=KvCacheConfig(),
+            spec_config=MTPDecodingConfig(max_draft_len=3),
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=True,
+        )[0]
+
+    delta = slope(QSASparseAttentionConfig()) - slope(None)
+    assert payload <= delta <= payload + 1
+
+
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
         PLE_CONV_STATE,
@@ -753,6 +928,7 @@ def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     manager._ple_conv_state_dtype = torch.bfloat16
     manager._ple_ngram_contexts = {}
     manager._ple_conv_states = {}
+    manager._ple_speculative_records = {}
     manager.layer_offsets = {1: 0}
 
     manager._setup_ple_states(num_state_slots=12)
@@ -1484,37 +1660,6 @@ def test_mtp3_reuses_one_checkpoint_layer(monkeypatch) -> None:
     assert created == [config.num_hidden_layers]
 
 
-def test_mtp_worker_commits_hybrid_target_state(monkeypatch) -> None:
-    from tensorrt_llm._torch.speculative import mtp as mtp_module
-
-    captured = {}
-
-    class _FakeMambaHybridCacheManager:
-        def update_mamba_states(self, **kwargs) -> None:
-            assert self is manager
-            captured.update(kwargs)
-
-    monkeypatch.setattr(mtp_module, "MambaHybridCacheManager", _FakeMambaHybridCacheManager)
-    manager = _FakeMambaHybridCacheManager()
-    worker = object.__new__(mtp_module.MTPWorker)
-    nn.Module.__init__(worker)
-    worker._auxiliary_state_handlers = []
-    worker._is_mamba_hybrid_cache = None
-    state_indices = torch.tensor([3], dtype=torch.int32)
-    accepted = torch.tensor([2], dtype=torch.int32)
-    attn_metadata = SimpleNamespace(
-        num_contexts=0,
-        kv_cache_manager=manager,
-        mamba_metadata=SimpleNamespace(state_indices=state_indices),
-    )
-
-    worker._commit_target_mamba_states(attn_metadata, accepted, batch_size=1)
-
-    assert captured["attn_metadata"] is attn_metadata
-    assert captured["num_accepted_tokens"] is accepted
-    assert captured["state_indices"] is state_indices
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_ple_prefill_reuses_prepared_device_metadata(monkeypatch) -> None:
     from tensorrt_llm._torch.models import modeling_qwen4_exp
@@ -1550,7 +1695,7 @@ def test_ple_prefill_reuses_prepared_device_metadata(monkeypatch) -> None:
     monkeypatch.setattr(
         Qwen4ExpModel,
         "_resolve_ple_pools",
-        lambda self, *args: (conv_state, ngram_context),
+        lambda self, *args: (conv_state, ngram_context, None),
     )
 
     seq_lens = torch.tensor([2, 3], dtype=torch.int32)

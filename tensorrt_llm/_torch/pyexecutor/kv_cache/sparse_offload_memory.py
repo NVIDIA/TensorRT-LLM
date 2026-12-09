@@ -46,7 +46,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Sequence
 
 from tensorrt_llm.math_utils import ceil_div, pad_up
-from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, SparseCacheConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    CacheTier,
+    SparseCacheConfig,
+    _introspection,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -72,6 +77,11 @@ SPARSE_ARENA_ALIGNMENT = 256
 _SPARSE_ARENA_TAIL_UNITS = 128
 # Every arena and Batch index array holds 32-bit entries (int32_t or uint32_t).
 _INDEX_BYTES = 4
+# A lease's validity array holds one byte per entry, a bit for each chunk of its unit.
+_VALIDITY_BYTES = 1
+# Arrays of a step work list: the row, unit ordinal, arena slot and chunk mask of each
+# entry. A restore list is never given masks but has its mask array carved all the same.
+_WORK_LIST_ARRAYS = 4
 # A Batch row holds two watermarks, history length and capacity.
 _BATCH_WATERMARKS_PER_ROW = 2
 # Pinned host memory is mapped in whole pages of this many bytes.
@@ -132,20 +142,24 @@ class SparseArenaShape:
     def lease_metadata_bytes(self) -> int:
         """Bytes of one lease's residency and eviction state.
 
-        One word per entry: the unit it holds and when that unit was last used.
+        One word per entry, holding the unit it holds and when that unit was last used,
+        then one validity byte per entry, naming which of the unit's chunks its cell
+        holds. Each array is aligned on its own.
 
         The reservation only. A step's work lists belong to the Batch, not to a lease:
         they are sized by the batch and reused by whichever requests are seated.
         """
-        return _index_array_bytes(self.entries)
+        return _index_array_bytes(self.entries) + pad_up(
+            _VALIDITY_BYTES * self.entries, SPARSE_ARENA_ALIGNMENT
+        )
 
     @property
     def lease_bytes(self) -> int:
         """GPU bytes one lease adds to the arena."""
         return self.cells_per_buffer * sum(self.cell_bytes) + self.lease_metadata_bytes
 
-    def arena_bytes(self, max_leases: int) -> int:
-        """Return the GPU bytes of an arena sized for ``max_leases`` leases."""
+    def layout_bytes(self, max_leases: int) -> int:
+        """Return the bytes of pool cells, tails, shared tables and per-lease state."""
         # One region per pool. Buffers of one cell size share a pool, so a region
         # holds every lease's cells of every buffer of that size, then one fixed
         # over-read tail. The tail is not part of any lease's usable capacity.
@@ -168,6 +182,15 @@ class SparseArenaShape:
         )
         shared = sum(_index_array_bytes(n) for n in shared_arrays)
         return cell_regions + shared + max_leases * self.lease_metadata_bytes
+
+    def arena_bytes(self, max_leases: int) -> int:
+        """Return this arena's fully mapped device bytes, or zero when no rows are allocated."""
+        if max_leases <= 0:
+            return 0
+        layout = self.layout_bytes(max_leases)
+        # ArenaMemory chooses its GPU chunk size from this layout, not the total device quota.
+        chunk = _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, layout)
+        return pad_up(layout, chunk)
 
 
 def _fetched_sparse_buffers(layer: LayerConfig) -> list[BufferConfig]:
@@ -239,15 +262,16 @@ def sparse_arena_shapes(
                 layer.sparse_cache.num_selected_blocks,
                 layer.sparse_cache.max_cached_units,
                 sparse_units_per_page(layer.sparse_cache.unit_tokens, tokens_per_block),
+                layer.sparse_cache.include_partial_units,
             )
             for layer in grouped_layers
         }
         if len(geometries) > 1:
             raise ValueError(
                 "Layers sharing a life cycle must declare the same sparse_cache; they share "
-                f"one arena. Got (selected, cached, units per page) {sorted(geometries)}."
+                f"one arena. Got (selected, cached, units per page, partial units) {sorted(geometries)}."
             )
-        ((_, max_cached_units, units_per_page),) = geometries
+        ((_, max_cached_units, units_per_page, _),) = geometries
         # An unset selection_id reads as the layer's own, so a layer that names
         # nothing keeps a row to itself and only an explicit id merges two.
         selections = {
@@ -415,6 +439,8 @@ class SparseBatchShape:
         index_table_entries: Entries of the converted index tables, summed over the
             tables; each entry is a page table's worth of indices. Required for the same
             reason as ``layer_counts``.
+        partial_unit_groups: Life cycles that restore a partially filled unit on
+            reservation, requiring one write-preparation restore entry per row.
     """
 
     num_life_cycles: int
@@ -424,6 +450,7 @@ class SparseBatchShape:
     layer_counts: tuple[int, ...]
     flush_capacities: tuple[int, ...]
     index_table_entries: int
+    partial_unit_groups: int = 0
 
     @property
     def block_bytes(self) -> int:
@@ -470,10 +497,10 @@ class SparseBatchShape:
         """Device bytes of a step's work arrays, for the fetch and the write-back both.
 
         Per life cycle and row: one entry per selected unit, a miss count and the unit
-        in flight. Then the two compacted work lists, which carry a row, an ordinal and
-        a slot per entry plus one total per list: one list for the fetch, sized for every
-        row missing its whole selection, and one per layer for the write-back, sized by
-        the step's token budget.
+        in flight. Then the two compacted work lists, which carry a row, an ordinal, a
+        slot and a chunk mask per entry plus one total per list: one list for the fetch,
+        sized for every row missing its whole selection, and one per layer for the
+        write-back, sized by the step's token budget.
         """
         rows = self.max_batch_size
         total = 0
@@ -481,10 +508,10 @@ class SparseBatchShape:
             self.selection_widths, self.layer_counts, self.flush_capacities, strict=True
         ):
             total += rows * (width + 1 + _SPARSE_MAX_FLUSH_UNITS)
-            total += 3 * rows * width + 1
-            total += num_layers * (3 * flush_capacity + 1)
+            total += _WORK_LIST_ARRAYS * rows * width + 1
+            total += num_layers * (_WORK_LIST_ARRAYS * flush_capacity + 1)
             total += rows * num_layers
-        return _INDEX_BYTES * total
+        return _INDEX_BYTES * (total + _WORK_LIST_ARRAYS * rows * self.partial_unit_groups)
 
 
 def sparse_batch_shape(
@@ -538,6 +565,9 @@ def sparse_batch_shape(
         index_table_entries=sum(
             index_table_entries(grouped_layers) for grouped_layers in fetch_groups
         ),
+        partial_unit_groups=sum(
+            group[0].sparse_cache.include_partial_units for group in fetch_groups
+        ),
     )
 
 
@@ -579,6 +609,7 @@ def sparse_cache_config(
     tokens_per_block: int,
     gpu_cache_factor: float,
     selection_id: int | None = None,
+    include_partial_units: bool = False,
 ) -> SparseCacheConfig:
     """Return a layer's sparse fetch path whose cache holds ``gpu_cache_factor`` selections.
 
@@ -600,6 +631,8 @@ def sparse_cache_config(
             layers an indexer selects for, and those layers must agree on every
             other argument here. None, the default, means the layer selects for
             itself; a layer that names nothing never shares.
+        include_partial_units: Restore a growing block's prefix on reservation and
+            write it back after each token, rather than waiting for a complete unit.
     """
     if unit_tokens is not None and (unit_tokens <= 0 or tokens_per_block % unit_tokens):
         raise ValueError(
@@ -614,6 +647,7 @@ def sparse_cache_config(
         # page is one of them. None is this helper's convenience, not the config's.
         unit_tokens=tokens_per_block // units_per_page,
         selection_id=selection_id,
+        include_partial_units=include_partial_units,
     )
 
 
@@ -910,18 +944,23 @@ def solve_sparse_offload_capacity(
         "host": host_pool_bytes // host_bytes_per_request,
         "gpu": gpu_pool_bytes // gpu_bytes_per_request,
     }
-    # The device budget pays for the pools, the arena and the buffers sized for
-    # max_batch_size rows. The arena's shared tables and padding leases are
-    # fixed; every batch slot adds a request's pages, the one lease its seated
-    # cache holds and its rows of those buffers.
+    # Whole chunks make the device cost monotone but not linear in the number of rows.
+    # Test each candidate against the same per-arena backing cost used for the reservation.
     padding_leases = max(0, num_leases - max_batch_size)
-    fixed_arena_bytes = sum(arena.arena_bytes(padding_leases) for arena in arenas)
-    batch_bytes_per_slot = ceil_div(batch_buffer_bytes, max(1, max_batch_size))
-    recommended = min(
-        max(0, gpu_pool_bytes + arena_bytes + batch_buffer_bytes - fixed_arena_bytes)
-        // (gpu_bytes_per_request + lease_bytes + batch_bytes_per_slot),
+    device_budget = gpu_pool_bytes + arena_bytes + batch_buffer_bytes
+    bytes_per_slot = gpu_bytes_per_request + ceil_div(batch_buffer_bytes, max(1, max_batch_size))
+    low = 0
+    high = min(
+        device_budget // (bytes_per_slot + lease_bytes),
         host_budget_bytes // host_bytes_per_request,
     )
+    while low < high:
+        rows = (low + high + 1) // 2
+        mapped = sum(arena.arena_bytes(rows + padding_leases) for arena in arenas)
+        if rows * bytes_per_slot + mapped <= device_budget:
+            low = rows
+        else:
+            high = rows - 1
     return SparseOffloadCapacity(
         num_tokens=num_tokens,
         max_batch_size=max_batch_size,
@@ -936,7 +975,7 @@ def solve_sparse_offload_capacity(
         lease_bytes=lease_bytes,
         batch_buffer_bytes=batch_buffer_bytes,
         by_limit=by_limit,
-        recommended_max_batch_size=recommended,
+        recommended_max_batch_size=low,
     )
 
 

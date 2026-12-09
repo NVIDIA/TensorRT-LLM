@@ -6,6 +6,7 @@ import collections
 import contextlib
 import unittest
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -14,6 +15,12 @@ import torch
 from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_graphs
 from _torch.pyexecutor.engine_test_utils import _create_request_with_tokens, _make_request_stub
 
+from tensorrt_llm._torch.attention.backends.fp4_mla import graph_resolvers
+from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
+    PackedSplitDecisions,
+    kv_regime_variant,
+    packed_split_variant,
+)
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     DecoderCudaGraphs,
@@ -23,8 +30,64 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import Decoder
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("model_kind", "has_ple"),
+    [
+        ("plain", False),
+        ("text", False),
+        ("text", True),
+        ("vlm", False),
+        ("vlm", True),
+        ("compiled_text", False),
+        ("compiled_text", True),
+        ("compiled_vlm", False),
+        ("compiled_vlm", True),
+    ],
+)
+def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import (
+        Qwen4ExpForCausalLM,
+        Qwen4ExpForConditionalGeneration,
+    )
+
+    model = torch.nn.Identity()
+    if model_kind != "plain":
+        text_model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
+        torch.nn.Module.__init__(text_model)
+        text_model.model = torch.nn.Identity()
+        text_model.model.has_ple = has_ple
+        if model_kind.startswith("compiled"):
+            # Production compiles the decoder inside the causal LM.
+            text_model.model = torch.compile(text_model.model, backend="eager")
+        model = text_model
+        if "vlm" in model_kind:
+            model = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+            torch.nn.Module.__init__(model)
+            model.llm = text_model
+
+    graphs = decoder_graphs(decoder_config(), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    context = _make_request_stub(10, prompt_len=1)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [context]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    blocked = model_kind != "plain" and has_ple
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
 
 
 @pytest.mark.cpu_only
@@ -160,6 +223,27 @@ class SingleTokenContextGraphBatchTestCase(unittest.TestCase):
         self.assertIsNot(graph_batch, batch)
         self.assertEqual(graph_batch.generation_requests, [context])
         self.assertEqual(promoted_ids, frozenset({context.py_request_id}))
+
+    def test_prompt_embeds_row_on_final_token_falls_back(self) -> None:
+        # A decode row embeds the placeholder id, so only a final token without a row is promoted.
+        for row_on_final_token in (True, False):
+            with self.subTest(row_on_final_token=row_on_final_token):
+                context = _make_request_stub(1)
+                mask = [p == context.context_current_position for p in range(4)]
+                if not row_on_final_token:
+                    mask = mask[::-1]
+                context.py_prompt_embeds = build_prompt_embeds([0] * 4, torch.ones(1, 2), mask)[1]
+                batch = ScheduledRequests()
+                batch.context_requests_last_chunk = [context]
+
+                graph_batch, promoted_ids = _make_single_token_context_graph_batch(batch)
+
+                if row_on_final_token:
+                    self.assertIs(graph_batch, batch)
+                    self.assertFalse(promoted_ids)
+                else:
+                    self.assertEqual(graph_batch.generation_requests, [context])
+                    self.assertEqual(promoted_ids, frozenset({context.py_request_id}))
 
     def test_generation_only_request_in_context_list_falls_back(self) -> None:
         context = _make_request_stub(1)
@@ -374,6 +458,322 @@ def test_generation_capture_passes_local_speculation_state(fails: bool) -> None:
 
 
 @pytest.mark.cpu_only
+def test_generation_capture_runs_one_pass_per_kv_regime() -> None:
+    runner = decoder_graphs(
+        decoder_config(max_seq_len=20000),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
+        ),
+    )
+    resource_manager = Mock()
+    warmup_lengths = []
+
+    def create_request(
+        resources: ResourceManager,
+        batch_size: int,
+        draft_len: int,
+        max_seq_len: int,
+        **kwargs: object,
+    ) -> ScheduledRequests:
+        warmup_lengths.append(max_seq_len)
+        return ScheduledRequests()
+
+    def resolver(batch_size: int, draft_len: int) -> tuple[int, ...]:
+        return (8192, 16384, 20096) if batch_size == 2 else (20096,)
+
+    variants = [kv_regime_variant(resolver)]
+    with (
+        patch.object(runner, "_decode_graph_variants", return_value=variants),
+        patch.object(runner, "_get_graphs_to_capture", return_value=[(2, 0), (1, 0)]),
+        patch.object(
+            runner._dummy_requests, "create_cuda_graph_warmup_request", side_effect=create_request
+        ),
+        patch.object(
+            runner._dummy_requests,
+            "release_batch_context",
+            side_effect=lambda request, resources: contextlib.nullcontext(request),
+        ),
+        patch.object(runner, "_forward_warmup", Mock()),
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        runner._capture_generation_cuda_graphs(resource_manager)
+
+    graph_runner = runner.cuda_graph_runner
+    graph_runner.set_graph_variants.assert_called_once_with(tuple(variants))
+    # one pass per regime of the shape, largest first; the warmup request never exceeds the engine's
+    # max_seq_len; a shape with a single regime runs one pass
+    assert warmup_lengths == [20000, 16384, 8192, 20000]
+    pinned = [c.args for c in graph_runner.set_capture_variant.call_args_list]
+    assert pinned == [("kv_regime", value) for value in (20096, 16384, 8192, 20096, None)]
+
+
+@pytest.mark.cpu_only
+def test_generation_capture_runs_one_pass_per_packed_split_variant() -> None:
+    runner = decoder_graphs(
+        decoder_config(max_seq_len=20000),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
+        ),
+    )
+    resource_manager = Mock()
+    warmups = []
+
+    def create_request(
+        resources: ResourceManager,
+        batch_size: int,
+        draft_len: int,
+        max_seq_len: int,
+        **kwargs: object,
+    ) -> ScheduledRequests:
+        warmups.append((batch_size, max_seq_len))
+        return ScheduledRequests()
+
+    variants = [
+        packed_split_variant(
+            PackedSplitDecisions(
+                variants=lambda batch_size, draft_len: (False, True)
+                if batch_size == 2
+                else (True,),
+                decide=lambda batch_size, draft_len, kv_lens: True,
+            )
+        )
+    ]
+
+    with (
+        patch.object(runner, "_decode_graph_variants", return_value=variants),
+        patch.object(runner, "_get_graphs_to_capture", return_value=[(2, 0), (1, 0)]),
+        patch.object(
+            runner._dummy_requests, "create_cuda_graph_warmup_request", side_effect=create_request
+        ),
+        patch.object(
+            runner._dummy_requests,
+            "release_batch_context",
+            side_effect=lambda request, resources: contextlib.nullcontext(request),
+        ),
+        patch.object(runner, "_forward_warmup", Mock()),
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        runner._capture_generation_cuda_graphs(resource_manager)
+
+    graph_runner = runner.cuda_graph_runner
+    graph_runner.set_graph_variants.assert_called_once_with(tuple(variants))
+    # one pass per decision of the shape; a shape with the split graph alone runs one pass
+    assert warmups == [(2, 20000), (2, 20000), (1, 20000)]
+    pinned = [c.args for c in graph_runner.set_capture_variant.call_args_list]
+    assert pinned == [("packed_split", value) for value in (0, 1, 1, None)]
+
+
+def _kv_regimes(
+    runner: DecoderCudaGraphs, resource_manager: Mock, four_x_unavailable: str | None = None
+):
+    """The KV regimes of the FP4 MLA decode on a device that can host the 4x kernel unless a reason says not."""
+    return graph_resolvers.resolve_fp4_mla_kv_regimes(
+        kv_cache_manager=resource_manager.get_resource_manager(None),
+        model=runner.model,
+        mapping=runner.mapping,
+        sm_count_fn=runner._decode_sm_count,
+        four_x_unavailable_fn=lambda: four_x_unavailable,
+    )
+
+
+def _packed_split_decisions(runner: DecoderCudaGraphs, resource_manager: Mock):
+    """The packed split decisions of the FP4 MLA decode, resolved with what the graph component passes."""
+    return graph_resolvers.resolve_fp4_mla_packed_split(
+        kv_cache_manager=resource_manager.get_resource_manager(None),
+        model=runner.model,
+        mapping=runner.mapping,
+        sm_count_fn=runner._decode_sm_count,
+    )
+
+
+@pytest.mark.cpu_only
+def test_packed_split_resolver_resolves_only_for_the_fp4_mla_packed_decode(monkeypatch) -> None:
+    from tensorrt_llm._torch.attention.mla import MLA
+
+    monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_KV", raising=False)
+    mla_layer = Mock(spec=MLA)
+    mla_layer.num_heads_tp = 128
+    model = Mock()
+    model.modules.return_value = [torch.nn.Identity(), mla_layer, mla_layer]
+    runner = decoder_graphs(decoder_config(), model=model)
+    fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])
+    resource_manager = Mock()
+    config_module = "tensorrt_llm._torch.attention.backends.fp4_mla.config"
+
+    # a KV cache without the FP4 MLA page table (every other model) resolves nothing and never
+    # probes the FP4 MLA switches
+    resource_manager.get_resource_manager.return_value = Mock(spec=["max_blocks_per_seq"])
+    with patch(f"{config_module}._fp4_mla_split_on_demand_enabled", return_value=True) as enabled:
+        assert _packed_split_decisions(runner, resource_manager) is None
+    enabled.assert_not_called()
+    resource_manager.get_resource_manager.return_value = fp4_kv_cache_manager
+
+    # TRTLLM_FP4_MLA_SPLIT_ON_DEMAND=0 resolves nothing
+    with patch(f"{config_module}._fp4_mla_split_on_demand_enabled", return_value=False):
+        assert _packed_split_decisions(runner, resource_manager) is None
+
+    with (
+        patch(f"{config_module}._fp4_mla_split_on_demand_enabled", return_value=True),
+        patch(f"{config_module}._fp4_mla_packed_q_enabled", return_value=True),
+        patch.object(runner, "_decode_sm_count", return_value=212),
+    ):
+        resolver = _packed_split_decisions(runner, resource_manager)
+        # q = 4 (4 m-tiles, 26 tasks per wave): an unsplit graph from 18 requests; q = 1 from 71
+        assert resolver.variants(128, 3) == (False, True)
+        assert resolver.variants(16, 3) == (True,)
+        assert resolver.variants(106, 0) == (False, True)
+        assert resolver.variants(70, 0) == (True,)
+        # the step decides on its rows' KV lengths through the plan mirror (tested with the plan)
+        from tensorrt_llm._torch.attention.backends.fp4_mla import packed_plan
+
+        with patch.object(packed_plan, "packed_split_needed", return_value=False) as needed:
+            assert resolver.decide(32, 3, [2048] * 32) is False
+        needed.assert_called_once_with([2048] * 32, query_len=4, m_tiles=4, sm_count=212)
+        # a fixed TRTLLM_FP4_MLA_SPLIT_KV keeps the budget: nothing to key by
+        monkeypatch.setenv("TRTLLM_FP4_MLA_SPLIT_KV", "3")
+        assert _packed_split_decisions(runner, resource_manager) is None
+        monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_KV")
+        # Helix keeps its split budget: nothing to key by
+        with patch.object(runner.mapping, "has_cp_helix", return_value=True):
+            assert _packed_split_decisions(runner, resource_manager) is None
+        # a model without MLA layers has no FP4 MLA decode to key by
+        model.modules.return_value = [torch.nn.Identity()]
+        assert _packed_split_decisions(runner, resource_manager) is None
+        model.modules.return_value = [mla_layer]
+    # the decision only exists behind the packed-Q cutedsl decode
+    with (
+        patch(f"{config_module}._fp4_mla_split_on_demand_enabled", return_value=True),
+        patch(f"{config_module}._fp4_mla_packed_q_enabled", return_value=False),
+    ):
+        assert _packed_split_decisions(runner, resource_manager) is None
+
+
+@pytest.mark.cpu_only
+def test_kv_regime_capture_passes_cover_every_family_a_step_can_key() -> None:
+    capture_passes = graph_resolvers.kv_regime_capture_passes
+    # one warm-up length: every regime below it and the one covering it, largest first
+    assert capture_passes([30080], (12287, 16384, 30080)) == [
+        (30080, 30080),
+        (16384, 16384),
+        (12287, 12287),
+    ]
+    # an engine max_seq_len under a ceiling captures that regime at max_seq_len and nothing above it
+    assert capture_passes([20000], (12287, 16384, 32768, 65536)) == [
+        (20000, 32768),
+        (16384, 16384),
+        (12287, 12287),
+    ]
+    # a sparse short/long split adds the short family in the regime covering the short length only
+    assert capture_passes([30080, 2044], (12287, 16384, 30080)) == [
+        (30080, 30080),
+        (16384, 16384),
+        (12287, 12287),
+        (2044, 12287),
+    ]
+
+
+@pytest.mark.cpu_only
+def test_kv_regime_resolver_resolves_only_for_the_fp4_mla_4x_decode() -> None:
+    from tensorrt_llm._torch.attention.mla import MLA
+
+    mla_layer = Mock(spec=MLA)
+    mla_layer.num_heads_tp = 128
+    model = Mock()
+    model.modules.return_value = [torch.nn.Identity(), mla_layer, mla_layer]
+    runner = decoder_graphs(decoder_config(), model=model)
+    fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])
+    fp4_kv_cache_manager.max_blocks_per_seq = 235
+    resource_manager = Mock()
+    resource_manager.get_resource_manager.return_value = fp4_kv_cache_manager
+    config_module = "tensorrt_llm._torch.attention.backends.fp4_mla.config"
+
+    # a KV cache without the FP4 MLA page table (every other model) resolves nothing and never
+    # probes the FP4 MLA switches, even when they are set
+    resource_manager.get_resource_manager.return_value = Mock(spec=["max_blocks_per_seq"])
+    with patch(f"{config_module}._fp4_mla_cutedsl_4x_enabled", return_value=True) as enabled:
+        assert _kv_regimes(runner, resource_manager) is None
+        # the graph component asks the attention backend, which declares no variant for such a cache
+        assert runner._decode_graph_variants(resource_manager) == []
+    enabled.assert_not_called()
+    resource_manager.get_resource_manager.return_value = fp4_kv_cache_manager
+
+    # the default (4x off) resolves nothing
+    with patch(f"{config_module}._fp4_mla_cutedsl_4x_enabled", return_value=False):
+        assert _kv_regimes(runner, resource_manager) is None
+
+    with (
+        patch(f"{config_module}._fp4_mla_cutedsl_4x_enabled", return_value=True),
+        patch(f"{config_module}._fp4_mla_packed_q_enabled", return_value=True),
+        patch.object(runner, "_decode_sm_count", return_value=212),
+    ):
+        resolver = _kv_regimes(runner, resource_manager)
+        # capacity = blocks per sequence x 128 tokens; the regimes of a shape follow its 4x KV floor: 128 requests
+        # of q = 4 (5.6 waves) split at 8K, 16 requests (one wave) and q = 1 (no 4x path) keep one regime
+        assert resolver(128, 3) == (8191, 30080)
+        assert resolver(32, 3) == (2047, 30080)
+        assert resolver(16, 3) == (30080,)
+        assert resolver(128, 0) == (30080,)
+        # a KV cache without the FP4 MLA page table carries no fp4_mla_state: no regimes
+        resource_manager.get_resource_manager.return_value = Mock(spec=["max_blocks_per_seq"])
+        assert _kv_regimes(runner, resource_manager) is None
+        resource_manager.get_resource_manager.return_value = fp4_kv_cache_manager
+        # Helix decodes on the 2x kernel: no regimes
+        with patch.object(runner.mapping, "has_cp_helix", return_value=True):
+            assert _kv_regimes(runner, resource_manager) is None
+        # a model without MLA layers (or with unequal head counts) has no FP4 MLA decode to key by
+        model.modules.return_value = [torch.nn.Identity()]
+        assert _kv_regimes(runner, resource_manager) is None
+        other_layer = Mock(spec=MLA)
+        other_layer.num_heads_tp = 64
+        model.modules.return_value = [mla_layer, other_layer]
+        assert _kv_regimes(runner, resource_manager) is None
+        model.modules.return_value = [mla_layer]
+        # a device that cannot host the 4x kernel decodes every step on 2x: no regimes, as with Helix
+        assert _kv_regimes(runner, resource_manager, "too little shared memory") is None
+    # the dispatcher runs only behind the packed-Q cutedsl decode
+    with (
+        patch(f"{config_module}._fp4_mla_cutedsl_4x_enabled", return_value=True),
+        patch(f"{config_module}._fp4_mla_packed_q_enabled", return_value=False),
+    ):
+        assert _kv_regimes(runner, resource_manager) is None
+
+
+@pytest.mark.cpu_only
+def test_kv_regime_resolver_resolves_each_graph_shape_once() -> None:
+    from tensorrt_llm._torch.attention.backends.fp4_mla import fp4_mla_dispatch
+    from tensorrt_llm._torch.attention.mla import MLA
+
+    mla_layer = Mock(spec=MLA)
+    mla_layer.num_heads_tp = 128
+    model = Mock()
+    model.modules.return_value = [mla_layer]
+    runner = decoder_graphs(decoder_config(), model=model)
+    fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])
+    fp4_kv_cache_manager.max_blocks_per_seq = 235
+    resource_manager = Mock()
+    resource_manager.get_resource_manager.return_value = fp4_kv_cache_manager
+    config_module = "tensorrt_llm._torch.attention.backends.fp4_mla.config"
+
+    with (
+        patch(f"{config_module}._fp4_mla_cutedsl_4x_enabled", return_value=True),
+        patch(f"{config_module}._fp4_mla_packed_q_enabled", return_value=True),
+        patch.object(runner, "_decode_sm_count", return_value=212),
+        patch.object(
+            fp4_mla_dispatch, "kv_regimes_for_batch", return_value=(12345, 30080)
+        ) as regimes,
+    ):
+        resolver = _kv_regimes(runner, resource_manager)
+        # the graph runner resolves every decode step; each shape is computed once
+        for _ in range(3):
+            assert resolver(64, 3) == (12345, 30080)
+        assert resolver(32, 3) == (12345, 30080)
+        assert regimes.call_count == 2
+    # replay keeps the ceilings its graphs were captured for, whatever the dispatcher says later
+    assert resolver(64, 3) == (12345, 30080)
+    assert regimes.call_count == 2
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("schedule", [{4: 4, 8: 2, 16: 1}, {4: 2}, {16: 4}, {4: 0}])
 def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -> None:
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
@@ -407,6 +807,159 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
 
     assert set(graphs) == reachable_graphs
     assert len(graphs) == len(reachable_graphs)
+
+
+@pytest.fixture
+def lora_graph_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DecoderCudaGraphs, ResourceManager, list[str]]:
+    events: list[str] = []
+    requests = Mock()
+    requests.create_cuda_graph_warmup_request.return_value = ScheduledRequests()
+    requests.release_batch_context.side_effect = lambda request, resources: (
+        contextlib.nullcontext(request)
+    )
+    graphs = decoder_graphs(
+        decoder_config(cuda_graph_batch_sizes=[1, 2]),
+        mapping=Mapping(world_size=2, rank=0, pp_size=2),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=True, short_long_seq_len_threshold=None
+        ),
+        dummy_requests=requests,
+        metadata=SimpleNamespace(spec_metadata=None),
+        lora=SimpleNamespace(cuda_graph_manager=object()),
+        forward_warmup=Mock(side_effect=lambda *args, **kwargs: events.append("forward")),
+    )
+    tuner = SimpleNamespace(
+        cache_pp_recv=lambda: events.append("cache_pp_recv"),
+        cache_pp_send=lambda: events.append("cache_pp_send"),
+        clean_pp_flag=lambda: events.append("clean_pp_flag"),
+    )
+    module = "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs"
+    monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
+    monkeypatch.setattr(f"{module}.AutoTuner.get", lambda: tuner)
+    monkeypatch.setattr(f"{module}.autotune", lambda **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    return graphs, ResourceManager({}), events
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["lora", "disabled", "no_lora", "capture"])
+def test_lora_graph_warmup_hands_pp_cache_off_before_each_gpu_wait(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]], mode: str
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    if mode == "disabled":
+        graphs._config = replace(graphs._config, enable_autotuner=False)
+    elif mode == "no_lora":
+        graphs._lora.cuda_graph_manager = None
+    elif mode == "capture":
+        graphs.cuda_graph_runner.is_warmup_only = False
+
+    graphs.run_cuda_graph_warmup(resources)
+
+    if mode == "lora":
+        assert events == [
+            "forward",
+            "cache_pp_recv",
+            "cache_pp_send",
+            "clean_pp_flag",
+            "synchronize",
+        ] * 2 + ["clean_pp_flag"]
+    else:
+        assert events == ["forward", "synchronize"] * 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("graphs_enabled", [True, False])
+def test_lora_graph_warmup_without_a_forward_hands_pp_cache_off_once(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    graphs_enabled: bool,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs.cuda_graph_runner.enabled = graphs_enabled
+    graphs._dummy_requests.create_cuda_graph_warmup_request.return_value = None
+
+    graphs.run_cuda_graph_warmup(resources)
+
+    assert events == ["cache_pp_recv", "cache_pp_send", "clean_pp_flag"]
+
+
+@pytest.mark.cpu_only
+def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        graphs.run_cuda_graph_warmup(resources)
+
+    assert events == [
+        "cache_pp_recv",
+        "cache_pp_send",
+        "clean_pp_flag",
+        "synchronize",
+        "clean_pp_flag",
+    ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("graphs_enabled", [True, False])
+def test_lora_graph_warmup_failed_handoff_is_not_retried(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    graphs_enabled: bool,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs.cuda_graph_runner.enabled = graphs_enabled
+    receive = Mock(side_effect=RuntimeError("cache receive failed"))
+    send = Mock()
+    tuner = SimpleNamespace(
+        cache_pp_recv=receive,
+        cache_pp_send=send,
+        clean_pp_flag=lambda: events.append("clean_pp_flag"),
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
+        lambda: tuner,
+    )
+
+    with pytest.raises(RuntimeError, match="cache receive failed"):
+        graphs.run_cuda_graph_warmup(resources)
+
+    receive.assert_called_once_with()
+    send.assert_not_called()
+    assert events == (["forward"] if graphs_enabled else []) + ["clean_pp_flag"]
+
+
+@pytest.mark.cpu_only
+def test_lora_graph_handoff_covers_additional_warmup_forwards_only_in_scope(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+
+    def additional_warmup(resource_manager: ResourceManager) -> None:
+        graphs.forward_discarded_warmup(
+            ScheduledRequests(), resource_manager, enable_spec_decode=False, runtime_draft_len=0
+        )
+        torch.cuda.synchronize()
+
+    monkeypatch.setattr(graphs, "_capture_additional_cuda_graphs", additional_warmup)
+
+    graphs.run_cuda_graph_warmup(resources)
+    graphs.forward_discarded_warmup(
+        ScheduledRequests(), resources, enable_spec_decode=False, runtime_draft_len=0
+    )
+
+    assert events == [
+        "forward",
+        "cache_pp_recv",
+        "cache_pp_send",
+        "clean_pp_flag",
+        "synchronize",
+    ] * 3 + ["clean_pp_flag", "forward"]
 
 
 class TestWarmupCleanup(unittest.TestCase):
@@ -583,3 +1136,159 @@ def test_prefill_capture_skips_break_graphs_without_graphable_breaks(
     # Bucket 128 exceeds max_num_tokens // 4, so only bucket 16 is a candidate.
     captured = [c.args[1] for c in capture_break_graphs.call_args_list]
     assert captured == ([16] if graphable_breaks else [])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("peers_agree", [False, True])
+def test_prefill_capture_gates_are_agreed_across_ranks(peers_agree: bool) -> None:
+    """Each bucket is captured, and its break graphs too, on all ranks or none, so the
+    ranks keep the same buckets and the prefill graph vote picks one for all of them."""
+    dummy_requests = MagicMock()
+    dummy_requests.release_batch_context.return_value.__enter__.return_value = object()
+    graphs = decoder_graphs(
+        decoder_config(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            prefill_cuda_graph_num_tokens=[16],
+            max_num_tokens=256,
+        ),
+        dummy_requests=dummy_requests,
+    )
+    graphs._metadata.attn_metadata.decoder_replay_plan = None
+    runner = Mock(metrics={}, num_break_graphs=0)
+    runner.capture.side_effect = lambda num_tokens, forward, scope, can_capture: can_capture()
+    runner.has_graphable_breaks.return_value = True
+    graphs.breakable_cuda_graph_runner = runner
+    graphs._metrics = collections.defaultdict(float)
+    local_flags = []
+
+    def agree_flag(flag: bool) -> bool:
+        # Stand-in for the all-gather: a peer answers peers_agree.
+        local_flags.append(flag)
+        return flag and peers_agree
+
+    with (
+        patch.object(graphs._agreement, "agree_flag", side_effect=agree_flag),
+        patch.object(graphs, "_capture_break_graphs") as capture_break_graphs,
+        patch("torch.cuda.mem_get_info", return_value=(0, 0)),
+        patch("torch.cuda.synchronize"),
+    ):
+        graphs._capture_prefill_cuda_graphs(ResourceManager({}))
+
+    # Capture, then break graphs: this rank says yes to both, and its peer decides.
+    assert local_flags == [True, True]
+    assert capture_break_graphs.call_count == int(peers_agree)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("vote_passed", [False, True])
+def test_prefill_step_reaches_the_staged_input_vote_only_after_the_graph_vote(
+    vote_passed: bool,
+) -> None:
+    """The staged-input agreement runs inside BreakableCUDAGraphRunner.execute, so a step
+    the prefill graph vote turned down runs eagerly with no added all-gather."""
+    from tensorrt_llm._torch.utils import (
+        get_per_request_prefill_cuda_graph_flag,
+        set_per_request_prefill_cuda_graph_flag,
+    )
+
+    graphs = decoder_graphs(
+        decoder_config(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            prefill_cuda_graph_num_tokens=[8],
+        )
+    )
+    runner = Mock(is_capturing_break_graphs=False, is_warming_up=False)
+    runner.has_graph.return_value = True
+    graphs.breakable_cuda_graph_runner = runner
+    run_model = Mock()
+    incoming_flag = get_per_request_prefill_cuda_graph_flag()
+    set_per_request_prefill_cuda_graph_flag(vote_passed)
+    try:
+        graphs._run(
+            None,
+            {"input_ids": torch.zeros(8, dtype=torch.int)},
+            run_model,
+            Mock(),
+            attn_metadata=None,
+            draft_kv_cache_manager=None,
+            moe_load_balancer=None,
+            enable_spec_decode=False,
+            gather_context_logits=False,
+            position_id_offsets=None,
+        )
+    finally:
+        set_per_request_prefill_cuda_graph_flag(incoming_flag)
+
+    assert runner.execute.call_count == int(vote_passed)
+    assert run_model.call_count == int(not vote_passed)
+
+
+class _SplitMetadata:
+    """resolve_mamba_metadata_cls stand-in: records whether a warmup forward ran under the split knob."""
+
+    splitting = False
+
+    @classmethod
+    @contextlib.contextmanager
+    def inforward_split_for_warmup(cls) -> Iterator[None]:
+        cls.splitting = True
+        try:
+            yield
+        finally:
+            cls.splitting = False
+
+
+def _split_warmup_graphs(plans_splits: bool, max_num_tokens: int = 258):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+    kv = Mock(spec=KVCacheManagerV2)
+    kv.inforward_snapshot_rows = 2 if plans_splits else 0
+    kv.inforward_snapshot_min_main, kv.inforward_snapshot_max_tail = 3, 64
+    dummy_requests = MagicMock()
+    batch = object()
+    dummy_requests.create_warmup_request.return_value = batch
+    dummy_requests.release_batch_context.return_value.__enter__.return_value = batch
+    forwards = []
+    graphs = decoder_graphs(
+        decoder_config(max_num_tokens=max_num_tokens),
+        cuda_graph_runner=MagicMock(enabled=False, is_warmup_only=False),
+        dummy_requests=dummy_requests,
+        forward_warmup=lambda b, rm, **kw: forwards.append((b, _SplitMetadata.splitting)),
+    )
+    return graphs, ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: kv}), forwards
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("plans_splits", [False, True])
+def test_split_kernels_warm_up_without_prefill_graphs(plans_splits):
+    """With the prefill CUDA graphs off (the default), no break-graph capture runs a snapshot split: the warmup runs
+    one eager context request under the split knob, so the split's kernels compile before serving; once."""
+    graphs, resource_manager, forwards = _split_warmup_graphs(plans_splits)
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.resolve_mamba_metadata_cls",
+            return_value=_SplitMetadata,
+        ),
+        patch("torch.cuda.synchronize"),
+        patch.object(graphs, "run_cuda_graph_warmup"),
+    ):
+        graphs.warmup_and_capture(resource_manager)
+        graphs.warmup_and_capture(resource_manager)
+    assert len(forwards) == (1 if plans_splits else 0)
+    if plans_splits:
+        assert forwards[0][1], "the warmup forward must plan a split"
+        kwargs = graphs._dummy_requests.create_warmup_request.call_args
+        assert kwargs.args[1:] == (3 + 64, 0) and kwargs.kwargs == {"num_context_requests": 1}
+
+
+@pytest.mark.cpu_only
+def test_split_warmup_skipped_after_break_graph_capture_or_without_room():
+    """A break-graph capture that ran the split variant already compiled the kernels; a token budget below the
+    shortest split request cannot plan one."""
+    graphs, resource_manager, forwards = _split_warmup_graphs(True)
+    graphs._inforward_split_warmed = True
+    graphs._warm_inforward_split(resource_manager)
+    graphs, resource_manager, forwards_small = _split_warmup_graphs(True, max_num_tokens=32)
+    graphs._warm_inforward_split(resource_manager)
+    assert forwards == [] and forwards_small == []

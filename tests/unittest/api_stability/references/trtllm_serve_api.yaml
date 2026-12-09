@@ -814,6 +814,12 @@ models:
         default: true
         status: stable
         required: false
+      continue_final_message:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
       add_special_tokens:
         kind: extension
         type: bool
@@ -940,6 +946,12 @@ models:
       speculative_decoding:
         kind: extension
         type: Optional[SpeculativeDecodingStats]
+        default: null
+        status: prototype
+        required: false
+      token_ids:
+        kind: extension
+        type: Optional[List[int]]
         default: null
         status: prototype
         required: false
@@ -1150,7 +1162,7 @@ models:
       parallel_tool_calls:
         kind: openai
         type: Optional[bool]
-        default: false
+        default: true
         status: stable
         required: false
       previous_response_id:
