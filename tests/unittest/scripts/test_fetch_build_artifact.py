@@ -1824,6 +1824,64 @@ def test_urm_location_check_passes_other_services_and_comments(line: str) -> Non
     assert _urm_location_names(f"def before = 1\n    {line}\n") == []
 
 
+# The indexes of TensorRT's internal packages, such as trt-test-db, on any host, by the part of
+# their addresses that names their repositories. urm no longer serves its one, and the
+# pipelines sign in to the one on artifactory.nvidia.com. The shared library alone names them:
+# its helpers sign in, retry, and say why a read failed, and a pipeline's own pip command would
+# do none of that. A PyPI mirror is another repository.
+TENSORRT_PACKAGE_INDEX = re.compile(r"api/pypi/sw-tensorrt-")
+
+
+def _tensorrt_package_index_uses(text: str) -> list[str]:
+    """The lines of Groovy code in ``text`` that name an index of TensorRT's internal packages."""
+    return [line for line in _code_lines(text) if TENSORRT_PACKAGE_INDEX.search(line)]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            'sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/'
+            "api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed "
+            'trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"',
+            True,
+        ),
+        ('def index = "${root}/api/pypi/sw-tensorrt-llm-pypi-local/simple"', True),
+        ('sh "pip3 install -i urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple"', True),
+        ("trtllm_utils.installFromTensorrtPypi(requirement, TENSORRT_PYPI_CREDENTIALS_ID)", False),
+        ('sh "pip3 install --find-links ${dir} --ignore-installed trt-test-db==${v}"', False),
+        (
+            'PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/'
+            'pypi-remote/simple"',
+            False,
+        ),
+        ("// It read urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple before.", False),
+    ],
+    ids=[
+        "anonymous-install",
+        "in-assignment",
+        "retired-urm-index",
+        "through-the-library",
+        "from-a-directory",
+        "pypi-mirror",
+        "whole-line-comment",
+    ],
+)
+def test_tensorrt_package_index_check_finds_the_indexes_alone(line: str, expected: bool) -> None:
+    assert bool(_tensorrt_package_index_uses(f"def before = 1\n    {line}\n")) is expected
+
+
+@pytest.mark.parametrize("pipeline", PIPELINES)
+def test_pipelines_reach_internal_packages_through_the_shared_library(pipeline: str) -> None:
+    text = (REPO_ROOT / pipeline).read_text()
+    found = _tensorrt_package_index_uses(text)
+    assert found == [], (
+        f"{pipeline}: {found}: only the shared library names an index of TensorRT's internal "
+        "packages. urm no longer serves its one, and the pipelines sign in to the one on "
+        "artifactory.nvidia.com: install such a package with trtllm_utils.installFromTensorrtPypi."
+    )
+
+
 @pytest.mark.parametrize("pipeline", ["jenkins/L0_Test.groovy", "jenkins/L0_MergeRequest.groovy"])
 def test_pipelines_publish_test_results_to_aws(pipeline: str) -> None:
     text = (REPO_ROOT / pipeline).read_text()

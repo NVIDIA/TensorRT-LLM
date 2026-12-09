@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@main']) _
+@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@infra/trt-test-db-aws-pypi']) _
 
 import java.lang.InterruptedException
 import groovy.transform.Field
@@ -144,6 +144,12 @@ ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
 ARTIFACTORY_DOCKER_HOST = "artifactory.nvidia.com"
 // Read-only artifactory pull credentials
 ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
+// Credential with which pip signs in to the index of internal packages, such as trt-test-db, on
+// artifactory.nvidia.com, through trtllm_utils.installFromTensorrtPypi and
+// downloadFromTensorrtPypi. Code from packages that are already installed can run in pip's
+// process while it is signed in, so this is the pull credential above and never the publishing
+// one, which the library refuses.
+TENSORRT_PYPI_CREDENTIALS_ID = ARTIFACTORY_CREDENTIALS_ID
 // Credential with which the read helper reads from artifactory.nvidia.com: the publishing
 // credential, the one the pipelines publish build artifacts and test results with and that
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
@@ -1988,7 +1994,9 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
 // prefetchBuildArtifact, as a map from an artifact path to [status: the read helper's exit status,
 // file: the local copy when the status is 0]. With a map, nothing is read and no credential is
 // bound here: dest is copied from the map's file, and a path that the map lacks counts as
-// FETCH_ABSENT.
+// FETCH_ABSENT. A step may keep other earlier reads in the map under keys that are no artifact
+// path, as "Run LLMAPI Test" keeps the directory of its trt-test-db download under the pinned
+// requirement, for renderTestDB; nothing here looks those up.
 def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, String dest, String mode = "download")
 {
     if (prefetched == null) {
@@ -2064,7 +2072,10 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 // Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
 // package, so that a step can make them before code from a wheel runs on the node: the merged
 // waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
-// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched. The
+// tests' trt-test-db is not among them: renderTestDB fails when it is given this map without
+// that package, which the step downloads with trtllm_utils.downloadFromTensorrtPypi and
+// records in the map under trtTestDbRequirement's requirement, as "Run LLMAPI Test" does.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
@@ -5143,6 +5154,23 @@ CBTS_SUPPORT_PY
     """) == 0
 }
 
+// The trt-test-db that the tests of a build take, as the pinned requirement that pip is given:
+// the version in the build's jenkins/ci_versions.properties, at ciVersionsPath. Artifacts built
+// before ci_versions.properties existed (e.g. via reuse_build) lack the file; fall back to the
+// version those artifacts were pinned to. The log says which of the two the version came from.
+def trtTestDbRequirement(String ciVersionsPath)
+{
+    def found = fileExists(ciVersionsPath)
+    def ciVersions = found
+        ? readProperties(file: ciVersionsPath)
+        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
+    // A String, so that it can be a key of a step's prefetched reads.
+    def requirement = "trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}".toString()
+    echo "trtTestDbRequirement: ${requirement}, " +
+         (found ? "from ${ciVersionsPath}" : "the fallback: there is no ${ciVersionsPath}")
+    return requirement
+}
+
 def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null, Map prefetched=null) {
     def makoOpts = preDefinedMakoOpts
 
@@ -5180,13 +5208,23 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
              "Test-db blocks conditioned on those properties (e.g. linux_distribution_name: ubuntu*) " +
              "will NOT be selected."
     }
-    // Artifacts built before ci_versions.properties existed (e.g. via reuse_build)
-    // lack the file; fall back to the version those artifacts were pinned to.
-    def ciVersionsPath = "${llmSrc}/jenkins/ci_versions.properties"
-    def ciVersions = fileExists(ciVersionsPath)
-        ? readProperties(file: ciVersionsPath)
-        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
-    sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    def testDbRequirement = trtTestDbRequirement("${llmSrc}/jenkins/ci_versions.properties")
+    if (prefetched == null) {
+        // trt-test-db is an internal package: the helper signs in to its index and retries the
+        // install.
+        trtllm_utils.installFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, true)
+    } else {
+        // The caller made its reads before code from a wheel ran on this node, so nothing signs
+        // in here. pip takes the copy of trt-test-db that the caller downloaded and recorded
+        // under the requirement, and the package's dependencies from the index that the pipeline
+        // sets (PIP_INDEX_URL).
+        def testDb = prefetched[testDbRequirement]
+        if (testDb == null) {
+            error("renderTestDB: ${testDbRequirement} was not downloaded earlier in this step.")
+        }
+        trtllm_utils.llmExecStepWithRetry(pipeline, label: "Install ${testDbRequirement}",
+            script: "pip3 install --no-input --find-links '${testDb.file}' --ignore-installed '${testDbRequirement}'")
+    }
     // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
     // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
     // through the read helper, or take it from the reads that the caller made
@@ -7719,9 +7757,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         }
 
                         // Read the wheel, the packaged build, and whatever else the sanity tests
-                        // read by name through the read helper before the wheel is installed. The
-                        // helper removes its netrc after each read, the tests take these files
-                        // instead of reading again, and their checkpoint watcher gets no netrc
+                        // read by name through the read helper before the wheel is installed, and
+                        // download trt-test-db, signed in to its index. Each helper removes
+                        // its netrc after each read, the tests take these files instead of
+                        // reading again, and their checkpoint watcher gets no netrc
                         // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
                         // container once code from the wheel runs. The node's temporary directory
                         // is outside the checkout and outside the workspace that the sanity tests
@@ -7731,7 +7770,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             config = LINUX_AARCH64_CONFIG
                         }
                         def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
-                        sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
+                        sh "mkdir -p '${readDir}/wheel' '${readDir}/package' '${readDir}/pip'"
                         def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
                         // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
                         timeout(time: 40, unit: 'MINUTES') {
@@ -7745,6 +7784,20 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         }
                         def sanityPostTag = "-SubJob-RunTest" + attemptTag
                         def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[1], key), sanityPostTag, "${readDir}/reads")
+                        // The sanity tests take the trt-test-db that the packaged build names, so
+                        // the version is read from the package. tar fails for a package that lacks
+                        // ci_versions.properties, and for one that it cannot read, which the
+                        // extraction of the package fails on later. Either leaves the version to
+                        // the fallback of trtTestDbRequirement, whose log line says so. pip
+                        // downloads the package alone and installs nothing, so the image is still
+                        // as stock when checkPipInstall installs the wheel; renderTestDB installs
+                        // this copy later, without a sign-in.
+                        def packagedCiVersions = "${readDir}/ci_versions.properties"
+                        sh "tar --occurrence=1 -xzOf '${packageFile}' TensorRT-LLM/src/jenkins/ci_versions.properties > '${packagedCiVersions}' || rm -f '${packagedCiVersions}'"
+                        def testDbRequirement = trtTestDbRequirement(packagedCiVersions)
+                        def testDbDir = "${readDir}/pip"
+                        trtllm_utils.downloadFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, testDbDir)
+                        sanityReads[testDbRequirement] = [status: 0, file: testDbDir]
 
                         // A stock image, so nothing here went through Dockerfile.multi or
                         // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
