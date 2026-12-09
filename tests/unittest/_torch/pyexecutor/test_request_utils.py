@@ -29,7 +29,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.request_utils import (
     RequestBroadcaster,
@@ -494,6 +494,45 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
         assert response.result.is_final is expected_final
     assert child.is_finished
     assert sibling.is_finished
+
+
+@pytest.mark.parametrize(
+    ("request_type", "decoding_iter", "finished", "expected"),
+    [
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, True),
+        # Cancelled before its last context chunk was sampled.
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 0, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, False, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 2, True, False),
+        # Ended by the first token it received: it ran no context pass here.
+        (LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, 1, True, False),
+    ],
+)
+@pytest.mark.parametrize("return_perf_metrics", [False, True])
+def test_response_says_whether_its_request_ended_after_the_context_pass(
+    request_type, decoding_iter, finished, expected, return_perf_metrics
+) -> None:
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=10,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        return_perf_metrics=return_perf_metrics,
+    )
+    request.py_llm_request_type = request_type
+    request.py_decoding_iter = decoding_iter
+    if finished:
+        request.finish_by_reason(trtllm.FinishReason.CANCELLED)
+    else:
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([4])
+    response = request.create_response()
+    assert response is not None
+    assert response.result.is_final is finished
+    assert response.result.ends_after_context is expected
+    assert response.result.return_perf_metrics is return_perf_metrics
 
 
 @pytest.mark.parametrize("input_field", ["py_multimodal_data", "py_disaggregated_params"])
@@ -2500,3 +2539,53 @@ def test_suppressed_response_preserves_pending_logprobs() -> None:
     response = prepare_response(request)
     assert response.result.log_probs == [pending]
     assert response.result.cum_log_probs == [-0.75]
+
+
+@pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
+def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: str) -> None:
+    # Other ranks get the identity; first-stage TP ranks receive each chunk's
+    # rows from TP rank 0 when it runs.
+    from contextlib import nullcontext
+
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, prompt_embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=4))
+    request.inputs.prompt_embeds = prompt_embeds
+    rows = prompt_embeds.embeds.clone()
+    generation_only = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2], max_tokens=4))
+    generation_only.inputs.prompt_embeds = prompt_embeds.identity_only()
+    # A cancellation carries no request.
+    items = [
+        RequestQueueItem(1, request),
+        RequestQueueItem(2, generation_only),
+        RequestQueueItem(3, is_canceled_request=True),
+    ]
+    transport = MagicMock(world_size=2, rank=0, has_pp=broadcast_kind == "pipeline_parallel")
+    transport.supports_single_round_broadcast = broadcast_kind == "single_round"
+    transport.is_first_pp_rank, transport.is_last_pp_rank = True, False
+    transport.pp_size = 2
+    transport.tp_cp_broadcast.side_effect = lambda value, root: value
+    broadcaster = RequestBroadcaster(transport, SimpleNamespace(pause=nullcontext))
+    with patch.dict("os.environ", {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}):
+        assert broadcaster.broadcast(items, known_nonempty=True) is items
+        if broadcast_kind == "single_round":
+            assert broadcaster.broadcast(items) is items
+    sent_calls = {
+        "single_round": transport.broadcast_or_none,
+        "tensor_parallel": transport.broadcast,
+        "pipeline_parallel": transport.tp_cp_broadcast,
+    }[broadcast_kind].call_args_list
+    if broadcast_kind == "pipeline_parallel":
+        assert transport.send_object.call_args_list
+        sent_calls += transport.send_object.call_args_list
+    assert sent_calls
+    for call in sent_calls:
+        sent, sent_generation_only, cancel = pickle.loads(pickle.dumps(call.args[0]))
+        peer = sent.request.inputs.prompt_embeds
+        assert peer.embeds is None and peer.prefillable
+        assert peer.digest == prompt_embeds.digest
+        assert not sent_generation_only.request.inputs.prompt_embeds.prefillable
+        assert cancel.request is None and cancel.is_canceled_request
+    assert request.inputs.prompt_embeds is prompt_embeds
+    assert torch.equal(prompt_embeds.embeds, rows)

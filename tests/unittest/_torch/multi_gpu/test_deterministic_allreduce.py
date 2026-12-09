@@ -376,25 +376,39 @@ def test_mnnvl_qualifies_the_tp_group_size(monkeypatch, tp_size):
     assert calls == [AllReduceFusionOp.NONE if tp_size in (4, 8) else AllReduceFusionOp.RMS_NORM]
 
 
-def test_a_tp_group_without_mpi_keeps_torch_distributed_and_warns(monkeypatch):
-    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("fusion", [AllReduceFusionOp.NONE, AllReduceFusionOp.RMS_NORM])
+def test_tp_without_mpi_keeps_named_process_group(monkeypatch, force, fusion):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if force else "0")
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 5)
     calls, warnings = [], []
-    group = object()
-    op = _dispatch_op(monkeypatch, calls, _disable_mpi=True)
-    op.mapping = SimpleNamespace(tp_size=4, _tp_group_pg=group, tp_group_pg=group)
-    monkeypatch.setattr(
-        torch.distributed,
-        "all_reduce",
-        lambda tensor, group: calls.append(("torch.distributed", group)),
-    )
     monkeypatch.setattr(
         distributed_ops.logger, "warning_once", lambda message, key: warnings.append(message)
     )
+
+    def native(**kwargs):
+        calls.append((kwargs["rank"], kwargs["group_name"], kwargs["group"], kwargs["op"]))
+        return (kwargs["input"].clone(),)
+
+    ranks = [4, 5, 6, 7]
+    op = _dispatch_op(
+        monkeypatch,
+        calls,
+        _disable_mpi=True,
+        _group_name="tp-stage-1",
+        mapping=SimpleNamespace(tp_size=4, tp_group=ranks),
+        all_reduce_op=native,
+    )
     x = torch.ones(3, 64, device="cuda", dtype=torch.bfloat16)
-    output = op(x)
-    assert calls == [("torch.distributed", group)]
-    assert torch.equal(output, x) and output is not x
-    assert len(warnings) == 1 and "without MPI" in warnings[0]
+    params = AllReduceParams(
+        fusion_op=fusion, norm_weight=x[0] if fusion == AllReduceFusionOp.RMS_NORM else None
+    )
+    output = op(x, all_reduce_params=params)
+    assert calls == [(5, "tp-stage-1", ranks, fusion)]
+    assert torch.equal(output, x)
+    assert len(warnings) == int(force)
+    if force:
+        assert "without MPI" in warnings[0]
 
 
 def test_empty_input_skips_the_collective():

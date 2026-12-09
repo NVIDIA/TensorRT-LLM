@@ -1639,41 +1639,23 @@ class AllReduce(nn.Module):
         if all_reduce_params is None:
             all_reduce_params = AllReduceParams()
 
-        use_torch_distributed_allreduce = self._disable_mpi and (
-            getattr(self.mapping, "_use_torch_distributed_allreduce", False)
-            or getattr(self.mapping, "_tp_group_pg", None) is not None)
-
-        if use_torch_distributed_allreduce:
-            if all_reduce_params.fusion_op != AllReduceFusionOp.NONE or any(
-                    value is not None for value in (
-                        all_reduce_params.residual,
-                        all_reduce_params.norm_weight,
-                        all_reduce_params.scale,
-                        all_reduce_params.bias,
-                    )):
-                raise NotImplementedError(
-                    "Torch distributed all-reduce fallback supports only "
-                    "plain all-reduce.")
-            if os.getenv("FORCE_DETERMINISTIC") == "1":
-                # The rank-ordered sum below serves MPI TP groups only.
-                logger.warning_once(
-                    "FORCE_DETERMINISTIC=1 does not cover the torch.distributed "
-                    "all-reduce of a TP group without MPI: its sum can change "
-                    "with the message size",
-                    key="deterministic_allreduce_without_mpi")
-            output = input.clone()
-            torch.distributed.all_reduce(output, group=self.mapping.tp_group_pg)
-            return output
+        force_deterministic = os.getenv("FORCE_DETERMINISTIC") == "1"
+        if (force_deterministic and self._disable_mpi
+                and not torch.compiler.is_compiling()):
+            logger.warning_once(
+                "FORCE_DETERMINISTIC=1 selects rank-ordered all-reduce for MPI TP groups only. "
+                "A TP group without MPI uses its configured all-reduce strategy, whose sum may "
+                "depend on the message size.",
+                key="deterministic_allreduce_without_mpi")
 
         # Both MNNVL algorithms fold one group of four or eight BF16 partials
         # from +0 in ascending TP-rank order and round once. Larger TP groups
         # can use different rank chunks for one-shot and two-shot reductions.
         ordered_mnnvl = (allreduce_strategy == AllReduceStrategy.MNNVL
-                         and not self._disable_mpi
                          and self.mapping.tp_size in (4, 8)
                          and input.dtype == torch.bfloat16 and
                          not isinstance(all_reduce_params, MoEAllReduceParams))
-        if (os.getenv("FORCE_DETERMINISTIC") == "1" and
+        if (force_deterministic and not self._disable_mpi and
             (allreduce_strategy == AllReduceStrategy.NCCL or ordered_mnnvl)
                 and all_reduce_params.fusion_op
                 in (AllReduceFusionOp.NONE, AllReduceFusionOp.RMS_NORM,
@@ -1681,8 +1663,7 @@ class AllReduce(nn.Module):
                 input.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 and get_sm_version() in (100, 103)):
             # Rank-ordered FP32 sum: the same additions for every message
-            # size, unlike the ring/tree selection inside NCCL allreduce. A TP
-            # group without MPI has returned above and does not get it.
+            # size, unlike the ring/tree selection inside NCCL allreduce.
             from .deterministic import (allreduce_rank_ordered,
                                         rms_norm_after_allreduce)
 

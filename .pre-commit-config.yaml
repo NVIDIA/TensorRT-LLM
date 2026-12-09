@@ -349,7 +349,6 @@ common-files: &common_files |
         tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
         tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
         tensorrt_llm/executor/ray/executor.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
@@ -373,6 +372,7 @@ common-files: &common_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -538,6 +538,7 @@ common-files: &common_files |
         tests/unittest/_torch/attention/test_vanilla_attention.py |
         tests/unittest/_torch/compilation/test_add_norm.py |
         tests/unittest/_torch/debugger/test_debugger_addon.py |
+        tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py |
         tests/unittest/_torch/helpers.py |
         tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py |
         tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py |
@@ -617,7 +618,6 @@ common-files: &common_files |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py |
-        tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py |
         tests/unittest/_torch/sampler/test_beam_search.py |
         tests/unittest/_torch/sampler/test_best_of_n.py |
         tests/unittest/_torch/speculative/test_eagle3.py |
@@ -1074,7 +1074,6 @@ legacy-files: &legacy_files |
         tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
         tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
         tensorrt_llm/executor/ray/executor.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
@@ -1098,6 +1097,7 @@ legacy-files: &legacy_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -1263,6 +1263,7 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/attention/test_vanilla_attention.py |
         tests/unittest/_torch/compilation/test_add_norm.py |
         tests/unittest/_torch/debugger/test_debugger_addon.py |
+        tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py |
         tests/unittest/_torch/helpers.py |
         tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py |
         tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py |
@@ -1342,7 +1343,6 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py |
         tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py |
-        tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py |
         tests/unittest/_torch/sampler/test_beam_search.py |
         tests/unittest/_torch/sampler/test_best_of_n.py |
         tests/unittest/_torch/speculative/test_eagle3.py |
@@ -1471,7 +1471,7 @@ legacy-files: &legacy_files |
 # hook passes changed paths to the script's default changed-file mode.
 
 # Global exclude: vendored code + trtllm-gen FMHA artifacts (cubin pointers, export headers, cuda_ptx)
-exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|trtllmGenKernels/fmha/cubin/kernelMetaInfo\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
+exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
 
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
@@ -1646,11 +1646,11 @@ repos:
         files: >-
           ^(\.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
     -   id:  type-check
-        name: Record advisory Pyrefly type-check report
+        name: Record advisory Pyrefly and mock-interface report
         entry: scripts/run_pyrefly.sh
         language: script
         verbose: true
         require_serial: true
-        # Pass changed paths; the wrapper accepts product and test Python inputs.
+        # Type-check supplied files and verify all registered mock interfaces.
         pass_filenames: true
         files: (\.pyi?$|^pyproject\.toml$|^scripts/run_pyrefly\.sh$|^\.pre-commit-config\.yaml$)

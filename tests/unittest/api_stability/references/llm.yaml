@@ -67,6 +67,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      guided_decoding_rank_split:
+        annotation: bool
+        default: False
+        status: prototype
       num_postprocess_workers:
         annotation: int
         default: 0
@@ -570,7 +574,7 @@ methods:
     status: prototype
   get_memory_report:
     parameters: {}
-    return_annotation: list[str]
+    return_annotation: list[dict]
     status: prototype
   get_memory_status:
     parameters: {}

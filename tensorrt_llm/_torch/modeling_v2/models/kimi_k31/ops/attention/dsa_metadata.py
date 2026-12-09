@@ -27,11 +27,8 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
     DSAtrtllmAttentionMetadata as _EngineDSAtrtllmAttentionMetadata,
 )
-from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
-    TokenMajorGenView,
-    build_req_idx_per_token,
-)
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import build_req_idx_per_token
+from tensorrt_llm._torch.attention.backends.trtllm import TokenMajorGenView, TrtllmAttentionMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_cache import (
     is_dsa_cache_manager,
@@ -1017,7 +1014,8 @@ class HelixDSAMetadataMixin:
       sparse rows; ``_helix_skip_indexer`` keeps the indexer on for generation rows, since a rank-local length does
       not bound the global Top-K.
     * attention call: inside ``token_sparse_call`` (or with ``token_sparse``), ``token_major_gen_view`` presents the
-      sparse rows, each as long as its kept Top-K entries (``set_helix_sparse_row_lens``, ``helix_sparse_empty_rows``).
+      sparse rows, each as long as its kept Top-K entries (``set_helix_sparse_row_lens`` or, for a merge that counts
+      them itself, ``helix_sparse_row_lens_dest``; ``helix_sparse_empty_rows``).
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
     ``__post_init__`` and ``update_spec_dec_param`` (init), ``prepare_for_indexer_k_cache`` and
@@ -1295,6 +1293,16 @@ class HelixDSAMetadataMixin:
             out=self.helix_row_kv_lens_cuda[num_contexts : num_contexts + gen_rows.shape[0]],
         )
         self._helix_rows_set = True
+
+    def helix_sparse_row_lens_dest(self, num_gen_rows: int) -> Optional[torch.Tensor]:
+        """The lengths ``set_helix_sparse_row_lens`` writes, for a Helix merge that counts each generation row's kept
+        entries itself: int32 ``[num_gen_rows]``, taken as set by the caller's merge. None without Helix sparse rows
+        this step."""
+        if self._helix_num_rows <= 0:
+            return None
+        num_contexts = self.num_contexts
+        self._helix_rows_set = True
+        return self.helix_row_kv_lens_cuda[num_contexts : num_contexts + num_gen_rows]
 
     def helix_sparse_empty_rows(self, num_gen_tokens: int) -> Optional[torch.Tensor]:
         """Generation rows whose current Top-K kept nothing on this rank, or None.

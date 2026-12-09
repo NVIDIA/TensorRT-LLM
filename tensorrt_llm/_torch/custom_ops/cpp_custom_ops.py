@@ -70,6 +70,18 @@ def _register_fake():
     ) -> None:
         return None
 
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
+    def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_wait_routes")
+    def _(handle: int, stream: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_join")
+    def _(handle: int) -> None:
+        return None
+
     @torch.library.register_fake("trtllm::allreduce")
     def allreduce(
         input: torch.Tensor,
@@ -336,6 +348,8 @@ def _register_fake():
         out_dtype,
         output_buffer_kind: int = 0,
         group: Optional[List[int]] = None,
+        epilogue: int = 0,
+        d_scale: Optional[torch.Tensor] = None,
     ):
         shape = [i for i in mat_a.shape]
         shape[-1] = mat_b.shape[-1]
@@ -726,6 +740,39 @@ def _register_fake():
               reserved_sms: int = 0):
             return _fp4_quantize_fake(input, global_scale, sf_vec_size,
                                       sf_use_ue8m0, swizzled_layout)
+
+    if hasattr(torch.ops.trtllm.fp4_quantize, "into"):
+
+        @torch.library.register_fake("trtllm::fp4_quantize.into")
+        def _(input: torch.Tensor,
+              globalScale: Optional[torch.Tensor],
+              out: torch.Tensor,
+              out_sf: torch.Tensor,
+              isSfSwizzledLayout: bool = True,
+              reserved_sms: int = 0) -> None:
+            return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_routes")
+    def _(ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None,
+          live_ids: bool = True,
+          rest: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_inputs")
+    def _(x: torch.Tensor,
+          global_scale: torch.Tensor,
+          x_fp4: torch.Tensor,
+          x_sf: torch.Tensor,
+          ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None) -> None:
+        return None
 
     @torch.library.register_fake("trtllm::fp4_quantize_with_reorder_residual")
     def _(
@@ -2001,6 +2048,25 @@ def _register_fake():
         sf_size = ((m + 127) // 128) * 128 * ((n // sf_vec_size + 3) // 4) * 4
         sf_out = x.new_empty((sf_size, ), dtype=torch.uint8)
         return y_fp4, sf_out
+
+    @torch.library.register_fake("trtllm::fused_residual_norm_quant")
+    def _(
+        x: torch.Tensor,
+        y: Optional[torch.Tensor],
+        y_bias: Optional[torch.Tensor],
+        gate: Optional[torch.Tensor],
+        mode: int,
+        weight: Optional[torch.Tensor],
+        bias: Optional[torch.Tensor],
+        rows_per_batch: int,
+        eps: float,
+        inv_out_scale: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fake: x_out like x (empty without y) and e4m3 rows (empty in mode 0)."""
+        x_out = torch.empty_like(x) if y is not None else x.new_empty(0)
+        normed = (x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+                  if mode != 0 else x.new_empty(0, dtype=torch.float8_e4m3fn))
+        return x_out, normed
 
     @torch.library.register_fake("trtllm::fmha_dense_fp8")
     def _(
