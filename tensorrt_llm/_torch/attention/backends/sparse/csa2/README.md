@@ -20,7 +20,7 @@ capabilities (`compute.py`: each helper, or `NATIVE_COMPUTE`), not its name.
 
 | Architecture | Default module compute path | Computation |
 | --- | --- | --- |
-| SM100/103/107, `kv_cache_config.dtype="fp8"` | `CSA2PrimsTS` | PrimTS sparse MLA reading packed FP8 SWA / NVFP4 MAIN |
+| SM103/107, `kv_cache_config.dtype="fp8"` | `CSA2PrimsTS` | PrimTS sparse MLA reading packed FP8 SWA / NVFP4 MAIN |
 | SM100 family, eager context tiles with 64 query heads whose phase shares one converted-KV bank: native provider on FP8 KV caches, PrimTS on the `fp8` one | `CSA2TrtllmAttention.forward_fused_context` | Fused sparse context kernel (`csa2_sparse_context`) over the shared E4M3 bank |
 | SM100 family, native provider | `CSA2TrtllmAttention.forward` | Native trtllm-gen dynamic sparse MLA |
 | SM100 family, native provider, generation tiles with 64 query heads | `CSA2TrtllmAttention.forward_fused_decode` | Fused sparse decode kernel |
@@ -43,13 +43,14 @@ set `TRTLLM_CSA2_COMPUTE_BACKEND=trtllm` for native A/B testing or rollback.
 keeps the native provider on SM100-family GPUs. Forced PrimTS rejects these
 native-only options and GPUs other than SM100/103/107 rather than silently falling back.
 
-`auto` selects PrimTS only for `kv_cache_config.dtype="fp8"`, whose SWA rows are
-the 512-byte unit-scale E4M3 records PrimTS reads directly. The other KV dtypes
+`auto` selects PrimTS on SM103/107 only for `kv_cache_config.dtype="fp8"`, whose SWA rows are
+the 512-byte unit-scale E4M3 records PrimTS reads directly. SM100 keeps the native provider
+by default; the other KV dtypes
 (`auto`, `bfloat16`, `fp8_ds_mla`) store SWA as the 528-byte scaled records, and
 for those the native fused decode kernel serves generation tiles of 64 query heads
 about twice as fast as PrimTS on SM100, SM103 and SM107 (standalone, 192 to 2,048
 query rows), so they keep the native provider. `TRTLLM_CSA2_COMPUTE_BACKEND=prims_ts`
-still selects PrimTS for them. Where this process cannot run PrimTS
+still selects PrimTS on SM100/103/107 for any KV dtype. Where this process cannot run PrimTS
 (`csa2_prims_ts_unsupported_reason`: a missing or old CuTe DSL toolchain, or vendored
 PrimTS internals that no longer import or plan), `auto` raises for the fp8 KV cache
 rather than run the native provider on its 512-byte SWA rows, where it has no fused or

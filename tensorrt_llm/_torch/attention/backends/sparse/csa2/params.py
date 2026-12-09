@@ -247,14 +247,14 @@ def select_csa2_backend(
     """Resolve an explicit provider, environment override, or hardware default.
 
     ``swa_cache_format`` is the persistent SWA encoding (``resolve_swa_cache_format``).
-    The hardware default is PrimTS on SM100/103/107 only for ``swa_fp8``, the encoding of
-    ``kv_cache_config.dtype="fp8"``; with the 528-byte scaled SWA records of the other KV
-    dtypes, or an unknown encoding, it is the native provider, whose fused and direct
-    decode read those records. An explicit provider is not limited by the encoding. Where the
-    default would be PrimTS but this process cannot run it (``csa2_prims_ts_unsupported_reason``:
-    a missing or old CuTe DSL toolchain, or vendored PrimTS internals that no longer import or
-    plan), it raises instead of falling back to a native provider without its fused and
-    direct decodes on these rows.
+    The hardware default is PrimTS on SM103/107 only for ``swa_fp8``, the encoding of
+    ``kv_cache_config.dtype="fp8"``; on SM100, with the 528-byte scaled SWA records of the
+    other KV dtypes, or an unknown encoding, it is the native provider, whose fused and direct
+    decode read those records. An explicit provider is not limited by the encoding (and still
+    allows PrimTS on SM100). Where the default would be PrimTS but this process cannot run it
+    (``csa2_prims_ts_unsupported_reason``: a missing or old CuTe DSL toolchain, or vendored
+    PrimTS internals that no longer import or plan), it raises instead of falling back to a
+    native provider without its fused and direct decodes on these rows.
     """
     backend = "auto" if params is None else params.compute_backend
     if backend == "auto":
@@ -266,7 +266,7 @@ def select_csa2_backend(
             params is not None
             and (params.use_packed_sparse_attention or params.use_fp8_staging is not None)
         ) or swa_cache_format != "swa_fp8"
-        if sm_version in (100, 103, 107) and not native_only:
+        if sm_version in (103, 107) and not native_only:
             reason = csa2_prims_ts_unsupported_reason()
             if reason is not None:
                 raise RuntimeError(
@@ -279,7 +279,7 @@ def select_csa2_backend(
                 )
         if sm_version == 90:
             backend = "flash_mla"
-        elif sm_version in (100, 103, 107) and not native_only:
+        elif sm_version in (103, 107) and not native_only:
             backend = "prims_ts"
         elif is_sm_100f(sm_version):
             backend = "trtllm"
