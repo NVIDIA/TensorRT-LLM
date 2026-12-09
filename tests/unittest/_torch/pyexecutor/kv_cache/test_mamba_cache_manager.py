@@ -8928,6 +8928,66 @@ def test_mamba2_state_pp_bank_promotion_cuda() -> None:
     torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 32.0))
     torch.testing.assert_close(conv[2], torch.full_like(conv[2], 42.0))
 
+    # Real CUDA native SSU with shortened dynamic draft length (T=2 on 3-step storage)
+    # and fixed full MTP2 (T=3 control): bank 1 must never corrupt pending bank 0 states
+    # even when a caller passes runtime width as cache_steps.
+    from tensorrt_llm._torch.modules.mamba.selective_state_update import (
+        selective_state_update as selective_state_update_native,
+    )
+
+    nheads, dim, dstate = 2, 4, 4
+    req_mb0_b = _register_pp_mamba_slot(mgr, 2, 1)
+    req_mb1_b = _register_pp_mamba_slot(mgr, 3, 5)
+    for mb1_width, passed_cs in ((3, 3), (2, 2), (2, 3)):
+        ssm.zero_()
+        state.intermediate_ssm.fill_(-999.0)
+        state.intermediate_conv.fill_(-888.0)
+
+        def run_native_ssu(bank_id: int, req_slots: list[int], width: int, cs: int, val: float):
+            mgr.select_pp_speculative_bank(bank_id)
+            x = torch.full((2, width, nheads, dim), val, dtype=torch.float32, device="cuda")
+            dt = torch.ones_like(x)
+            A = torch.zeros((nheads, dim, dstate), dtype=torch.float32, device="cuda")
+            B = torch.ones((2, width, 1, dstate), dtype=torch.float32, device="cuda")
+            C = torch.ones_like(B)
+            out = torch.empty_like(x)
+            selective_state_update_native(
+                ssm,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D=torch.zeros((nheads, dim), dtype=torch.float32, device="cuda"),
+                dt_bias=torch.zeros((nheads, dim), dtype=torch.float32, device="cuda"),
+                state_batch_indices=torch.tensor(req_slots, dtype=torch.int32, device="cuda"),
+                out=out,
+                disable_state_update=True,
+                intermediate_states_buffer=state.intermediate_ssm[0],
+                cache_steps=cs,
+                intermediate_state_indices=state.intermediate_indices[:2],
+            )
+            torch.cuda.synchronize()
+
+        # Bank 0 verifies full width T=3 with value 2.0 (step k -> 2*(k+1): [2, 4, 6]).
+        run_native_ssu(0, [4, 1], 3, 3, 2.0)
+        before_inter = state.intermediate_ssm[0].clone()
+        # Bank 1 verifies with value 10.0 at full (T=3) or shortened (T=2) width.
+        run_native_ssu(1, [2, 5], mb1_width, passed_cs, 10.0)
+
+        assert torch.equal(state.intermediate_ssm[0, :2], before_inter[:2])
+        changed = (state.intermediate_ssm[0] != before_inter).flatten(2).any(dim=2)
+        assert {tuple(p) for p in changed.nonzero().tolist()} == {
+            (row, step) for row in (2, 3) for step in range(mb1_width)
+        }
+        mgr.commit_pp_speculative_states(0, [req_mb0, req_mb0_b], [3, 2])
+        mgr.commit_pp_speculative_states(1, [req_mb1, req_mb1_b], [mb1_width, 1])
+        torch.cuda.synchronize()
+        torch.testing.assert_close(ssm[4], torch.full_like(ssm[4], 6.0))
+        torch.testing.assert_close(ssm[1], torch.full_like(ssm[1], 4.0))
+        torch.testing.assert_close(ssm[2], torch.full_like(ssm[2], 10.0 * mb1_width))
+        torch.testing.assert_close(ssm[5], torch.full_like(ssm[5], 10.0))
+
 
 @skip_no_cuda
 @pytest.mark.parametrize(

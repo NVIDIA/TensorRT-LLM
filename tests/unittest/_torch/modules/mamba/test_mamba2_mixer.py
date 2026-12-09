@@ -195,3 +195,146 @@ def test_mamba2_decode_copies_misaligned_views(
     ref_out, ref_ssm_state = _run_decode_with_copies(mixer, monkeypatch)
     assert torch.equal(out, ref_out)
     assert torch.equal(ssm_state, ref_ssm_state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("backend", ["native", "flashinfer"])
+@pytest.mark.parametrize("mb1_draft_len", [2, 1], ids=["fixed_mtp2", "shortened_draft1"])
+def test_mamba2_speculative_verify_banked_shortened_draft(
+    backend: str, mb1_draft_len: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shortened dynamic draft verify on PP bank 1 must not overwrite pending bank 0 states."""
+    mixer = _make_decode_mixer()
+    ssu_impl = (
+        mamba2_mixer_mod.selective_state_update_native
+        if backend == "native"
+        else mamba2_mixer_mod.selective_state_update_fi
+    )
+    seen_cache_steps: list[int] = []
+
+    def spy_ssu(*args: object, **kwargs: object):
+        seen_cache_steps.append(int(kwargs["cache_steps"]))
+        return ssu_impl(*args, **kwargs)
+
+    monkeypatch.setattr(mixer, "selective_state_update_func", spy_ssu)
+
+    max_batch, storage_steps, num_banks = 2, 3, 2
+    slots = 6
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    conv_state = torch.randn(
+        slots, _CONV_DIM, _D_CONV - 1, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    ssm_state = torch.randn(
+        slots, _HEADS, _HEAD_DIM, _D_STATE, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    intermediate_conv = torch.full(
+        (max_batch * num_banks, storage_steps, _CONV_DIM, _D_CONV - 1),
+        -7.0,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    intermediate_ssm = torch.full(
+        (max_batch * num_banks, storage_steps, _HEADS, _HEAD_DIM, _D_STATE),
+        -9.0,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    bank_indices = torch.arange(max_batch, dtype=torch.int32, device="cuda")
+
+    def run_verify(
+        bank_id: int,
+        req_slots: list[int],
+        runtime_draft_len: int,
+        zxbcdt: torch.Tensor,
+        *,
+        conv: torch.Tensor = conv_state,
+        ssm: torch.Tensor = ssm_state,
+        inter_ssm: torch.Tensor = intermediate_ssm,
+        inter_conv: torch.Tensor = intermediate_conv,
+    ) -> torch.Tensor:
+        width = runtime_draft_len + 1
+        bank_indices.copy_(
+            torch.arange(
+                bank_id * max_batch, (bank_id + 1) * max_batch, dtype=torch.int32, device="cuda"
+            )
+        )
+        cur_cache = SimpleNamespace(
+            conv=conv,
+            temporal=ssm,
+            intermediate_conv_window=inter_conv,
+            intermediate_ssm=inter_ssm,
+        )
+        metadata = SimpleNamespace(
+            num_contexts=0,
+            seq_lens=torch.full((max_batch,), width, dtype=torch.int32),
+            num_ctx_tokens=0,
+            num_tokens=max_batch * width,
+            kv_cache_manager=SimpleNamespace(
+                mamba_layer_cache=lambda layer_idx: cur_cache,
+                is_speculative=lambda: True,
+                get_replay_state_update_metadata=lambda: None,
+                intermediate_state_indices=bank_indices,
+            ),
+            mamba_metadata=SimpleNamespace(
+                state_indices=torch.tensor(req_slots, dtype=torch.int32, device="cuda")
+            ),
+        )
+        spec_metadata = SimpleNamespace(
+            runtime_draft_len=runtime_draft_len, is_spec_dec_dynamic_tree=False
+        )
+        out = torch.empty(max_batch * width, _D_INNER, dtype=torch.bfloat16, device="cuda")
+        mixer.forward_core(zxbcdt, metadata, metadata.mamba_metadata, spec_metadata, out)
+        torch.cuda.synchronize()
+        return out
+
+    # Microbatch 0: full MTP2 (width=3) writes bank 0 (rows 0..1, steps 0..2).
+    zxbcdt_mb0 = torch.randn(
+        max_batch * 3, _D_IN_PROJ, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    run_verify(0, [0, 1], 2, zxbcdt_mb0)
+    before_ssm = intermediate_ssm.clone()
+    before_conv = intermediate_conv.clone()
+    assert not torch.equal(before_ssm[:max_batch], torch.full_like(before_ssm[:max_batch], -9.0))
+
+    # Microbatch 1: fixed MTP2 (width=3) or shortened draft (width=2) writes bank 1 (rows 2..3).
+    mb1_width = mb1_draft_len + 1
+    zxbcdt_mb1 = torch.randn(
+        max_batch * mb1_width, _D_IN_PROJ, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
+    mb1_init_conv = conv_state.clone()
+    mb1_init_ssm = ssm_state.clone()
+    out_mb1 = run_verify(1, [2, 3], mb1_draft_len, zxbcdt_mb1.clone())
+
+    assert seen_cache_steps == [storage_steps, storage_steps]
+    # Pending bank 0 states must stay bitwise intact after bank 1 verifies.
+    assert torch.equal(intermediate_ssm[:max_batch], before_ssm[:max_batch])
+    assert torch.equal(intermediate_conv[:max_batch], before_conv[:max_batch])
+    # Only steps [0, mb1_width) of bank 1 may change.
+    changed_ssm = (intermediate_ssm != before_ssm).flatten(2).any(dim=2)
+    changed_conv = (intermediate_conv != before_conv).flatten(2).any(dim=2)
+    expected_changed = {
+        (row, step) for row in range(max_batch, max_batch * 2) for step in range(mb1_width)
+    }
+    assert {tuple(x) for x in changed_ssm.nonzero().tolist()} == expected_changed
+    assert {tuple(x) for x in changed_conv.nonzero().tolist()} == expected_changed
+
+    # Bank 1's written states and output match a standalone single-bank verify on bank 0.
+    ref_ssm = torch.full_like(intermediate_ssm, -9.0)
+    ref_conv = torch.full_like(intermediate_conv, -7.0)
+    ref_out = run_verify(
+        0,
+        [2, 3],
+        mb1_draft_len,
+        zxbcdt_mb1.clone(),
+        conv=mb1_init_conv,
+        ssm=mb1_init_ssm,
+        inter_ssm=ref_ssm,
+        inter_conv=ref_conv,
+    )
+    assert torch.equal(out_mb1, ref_out)
+    assert torch.equal(
+        intermediate_ssm[max_batch : max_batch * 2, :mb1_width], ref_ssm[:max_batch, :mb1_width]
+    )
+    assert torch.equal(
+        intermediate_conv[max_batch : max_batch * 2, :mb1_width], ref_conv[:max_batch, :mb1_width]
+    )

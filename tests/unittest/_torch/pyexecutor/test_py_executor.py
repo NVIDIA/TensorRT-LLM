@@ -6008,12 +6008,22 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
     )
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
     from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
+    from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig
 
     inter_state = SampleStateSpec(requests=[], runtime_draft_len=2, draft_lens=[2, 0])
     assert inter_state.device is None and inter_state.host is None
     assert inter_state.draft_lens == [2, 0]
 
     spec_cfg = MTPDecodingConfig(max_draft_len=2)
+    tree_mtp_cfg = MTPDecodingConfig(
+        max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2
+    )
+    tree_eagle_cfg = EagleDecodingConfig(
+        speculative_model="unused-draft",
+        max_draft_len=2,
+        use_dynamic_tree=True,
+        dynamic_tree_max_topK=2,
+    )
 
     def _make_v2_mgr(
         *,
@@ -6022,6 +6032,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
         layer_mask: tuple[bool, ...],
         spec_state: object,
         pp_partition: list[int] | None = None,
+        spec_config: object = spec_cfg,
     ) -> MambaHybridCacheManagerV2:
         mapping = Mapping(
             world_size=pp_size,
@@ -6043,7 +6054,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
         mamba_pp_layers = tuple(i for i in local_layers if layer_mask[i])
         mgr = object.__new__(MambaHybridCacheManagerV2)
         mgr.local_num_mamba_layers = len(mamba_pp_layers)
-        mgr.spec_config = spec_cfg
+        mgr.spec_config = spec_config
         mgr._speculative_state = spec_state
         mgr._state_layout = MambaStateLayout(
             layer_mask=layer_mask,
@@ -6058,7 +6069,7 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             max_batch_size=2,
             state_index_capacity=4,
             slot_capacity=4,
-            spec_config=spec_cfg,
+            spec_config=spec_config,
         )
         return mgr
 
@@ -6137,6 +6148,98 @@ def test_pp_mamba_speculative_commit_executor_hooks(monkeypatch: pytest.MonkeyPa
             exe._configure_pp_mamba_speculative_commit()
             assert exe.pp_async_broadcast_sample_state is True
             assert exe._has_pp_speculative_mamba_commit is False
+
+    # 3. Dynamic-tree MTP guard: reject symmetrically on EVERY PP rank (including Mamba-free
+    #    middle stages and the last PP stage) when banked non-last Mamba2State is active,
+    #    while keeping PP1 + tree MTP, non-banked PP2 + tree MTP, and other spec modes allowed.
+    for pp_size, layer_mask in ((2, (True, True)), (3, (True, False, True))):
+        for pp_rank in range(pp_size):
+            mgr = _make_v2_mgr(
+                pp_size=pp_size,
+                pp_rank=pp_rank,
+                layer_mask=layer_mask,
+                spec_state=Mamba2State(),
+                spec_config=tree_mtp_cfg,
+            )
+            exe = make_partial_executor(
+                dist=types.SimpleNamespace(
+                    pp_size=pp_size, is_last_pp_rank=(pp_rank == pp_size - 1)
+                ),
+                model_engine=types.SimpleNamespace(spec_config=tree_mtp_cfg),
+                kv_cache_manager=mgr,
+                pp_async_broadcast_sample_state=False,
+            )
+            with pytest.raises(ValueError, match="Dynamic-tree MTP"):
+                exe._configure_pp_mamba_speculative_commit()
+
+    # Allowed dynamic-tree combinations:
+    # (a) PP1 + dynamic-tree MTP, (b) PP2 + dynamic-tree MTP with Mamba only on last stage,
+    # (c) PP2 + dynamic-tree MTP with ReplayHistory, V1 manager, or non-Mamba KV manager,
+    # (d) PP2 + dynamic-tree Eagle3 (non-MTP speculative mode).
+    allowed_tree_cases = [
+        (
+            1,
+            0,
+            tree_mtp_cfg,
+            _make_v2_mgr(
+                pp_size=1,
+                pp_rank=0,
+                layer_mask=(True,),
+                spec_state=Mamba2State(),
+                spec_config=tree_mtp_cfg,
+            ),
+        ),
+        (
+            2,
+            0,
+            tree_mtp_cfg,
+            _make_v2_mgr(
+                pp_size=2,
+                pp_rank=0,
+                layer_mask=(False, True),
+                spec_state=Mamba2State(),
+                spec_config=tree_mtp_cfg,
+            ),
+        ),
+        (
+            2,
+            0,
+            tree_mtp_cfg,
+            _make_v2_mgr(
+                pp_size=2,
+                pp_rank=0,
+                layer_mask=(True, True),
+                spec_state=ReplayHistory(tokens_per_gen_step=5),
+                spec_config=tree_mtp_cfg,
+            ),
+        ),
+        (2, 0, tree_mtp_cfg, object.__new__(MambaCacheManager)),
+        (2, 0, tree_mtp_cfg, object()),
+        (
+            2,
+            0,
+            tree_eagle_cfg,
+            _make_v2_mgr(
+                pp_size=2,
+                pp_rank=0,
+                layer_mask=(True, True),
+                spec_state=Mamba2State(),
+                spec_config=tree_eagle_cfg,
+            ),
+        ),
+    ]
+    for pp_size, pp_rank, cfg, mgr in allowed_tree_cases:
+        exe = make_partial_executor(
+            dist=types.SimpleNamespace(pp_size=pp_size, is_last_pp_rank=(pp_rank == pp_size - 1)),
+            model_engine=types.SimpleNamespace(spec_config=cfg),
+            kv_cache_manager=mgr,
+            pp_async_broadcast_sample_state=True,
+        )
+        exe._configure_pp_mamba_speculative_commit()
+        if pp_size == 2 and cfg is tree_eagle_cfg:
+            assert exe.pp_async_broadcast_sample_state is False
+        else:
+            assert exe.pp_async_broadcast_sample_state is True
 
     class _DummySpecSampler(SpecSampler):
         SampleState = SampleStateSpec

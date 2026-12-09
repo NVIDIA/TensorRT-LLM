@@ -831,9 +831,11 @@ class Mamba2Mixer(nn.Module):
                         launch_with_pdl=True,
                         **philox_kwargs,
                     )
-                elif self._use_mtp_custom_op and not use_stochastic_rounding:
+                elif (self._use_mtp_custom_op and not use_stochastic_rounding
+                      and intermediate_ssm_states is not None
+                      and draft_token_num == intermediate_ssm_states.shape[1]):
                     # Upstream TRT-LLM CUDA custom op for MTP SSM cache update.
-                    # Does not support stochastic rounding.
+                    # Does not support stochastic rounding or shortened drafts.
                     # CUDA kernel requires contiguous dense inputs.
                     x_d_4d = x_d_4d.contiguous()
                     B_d_4d = B_d_4d.contiguous()
@@ -871,6 +873,12 @@ class Mamba2Mixer(nn.Module):
                     else:
                         ssu_func = self.selective_state_update_func
                         ssu_extra = {}
+                    # Row stride in intermediate_ssm_states is the allocated step
+                    # capacity, which can exceed draft_token_num under dynamic draft
+                    # length schedules.
+                    cache_steps = (intermediate_ssm_states.shape[1]
+                                   if intermediate_ssm_states is not None else
+                                   draft_token_num)
                     ssu_func(
                         ssm_states,
                         x_d_4d,
@@ -886,7 +894,7 @@ class Mamba2Mixer(nn.Module):
                         out=out_4d,
                         disable_state_update=True,
                         intermediate_states_buffer=intermediate_ssm_states,
-                        cache_steps=draft_token_num,
+                        cache_steps=cache_steps,
                         intermediate_state_indices=intermediate_state_indices,
                         **ssu_extra,
                         **philox_kwargs,

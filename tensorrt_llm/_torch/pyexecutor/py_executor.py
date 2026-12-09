@@ -9755,15 +9755,22 @@ class PyExecutor:
         if (self.dist.pp_size > 1 and self.model_engine.spec_config is not None
                 and bool(
                     getattr(self.kv_cache_manager,
-                            "uses_pp_speculative_state_banks", False))
-                and self.pp_async_broadcast_sample_state):
-            # Bound in-flight microbatches to pp_size on every PP rank when any
-            # non-last stage allocates pp_size-banked speculative Mamba scratch.
-            logger.warning(
-                "Disabling TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE because "
-                "non-last PP stages use pp_size-banked speculative Mamba state "
-                "buffers.")
-            self.pp_async_broadcast_sample_state = False
+                            "uses_pp_speculative_state_banks", False))):
+            spec_config = self.model_engine.spec_config
+            if (spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+                    and bool(getattr(spec_config, "use_dynamic_tree", False))):
+                raise ValueError(
+                    "Dynamic-tree MTP (use_dynamic_tree=True) is not supported "
+                    "when pipeline parallelism places Mamba2 layers on non-last "
+                    "PP stages.")
+            if self.pp_async_broadcast_sample_state:
+                # Bound in-flight microbatches to pp_size on every PP rank when any
+                # non-last stage allocates pp_size-banked speculative Mamba scratch.
+                logger.warning(
+                    "Disabling TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE because "
+                    "non-last PP stages use pp_size-banked speculative Mamba state "
+                    "buffers.")
+                self.pp_async_broadcast_sample_state = False
 
     def _commit_pp_mamba_speculative_states(
             self, executed_batch: BatchStatePP) -> None:
