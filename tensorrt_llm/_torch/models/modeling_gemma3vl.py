@@ -77,6 +77,11 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def get_mm_token_ids(self) -> torch.Tensor:
+        # Gemma 3 keeps its image soft token inside the vocabulary, so the
+        # out-of-vocabulary fallback of the item search cannot find it.
+        return torch.tensor([self.config.image_token_index], dtype=torch.int32)
+
     @nvtx_range("[Vision] preprocess")
     def _preprocess(self, inputs):
         text_prompt, mm_data = inputs.get("prompt"), inputs.get(
