@@ -1346,18 +1346,19 @@ def test_finalize_step_responses_direct_and_parity() -> None:
     assert row_errors == []
 
     # Parity check against proxy_decode_raw_frame on the identical ServerMessage bytes.
+    hmac_key = b"test-hmac-key-for-parity-check"
     frame = wire_codec.encode_frame(rows, frame_seq=3)
     raw = pack_raw_frame(
         ChannelTag.SERVER_MESSAGE,
         0,
         pb.session_pb2.ServerMessage(frame=frame).SerializeToString(),
-        hmac_key=None,
+        hmac_key=hmac_key,
     )
     via_proxy = proxy_decode_raw_frame(
         raw,
-        hmac_key=None,
+        hmac_key=hmac_key,
         results_map=results_map,
-        verify_hmac=False,
+        verify_hmac=True,
     )
     assert via_proxy is not None
     assert len(finalized) == len(via_proxy) == 3
@@ -1435,13 +1436,13 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
                         for r in msg.submit_batch.requests:
                             h = int(r.handle)
                             if list(r.prompt_tokens) == [77]:
-                                # Unknown finish reason without REQUEST_DONE.
+                                # Unknown finish reason without REQUEST_DONE (wire finish is uint8).
                                 rows.append(
                                     wire_codec.FrameRow(
                                         handle=h,
                                         seq=0,
                                         tokens=[],
-                                        finish=999,
+                                        finish=250,
                                         row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
                                     )
                                 )
@@ -1477,7 +1478,7 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
             nonlocal sink_calls
             del fseq
             sink_calls += 1
-            if any(int(r.finish) != 999 for r in rows):
+            if any(int(r.finish) != 250 for r in rows):
                 raise RuntimeError("boom in sink")
 
         try:
@@ -1542,24 +1543,24 @@ def test_grpc_proxy_edge_cases_and_contracts(
         GenerationResult,
         RequestError,
     )
-    from tensorrt_llm.executor.result import RequestOutput
     from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
+    from tensorrt_llm.llmapi import RequestOutput
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.llmapi.llm_utils import CachedModelLoader
     from tensorrt_llm.sampling_params import SamplingParams
 
     # Metadata-only download uses download_hf_partial and skips speculative draft downloads.
-    partial_calls: list[tuple[str, list[str], bool]] = []
+    partial_calls: list[tuple[str, list[str], str | None]] = []
     full_calls: list[str] = []
 
-    def _fake_partial(repo: str, patterns: list[str], use_hf_default_cache: bool = False) -> Path:
-        partial_calls.append((repo, list(patterns), use_hf_default_cache))
+    def _fake_partial(repo: str, allow_patterns: list[str], revision: str | None = None) -> Path:
+        partial_calls.append((repo, list(allow_patterns), revision))
         out = tmp_path / "partial_hf_meta"
         out.mkdir(exist_ok=True)
         return out
 
-    def _fake_full(repo: str, use_hf_default_cache: bool = False) -> Path:
-        del use_hf_default_cache
+    def _fake_full(repo: str, revision: str | None = None) -> Path:
+        del revision
         full_calls.append(repo)
         return tmp_path
 
@@ -1567,20 +1568,28 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model", _fake_full)
     fake_llm_args = SimpleNamespace(
         model="org/remote-model",
+        speculative_model=None,
+        backend="pytorch",
         revision=None,
         speculative_config=SimpleNamespace(speculative_model="org/draft-model"),
+        parallel_config=SimpleNamespace(is_multi_gpu=False, to_mapping=lambda: None),
+        quant_config=SimpleNamespace(quant_algo=None),
+        kv_cache_config=SimpleNamespace(dtype="auto"),
+        checkpoint_format=None,
+        model_kwargs=None,
         is_attached_frontend=True,
     )
     loader = CachedModelLoader(
         fake_llm_args,
-        llm_build_stats=SimpleNamespace(model_init_time=0.0),
+        is_attached_frontend=True,
         metadata_only_download=True,
     )
-    resolved_dir, _ = loader()
+    resolved_dir = loader()
     assert resolved_dir == tmp_path / "partial_hf_meta"
     assert len(partial_calls) == 1
     assert partial_calls[0][0] == "org/remote-model"
-    assert "*.json" in partial_calls[0][1]
+    assert "config.json" in partial_calls[0][1]
+    assert "tokenizer*" in partial_calls[0][1]
     assert full_calls == []
 
     # GenerationExecutor.create forwards explicit tokenizer_dir to GenerationExecutorGrpcProxy.
@@ -1609,12 +1618,15 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
     # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
     def _make_stub_proxy() -> GenerationExecutorGrpcProxy:
+        from queue import Queue
+
         proxy = object.__new__(GenerationExecutorGrpcProxy)
         proxy.endpoint = "10.23.45.67:50051"
         proxy._closing = False
         proxy.doing_shutdown = False
         proxy._engine_dead = False
         proxy._fatal_error = None
+        proxy._error_queue = Queue()
         proxy._healthy = True
         proxy._verified_ready = True
         proxy._reconnecting = False
@@ -1638,8 +1650,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
         proxy._last_iter_seen_by_rank = {}
         proxy._last_load_stat_key = None
         proxy._capabilities = CapabilityCache()
-        proxy._next_client_id = 0
-        proxy._handle_background_error = lambda error=None: None
+        proxy._last_client_id = 1
+        proxy.postproc_config = SimpleNamespace(num_postprocess_workers=0)
         return proxy
 
     # get_kv_events / aget_kv_events return empty without AssertionError.
@@ -1767,7 +1779,11 @@ def test_grpc_proxy_edge_cases_and_contracts(
     req_c9 = GenerationRequest(
         prompt_token_ids=[10, 20, 30, 40],
         sampling_params=SamplingParams(
-            max_tokens=4, end_id=2, pad_id=0, return_prompt_logprobs=True
+            max_tokens=4,
+            end_id=2,
+            pad_id=0,
+            prompt_logprobs=0,
+            prompt_logprobs_simple_format=True,
         ),
     )
     req_c9.set_id(1)
@@ -1923,7 +1939,11 @@ def test_grpc_proxy_edge_cases_and_contracts(
         sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
     )
     req_c11.set_id(1)
-    res_c11 = GenerationResult(req_c11, executor=proxy_c11)
+    res_c11 = GenerationResult(
+        req_c11,
+        background_error_handler=proxy_c11._handle_background_error,
+        executor=proxy_c11,
+    )
     proxy_c11._results[1] = res_c11
     proxy_c11._client_to_handle[1] = 301
     proxy_c11._handle_to_client[301] = 1
@@ -1950,7 +1970,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     err_text = str(exc_info.value)
     assert "10.23.45.67" not in err_text
     assert "192.168.1.9" not in err_text
-    assert "<redacted>" in err_text
+    assert "<engine>" in err_text
 
     # Non-inline SHM PromptLogprobs is rejected without touching /dev/shm.
     proxy_c15 = _make_stub_proxy()
@@ -1969,7 +1989,11 @@ def test_grpc_proxy_edge_cases_and_contracts(
         sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
     )
     req_c15.set_id(1)
-    res_c15 = GenerationResult(req_c15, executor=proxy_c15)
+    res_c15 = GenerationResult(
+        req_c15,
+        background_error_handler=proxy_c15._handle_background_error,
+        executor=proxy_c15,
+    )
     proxy_c15._results[1] = res_c15
     proxy_c15._client_to_handle[1] = 401
     proxy_c15._handle_to_client[401] = 1
