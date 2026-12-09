@@ -317,6 +317,7 @@ def capture(
     pending = directory / "pending-capture.json"
     journaled = False
     dispatched = False
+    prepared = False
     manifest_saved = False
 
     def before_dispatch() -> None:
@@ -327,7 +328,11 @@ def capture(
         _save(pending, {"attempt": attempt, "source": source})
         journaled = True
         if claim is not None:
-            claim(attempt, "capture")
+            if host.bundled:
+                claim(attempt, "capture")
+            else:
+                claim(attempt, "custom_preflight")
+                claim(attempt, "custom_prepare")
 
     def on_send() -> None:
         nonlocal dispatched
@@ -343,6 +348,9 @@ def capture(
         evidence = engine.prepare(
             template, _remaining(deadline), probe, before_dispatch=before_dispatch, on_send=on_send
         )
+        if not host.bundled and claim is not None:
+            claim(attempt, "custom_capture")
+        prepared = True
         safe_until = evidence["capture_deadline"]
         if type(safe_until) not in (float, int) or not math.isfinite(safe_until):
             raise ValueError("Missing capture-safe deadline")
@@ -388,7 +396,12 @@ def capture(
     finally:
         if journaled and not dispatched:
             _save(directory / "prepare-not-sent.json", {"attempt": attempt})
-        if dispatched and not manifest_saved and _contain(host, attempt, template):
+        if (
+            dispatched
+            and (host.bundled or prepared)
+            and not manifest_saved
+            and _contain(host, attempt, template)
+        ):
             _save(directory / "contained-capture.json", {"attempt": attempt})
 
 
@@ -601,13 +614,19 @@ def _transaction(
             "state_inode": [info.st_dev, info.st_ino],
             "attempt": attempt,
         }
-        initial = {"capture": "source_preflight", "restore": "restore_pre_dispatch"}.get(command)
-        if phase != command and phase != initial:
+        phases = {
+            "capture": ("source_preflight", "capture")
+            if bundled
+            else ("custom_preflight", "custom_prepare", "custom_capture"),
+            "restore": ("restore_pre_dispatch", "restore"),
+        }.get(command, ())
+        if phase not in phases or (claimed is None and phase not in (phases[0], command)):
             raise RuntimeError("Unexpected deployment claim phase")
         if claimed is not None and (
-            phase != command
-            or claimed != attempt
-            or json.loads(pending.read_bytes()) != {**record, "command": initial}
+            claimed != attempt
+            or phase == phases[0]
+            or json.loads(pending.read_bytes())
+            != {**record, "command": phases[phases.index(phase) - 1]}
         ):
             raise RuntimeError("Cannot replace a different deployment claim")
         _save(pending, record, replace=claimed is not None)
@@ -670,6 +689,16 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
         raise RuntimeError("The pending operation belongs to another state root or template")
     if "bundled" in record and record["bundled"] is not host.bundled:
         raise RuntimeError("Reconcile with the backend that owns the pending operation")
+    phase = record["command"]
+    if phase in ("custom_preflight", "custom_prepare", "custom_capture"):
+        if record.get("bundled") is not False or host.bundled or attempt != template:
+            raise RuntimeError("Invalid custom capture claim; keep the deployment fenced")
+        if phase == "custom_preflight" or (
+            phase == "custom_prepare" and _prepare_not_sent(directory, attempt)
+        ):
+            return "prepare not sent; template retired"
+        if phase == "custom_prepare":
+            raise RuntimeError("Prepare outcome unconfirmed; keep the source fenced")
     preflight_only = record["command"] == "source_preflight" or (
         record["command"] == "capture" and _prepare_not_sent(directory, attempt)
     )
@@ -685,7 +714,7 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
             )
         return "preflight retired; source was not prepared; use a new source and template"
     outcome = "contained"
-    if record["command"] == "capture" and attempt == template:
+    if phase in ("capture", "custom_capture") and attempt == template:
         pending = directory / "pending-capture.json"
         if _entry_exists(pending) and json.loads(pending.read_bytes()).get("attempt") != attempt:
             raise RuntimeError("Capture journal does not match the claimed attempt")
@@ -697,6 +726,8 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
         elif not _entry_exists(pending):
             raise RuntimeError("Capture journal is missing; keep the deployment fenced")
         contained = directory / "contained-capture.json"
+        if not host.bundled and phase == "capture" and not _entry_exists(contained):
+            raise RuntimeError("Legacy prepare outcome unconfirmed; keep the source fenced")
     elif record["command"] in ("restore_pre_dispatch", "restore") and attempt != template:
         active = directory / "active-restore.json"
         journal = directory / attempt

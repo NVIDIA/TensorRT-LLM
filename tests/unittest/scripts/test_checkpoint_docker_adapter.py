@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from os import stat_result
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -1044,6 +1045,19 @@ def test_incompatible_restore_entrypoint_leaves_source_unbound(
     assert host.objects[SOURCE]["state"]["Running"]
 
 
+def test_control_probe_main_checks_source_before_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control_probe.sys, "argv", ["probe", "", "5", "8000"])
+    monkeypatch.setattr(control_probe, "os", SimpleNamespace(stat=lambda path: None))
+    verify = Mock(side_effect=ValueError("unsupported entrypoint"))
+    connect = Mock(side_effect=AssertionError("listener reached before source check"))
+    monkeypatch.setattr(control_probe, "verify_restore_entrypoint", verify)
+    monkeypatch.setattr(control_probe.socket, "create_connection", connect)
+    with pytest.raises(ValueError, match="unsupported entrypoint"):
+        control_probe.main()
+    verify.assert_called_once_with(5)
+    connect.assert_not_called()
+
+
 @pytest.mark.parametrize("stage", ["helper-create", "helper-start", "target-create"])
 def test_config_allocation_failure_is_proven_unsent(
     host: ExternalHost, monkeypatch: pytest.MonkeyPatch, stage: str
@@ -1342,26 +1356,55 @@ def test_retire_preflight_refuses_capture_intent(host: ExternalHost) -> None:
     assert not (host.cfg.root / "warp-state" / TEMPLATE / "preflight-retire-intent").exists()
 
 
-@pytest.mark.parametrize("receipt", ["published.json", "publication-confirmed.json"])
-def test_late_publication_fsync_cannot_authorize_resolve(
-    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, receipt: str
+@pytest.mark.parametrize("cut", ["staged", "mismatch", "committed"])
+def test_publication_recovery_on_either_side_of_commit(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, cut: str
 ) -> None:
     host.restore(host.capture())
     journal = host.cfg.root / "warp-state" / ATTEMPT
-    with expire_on_sync(monkeypatch, journal / receipt), pytest.raises(TimeoutError):
+    staged, committed = journal / "publication-staged.json", journal / "published.json"
+    with (
+        expire_on_sync(monkeypatch, committed if cut == "committed" else staged),
+        pytest.raises(TimeoutError),
+    ):
         host.call("publish", target=TARGET, status_headers=status_headers())
-    assert (journal / "published.json").is_file()
-    assert (journal / "publication-confirmed.json").exists() == (
-        receipt == "publication-confirmed.json"
-    )
-    entries = set(journal.iterdir())
+    assert staged.exists() == (cut != "committed")
+    assert committed.exists() == (cut == "committed")
+    if cut == "committed":
+        assert host.call("resolve", target=TARGET)["published"]
+        with pytest.raises(ValueError, match="published"):
+            host.call("discard")
+        assert host.objects[TARGET]["state"]["Running"]
+        return
     host.calls.clear()
     with pytest.raises(FileNotFoundError):
         host.call("resolve", target=TARGET)
-    assert not host.calls and set(journal.iterdir()) == entries
+    assert not host.calls
+    if cut == "mismatch":
+        staged.write_text(json.dumps({**json.loads(staged.read_bytes()), "target": SOURCE}))
+        with pytest.raises(ValueError, match="Unconfirmed staged publication"):
+            host.call("discard")
+        assert host.objects[TARGET]["state"]["Running"] and not host.calls
+    else:
+        assert host.call("discard") == {"contained": True}
+        assert not host.objects[TARGET]["state"]["Running"] and not committed.exists()
+        with pytest.raises(ValueError, match="discarded"):
+            host.call("publish", target=TARGET, status_headers=status_headers())
+
+
+def test_partial_legacy_publication_cannot_resolve_or_discard(host: ExternalHost) -> None:
+    host.restore(host.capture())
+    journal = host.cfg.root / "warp-state" / ATTEMPT
+    receipt = {"attempt": ATTEMPT, "template": TEMPLATE, "target": TARGET, "control_port": 8000}
+    coordinator._save(journal / "published.json", receipt)
+    host.calls.clear()
+    with pytest.raises(FileNotFoundError):
+        host.call("resolve", target=TARGET)
     with pytest.raises(ValueError, match="published"):
         host.call("discard")
-    assert host.objects[TARGET]["state"]["Running"]
+    assert not host.calls and host.objects[TARGET]["state"]["Running"]
+    coordinator._save(journal / "publication-committed.json", receipt)
+    assert host.call("resolve", target=TARGET)["published"]
 
 
 def test_missing_helper_id_fences_until_owned_create_is_visible(
