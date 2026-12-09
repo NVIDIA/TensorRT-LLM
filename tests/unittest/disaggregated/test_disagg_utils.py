@@ -482,9 +482,10 @@ def test_global_disagg_ids_do_not_repeat_when_millisecond_counter_wraps(
         monkeypatch: pytest.MonkeyPatch, concurrent: bool) -> None:
     """Cross two counter windows while every clock observation returns the same millisecond."""
     monkeypatch.setattr(disaggregated_params.time, "monotonic", lambda: 100.0)
-    monkeypatch.setattr(disaggregated_params, "_global_disagg_request_id_counter", 0)
-    monkeypatch.setattr(disaggregated_params, "_global_disagg_request_id_timestamp_ms",
-                        -1)
+    monkeypatch.setattr(disaggregated_params,
+                        "_global_disagg_request_id_counter", 0)
+    monkeypatch.setattr(disaggregated_params,
+                        "_global_disagg_request_id_timestamp_ms", -1)
     count = 2 * (1 << disaggregated_params.DISAGG_COUNTER_BITS) + 1
 
     def allocate(_: int) -> int:
@@ -509,8 +510,10 @@ def test_global_disagg_id_space_exhaustion_does_not_wrap(
     monkeypatch: pytest.MonkeyPatch, ) -> None:
     """Reject exhaustion instead of reusing an identity still held by old work."""
     monkeypatch.setattr(disaggregated_params.time, "monotonic", lambda: 0.0)
-    monkeypatch.setattr(disaggregated_params, "_global_disagg_request_id_counter", 0)
-    monkeypatch.setattr(disaggregated_params, "_global_disagg_request_id_timestamp_ms",
+    monkeypatch.setattr(disaggregated_params,
+                        "_global_disagg_request_id_counter", 0)
+    monkeypatch.setattr(disaggregated_params,
+                        "_global_disagg_request_id_timestamp_ms",
                         (1 << disaggregated_params.DISAGG_TIMESTAMP_BITS) - 1)
     with pytest.raises(RuntimeError, match="identity space is exhausted"):
         get_global_disagg_request_id(0, 0)
