@@ -25,6 +25,8 @@ from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
+import torch
+from profiler_test_utils import select_regions
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -40,6 +42,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     RxSession,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
@@ -1096,6 +1099,56 @@ def test_poll_reports_a_failure_committed_before_a_deferred_legacy_cancel() -> N
     assert status.error_request_ids == []
     assert status.backend_failed_request_ids == (rid,)
     assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("first_report", "terminal"),
+    [(AgentResult.FAILED, "kv_transfer_failed"), (AgentResult.SUCCESS, "kv_transfer_cancelled")],
+)
+def test_profiled_gen_poll_preserves_two_writer_cancellation(
+    monkeypatch: pytest.MonkeyPatch, first_report: AgentResult, terminal: str
+) -> None:
+    """A cancelled receive reports its committed outcome only after both writers drain."""
+    rid = 85
+    receiver = _LegacyReceiverProbe(expected_writers=2)
+    monkeypatch.setattr(receiver, "_registrar", Mock(), raising=False)
+    session = _make_rx_session(receiver, rid)
+    owner, _ = _legacy_cancel_transceiver(rid, session)
+    req = owner._recv_reqs[rid]
+    req.request_id = 9  # The backend reports the local transfer handle, 85.
+    req.prompt_len = 1
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    owner._ever_had_recv_session = True
+    owner._gen_need_sync = False
+    owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
+    monkeypatch.setattr(
+        owner, "request_and_receive_async", lambda req: session.receive(_sole_piece())
+    )
+    select_regions(monkeypatch, "kv")
+    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        wrapper.request_and_receive_async(req)
+        _publish_report_tokens(session, ranks=range(2))
+        assert session.mark_transferring(0)
+        _report_writer(session, 0, first_report)
+        assert wrapper.cancel_request(req) is False
+        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+        with torch.profiler.record_function("test::last_writer"):
+            _report_writer(session, 1, AgentResult.SUCCESS)
+        status = wrapper.check_gen_transfer_status(0)
+        assert status.cancelled_requests == [req]
+        assert status.completed_request_ids == status.error_request_ids == []
+        assert status.backend_failed_request_ids == (
+            (rid,) if first_report == AgentResult.FAILED else ()
+        )
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+
+    assert [
+        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
+    ] == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::{terminal}"]
 
 
 @pytest.mark.cpu_only
