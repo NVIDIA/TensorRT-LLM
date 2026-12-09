@@ -262,7 +262,10 @@ def _logic_h3_ulysses_and_parallel_vae(
                     assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
                     assert args[4] == (16, deco_attention.default_rank())
                     grams = kwargs["grams"]
-                    assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
+                    assert (
+                        grams.shape == (2, 1, local_heads, 128, 128)
+                        and grams.dtype == torch.float32
+                    )
                     calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
                     return prepare(q, *args, **kwargs)
 

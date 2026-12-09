@@ -220,7 +220,9 @@ def test_ce_preparation_declines_unsupported_group_or_device(
     )
     monkeypatch.setattr(ce_module.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(
-        ce_module.dist, "all_gather_object", lambda members, local, group: members.__setitem__(slice(None), [local] * 2)
+        ce_module.dist,
+        "all_gather_object",
+        lambda members, local, group: members.__setitem__(slice(None), [local] * 2),
     )
     create = MagicMock(side_effect=AssertionError("transport setup should be skipped"))
     monkeypatch.setattr(ce_module.CeTransport, "create", create)

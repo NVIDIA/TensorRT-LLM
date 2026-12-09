@@ -208,9 +208,9 @@ def _logic_a2a_seq_to_head(rank, world_size):
     )
 
     expected_shape = (batch, seq_per_rank * world_size, heads // world_size, head_dim)
-    assert (
-        output.shape == expected_shape
-    ), f"Rank {rank}: Expected shape {expected_shape}, got {output.shape}"
+    assert output.shape == expected_shape, (
+        f"Rank {rank}: Expected shape {expected_shape}, got {output.shape}"
+    )
     assert output.device == device
 
 
@@ -235,9 +235,9 @@ def _logic_a2a_head_to_seq(rank, world_size):
     )
 
     expected_shape = (batch, seq // world_size, heads_per_rank * world_size, head_dim)
-    assert (
-        output.shape == expected_shape
-    ), f"Rank {rank}: Expected shape {expected_shape}, got {output.shape}"
+    assert output.shape == expected_shape, (
+        f"Rank {rank}: Expected shape {expected_shape}, got {output.shape}"
+    )
 
 
 def _logic_a2a_roundtrip(rank, world_size):
@@ -1095,9 +1095,9 @@ def _logic_ulysses_replicated_kv_impl(
                 assert cosine >= 0.9999, evidence
                 assert relative_l2 <= 1e-2, evidence
                 assert max_error <= 1e-3, evidence
-                assert (
-                    compile_counter.frame_count == 1
-                ), "text lengths must not specialize the graph"
+                assert compile_counter.frame_count == 1, (
+                    "text lengths must not specialize the graph"
+                )
 
 
 def _logic_ulysses_replicated_kv_unequal_lengths(rank, world_size):
@@ -1206,9 +1206,9 @@ def _logic_a2a_5d_seq_to_head(rank, world_size):
     output = all_to_all_5d(input_tensor, scatter_dim=3, gather_dim=1, process_group=None)
 
     expected_shape = (batch, seq_per_rank * world_size, qkv_count, heads // world_size, head_dim)
-    assert (
-        output.shape == expected_shape
-    ), f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
+    assert output.shape == expected_shape, (
+        f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
+    )
 
 
 def _logic_a2a_5d_head_to_seq(rank, world_size):
@@ -1226,9 +1226,9 @@ def _logic_a2a_5d_head_to_seq(rank, world_size):
     output = all_to_all_5d(input_tensor, scatter_dim=1, gather_dim=3, process_group=None)
 
     expected_shape = (batch, seq // world_size, qkv_count, heads_per_rank * world_size, head_dim)
-    assert (
-        output.shape == expected_shape
-    ), f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
+    assert output.shape == expected_shape, (
+        f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
+    )
 
 
 def _logic_a2a_5d_roundtrip(rank, world_size):
