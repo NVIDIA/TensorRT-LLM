@@ -9909,6 +9909,26 @@ def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
     return KimiK3HybridCacheManager.get_cache_size_per_token(model, mapping, **kwargs)
 
 
+@pytest.mark.cpu_only
+def test_kda_cache_budget_charges_explicit_draft_scratch_per_request():
+    model = _kimi_model_config()
+    max_batch_size = 2
+    scratch_tokens = 8
+    kwargs = dict(
+        max_batch_size=max_batch_size,
+        max_seq_len=128,
+        tokens_per_block=32,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
+    )
+    estimate = KimiK3HybridCacheManager.get_cache_size_per_token
+    bytes_per_token, fixed_bytes = estimate(model, model.mapping, **kwargs)
+    assert bytes_per_token > 0
+    assert estimate(model, model.mapping, draft_scratch_tokens=scratch_tokens, **kwargs) == (
+        bytes_per_token,
+        fixed_bytes + max_batch_size * scratch_tokens * bytes_per_token,
+    )
+
+
 @pytest.mark.parametrize(
     "role,is_disagg,available",
     [
