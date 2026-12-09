@@ -89,7 +89,11 @@ GDN_MTP_REPLAY_HISTORY_SIZE = 16
 
 
 class ReplayStateUpdateMetadata(NamedTuple):
-    """Shared tensors and fixed sizes for replay state updates."""
+    """Shared tensors and allocated sizes for replay state updates.
+
+    ``replay_step_width`` is the maximum candidate capacity. GDN MTP replay
+    accepts smaller active widths; fixed-width replay backends require equality.
+    """
 
     prev_num_accepted_tokens: torch.Tensor
     cache_buf_idx: torch.Tensor
@@ -290,6 +294,8 @@ class GDNReplayState(ABC):
     verify_mode: ClassVar[GDNVerifyMode]
     replay_shares_state_slot: ClassVar[bool] = False
 
+    supports_dynamic_draft_len = False
+
     def __init__(self, tokens_per_gen_step: int) -> None:
         self._ssm_states: tuple[torch.Tensor, ...] = ()
         self._conv_states: tuple[torch.Tensor, ...] = ()
@@ -328,6 +334,12 @@ class GDNReplayState(ABC):
     def validate(self, context: MambaStateLayout) -> None:
         if context.spec_config is None:
             raise ValueError("GDN replay requires speculative decoding")
+        if (
+            context.mamba_pp_layers
+            and getattr(context.spec_config, "draft_len_schedule", None) is not None
+            and not self.supports_dynamic_draft_len
+        ):
+            raise ValueError("GDN draft-length schedules require the BF16 GDN MTP replay backend")
         if context.n_groups_per_rank <= 0 and context.mamba_pp_layers:
             raise ValueError("GDN replay requires at least one state group per rank")
 
@@ -876,6 +888,8 @@ class GDNMtpReplayState(GDNReplayState):
     """
 
     verify_mode: ClassVar[GDNVerifyMode] = GDNVerifyMode.MTP_REPLAY
+
+    supports_dynamic_draft_len = True
 
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
@@ -1756,6 +1770,12 @@ class Qwen35HybridCacheManager(
         return estimate_gdn_replay_bytes_per_slot(
             model_config, mapping, shares_state_slot=True, **kwargs
         )
+
+    @property
+    @override
+    def commits_every_generation_step(self) -> bool:
+        """Commit the target token even when the schedule selects zero drafts."""
+        return self.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
 
 
 def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:

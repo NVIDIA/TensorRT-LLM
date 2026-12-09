@@ -699,6 +699,8 @@ def gdn_mtp_commit(
     from ``replay_work_items`` and is intentionally absent from the compilation key.
     """
     candidate_layers, candidate_capacity, replay_width, channels = candidate_x.shape
+    # replay_width is storage capacity, not the current batch's active width.
+    # Only accepted candidates are committed; inactive tail rows are never read.
     layers = history_descriptors.shape[0]
     batch = replay_work_items.shape[0]
     window = history_window

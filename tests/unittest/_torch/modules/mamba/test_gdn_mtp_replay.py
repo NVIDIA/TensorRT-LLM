@@ -496,3 +496,161 @@ def test_gdn_mtp_commit_matches_reference(
     torch.testing.assert_close(torch.stack(history_G), reference_G, rtol=1e-6, atol=1e-6)
     torch.testing.assert_close(history_len, reference_len, rtol=0, atol=0)
     assert not replay_meta[:, 1:].any()
+
+
+@pytest.mark.parametrize("indirect", [False, True], ids=["affine", "indirect"])
+@torch.inference_mode()
+def test_batch_scheduled_replay_and_commit(indirect: bool) -> None:
+    """Change batch-dependent widths across graph replays without resetting history.
+
+    Maximum-sized candidates retain NaN padding. The sequence crosses history
+    rollovers with partial acceptance, nonmatching state/replay slots, and a
+    width-one (no drafting) bucket between wider steps.
+    """
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_commit import (
+        build_gdn_mtp_history_descriptors,
+        gdn_mtp_commit,
+    )
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import gdn_mtp_replay
+
+    torch.manual_seed(19)
+    layers, slots, replay_slots, max_batch, max_width = 2, 5, 6, 4, 8
+    key_heads, value_heads = 1, 3
+    channels = (2 * key_heads + value_heads) * DIM
+    states, conv, state_arg, conv_arg, state_desc, conv_desc = _make_state_storage(
+        indirect, layers, slots, value_heads, channels
+    )
+    hu, hk, hg = _make_pool_history(
+        layers, replay_slots, WINDOW + max_width, key_heads, value_heads
+    )
+    lengths = torch.tensor([0, 14, 0, 16, 15, 0], device="cuda", dtype=torch.int32)
+    ref_states, ref_conv = [x.clone() for x in states], [x.clone() for x in conv]
+    ref_u, ref_k, ref_g = (torch.stack([x.clone() for x in views]) for views in (hu, hk, hg))
+    ref_lengths = lengths.clone()
+    candidate = torch.full(
+        (layers, max_batch, max_width, channels), torch.nan, device="cuda", dtype=torch.bfloat16
+    )
+    descriptors = build_gdn_mtp_history_descriptors(hu, hk, hg)
+    weights = _randn((layers, channels, 4), 0.18).to(torch.bfloat16)
+    alog = torch.full((value_heads,), -1.0, device="cuda")
+    dt = torch.zeros(value_heads, device="cuda")
+    graphs, buffers = {}, {}
+    persistent = [*states, *conv, *hu, *hk, *hg, lengths]
+
+    for step, batch in enumerate([1, 2, 3, 4, 2, 1] * 4):
+        width = {1: 4, 2: 2, 3: 1, 4: 3}[batch]
+        if batch not in buffers:
+            raw = torch.empty(layers, batch, width, channels, device="cuda", dtype=torch.bfloat16)
+            beta = torch.empty(
+                layers, batch * width, value_heads, device="cuda", dtype=torch.bfloat16
+            )
+            decay = torch.empty_like(beta)
+            out = torch.empty(
+                layers, batch, width, value_heads, DIM, device="cuda", dtype=torch.bfloat16
+            )
+            si = torch.tensor([1, 3, 4, 2][:batch], device="cuda", dtype=torch.int32)
+            ri = torch.tensor([4, 1, 3, 0][:batch], device="cuda", dtype=torch.int32)
+            dummy = torch.zeros(batch, device="cuda", dtype=torch.bool)
+            accepted = torch.ones(batch, device="cuda", dtype=torch.int32)
+            work = torch.zeros(batch, 5, device="cuda", dtype=torch.int32)
+            work[:, 0] = torch.arange(batch, device="cuda")
+            work[:, 1], work[:, 4] = si, ri
+            buffers[batch] = raw, beta, decay, out, si, ri, dummy, accepted, work
+        raw, beta, decay, out, si, ri, dummy, accepted, work = buffers[batch]
+        raw.copy_(_randn(raw.shape, 0.09))
+        beta.copy_(_randn(beta.shape, 0.5, -0.1))
+        decay.copy_(_randn(decay.shape, 0.5, -0.1))
+        accepted.copy_(1 + (torch.arange(batch, device="cuda") + step) % width)
+        ref_work = work.clone()
+        ref_work[:, 2] = ref_lengths.index_select(0, ri.long())
+        ref_output = []
+        for layer in range(layers):
+            expected, _ = _replay_reference(
+                raw[layer],
+                weights[layer],
+                ref_conv[layer],
+                beta[layer],
+                decay[layer],
+                ref_states[layer],
+                si,
+                dummy,
+                ref_u[layer],
+                ref_k[layer],
+                ref_g[layer],
+                ref_lengths,
+                alog,
+                dt,
+                ri,
+            )
+            ref_output.append(expected)
+
+        def run_step():
+            work[:, 2].copy_(lengths.index_select(0, ri.long()))
+            for layer in range(layers):
+                gdn_mtp_replay(
+                    raw[layer],
+                    weights[layer],
+                    conv[layer],
+                    beta[layer],
+                    decay[layer],
+                    states[layer],
+                    si,
+                    dummy,
+                    hu[layer],
+                    hk[layer],
+                    hg[layer],
+                    lengths,
+                    alog,
+                    dt,
+                    out[layer],
+                    candidate[layer, :batch, :width],
+                    replay_indices=ri,
+                    history_window=WINDOW,
+                )
+            gdn_mtp_commit(
+                state_arg,
+                conv_arg,
+                candidate,
+                descriptors,
+                lengths,
+                work,
+                accepted,
+                dummy,
+                key_heads=key_heads,
+                value_heads=value_heads,
+                history_window=WINDOW,
+                ssm_state_descriptors=state_desc,
+                conv_state_descriptors=conv_desc,
+            )
+
+        if batch not in graphs:
+            before = [x.clone() for x in persistent]
+            run_step()
+            torch.cuda.synchronize()
+            for actual, saved in zip(persistent, before):
+                actual.copy_(saved)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_step()
+            for actual, saved in zip(persistent, before):
+                actual.copy_(saved)
+            graphs[batch] = graph
+        graphs[batch].replay()
+        _commit_reference(
+            ref_states,
+            ref_conv,
+            raw,
+            ref_u,
+            ref_k,
+            ref_g,
+            ref_lengths,
+            ref_work,
+            accepted,
+            dummy,
+        )
+        torch.testing.assert_close(out, torch.stack(ref_output), rtol=3e-2, atol=6e-3)
+        torch.testing.assert_close(lengths, ref_lengths)
+        for actual, expected in zip(states, ref_states):
+            torch.testing.assert_close(actual, expected, rtol=3e-2, atol=8e-3)
+        for actual, expected in zip(conv, ref_conv):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
