@@ -20,6 +20,7 @@ filesystem for collecting all process logs.
 """
 
 import json
+import math
 import os
 import re
 import socket
@@ -95,7 +96,7 @@ class _Workload:
 class _AccuracyConfig:
     model_name: str
     request_count: int = 1319
-    max_retries: int = 3
+    max_retries: int = 0
     quant_algo: str | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
@@ -105,6 +106,12 @@ class _AccuracyConfig:
             raise ValueError("Accuracy request_count must be a positive integer")
         if type(self.max_retries) is not int or self.max_retries < 0:
             raise ValueError("Accuracy max_retries must be a nonnegative integer")
+        if self.min_acceptance_length is not None and (
+            type(self.min_acceptance_length) not in (int, float)
+            or not math.isfinite(self.min_acceptance_length)
+            or self.min_acceptance_length < 1
+        ):
+            raise ValueError("Accuracy min_acceptance_length must be finite and at least 1")
 
 
 @dataclass(frozen=True)
@@ -149,6 +156,15 @@ class _StressConfig:
             < config.timeouts["case"]
         ):
             raise ValueError("Timeouts must reserve cleanup within the case budget")
+        if config.accuracy.min_acceptance_length is not None:
+            generation = {**config.worker_config, **config.generation_config}
+            if (
+                not generation.get("speculative_config")
+                or generation.get("per_request_spec_decode_stats") is not True
+            ):
+                raise ValueError(
+                    "Acceptance checking requires speculation and per-request counters"
+                )
         return config
 
 
@@ -336,7 +352,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         OpenAI(
             api_key="unused",
             base_url=f"{server_url}/v1",
-            timeout=cluster.config.timeouts["accuracy"],
             max_retries=config.max_retries,
         ) as client,
     ):
@@ -351,7 +366,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
             cluster.check()
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 10:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
             response = client.completions.create(
                 model=cluster.model_path,
@@ -367,7 +382,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                     "add_special_tokens": sampling_params.add_special_tokens,
                     "truncate_prompt_tokens": workload.input_len_mean,
                 },
-                timeout=max(0.001, remaining - 10) / (config.max_retries + 1),
+                timeout=(remaining - 10) / (config.max_retries + 1),
             )
             assert len(response.choices) == 1
             choice = response.choices[0]
@@ -415,8 +430,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         try:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
-            task.MAX_OUTPUT_LEN = workload.output_len_mean
-            task.MAX_INPUT_LEN = workload.input_len_mean
             task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
             evaluator = task.create_evaluator(
                 config.request_count,
@@ -446,7 +459,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 score=score,
                 request_count=submitted,
                 concurrency=workload.concurrency,
-                batch_size=worker["max_batch_size"],
+                max_batch_size=worker["max_batch_size"],
                 max_input_tokens=workload.input_len_mean,
                 max_output_tokens=workload.output_len_mean,
             )

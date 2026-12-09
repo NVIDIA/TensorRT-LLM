@@ -15,7 +15,7 @@ timeouts:
   post_stress_warmup: 30
   peer_completion: 300
 
-# Overrides of the tested GLM-5.3-Flash FP8 attention-DP recipe.
+# Attention-DP overrides of the GLM-5.3-Flash FP8 accuracy recipe.
 worker_config:
   scheduler_config:
     capacity_scheduler_policy: MAX_UTILIZATION

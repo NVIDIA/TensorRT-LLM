@@ -6,19 +6,25 @@
 import ast
 import json
 import logging
+import math
 import os
 import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 from test_common.error_utils import is_benign_line
 
 pytestmark = pytest.mark.cpu_only
+_CONFIG_DIR = (
+    Path(__file__).resolve().parents[2] / "integration/defs/stress_test/disaggregated/configs"
+)
 
 
 @pytest.fixture
@@ -37,6 +43,9 @@ def gates() -> SimpleNamespace:
         "ThreadPoolExecutor": ThreadPoolExecutor,
         "SimpleNamespace": SimpleNamespace,
         "_Cluster": SimpleNamespace,
+        "math": math,
+        "yaml": yaml,
+        "dataclass": dataclass,
     }
     sources = {
         "disaggregated/test_disaggregated.py": {
@@ -47,13 +56,16 @@ def gates() -> SimpleNamespace:
         "stress_test/disaggregated/test_multinode.py": {
             "_check_aiperf_request_counts",
             "_check_accuracy",
+            "_Workload",
+            "_AccuracyConfig",
+            "_StressConfig",
         },
     }
     for relative_path, names in sources.items():
         path = definitions / relative_path
         nodes = []
         for node in ast.parse(path.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in names:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
                 nodes.append(node)
             elif isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id in names for target in node.targets
@@ -123,25 +135,40 @@ def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("average", "minimum", "expected", "failure"),
+    ("average", "plain_tokens", "minimum", "expected", "failure", "completion_error"),
     [
-        (None, 1.7, None, "Missing speculative counters without non-speculative"),
-        (1, 1.7, 1.75, None),
-        (1, 1.8, None, "Acceptance length 1.750 < 1.8"),
-        (None, None, None, None),
+        (None, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
+        (3.4, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
+        (1, 6, 1.7, 1.75, None, False),
+        (1, 6, 1.8, None, "Acceptance length 1.750 < 1.8", False),
+        (0, 1, 3.0, 3.0, None, False),
+        (None, 6, None, None, None, False),
+        (None, 6, None, None, "completion failed", True),
     ],
-    ids=["unexplained-missing", "weighted-pass", "weighted-fail", "disabled"],
+    ids=[
+        "unexplained-missing",
+        "unexplained-average",
+        "weighted-pass",
+        "weighted-fail",
+        "singleton",
+        "disabled",
+        "completion-failure",
+    ],
 )
 def test_accuracy_acceptance_gate(
     gates: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    average: int | None,
+    average: float | None,
+    plain_tokens: int,
     minimum: float | None,
     expected: float | None,
     failure: str | None,
+    completion_error: bool,
 ) -> None:
     def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
+        if completion_error:
+            raise OSError("completion failed")
         speculative = prompt == "spec"
         return SimpleNamespace(
             choices=[
@@ -155,7 +182,7 @@ def test_accuracy_acceptance_gate(
                 )
             ],
             usage=SimpleNamespace(
-                prompt_tokens=len(prompt), completion_tokens=8 if speculative else 6
+                prompt_tokens=len(prompt), completion_tokens=8 if speculative else plain_tokens
             ),
         )
 
@@ -231,7 +258,7 @@ def test_accuracy_acceptance_gate(
         ),
     )
     if failure is not None:
-        with pytest.raises(AssertionError, match=failure):
+        with pytest.raises(OSError if completion_error else AssertionError, match=failure):
             gates._check_accuracy(cluster, "http://unused")
         assert not (tmp_path / "accuracy.json").exists()
     else:
@@ -241,7 +268,51 @@ def test_accuracy_acceptance_gate(
         if minimum is None:
             assert "acceptance_length" not in summary
         else:
-            # (2 speculative steps + 6 accepted tokens + 6 plain tokens) / (2 + 6).
             assert summary["acceptance_length"] == pytest.approx(expected)
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
+    openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
+
+
+@pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
+def test_multinode_stress_yaml(gates: SimpleNamespace, path: Path) -> None:
+    config = gates._StressConfig.from_yaml(path)
+    assert config.accuracy.max_retries == 0
+    source = ast.parse((path.parent.parent / "test_multinode.py").read_text())
+    case = next(
+        node
+        for node in source.body
+        if isinstance(node, ast.FunctionDef) and node.name == f"test_{path.stem}"
+    )
+    timeout = next(
+        ast.literal_eval(marker.args[0])
+        for marker in case.decorator_list
+        if isinstance(marker, ast.Call)
+        and isinstance(marker.func, ast.Attribute)
+        and marker.func.attr == "timeout"
+    )
+    assert config.timeouts["case"] <= timeout
+
+
+@pytest.mark.parametrize("minimum", [0.9, -1, float("nan"), float("inf"), True, "3"])
+def test_invalid_acceptance_floor(gates: SimpleNamespace, minimum: object) -> None:
+    accuracy = yaml.safe_load((_CONFIG_DIR / "deepseek_v41_flash_1p1d_dep4.yaml").read_text())[
+        "accuracy"
+    ]
+    accuracy["min_acceptance_length"] = minimum
+    with pytest.raises(ValueError, match="min_acceptance_length must be finite and at least 1"):
+        gates._AccuracyConfig(**accuracy)
+
+
+@pytest.mark.parametrize("missing", ["speculative_config", "per_request_spec_decode_stats"])
+def test_acceptance_requires_generation_evidence(
+    gates: SimpleNamespace, tmp_path: Path, missing: str
+) -> None:
+    data = yaml.safe_load((_CONFIG_DIR / "deepseek_v41_flash_1p1d_dep4.yaml").read_text())
+    data["generation_config"][missing] = None
+    path = tmp_path / "invalid.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(
+        ValueError, match="Acceptance checking requires speculation and per-request counters"
+    ):
+        gates._StressConfig.from_yaml(path)
