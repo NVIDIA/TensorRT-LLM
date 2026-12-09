@@ -297,6 +297,9 @@ class HunyuanVideo15RefinerAttention(Attention):
         attention_head_dim: int,
         bias: bool = True,
         model_config: Optional[DiffusionModelConfig] = None,
+        *,
+        layer_idx: int = 0,
+        module_name: Optional[str] = None,
     ) -> None:
         super().__init__(
             hidden_size=dim,
@@ -306,6 +309,8 @@ class HunyuanVideo15RefinerAttention(Attention):
             qk_norm=False,
             bias=bias,
             config=model_config or DiffusionModelConfig(),
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
     def forward(
@@ -328,6 +333,8 @@ class HunyuanVideo15IndividualTokenRefinerBlock(torch.nn.Module):
         mlp_drop_rate: float = 0.0,
         attention_bias: bool = True,
         model_config: Optional[DiffusionModelConfig] = None,
+        *,
+        layer_idx: int = 0,
     ) -> None:
         super().__init__()
 
@@ -341,6 +348,8 @@ class HunyuanVideo15IndividualTokenRefinerBlock(torch.nn.Module):
             attention_head_dim=attention_head_dim,
             bias=attention_bias,
             model_config=model_config,
+            layer_idx=layer_idx,
+            module_name=f"context_embedder.token_refiner.refiner_blocks.{layer_idx}.attn",
         )
 
         self.norm2 = LayerNorm(hidden_size=hidden_size, has_weights=True, has_bias=True, eps=1e-6)
@@ -399,8 +408,9 @@ class HunyuanVideo15IndividualTokenRefiner(torch.nn.Module):
                     mlp_drop_rate=mlp_drop_rate,
                     attention_bias=attention_bias,
                     model_config=model_config,
+                    layer_idx=layer_idx,
                 )
-                for _ in range(num_layers)
+                for layer_idx in range(num_layers)
             ]
         )
 
@@ -511,6 +521,8 @@ class HunyuanVideo15Attention(Attention):
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
         qk_norm: bool = True,
+        *,
+        module_name: Optional[str] = None,
     ):
         config = config or DiffusionModelConfig()
         super().__init__(
@@ -521,6 +533,8 @@ class HunyuanVideo15Attention(Attention):
             qk_norm_mode="per_head",
             qkv_mode=QKVMode.FUSE_QKV,
             qk_norm=qk_norm,
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
         self.heads = num_attention_heads
@@ -605,6 +619,7 @@ class HunyuanVideo15Attention(Attention):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # QKV Proj
         query, key, value = self.get_qkv(hidden_states)
@@ -639,14 +654,10 @@ class HunyuanVideo15Attention(Attention):
             key = torch.cat([key, encoder_key], dim=1)
             value = torch.cat([value, encoder_value], dim=1)
 
-        batch_size, seq_len, *_ = query.shape
-        key_padding_mask = None
-        if attention_mask is not None:
-            key_padding_mask = torch.nn.functional.pad(
-                attention_mask, (seq_len - attention_mask.shape[1], 0), value=True
-            ).bool()
-
-        hidden_states = self._attn_impl(query, key, value, key_padding_mask=key_padding_mask)
+        # The transformer builds this bool mask of the joint sequence once per forward.
+        hidden_states = self._attn_impl(
+            query, key, value, key_padding_mask=attention_mask, token_tags=token_tags
+        )
 
         # hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
@@ -685,7 +696,15 @@ class HunyuanVideo15TransformerBlock(torch.nn.Module):
         self.norm1_context = HunyuanVideo15AdaLayerNormZero(hidden_size, model_config=config)
 
         self.attn = HunyuanVideo15Attention(
-            dim, num_attention_heads, attention_head_dim, eps, dtype, config, layer_idx, qk_norm
+            dim,
+            num_attention_heads,
+            attention_head_dim,
+            eps=eps,
+            dtype=dtype,
+            config=config,
+            layer_idx=layer_idx,
+            qk_norm=qk_norm,
+            module_name=f"transformer_blocks.{layer_idx}.attn",
         )
 
         self.norm2 = torch.nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
@@ -716,6 +735,7 @@ class HunyuanVideo15TransformerBlock(torch.nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         *args,
+        token_tags: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # 1. Input normalization
@@ -732,6 +752,7 @@ class HunyuanVideo15TransformerBlock(torch.nn.Module):
             encoder_hidden_states=norm_encoder_hidden_states,
             attention_mask=attention_mask,
             image_rotary_emb=freqs_cis,
+            token_tags=token_tags,
         )
 
         # 3. Modulation and residual connection
@@ -1009,6 +1030,7 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
         encoder_hidden_states_3 = self.image_embedder(image_embeds)
         is_t2v = torch.all(image_embeds == 0)
         if is_t2v:
+            num_image = 0
             encoder_hidden_states_3 = encoder_hidden_states_3 * 0.0
             encoder_attention_mask_3 = torch.zeros(
                 (batch_size, encoder_hidden_states_3.shape[1]),
@@ -1016,6 +1038,7 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
                 device=encoder_attention_mask.device,
             )
         else:
+            num_image = encoder_hidden_states_3.shape[1]
             encoder_attention_mask_3 = torch.ones(
                 (batch_size, encoder_hidden_states_3.shape[1]),
                 dtype=encoder_attention_mask.dtype,
@@ -1078,6 +1101,16 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
         encoder_hidden_states = torch.stack(new_encoder_hidden_states)
         encoder_attention_mask = torch.stack(new_encoder_attention_mask)
 
+        # Joint sequence of the blocks: [video | image | text | padding]. The blocks share one mask
+        # and one tags tensor per forward, so that an attention backend derives from them once.
+        num_video, num_context = hidden_states.shape[1], encoder_hidden_states.shape[1]
+        joint_attention_mask = F.pad(encoder_attention_mask, (num_video, 0), value=True)
+        # 0 video or image, positive text; the mask says which rows are padding.
+        token_tags = torch.ones(
+            num_video + num_context, dtype=torch.int32, device=hidden_states.device
+        )
+        token_tags[: num_video + num_image] = 0
+
         # 4. Transformer blocks
         if torch.is_grad_enabled() and self.gradient_checkpointing:
             for block in self.transformer_blocks:
@@ -1086,7 +1119,7 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
                     hidden_states,
                     encoder_hidden_states,
                     temb,
-                    encoder_attention_mask,
+                    joint_attention_mask,
                     image_rotary_emb,
                 )
 
@@ -1096,8 +1129,9 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
                     hidden_states,
                     encoder_hidden_states,
                     temb,
-                    encoder_attention_mask,
+                    joint_attention_mask,
                     image_rotary_emb,
+                    token_tags=token_tags,
                 )
 
         # 5. Output projection

@@ -45,7 +45,14 @@ nor the native FMHA runs. The backend decides per tile in
 `direct_decode_applies` (generation-only forwards without context tokens,
 SM100/SM103/SM107, a geometry that fits one CTA's shared memory); every layer
 of such a forward takes it, and larger batches keep the staging path unless the
-fused decode below takes them.
+fused decode below takes them. At 8 query heads per rank the launch can run the
+keys as the MMA M dimension (keys-as-M), which sums in another FP32 order than the
+head-as-M launch. An index source's launch exports the slots its selections
+resolved to, which its Reuse layers attend unmapped; on SM100/SM103 a keys-as-M
+source also exports its decoded main rows, which those Reuse layers copy in
+instead of decoding them again. On SM100/SM103, when the small-M O-A follows,
+the launch writes its output rotated back by the query's RoPE angle, so the O-A
+runs without inverse RoPE.
 
 Other generation tiles with 64 query heads per rank, except the `gen_fmha` tiles
 below, do not stage either: `forward_fused_decode` runs
@@ -81,7 +88,11 @@ weights on one and refreshes the paged indexer descriptors on another while the 
 stream runs the compressor (the indexer joins them through `CSA2ForwardState.index_ready`),
 and the candidate source publishes its candidates and builds its consumers' sparse logits
 schedule on the first, next to its own TopK (consumers wait for both). Every kernel and
-input stays the same, so results are bit-identical.
+input stays the same, so results are bit-identical. Further side streams (named in
+`metadata.py`) prefetch the O-A / O-B weights into L2 beside a fused decode under
+multi-stream, refresh a captured decode forward's SWA slots from its first CSA2 layer,
+and publish a small direct-decode step's cache rows beside the index chain; each
+consumer waits for its side stream before reading what it wrote.
 
 `backend.py` contains the single sparse backend and both plain Flash helper
 classes. The opt-in packed path uses the backend's explicit `forward_packed`
@@ -200,7 +211,7 @@ sits between the mask and the finalize launch, so exact, self-sampling and
 temporal GVR TopK all select over the same masked scores; a temporal prior that
 lands on a masked column is dropped before the GVR kernel seeds its threshold.
 
-On SM100/SM103, split-row decode batches without temporal GVR hints skip that
+On SM100/SM103/SM107, split-row decode batches without temporal GVR hints skip that
 chain from more than 64 rows on the candidate source (of 8-position candidate
 blocks) and from 256 rows on other Full layers: one `block_select.py` launch
 selects from the scorer's maxima of every 32 visible positions and, on the
@@ -359,10 +370,10 @@ Successful replay exit restores both the output row layout and metadata before
 logits selection or drafting. Forward failures propagate without model-side
 metadata rollback; a failed engine execution is not retryable.
 Outputs use the ordinary scatter and logits selection contract. Embedded DSpark also supports Encoder
-recovery and OPTIONAL Encoder pages. Its rolling draft window consumes only the
+recovery and OPTIONAL Encoder pages. Its managed draft pages receive only the
 actual Decoder suffix of each context chunk, including replayed historical rows.
 The target publishes per-context valid capture lengths after replay exit.
-DSpark skips unwritten captures and advances its rolling window's valid length
+DSpark skips unwritten captures and advances its draft window's valid length
 only by captured rows; absolute prompt positions still advance normally.
 All generation verification rows retain their original batch offsets.
 A wider embedded draft window widens the default range for both Decoder replay
@@ -513,11 +524,16 @@ As in DeepSeek-V4, the manager converts every per-layer page table of a batch
 snapshot of the batch's base page rows; the generic block-offset upload copies
 the SWA tables from it and prepare reuses the rest, checking allocations against
 the base pages. The forward resolves all layers' SWA slots and visibility in one
-launch at its first layer. Decoder boundaries raise read-only SWA floors: rows
+launch at its first layer; a captured attention-TP decode forward on SM100/SM103
+runs that launch on a side stream, so every reader of the slots goes through `_ensure_swa_slots` on
+its own stream first, and the model forward joins the refresh before it returns.
+Decoder boundaries raise read-only SWA floors: rows
 below them still write their SWA. Live KV-length updates refresh positions and
 every KV owner's GLOBAL write slots and compressed groups in one CuTe DSL launch; host-resident metadata uses the equivalent PyTorch
 expressions. A steady generation step keeps the previous geometry and re-reads
-the page tables only when a request crosses a page.
+the page tables when a request joins, rows are remapped, or a request's page
+storage may have changed. It validates the write pages for joining and changed
+requests before those tables are used.
 
 `set_source_batch()` permits encoder source lengths to differ from decoder
 query lengths. Compressor output capacity follows source rows; incomplete

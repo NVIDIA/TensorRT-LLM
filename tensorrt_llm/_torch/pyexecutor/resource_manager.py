@@ -20,8 +20,8 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Dict, Iterable, List, Literal, Optional,
-                    Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Literal,
+                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -211,10 +211,48 @@ def _merge_kv_cache_pool_pointers(
                        dim=-1)
 
 
+class SpeculativeAcceptancePhase(enum.Enum):
+    """Which state one speculative acceptance commits.
+
+    ``BASE_STATE`` is the state the model declares, committed before the draft
+    loop or beside it. ``AUXILIARY_STATE`` is the state a manager keeps beside
+    the declared one.
+    """
+
+    BASE_STATE = enum.auto()
+    AUXILIARY_STATE = enum.auto()
+
+
+class SpeculativeAcceptance(NamedTuple):
+    """What a speculative step knows once its acceptance is decided.
+
+    Attributes:
+        attn_metadata: The metadata of the step. The draft loop rewrites its
+            request counts, so after the loop they are not the verification's.
+        num_accepted_tokens: ``[batch]`` integer tensor on the device: the
+            accepted token count of every request, context requests first.
+        num_contexts: Context requests in the verification batch.
+        num_gens: Generation requests in the verification batch.
+        leaf_positions: Dynamic tree only. Returns a ``[num_gens]`` integer
+            tensor on the device: each generation request's accepted position
+            in the state buffer. A manager that needs the positions calls it.
+    """
+
+    attn_metadata: "AttentionMetadata"
+    num_accepted_tokens: torch.Tensor
+    num_contexts: int
+    num_gens: int
+    leaf_positions: Optional[Callable[[], torch.Tensor]] = None
+
+
 class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.
     is_context_only_cache: bool = False
+    # True on the cache manager of a model with recurrent (conv/SSM) layers, on
+    # every rank, including a pipeline rank that holds none of them; ask
+    # ``has_state_layers()`` for this rank's layout.
+    keeps_recurrent_state: bool = False
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -263,6 +301,21 @@ class BaseResourceManager(ABC):
 
     def update_resources(self, scheduled_batch: ScheduledRequests):
         pass
+
+    def on_speculative_acceptance(self, acceptance: SpeculativeAcceptance,
+                                  phase: SpeculativeAcceptancePhase) -> None:
+        """Commit the state this manager keeps for the accepted tokens.
+
+        A speculative worker calls it from its forward, which a CUDA graph may
+        capture: an override must not read device values on the host. The base
+        phase is raised before the draft loop rewrites the request counts of
+        ``acceptance.attn_metadata``; the auxiliary phase can come after it, so
+        its answer takes the counts from ``acceptance``.
+
+        Args:
+            acceptance: The step's acceptance.
+            phase: Which of the manager's state to commit.
+        """
 
     def free_resources(self, request: LlmRequest):
         pass
@@ -416,12 +469,6 @@ class KVCacheManager(BaseResourceManager):
     # prepare_resources reads it on such test-built instances. Zero disables
     # the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # Whether this manager also holds recurrent (conv/SSM) state. Hybrid
-    # Mamba/GDN managers override this: a reused request's recurrent slot
-    # already summarizes the matched prefix, so a partial rewind would apply
-    # the tokens between the rewind target and the matched length to that
-    # state a second time. Only a full re-prefill (rewind target 0) is safe.
-    _has_recurrent_state: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -476,8 +523,7 @@ class KVCacheManager(BaseResourceManager):
             "TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month "
             "migration period; it keeps working until then. Use KV cache "
             "manager V2 (kv_cache_config.use_kv_cache_manager_v2=True, the "
-            "default) for supported features. Sleep mode still requires V1 "
-            "until V2 support is available. See "
+            "default) for supported features. See "
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_kv_cache_manager_v1")
         self.mapping = mapping
@@ -595,10 +641,10 @@ class KVCacheManager(BaseResourceManager):
         # silently serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
         tail = -1 if tail is None else int(tail)
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # A partial rewind double-applies the rewound span to the
-            # recurrent state (see _has_recurrent_state); only a full
-            # re-prefill rebuilds that state from scratch.
+            # recurrent state, which already summarizes the matched prefix;
+            # only a full re-prefill rebuilds that state from scratch.
             logger.warning(
                 "context_recompute_tail > 0 is unsupported on recurrent-state "
                 "cache managers: a partial rewind would apply reused tokens "

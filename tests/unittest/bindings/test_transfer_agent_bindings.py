@@ -14,9 +14,12 @@
 # limitations under the License.
 import ipaddress
 import socket
+import sys
 
 import numpy as np
 import pytest
+
+_RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
 
 # Try to import the transfer agent binding module
 try:
@@ -764,6 +767,98 @@ class TestNixlFunctionalTransfer:
 
         agent_a.deregister_memory(src_descs)
         agent_b.deregister_memory(dst_descs)
+
+    def test_nixl_write_succeeds_after_invalidate_and_reload_same_descriptor(self):
+        """Test that invalidating and reloading the same peer descriptor restores WRITE."""
+        device = torch.device("cuda:0")
+
+        src_tensor = torch.arange(1024, dtype=torch.float32, device=device)
+        dst_tensor = torch.zeros(1024, dtype=torch.float32, device=device)
+
+        config_a = tab.BaseAgentConfig(
+            name="agent_a_reload", use_prog_thread=True, use_listen_thread=False
+        )
+        config_b = tab.BaseAgentConfig(
+            name="agent_b_reload", use_prog_thread=True, use_listen_thread=False
+        )
+
+        agent_a = tab.NixlTransferAgent(config_a)
+        agent_b = tab.NixlTransferAgent(config_b)
+
+        src_descs = _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM)
+        dst_descs = _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM)
+        active_statuses = []
+        try:
+            agent_a.register_memory(src_descs)
+            agent_b.register_memory(dst_descs)
+
+            peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            req1 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            torch.cuda.synchronize()
+            status1 = agent_a.submit_transfer_requests(req1)
+            active_statuses.append(status1)
+            assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status1.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+
+            agent_a.invalidate_remote_agent("agent_b_reload")
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            src_tensor.add_(100.0)
+            dst_tensor.zero_()
+            torch.cuda.synchronize()
+
+            req2 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            status2 = agent_a.submit_transfer_requests(req2)
+            active_statuses.append(status2)
+            assert status2.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status2.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+        finally:
+            all_retired = True
+            for status in active_statuses:
+                try:
+                    if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
+                        all_retired = False
+                    elif not status.release():
+                        all_retired = False
+                except RuntimeError:
+                    all_retired = False
+            if all_retired:
+                agent_a.deregister_memory(src_descs)
+                agent_b.deregister_memory(dst_descs)
+                agent_a.shutdown()
+                agent_b.shutdown()
+            else:
+                _RETAINED_IN_PROGRESS_TRANSFER_ROOTS.append(
+                    (
+                        agent_a,
+                        agent_b,
+                        src_tensor,
+                        dst_tensor,
+                        src_descs,
+                        dst_descs,
+                        list(active_statuses),
+                    )
+                )
+                if sys.exc_info()[0] is None:
+                    pytest.fail("NIXL transfer failed to retire during cleanup")
 
 
 @pytest.mark.skipif(

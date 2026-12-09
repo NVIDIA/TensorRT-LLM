@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._utils import is_blackwell_datacenter
+
 
 @cache
 def _kernel_type() -> type:
@@ -295,7 +297,7 @@ def query_gemm_rope(
 
 
 @triton.jit(do_not_specialize=["N"])
-def _fixup_fp8_query(Q, QUANT_Q, SCALE, N, BLOCK: tl.constexpr):
+def _fixup_fp8_query(Q, QUANT_Q, SCALE, N: tl.int64, BLOCK: tl.constexpr):
     scale = tl.load(SCALE)
     if scale != 1.0:
         for block in range(tl.program_id(0), tl.cdiv(N, BLOCK), tl.num_programs(0)):
@@ -312,6 +314,84 @@ def fixup_fp8_query(q: torch.Tensor, quant_q: torch.Tensor, quant_scale: torch.T
     )
 
 
+_FIXUP_PREWARMED: set[int] = set()
+
+
+def prewarm_query_gemm_rope(
+    device: torch.device,
+    *,
+    quantize: bool,
+    positions_dtype: torch.dtype = torch.int32,
+    fixup: bool = False,
+) -> int:
+    """Compile the 256x256 ``query_gemm_rope`` variant (and optional FP8 fixup) once per device.
+
+    ``query_gemm_rope`` keys its CuTe cache on ``(device, tile, positions.dtype, alpha.ndim,
+    quantize)`` rather than M/N/K, and ``_fixup_fp8_query`` does not specialize on ``N``, so
+    one minimal 256-row launch warms every >= 1024-token serving step using that variant.
+    Returns the number of kernels compiled on this call.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return 0
+    resolved_device = torch.device(device)
+    device_index = (
+        resolved_device.index if resolved_device.index is not None else torch.cuda.current_device()
+    )
+    resolved_device = torch.device("cuda", device_index)
+    key = (device_index, (256, 256), positions_dtype, 1, quantize)
+    need_gemm = key not in _COMPILED
+    need_fixup = fixup and device_index not in _FIXUP_PREWARMED
+    if not need_gemm and not need_fixup:
+        return 0
+    compiled = 0
+    with torch.cuda.device(resolved_device):
+        query: torch.Tensor | None = None
+        quant_query: torch.Tensor | None = None
+        if need_gemm:
+            num_rows, out_dim, in_dim = 256, 512, 128
+            activation = torch.zeros(
+                (num_rows, in_dim), dtype=torch.float8_e4m3fn, device=resolved_device
+            )
+            activation_scale = torch.full(
+                (triton.cdiv(num_rows, 128) * 128 * (in_dim // 32),),
+                127,
+                dtype=torch.uint8,
+                device=resolved_device,
+            )
+            weight = torch.zeros(
+                (out_dim, in_dim), dtype=torch.float8_e4m3fn, device=resolved_device
+            )
+            weight_scale = torch.full(
+                (out_dim * (in_dim // 32),), 127, dtype=torch.uint8, device=resolved_device
+            )
+            alpha = torch.ones(1, dtype=torch.float32, device=resolved_device)
+            positions = torch.zeros(num_rows, dtype=positions_dtype, device=resolved_device)
+            cos_sin = torch.zeros((1, 64), dtype=torch.float32, device=resolved_device)
+            query, quant_query = query_gemm_rope(
+                activation,
+                activation_scale,
+                weight,
+                weight_scale,
+                alpha,
+                positions,
+                cos_sin,
+                quantize=quantize,
+            )
+            compiled += 1
+        if need_fixup:
+            if query is None or quant_query is None:
+                query = torch.zeros((256, 512), dtype=torch.bfloat16, device=resolved_device)
+                quant_query = torch.zeros(
+                    (256, 512), dtype=torch.float8_e4m3fn, device=resolved_device
+                )
+            fixup_fp8_query(
+                query, quant_query, torch.ones(1, dtype=torch.float32, device=resolved_device)
+            )
+            _FIXUP_PREWARMED.add(device_index)
+            compiled += 1
+    return compiled
+
+
 @cache
 def _max_active_clusters(cluster_size: int) -> int:
     import cutlass
@@ -321,12 +401,16 @@ def _max_active_clusters(cluster_size: int) -> int:
 
 # Rows from which 2-CTA 256x256 tiles beat 256x192 ones on GB300.
 _FP8_QUERY_WIDE_TILE_MIN_ROWS = 4096  # 4K
+# Up to this many rows one 128x256 tile per CTA beats two 128x128 tiles on SM100/SM103.
+_FP8_QUERY_WIDE_N_MAX_ROWS = 64
 
 
-def _fp8_query_tile(m: int) -> tuple[int, int]:
+def _fp8_query_tile(m: int, n: int = 0) -> tuple[int, int]:
     # Measured on GB300: with only the E4M3 output, 2-CTA 256x192 tiles beat 256x256 ones
     # from 129 to 3072 rows; from 257 to 384 rows, where a second 256-row tile is mostly
     # padding, 128x128 tiles beat both.
+    if m <= _FP8_QUERY_WIDE_N_MAX_ROWS and n % 256 == 0 and is_blackwell_datacenter():
+        return (128, 256)
     if m <= 128 or 256 < m <= 384:
         return (128, 128)
     return (256, 192) if m < _FP8_QUERY_WIDE_TILE_MIN_ROWS else (256, 256)
@@ -394,7 +478,7 @@ def fp8_query_gemm(
         )
     ):
         raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
-    tile = tile or _fp8_query_tile(m)
+    tile = tile or _fp8_query_tile(m, n)
     cluster = cluster or (tile[0] // 128, 1)
     active = _max_active_clusters(cluster[0] * cluster[1])
     if cluster == (tile[0] // 128, 1) and m <= tile[0]:

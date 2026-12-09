@@ -42,6 +42,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
+from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
@@ -241,6 +242,7 @@ def get_attention_feature_unsupported_reason(
     return None
 
 
+@fmha_lib("prims_ts")
 class PrimsTSFmha(PhasedFmha):
     """Task-scheduled standard/MLA context and decode FMHA library.
 
@@ -382,10 +384,14 @@ class PrimsTSFmha(PhasedFmha):
             return False, "standard attention is not enabled by the performance policy."
         if forward_args.attention_input_type != AttentionInputType.generation_only:
             return False, "only MLA generation is enabled by the performance policy."
-        if get_sm_version() not in (100, 103, 107):
+        # On SM100 and SM103, MLA generation is opt-in (TLLM_FMHA_LIBS=+prims_ts):
+        # its decode kernels compile at startup for every new configuration,
+        # which costs minutes on a cold cache (TRTLLM-18200).
+        if get_sm_version() != 107:
             return (
                 False,
-                "MLA generation is enabled by the performance policy only on SM100/SM103/SM107.",
+                "MLA generation is enabled by the performance policy only on SM107; "
+                "set TLLM_FMHA_LIBS=+prims_ts to select it on SM100/SM103.",
             )
         return True, ""
 
