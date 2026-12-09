@@ -50,6 +50,8 @@ def _make_executor(handler: Mock | None) -> PyExecutor:
     executor._prefetched_request_ids = set()
     executor._disagg_coordinator = NoopDisaggCoordinator()
     executor.gather_all_responses = False
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.dist = types.SimpleNamespace(rank=0, cp_size=1, pp_size=1, world_size=1)
     executor._response_channel = ResponseChannel()
     executor.executor_request_queue = Mock()

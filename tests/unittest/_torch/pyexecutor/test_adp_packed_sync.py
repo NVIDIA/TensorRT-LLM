@@ -205,6 +205,8 @@ def _make_executor(group, rank, *, active_requests, coordinator=None, runner=Non
     ex._packed_can_queue = None
     ex._pending_request_id_releases = []
     ex._cp_ready_request_id_releases = []
+    ex._overlap_request_id_holds = {}
+    ex._overlap_deferred_request_id_releases = {}
     coordinator = coordinator or _Coordinator()
     coordinator.bind(ex)
     ex._disagg_coordinator = coordinator

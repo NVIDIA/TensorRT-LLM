@@ -2192,6 +2192,8 @@ def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyE
     executor._kv_connector_deadlines = {}
     executor.adp_router = Mock(exclude_retiring_requests=False)
     executor._fetch_hint_enabled = False
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._kv_cache_capacity = executor._read_kv_cache_capacity()
     executor._kv_load_tracker = KvLoadTracker(kv_cache_manager, rank=0, enabled=True)
     return executor
@@ -4150,6 +4152,8 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
@@ -4241,6 +4245,8 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,

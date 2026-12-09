@@ -39,6 +39,8 @@ def make_partial_executor(**attrs: Any) -> PyExecutor:
         previous_batch=None,
         _pending_recompute_pause_ids=set(),
         _prefetched_request_ids=set(),
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _response_channel=ResponseChannel(),
         gather_all_responses=False,
         is_benchmark_disagg=False,

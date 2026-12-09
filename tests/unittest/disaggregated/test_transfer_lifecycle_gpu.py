@@ -636,6 +636,8 @@ def _worker(args: argparse.Namespace) -> None:
     executor._pending_request_id_releases = []
     executor._cp_ready_request_id_releases = []
     executor._cp_retired_request_ids = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.canceled_req_ids = []
     if rank == 0:
         executor.executor_request_queue = Mock(

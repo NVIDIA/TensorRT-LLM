@@ -138,6 +138,8 @@ def _configure_recovery_controls(executor: "PyExecutor") -> None:
     executor._pending_request_id_releases = []
     executor._cp_ready_request_id_releases = []
     executor._cp_retired_request_ids = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._enqueue_responses = MagicMock()
     executor._release_unused_connector_reservations = MagicMock()
     executor._maybe_record_hang_diagnostic_phase = MagicMock()

@@ -467,7 +467,6 @@ class ADPRouter(ABC):
         include_kv_cache_load: bool = False,
         num_pending_new_requests: int = 0,
         num_pending_request_id_releases: int = 0,
-        local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
         num_retiring_request_id_holds: int = 0,
     ) -> tuple[list[RankState], list[list[int]]]:
         """``gather_all_rank_states`` with extra per-rank ints on the same allgather.
@@ -486,7 +485,6 @@ class ADPRouter(ABC):
             iter_stats_payload,
             num_pending_new_requests,
             num_pending_request_id_releases=num_pending_request_id_releases,
-            local_request_id_releases=local_request_id_releases,
             num_retiring_request_id_holds=num_retiring_request_id_holds,
         )
         state_ints = local_state.serialize(include_kv_cache_load)

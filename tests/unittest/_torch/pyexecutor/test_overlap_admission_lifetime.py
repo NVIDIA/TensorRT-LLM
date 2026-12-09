@@ -66,6 +66,8 @@ def _admission_executor(
         canceled_req_ids=[],
         _pending_request_id_releases=[],
         _cp_ready_request_id_releases=[],
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         request_broadcaster=SimpleNamespace(deliver_prompts=lambda requests: None),
         track_unique_tokens=False,
         _should_exclude_last_generation_logits=lambda: False,

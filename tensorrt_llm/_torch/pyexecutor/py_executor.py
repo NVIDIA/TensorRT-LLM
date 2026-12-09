@@ -7938,11 +7938,10 @@ class PyExecutor:
             num_pending_new_requests=num_pending_new_requests,
             num_pending_request_id_releases=len(
                 self._pending_request_id_releases) +
-            len(self._cp_ready_request_id_releases) +
-            len(getattr(self, "_overlap_deferred_request_id_releases", {})),
+            len(self._overlap_deferred_request_id_releases),
             num_retiring_request_id_holds=int(
                 not self.active_requests
-                and bool(getattr(self, "_overlap_request_id_holds", {}))))
+                and bool(self._overlap_request_id_holds)))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -9332,7 +9331,7 @@ class PyExecutor:
 
     def _hold_overlap_request_ids(self, batch: ScheduledRequests) -> None:
         """Retain IDs until the batch's post-forward resource update finishes."""
-        holds = self.__dict__.setdefault("_overlap_request_id_holds", {})
+        holds = self._overlap_request_id_holds
         for request in batch.all_requests():
             if not getattr(request, "is_dummy", False):
                 request_key = id(request)
@@ -9341,10 +9340,10 @@ class PyExecutor:
     def _release_overlap_request_id_holds(self,
                                           batch: ScheduledRequests) -> None:
         """Announce a completed request once no overlapping batch still uses it."""
-        holds = getattr(self, "_overlap_request_id_holds", None)
+        holds = self._overlap_request_id_holds
         if not holds:
             return
-        parked = getattr(self, "_overlap_deferred_request_id_releases", None)
+        parked = self._overlap_deferred_request_id_releases
         for request in batch.all_requests():
             request_key = id(request)
             if request_key not in holds:
@@ -9353,10 +9352,9 @@ class PyExecutor:
                 holds[request_key] -= 1
             else:
                 del holds[request_key]
-                if parked is not None:
-                    retired_request = parked.pop(request_key, None)
-                    if retired_request is not None:
-                        self._notify_request_id_retirement(retired_request)
+                retired_request = parked.pop(request_key, None)
+                if retired_request is not None:
+                    self._notify_request_id_retirement(retired_request)
 
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
@@ -11422,16 +11420,16 @@ class PyExecutor:
                         replica_retirement_pending) +
                     int(root_dispatched_request_id) +
                     len(self._pending_request_id_releases) +
-                    len(self._cp_ready_request_id_releases) + len(
-                        getattr(self, "_overlap_deferred_request_id_releases",
-                                {})) + (len(self._cp_retired_request_ids)
-                                        if self.dist.cp_size > 1 else 0),
+                    len(self._cp_ready_request_id_releases) +
+                    len(self._overlap_deferred_request_id_releases) +
+                    (len(self._cp_retired_request_ids)
+                     if self.dist.cp_size > 1 else 0),
                     local_request_id_releases=(tuple(
                         self._pending_request_id_releases) if self.dist.cp_size
                                                > 1 else ()),
                     num_retiring_request_id_holds=int(
-                        not active_requests and bool(
-                            getattr(self, "_overlap_request_id_holds", {}))))
+                        not active_requests
+                        and bool(self._overlap_request_id_holds)))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -11520,10 +11518,8 @@ class PyExecutor:
                 and not self._has_pending_connector_transfers()
                 and self.executor_request_queue.has_dispatched_request_ids())
             pending_request_id_releases = replica_retirement_pending or bool(
-                getattr(self, "_overlap_deferred_request_id_releases",
-                        {})) or bool(
-                            getattr(self, "_overlap_request_id_holds",
-                                    {})) or root_has_unfinished_id
+                self._overlap_deferred_request_id_releases) or bool(
+                    self._overlap_request_id_holds) or root_has_unfinished_id
             request_id_vote_needed = (
                 self.dist.world_size > 1 and self.dist.rank == 0 and bool(
                     self._pending_request_id_releases or
@@ -14586,10 +14582,8 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         if request.is_dummy or request.py_request_id_release_notified:
             return
-        if getattr(self, "_overlap_request_id_holds", {}).get(id(request), 0):
-            parked = self.__dict__.setdefault(
-                "_overlap_deferred_request_id_releases", {})
-            parked[id(request)] = request
+        if self._overlap_request_id_holds.get(id(request), 0):
+            self._overlap_deferred_request_id_releases[id(request)] = request
             request.py_request_id_release_notified = True
             return
         self._notify_request_id_retirement(request)
