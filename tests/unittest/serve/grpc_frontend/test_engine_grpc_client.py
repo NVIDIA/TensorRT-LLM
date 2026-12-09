@@ -2587,3 +2587,173 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     )
     with pytest.raises(RequestError, match="Failed to decode response payload"):
         res_r12.result(timeout=5.0)
+
+
+def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engine errors stay structured, engine_fatal fails the engine, prompts are truncated.
+
+    Truncation by truncate_prompt_tokens happens before the GenerationResult is built.
+    """
+    from collections.abc import Coroutine
+    from queue import Queue
+
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.executor.utils import EngineDeadError, RequestError
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    def _make_proxy() -> GenerationExecutorGrpcProxy:
+        p = object.__new__(GenerationExecutorGrpcProxy)
+        p.endpoint = "10.23.45.67:50051"
+        p._closing = False
+        p._shutdown_lock = threading.Lock()
+        p.doing_shutdown = False
+        p._engine_dead = False
+        p._engine_lost_notified = False
+        p._on_engine_lost = None
+        p._fatal_error = None
+        p._error_queue = Queue()
+        p._healthy = True
+        p._verified_ready = True
+        p._control_timeout = 2.0
+        p._max_queued_responses = 16384
+        p._session_gen = 1
+        p._results = {}
+        p._results_lock = threading.Lock()
+        p._client_id_lock = threading.Lock()
+        p._client_to_handle = {}
+        p._handle_to_client = {}
+        p._client_session_gen = {}
+        p._stop_entries_by_client = {}
+        p._frag_states = {}
+        p._wire_decode_logged_handles = set()
+        p._capabilities = CapabilityCache()
+        p._last_client_id = 1
+        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
+        return p
+
+    def _register(
+        proxy: GenerationExecutorGrpcProxy, client_id: int, handle: int
+    ) -> GenerationResult:
+        req = GenerationRequest(
+            prompt_token_ids=[1],
+            sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+        )
+        req.set_id(client_id)
+        res = GenerationResult(
+            req, background_error_handler=proxy._handle_background_error, executor=proxy
+        )
+        proxy._results[client_id] = res
+        proxy._client_to_handle[client_id] = handle
+        proxy._handle_to_client[handle] = client_id
+        proxy._client_session_gen[client_id] = 1
+        return res
+
+    def _error_row(handle: int, *, engine_fatal: bool) -> wire_codec.FrameRow:
+        return wire_codec.FrameRow(
+            handle=handle,
+            seq=0,
+            tokens=[],
+            finish=pb.common_pb2.FINISH_REASON_ERROR,
+            row_flags=wire_codec.ROW_FLAG_REQUEST_DONE | wire_codec.ROW_FLAG_HAS_EXTRA,
+            extra=pb.output_pb2.RowExtra(
+                error=pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                    field="sampling.top_k",
+                    message="bad value from 10.23.45.67:50051",
+                    engine_fatal=engine_fatal,
+                )
+            ),
+        )
+
+    # A non-fatal ERROR row reaches the caller as EngineRequestError with its ErrorInfo
+    # fields and a redacted message; GenerationResult.error stays a str.
+    proxy = _make_proxy()
+    res_row = _register(proxy, 1, 101)
+    proxy._on_frame_rows(1, [_error_row(101, engine_fatal=False)])
+    with pytest.raises(EngineRequestError) as row_exc:
+        res_row.result(timeout=5.0)
+    assert isinstance(row_exc.value, RequestError)
+    assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert row_exc.value.field == "sampling.top_k"
+    assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
+    assert "10.23.45.67" not in str(row_exc.value)
+    assert isinstance(res_row.error, str) and "10.23.45.67" not in res_row.error
+    assert proxy._fatal_error is None and not proxy._engine_dead
+
+    # An engine_fatal ERROR row fails the request with its typed error, then fails every
+    # other pending request and blocks new submissions.
+    proxy_fatal = _make_proxy()
+    res_fatal = _register(proxy_fatal, 1, 201)
+    res_other = _register(proxy_fatal, 2, 202)
+    proxy_fatal._on_frame_rows(1, [_error_row(201, engine_fatal=True)])
+    with pytest.raises(EngineRequestError) as fatal_exc:
+        res_fatal.result(timeout=5.0)
+    assert fatal_exc.value.engine_fatal
+    assert proxy_fatal._engine_dead and proxy_fatal._fatal_error is not None
+    assert not proxy_fatal._healthy
+    with pytest.raises(EngineDeadError):
+        res_other.result(timeout=5.0)
+    with pytest.raises(EngineDeadError):
+        proxy_fatal.submit(
+            GenerationRequest(
+                prompt_token_ids=[1],
+                sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+            )
+        )
+
+    # A SubmitAck rejection keeps code, retry_scope, field and HTTP status; engine_fatal
+    # on the ack also marks the engine lost.
+    class _RejectedStream:
+        def __init__(self, exc: EngineRequestError) -> None:
+            self._exc = exc
+
+        async def wait_accepted(self) -> None:
+            raise self._exc
+
+    for fatal in (False, True):
+        proxy_ack = _make_proxy()
+        res_ack = _register(proxy_ack, 1, 301)
+        res_ack_other = _register(proxy_ack, 2, 302)
+        rejected = EngineRequestError(
+            pb.common_pb2.ERROR_CODE_OVERLOADED,
+            "queue full at 10.23.45.67:50051",
+            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            engine_fatal=fatal,
+        )
+        asyncio.run(proxy_ack._watch_stream_accepted(1, _RejectedStream(rejected)))
+        with pytest.raises(EngineRequestError) as ack_exc:
+            res_ack.result(timeout=5.0)
+        assert ack_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+        assert ack_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert ack_exc.value.status_code == rejected.status_code
+        assert "10.23.45.67" not in str(ack_exc.value)
+        assert isinstance(res_ack.error, str)
+        assert proxy_ack._engine_dead is fatal
+        if fatal:
+            with pytest.raises(EngineDeadError):
+                res_ack_other.result(timeout=5.0)
+        else:
+            assert 2 in proxy_ack._results
+
+    # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
+    proxy_trunc = _make_proxy()
+
+    def _fake_run_coro_sync(
+        coro: Coroutine[object, object, object], timeout: float | None = None
+    ) -> None:
+        del timeout
+        coro.close()
+
+    monkeypatch.setattr(proxy_trunc, "_run_coro_sync", _fake_run_coro_sync, raising=False)
+    req_trunc = GenerationRequest(
+        prompt_token_ids=[11, 12, 13, 14, 15],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0, truncate_prompt_tokens=2),
+    )
+    res_trunc = proxy_trunc.submit(req_trunc)
+    assert list(req_trunc.prompt_token_ids) == [14, 15]
+    assert list(res_trunc.prompt_token_ids) == [14, 15]
