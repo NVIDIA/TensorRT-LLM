@@ -1200,6 +1200,12 @@ class ModelEngine:
         """Wait for the builds the model loader queued beside the checkpoint load."""
         self.model_loader.join_load_builds()
 
+    def forget_load_builds(self) -> None:
+        """Stop the builds the model loader queued beside the checkpoint load without waiting
+        for them (``ModelLoader.forget_load_builds``); a no-op once they were joined."""
+        if self.model_loader is not None:
+            self.model_loader.forget_load_builds()
+
     def load_deferred_checkpoint(self) -> None:
         """Load the checkpoint the model loader deferred, as a weight update does."""
         self.unwrap_compiled_model_for_refit()

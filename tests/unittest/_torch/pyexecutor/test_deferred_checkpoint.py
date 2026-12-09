@@ -387,7 +387,7 @@ def test_a_rehearsal_queues_the_listed_flashinfer_modules_before_its_forwards(mo
     class Creator:
         """A KV cache creator whose managers the rehearsal builds and tears down."""
 
-        _kv_cache_config = SimpleNamespace(model_copy=lambda deep: None)
+        _kv_cache_config = SimpleNamespace(model_copy=lambda deep, update: None)
 
         def prepare_rehearsal(self):
             events.append(("sized",))

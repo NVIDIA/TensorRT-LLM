@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import gc
+import sys
 import time
 from typing import TYPE_CHECKING
 
@@ -77,11 +78,15 @@ class Rehearsal:
             with KernelBuilder.get().rehearsal():
                 queue_flashinfer_module_builds(modules)
         # The sizing changes the creator's KV cache config and rebinds the other fields it
-        # changes: a copy with a config of its own leaves the original as it was.
+        # changes: a copy with a config of its own leaves the original as it was. That config has
+        # no remote cache, so the copy starts no donation: the rank's donation is the original's.
         creator = copy.copy(kv_cache_creator)
-        creator._kv_cache_config = kv_cache_creator._kv_cache_config.model_copy(deep=True)
+        creator._kv_cache_config = kv_cache_creator._kv_cache_config.model_copy(
+            deep=True, update={"remote_cache_config": None}
+        )
         creator.prepare_rehearsal()
         resources: dict = {}
+        spec_resource_manager = None
         try:
             creator.build_managers(resources, estimating_kv_cache=True)
             spec_resource_manager = get_spec_resource_manager(model_engine)
@@ -90,22 +95,31 @@ class Rehearsal:
             with KernelBuilder.get().rehearsal():
                 model_engine.rehearse(ResourceManager(resources))
         finally:
-            if ResourceManagerType.KV_CACHE_MANAGER in resources:
-                creator.teardown_managers(resources)
-            resources.clear()
-            gc.collect()
-            torch.cuda.empty_cache()
+            try:
+                if ResourceManagerType.KV_CACHE_MANAGER in resources:
+                    creator.teardown_managers(resources)
+            finally:
+                if spec_resource_manager is not None:
+                    spec_resource_manager.shutdown()
+                resources.clear()
+                gc.collect()
+                torch.cuda.empty_cache()
 
     def join(self) -> None:
         """Wait for the rehearsal's builds, stop the workers and threads, and free the GPU memory
-        they held, with its peak forgotten."""
+        they held, with its peak forgotten. If waiting raises, the rehearsal ends as on an error
+        (``__exit__``)."""
         t0 = time.perf_counter()
-        # The checkpoint load has ended: end overlapped patience so builds that still do not fit
-        # are refused rather than waiting for memory that will not appear.
-        self._overlap.close()
-        KernelBuilder.get().join()
-        AutoTuner.get().join_builds()
-        BuildPool.get().join_threads()
+        try:
+            # The checkpoint load has ended: end overlapped patience so builds that still do not
+            # fit are refused rather than waiting for memory that will not appear.
+            self._overlap.close()
+            KernelBuilder.get().join()
+            AutoTuner.get().join_builds()
+            BuildPool.get().join_threads()
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
         self._scope.close()
         gc.collect()
         if torch.cuda.is_initialized():

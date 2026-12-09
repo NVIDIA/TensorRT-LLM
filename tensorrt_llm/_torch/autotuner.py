@@ -2187,12 +2187,15 @@ class AutoTuner:
                     and jit_share.enabled() else contextlib.nullcontext()):
                 for key in pending:
                     call, profile, _ = deferred.profiles[key]
+                    # Also where this rank times nothing of the profile: the merged entries are
+                    # saved as the op's strategy says, and priming loads the kernels the group
+                    # shares.
+                    self._note_tuned_op(call.custom_op, call.tuning_config,
+                                        call.runners)
                     plan = shares.get(key)
                     if (plan is not None and any(tactics for tactics, _ in plan)
                             and not any(share for _, share in plan)):
                         continue  # The merge brings in the winner the other ranks find.
-                    self._note_tuned_op(call.custom_op, call.tuning_config,
-                                        call.runners)
                     inputs, kwargs = call.make_inputs()
                     tensors = self._prepare_input_tensors(profile, inputs)
                     start = time.perf_counter()

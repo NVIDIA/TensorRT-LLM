@@ -233,6 +233,9 @@ class _DummyModelEngine:
         """Record the label the creator gives the following warmup passes."""
         self.warmup_purpose = purpose
 
+    def forget_load_builds(self):
+        """No builds were queued beside the checkpoint load (no-op)."""
+
 
 def _make_llm_args():
     """Create minimal LLM arguments for executor initialization.
@@ -660,6 +663,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             # Loaded with the checkpoint and no builds beside it.
             has_deferred_checkpoint=False,
             has_load_builds=False,
+            forget_load_builds=lambda: None,
         )
 
     output_refs = []

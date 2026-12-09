@@ -1754,7 +1754,7 @@ class ModelLoader:
         except BaseException:
             # The load error stays the one callers see.
             try:
-                self._forget_load_builds()
+                self.forget_load_builds()
             except Exception as forget_error:  # noqa: BLE001 - logged
                 logger.error("Stopping the load's builds after a failed load "
                              f"also failed: {forget_error!r}")
@@ -2029,9 +2029,10 @@ class ModelLoader:
         if rehearsal is not None:
             rehearsal.join()
 
-    def _forget_load_builds(self) -> None:
+    def forget_load_builds(self) -> None:
         """Stop the workers of builds `load` queued without waiting for them, as
-        a failed rehearsal does; their modules build on first use."""
+        a failed rehearsal does; their modules build on first use. A no-op once
+        `join_load_builds` ran."""
         rehearsal, self._load_builds = self._load_builds, None
         if rehearsal is not None:
             rehearsal.__exit__(RuntimeError, None, None)
@@ -2355,7 +2356,7 @@ class ModelLoader:
         failures. Builds still queued from the load are forgotten.
         """
         try:
-            self._forget_load_builds()
+            self.forget_load_builds()
         except Exception as exc:  # noqa: BLE001 - shutdown must remain best effort
             logger.warning(f"Failed to stop the load's builds: {exc!r}")
         if self._gms_backend is not None:

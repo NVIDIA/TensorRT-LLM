@@ -1242,17 +1242,26 @@ class _ThreadLane:
             if self._stopping:
                 self._counts[REFUSED] += 1
                 return None
-            self._pending += 1
-            if len(self._threads) < min(self._max, self._pending):
+            if len(self._threads) < min(self._max, self._pending + 1):
                 thread = threading.Thread(
                     target=self._serve,
                     name=f"tllm-build-thread-{len(self._threads)}",
                     daemon=True,
                 )
-                self._threads.append(thread)
-                thread.start()
+                try:
+                    thread.start()
+                except RuntimeError as e:
+                    # No thread starts (the process is out of threads): the threads running
+                    # serve the build, or with none the caller builds it.
+                    logger.debug(f"[BuildPool] a build thread did not start: {e}")
+                    if not self._threads:
+                        self._counts[REFUSED] += 1
+                        return None
+                else:
+                    self._threads.append(thread)
             # Queued under the lock, so that a stop() refuses it or a thread serves it.
             build = ThreadBuild(function, family, need_bytes, claim)
+            self._pending += 1
             self._queue.put(build)
         return build
 
@@ -1300,43 +1309,63 @@ class _ThreadLane:
 
     def _serve(self) -> None:
         stream = None
-        if self._admission.device is not None:
-            import torch
+        ready = True
+        try:
+            if self._admission.device is not None:
+                import torch
 
-            torch.cuda.set_device(self._admission.device)
-            stream = torch.cuda.Stream()
+                torch.cuda.set_device(self._admission.device)
+                stream = torch.cuda.Stream()
+        except Exception as e:  # noqa: BLE001 - the caller makes this thread's builds
+            logger.debug(f"[BuildPool] a build thread has no CUDA stream: {type(e).__name__}: {e}")
+            ready = False
         while True:
             item = self._queue.get()
             if item is None:
                 return
-            key = id(item)
-            seconds = 0.0
-            # Zero-byte builds allocate no GPU memory and skip GPU admission so they neither
-            # wait on the free-memory margin nor queue behind worker reservations.
-            admitted = item.need_bytes > 0
-            if admitted:
-                # A build another rank claimed or made takes no thread: it ends so here.
-                status = self._admission.admit(
-                    key, item.family, item.need_bytes, in_process=True, claim=item.claim
+            status, seconds = REFUSED, 0.0
+            try:
+                if ready:
+                    status, seconds = self._serve_one(item, stream)
+            except Exception as e:  # noqa: BLE001 - a build that fails to be served fails alone
+                logger.debug(
+                    f"[BuildPool] {item.family}: serving a build on a thread raised "
+                    f"{type(e).__name__}: {e}"
                 )
-            else:
+                status = FAILED
+            finally:
+                # Every build a thread takes ends here, so that join() returns.
+                item.status = status
                 with self._cond:
-                    stopping = self._stopping
-                status = REFUSED if stopping else _built_or_claimed(item.claim)
-            if status is None:
-                t0 = time.perf_counter()
-                try:
-                    status = self._make(item, stream)
-                finally:
-                    if admitted:
-                        self._admission.release(key)
-                seconds = time.perf_counter() - t0
-            item.status = status
+                    self._counts[status] += 1
+                    self._seconds += seconds
+                    self._pending -= 1
+                    self._cond.notify_all()
+
+    def _serve_one(self, item: ThreadBuild, stream: Any) -> Tuple[str, float]:
+        """Admit and make ``item``; how it ended, and the seconds making it took."""
+        key = id(item)
+        # Zero-byte builds allocate no GPU memory and skip GPU admission so they neither
+        # wait on the free-memory margin nor queue behind worker reservations.
+        admitted = item.need_bytes > 0
+        if admitted:
+            # A build another rank claimed or made takes no thread: it ends so here.
+            status = self._admission.admit(
+                key, item.family, item.need_bytes, in_process=True, claim=item.claim
+            )
+        else:
             with self._cond:
-                self._counts[status] += 1
-                self._seconds += seconds
-                self._pending -= 1
-                self._cond.notify_all()
+                stopping = self._stopping
+            status = REFUSED if stopping else _built_or_claimed(item.claim)
+        if status is not None:
+            return status, 0.0
+        t0 = time.perf_counter()
+        try:
+            status = self._make(item, stream)
+        finally:
+            if admitted:
+                self._admission.release(key)
+        return status, time.perf_counter() - t0
 
     @staticmethod
     def _make(item: ThreadBuild, stream: Any) -> str:
@@ -1354,7 +1383,7 @@ class _ThreadLane:
                 with torch.cuda.stream(stream):
                     item.function()
                 stream.synchronize()
-        except Exception as e:  # noqa: BLE001 - a build that fails here fails alone
+        except BaseException as e:  # noqa: BLE001 - a build that fails here fails alone
             _end_claim(item.claim, e)
             logger.debug(
                 f"[BuildPool] {item.family}: a build on a thread failed: {type(e).__name__}: {e}"
@@ -1563,7 +1592,7 @@ def _claim_build(claim: Optional[Claim]) -> Optional[str]:
     return PRESENT if os.path.exists(claim.done) else CLAIMED
 
 
-def _end_claim(claim: Optional[Claim], error: Optional[Exception] = None) -> None:
+def _end_claim(claim: Optional[Claim], error: Optional[BaseException] = None) -> None:
     """Mark for the other ranks that the build this process claimed ended, or failed with
     ``error``."""
     if claim is not None:

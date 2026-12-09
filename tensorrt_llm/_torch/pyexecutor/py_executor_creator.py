@@ -1332,6 +1332,9 @@ def _create_py_executor(
                               and mapping.cp_size == 1),
         )
         model_engine_slot[0] = model_engine
+        # A startup that fails before the builds the model loader queued beside
+        # the checkpoint load are joined (below) stops them here.
+        startup_cleanup.callback(model_engine.forget_load_builds)
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (
