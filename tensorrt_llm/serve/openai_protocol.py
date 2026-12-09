@@ -777,6 +777,7 @@ def _response_format_to_guided_decoding_params(
 def _response_format_text_config_to_guided_decoding_params(
     text_format: Optional[ResponseFormatTextConfig],
     reasoning_parser: Optional[str] = None,
+    chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if text_format is None:
         return None
@@ -785,7 +786,9 @@ def _response_format_text_config_to_guided_decoding_params(
                                  json_schema=getattr(text_format, "schema_",
                                                      None))
     return _response_format_to_guided_decoding_params(
-        resp_format, reasoning_parser=reasoning_parser)
+        resp_format,
+        reasoning_parser=reasoning_parser,
+        chat_template_kwargs=chat_template_kwargs)
 
 
 def _record_sampling_params_request_fields(
@@ -1962,6 +1965,7 @@ class ResponsesRequest(OpenAIBaseModel):
         self,
         default_sampling_params: Optional[dict] = None,
         reasoning_parser: Optional[str] = None,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> SamplingParams:
         validate_tools_for(reasoning_parser, self.tools)
         max_tokens = None
@@ -1980,8 +1984,13 @@ class ResponsesRequest(OpenAIBaseModel):
         # Structured output
         guided_decoding = None
         if self.text is not None and self.text.format is not None:
+            effective_kwargs = (chat_template_kwargs if chat_template_kwargs
+                                is not None else getattr(
+                                    self, "chat_template_kwargs", None))
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
-                self.text.format, reasoning_parser=reasoning_parser)
+                self.text.format,
+                reasoning_parser=reasoning_parser,
+                chat_template_kwargs=effective_kwargs)
 
         # Responses output carries no logprobs: leave them unset unless the
         # request asks for them with a positive top_logprobs.
