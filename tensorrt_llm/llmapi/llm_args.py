@@ -4032,6 +4032,16 @@ class SADecodingConfig(DecodingBaseConfig):
         "Limitations: at most 1024 concurrent slots; suffix matching is "
         "capped at 64 tokens per request.")
 
+    guided_jump_forward: bool = Field(
+        default=False,
+        description="For requests with JSON or JSON-schema guided decoding "
+        "(xgrammar backend): draft the tokens the grammar forces next (keys, "
+        "punctuation, formatting) instead of the suffix automaton match "
+        "wherever the grammar forces any. The target model verifies every "
+        "drafted token as usual; structured outputs need fewer decoding "
+        "steps. Other requests keep the suffix automaton drafts.",
+        status="prototype")
+
     global_pool_size: Optional[PositiveInt] = Field(
         default=None,
         description="Number of SA slots in the global pool. "

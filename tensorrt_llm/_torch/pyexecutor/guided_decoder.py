@@ -6,7 +6,8 @@ import os
 import time
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Optional,
+                    Tuple)
 
 import llguidance
 import numpy as np
@@ -23,6 +24,9 @@ from .grammar_matcher import (GrammarMatcher, LLGuidanceMatcherFactory,
                               XGrammarMatcherFactory)
 from .llm_request import LlmRequest
 from .scheduler import ScheduledRequests
+
+if TYPE_CHECKING:
+    from ..speculative.grammar_jump_forward import GrammarJumpForward
 
 
 def rows_have_valid_token(rows: np.ndarray,
@@ -1284,6 +1288,8 @@ class CapturableGuidedDecoder(GuidedDecoder):
         self._pending_failed_requests: List[Tuple[int, int, str]] = []
         # Whether the current forward runs guided decoding; set by add_batch.
         self.active = False
+        # Drafts the tokens a JSON grammar forces next; see enable_jump_forward.
+        self.jump_forward: Optional["GrammarJumpForward"] = None
 
         self.new_tokens = torch.empty(self.max_num_draft_tokens + 1,
                                       self.max_num_sequences,
@@ -1578,6 +1584,51 @@ class CapturableGuidedDecoder(GuidedDecoder):
             self.bitmask_event.record()
         torch.cuda.current_stream().wait_event(self.bitmask_event)
         self._drain_host_functions()
+
+    def enable_jump_forward(self, encode: Callable[[str], List[int]]) -> bool:
+        """Draft the tokens a JSON grammar forces next, for SA speculative decoding.
+
+        See ``tensorrt_llm/_torch/speculative/grammar_jump_forward.py``.
+
+        Args:
+            encode: Tokenizes a string without adding special tokens.
+
+        Returns:
+            Whether jump-forward drafting is enabled; it needs the xgrammar backend.
+        """
+        if not isinstance(self.grammar_matcher_factory, XGrammarMatcherFactory):
+            logger.warning("Grammar jump-forward drafting needs the xgrammar "
+                           "guided decoding backend; it stays off.")
+            return False
+        from ..speculative.grammar_jump_forward import GrammarJumpForward
+        self.jump_forward = GrammarJumpForward(
+            self.grammar_matcher_factory.compiler,
+            encode,
+            max_num_sequences=self.max_num_sequences,
+            max_draft_len=self.max_num_draft_tokens)
+        return True
+
+    def propose_jump_forward(self, next_draft_tokens: torch.Tensor,
+                             accepted_tokens: torch.Tensor,
+                             num_accepted_tokens: torch.Tensor) -> None:
+        """Replace, in place, the drafts of requests whose grammar forces the next tokens.
+
+        Call after rollback_rejected_batch of the same step. Does nothing unless
+        enable_jump_forward succeeded and the forward runs guided decoding.
+
+        Args:
+            next_draft_tokens: Int32 tensor of shape [batch_size, draft_len], the
+                drafts of the next step.
+            accepted_tokens: Tensor of shape [batch_size, >= draft_len + 1], the
+                tokens accepted at this step.
+            num_accepted_tokens: Int32 tensor of shape [batch_size], including
+                the bonus token in each verification count.
+        """
+        if self.jump_forward is None or self._skip_inactive():
+            return
+        self.jump_forward.override_draft_tokens(self, next_draft_tokens,
+                                                accepted_tokens,
+                                                num_accepted_tokens)
 
     def execute_draft_batch(self,
                             logits: torch.Tensor,

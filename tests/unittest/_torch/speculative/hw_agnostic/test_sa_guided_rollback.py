@@ -298,6 +298,9 @@ class _RecordingGuidedDecoder:
     def rollback_rejected_batch(self, num_accepted_tokens):
         self.calls.append(("rollback_rejected_batch", num_accepted_tokens.clone()))
 
+    def propose_jump_forward(self, next_draft_tokens, accepted_tokens, num_accepted_tokens):
+        self.calls.append(("propose_jump_forward", num_accepted_tokens.clone()))
+
 
 def _worker_inputs(batch_size, num_contexts, runtime_draft_len):
     meta = SASpecMetadata(
@@ -344,9 +347,16 @@ def test_sa_worker_rolls_back_after_verification(monkeypatch):
 
     out = worker.forward(*inputs, attn, meta)
 
-    # Target mask first, then exactly one rollback fed the verification's own counts.
-    assert [name for name, _ in guided.calls] == ["execute", "draft", "rollback_rejected_batch"]
+    # Target mask first, then exactly one rollback fed the verification's own counts,
+    # then the grammar jump-forward drafts from the rolled-back state.
+    assert [name for name, _ in guided.calls] == [
+        "execute",
+        "draft",
+        "rollback_rejected_batch",
+        "propose_jump_forward",
+    ]
     assert torch.equal(guided.calls[2][1], num_accepted)
+    assert torch.equal(guided.calls[3][1], num_accepted)
     assert torch.equal(out["new_tokens_lens"], num_accepted)
 
 

@@ -9847,6 +9847,13 @@
           "description": "Number of SA slots in the global pool. When None and enable_global_pool=True, defaults to max(64, max_batch_size) \u2014 a fixed-size pool independent of batch size. When set explicitly, must be >= max_batch_size. Completed requests' SA states are retained in the pool for cross-request search until the pool is full, at which point the oldest completed request is evicted. Only effective when enable_global_pool=True.",
           "title": "Global Pool Size"
         },
+        "guided_jump_forward": {
+          "default": false,
+          "description": "For requests with JSON or JSON-schema guided decoding (xgrammar backend): draft the tokens the grammar forces next (keys, punctuation, formatting) instead of the suffix automaton match wherever the grammar forces any. The target model verifies every drafted token as usual; structured outputs need fewer decoding steps. Other requests keep the suffix automaton drafts.",
+          "status": "prototype",
+          "title": "Guided Jump Forward",
+          "type": "boolean"
+        },
         "load_format": {
           "anyOf": [
             {

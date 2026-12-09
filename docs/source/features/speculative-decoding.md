@@ -358,6 +358,18 @@ speculative_config = SADecodingConfig(max_draft_len=4)
 llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 ```
 
+For requests with JSON or JSON-schema guided decoding (xgrammar backend), `guided_jump_forward=True` (prototype) drafts the tokens the grammar forces next (keys, separators, brackets) instead of the suffix match wherever the grammar forces any. It follows the formatting the model uses (compact or indented JSON) and leaves other requests on the suffix automaton drafts. The target model still verifies every drafted token.
+
+```python
+speculative_config = SADecodingConfig(max_draft_len=8,
+                                      enable_global_pool=True,
+                                      guided_jump_forward=True)
+
+llm = LLM("/path/to/target_model",
+          guided_decoding_backend="xgrammar",
+          speculative_config=speculative_config)
+```
+
 ## Advanced runtime controls
 
 ### Batch-size-based draft lengths

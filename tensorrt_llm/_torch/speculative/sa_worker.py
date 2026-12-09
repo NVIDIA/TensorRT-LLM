@@ -201,6 +201,11 @@ class SAWorker(SpecWorkerBase):
         )
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
+        if self.guided_decoder is not None:
+            # Where a JSON grammar forces the next tokens, draft them instead of the SA match.
+            self.guided_decoder.propose_jump_forward(
+                next_draft_tokens, accepted_tokens, num_accepted_tokens
+            )
 
         # Step 5: Prepare next_new_tokens for overlap scheduler
         next_new_tokens = self._prepare_next_new_tokens(
