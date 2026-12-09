@@ -2211,7 +2211,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     from queue import Queue
 
     from tensorrt_llm.executor import GenerationExecutor, GenerationRequest, GenerationResult
-    from tensorrt_llm.executor.result import Logprob
+    from tensorrt_llm.executor.logprobs import Logprob
     from tensorrt_llm.executor.utils import RequestError
     from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache

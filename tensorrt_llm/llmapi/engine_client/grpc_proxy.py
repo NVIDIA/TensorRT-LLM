@@ -24,21 +24,20 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
-from tensorrt_llm.executor import (
-    DEFAULT_REQUEST_PRIORITY,
+from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY, GenerationRequest
+from tensorrt_llm.executor.utils import (
     EngineDeadError,
-    GenerationExecutor,
-    GenerationRequest,
-    GenerationResult,
+    ErrorResponse,
     PostprocWorkerConfig,
+    ResponseWrapper,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqFinishReason,
     ZmqStepResponse,
     ZmqStepResult,
     _decode_frame_rows,
 )
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
@@ -60,6 +59,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     apply_prompt_truncation,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
 from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
 from tensorrt_llm.logger import logger
