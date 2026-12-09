@@ -193,11 +193,11 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
     one instance each.
 
     A pipeline drives the rollout through ``RolloutKVCacheInterface`` (``open``,
-    ``plan``, ``commit``, ``close``, ``shutdown``) and puts the prompt in with
-    ``write_range(layer_idx, 0, k, v)`` on every layer followed by ``commit`` of its
-    length. ``drop_spec_metadata`` frees what the cache keeps for a closed spec that
-    will not be replayed; the pool is untouched. The other members are the paged
-    layout's own and serve its attention backends, tests and benchmark:
+    ``plan``, ``commit``, ``close``, ``drop_spec_metadata``, ``shutdown``) and puts the
+    prompt in with ``write_range(layer_idx, 0, k, v)`` on every layer followed by
+    ``commit`` of its length. ``drop_spec_metadata`` frees what the cache keeps for a
+    closed spec that will not be replayed; the pool is untouched. The other members
+    are the paged layout's own and serve its attention backends, tests and benchmark:
     ``write_staged``, ``write_range`` past the fixed region, ``zero_values``,
     ``kv_buffer``, ``table``/``page_table``,
     ``causal_block_pages``/``causal_block_lengths``/``causal_block_offsets``,
