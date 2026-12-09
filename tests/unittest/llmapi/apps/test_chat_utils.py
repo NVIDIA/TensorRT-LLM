@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import os
 import re
@@ -1353,10 +1354,8 @@ class TestEmbedsParts:
         import torch
 
         data = _b64_tensor(torch.zeros(16, 16))
-        decoded_bytes = len(data) * 3 // 4
-        monkeypatch.setenv(
-            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(decoded_bytes + decoded_bytes // 2)
-        )
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(min_part * 3 // 2))
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         first = parse_chat_message_content_part(part, mm_tracker)
         first["data"].close()
@@ -1364,6 +1363,50 @@ class TestEmbedsParts:
             ValueError, match=f"exceed the .* set by {_chat_utils.MM_EMBEDS_MAX_BYTES_ENV}"
         ):
             parse_chat_message_content_part(part, mm_tracker)
+
+    def test_each_part_is_charged_at_least_the_minimum(self, mm_tracker, monkeypatch):
+        import torch
+
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
+        tiny = {"type": "image_embeds", "image_embeds": {"data": _b64_tensor(torch.zeros(1, 1))}}
+        for _ in range(4):
+            parse_chat_message_content_part(tiny, mm_tracker)["data"].close()
+        with pytest.raises(ValueError, match=f"exceed the .*at least {min_part} bytes"):
+            parse_chat_message_content_part(tiny, mm_tracker)
+
+    def test_part_above_the_minimum_is_charged_its_length(self, mm_tracker, monkeypatch):
+        import torch
+
+        min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
+        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
+        data = _b64_tensor(torch.zeros(128, 256))
+        assert len(data) > 2 * min_part * 4 // 3
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        parse_chat_message_content_part(part, mm_tracker)["data"].close()
+        with pytest.raises(ValueError, match="exceed the"):
+            parse_chat_message_content_part(part, mm_tracker)
+
+    @pytest.mark.asyncio
+    async def test_at_most_eight_parts_of_a_request_decode_at_once(self, mm_tracker, monkeypatch):
+        import torch
+
+        in_flight = 0
+        peak = 0
+
+        async def counting_decoder(*args, **kwargs):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0)
+            in_flight -= 1
+            return torch.zeros(1, 1)
+
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", counting_decoder)
+        part = {"type": "image_embeds", "image_embeds": {"data": _b64_tensor(torch.zeros(1, 1))}}
+        loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(20)]
+        await asyncio.gather(*loads)
+        assert peak == 8
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("resolve_media", [True, False])
@@ -1374,7 +1417,9 @@ class TestEmbedsParts:
         import torch
 
         data = _b64_tensor(torch.zeros(16, 16))
-        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(len(data)))
+        monkeypatch.setenv(
+            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(_chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        )
         decoder = AsyncMock()
         monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
@@ -1420,7 +1465,9 @@ class TestEmbedsParts:
 
         data = _b64_tensor(torch.zeros(16, 16))
         parts = 3 if failure == "registration" else 1
-        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(parts * len(data)))
+        monkeypatch.setenv(
+            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(parts * _chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        )
         decoder = AsyncMock()
         monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
         loads = []

@@ -105,6 +105,9 @@ DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
 # It does not make untrusted embeddings safe: rows crafted within it can still
 # overflow a model served in float16.
 _MM_EMBEDS_MAX_ABS = 1024.0
+# A part costs a decode job and its bookkeeping whatever its size, so it is
+# charged as at least 64 KiB: the default limit then admits 4,096 parts.
+_MM_EMBEDS_MIN_PART_BYTES = 64 * 1024
 
 # Metadata a client may send next to "data", per embeddings part type.
 _EMBEDS_METADATA_KEYS = {
@@ -159,9 +162,10 @@ def _parse_embeds_part(
         mm_data_tracker: MultimodalDataTracker) -> Coroutine[Any, Any, Any]:
     """Validate an embeddings part and return the coroutine that decodes it.
 
-    The base64 length of every embeddings part in the request is charged
-    against `mm_embeds_max_bytes()` before anything is decoded, and decoding
-    runs off the event loop; the decoder returns no tensor larger than its
+    The base64 length of every embeddings part in the request, at least
+    64 KiB a part, is charged against `mm_embeds_max_bytes()` before anything
+    is decoded, and decoding runs off the event loop, at most 8 parts of a
+    request at once; the decoder returns no tensor larger than its
     archive, so this bounds the decoded tensors too. A part with metadata
     yields the `{"mm_embeddings": tensor, **metadata}` item the LLM API takes
     in `multi_modal_embeddings`; a part without metadata yields the tensor.
@@ -184,14 +188,18 @@ def _parse_embeds_part(
         for key, value in content.items() if key != "data" and value is not None
     }
     max_bytes = mm_embeds_max_bytes()
-    mm_data_tracker.charge_embedding_payload(len(data),
-                                             max_bytes,
-                                             setting=MM_EMBEDS_MAX_BYTES_ENV)
+    mm_data_tracker.charge_embedding_payload(
+        len(data),
+        max_bytes,
+        setting=MM_EMBEDS_MAX_BYTES_ENV,
+        min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
+    slots = mm_data_tracker.embedding_decode_slots
 
     async def decode() -> Any:
-        tensor = await async_load_base64_tensor(data,
-                                                max_bytes=max_bytes,
-                                                max_abs=_MM_EMBEDS_MAX_ABS)
+        async with slots:
+            tensor = await async_load_base64_tensor(data,
+                                                    max_bytes=max_bytes,
+                                                    max_abs=_MM_EMBEDS_MAX_ABS)
         if not metadata:
             return tensor
         return {"mm_embeddings": tensor, **metadata}

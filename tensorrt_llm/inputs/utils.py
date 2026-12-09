@@ -928,8 +928,11 @@ class MultimodalDataTracker:
         # The same entries for every item, embeddings included, in send
         # order; `index` counts both kinds. Placeholder insertion follows it.
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
-        # Base64 characters of the request's embeddings parts so far.
+        # Base64 characters charged for the request's embeddings parts so far.
         self._embedding_payload_chars = 0
+        # Embeddings parts of this request that may decode at once, so one
+        # request cannot queue thousands of jobs on the shared media pool.
+        self.embedding_decode_slots = asyncio.Semaphore(8)
         # Off when the request's media is discarded, not decoded.
         self._charge_embeddings = charge_embeddings
         self._multimodal_server_config = multimodal_server_config if multimodal_server_config is not None else MultimodalServerConfig(
@@ -1022,22 +1025,27 @@ class MultimodalDataTracker:
                                  num_chars: int,
                                  max_bytes: int,
                                  *,
-                                 setting: Optional[str] = None) -> None:
+                                 setting: Optional[str] = None,
+                                 min_part_bytes: int = 0) -> None:
         """Charge a base64 embeddings payload against the request's byte limit.
 
-        Raises `ValueError` once the request's payloads together could decode
-        to more than `max_bytes`, before any of them is decoded. `setting`
-        names where the limit is configured, for the error message.
+        Each payload counts as at least `min_part_bytes` decoded bytes, so the
+        limit also bounds how many parts a request carries. Raises
+        `ValueError` once the request's payloads together could decode to more
+        than `max_bytes`, before any of them is decoded. `setting` names where
+        the limit is configured, for the error message.
         """
         if not self._charge_embeddings:
             return
-        self._embedding_payload_chars += num_chars
+        self._embedding_payload_chars += max(num_chars, min_part_bytes * 4 // 3)
         max_chars = 4 * ((max_bytes + 2) // 3)
         if self._embedding_payload_chars > max_chars:
             source = f" set by {setting}" if setting else ""
+            floor = (f"; each part counts as at least {min_part_bytes} bytes"
+                     if min_part_bytes else "")
             raise ValueError(
                 f"Embedding payloads in this request exceed the {max_bytes}-"
-                f"byte limit{source}.")
+                f"byte limit{source}{floor}.")
 
     def add_data(self,
                  media_type: str,
