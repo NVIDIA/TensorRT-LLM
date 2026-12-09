@@ -327,14 +327,20 @@ def _entry_positions(yamls: dict[str, str]) -> dict[tuple[str, int], list[tuple[
         if not (Path(name).name.startswith("l0_") and name.endswith((".yml", ".yaml"))):
             continue
         for context, index, block in _block_nodes(text):
-            for key, tests in block.value:
-                if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
-                    found[(context, index)] = [
-                        (item.start_mark.line + 1, item.value.strip())
-                        for item in tests.value
-                        if isinstance(item, yaml.ScalarNode)
-                    ]
+            found[(context, index)] = _block_entries(block)
     return found
+
+
+def _block_entries(block: yaml.MappingNode) -> list[tuple[int, str]]:
+    entries = []
+    for key, tests in block.value:
+        if key.value == "tests" and isinstance(tests, yaml.SequenceNode):
+            entries = [
+                (item.start_mark.line + 1, item.value.strip())
+                for item in tests.value
+                if isinstance(item, yaml.ScalarNode)
+            ]
+    return entries
 
 
 def _block_nodes(text: str):
@@ -367,16 +373,6 @@ def _last_line(node: yaml.Node) -> int:
     return max([node.start_mark.line, *(_last_line(child) for child in children)])
 
 
-def _condition_lines(text: str) -> dict[tuple[str, int], range]:
-    """Map ``(test list, block index)`` to the lines of its ``condition``, key line included."""
-    found = {}
-    for context, index, block in _block_nodes(text):
-        for key, value in block.value:
-            if key.value == "condition":
-                found[(context, index)] = range(key.start_mark.line + 1, _last_line(value) + 2)
-    return found
-
-
 def _listings(
     positions: dict[tuple[str, int], list[tuple[int, str]]],
     index: YAMLIndex,
@@ -394,50 +390,33 @@ def _listings(
     return found
 
 
-def _added_entries(
-    yamls: dict[str, str], added: dict[str, set[int]]
-) -> list[tuple[str, str, int, int, str]]:
-    """``(file, test list, block index, line, entry as written)`` of each entry on an added line.
-
-    ``added`` maps a test-db file name to the line numbers of that file the diff adds.
-    A line that is not a test entry, such as a condition or a comment, is not listed.
-    """
-    found = []
-    for name, lines in sorted(added.items()):
-        if name not in yamls or not lines:
-            continue
-        for (stem, block_index), entries in sorted(_entry_positions({name: yamls[name]}).items()):
-            found.extend(
-                (name, stem, block_index, line, raw) for line, raw in entries if line in lines
-            )
-    return found
+@dataclass(frozen=True)
+class _ChangedBlock:
+    filename: str
+    context: str
+    index: int
+    condition_line: int | None
+    entries: list[tuple[int, str]]
 
 
-def _edited_blocks(
-    yamls: dict[str, str], changed: dict[str, set[int]]
-) -> list[tuple[str, str, int, int]]:
-    """Return each block with a changed condition line and the first such line.
-
-    Line numbers are relative to the supplied YAML snapshot.
-    """
+def _changed_blocks(yamls: dict[str, str], changed: dict[str, set[int]]) -> list[_ChangedBlock]:
+    """Select entries on changed lines, or all entries when their condition changed."""
     found = []
     for name, lines in sorted(changed.items()):
         if name not in yamls or not lines:
             continue
-        for (stem, block_index), span in sorted(_condition_lines(yamls[name]).items()):
-            if hit := sorted(lines.intersection(span)):
-                found.append((name, stem, block_index, hit[0]))
-    return found
-
-
-def _edited_block_entries(
-    yamls: dict[str, str], changed: dict[str, set[int]]
-) -> list[tuple[str, str, int, int, str]]:
-    """Every entry of the blocks ``_edited_blocks`` lists, in the shape ``_added_entries`` has."""
-    found = []
-    for name, stem, block_index, _line in _edited_blocks(yamls, changed):
-        entries = _entry_positions({name: yamls[name]}).get((stem, block_index), [])
-        found.extend((name, stem, block_index, line, raw) for line, raw in entries)
+        blocks = sorted(_block_nodes(yamls[name]), key=lambda block: block[:2])
+        for context, index, block in blocks:
+            condition_line = None
+            for key, value in block.value:
+                if key.value == "condition":
+                    span = range(key.start_mark.line + 1, _last_line(value) + 2)
+                    condition_line = min(lines.intersection(span), default=None)
+            entries = _block_entries(block)
+            if condition_line is None:
+                entries = [(line, raw) for line, raw in entries if line in lines]
+            if entries:
+                found.append(_ChangedBlock(name, context, index, condition_line, entries))
     return found
 
 
@@ -565,17 +544,20 @@ def _makos_by_block_entry(
     return found
 
 
-def _added_mako_keys(judged, blocks, makos_by_block_entry) -> set[tuple]:
+def _added_mako_keys(
+    changed_blocks: list[_ChangedBlock], blocks, makos_by_block_entry
+) -> set[tuple]:
     """``(entry, mako)`` of each judged line, on the makos its own block runs."""
     block_of = {(block.yaml_stem, block.block_index): _block_key(block) for block in blocks}
     keys = set()
-    for _name, stem, block_index, _line, raw in judged:
-        entry = _entry_key(raw)
-        identity = block_of.get((stem, block_index))
-        if not entry or identity is None:
+    for changed in changed_blocks:
+        identity = block_of.get((changed.context, changed.index))
+        if identity is None:
             continue
-        for mako in makos_by_block_entry.get((*identity, entry), ()):
-            keys.add((entry, mako))
+        for _line, raw in changed.entries:
+            entry = _entry_key(raw)
+            for mako in makos_by_block_entry.get((*identity, entry), ()):
+                keys.add((entry, mako))
     return keys
 
 
@@ -602,11 +584,11 @@ def find_duplicate_issues(
     when one of its occurrences is checked on that same mako.
     """
     head_index = _index_from_texts(head_yamls)
-    judged = _added_entries(head_yamls, added) + _edited_block_entries(head_yamls, added)
+    changed_blocks = _changed_blocks(head_yamls, added)
     all_slots = _stage_slots(_stages_from_text(head_groovy), head_index)
     by_block = _makos_by_block_entry(all_slots)
     # ``(entry, mako)`` of the judged lines.
-    added_keys = _added_mako_keys(judged, head_index.blocks, by_block)
+    added_keys = _added_mako_keys(changed_blocks, head_index.blocks, by_block)
     if not added_keys:
         return []
 
@@ -631,8 +613,6 @@ def find_duplicate_issues(
 
     for key, mako in sorted(added_keys):
         slots = all_slots[(key, mako)]
-        if len(slots) < 2:
-            continue
         # Both merge phases may select the same listing.
         runs_by_block: dict[tuple[str, str], list[str]] = defaultdict(list)
         for (stem, condition, term), names in sorted(slots.items()):
@@ -716,36 +696,36 @@ def find_list_issues(
             for stage in stages
         )
 
-    issues = []
-    edited = set()
-    for name, stem, block_index, line in _edited_blocks(head_yamls, added):
-        edited.add((name, stem, block_index))
-        block = blocks.get((stem, block_index))
-        entries = _entry_positions({name: head_yamls[name]}).get((stem, block_index), [])
-        if block is None or not entries or is_live(block):
+    block_issues = []
+    entry_issues = []
+    for changed in _changed_blocks(head_yamls, added):
+        block = blocks.get((changed.context, changed.index))
+        if block is None or is_live(block):
             continue
-        shown = ", ".join(f"'{raw}'" for _line, raw in entries[:_MAX_LISTED_ENTRIES])
-        if len(entries) > _MAX_LISTED_ENTRIES:
-            shown += f" and {len(entries) - _MAX_LISTED_ENTRIES} more"
-        issues.append(
-            f"{name}:{line}: block {block_index} of '{stem}' "
-            f"({_condition_text(_block_key(block)[1])}) was added or had its condition "
-            f"edited, and no live L0 stage selects it. It holds {len(entries)} entr"
-            f"{'y' if len(entries) == 1 else 'ies'}: {shown}. Wire it in "
+
+        condition = _condition_text(_block_key(block)[1])
+        if changed.condition_line is None:
+            entry_issues.extend(
+                f"{changed.filename}:{line}: '{raw}' is in a block ({condition}) "
+                "that no live L0 stage selects. Wire it in jenkins/L0_Test.groovy, or add it "
+                "to a block a live stage already runs. A commented-out stage does not count."
+                for line, raw in changed.entries
+            )
+            continue
+
+        count = len(changed.entries)
+        shown = ", ".join(f"'{raw}'" for _line, raw in changed.entries[:_MAX_LISTED_ENTRIES])
+        if count > _MAX_LISTED_ENTRIES:
+            shown += f" and {count - _MAX_LISTED_ENTRIES} more"
+        block_issues.append(
+            f"{changed.filename}:{changed.condition_line}: block {changed.index} "
+            f"of '{changed.context}' ({condition}) was added or had its condition "
+            f"edited, and no live L0 stage selects it. It holds {count} entr"
+            f"{'y' if count == 1 else 'ies'}: {shown}. Wire it in "
             "jenkins/L0_Test.groovy, or fix the condition so a live stage selects it. "
             "A commented-out stage does not count."
         )
-
-    for name, stem, block_index, line, raw in _added_entries(head_yamls, added):
-        block = blocks.get((stem, block_index))
-        if (name, stem, block_index) in edited or block is None or is_live(block):
-            continue
-        issues.append(
-            f"{name}:{line}: '{raw}' is in a block ({_condition_text(_block_key(block)[1])}) "
-            "that no live L0 stage selects. Wire it in jenkins/L0_Test.groovy, or add it "
-            "to a block a live stage already runs. A commented-out stage does not count."
-        )
-    return issues
+    return block_issues + entry_issues
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -925,9 +905,12 @@ def collect_duplicate_issues(repo: Path, scope: Scope) -> list[str]:
     added = _changed_lines(diffs)
     removed = _changed_lines(diffs, before=True)
     base_yamls = {name: _git_show(repo, scope.base, f"{_TEST_DB}/{name}") for name in removed}
-    for name, _stem, _block, old_line, _raw in _edited_block_entries(base_yamls, removed):
-        if (line := _head_line(old_line, diffs[name])) is not None:
-            added.setdefault(name, set()).add(line)
+    for changed in _changed_blocks(base_yamls, removed):
+        if changed.condition_line is None:
+            continue
+        for old_line, _raw in changed.entries:
+            if (line := _head_line(old_line, diffs[changed.filename])) is not None:
+                added.setdefault(changed.filename, set()).add(line)
     if not added:
         return []
     groovy, yamls = _lists_at(repo, scope.to_ref)
@@ -1014,7 +997,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: l0 test-db check could not run: {exc}", file=sys.stderr)
         return 1
 
-    # Exit codes 0 (pass); 1 (fail, including a check that could not run).
+    # Exit codes 0 (pass); 1 (fail, including when checker failed to run).
     exit_code = 0
     for mode in modes:
         exit_code = max(exit_code, _run_check(repo, scope, mode))
