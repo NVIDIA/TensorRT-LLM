@@ -624,6 +624,10 @@ l0_b200:
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
   # Single-GPU, random weights; too heavy for pre_merge.
   - unittest/_torch/moe/test_moe_impl.py -k "kimi_k3_shape"
+  # The indexer Top-K grid cases outside their modules' PRE_MERGE_CELLS; the cells run in
+  # the kernels/parallel pre_merge entry.
+  - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
+  - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
   # Keep new full-corpus EAGLE-3 baselines in post_merge until repeated green
   # runs establish stable references.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
