@@ -5,6 +5,7 @@ import base64
 import gc
 import os
 import pickletools  # nosec B403
+import sys
 from typing import Optional
 
 import torch
@@ -57,7 +58,7 @@ _IPC_WEIGHT_HANDLE_GLOBALS = {
 def _scan_nonneg_int_tuple(value: tuple[object, ...]) -> tuple[bool, bool]:
     has_zero = False
     for item in value:
-        if type(item) is not int or item < 0:
+        if type(item) is not int or item < 0 or item > sys.maxsize:
             return False, False
         if item == 0:
             has_zero = True
@@ -133,7 +134,7 @@ def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
             if not marks:
                 raise ValueError("Serialized weight handles pickle is malformed")
             mark_idx = marks.pop()
-            if mark_idx == 0 or type(stack[mark_idx - 1]) is not list:
+            if mark_idx <= (marks[-1] if marks else 0) or type(stack[mark_idx - 1]) is not list:
                 raise ValueError("Serialized weight handles pickle is malformed")
             stack[mark_idx - 1].extend(stack[mark_idx:])
             del stack[mark_idx:]
@@ -192,9 +193,7 @@ def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
             if cached_size is not None:
                 stack.append(cached_size[1])
             else:
-                if type(dims) is not tuple or not all(
-                    type(item) is int and item >= 0 for item in dims
-                ):
+                if type(dims) is not tuple or not _scan_nonneg_int_tuple(dims)[0]:
                     raise ValueError("Unsupported REDUCE in serialized weight handles")
                 size_obj = torch.Size(dims)
                 size_memo[id(dims)] = (dims, size_obj)

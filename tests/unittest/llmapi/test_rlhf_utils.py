@@ -17,6 +17,7 @@ import base64
 import pickle
 import sys
 import types
+from collections.abc import Iterator
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -198,7 +199,7 @@ class _EagerStorageAllocation:
 
 
 @pytest.fixture
-def cpu_ipc_reconstruction():
+def cpu_ipc_reconstruction() -> Iterator[SimpleNamespace]:
     device_uuid = "GPU-test-uuid"
     seen_devices: list[int] = []
     seen_handles: list[tuple[bytes, bytes, bytes]] = []
@@ -559,6 +560,38 @@ def test_update_weights_blocks_reconstruction_during_deserialization(
             "invalid metadata",
             id="negative_ref_counter_offset",
         ),
+        pytest.param(
+            [
+                (
+                    "weight",
+                    (
+                        rebuild_cuda_tensor,
+                        _make_cuda_handle_args(
+                            tensor_size=(sys.maxsize + 1,),
+                            tensor_stride=(1,),
+                        ),
+                    ),
+                )
+            ],
+            "invalid metadata",
+            id="overflow_tensor_size",
+        ),
+        pytest.param(
+            [
+                (
+                    "weight",
+                    (
+                        rebuild_cuda_tensor,
+                        _make_cuda_handle_args(
+                            tensor_size=(1,),
+                            tensor_stride=(sys.maxsize + 1,),
+                        ),
+                    ),
+                )
+            ],
+            "invalid metadata",
+            id="overflow_tensor_stride",
+        ),
     ],
 )
 def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(
@@ -600,6 +633,16 @@ def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(
             b"ctorch extra\nTensor\n.",
             "pickle is malformed",
             id="global_module_with_space",
+        ),
+        pytest.param(
+            b"\x80\x04]((K\x01ee.",
+            "pickle is malformed",
+            id="appends_across_enclosing_mark",
+        ),
+        pytest.param(
+            b"\x80\x04\x8c\x05torch\x8c\x04Size\x93\x8a\x09\x00\x00\x00\x00\x00\x00\x00\x80\x00\x85\x85R.",
+            "Unsupported REDUCE",
+            id="overflow_size_reduce",
         ),
     ],
 )
@@ -687,4 +730,4 @@ def test_update_weights_accepts_high_rank_and_deduplicates_shared_dimensions(
     ):
         rlhf_utils._deserialize_ipc_weight_handles(small_serialized)
 
-    assert scanned_elements == len(shared_dims) + len(shared_stride)
+    assert scanned_elements == 2 * len(shared_dims) + len(shared_stride)
