@@ -300,6 +300,12 @@ class HalvingColdPageCodec final : public IKvCacheColdPageCodec
 public:
     static constexpr uint8_t kDecodedFill = 0xEE;
 
+    explicit HalvingColdPageCodec(size_t divisor = 2, uint8_t decodedFill = kDecodedFill)
+        : mDivisor(divisor)
+        , mDecodedFill(decodedFill)
+    {
+    }
+
     bool configure(PoolGroupDesc const* groups, PoolGroupIndex count) noexcept override
     {
         for (int i = 0; i < count.value(); ++i)
@@ -315,7 +321,7 @@ public:
     size_t queryColdPageBytes(LayerGroupId id) const noexcept override
     {
         auto const it = mLayouts.find(id.value());
-        return it == mLayouts.end() ? 0 : it->second.pools[PoolIndex{0}].slotBytes / 2;
+        return it == mLayouts.end() ? 0 : it->second.pools[PoolIndex{0}].slotBytes / mDivisor;
     }
 
     PageIndexLocation queryPageIndexLocation(LayerGroupId) const noexcept override
@@ -328,7 +334,7 @@ public:
     {
         encodedPages += count;
         auto const& pool = mLayouts.at(id.value()).pools[PoolIndex{0}];
-        size_t const coldBytes = pool.slotBytes / 2;
+        size_t const coldBytes = pool.slotBytes / mDivisor;
         for (size_t i = 0; i < count; ++i)
         {
             auto* hotPtr = reinterpret_cast<char*>(pool.baseAddress) + indices[i].src * pool.slotBytes;
@@ -346,13 +352,13 @@ public:
     {
         decodedPages += count;
         auto const& pool = mLayouts.at(id.value()).pools[PoolIndex{0}];
-        size_t const coldBytes = pool.slotBytes / 2;
+        size_t const coldBytes = pool.slotBytes / mDivisor;
         for (size_t i = 0; i < count; ++i)
         {
             auto* hotPtr = reinterpret_cast<char*>(pool.baseAddress) + indices[i].dst * pool.slotBytes;
             auto const* coldPtr = static_cast<char const*>(cold) + indices[i].src * coldBytes;
             if (cudaMemcpyAsync(hotPtr, coldPtr, coldBytes, cudaMemcpyDefault, stream) != cudaSuccess
-                || cudaMemsetAsync(hotPtr + coldBytes, kDecodedFill, pool.slotBytes - coldBytes, stream) != cudaSuccess)
+                || cudaMemsetAsync(hotPtr + coldBytes, mDecodedFill, pool.slotBytes - coldBytes, stream) != cudaSuccess)
             {
                 return false;
             }
@@ -364,6 +370,8 @@ public:
     size_t decodedPages = 0;
 
 private:
+    size_t mDivisor = 2;
+    uint8_t mDecodedFill = kDecodedFill;
     std::unordered_map<int, PoolGroupDesc> mLayouts;
 };
 
@@ -1606,89 +1614,10 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
         << "compressible group 1 got no usable gpu.lo pool";
 }
 
-//! A second distinct compressed codec (1/4 page size, fills with 0xCC on decode) to verify multiple compressed formats
-//! coexisting simultaneously on GPU (e.g. ZipCache / MiKV style: format 0 native + format 1 4-bit + format 2 2-bit).
-class QuarterColdPageCodec final : public IKvCacheColdPageCodec
-{
-public:
-    static constexpr uint8_t kDecodedFill = 0xCC;
-
-    bool configure(PoolGroupDesc const* groups, PoolGroupIndex count) noexcept override
-    {
-        for (int i = 0; i < count.value(); ++i)
-        {
-            for (auto const& variant : groups[i].slotDesc.variants)
-            {
-                mLayouts.emplace(variant.lifeCycleId.value(), groups[i]);
-            }
-        }
-        return true;
-    }
-
-    size_t queryColdPageBytes(LayerGroupId id) const noexcept override
-    {
-        auto const it = mLayouts.find(id.value());
-        return it == mLayouts.end() ? 0 : it->second.pools[PoolIndex{0}].slotBytes / 4;
-    }
-
-    PageIndexLocation queryPageIndexLocation(LayerGroupId) const noexcept override
-    {
-        return PageIndexLocation::kHost;
-    }
-
-    bool encode(
-        LayerGroupId id, void* cold, PageIndexPair const* indices, size_t count, cudaStream_t stream) noexcept override
-    {
-        encodedPages += count;
-        auto const& pool = mLayouts.at(id.value()).pools[PoolIndex{0}];
-        size_t const coldBytes = pool.slotBytes / 4;
-        for (size_t i = 0; i < count; ++i)
-        {
-            auto* hotPtr = reinterpret_cast<char*>(pool.baseAddress) + indices[i].src * pool.slotBytes;
-            auto* coldPtr = static_cast<char*>(cold) + indices[i].dst * coldBytes;
-            if (cudaMemcpyAsync(coldPtr, hotPtr, coldBytes, cudaMemcpyDefault, stream) != cudaSuccess)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool decode(LayerGroupId id, void const* cold, PageIndexPair const* indices, size_t count,
-        cudaStream_t stream) noexcept override
-    {
-        decodedPages += count;
-        auto const& pool = mLayouts.at(id.value()).pools[PoolIndex{0}];
-        size_t const coldBytes = pool.slotBytes / 4;
-        for (size_t i = 0; i < count; ++i)
-        {
-            auto* hotPtr = reinterpret_cast<char*>(pool.baseAddress) + indices[i].dst * pool.slotBytes;
-            auto const* coldPtr = static_cast<char const*>(cold) + indices[i].src * coldBytes;
-            if (cudaMemcpyAsync(hotPtr, coldPtr, coldBytes, cudaMemcpyDefault, stream) != cudaSuccess
-                || cudaMemsetAsync(hotPtr + coldBytes, kDecodedFill, pool.slotBytes - coldBytes, stream) != cudaSuccess)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    size_t encodedPages{0};
-    size_t decodedPages{0};
-
-private:
-    std::unordered_map<int, PoolGroupDesc> mLayouts;
-};
-
 TEST(KvCacheManagerV2LevelTableTest, MultiFormatThreeGpuLevelsReadInPlaceSimultaneously)
 {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    // 3 virtual levels on GPU simultaneously:
-    //   level 0: gpu fmt 0 (native, 1 MiB/page)
-    //   level 1: gpu fmt 1 (HalvingColdPageCodec, 512 KiB/page, read-in-place)
-    //   level 2: gpu fmt 2 (QuarterColdPageCodec, 256 KiB/page, read-in-place)
-    //   level 3: host fmt 1 (512 KiB/page, returns directly to level 1 via RAW_COPY)
-    //   level 4: host fmt 2 (256 KiB/page, returns directly to level 2 via RAW_COPY)
+    // 3 virtual levels on GPU simultaneously: native (fmt 0) + 1/2 codec (fmt 1) + 1/4 codec (fmt 2).
     KVCacheManagerConfig config;
     config.tokensPerBlock = 4;
     config.cacheTiers = {GpuCacheTierConfig{kLevelQuota}, GpuCacheTierConfig{kLevelQuota},
@@ -1707,9 +1636,9 @@ TEST(KvCacheManagerV2LevelTableTest, MultiFormatThreeGpuLevelsReadInPlaceSimulta
     layer.buffers.push_back(BufferConfig{"key", kPageBytes, std::nullopt});
     config.layers.emplace_back(std::move(layer));
 
-    auto codec1 = std::make_unique<HalvingColdPageCodec>();
+    auto codec1 = std::make_unique<HalvingColdPageCodec>(2, 0xEE);
     auto* codec1Ptr = codec1.get();
-    auto codec2 = std::make_unique<QuarterColdPageCodec>();
+    auto codec2 = std::make_unique<HalvingColdPageCodec>(4, 0xCC);
     auto* codec2Ptr = codec2.get();
     std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
     codecs.push_back(std::move(codec1));

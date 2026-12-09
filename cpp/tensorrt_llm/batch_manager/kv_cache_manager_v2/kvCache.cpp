@@ -4196,21 +4196,13 @@ std::vector<int> KvCache::getLevelPageIndices(CacheLevel level, LayerGroupId lgI
 
 std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
 {
-    auto const inPlaceLevel = mManager->storage().readInPlaceLevel();
-    if (!inPlaceLevel.has_value())
+    if (auto const inPlaceLevel = mManager->storage().readInPlaceLevel(); inPlaceLevel.has_value())
     {
-        auto const apiLock = mManager->lockShared();
-        if (lgId < LayerGroupId{0} || lgId >= mManager->storage().numLifeCycles())
-        {
-            throw std::out_of_range("getInPlacePageIndices: layer group out of range");
-        }
-        if (beamIdx < BeamIndex{0})
-        {
-            throw std::out_of_range("getInPlacePageIndices: beam index must be non-negative");
-        }
-        return std::vector<int>(mBlocks.stdSize(), kBadPageIndex.value());
+        return getLevelPageIndices(*inPlaceLevel, lgId, beamIdx);
     }
-    return getLevelPageIndices(*inPlaceLevel, lgId, beamIdx);
+    auto indices = getLevelPageIndices(kHotLevel, lgId, beamIdx);
+    std::fill(indices.begin(), indices.end(), kBadPageIndex.value());
+    return indices;
 }
 
 std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvCache*> const& caches,

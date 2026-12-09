@@ -603,52 +603,37 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     auto [migrationRecorder, dropRecorder] = kvCache._migrationRecorders();
     if (!pages.empty())
     {
-        // Pages go to the level they are locked at: the hot level, or one of the read-in-place GPU levels.
-        // Without any read-in-place level every page goes to kHotLevel and `pages` is used as is.
-        if (!storeMgr->hasReadInPlaceLevels())
+        bool const hasInPlace = storeMgr->hasReadInPlaceLevels();
+        TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> byLevel(
+            hasInPlace ? storeMgr->numCacheLevels() : CacheLevel{0});
+        if (hasInPlace)
         {
-            TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
-            for (auto const& page : pages)
-                if (page->cacheLevel != kHotLevel)
-                    ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-            storeMgr->prepareFreeSlots(
-                kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
-            storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
-        }
-        else
-        {
-            TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> byLevel(storeMgr->numCacheLevels());
             for (auto const& page : pages)
                 byLevel[storeMgr->lockLevel(*page)].push_back(page);
+        }
+        auto const& hotPages = hasInPlace ? byLevel[kHotLevel] : pages;
+        TypedVec<PoolGroupIndex, SlotCount> hotReqs(storeMgr->numPoolGroups(kHotLevel), 0);
+        for (auto const& page : hotPages)
+            if (page->cacheLevel != kHotLevel)
+                ++hotReqs[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+        storeMgr->prepareFreeSlots(kHotLevel, hotReqs, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+        storeMgr->batchedMigrate(kHotLevel, hotPages, migrationRecorder, kvCache.localityDomainId());
 
-            auto const& hotPages = byLevel[kHotLevel];
-            TypedVec<PoolGroupIndex, SlotCount> hotReqs(storeMgr->numPoolGroups(kHotLevel), 0);
-            for (auto const& page : hotPages)
-                if (page->cacheLevel != kHotLevel)
-                    ++hotReqs[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-            storeMgr->prepareFreeSlots(kHotLevel, hotReqs, migrationRecorder, dropRecorder, kvCache.localityDomainId());
-            storeMgr->batchedMigrate(kHotLevel, hotPages, migrationRecorder, kvCache.localityDomainId());
-
-            for (CacheLevel const inPlaceLevel : storeMgr->readInPlaceLevels())
+        for (CacheLevel const inPlaceLevel : storeMgr->readInPlaceLevels())
+        {
+            TypedVec<PoolGroupIndex, SlotCount> reqs(storeMgr->numPoolGroups(inPlaceLevel), 0);
+            std::vector<SharedPtr<Page>> batch;
+            for (auto const& page : byLevel[inPlaceLevel])
             {
-                auto const& levelPages = byLevel[inPlaceLevel];
-                if (levelPages.empty())
+                if (page->cacheLevel == inPlaceLevel)
                     continue;
-                TypedVec<PoolGroupIndex, SlotCount> reqs(storeMgr->numPoolGroups(inPlaceLevel), 0);
-                std::vector<SharedPtr<Page>> batch;
-                batch.reserve(levelPages.size());
-                for (auto const& page : levelPages)
-                {
-                    if (page->cacheLevel == inPlaceLevel)
-                        continue;
-                    ++reqs[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
-                    batch.push_back(page);
-                }
-                if (batch.empty())
-                    continue;
-                storeMgr->prepareFreeSlots(inPlaceLevel, reqs, migrationRecorder, dropRecorder);
-                storeMgr->batchedMigrate(inPlaceLevel, batch, migrationRecorder);
+                ++reqs[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
+                batch.push_back(page);
             }
+            if (batch.empty())
+                continue;
+            storeMgr->prepareFreeSlots(inPlaceLevel, reqs, migrationRecorder, dropRecorder);
+            storeMgr->batchedMigrate(inPlaceLevel, batch, migrationRecorder);
         }
     }
 

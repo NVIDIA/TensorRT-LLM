@@ -25,7 +25,7 @@
 //   2. what a migration between two levels does          conversionBetween
 //   3. where the pages evicted from a level fall         defaultEvictionSuccessors (the base default)
 //   4. which levels still have somewhere to evict to     computeHasLiveSuccessor
-//   5. which levels are read in place                    readInPlaceLevelsOf / firstReadInPlaceLevelOf
+//   5. which levels are read in place                    readInPlaceLevelsOf
 //   6. who may take each ordered pair of levels          LevelTransitionMatrix (kind + conversion per pair)
 
 #include "kv_cache_manager_v2/common.h"
@@ -208,21 +208,6 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
         }
     }
     return flags;
-}
-
-//! The first read-in-place GPU level of a format list, or nullopt when there is none.
-[[nodiscard]] inline std::optional<CacheLevel> firstReadInPlaceLevelOf(
-    std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats)
-{
-    auto const flags = readInPlaceLevelsOf(tiers, formats);
-    for (CacheLevel level{1}; level < flags.size(); ++level)
-    {
-        if (flags[level])
-        {
-            return level;
-        }
-    }
-    return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
