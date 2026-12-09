@@ -158,6 +158,7 @@ from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
                                        mount_render_endpoints,
+                                       prefer_native_ids_for_chat,
                                        prepare_chat_request,
                                        prompt_tokens_excluded_from_usage,
                                        render_chat, render_chat_for_length,
@@ -3008,9 +3009,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Tokenization stays with the engine's input processor, except
                 # that a tokenizer-native renderer's own ids are taken: it
                 # keeps control-token strings in message content as text, and
-                # encoding its rendered string would not. Only for text-only
-                # prompts, since the input processor expands media placeholders
-                # in the text.
+                # encoding its rendered string would not. Allowed with raw media
+                # only when the input processor expands placeholders in token
+                # IDs directly.
                 rendered, (
                     mm_data,
                     mm_embeddings) = await render_conversation_with_media(
@@ -3026,11 +3027,17 @@ class OpenAIServer(_VideoRoutesMixin):
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
-                        prefer_native_ids=not any(
-                            message.get("media") for message in conversation),
+                        prefer_native_ids=prefer_native_ids_for_chat(
+                            conversation,
+                            render_resources.input_processor,
+                            disaggregated_params=disaggregated_params,
+                        ),
                         add_special_tokens=request.add_special_tokens,
                         truncate_prompt_tokens=request.truncate_prompt_tokens,
                     )
+                # Captured before any forced-tool prefix (or from the decoded
+                # suffix of native token IDs) for resolve_prefilled_thinking().
+                rendered_prompt = rendered.template_text
                 if rendered.text is None:
                     if forced_tool_begin_prefix is not None:
                         # The prefix is text; appending it to rendered token
@@ -3042,10 +3049,6 @@ class OpenAIServer(_VideoRoutesMixin):
                     prompt = rendered.token_ids
                 else:
                     prompt = rendered.text
-                    # Captured before the forced-tool prefix is appended:
-                    # resolve_prefilled_thinking() inspects what the chat
-                    # template rendered, and the prefix is not part of it.
-                    rendered_prompt = rendered.template_text
                 if prompt_embeds_parts:
                     if rendered.text is None:
                         raise ValueError(
@@ -3661,6 +3664,8 @@ class OpenAIServer(_VideoRoutesMixin):
                         chat_template_kwargs=request.chat_template_kwargs,
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
+                        prefer_native_ids=prefer_native_ids_for_chat(
+                            conversation, render_resources.input_processor),
                     )
                 prompt = (rendered.text
                           if rendered.text is not None else rendered.token_ids)
@@ -4350,6 +4355,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 chat_template=self.chat_template
                 if not self.use_harmony else None,
                 thinking_budget_processor=not self._takes_request_data(),
+                input_processor=getattr(self.generator, "input_processor", None)
+                if not self.use_harmony else None,
             )
             if not self.use_harmony:
                 # Detokenize as chat completions does for these parsers: a
