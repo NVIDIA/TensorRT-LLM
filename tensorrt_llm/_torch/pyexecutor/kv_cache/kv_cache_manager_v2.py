@@ -646,6 +646,8 @@ class _RetainedTurn:
     num_committed_tokens: int = 0
     reuse_scope: Optional[ReuseScope] = None
     committed_digest: bytes = b""
+    full_prefix_key: Optional[bytes] = None
+    tail_words: bytes = b""
 
 
 @dataclass(slots=True)
@@ -708,7 +710,9 @@ class ConversationManager:
             # Plan the new turn before dropping older ones: pages the turns
             # share keep a planned drop and stay reusable.
             if self._drop_extended_turns:
-                turn = self._retain_and_drop_extended(state, drop_handle, kv_cache)
+                turn = self._retain_and_drop_extended(
+                    request, state, drop_handle, kv_cache, prefix_length, prefix_hash
+                )
             else:
                 turn = _RetainedTurn(drop_handle)
             state.retained_turns.append(turn)
@@ -719,27 +723,113 @@ class ConversationManager:
 
     @staticmethod
     def _retain_and_drop_extended(
-        state: _ConversationState, drop_handle: PlannedDropHandle, kv_cache: _KVCache
+        request: LlmRequest,
+        state: _ConversationState,
+        drop_handle: PlannedDropHandle,
+        kv_cache: _KVCache,
+        prefix_length: int,
+        prefix_hash: bytes | None,
     ) -> _RetainedTurn:
         """Drop the retained turns the new turn extends and describe the new turn."""
         num_committed_tokens = kv_cache.num_committed_tokens
         reuse_scope = kv_cache.reuse_scope
-        words = _token_words(kv_cache.committed_tokens)
+        tpb = kv_cache.tokens_per_block
         candidates = [
             turn
             for turn in state.retained_turns
             if turn.reuse_scope == reuse_scope and turn.num_committed_tokens <= num_committed_tokens
         ]
-        digests = _prefix_digests(
-            words, [turn.num_committed_tokens for turn in candidates] + [num_committed_tokens]
+        is_text_only = (
+            not getattr(request, "multimodal_hashes", None)
+            and not getattr(request, "multimodal_positions", None)
+            and not getattr(request, "multimodal_lengths", None)
         )
-        extended = {
-            id(turn)
-            for turn in candidates
-            if digests[turn.num_committed_tokens] == turn.committed_digest
-        }
+        full_prefix_key: Optional[bytes] = (
+            None if not is_text_only else (b"" if prefix_length == 0 else prefix_hash)
+        )
+        get_tokens_view = getattr(request, "get_tokens_view", None) if is_text_only else None
+        tokens_view = get_tokens_view(DEFAULT_BEAM_INDEX) if get_tokens_view is not None else None
+        can_fast = (
+            full_prefix_key is not None
+            and tokens_view is not None
+            and len(tokens_view) >= num_committed_tokens
+            and all(turn.full_prefix_key is not None for turn in candidates)
+        )
+        extended: set[int] = set()
+        if can_fast:
+            fast_ok = True
+            for turn in candidates:
+                t_full = (turn.num_committed_tokens // tpb) * tpb
+                if t_full == 0:
+                    cur_key: Optional[bytes] = b""
+                elif t_full == prefix_length:
+                    cur_key = full_prefix_key
+                else:
+                    cur_key = kv_cache._get_committed_prefix_key(t_full)
+                if cur_key is None:
+                    fast_ok = False
+                    break
+                if cur_key == turn.full_prefix_key:
+                    tail_slice = tokens_view[t_full : turn.num_committed_tokens]
+                    cur_tail = _token_words(
+                        tail_slice.tolist() if hasattr(tail_slice, "tolist") else tail_slice
+                    )
+                    if cur_tail == turn.tail_words:
+                        extended.add(id(turn))
+            if fast_ok:
+                self_tail_slice = tokens_view[prefix_length:num_committed_tokens]
+                tail_words = _token_words(
+                    self_tail_slice.tolist()
+                    if hasattr(self_tail_slice, "tolist")
+                    else self_tail_slice
+                )
+                if extended:
+                    kept: deque[_RetainedTurn] = deque()
+                    for turn in state.retained_turns:
+                        if id(turn) in extended:
+                            turn.drop_handle.drop()
+                        else:
+                            kept.append(turn)
+                    state.retained_turns = kept
+                return _RetainedTurn(
+                    drop_handle,
+                    num_committed_tokens=num_committed_tokens,
+                    reuse_scope=reuse_scope,
+                    full_prefix_key=full_prefix_key,
+                    tail_words=tail_words,
+                )
+            extended.clear()
+
+        words = _token_words(kv_cache.committed_tokens)
+        digest_candidates = [turn for turn in candidates if turn.committed_digest]
+        digests = _prefix_digests(
+            words,
+            [turn.num_committed_tokens for turn in digest_candidates] + [num_committed_tokens],
+        )
+        for turn in candidates:
+            if turn.committed_digest:
+                if digests[turn.num_committed_tokens] == turn.committed_digest:
+                    extended.add(id(turn))
+            elif turn.full_prefix_key is not None and is_text_only:
+                t_full = (turn.num_committed_tokens // tpb) * tpb
+                cur_key = b"" if t_full == 0 else kv_cache._get_committed_prefix_key(t_full)
+                if cur_key is not None:
+                    if (
+                        cur_key == turn.full_prefix_key
+                        and words[
+                            t_full * _TOKEN_WORD_BYTES : turn.num_committed_tokens
+                            * _TOKEN_WORD_BYTES
+                        ]
+                        == turn.tail_words
+                    ):
+                        extended.add(id(turn))
+                elif turn.num_committed_tokens == 0 or (
+                    t_full == 0
+                    and words[: turn.num_committed_tokens * _TOKEN_WORD_BYTES] == turn.tail_words
+                ):
+                    extended.add(id(turn))
         if extended:
-            kept: deque[_RetainedTurn] = deque()
+            kept = deque()
             for turn in state.retained_turns:
                 if id(turn) in extended:
                     turn.drop_handle.drop()
@@ -751,6 +841,12 @@ class ConversationManager:
             num_committed_tokens=num_committed_tokens,
             reuse_scope=reuse_scope,
             committed_digest=digests[num_committed_tokens],
+            full_prefix_key=full_prefix_key,
+            tail_words=(
+                words[prefix_length * _TOKEN_WORD_BYTES : num_committed_tokens * _TOKEN_WORD_BYTES]
+                if full_prefix_key is not None
+                else b""
+            ),
         )
 
     def prepare_request(self, request: LlmRequest) -> None:
