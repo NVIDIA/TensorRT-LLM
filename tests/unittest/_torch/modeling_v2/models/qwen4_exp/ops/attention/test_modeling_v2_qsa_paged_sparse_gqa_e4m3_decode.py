@@ -105,13 +105,14 @@ def test_plan_at_the_selection_width(rows, splits, tps) -> None:
     assert entry.plan(rows, KV_HEADS, TOKEN_TOPK + CR - 1) == (splits, tps)
 
 
-def test_reads_the_selection_after_the_wait_under_graph_replay() -> None:
+def test_reads_the_selection_after_the_wait_under_graph_replay(monkeypatch) -> None:
     """The target's top-k runs inside the graph right before the op: a PDL producer that
     releases the op right after its own wait, before it writes the selection. A read of the
     selection before the op's wait would see the previous replay's -- where the two launches
     overlap. CUDA may also run them one after the other, and then this replay comparison passes
     whatever the op's read order: it is a graph-replay regression of the composed step, and the
     read-after-wait itself is not shown here."""
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     args = _build(dict(pos=(8700,), gated=True), seed=23)
     pos = torch.tensor([8700], dtype=torch.int64, device=DEV)
     ends = ((pos + 1) // CR).to(torch.int32)

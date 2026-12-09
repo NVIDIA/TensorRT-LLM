@@ -331,3 +331,44 @@ def test_arm_qsa_policy_gates_steady_replay_gap(has_prologue, disable_overlap, e
     dm._arm_qsa_policy()
     assert dm.attn_metadata.qsa_policy.steady_decode is True
     assert dm.attn_metadata.qsa_policy.steady_replay_gap is expected_gap
+
+
+@pytest.mark.cpu_only
+def test_setup_attention_clears_cached_metadata_on_policy_error(monkeypatch):
+    """A failed `_arm_qsa_policy()` clears `attn_metadata` so a subsequent `setup_attention()`
+    call cannot return the unarmed dense metadata via the early-return cache check."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import metadata as dm_mod
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    dm = object.__new__(dm_mod.DecoderMetadata)
+    dm.attn_metadata = None
+    dm.model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace()))
+    dm._config = SimpleNamespace(
+        max_batch_size=4,
+        max_num_tokens=16,
+        max_beam_width=1,
+        attention_backend=SimpleNamespace(Metadata=object),
+        max_total_draft_tokens=0,
+        disable_overlap_scheduler=False,
+    )
+    dm._attention_runtime_features = None
+    dm.mapping = None
+    dm._buffers = SimpleNamespace(cache_indirection=None)
+    dm._ragged_verification_enabled = False
+    dm._host_uploader = None
+    dm.runtime_hooks = RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True))
+    dm.keep_steady_growth_blocks = False
+
+    kv_mgr = object()
+    monkeypatch.setattr(
+        dm_mod,
+        "build_attention_metadata",
+        lambda *a, **kw: SimpleNamespace(kv_cache_manager=kv_mgr, mamba_metadata_cls=None),
+    )
+    monkeypatch.setattr(dm_mod, "resolve_mamba_metadata_cls", lambda *a, **kw: None)
+    monkeypatch.setattr(dm, "_arm_msa_policy", lambda *a, **kw: None)
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="RuntimeHooks.qsa requires the QSA"):
+            dm.setup_attention(kv_mgr)
+        assert dm.attn_metadata is None

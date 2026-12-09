@@ -37,7 +37,7 @@ from typing import Any, Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.pyexecutor.resource_manager import DataType, KVCacheCompressionManager
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from .ops.attention.qsa_cold_index_codec import (
@@ -284,11 +284,14 @@ def _side_planes(nbytes: int) -> Optional[int]:
 
 
 def _pairs(page_indices: int, num_pages: int, device: torch.device) -> torch.Tensor:
-    """The manager's host PageIndexPair array (dst, src int32), copied synchronously to the device
-    so the caller may safely free or reuse `page_indices` whether it is pageable or pinned."""
+    """The manager's host PageIndexPair array (dst, src int32), copied into owned staging memory
+    (pinned when preferred) and enqueued asynchronously on the current migration stream so the
+    caller may safely free or reuse `page_indices` without blocking the stream."""
     array = (ctypes.c_int32 * (2 * num_pages)).from_address(page_indices)
     host = torch.frombuffer(array, dtype=torch.int32)
-    return host.to(device, non_blocking=False)
+    staged = torch.empty(2 * num_pages, dtype=torch.int32, pin_memory=prefer_pinned())
+    staged.copy_(host)
+    return staged.to(device, non_blocking=True)
 
 
 def _warm(table: ColdIndexTables, device: torch.device, num_planes: int) -> None:

@@ -74,18 +74,19 @@ projections and heads (`_ONE_RANK_SWITCHES`: `_DENSE_FP8_ENV`, `_GDN_INPROJ_NVFP
 for a generation-only step (`tep_fast`, `TEP_FAST_DECODE_ENV`, on by default): the decode
 hyper-connection sites' rows pairs (`hc_decode_pairs`) and the CuTe split-K sparse GQA over its
 e4m3 KV head, picked by the step's row count alone (eager or captured, as at one rank), and, in a
-captured step only, the MoE route front over its own rows. With `TEP_FINAR_ENV` (opt-in) such a
-captured MoE block's finalize and TP all-reduce are one Lamport launch
-(`ops/moe/tep_finalize_allreduce`), and with `TEP_FINAR_SHARED_ENV` (opt-in) that launch also adds
-the rank's quarter of the shared expert at `_TEP_FINAR_SHARED_ROWS` rows; with
-`TEP_MOE_FRONT_ENV` (opt-in) its router GEMM runs in the front's launch
-(`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (opt-in) a captured verify
-step's trunk index scores at 1-2 requests read their keys before the PDL wait on the attention
-decode prologue. With `TEP_GQA_E4M3_ENV` (on by default) the decode GQA of the trunk and the draft layer
-runs on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the split-K
-one, at the rows split-K serves, eager or captured. With `TEP_DRAFT_LAYER_ENV` (opt-in) a
-generation-only draft step, eager or captured, runs the draft layer on the one-rank decode form at
-the rank's shard (`DecodeTarget._mtp_layer`), a draft-extend step's continuing rows included.
+captured step only, the MoE route front over its own rows. With `TEP_FINAR_ENV` (on by default)
+such a captured MoE block's finalize and TP all-reduce are one Lamport launch
+(`ops/moe/tep_finalize_allreduce`), and with `TEP_FINAR_SHARED_ENV` (on by default) that launch
+also adds the rank's quarter of the shared expert at `_TEP_FINAR_SHARED_ROWS` rows; with
+`TEP_MOE_FRONT_ENV` (on by default) its router GEMM runs in the front's launch
+(`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (on by default) a captured
+verify step's trunk index scores at 1-2 requests read their keys before the PDL wait on the attention
+decode prologue. With `TEP_GQA_E4M3_ENV` (on by default) the decode GQA of the trunk and the draft
+layer runs on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the
+split-K one, at the rows split-K serves, eager or captured. With `TEP_DRAFT_LAYER_ENV` (on by
+default; set `=0` to keep the generic draft layer) a generation-only draft step, eager or captured,
+runs the draft layer on the one-rank decode form at the rank's shard (`DecodeTarget._mtp_layer`),
+a draft-extend step's continuing rows included.
 
 **QSA sparse attention.** The index plane is maintained on every step so a request can
 cross `dense_seq_len_threshold` later without rebuilding its prefix; above it the sparse
@@ -1935,7 +1936,7 @@ _TEP_FINAR_QUARTERS = 4  # capacity: fixed: the tep4 group
 
 
 def _tep_finar_mode() -> str:
-    """`TEP_FINAR_ENV`: "" (unset, empty, 0), "publish" (1) or "early"; ValueError otherwise."""
+    """`TEP_FINAR_ENV`: "" (0/off), "publish" (unset, empty, 1) or "early"; ValueError otherwise."""
     raw = os.environ.get(TEP_FINAR_ENV, "")
     value = raw.strip().lower()
     if value in ("0", "off", "false", "no"):

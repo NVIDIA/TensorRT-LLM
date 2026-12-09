@@ -242,3 +242,20 @@ def test_clear_pos0_preserves_one_token_prompt_over_stale_marker():
     torch.cuda.synchronize()
     for pl, want in enumerate(want_raw):
         assert torch.equal(side_pool[1, pl * 8192 : pl * 8192 + 256], want)
+
+
+@_GPU
+def test_clear_pos0_false_preserves_group0_marker_on_padded_pos0():
+    """With `clear_pos0=False` (decode default), a padded `L == 0` row leaves an existing group-0
+    marker untouched."""
+    gen = torch.Generator(device=DEV).manual_seed(92)
+    side_pool = torch.randint(0, 256, (1, SIDE), generator=gen, device=DEV).to(torch.uint8)
+    _plant_markers(side_pool)
+    plane = _planes(side_pool)[0]
+    before = side_pool[0, :8192].clone()
+    bt = torch.tensor([[0]], dtype=torch.int32, device=DEV)
+    req = torch.tensor([0], dtype=torch.int32, device=DEV)
+    logical = torch.tensor([0], dtype=torch.int64, device=DEV)
+    qsa_cold_index_mark(plane, bt, req, logical, TPB, CR, clear_pos0=False)
+    torch.cuda.synchronize()
+    assert torch.equal(side_pool[0, :8192], before)

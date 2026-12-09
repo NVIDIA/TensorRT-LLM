@@ -280,7 +280,13 @@ def test_sparse_gqa_tep4_shard_on_e4m3(monkeypatch, switch, rows, supports, expe
     """`TEP_GQA_E4M3_ENV`: the rows the shared split-K serves at the shard go to the e4m3 entry
     where it takes the operands."""
     calls = _gqa(monkeypatch, False, False)
-    monkeypatch.setattr(M, "_e4m3_gqa_supports", lambda *a, **kw: supports)
+    seen_gates = []
+
+    def fake_supports(*a, **kw):
+        seen_gates.append(kw.get("output_gate"))
+        return supports
+
+    monkeypatch.setattr(M, "_e4m3_gqa_supports", fake_supports)
     monkeypatch.setattr(
         M,
         "qsa_paged_sparse_gqa_e4m3_decode",
@@ -291,11 +297,14 @@ def test_sparse_gqa_tep4_shard_on_e4m3(monkeypatch, switch, rows, supports, expe
     kv = SimpleNamespace(k=k, v=k, k_scale=None)
     q = torch.zeros(rows, 6, 256, dtype=torch.bfloat16)
     sel = torch.zeros(rows, 2051, dtype=torch.int32)
-    out = M._sparse_gqa_decode(core, kv, q, None, sel, None, 32, torch.zeros(rows, 1), 4)
+    gate = torch.zeros(rows, 6, 256, dtype=torch.bfloat16)
+    out = M._sparse_gqa_decode(core, kv, q, None, sel, None, 32, gate, 4)
     if expected is None:
         assert out is None and calls == []
     else:
         assert out == expected and calls == [(expected, True, None)]
+    if switch and expected is not None:
+        assert seen_gates == [gate]
 
 
 @pytest.mark.parametrize(
