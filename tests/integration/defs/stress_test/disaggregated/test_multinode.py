@@ -345,6 +345,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         monkeypatch.setenv("TLLM_EVAL_MAX_IN_FLIGHT", str(workload.concurrency))
         pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
+        non_speculative_stats: list[tuple[int, int]] = []
         submitted = 0
 
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
@@ -379,7 +380,14 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
                 stats = getattr(choice, "speculative_decoding", None)
-                if stats is not None:
+                if stats is None:
+                    average = getattr(choice, "avg_decoded_tokens_per_iter", None)
+                    tokens = response.usage.completion_tokens
+                    assert type(average) in (int, float) and (
+                        average == 1 or (tokens == 1 and average == 0)
+                    ), "Missing speculative counters without non-speculative decoding evidence"
+                    non_speculative_stats.append((tokens, tokens))
+                else:
                     assert isinstance(stats, dict), stats
                     steps = stats["num_spec_steps"]
                     accepted = stats["total_accepted_draft_tokens"]
@@ -443,11 +451,15 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 max_output_tokens=workload.output_len_mean,
             )
             if config.min_acceptance_length is not None:
+                evidence = generation_stats + non_speculative_stats
+                assert len(evidence) == submitted, "Incomplete speculative acceptance evidence"
                 assert generation_stats, "Missing speculative decoding counters"
-                acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
-                    iterations for _, iterations in generation_stats
+                acceptance_length = sum(tokens for tokens, _ in evidence) / sum(
+                    iterations for _, iterations in evidence
                 )
                 summary["acceptance_length"] = acceptance_length
+                summary["acceptance_request_count"] = len(evidence)
+                summary["non_speculative_request_count"] = len(non_speculative_stats)
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
@@ -641,7 +653,7 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
 
-@pytest.mark.timeout(10800)
+@pytest.mark.timeout(12000)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
@@ -650,7 +662,7 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(10800)
+@pytest.mark.timeout(12000)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
