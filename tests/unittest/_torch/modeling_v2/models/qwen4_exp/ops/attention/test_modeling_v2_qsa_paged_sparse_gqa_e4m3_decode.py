@@ -105,13 +105,14 @@ def test_plan_at_the_selection_width(rows, splits, tps) -> None:
     assert entry.plan(rows, KV_HEADS, TOKEN_TOPK + CR - 1) == (splits, tps)
 
 
-def test_reads_the_selection_after_the_wait_under_graph_replay() -> None:
+def test_reads_the_selection_after_the_wait_under_graph_replay(monkeypatch) -> None:
     """The target's top-k runs inside the graph right before the op: a PDL producer that
     releases the op right after its own wait, before it writes the selection. A read of the
     selection before the op's wait would see the previous replay's -- where the two launches
     overlap. CUDA may also run them one after the other, and then this replay comparison passes
     whatever the op's read order: it is a graph-replay regression of the composed step, and the
     read-after-wait itself is not shown here."""
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     args = _build(dict(pos=(8700,), gated=True), seed=23)
     pos = torch.tensor([8700], dtype=torch.int64, device=DEV)
     ends = ((pos + 1) // CR).to(torch.int32)
@@ -144,6 +145,14 @@ def test_envelope() -> None:
     args = _build(dict(pos=(8700,), gated=True), seed=5)
     assert entry.supports(*args[:7])
     q, k, v, bt, sel, req, tpb = args[:7]
+    gate_ok = torch.zeros(q.shape[0], Q_HEADS * D, dtype=torch.bfloat16, device=DEV)
+    assert entry.supports(q, k, v, bt, sel, req, tpb, output_gate=gate_ok)
+    assert not entry.supports(q, k, v, bt, sel, req, tpb, output_gate=gate_ok.float())
+    q2 = q[:1].expand(2, -1, -1).contiguous()
+    sel2 = sel[:1].expand(2, -1).contiguous()
+    req2 = req[:1].expand(2).contiguous()
+    aliased_gate = torch.zeros(1, Q_HEADS * D, dtype=torch.bfloat16, device=DEV).expand(2, -1)
+    assert not entry.supports(q2, k, v, bt, sel2, req2, tpb, output_gate=aliased_gate)
     wide = torch.zeros(1, 12, D, dtype=torch.bfloat16, device=DEV)
     assert not entry.supports(wide, k, v, bt, sel, req, tpb)
     assert not entry.supports(q, k.to(torch.bfloat16), v.to(torch.bfloat16), bt, sel, req, tpb)

@@ -80,6 +80,9 @@ TOP_K = 10
 WORLD = 4
 #: Rows a launch serves: 1..4 requests of four verify rows.
 MAX_ROWS = 16
+#: Rows a launch built with `build(max_rows=...)` may serve at most: 1..8 requests of four
+#: verify rows (the plain sum's slots, `TP_SUM_MAX_ROWS`).
+WIDE_MAX_ROWS = 32
 SLOTS = 3
 CHUNK = 512
 CHUNKS = (256, 512, 1280)
@@ -210,6 +213,46 @@ def _poll3(a0: Int64, a1: Int64, a2: Int64, *, loc=None, ip=None):
         ip,
     )
     return _unpack(res, 12, Int32, T.i32(), loc, ip)
+
+
+@dsl_user_op
+def _poll7(
+    a0: Int64,
+    a1: Int64,
+    a2: Int64,
+    a3: Int64,
+    a4: Int64,
+    a5: Int64,
+    a6: Int64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Spin until the seven 16-byte vectors at a0..a6 hold no marker. Returns the 28 words."""
+    loads = "".join(
+        f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, "
+        f"[${28 + i}];\n"
+        for i in range(7)
+    )
+    checks = "".join(
+        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\n"
+        "selp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+        for w in range(28)
+    )
+    text = (
+        "{\n.reg .pred p;\n.reg .b32 t, d;\n"
+        "TEPFINAR_POLL7:\nmov.b32 d, 0;\n" + loads + checks + "setp.ne.u32 p, d, 0;\n"
+        "@p bra TEPFINAR_POLL7;\n}\n"
+    )
+    res = _asm(
+        _struct(28, T.i32()),
+        [_v(a, loc, ip) for a in (a0, a1, a2, a3, a4, a5, a6)],
+        text,
+        ",".join(["=r"] * 28 + ["l"] * 7),
+        loc,
+        ip,
+    )
+    return _unpack(res, 28, Int32, T.i32(), loc, ip)
 
 
 @dsl_user_op
@@ -407,12 +450,12 @@ def _reduce_store_clean(k, local, bufs, slot, row, col, out):
     own = bufs[k.rank]
     peers = [p for p in range(k.world) if p != k.rank]
     addrs = [own + _offset(k, slot, p, row, col) for p in peers]
-    got = _poll3(addrs[0], addrs[1], addrs[2])
+    got = _poll3(*addrs) if k.world == 4 else _poll7(*addrs)
     words = {k.rank: list(local)}
     for i, p in enumerate(peers):
         words[p] = [got[4 * i + j] for j in range(4)]
     red = [Float32(0.0)] * 8
-    for r in range(k.world):  # rank order 0..3, the one-shot all-reduce's fp32 order
+    for r in range(k.world):  # rank order 0..world-1, the one-shot all-reduce's fp32 order
         for j in range(4):
             v_lo, v_hi = _unpack_bf16x2(words[r][j])
             red[2 * j] = _add(red[2 * j], v_lo)
@@ -420,7 +463,7 @@ def _reduce_store_clean(k, local, bufs, slot, row, col, out):
     o = [_pack_bf16x2(red[2 * j], red[2 * j + 1]) for j in range(4)]
     _st_v4(out + Int64(row) * Int64(k.hidden * 2) + Int64(col) * Int64(2), o[0], o[1], o[2], o[3])
     s = Int32(_SENTINEL_WORD)
-    for a in addrs:  # self-clean: this thread is the one reader of these three vectors
+    for a in addrs:  # self-clean: this thread is the one reader of these peer vectors
         _st_v4_volatile(a, s, s, s, s)
 
 
@@ -437,11 +480,13 @@ class _Kernel:
         has_shared: bool,
         plain: bool = False,
         max_rows: int = MAX_ROWS,
+        world: int = WORLD,
     ):
         assert HIDDEN % chunk == 0 and chunk % 8 == 0
+        assert world in (4, 8), world
         assert not (plain and has_shared), "the plain sum takes no shared addend"
         self.rank = int(rank)
-        self.world = WORLD
+        self.world = int(world)
         self.hidden = HIDDEN
         self.top_k = TOP_K
         # Rows a slot holds (the workspace layout); `plain`: `fc2` is the rank's bf16 partial
@@ -470,6 +515,10 @@ class _Kernel:
         b1: Int64,
         b2: Int64,
         b3: Int64,
+        b4: Int64,
+        b5: Int64,
+        b6: Int64,
+        b7: Int64,
         slot: Int32,
         counters: Int64,
         state: cute.Tensor,
@@ -491,6 +540,10 @@ class _Kernel:
             b1,
             b2,
             b3,
+            b4,
+            b5,
+            b6,
+            b7,
             slot,
             counters,
             state,
@@ -518,6 +571,10 @@ class _Kernel:
         b1: Int64,
         b2: Int64,
         b3: Int64,
+        b4: Int64,
+        b5: Int64,
+        b6: Int64,
+        b7: Int64,
         slot: Int32,
         counters: Int64,
         state_tensor: cute.Tensor,
@@ -530,7 +587,7 @@ class _Kernel:
         if cutlass.const_expr(self.early):
             cute.arch.griddepcontrol_launch_dependents()
         col = (cta * Int32(self.threads) + tidx) * Int32(8)
-        bufs = [b0, b1, b2, b3]
+        bufs = [b0, b1, b2, b3] if self.world == 4 else [b0, b1, b2, b3, b4, b5, b6, b7]
         if cutlass.const_expr(self.plain):
             # This CTA's region's slot, from its device counter (the host `slot` is unused): read
             # after the PDL wait, so the last launch that touched the region has completed.
@@ -572,6 +629,7 @@ def _compile(
     has_shared: bool = False,
     plain: bool = False,
     max_rows: int = MAX_ROWS,
+    world: int = WORLD,
 ):
     """The compiled launch of one shape, once a process."""
     key = (
@@ -582,20 +640,22 @@ def _compile(
         bool(has_shared),
         bool(plain),
         int(max_rows),
+        int(world),
     )
     fn = _COMPILED.get(key)
     if fn is None:
         from cutlass.cute import runtime as cute_runtime
 
-        kern = _Kernel(rank, chunk, use_pdl, early, has_shared, plain, max_rows)
+        kern = _Kernel(rank, chunk, use_pdl, early, has_shared, plain, max_rows, world)
         z64, z32 = Int64(0), Int32(0)
         state_fake = cute_runtime.make_fake_compact_tensor(
             Int32, (4,), stride_order=(0,), assumed_align=16
         )
         fn = cute.compile(
             kern,
-            z64, z64, z32, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z32, z64, state_fake,
-            z32,
+            z64, z64, z32, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64,
+            z32, z64, state_fake, z32,
             stream=cute_runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )  # fmt: skip
@@ -605,8 +665,8 @@ def _compile(
 
 @dataclass
 class TepFinar:
-    """One rank's workspace and compiled launches: `buffer` this rank's `[3, 4, 16 * 2560]` bf16
-    symmetric slots, `peers` the four ranks' slot base addresses in rank order, `fn_shared` the
+    """One rank's workspace and compiled launches: `buffer` this rank's `[3, world, 16 * 2560]` bf16
+    symmetric slots, `peers` the ranks' slot base addresses in rank order, `fn_shared` the
     launch with the gated shared addend (None unless built `with_shared`)."""
 
     rank: int
@@ -621,6 +681,10 @@ class TepFinar:
     #: `[1, 2560]` bf16 zeros: the FC2 operand of a rank whose window is empty.
     empty_fc2: torch.Tensor | None = None
     fn_shared: object = None
+    #: Rows a slot holds and a launch serves (`MAX_ROWS`, or up to `WIDE_MAX_ROWS` when built so).
+    max_rows: int = MAX_ROWS
+    world: int = WORLD
+    mnnvl_mem: object = None
 
     @property
     def workspace_bytes(self) -> int:
@@ -629,7 +693,7 @@ class TepFinar:
     def takes(self, fc2: torch.Tensor, wts: torch.Tensor, perm: torch.Tensor, rows: int) -> bool:
         """Whether the launch takes these operands (host values every rank shares at a step)."""
         return (
-            1 <= rows <= MAX_ROWS
+            1 <= rows <= self.max_rows
             and fc2.dtype == torch.bfloat16
             and fc2.dim() == 2
             and fc2.shape[1] == HIDDEN
@@ -688,6 +752,7 @@ class TepFinar:
         if wts.data_ptr() % 4:
             wts = wts.clone()  # the kernel loads the weights in 32-bit pairs
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+        p8 = self.peers + (0,) * (8 - len(self.peers))
         (self.fn_shared if with_shared else self.fn)(
             fc2.data_ptr(),
             fc2.stride(0) * 2,
@@ -698,10 +763,14 @@ class TepFinar:
             gate.data_ptr() if with_shared else 0,
             gate.stride(0) * 2 if with_shared else 0,
             out.data_ptr(),
-            self.peers[0],
-            self.peers[1],
-            self.peers[2],
-            self.peers[3],
+            p8[0],
+            p8[1],
+            p8[2],
+            p8[3],
+            p8[4],
+            p8[5],
+            p8[6],
+            p8[7],
             int(slot),
             0,
             self.state,
@@ -710,36 +779,94 @@ class TepFinar:
         return out
 
 
-def build(
-    rank: int, use_pdl: bool, early: bool = False, chunk: int = CHUNK, with_shared: bool = False
-) -> TepFinar:
-    """Pin the three slots over the 4-rank torch process group (WORLD, which must be the TP group
-    of one NVLink domain) and compile the launch (and with `with_shared` the shared-addend launch,
-    which shares the slots). Collective: every rank calls it with the same arguments."""
+def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
+    """Allocate symmetric bf16 slots initialized to -0.0: TpMnnvlMemory across nodes / world>4,
+    else torch symmetric memory."""
     import torch.distributed as dist
+
+    if mapping is not None and (mapping.is_multi_node() or world > 4):
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
+        numel = 1
+        for s in shape:
+            numel *= int(s)
+        nbytes = numel * 2
+        mem = TpMnnvlMemory(mapping, nbytes)
+        all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
+        buffer = all_buf[rank, :numel].view(shape)
+        buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
+        peer_buffers = [all_buf[p, :numel].view(shape) for p in range(world)]
+        peers = tuple(int(b.data_ptr()) for b in peer_buffers)
+        assert all(p % 16 == 0 for p in peers), peers
+        return buffer, peer_buffers, peers, mem
+
     import torch.distributed._symmetric_memory as symm_mem
 
-    assert chunk in CHUNKS, chunk
-    assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
-    dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty((SLOTS, WORLD, MAX_ROWS * HIDDEN), dtype=torch.bfloat16, device=dev)
-    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
+    buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
+    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)
     assert all(p % 16 == 0 for p in peers), peers
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
-    fn = _compile(rank, chunk, use_pdl, early)
-    fn_shared = _compile(rank, chunk, use_pdl, early, True) if with_shared else None
-    torch.cuda.synchronize(dev)
+    return buffer, peer_buffers, peers, None
+
+
+def build(
+    rank: int,
+    use_pdl: bool,
+    early: bool = False,
+    chunk: int = CHUNK,
+    with_shared: bool = False,
+    max_rows: int = MAX_ROWS,
+    world: int = WORLD,
+    mapping=None,
+) -> TepFinar:
+    """Pin the three slots over the torch/MNNVL TP group (4 or 8 ranks of one NVLink domain)
+    and compile the launch (and with `with_shared` the shared-addend launch, which shares the
+    slots). Collective: every rank calls it with the same arguments."""
+    import os as _os_tf
+
+    import torch.distributed as dist
+
+    _env_c = _os_tf.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_CHUNK", "").strip()
+    if _env_c:
+        chunk = int(_env_c)
+    assert chunk in CHUNKS, chunk
+    assert MAX_ROWS <= max_rows <= WIDE_MAX_ROWS, max_rows
+    assert world in (4, 8), world
+    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    dev = torch.device("cuda", torch.cuda.current_device())
+    shape = (SLOTS, world, max_rows * HIDDEN)
+    buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
+    group = dist.group.WORLD
+    err = None
+    state = None
+    empty_fc2 = None
+    fn = None
+    fn_shared = None
+    try:
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
+        fn = _compile(rank, chunk, use_pdl, early, max_rows=max_rows, world=world)
+        fn_shared = (
+            _compile(rank, chunk, use_pdl, early, True, max_rows=max_rows, world=world)
+            if with_shared
+            else None
+        )
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
+        err = exc
     # Every rank holds its buffers and the launch before any of them exchanges a row.
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    ok = torch.tensor([int(err is None)], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
+    if err is not None:
+        raise err
+    if not int(ok.item()):
+        raise RuntimeError("tep_finalize_allreduce.build failed on a peer rank")
+    assert state is not None and empty_fc2 is not None
     early = bool(use_pdl) and bool(early)
-    empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
     return TepFinar(
         rank,
         int(chunk),
@@ -752,6 +879,9 @@ def build(
         fn,
         empty_fc2=empty_fc2,
         fn_shared=fn_shared,
+        max_rows=int(max_rows),
+        world=world,
+        mnnvl_mem=mnnvl_mem,
     )
 
 
@@ -763,7 +893,7 @@ TP_SUM_CHUNK = CHUNK
 
 @dataclass
 class TepTpSum:
-    """`build_tp_sum`'s workspace: this rank's `[3, 4, 32 * 2560]` bf16 symmetric slots (its own,
+    """`build_tp_sum`'s workspace: this rank's `[3, world, 32 * 2560]` bf16 symmetric slots (its own,
     not the finalize launch's), the peers' slot base addresses in rank order, the plain launch,
     and `counters`, one int32 slot counter a CTA region (`[TP_SUM_MAX_ROWS, 2560 / chunk]`, the
     slots each launch takes; the module docstring)."""
@@ -777,6 +907,8 @@ class TepTpSum:
     state: torch.Tensor
     fn: object
     counters: torch.Tensor
+    world: int = WORLD
+    mnnvl_mem: object = None
 
     @property
     def workspace_bytes(self) -> int:
@@ -795,7 +927,7 @@ class TepTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, _slot=None) -> torch.Tensor:
         """`x`'s sum over the group. Collective: every rank calls it at the same point with the
         same rows; the slots come from the device counters, so a call may be captured, replayed
         or eager in any mix."""
@@ -806,6 +938,7 @@ class TepTpSum:
             )
         rows = x.shape[0]
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
+        p8 = self.peers + (0,) * (8 - len(self.peers))
         self.fn(
             x.data_ptr(),
             x.stride(0) * 2,
@@ -816,10 +949,14 @@ class TepTpSum:
             0,
             0,
             out.data_ptr(),
-            self.peers[0],
-            self.peers[1],
-            self.peers[2],
-            self.peers[3],
+            p8[0],
+            p8[1],
+            p8[2],
+            p8[3],
+            p8[4],
+            p8[5],
+            p8[6],
+            p8[7],
             0,
             self.counters.data_ptr(),
             self.state,
@@ -828,34 +965,45 @@ class TepTpSum:
         return out
 
 
-def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
-    """The plain TP sum (`TepTpSum`) over the 4-rank torch process group (WORLD, the TP group of
-    one NVLink domain): the finalize launch's transport and arithmetic -- every rank publishes
-    its bf16 partial to the three peers' slot, reads theirs, sums the four in fp32 in rank order
-    and rounds once -- without the finalize. Its own three slots of `TP_SUM_MAX_ROWS` rows, taken
-    in turn per CTA region by device counters (the module docstring). Collective: every rank calls
-    it with the same arguments."""
-    import torch.distributed as dist
-    import torch.distributed._symmetric_memory as symm_mem
+def build_tp_sum(
+    rank: int, use_pdl: bool, early: bool = False, world: int = WORLD, mapping=None
+) -> TepTpSum:
+    """The plain TP sum (`TepTpSum`) over the 4- or 8-rank TP group of one NVLink domain."""
+    import os as _os_ts
 
-    assert dist.is_initialized() and dist.get_world_size() == WORLD and dist.get_rank() == rank
+    import torch.distributed as dist
+
+    assert world in (4, 8), world
+    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    _env_c = _os_ts.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_CHUNK", "").strip()
+    chunk = int(_env_c) if _env_c else TP_SUM_CHUNK
+    assert chunk in CHUNKS, chunk
     dev = torch.device("cuda", torch.cuda.current_device())
-    shape = (SLOTS, WORLD, TP_SUM_MAX_ROWS * HIDDEN)
-    buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
-    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
+    shape = (SLOTS, world, TP_SUM_MAX_ROWS * HIDDEN)
+    buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
-    handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
-    peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-    assert all(p % 16 == 0 for p in peers), peers
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
-    # Every region starts at slot 0 on every rank.
-    counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // TP_SUM_CHUNK), dtype=torch.int32, device=dev)
-    fn = _compile(rank, TP_SUM_CHUNK, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS)
-    torch.cuda.synchronize(dev)
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    err = None
+    state = None
+    counters = None
+    fn = None
+    try:
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        # Every region starts at slot 0 on every rank.
+        counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
+        fn = _compile(
+            rank, chunk, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS, world=world
+        )
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
+        err = exc
+    ok = torch.tensor([int(err is None)], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
+    if err is not None:
+        raise err
+    if not int(ok.item()):
+        raise RuntimeError("tep_finalize_allreduce.build_tp_sum failed on a peer rank")
+    assert state is not None and counters is not None
     return TepTpSum(
         rank,
         bool(use_pdl),
@@ -866,6 +1014,8 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
         state,
         fn,
         counters,
+        world=world,
+        mnnvl_mem=mnnvl_mem,
     )
 
 

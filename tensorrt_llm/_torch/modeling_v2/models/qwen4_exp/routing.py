@@ -46,6 +46,7 @@ _LAYOUTS = {
 #: declines there as it does at any other size. Read at routing.
 DEP16_ENV = "TRTLLM_QWEN4_EXP_DEP16"
 DEP32_ENV = "TRTLLM_QWEN4_EXP_DEP32"
+TEP8_ENV = "TRTLLM_QWEN4_EXP_TEP8"
 
 
 def _flag_enabled(env: str) -> bool:
@@ -64,6 +65,10 @@ def _dep16_enabled() -> bool:
 
 def _dep32_enabled() -> bool:
     return _flag_enabled(DEP32_ENV)
+
+
+def _tep8_enabled() -> bool:
+    return _flag_enabled(TEP8_ENV)
 
 
 def layout(mapping: Mapping) -> Optional[str]:
@@ -93,6 +98,13 @@ def layout(mapping: Mapping) -> Optional[str]:
             return "dep16"
         if dep and mapping.world_size == 32 and _dep32_enabled():
             return "dep32"
+        if (
+            not mapping.enable_attention_dp
+            and expert_split
+            and mapping.world_size == 8
+            and _tep8_enabled()
+        ):
+            return "tep8"
         return None
     return _LAYOUTS.get(
         (mapping.world_size, mapping.enable_attention_dp, mapping.moe_tp_size, mapping.moe_ep_size)

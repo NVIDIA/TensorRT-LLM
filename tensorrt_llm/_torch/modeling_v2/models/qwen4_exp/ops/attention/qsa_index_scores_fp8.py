@@ -991,6 +991,8 @@ def qsa_index_scores_fp8_launch(
     other kernels ignore it."""
     _check_operands(q, index_cache, block_table)
     # The kernels read one position and one request index a row at unit stride.
+    # If either tensor needs a copy kernel, disable `early` so it cannot race with that copy.
+    early = bool(early and query_positions.is_contiguous() and request_indices.is_contiguous())
     query_positions = query_positions.contiguous()
     request_indices = request_indices.contiguous()
     if (

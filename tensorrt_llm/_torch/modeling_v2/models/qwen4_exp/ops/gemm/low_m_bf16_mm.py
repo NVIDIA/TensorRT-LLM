@@ -116,6 +116,9 @@ _WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     (4120, 2560): ((16, _s(64, 16, 2, 9)),),  # GDN in_proj at a tp4/tep4 rank
     (4352, 2560): ((16, _s(64, 16, 2, 9)),),  # attention input at a tp4/tep4 rank
     (2560, 1536): ((16, _s(64, 16, 2, 8)),),  # attention o / GDN out at a tp4/tep4 rank
+    (2064, 2560): ((16, _s(64, 16, 4, 9)),),  # GDN in_proj at a tp8/tep8 rank (padded to 16B)
+    (2816, 2560): ((16, _s(64, 16, 4, 9)),),  # attention input at a tp8/tep8 rank
+    (2560, 768): ((16, _s(64, 16, 2, 8)),),  # attention o / GDN out at a tp8/tep8 rank
 }
 
 

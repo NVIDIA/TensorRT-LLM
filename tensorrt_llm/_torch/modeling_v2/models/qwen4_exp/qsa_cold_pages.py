@@ -37,7 +37,7 @@ from typing import Any, Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.pyexecutor.resource_manager import DataType, KVCacheCompressionManager
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from .ops.attention.qsa_cold_index_codec import (
@@ -235,6 +235,8 @@ class QsaColdIndexPages(KVCacheCompressionManager):
     ) -> None:
         """One migration batch on the manager's stream: the host PageIndexPair array (dst, src
         int32) is copied to the device on that stream, then one launch."""
+        if num_pages <= 0:
+            return
         start = time.perf_counter()
         table = codec_state.tables[lifecycle_index]
         device = torch.device("cuda", codec_state.device)
@@ -282,11 +284,14 @@ def _side_planes(nbytes: int) -> Optional[int]:
 
 
 def _pairs(page_indices: int, num_pages: int, device: torch.device) -> torch.Tensor:
-    """The manager's host PageIndexPair array (dst, src int32), copied to the device on the current
-    stream. A pageable source: the copy has consumed it when the call returns."""
+    """The manager's host PageIndexPair array (dst, src int32), copied into owned staging memory
+    (pinned when preferred) and enqueued asynchronously on the current migration stream so the
+    caller may safely free or reuse `page_indices` without blocking the stream."""
     array = (ctypes.c_int32 * (2 * num_pages)).from_address(page_indices)
     host = torch.frombuffer(array, dtype=torch.int32)
-    return host.to(device, non_blocking=True)
+    staged = torch.empty(2 * num_pages, dtype=torch.int32, pin_memory=prefer_pinned())
+    staged.copy_(host)
+    return staged.to(device, non_blocking=True)
 
 
 def _warm(table: ColdIndexTables, device: torch.device, num_planes: int) -> None:
@@ -314,15 +319,22 @@ def _warm(table: ColdIndexTables, device: torch.device, num_planes: int) -> None
 
 
 def qsa_cold_pages_provider(
-    kv_cache_config: Any, *, index_key_fp8: bool, max_draft_len: Optional[int]
+    kv_cache_config: Any,
+    *,
+    index_key_fp8: bool,
+    max_draft_len: Optional[int],
+    compress_ratio: Optional[int] = 4,
 ) -> Optional[QsaColdIndexPages]:
     """The provider a context server under `TRTLLM_QWEN4_EXP_CTX_COLDIDX` uses (`RuntimeHooks.
     cold_page_codec`), or None with one warning where its exactness was not shown: it needs the
-    e4m3 anchors (`INDEX_KEY_FP8`), block reuse, and -- what the two escaped groups are sized for --
-    the `L - 2` in-forward snapshot (`additional_snapshot_offsets_from_end: [2]`) and MTP-3."""
+    e4m3 anchors (`INDEX_KEY_FP8`), ratio-4 groups, block reuse, and -- what the two escaped groups
+    are sized for -- the `L - 2` in-forward snapshot (`additional_snapshot_offsets_from_end: [2]`)
+    and MTP-3."""
     problems = []
     if not index_key_fp8:
         problems.append("TRTLLM_QWEN4_EXP_INDEX_KEY_FP8 is off")
+    if compress_ratio != 4:
+        problems.append(f"compress ratio {compress_ratio} (needs 4)")
     if not getattr(kv_cache_config, "enable_block_reuse", False):
         problems.append("block reuse is off")
     state = getattr(kv_cache_config, "mamba_state_config", None)

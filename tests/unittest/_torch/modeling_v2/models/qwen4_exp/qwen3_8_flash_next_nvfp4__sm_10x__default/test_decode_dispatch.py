@@ -283,7 +283,7 @@ def test_sparse_gqa_tep4_shard_on_e4m3(monkeypatch, switch, rows, supports, expe
     """`TEP_GQA_E4M3_ENV`: the rows the shared split-K serves at the shard go to the e4m3 entry
     where it takes the operands."""
     calls = _gqa(monkeypatch, False, False)
-    monkeypatch.setattr(M, "_e4m3_gqa_supports", lambda *a: supports)
+    monkeypatch.setattr(M, "_e4m3_gqa_supports", lambda *a, **kw: supports)
     monkeypatch.setattr(
         M,
         "qsa_paged_sparse_gqa_e4m3_decode",

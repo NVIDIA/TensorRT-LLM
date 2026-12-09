@@ -1892,7 +1892,7 @@ _TEP_RANKS = 4  # capacity: fixed: the certified layout
 #: Rows per (q heads, KV heads, pool dtype) up to which a tep4 rank sends a gated decode GQA to
 #: `qsa_sparse_gqa_splitk_cute` beyond the op's own table (`serves`, which the FP8 target routes
 #: by): 1-4 requests of four verify rows over the e4m3 pool.
-_TEP_SPLITK_MAX_ROWS = {(6, 1, torch.float8_e4m3fn): 16}
+_TEP_SPLITK_MAX_ROWS = {(6, 1, torch.float8_e4m3fn): 16, (3, 1, torch.float8_e4m3fn): 16}
 #: Rows up to which a tep4 rank's trunk MoE takes the route front (1-4 requests of four rows).
 #: Its tactic is `DECODE_TACTICS`' pin for the row count's bucket: measured on the whole
 #: 512-expert layer (one rank), where the tactics compared were bitwise one another. A stock tep4
@@ -2160,14 +2160,15 @@ def _topk_placement(scores, draft: bool) -> dict:
 
 
 def _tep4_layout(core) -> bool:
-    """Whether this core is a tep4 rank: attention TP over `_TEP_RANKS` ranks without attention
-    DP, the routed experts as `_TEP_RANKS` whole-expert windows."""
+    """Whether this core is a tep4 or tep8 rank: attention TP over 4 or 8 ranks without
+    attention DP, the routed experts as whole-expert windows."""
+    w = getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
     return (
         not core.one_rank
         and core.dp_size == 1
-        and core.attn_tp_size == _TEP_RANKS
-        and core.mapping.world_size == _TEP_RANKS
-        and core.local_experts * _TEP_RANKS == core.num_experts
+        and w in (_TEP_RANKS, 8)
+        and core.attn_tp_size == w
+        and core.local_experts * w == core.num_experts
     )
 
 
@@ -5924,6 +5925,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.conv_dim = d.conv_dim
         # Column widths of the one GDN input projection's output: [q|k|v | z | a | b].
         self.in_proj_split = d.in_proj_split
+        self.in_proj_width = sum(d.in_proj_split)
+        self.in_proj_stride = (self.in_proj_width + 7) // 8 * 8
         self.local_experts = d.local_experts
         self.expert_offset = d.expert_offset
         self.num_experts_phys = getattr(d, "physical_experts", self.num_experts)
@@ -5989,7 +5992,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "keys); every context and generation worker of this deployment must set it"
             )
         # The cold index codec's group marks (`CTX_COLDIDX_ENV`): only over e4m3 anchors.
-        self.cold_index_marks = self.index_key_fp8 and _switch(CTX_COLDIDX_ENV)
+        self.cold_index_marks = (
+            self.index_key_fp8 and self.compress_ratio == 4 and _switch(CTX_COLDIDX_ENV)
+        )
         # 1-sweep hybrid CuTe DSL context index scorer + top-512 select/expand (opt-in).
         self.ctx_index_hybrid_cute = self.index_key_fp8 and _switch(
             CTX_INDEX_HYBRID_CUTE_ENV, default=True
@@ -6421,12 +6426,47 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         gets the same bits back from; otherwise nothing to sum."""
         if self.attn_tp_size == 1:
             return lambda x: x
+        _mnnvl_ar = None
+        _none_params = None
+        if self.mapping.is_multi_node() and os.environ.get(
+            "TRTLLM_QWEN4_EXP_TEP_MNNVL_AR", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            try:
+                from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+                from tensorrt_llm.functional import AllReduceParams
+
+                if MNNVLAllReduce.is_mnnvl(self.mapping, torch.bfloat16):
+                    _mnnvl_ar = MNNVLAllReduce(self.mapping, torch.bfloat16)
+                    _mnnvl_ar.prescale_workspace(
+                        max(int(getattr(self, "max_num_tokens", 16384) or 16384), 16384),
+                        self.hidden,
+                    )
+                    _none_params = AllReduceParams(fusion_op=AllReduceFusionOp.NONE)
+                    if self.mapping.tp_rank == 0:
+                        logger.info(
+                            f"TEP MNNVL AllReduce enabled: rank 0 of {self.attn_tp_size}, "
+                            f"hidden={self.hidden}"
+                        )
+            except Exception as _e:  # noqa: BLE001
+                logger.warning(
+                    f"TEP MNNVL AllReduce unavailable ({_e}); falling back to stock allreduce"
+                )
+                _mnnvl_ar = None
         strategy = self.allreduce_strategy
         if strategy in _MODULE_ONLY_STRATEGIES:
             strategy = int(AllReduceStrategy.AUTO)
         group = allreduce_group_args(self.mapping, strategy)
 
         def tp_sum(x: torch.Tensor) -> torch.Tensor:
+            if (
+                _mnnvl_ar is not None
+                and x.dtype == torch.bfloat16
+                and x.shape[-1] == self.hidden
+                and x.is_contiguous()
+            ):
+                out = _mnnvl_ar(x, _none_params)
+                if out is not None:
+                    return out
             return allreduce(
                 x,
                 None,
@@ -8887,7 +8927,13 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
         and device.type == "cuda"
         and (core.num_experts, core.topk) == (_ROUTE_FRONT_EXPERTS, _ROUTE_FRONT_TOP_K)
         and core.local_experts
-        == (_ROUTE_FRONT_WINDOWS.get(core.dp_size) if dp else _ROUTE_FRONT_WINDOW)
+        == (
+            _ROUTE_FRONT_WINDOWS.get(core.dp_size)
+            if dp
+            else _ROUTE_FRONT_WINDOWS.get(
+                getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
+            )
+        )
         and torch.cuda.get_device_capability(device) == archs.SM_103
     ):
         return None
@@ -9420,7 +9466,8 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     for r in mine:
         flags[0, r - 1] = 1.0
     total = core.tp_sum(flags)[0, :cap].float().cpu()
-    agreed = frozenset(r for r in range(1, cap + 1) if int(total[r - 1]) == _TEP_RANKS)
+    _w = getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
+    agreed = frozenset(r for r in range(1, cap + 1) if int(total[r - 1]) == _w)
     if not agreed:
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
@@ -9469,7 +9516,8 @@ def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
     `[r q, (r + 1) q)` of the gate and of the up halves of `[gate | up | gate logit | pad]`, the
     gate-logit row, zero-padded to a multiple of 8 rows; and columns `[r q, (r + 1) q)` of the down
     projection. As the `.t()` views `cublas_mm` / `low_m_bf16_mm` read."""
-    q, inter = core.shared_inter // _TEP_FINAR_QUARTERS, core.shared_inter
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
+    q, inter = core.shared_inter // n_shards, core.shared_inter
     gu = L.sh_gug.t()  # [gate | up | gate logit | pad, hidden] row-major
     dn = L.sh_dn.t()  # [hidden, inter] row-major
     rows = torch.cat(
@@ -9491,11 +9539,12 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     rank), else every MoE layer's quarter and the zero hand-off tensors."""
     if not _switch(TEP_FINAR_SHARED_ENV, default=True):
         return None
-    q = core.shared_inter // _TEP_FINAR_QUARTERS
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
+    q = core.shared_inter // n_shards
     served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows)
     why = None
-    if q * _TEP_FINAR_QUARTERS != core.shared_inter or q % 8:
-        why = f"shared intermediate {core.shared_inter} is not four quarters of a multiple of 8"
+    if q * n_shards != core.shared_inter or q % 8:
+        why = f"shared intermediate {core.shared_inter} is not {n_shards} shards of a multiple of 8"
     elif not served:
         why = f"the fused all-reduce serves none of rows {list(_TEP_FINAR_SHARED_ROWS)}"
     if why is not None:
@@ -9544,7 +9593,7 @@ def _tep_finar_selfcheck(core, op, device, rows: int, slot: int, shared: bool = 
     whose gate logits (0, 60, -200) have an exact sigmoid on both sides (0.5, 1, 0)."""
     import torch.distributed as dist
 
-    world, rank = _TEP_FINAR.WORLD, core.mapping.tp_rank
+    world, rank = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD), core.mapping.tp_rank
     g = torch.Generator(device="cpu").manual_seed(9100 + 97 * rows + rank)
     owner = (torch.arange(rows).unsqueeze(1) * 3 + torch.arange(core.topk).unsqueeze(0)) % world
     owner[0] = (rank + 1) % world
@@ -9593,17 +9642,25 @@ def _tep_finar_rows(core, device) -> tuple:
     others have; a block that took the fused launch on some ranks and `core.tp_sum` on another
     would leave both waiting. One `core.tp_sum` of 0 / 1 flags (exact: small integers) agrees on
     the intersection. Collective: every rank of the group calls it."""
+    cap = _tep_finar_max_rows(core)
     st = core._route_front
     mine = ()
     if st is not None and len(st.layers) % _TEP_FINAR.SLOTS == 0:
-        mine = tuple(r for r in sorted(st.tactics) if r <= _TEP_FINAR.MAX_ROWS)
-    flags = torch.zeros([_TEP_FINAR.MAX_ROWS, core.hidden], dtype=torch.bfloat16, device=device)
+        mine = tuple(r for r in sorted(st.tactics) if r <= cap)
+    flags = torch.zeros([cap, core.hidden], dtype=torch.bfloat16, device=device)
     for r in mine:
         flags[0, r - 1] = 1.0
-    total = core.tp_sum(flags)[0, : _TEP_FINAR.MAX_ROWS].float().cpu()
-    return tuple(
-        r for r in range(1, _TEP_FINAR.MAX_ROWS + 1) if int(total[r - 1]) == _TEP_FINAR.WORLD
-    )
+    total = core.tp_sum(flags)[0, :cap].float().cpu()
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
+    return tuple(r for r in range(1, cap + 1) if int(total[r - 1]) == world)
+
+
+def _tep_finar_max_rows(core) -> int:
+    """The rows a slot of the fused launch holds at this core: `tep_finalize_allreduce.MAX_ROWS`,
+    or its `WIDE_MAX_ROWS` under `TEP_MOE_ROWS32_ENV`."""
+    if getattr(core, "tep_moe_rows32", False):
+        return _TEP_FINAR.WIDE_MAX_ROWS
+    return _TEP_FINAR.MAX_ROWS
 
 
 #: Off by default (opt-in, bitwise). At a tep4 rank (`TEP_FAST_DECODE_ENV`) inside one NVLink
@@ -9655,11 +9712,17 @@ def _tep_tpsum_build(core, device):
     if not _switch(TEP_TPSUM_LAMPORT_ENV, default=True):
         return None
     why = None
-    if not core.tep_fast or core.one_rank:
-        why = f"it needs a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
+    if not core.tep_fast or core.one_rank or world not in (4, 8):
+        why = f"it needs a tep4/tep8 rank with {TEP_FAST_DECODE_ENV} on"
+    elif device.type != "cuda" or torch.cuda.get_device_capability(device) != archs.SM_103:
+        why = "it serves SM103 CUDA devices"
     elif core.mapping.is_multi_node():
-        why = "the TP group spans nodes"
-    elif core.hidden != _TEP_FINAR.HIDDEN:
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+        if not MnnvlMemory.supports_mnnvl():
+            why = "the TP group spans nodes without MNNVL"
+    if why is None and core.hidden != _TEP_FINAR.HIDDEN:
         why = f"hidden {core.hidden}"
     if why is not None:
         if os.environ.get(TEP_TPSUM_LAMPORT_ENV, "").strip():
@@ -9670,38 +9733,44 @@ def _tep_tpsum_build(core, device):
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
-    ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
-    if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
-        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {_TEP_FINAR.WORLD}-rank torch group")
-    if dist.get_rank() != rank:
-        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's")
-    stock = core.tp_sum
-    with torch.cuda.device(device):
-        op = tep_tp_sum_build(rank, get_env_enable_pdl(), early=True)
-        gen = torch.Generator(device=device).manual_seed(4242 + rank)
-        diffs = []
-        for rows in _TEP_TPSUM_CHECK_ROWS:
-            x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
-            # -0.0 lanes on this rank only: where every rank's partial of a lane is -0.0 the
-            # stock sum keeps -0.0 and the launch +0.0 (its not-ready marker), as the finalize
-            # launch's sum does.
-            x[:, rank::37] = -0.0
-            got = op(x)
-            want = stock(x)
-            diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-        ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-    if not int(ok.item()):
-        raise RuntimeError(
-            f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from the stock sum on a rank "
-            f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); unset "
-            "the switch"
-        )
+    try:
+        ensure_cutedsl_torch_distributed(world)
+        if not dist.is_initialized() or dist.get_world_size() != world:
+            raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
+        if dist.get_rank() != rank:
+            raise RuntimeError(
+                f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
+            )
+        with torch.cuda.device(device):
+            op = tep_tp_sum_build(
+                rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
+            )
+            gen = torch.Generator(device=device).manual_seed(4242 + rank)
+            diffs = []
+            for rows in _TEP_TPSUM_CHECK_ROWS:
+                x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
+                x[:, rank::37] = -0.0
+                got = op(x)
+                gathered = [torch.empty_like(x) for _ in range(world)]
+                dist.all_gather(gathered, x)
+                want = _TEP_FINAR.tp_sum_reference(gathered)
+                diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
+            ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        if not int(ok.item()):
+            raise RuntimeError(
+                f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from tp_sum_reference "
+                f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); "
+                f"set {TEP_TPSUM_LAMPORT_ENV}=0 to opt out"
+            )
+    except Exception as exc:  # noqa: BLE001 - fall back to stock core.tp_sum cleanly
+        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({exc})")
+        return None
     _tep_tpsum_bind(core, op)
     logger.info(
         f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
-        f"{_TEP_FINAR.WORLD}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
-        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from the stock sum at the "
+        f"{world}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
+        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from reference at the "
         f"build check {diffs}"
     )
     return op
@@ -9724,11 +9793,15 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
-    if not getattr(core, "tep_fast", False):
-        why = f"it needs a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
+    if not getattr(core, "tep_fast", False) or world not in (4, 8):
+        why = f"it needs a tep4/tep8 rank with {TEP_FAST_DECODE_ENV} on"
     elif core.mapping.is_multi_node():
-        why = "the TP group spans nodes"
-    elif (core.hidden, core.topk) != (_TEP_FINAR.HIDDEN, _TEP_FINAR.TOP_K):
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+        if not MnnvlMemory.supports_mnnvl():
+            why = "the TP group spans nodes without MNNVL"
+    if why is None and (core.hidden, core.topk) != (_TEP_FINAR.HIDDEN, _TEP_FINAR.TOP_K):
         why = f"hidden {core.hidden}, top-{core.topk}"
     if why is None:
         rows = _tep_finar_rows(core, device)
@@ -9748,15 +9821,21 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
-    ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
-    if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
-        raise RuntimeError(f"{TEP_FINAR_ENV} found no {_TEP_FINAR.WORLD}-rank torch group")
+    ensure_cutedsl_torch_distributed(world)
+    if not dist.is_initialized() or dist.get_world_size() != world:
+        raise RuntimeError(f"{TEP_FINAR_ENV} found no {world}-rank torch group")
     if dist.get_rank() != rank:
         raise RuntimeError(f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one")
     with torch.cuda.device(device):
         shared = _tep_finar_shared_build(core, rows, device)
         op = tep_finar_build(
-            rank, get_env_enable_pdl(), early=mode == "early", with_shared=shared is not None
+            rank,
+            get_env_enable_pdl(),
+            early=mode == "early",
+            with_shared=shared is not None,
+            max_rows=_tep_finar_max_rows(core),
+            world=world,
+            mapping=core.mapping,
         )
         checks = [(r, False) for r in rows] + [(r, True) for r in (shared.rows if shared else ())]
         verdicts = [
@@ -9771,7 +9850,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
             f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); unset the switch"
         )
     logger.info(
-        f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {_TEP_FINAR.WORLD}, "
+        f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
         f"rows {list(rows)}, {op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "
         f"the runner's finalize + tp_sum at the build check {[v[1] for v in verdicts]}"
         + (
@@ -11563,6 +11642,7 @@ def _index_plane(core, proj, i, L: _LayerWeights, qsa) -> None:
         req_idx,
         logical,
         tokens_per_block,
+        clear_pos0=True,
     )
 
 
@@ -12140,6 +12220,7 @@ def _index_anchors_fp8(
     tpb,
     use_pdl: bool = False,
     already_fused: bool = False,
+    clear_pos0: bool = False,
 ) -> None:
     if already_fused:
         return
@@ -12157,7 +12238,13 @@ def _index_anchors_fp8(
             # launch: behind a PDL convert (`use_pdl`) it still waits for the convert to finish,
             # and a PDL successor starts when it ends (ordered; only the early overlap is lost).
             qsa_cold_index_mark(
-                index_cache, block_table, req_idx, logical, tpb, core.compress_ratio
+                index_cache,
+                block_table,
+                req_idx,
+                logical,
+                tpb,
+                core.compress_ratio,
+                clear_pos0=clear_pos0,
             )
 
 
@@ -12285,7 +12372,7 @@ def _sparse_gqa_decode(
     if (
         getattr(core, "tep_gqa_e4m3", False)
         and _splitk_serves(core, q, kv.k, selected)
-        and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb)
+        and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb, output_gate=gate)
     ):
         return qsa_paged_sparse_gqa_e4m3_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
@@ -12863,7 +12950,8 @@ class PrefillTarget:
         break, which leaves its output in `core_out` `[1, T, num_v_heads, head_v_dim]`."""
         core = self.core
         proj = _dense_mm(x, L.in_proj, L.in_proj8, cublas_mm, "in")
-        z = torch.split(proj, core.in_proj_split, 1)[1]
+        _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+        z = torch.split(proj[:, :_in_w], core.in_proj_split, 1)[1]
         eager_on_graph(proj, core_out, i, inner=self._gdn_core)
         return self._gdn_epilogue(core_out, z, L, x.shape[0])
 
@@ -12901,7 +12989,8 @@ class PrefillTarget:
         num_tokens = step.num_tokens
         pools = core._bound.pools
         ssm_states = pools.ssm[i]
-        mixed_qkv, _, a, b = torch.split(proj[:num_tokens], core.in_proj_split, 1)
+        _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+        mixed_qkv, _, a, b = torch.split(proj[:num_tokens, :_in_w], core.in_proj_split, 1)
 
         if verify is not None:
             mq_p, mq_d = torch.split(mixed_qkv, [num_prefill_tokens, num_decode_tokens], 0)
@@ -15356,7 +15445,8 @@ class DecodeTarget:
                 mid=L.in_proj_m,
             )
         if is_verify:
-            mixed_qkv, z, a, b = torch.split(proj, core.in_proj_split, 1)
+            _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+            mixed_qkv, z, a, b = torch.split(proj[:, :_in_w], core.in_proj_split, 1)
             out = _gdn_verify(
                 core,
                 mixed_qkv,
@@ -15373,7 +15463,8 @@ class DecodeTarget:
             )
             return self._gdn_epilogue(out, z, L, num_tokens, _gdn_rnorm_now(core))
         if not (nv_conv or fp8_conv):
-            mixed_qkv = torch.split(proj, core.in_proj_split, 1)[0]
+            _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+            mixed_qkv = torch.split(proj[:, :_in_w], core.in_proj_split, 1)[0]
             causal_conv1d_update(
                 x=mixed_qkv,
                 conv_state=pools.conv[i],
@@ -16938,13 +17029,17 @@ def _runtime_hooks(spec_config=None, core=None) -> RuntimeHooks:
     cold_page_codec = None
     if _switch(CTX_COLDIDX_ENV):
         draft_len = getattr(spec_config, "max_draft_len", None)
+        compress_ratio = getattr(core, "compress_ratio", 4)
 
         def cold_page_codec(kv_cache_config):
             # Imported here: the provider module reaches the executor's resource managers.
             from ..qsa_cold_pages import qsa_cold_pages_provider
 
             return qsa_cold_pages_provider(
-                kv_cache_config, index_key_fp8=_switch(INDEX_KEY_FP8_ENV), max_draft_len=draft_len
+                kv_cache_config,
+                index_key_fp8=_switch(INDEX_KEY_FP8_ENV),
+                max_draft_len=draft_len,
+                compress_ratio=compress_ratio,
             )
 
     return RuntimeHooks(

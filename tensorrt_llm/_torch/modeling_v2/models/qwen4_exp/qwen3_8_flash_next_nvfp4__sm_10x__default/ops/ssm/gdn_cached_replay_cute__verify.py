@@ -82,7 +82,7 @@ K, V, HIST = 128, 128, 16
 GRP = 3
 #: `(q/k heads, value heads)` the kernel is compiled for: a whole layer (an attention-DP
 #: rank's), a tp2/tep2 rank's half, and a tp4/tep4 rank's quarter.
-GEOMETRIES = ((16, 48), (8, 24), (4, 12))
+GEOMETRIES = ((16, 48), (8, 24), (4, 12), (2, 6))
 TILES = GRP * (V // 16)  # m-tiles of one (request, q/k head)
 PU = 272  # shared row pitch (bytes) of 128-element bf16 rows read by ldmatrix (conflict-free)
 PK = 320  # shared row pitch of the history keys read as permuted 16-byte fragments

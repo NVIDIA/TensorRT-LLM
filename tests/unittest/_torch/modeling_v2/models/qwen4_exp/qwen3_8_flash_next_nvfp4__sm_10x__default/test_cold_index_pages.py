@@ -31,6 +31,7 @@ def _kv_config(offsets=(2,), reuse=True):
         (dict(index_key_fp8=True, max_draft_len=2), _kv_config(), False),
         (dict(index_key_fp8=True, max_draft_len=3), _kv_config(offsets=(2, 5)), False),
         (dict(index_key_fp8=True, max_draft_len=3), _kv_config(reuse=False), False),
+        (dict(index_key_fp8=True, max_draft_len=3, compress_ratio=2), _kv_config(), False),
     ],
 )
 def test_the_provider_is_offered_only_where_it_was_shown_exact(
@@ -54,17 +55,28 @@ def test_side_plane_count(nbytes, planes):
 
 
 @pytest.mark.parametrize(
-    "fp8, switch, marks", [(True, True, True), (True, False, False), (False, True, False)]
+    "fp8, switch, clear_pos0, marks",
+    [
+        (True, True, False, True),
+        (True, True, True, True),
+        (True, False, True, False),
+        (False, True, True, False),
+    ],
 )
 def test_anchor_writers_mark_only_over_e4m3_anchors_with_the_switch(
-    monkeypatch, fp8, switch, marks
+    monkeypatch, fp8, switch, clear_pos0, marks
 ):
     calls = []
-    monkeypatch.setattr(M, "index_anchors_to_fp8", lambda *a: calls.append("convert"))
-    monkeypatch.setattr(M, "qsa_cold_index_mark", lambda *a: calls.append("mark"))
+    monkeypatch.setattr(M, "index_anchors_to_fp8", lambda *a: calls.append(("convert", None)))
+    monkeypatch.setattr(
+        M, "qsa_cold_index_mark", lambda *a, **kw: calls.append(("mark", kw.get("clear_pos0")))
+    )
     core = SimpleNamespace(compress_ratio=4, index_key_fp8=fp8, cold_index_marks=fp8 and switch)
-    M._index_anchors_fp8(core, None, None, None, None, 32)
-    assert calls == (["convert", "mark"] if marks else (["convert"] if fp8 else []))
+    M._index_anchors_fp8(core, None, None, None, None, 32, clear_pos0=clear_pos0)
+    expected = (
+        [("convert", None), ("mark", clear_pos0)] if marks else ([("convert", None)] if fp8 else [])
+    )
+    assert calls == expected
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -121,3 +133,52 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
     assert codec == "codec"
     (state,) = created
     assert state.layer_ids == (3, 7) and state.num_planes == 13
+
+
+def test_cold_provider_run_noop_on_zero_pages(monkeypatch):
+    """`_run` returns immediately for `num_pages == 0` without calling `_pairs`."""
+    provider = object.__new__(P.QsaColdIndexPages)
+    monkeypatch.setattr(
+        P, "_pairs", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called"))
+    )
+    provider._run(True, None, 0, 0, 0, 0, 0)
+
+
+def test_pairs_stages_owned_copy_and_enqueues_non_blocking(monkeypatch):
+    """`_pairs` copies borrowed host indices into owned staging memory before calling
+    `.to(device, non_blocking=True)` so the caller can overwrite `page_indices` immediately."""
+    import ctypes
+
+    import torch
+
+    src = (ctypes.c_int32 * 4)(10, 20, 30, 40)
+    recorded = {}
+
+    def fake_to(self, device, *args, **kwargs):
+        recorded["non_blocking"] = kwargs.get("non_blocking")
+        recorded["staged"] = self
+        return self
+
+    monkeypatch.setattr(P, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "to", fake_to)
+    out = P._pairs(ctypes.addressof(src), 2, torch.device("cpu"))
+    # Mutate caller's borrowed buffer immediately after `_pairs` returns.
+    for i in range(4):
+        src[i] = -1
+    assert recorded["non_blocking"] is True
+    assert out.tolist() == [10, 20, 30, 40]
+
+
+@pytest.mark.parametrize("ratio, engaged", [(4, True), (2, False)])
+def test_runtime_hooks_forwards_core_compress_ratio_to_cold_codec(monkeypatch, ratio, engaged):
+    """`_runtime_hooks` forwards `core.compress_ratio` into `qsa_cold_pages_provider` so a
+    ratio-2 core declines the ratio-4 cold index codec while a ratio-4 core engages it."""
+    monkeypatch.setenv(M.INDEX_KEY_FP8_ENV, "1")
+    monkeypatch.setenv(M.CTX_COLDIDX_ENV, "1")
+    monkeypatch.setattr(M, "_host_step_forms", lambda core: {})
+    hooks = M._runtime_hooks(
+        SimpleNamespace(max_draft_len=3), core=SimpleNamespace(compress_ratio=ratio)
+    )
+    assert hooks.cold_page_codec is not None
+    provider = hooks.cold_page_codec(_kv_config())
+    assert (provider is not None) is engaged

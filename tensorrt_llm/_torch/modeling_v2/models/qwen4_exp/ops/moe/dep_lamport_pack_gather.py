@@ -44,11 +44,7 @@ CTA must be resident at once on every rank (one 192-thread CTA a row).
 
 from __future__ import annotations
 
-<<<<<<< ours
 import os
-=======
-import os as _os_pg
->>>>>>> theirs
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -63,7 +59,7 @@ from tensorrt_llm._torch.kernels.blackwell import moe_route_front as _mrf
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_round_trip as _rt
 
-_SKIP_OWNK_EARLY_REL = _os_pg.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V3", "0") == "1"
+_SKIP_OWNK_EARLY_REL = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V3", "0") == "1"
 _ALIGN = _rt._ALIGN
 _PING_PONG = _rt._PING_PONG
 #: Two marker lanes in one word.

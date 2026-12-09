@@ -6941,6 +6941,8 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
 
         `route` calls it once the GPU, `layout` (routing's `_LAYOUTS`) and draft path match,
         so `auto` falls back to the built-in implementation instead of failing later."""
+        if layout == "tep8":
+            raise NoTarget("tep8 is served by the NVFP4 target only")
         cfg = model_config.pretrained_config
         text = getattr(cfg, "text_config", None)
         vision = getattr(cfg, "vision_config", None)

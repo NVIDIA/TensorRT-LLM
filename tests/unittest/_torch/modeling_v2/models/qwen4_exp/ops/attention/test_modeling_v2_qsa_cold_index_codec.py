@@ -213,3 +213,49 @@ def test_plain_fallback_copies_every_byte(offsets, sizes):
         for o, n in zip(offsets, sizes):
             want[page, o : o + n] = before[origin, o : o + n]
     assert torch.equal(pool, want)
+
+
+@_GPU
+def test_clear_pos0_preserves_one_token_prompt_over_stale_marker():
+    """With `clear_pos0=True` (prefill path), a 1-token prompt (`L == 0` only) clears a stale
+    group-0 marker on a recycled page so token 0's raw index key survives cold-page round-trip."""
+    gen = torch.Generator(device=DEV).manual_seed(91)
+    kv_pool = torch.randint(0, 256, (2, NVB * KV_BUF), generator=gen, device=DEV).to(torch.uint8)
+    side_pool = torch.randint(0, 256, (2, SIDE), generator=gen, device=DEV).to(torch.uint8)
+    _plant_markers(side_pool)
+    bt = torch.tensor([[0]], dtype=torch.int32, device=DEV)
+    req = torch.tensor([0], dtype=torch.int32, device=DEV)
+    logical = torch.tensor([0], dtype=torch.int64, device=DEV)
+    for plane in _planes(side_pool):
+        qsa_cold_index_mark(plane, bt, req, logical, TPB, CR, clear_pos0=True)
+    want_raw = [side_pool[0, pl * 8192 : pl * 8192 + 256].clone() for pl in range(NPL)]
+    tables = ColdIndexTables(
+        [(kv_pool.data_ptr() + i * KV_BUF, kv_pool.stride(0), KV_BUF) for i in range(NVB)],
+        (side_pool.data_ptr(), side_pool.stride(0)),
+        NPL,
+        torch.device(DEV),
+    )
+    cold = torch.zeros(1, tables.cold_page_bytes, dtype=torch.uint8, device=DEV)
+    tables.encode(torch.tensor([[0, 0]], dtype=torch.int32, device=DEV), 1, cold.data_ptr())
+    side_pool[1].zero_()
+    tables.decode(torch.tensor([[1, 0]], dtype=torch.int32, device=DEV), 1, cold.data_ptr())
+    torch.cuda.synchronize()
+    for pl, want in enumerate(want_raw):
+        assert torch.equal(side_pool[1, pl * 8192 : pl * 8192 + 256], want)
+
+
+@_GPU
+def test_clear_pos0_false_preserves_group0_marker_on_padded_pos0():
+    """With `clear_pos0=False` (decode default), a padded `L == 0` row leaves an existing group-0
+    marker untouched."""
+    gen = torch.Generator(device=DEV).manual_seed(92)
+    side_pool = torch.randint(0, 256, (1, SIDE), generator=gen, device=DEV).to(torch.uint8)
+    _plant_markers(side_pool)
+    plane = _planes(side_pool)[0]
+    before = side_pool[0, :8192].clone()
+    bt = torch.tensor([[0]], dtype=torch.int32, device=DEV)
+    req = torch.tensor([0], dtype=torch.int32, device=DEV)
+    logical = torch.tensor([0], dtype=torch.int64, device=DEV)
+    qsa_cold_index_mark(plane, bt, req, logical, TPB, CR, clear_pos0=False)
+    torch.cuda.synchronize()
+    assert torch.equal(side_pool[0, :8192], before)

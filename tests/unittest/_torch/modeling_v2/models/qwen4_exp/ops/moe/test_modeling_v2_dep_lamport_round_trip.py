@@ -608,3 +608,106 @@ def test_slot_protocol_never_rearms_a_slot_a_peer_can_publish_into():
     assert lost is not None and "re-armed slot 0 vector 1 over launch 3" in lost, lost
     assert _protocol_races((2, 2, 2, 2), 1, thread_order=True) is None
     assert _protocol_races((2, 2, 2, 2), 1, thread_order=False) is not None
+
+
+@pytest.mark.cpu_only
+def test_gather_and_reduce_scatter_validate_host_bounds():
+    """Both `gather` and `reduce_scatter` reject 0 rows, `rows > max_rows`, wrong `hidden`,
+    wrong `dtype`, and non-2D inputs before launching."""
+    trip = op.DepRoundTrip(
+        hidden=16,
+        max_rows=4,
+        rank=0,
+        world=4,
+        buffer=None,
+        peer_buffers=[],
+        state=torch.zeros(6, dtype=torch.int32),
+        gather_fn=lambda *a: (_ for _ in ()).throw(AssertionError("launched")),
+        reduce_fn=lambda *a: (_ for _ in ()).throw(AssertionError("launched")),
+    )
+    for bad_x in (
+        torch.zeros(0, 16, dtype=torch.bfloat16),
+        torch.zeros(5, 16, dtype=torch.bfloat16),
+        torch.zeros(2, 8, dtype=torch.bfloat16),
+        torch.zeros(2, 16, dtype=torch.float32),
+        torch.zeros(2, 2, 16, dtype=torch.bfloat16),
+    ):
+        with pytest.raises(AssertionError):
+            trip.gather(bad_x)
+
+    for bad_y in (
+        torch.zeros(0, 16, dtype=torch.bfloat16),
+        torch.zeros(20, 16, dtype=torch.bfloat16),
+        torch.zeros(6, 16, dtype=torch.bfloat16),
+        torch.zeros(8, 8, dtype=torch.bfloat16),
+        torch.zeros(8, 16, dtype=torch.float32),
+        torch.zeros(2, 4, 16, dtype=torch.bfloat16),
+    ):
+        with pytest.raises(AssertionError):
+            trip.reduce_scatter(bad_y)
+
+
+@pytest.mark.cpu_only
+def test_build_preallocates_readiness_vote_and_clears_in_place_on_assemble_oom(monkeypatch):
+    """If `_assemble` raises (e.g. OOM), `build` zeroes the pre-allocated vote tensor in place
+    without performing any new tensor allocation before `dist.all_reduce`."""
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    votes = []
+    cur_rank = {"value": 0}
+    failed_assemble = {"active": False}
+    cpu_dev = torch.device("cpu")
+
+    class _Handle:
+        def __init__(self, buf):
+            self._buf = buf
+
+        def get_buffer(self, p, shape, dtype):
+            return self._buf
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(
+        symm_mem,
+        "empty",
+        lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device="cpu"),
+    )
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda buf, group=None: _Handle(buf))
+
+    orig_tensor = torch.tensor
+
+    def guard_tensor(*a, **kw):
+        if failed_assemble["active"]:
+            raise RuntimeError("unexpected post-failure allocation")
+        return orig_tensor(*a, **kw)
+
+    monkeypatch.setattr(op.torch, "tensor", guard_tensor)
+
+    def fake_assemble(hidden, max_rows, rank, *a, **kw):
+        if rank == 1:
+            failed_assemble["active"] = True
+            raise RuntimeError("synthetic rank-1 OOM")
+        return object()
+
+    monkeypatch.setattr(op, "_assemble", fake_assemble)
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        votes.append(int(t.item()))
+        t.fill_(0)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+    for rank in range(4):
+        cur_rank["value"] = rank
+        failed_assemble["active"] = False
+        with pytest.raises(
+            RuntimeError,
+            match="rank 1 failed to build" if rank == 1 else "another rank failed to build",
+        ):
+            op.build(16, 4, rank, 4)
+    assert votes == [1, 0, 1, 1]
