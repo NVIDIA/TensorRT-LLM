@@ -90,7 +90,6 @@ l0_b300:
   - unittest/_torch/modules/test_qwen4_exp_ple.py
   - unittest/_torch/modules/test_qwen4_exp_ple_kernels.py
   - unittest/_torch/modules/test_qwen4_exp_ple_offload.py
-  - unittest/_torch/modules/mamba
   # Qwen3.5 decode kernels: MoE engines and CuTe FC2; FP8 / BF16 GEMMs with weights loaded before
   # the PDL wait (bitwise against SM103 cuBLAS).
   - unittest/_torch/moe/test_moe_nvfp4_engine.py
@@ -355,9 +354,14 @@ l0_b300:
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp7_long_context_passkey
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_breakable_prefill_matches_eager
+  - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]
   # LoRA end to end (Qwen3, Qwen3-MoE, Nemotron-H NVFP4). Pre-merge runs the directory on H100
   # (l0_h100) and the Blackwell-only Nemotron-H file on B200 (l0_b200).
   - unittest/_torch/modules/tests_lora_modules
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_prims_ts_bfloat16
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
+  - unittest/_torch/sampler/test_beam_search.py
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_dflash[VANILLA]

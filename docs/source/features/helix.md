@@ -94,10 +94,8 @@ The following are not supported with aggregated Helix:
 - A disk cache tier, a remote cache level, or a KV cache connector.
 - KV pool rebalance (`kv_cache_config.enable_kv_pool_rebalance`).
 - Attention DP with `pipeline_parallel_size > 1`.
-- A separate draft KV cache manager, or draft layers in the target's KV cache that
-  store both K and V. A drafter that keeps only K latents in the target's cache,
-  such as DSpark, is supported: its latents are sharded by page over the CP ranks
-  like the target's.
+- Draft layers in the target's KV cache that store both K and V. DSpark is
+  supported; see [Speculative Decoding with DSpark](#speculative-decoding-with-dspark).
 - KV cache compression.
 
 ### KV Cache Block Reuse
@@ -113,6 +111,26 @@ and not with disaggregated Helix. Under aggregated Helix:
 - For models with recurrent-state layers, such as Kimi K3, snapshot points are moved down
   to ledger-block boundaries. Set `mamba_state_config.periodic_snapshot_interval` to a
   multiple of the ledger block so that no snapshot is lost.
+
+### Speculative Decoding with DSpark
+
+DSpark drafters run with aggregated Helix in one of two layouts:
+
+- A drafter that reads a Helix-sharded context keeps its K latents in the
+  target's KV cache, sharded by page over the CP ranks like the target's.
+- Any other DSpark drafter keeps a separate draft KV cache manager without
+  context parallelism, so every CP rank holds the whole draft pool.
+
+With block reuse on, the draft pool joins the target's reuse, so a drafter with
+a separate pool must read that pool's pages. If it falls back to a private
+context arena instead, initialization fails with a `ValueError`; set
+`kv_cache_config.enable_block_reuse=False` to run that drafter without reuse.
+
+When `host_cache_size` is not set, the KV cache manager V2 provisions its
+automatic host tier with DSpark too, so requests suspend to host memory under KV
+pressure and resume later. Set `kv_cache_config.host_cache_size: 0` for a
+GPU-only pool, where recompute pause reclaims pages instead. Suspension and
+resume under KV pressure are validated at TP4 x CP2 with block reuse off.
 
 ## Testing Helix with TensorRT-LLM
 
