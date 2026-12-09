@@ -304,6 +304,44 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
         status="prototype",
     )
 
+    power_probe: bool = Field(
+        default=False,
+        description=(
+            "Probe eager decode power via NVML during KV-cache estimation "
+            "(before capture) to prune power-saturated decode CUDA graph batch "
+            "sizes and return their graph pool memory to the KV cache. If "
+            "estimation is skipped or leaves the power boundary unresolved, "
+            "the probe runs again before final capture, with a default context "
+            "when expected_isl or expected_osl is unset. Also enabled "
+            "automatically when power_probe_cutoff or "
+            "power_probe_window_seconds is set unless power_probe is "
+            "explicitly false."),
+        status="prototype",
+    )
+
+    power_probe_cutoff: float = Field(
+        default=0.95,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Fraction of the board power limit at or above which eager decode "
+            "is treated as power-saturated. Setting this field also enables "
+            "the power probe unless power_probe is explicitly false."),
+        status="prototype",
+    )
+
+    power_probe_window_seconds: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=60.0,
+        description=(
+            "Duration (in seconds) of each NVML power measurement window "
+            "during the decode CUDA graph power probe. Setting this field "
+            "also enables the power probe unless power_probe is explicitly "
+            "false."),
+        status="prototype",
+    )
+
     sampling_variants: Optional[List[Literal["greedy", "advanced", "temperature_only"]]] = Field(
         default=None,
         min_length=1,

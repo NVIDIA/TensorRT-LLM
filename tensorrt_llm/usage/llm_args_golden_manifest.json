@@ -301,6 +301,21 @@
       "path": "cuda_graph_config.num_tokens"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "cuda_graph_config.power_probe"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "cuda_graph_config.power_probe_cutoff"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "cuda_graph_config.power_probe_window_seconds"
+    },
+    {
       "allowed_values": [
         "greedy",
         "advanced",

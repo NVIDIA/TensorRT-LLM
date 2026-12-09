@@ -1081,6 +1081,34 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(args.cuda_graph_config.batch_sizes, ladder)
         self.assertNotIn("batch_sizes", args.cuda_graph_config.model_fields_set)
 
+    def test_model_default_enable_padding_regenerates_generated_ladder(self) -> None:
+        with self.subTest(user="unset"):
+            args = TorchLlmArgs(
+                model="dummy-model",
+                cuda_graph_config=DecodeCudaGraphConfig(max_batch_size=128),
+            )
+            assert args.cuda_graph_config is not None
+            unpadded_ladder = list(args.cuda_graph_config.batch_sizes)
+            apply_model_defaults_to_llm_args(args, {"cuda_graph_config": {"enable_padding": True}})
+            self.assertTrue(args.cuda_graph_config.enable_padding)
+            self.assertNotEqual(args.cuda_graph_config.batch_sizes, unpadded_ladder)
+            self.assertEqual(
+                args.cuda_graph_config.batch_sizes,
+                DecodeCudaGraphConfig(max_batch_size=128, enable_padding=True).batch_sizes,
+            )
+            self.assertNotIn("batch_sizes", args.cuda_graph_config.model_fields_set)
+        with self.subTest(user="explicit_false"):
+            args = TorchLlmArgs(
+                model="dummy-model",
+                cuda_graph_config=DecodeCudaGraphConfig(max_batch_size=128, enable_padding=False),
+            )
+            assert args.cuda_graph_config is not None
+            unpadded_ladder = list(args.cuda_graph_config.batch_sizes)
+            apply_model_defaults_to_llm_args(args, {"cuda_graph_config": {"enable_padding": True}})
+            self.assertFalse(args.cuda_graph_config.enable_padding)
+            self.assertEqual(args.cuda_graph_config.batch_sizes, unpadded_ladder)
+            self.assertNotIn("batch_sizes", args.cuda_graph_config.model_fields_set)
+
     def test_context_only_and_context_swa_caches_are_skipped(self) -> None:
         for name, extra_attrs in (
             ("context_only", {"is_context_only_cache": True}),
