@@ -3251,6 +3251,83 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
         assert error <= 1e-2, error
 
 
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_prefill_fused_swa_publication(monkeypatch, fused_context_cache):
+    """On SM103 with q_lora_rank=1280 and latent_mxfp8, SWA/REUSE prefill runs fused SWA
+    publication, enters each layer once, skips backend republication, and matches fallback."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    if not projection._sm103_norm_quant_supported():
+        pytest.skip("SM103 norm/quant kernels required")
+
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers = []
+    for layer_idx in range(len(manager.layout.compress_ratios)):
+        model, _ = _native_model(
+            layout=manager.layout,
+            layer_idx=layer_idx,
+            attention_heads=64,
+            num_groups=8,
+            grouped_block=128,
+            kv_cache_dtype="fp8",
+            max_positions=4096,
+            hidden_size=256,
+            q_lora_rank=1280,
+        )
+        layers.append(model)
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+
+    entered_layers: list[int] = []
+    orig_enter = CSA2TrtllmMetadata.enter_layer
+
+    def spy_enter(self_meta, layer):
+        entered_layers.append(layer.layer_idx)
+        return orig_enter(self_meta, layer)
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "enter_layer", spy_enter)
+    backend_published: list[int] = []
+    for model in layers:
+        orig_pub = model.backend.publish_layer_rows
+
+        def spy_pub(state, *args, _orig=orig_pub, _idx=model.layer.layer_idx, **kwargs):
+            backend_published.append(_idx)
+            return _orig(state, *args, **kwargs)
+
+        model.backend.publish_layer_rows = spy_pub
+
+    # Initialize SWA cache pools with a non-zero sentinel before each run so stale bytes cannot
+    # mask missing writes and stray writes to unwritten slots fail exact equality.
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    fused_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    fused_swa_caches = {idx: manager.get_swa_buffer(idx).clone() for idx in range(len(layers))}
+    for idx in (0, 2):
+        assert (fused_swa_caches[idx] != 0xA5).any()
+    # Layer 0 (SWA-only) and layer 2 (REUSE) publish via fused SM103 scatter; layer 1 (FULL)
+    # publishes via the backend. Every layer must be entered exactly once.
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [1]
+
+    entered_layers.clear()
+    backend_published.clear()
+    for idx in (0, 2):
+        manager.get_swa_buffer(idx).fill_(0xA5)
+    monkeypatch.setattr(projection, "_sm103_norm_quant_supported", lambda: False)
+    fallback_outputs = _prefill_outputs(layers, manager, requests, hidden)
+    assert entered_layers == [0, 1, 2]
+    assert backend_published == [0, 1, 2]
+    for idx in (0, 2):
+        assert torch.equal(fused_swa_caches[idx], manager.get_swa_buffer(idx))
+    for actual, expected in zip(fused_outputs, fallback_outputs, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _inverse_rope_reference(output, positions, cos_sin):
     """FP64 GPT-J inverse RoPE of each 512-channel head's last 64 channels."""
     rows = output.shape[0]
@@ -3361,7 +3438,7 @@ def test_small_m_rope_matches_cuda_rope(rows, heads, depth, positions_dtype):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256)])
+@pytest.mark.parametrize("pdl,rows,width", [(True, 6, 5120), (False, 130, 256), (True, 1024, 1280)])
 @torch.inference_mode()
 def test_mxfp8_quantize_rows_and_prefetch(monkeypatch, rows, width, pdl):
     """Row quantization is mxfp8_quantize byte for byte; L2 prefetches change no output."""
