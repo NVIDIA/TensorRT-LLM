@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -379,6 +379,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -407,6 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -419,6 +421,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -555,6 +558,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -577,12 +581,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -594,6 +601,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -601,13 +609,13 @@
 <li class="toctree-l1"><a class="reference internal" href="blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -735,7 +743,7 @@
 <p>Agentic workloads change what a serving system has to do. Instead of answering once, an agent works through a job in many steps, and it calls the model again with every tool result. Each call carries the whole conversation so far, so the prompt grows turn by turn while the answer stays short. Figure 1 shows how far production traffic has already moved in this direction: prompts dominate and keep getting longer, the KV cache behind them runs to tens of gigabytes per conversation, almost every prompt is a prefix the system has seen before, and that prefix comes back within minutes. For this workload <strong>KV cache compression is critical</strong>. Every byte of KV cache saved pays back many times: a smaller cache keeps more turns resident, reuses more prefixes instead of recomputing them, and frees memory for more requests.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_workload_facts.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_workload_facts.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 1: LLM serving today. On a one-year production trace, requests are prompt-heavy, outputs are getting shorter, a single long context carries tens of gigabytes of KV, and almost all reuse arrives within minutes. In agentic coding traces, almost the entire prompt is reusable prefix. Sources: <a href="https://arxiv.org/abs/2608.13573">Nixon et al., A Year in LLM Serving (2026)</a> for the first six tiles, and our <a href="https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">trace-replay blog</a> for the last one.</em></sub></p>
@@ -751,7 +759,7 @@
 <p>The general idea is simple: <strong>shrink the KV cache at every safe point of the serving workflow, not only inside the forward pass</strong>. Figure 2 shows how this fits with the two paths TensorRT LLM already has. Active KV cache quantization sets the data type of the GPU cache and is read and written by every forward step. Sparse attention changes which KV entries attention keeps or reads. The <strong>KV cache compression framework</strong> covers the rest: it runs at stable boundaries outside the forward pass, between steps or when a page moves between cache tiers, and it works on KV pages across the whole inference system, from the GPU cache at runtime to host and disk storage.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_trtllm_stack.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_trtllm_stack.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 2: The TensorRT LLM stack. KV cache compression sits in the compression layer next to quantization and sparse attention. It changes what is stored in the KV cache and touches neither the kernels below nor the serving layers above.</em></sub></p>
@@ -836,7 +844,7 @@
 </ol>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_kv_lifetime_stages.svg" width="900">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_kv_lifetime_stages.svg" width="900">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 3: Five stages in the life of a KV cache where compression can run. TriAttention acts at the decode stage (stage 3) and cold-page compression at the after-request stage (stage 5). The dashed stages are in scope and have no method yet.</em></sub></p>
@@ -853,7 +861,7 @@
 <p>The executor and the KV cache manager are existing components. The framework does not replace them; it meets them at the hooks and leaves scheduling and memory ownership where they are.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_framework.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_framework.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 4: The KV cache compression framework and its execution order. The config builds the manager (1). The manager inserts a hook into the executor and one into the KV cache manager (2). The concrete method inherits the manager and runs inside those hooks (3), launching its own kernels (4). Highlighted boxes are the framework parts; white boxes are existing system components, with the stages each one hosts today and in the future.</em></sub></p>
@@ -877,7 +885,7 @@
 <p><code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code> inherits <code class="docutils literal notranslate"><span class="pre">BaseResourceManager</span></code> and is registered as the last resource manager, so every hook sees the cache already updated. In <code class="docutils literal notranslate"><span class="pre">prepare_resources</span></code> it fires <code class="docutils literal notranslate"><span class="pre">on_request_init</span></code> for a request’s first prefill chunk (stage 1) and <code class="docutils literal notranslate"><span class="pre">on_generation_step_begin</span></code> (stage 3); in <code class="docutils literal notranslate"><span class="pre">update_resources</span></code> it fires <code class="docutils literal notranslate"><span class="pre">on_context_step_end</span></code> for the requests whose last prefill chunk just ran (stage 2) and <code class="docutils literal notranslate"><span class="pre">on_generation_step_end</span></code> (stage 3); in <code class="docutils literal notranslate"><span class="pre">free_resources</span></code> it fires <code class="docutils literal notranslate"><span class="pre">on_request_finish</span></code> (stages 4 and 5). Every hook does nothing by default, and a method overrides the hooks of the stages it wants (Figure 5). The manager owns no pages, so it never touches admission or memory accounting.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_hooks_flow.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_hooks_flow.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 5: How the hooks reach the executor iteration loop. Every BaseResourceManager receives three callbacks per iteration: before the forward pass, after it, and when a request ends. KVCacheCompressionManager inherits BaseResourceManager and turns the three callbacks into the five hooks. A method overrides the hooks it needs.</em></sub></p>
@@ -901,7 +909,7 @@
 <p>NVFP4 cold-page compression stores KV cache pages in NVIDIA’s 4-bit NVFP4 format while they sit in host or disk memory, and keeps the model’s normal data type on the GPU. The design starts from one observation: the moment a page leaves the GPU is the <strong>best place to compress</strong> it. The page is being copied anyway, nothing reads it while it is cold, and only the pages pushed out by memory pressure are touched, so the compression is effectively free and lands exactly where capacity is short. It also happens only under pressure and never on the whole cache, which makes it <strong>far friendlier to accuracy</strong> than compressing every page on every step. NVFP4 itself is the format TensorRT LLM already uses for weights and for the active KV cache, 4.5 bits per value including scales, so a cold page shrinks to about a quarter of FP16 and half of FP8, and the attention kernels never see the compressed form. To try it, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/kv_cache_compression/nvfp4_cold_page.md">NVFP4 cold-page example</a>. Figure 6 compares the three layouts of one KV page. The method was added in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/18091">#18091</a>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_page_layouts.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_page_layouts.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 6: One KV page of one layer, holding K and V for 32 tokens, in three layouts. The hot page on the GPU stores 16 bits per value in one pool. The NVFP4 active KV cache and the NVFP4 cold page hold the same bytes, 4-bit data plus one 8-bit block scale per 16 values. The active cache keeps them in two pools that attention reads together; the cold page packs them into one fixed-size block with one base address.</em></sub></p>
@@ -914,7 +922,7 @@
 <p><strong>The RoPE part of K.</strong> The position-encoded (RoPE) part of each K vector is the most sensitive to quantization, so it is where compression ratio and accuracy pull against each other. By default we quantize it like the rest for the best ratio; DeepSeek-V4 follows its native scheme and stores it as two FP4 components (2FP4), the second holding the first one’s rounding error, which keeps accuracy at that ratio (<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/18783">#18783</a>). For users who want to explore the other side of the trade, <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization:</span> <span class="pre">true</span></code> keeps the RoPE part at its original precision at a lower ratio (<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/19391">#19391</a>). Validate the choice on your workload; see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/kv_cache_compression/nvfp4_cold_page.md#deepseek-v4">NVFP4 cold-page example</a>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_nvfp4_cold_page_pipeline.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_nvfp4_cold_page_pipeline.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 7: One page leaving and returning to the GPU inside the KV cache manager. A page goes cold when its request pauses or ends, or under memory pressure. A fused kernel quantizes the 16-bit hot page and copies it to the host and disk tiers as one 4.5-bit cold block in a single pass, and a fused decode kernel dequantizes and copies it back when an active request reuses it.</em></sub></p>
@@ -928,7 +936,7 @@
 <p>In a long generation most of the KV cache is generated tokens, and most of them will not matter to the queries still to come. <a class="reference external" href="https://arxiv.org/abs/2604.04921">TriAttention</a> (ICML 2026) predicts which ones matter from per-head query statistics collected once offline, and every few tokens evicts the rest and compacts the cache, so decoding reads a shorter cache and more sequences fit on the GPU. Figure 8 shows one round. For details, see the paper.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_triattention_concept.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_triattention_concept.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 8: TriAttention keeps the prompt intact and evicts generated tokens. Every β new tokens, the generated tokens are scored with the calibrated query statistics of each head. The `budget` highest-scoring tokens stay, the rest are evicted, and the cache is compacted, so decoding continues over a shorter cache.</em></sub></p>
@@ -940,7 +948,7 @@
 <p><strong>Injection into decoding.</strong> A round has to run after a decode step has written its tokens and before the next step reads the cache. That is the <code class="docutils literal notranslate"><span class="pre">on_generation_step_end</span></code> hook, the only one TriAttention overrides. It is enabled with <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">triattention</span></code> plus <code class="docutils literal notranslate"><span class="pre">budget</span></code>, <code class="docutils literal notranslate"><span class="pre">beta</span></code>, <code class="docutils literal notranslate"><span class="pre">eviction_mode</span></code> and <code class="docutils literal notranslate"><span class="pre">calibration_path</span></code>. When the hook fires, only the requests that are due run the round in Figure 9, and a speculative step that confirms several tokens triggers at most one.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_triattention_pipeline.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_triattention_pipeline.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 9: One TriAttention eviction round in TensorRT LLM, one box per kernel. The generation-end hook picks the due requests; a Triton kernel gathers the mean-phase rows; the fused CuTe DSL kernel scores every generated token from the K pages; the selection rows are produced in the same kernel for `union` mode and by a Triton reduction for the per-head modes; a CuTe DSL radix top-k and a Triton tie-settling pass choose the kept tokens; a native CUDA kernel compacts K and V; and the cache manager takes the new length and the freed pages.</em></sub></p>
@@ -959,7 +967,7 @@
 <p>The NVFP4 format alone brings a large reduction: a cold page costs 0.5625 bytes per value against 2 for FP16 or BF16 and 1 for FP8. Figure 10 compares the measured size of one attention KV page off the GPU with its uncompressed baseline for four models; the recurrent-state buffers of hybrid models are stored as they are and do not shrink.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_page_sizes.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_page_sizes.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 10: Measured size, in MiB, of one attention KV page off the GPU, uncompressed and as an NVFP4 cold page. A page holds 64 tokens for Qwen3.5-397B-A17B and GLM-5.2 and 32 tokens for Qwen3-8B. FP8 pages shrink by 43.75%, BF16 pages by 71.9%; the GLM-5.2 MLA page shrinks a little less because its index buffer stays lossless.</em></sub></p>
@@ -967,14 +975,14 @@
 <p>Put together, compression and the cold-page mechanism <strong>move the serving frontier for agentic workloads</strong>. Figure 11 takes the ten highest-throughput points of the GLM-5.2 frontier with NVFP4 cold pages and shows, for each, the run of that serving point with an uncompressed FP8 host cache. The gain is largest where the FP8 tier misses most, <strong>up to 84% more throughput per GPU and 4x the P90 interactivity</strong>, and fades to nothing where it already reads most prefixes; averaged over the ten points it is <strong>+21% throughput and +92% interactivity</strong>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_pareto_frontier.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_pareto_frontier.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 11: GLM-5.2 Pareto frontier · GB300 · 128 GiB of host cache per prefill rank · the ten highest-throughput NVFP4 points and the FP8 host-cache run of each. Top: each green numbered point is a serving point with NVFP4 cold pages, the hollow point is its run with an uncompressed FP8 host cache, and the arrow shows the change. Bottom: the gain of each numbered configuration in tok/s/GPU (green) and in P90 interactivity (blue). Two repeats per setting; AgentX replay.</em></sub></p>
 <p>The gain is not tied to one setup. Figure 12 details the four configurations with the largest gains, across two models (GLM-5.2 and Qwen3.5-397B-A17B), from 8 to 40 GPUs, and from concurrency 128 to 1536: in every one <strong>both the hit rate and the TTFT improve</strong>. The improvement comes from two sources, not one: the smaller cold page lets the tiers <strong>hold more prefixes, so the hit rate rises</strong>, and it also means <strong>fewer bytes to move, so offloading and onboarding themselves get faster</strong>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_pareto_pairs.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_pareto_pairs.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 12: The four serving configurations with the largest NVFP4 gains · AgentX replay. Each panel is one serving point run with an uncompressed FP8 host cache and with an NVFP4 host cache, two or three repeats per setting; bars are throughput per GPU and P90 interactivity, with the cache-read hit rate and P90 TTFT below.</em></sub></p>
@@ -985,14 +993,14 @@
 <p><strong>The hit rate rises.</strong> When the host tier cannot hold the working set, a smaller cold page means more prefixes are still there when the next turn arrives. In the configurations of Figure 12 the hit rate rises by <strong>5 to 34 points</strong>. The effect is clearest in a GPU-limited deployment (Figure 13), where the uncompressed tier reads barely half of the prefixes: at every disk-tier size NVFP4 hits more, completes more and answers sooner, peaking at <strong>64% more requests completed and 48% lower TTFT</strong>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_disk_sweep.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_disk_sweep.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 13: Qwen3.5-397B-A17B · ten GB300s · concurrency 192 · growing disk tier. NVFP4 completes more requests, hits more, and answers sooner at every disk size.</em></sub></p>
 <p><strong>The hit rate is saturated, and the hits move from disk to host.</strong> Even when the hit rate cannot rise further, cold pages still pay: a hit served from disk costs far more than one served from host memory, and a hit rate alone does not tell them apart. TensorRT LLM now counts every hit by the tier that served it (<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/18583">#18583</a>). Figure 14 shows two cases on one GB300 node with the GPU cache capped: the hit rate barely changes, but the share of hits served from disk falls from <strong>31% to 19%</strong> for GLM-5.2 and from <strong>14% to 0%</strong> for Qwen3.5-397B-A17B, <strong>tail TTFT roughly halves</strong>, and <strong>40% to 50% more requests complete</strong> in the same window. The same host memory holds more pages, so <strong>less disk is used and the prefixes come back faster</strong>.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_tier_hits.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_tier_hits.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 14: GLM-5.2 · 4 GB300 · concurrency 48 (left) and Qwen3.5-397B-A17B · 4 GB300 · concurrency 128 (right) · where reuse hits are served from. Each bar splits the full-block hits of a 30-minute AgentX replay by tier. The hit rate is similar in both settings of each pair; with NVFP4 cold pages fewer hits are served from disk, the tail TTFT falls, and more requests complete in the window. GPU cache capped at 50% (GLM-5.2) and 35% (Qwen3.5) of free GPU memory.</em></sub></p>
@@ -1002,14 +1010,14 @@
 <p>A page is quantized only when it leaves the GPU, so the accuracy question is whether repeated <strong>quantize-dequantize (QDQ) round trips</strong> accumulate error as a page is offloaded and brought back again and again. <strong>They do not.</strong> Figure 15 measures every representable FP8, FP16 and BF16 value through up to four round trips: the distance to the original value is the one-time quantization error and stays the same after every trip, and the distance to the previous trip is zero from the second trip on. End to end, Qwen3-8B on AIME24 and AIME25 reproduces every output of the first round trip on the second.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_nvfp4_roundtrip.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_nvfp4_roundtrip.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 15: NVFP4 round trips do not accumulate error. Left: distance to the original value after 1 to 4 round trips, for every FP8, FP16 and BF16 value; it is the quantization error and does not change with the number of round trips. Middle: distance to the previous round trip; from the second round trip on it is zero. Right: Qwen3-8B accuracy on AIME24 and AIME25 after 0, 1 and 2 round trips; the second round trip reproduces every output of the first.</em></sub></p>
 <p>End to end, on a <strong>large model, hard reasoning tasks, and with very different shares of pages offloaded</strong>, accuracy is <strong>indistinguishable from the uncompressed baseline</strong>. Figure 16 shows Qwen3.5-397B-A17B with and without NVFP4 cold pages: AIME25 stays at 90.0% when 28% of the reused pages are compressed and 90.2% when 61% are, and MATH-500 stays within 0.4 points whether 9% or 23% of the pages are compressed.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_large_model_acc.svg" width="620">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_large_model_acc.svg" width="620">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 16: Qwen3.5-397B-A17B accuracy with and without NVFP4 cold pages on AIME25 (16 seeds, error bar is the standard error) and MATH-500 (greedy). Labels give the share of reused pages that had been compressed before scoring.</em></sub></p>
@@ -1022,7 +1030,7 @@
 <p>TriAttention helps in two ways: decoding reads a shorter cache at the same batch size, and more sequences fit on the GPU. Figure 17 shows both on Qwen3-8B on one B200 with 1,024 input and 16,384 output tokens per request. At batch size 32 the compacted cache decodes <strong>27% to 60% faster</strong> than dense, depending on the budget. Where the dense cache runs out of memory at batch size 64, TriAttention keeps scaling to batch size 128 and reaches <strong>2.7x the dense peak throughput</strong> on the same GPU.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_triattention_perf.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_triattention_perf.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 17: TriAttention on Qwen3-8B, one B200, 1,024 input and 16,384 output tokens. Output throughput per GPU against batch size for the dense KV cache and for TriAttention with budgets of 4,096 and 2,048 tokens. The dense cache runs out of memory at batch size 64; TriAttention continues to batch size 128.</em></sub></p>
@@ -1032,7 +1040,7 @@
 <p>Eviction is lossy by design, and the budget sets the trade. Figure 18 shows AIME25 accuracy against the decode KV budget for Qwen3-8B and GPT-OSS-120B. From <strong>8,192 tokens on, accuracy is within noise of dense</strong> on both models while the decode KV still shrinks 2 to 4x; at 4,096 tokens, the budget behind the throughput results above, the drop is about 5 points for a 7.9x smaller decode KV. The budget is therefore a dial: a known amount of accuracy for a known amount of capacity.</p>
 <div align="center">
 <figure>
-  <img src="../media/tech_blog30_triattention_acc.svg" width="1000">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog30_triattention_acc.svg" width="1000">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 18: AIME25 accuracy against the decode KV budget for TriAttention on Qwen3-8B (left) and GPT-OSS-120B (right); the dashed line is the dense cache, the label under each bar is the decode-KV compression at that budget.</em></sub></p>
@@ -1253,9 +1261,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       

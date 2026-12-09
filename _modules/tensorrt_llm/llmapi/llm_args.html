@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -730,6 +730,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -758,6 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -770,6 +772,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -906,6 +909,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -928,12 +932,15 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -945,6 +952,7 @@ window.runMermaid = runMermaid;</script>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -952,13 +960,13 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -1069,6 +1077,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">functools</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">types</span>
@@ -1086,7 +1095,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">AliasChoices</span><span class="p">,</span> <span class="n">BaseModel</span><span class="p">,</span> <span class="n">ConfigDict</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">Field</span> <span class="k">as</span> <span class="n">PydanticField</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">NonNegativeFloat</span><span class="p">,</span> <span class="n">NonNegativeInt</span><span class="p">,</span> <span class="n">PositiveInt</span><span class="p">,</span>
-                      <span class="n">PrivateAttr</span><span class="p">,</span> <span class="n">StrictInt</span><span class="p">,</span> <span class="n">TypeAdapter</span><span class="p">,</span> <span class="n">field_validator</span><span class="p">,</span>
+                      <span class="n">PrivateAttr</span><span class="p">,</span> <span class="n">SerializerFunctionWrapHandler</span><span class="p">,</span> <span class="n">StrictInt</span><span class="p">,</span>
+                      <span class="n">TypeAdapter</span><span class="p">,</span> <span class="n">field_validator</span><span class="p">,</span> <span class="n">model_serializer</span><span class="p">,</span>
                       <span class="n">model_validator</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">strenum</span><span class="w"> </span><span class="kn">import</span> <span class="n">StrEnum</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">transformers</span><span class="w"> </span><span class="kn">import</span> <span class="n">PreTrainedTokenizerBase</span>
@@ -3467,6 +3477,23 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"the layers, by fewer than this many percentage points (not a fraction, unlike min_gain) "</span>
         <span class="s2">"moves nothing; 0 turns the check off."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">step_ema</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">lt</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">allow_inf_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Per-planned-round exponential smoothing factor over counter increments on rank 0; "</span>
+        <span class="s2">"0 disables EMA and plans directly on the decayed counters."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">drift_alpha</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">allow_inf_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "</span>
+        <span class="s2">"normalized routing distribution delta; 0 disables extrapolation."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_MoeLoadBalancerConfigBase</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
@@ -3579,8 +3606,20 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">assignments</span>
 
 
+<span class="c1"># The HALO-R scheduler plans on CTA 0 and maps routes on the others.</span>
+<span class="n">_HALO_R_MIN_AUXILIARY_SMS</span> <span class="o">=</span> <span class="mi">2</span>
+<span class="c1"># HALO-R's relay copy runs on the auxiliary SMs, one CTA each, so they bound its copy bandwidth.</span>
+<span class="n">_HALO_R_MAX_AUXILIARY_SMS</span> <span class="o">=</span> <span class="mi">16</span>
+<span class="c1"># An unset `auxiliary_sms` gives HALO-R's relay copy the most SMs it supports.</span>
+<span class="n">_HALO_R_DEFAULT_AUXILIARY_SMS</span> <span class="o">=</span> <span class="n">_HALO_R_MAX_AUXILIARY_SMS</span>
+<span class="c1"># An unset `helper_slot_mode` keeps HALO-R's helper experts resident per layer.</span>
+<span class="n">_HALO_R_DEFAULT_HELPER_SLOT_MODE</span> <span class="o">=</span> <span class="s2">"per_layer_resident"</span>
+<span class="c1"># HALO-Q's in-switch TMA copy runs on at most 8 SMs.</span>
+<span class="n">_HALO_Q_MAX_AUXILIARY_SMS</span> <span class="o">=</span> <span class="mi">8</span>
+
+
 <span class="k">class</span><span class="w"> </span><span class="nc">MoePerLayerDynamicLoadBalancerConfig</span><span class="p">(</span><span class="n">_MoeLoadBalancerConfigBase</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Configure per-layer dynamic EPLB with Halo-Q scheduling."""</span>
+<span class="w">    </span><span class="sd">"""Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling."""</span>
 
     <span class="n">mode</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"per_layer_dynamic"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="s2">"per_layer_dynamic"</span><span class="p">,</span>
@@ -3594,15 +3633,51 @@ window.runMermaid = runMermaid;</script>
     <span class="n">auxiliary_sms</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
         <span class="n">ge</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
-        <span class="n">le</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="n">_HALO_R_MAX_AUXILIARY_SMS</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count."</span><span class="p">,</span>
+        <span class="s2">"Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">helper_slot_mode</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"per_layer_resident"</span><span class="p">,</span> <span class="s2">"shared_banks"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
-        <span class="n">default</span><span class="o">=</span><span class="s2">"per_layer_resident"</span><span class="p">,</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"shared_banks"</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass."</span><span class="p">,</span>
+        <span class="s2">"Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">planner</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"halo_q"</span><span class="p">,</span> <span class="s2">"halo_r"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"halo_q"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_planner_auxiliary_sms</span><span class="p">(</span>
+            <span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'MoePerLayerDynamicLoadBalancerConfig'</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Check each planner's needs on the shared per-layer fields and resolve its defaults.</span>
+
+<span class="sd">        HALO-Q's TMA copy runs on at most 8 SMs; an unset `auxiliary_sms`</span>
+<span class="sd">        keeps the field default of 4 and an unset `helper_slot_mode` the field</span>
+<span class="sd">        default, `shared_banks`. HALO-R's scheduler plans on CTA 0 while the</span>
+<span class="sd">        other CTAs map routes; an unset `auxiliary_sms` gives its relay copy 16</span>
+<span class="sd">        SMs, and an unset `helper_slot_mode` is `per_layer_resident`. Values the</span>
+<span class="sd">        user set are kept.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">planner</span> <span class="o">!=</span> <span class="s2">"halo_r"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_sms</span> <span class="o">&gt;</span> <span class="n">_HALO_Q_MAX_AUXILIARY_SMS</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"`planner: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">planner</span><span class="si">}</span><span class="s2">` supports `auxiliary_sms` up to "</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">_HALO_Q_MAX_AUXILIARY_SMS</span><span class="si">}</span><span class="s2">; got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_sms</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">if</span> <span class="s2">"auxiliary_sms"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_fields_set</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_sms</span> <span class="o">=</span> <span class="n">_HALO_R_DEFAULT_AUXILIARY_SMS</span>
+            <span class="c1"># The resolved default stays unset, like HALO-Q's field default.</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">model_fields_set</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="s2">"auxiliary_sms"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="s2">"helper_slot_mode"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_fields_set</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">helper_slot_mode</span> <span class="o">=</span> <span class="n">_HALO_R_DEFAULT_HELPER_SLOT_MODE</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">model_fields_set</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="s2">"helper_slot_mode"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_sms</span> <span class="o">&lt;</span> <span class="n">_HALO_R_MIN_AUXILIARY_SMS</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"`planner: halo_r` requires `auxiliary_sms` &gt;= "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">_HALO_R_MIN_AUXILIARY_SMS</span><span class="si">}</span><span class="s2">; got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_sms</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">validate_expert_capacity</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">num_experts</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Validate that every EP rank has at least one helper slot."""</span>
@@ -3618,6 +3693,14 @@ window.runMermaid = runMermaid;</script>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"`num_slots` (</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span><span class="si">}</span><span class="s2">) must exceed `num_experts` "</span>
                 <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="n">num_experts</span><span class="si">}</span><span class="s2">) for per-layer dynamic EPLB."</span><span class="p">)</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry</span><span class="w"> </span><span class="kn">import</span> \
+            <span class="n">PER_LAYER_DYNAMIC_PLANNERS</span>
+        <span class="n">validate_config</span> <span class="o">=</span> <span class="n">PER_LAYER_DYNAMIC_PLANNERS</span><span class="p">[</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">planner</span><span class="p">]</span><span class="o">.</span><span class="n">validate_config</span>
+        <span class="k">if</span> <span class="n">validate_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">validate_config</span><span class="p">(</span><span class="n">num_slots</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span><span class="p">,</span>
+                            <span class="n">num_experts</span><span class="o">=</span><span class="n">num_experts</span><span class="p">,</span>
+                            <span class="n">ep_size</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span><span class="p">)</span>
 
 
 <span class="n">MoeLoadBalancerConfigType</span> <span class="o">=</span> <span class="n">Annotated</span><span class="p">[</span>
@@ -6067,6 +6150,16 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"decode pass over context and block, on SM100/SM103/SM107. Which "</span>
         <span class="s2">"kernel each name selects: MLADSparkForCausalLM."</span><span class="p">)</span>
 
+    <span class="c1"># Checkpoint adapters own the model-specific draft metadata. These runtime</span>
+    <span class="c1"># attributes travel with the resolved config but are not public arguments.</span>
+    <span class="n">_draft_model_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">=</span> <span class="n">PrivateAttr</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+    <span class="n">_draft_weights_in_target</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">PrivateAttr</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">needs_separate_draft_weights</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="c1"># Weight ownership is independent of the worker and its KV-cache layout.</span>
+        <span class="k">return</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_draft_weights_in_target</span>
+
 <div class="viewcode-block" id="DSparkDecodingConfig.validate_ancestral_draft_sampling">
 <a class="viewcode-back" href="../../../llm-api/reference/DSparkDecodingConfig.html#tensorrt_llm.llmapi.DSparkDecodingConfig.validate_ancestral_draft_sampling">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
@@ -6309,8 +6402,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        DSpark ships in two shapes, and they need different runtime plumbing:</span>
 
 <span class="sd">        - embedded: the draft is the ``mtp.*`` namespace of the *target*</span>
-<span class="sd">          checkpoint, built from full target decoder blocks, and served by</span>
-<span class="sd">          ``DSv4DSparkWorker`` with its own rolling captured-context window.</span>
+<span class="sd">          checkpoint. The V4 worker uses a rolling captured-context window,</span>
+<span class="sd">          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.</span>
 <span class="sd">        - standalone: the draft is its own checkpoint with a registry-resolved</span>
 <span class="sd">          backbone, served by ``DFlashWorker`` and its paged draft KV cache.</span>
 
@@ -6596,7 +6689,7 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RuntimeMemoryStatus">
 <a class="viewcode-back" href="../../../llm-api/reference/RuntimeMemoryStatus.html#tensorrt_llm.llmapi.RuntimeMemoryStatus">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RuntimeMemoryStatus</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Status of runtime memory managed by sleep and wakeup."""</span>
+<span class="w">    </span><span class="sd">"""Runtime-memory admission state and its terminal failure category."""</span>
 
     <span class="n">state</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"running"</span><span class="p">,</span> <span class="s2">"parking"</span><span class="p">,</span> <span class="s2">"parked"</span><span class="p">,</span> <span class="s2">"waking"</span><span class="p">,</span> <span class="s2">"failed"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">description</span><span class="o">=</span><span class="s2">"Current runtime-memory admission state."</span><span class="p">)</span>
@@ -6604,6 +6697,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">default_factory</span><span class="o">=</span><span class="nb">list</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
         <span class="s2">"Memory tags that remain released, sorted lexicographically by value."</span><span class="p">)</span>
+    <span class="n">failure_reason</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"checkpoint"</span><span class="p">,</span> <span class="s2">"sleep_wakeup"</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Operation category that first closed admission permanently. "</span>
+        <span class="s2">"None means no recorded terminal failure; this is not serving readiness."</span>
+    <span class="p">)</span>
 
 <div class="viewcode-block" id="RuntimeMemoryStatus.sort_parked_tags">
 <a class="viewcode-back" href="../../../llm-api/reference/RuntimeMemoryStatus.html#tensorrt_llm.llmapi.RuntimeMemoryStatus.sort_parked_tags">[docs]</a>
@@ -6649,8 +6747,10 @@ window.runMermaid = runMermaid;</script>
     <span class="n">mode</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"off"</span><span class="p">,</span> <span class="s2">"oom"</span><span class="p">,</span> <span class="s2">"full"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="s2">"oom"</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span><span class="s2">"'oom' reports out-of-memory errors that the executor's "</span>
-        <span class="s2">"own error handling sees and records nothing else; 'full' also "</span>
-        <span class="s2">"records startup, reports when it completes, compares later reports "</span>
+        <span class="s2">"own error handling sees (including matching PyTorch allocator "</span>
+        <span class="s2">"failures escaping startup), with component rows for a matching "</span>
+        <span class="s2">"PyTorch snapshot; 'full' also records startup tags and live-block "</span>
+        <span class="s2">"Python stacks, reports when startup completes, compares later reports "</span>
         <span class="s2">"with that point and reports out-of-memory errors seen anywhere in "</span>
         <span class="s2">"the process; 'off' produces no reports on its own. YAML's unquoted "</span>
         <span class="s2">"off and on (booleans) and 0 and 1 are read as 'off' and 'full'. "</span>
@@ -6662,11 +6762,12 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS."</span><span class="p">)</span>
     <span class="n">record_stacks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-        <span class="n">description</span><span class="o">=</span><span class="s2">"In 'full' mode, record the Python stack of every live "</span>
-        <span class="s2">"PyTorch allocation so that unattributed PyTorch memory is broken "</span>
-        <span class="s2">"down by the code that allocated it. Slows every PyTorch allocation; "</span>
-        <span class="s2">"meant for reproducing a problem. Overridden by "</span>
-        <span class="s2">"TLLM_MEM_MONITOR_STACKS."</span><span class="p">)</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"In 'full' mode, continue recording the Python stack of "</span>
+        <span class="s2">"every live PyTorch allocation while serving (live startup allocations "</span>
+        <span class="s2">"already carry Python stacks in full mode) so that unattributed "</span>
+        <span class="s2">"PyTorch memory is broken down by the code that allocated it. Slows "</span>
+        <span class="s2">"every PyTorch allocation while serving; meant for reproducing a "</span>
+        <span class="s2">"problem. Overridden by TLLM_MEM_MONITOR_STACKS."</span><span class="p">)</span>
     <span class="n">periodic_report_interval_s</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
         <span class="n">ge</span><span class="o">=</span><span class="n">_MEMORY_MONITOR_MIN_PERIODIC_INTERVAL_S</span><span class="p">,</span>
@@ -7327,6 +7428,13 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="kc">False</span>
 
 
+<span class="n">_TURBOQUANT_BITS</span> <span class="o">=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">4</span><span class="p">)</span>
+<span class="n">_NVFP4_COLD_PAGE_OPTIONS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span><span class="s2">"nvfp4_residual_dim"</span><span class="p">,</span> <span class="s2">"scale_checkpoint_path"</span><span class="p">})</span>
+<span class="n">_TURBOQUANT_COLD_PAGE_OPTIONS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span><span class="s2">"turboquant_bits"</span><span class="p">,</span> <span class="s2">"turboquant_seed"</span><span class="p">})</span>
+
+
 <div class="viewcode-block" id="ColdPageQuantizationCompressionConfig">
 <a class="viewcode-back" href="../../../llm-api/reference/ColdPageQuantizationCompressionConfig.html#tensorrt_llm.llmapi.ColdPageQuantizationCompressionConfig">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ColdPageQuantizationCompressionConfig</span><span class="p">(</span><span class="n">KvCacheCompressionConfig</span><span class="p">):</span>
@@ -7334,17 +7442,19 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">algorithm</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"quantization_for_cold_page"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="s2">"quantization_for_cold_page"</span><span class="p">)</span>
-    <span class="n">quant</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"nvfp4"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+    <span class="n">quant</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"nvfp4"</span><span class="p">,</span> <span class="s2">"turboquant"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="s2">"nvfp4"</span><span class="p">,</span>
-        <span class="n">description</span><span class="o">=</span><span class="s2">"Quantization format stored in the compressed cache tier."</span><span class="p">)</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Quantization format stored in the compressed cache tier: nvfp4, or "</span>
+        <span class="s2">"turboquant (prototype) for 2 to 4 bits per value."</span><span class="p">)</span>
     <span class="n">skip_rope_quantization</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
         <span class="s2">"True: preserve the position-encoded (RoPE) part of each K vector in "</span>
-        <span class="s2">"its original active-cache precision and quantize the rest to NVFP4. "</span>
+        <span class="s2">"its original active-cache precision and quantize the rest. "</span>
         <span class="s2">"False (default): quantize both parts, using residual RoPE quantization "</span>
-        <span class="s2">"for DeepSeek-V4 when nvfp4_residual_dim is 64. "</span>
+        <span class="s2">"for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. "</span>
         <span class="s2">"An option to explore; measure its accuracy effect on your model."</span><span class="p">)</span>
     <span class="n">nvfp4_residual_dim</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">64</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
@@ -7379,6 +7489,23 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"sliding-window layer keeps the same tokens (its window is this value plus "</span>
         <span class="s2">"one, with the same sink pages): the high layers would share that layer's "</span>
         <span class="s2">"page group, which the cold-page codec cannot split."</span><span class="p">)</span>
+    <span class="n">turboquant_bits</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">4.0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">json_schema_extra</span><span class="o">=</span><span class="p">{</span><span class="s2">"enum"</span><span class="p">:</span> <span class="nb">list</span><span class="p">(</span><span class="n">_TURBOQUANT_BITS</span><span class="p">)},</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"TurboQuant bits per quantized value (codebook indices), "</span>
+        <span class="s2">"excluding per-vector scales: one of 2, 3, or 4. TurboQuant "</span>
+        <span class="s2">"minimizes the reconstruction error (the paper's TurboQuant-mse)."</span><span class="p">)</span>
+    <span class="n">turboquant_seed</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">5</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"TurboQuant seed of the random rotation matrices; equal seeds give "</span>
+        <span class="s2">"equal matrices in every process. Every seed has the "</span>
+        <span class="s2">"same expected distortion; the default is one under which the "</span>
+        <span class="s2">"all-equal vector, a common structured input, also gets a typical "</span>
+        <span class="s2">"distortion."</span><span class="p">)</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">mixed_precision_high_window</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]]:</span>
@@ -7386,6 +7513,46 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mixed_precision_first_n</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">mixed_precision_last_n</span><span class="p">:</span>
             <span class="k">return</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">mixed_precision_first_n</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mixed_precision_last_n</span><span class="p">)</span>
         <span class="k">return</span> <span class="kc">None</span>
+
+    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"turboquant_bits"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">)</span>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_turboquant_bits</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+        <span class="c1"># bool is an int subclass: reject it rather than read True as 1 bit.</span>
+        <span class="k">if</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="n">value</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_TURBOQUANT_BITS</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"turboquant_bits must be one of 2, 3, or 4, "</span>
+                             <span class="sa">f</span><span class="s2">"got </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_format_options</span><span class="p">(</span>
+            <span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"ColdPageQuantizationCompressionConfig"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Reject the options of the format not selected."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant</span> <span class="o">==</span> <span class="s2">"turboquant"</span><span class="p">:</span>
+            <span class="n">owner</span><span class="p">,</span> <span class="n">unused</span> <span class="o">=</span> <span class="s2">"nvfp4"</span><span class="p">,</span> <span class="n">_NVFP4_COLD_PAGE_OPTIONS</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">owner</span><span class="p">,</span> <span class="n">unused</span> <span class="o">=</span> <span class="s2">"turboquant"</span><span class="p">,</span> <span class="n">_TURBOQUANT_COLD_PAGE_OPTIONS</span>
+        <span class="n">misplaced</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model_fields_set</span> <span class="o">&amp;</span> <span class="n">unused</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">misplaced</span><span class="p">:</span>
+            <span class="n">verb</span> <span class="o">=</span> <span class="s2">"applies"</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">misplaced</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="s2">"apply"</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">misplaced</span><span class="p">)</span><span class="si">}</span><span class="s2"> </span><span class="si">{</span><span class="n">verb</span><span class="si">}</span><span class="s2"> only to "</span>
+                             <span class="sa">f</span><span class="s2">"quant=</span><span class="si">{</span><span class="n">owner</span><span class="si">!r}</span><span class="s2">, not quant=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">quant</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
+
+    <span class="nd">@model_serializer</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"wrap"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_serialize_selected_format</span><span class="p">(</span>
+            <span class="bp">self</span><span class="p">,</span> <span class="n">handler</span><span class="p">:</span> <span class="n">SerializerFunctionWrapHandler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">object</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Leave out the options of the format not selected.</span>
+
+<span class="sd">        They always hold their defaults, and leaving them out keeps a dump</span>
+<span class="sd">        valid input for this class.</span>
+<span class="sd">        """</span>
+        <span class="n">data</span> <span class="o">=</span> <span class="n">handler</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
+        <span class="n">unused</span> <span class="o">=</span> <span class="p">(</span><span class="n">_NVFP4_COLD_PAGE_OPTIONS</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant</span> <span class="o">==</span> <span class="s2">"turboquant"</span> <span class="k">else</span>
+                  <span class="n">_TURBOQUANT_COLD_PAGE_OPTIONS</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">unused</span><span class="p">:</span>
+            <span class="n">data</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">data</span>
 
 <div class="viewcode-block" id="ColdPageQuantizationCompressionConfig.supports_block_reuse">
 <a class="viewcode-back" href="../../../llm-api/reference/ColdPageQuantizationCompressionConfig.html#tensorrt_llm.llmapi.ColdPageQuantizationCompressionConfig.supports_block_reuse">[docs]</a>
@@ -8204,11 +8371,12 @@ window.runMermaid = runMermaid;</script>
 
     <span class="c1"># This is a pure python field, not a pybind field. It is only for the Pytorch backend.</span>
     <span class="n">mamba_ssm_cache_dtype</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span>
-        <span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"float16"</span><span class="p">,</span> <span class="s2">"bfloat16"</span><span class="p">,</span> <span class="s2">"float32"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"float16"</span><span class="p">,</span> <span class="s2">"bfloat16"</span><span class="p">,</span> <span class="s2">"float32"</span><span class="p">,</span> <span class="s2">"int8"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
             <span class="n">default</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
             <span class="n">description</span><span class="o">=</span>
-            <span class="s2">"The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config."</span>
-        <span class="p">)</span>
+            <span class="s2">"The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. "</span>
+            <span class="s2">"'int8' is accepted only when the modeling_v2 target that claims the model declares its "</span>
+            <span class="s2">"state-pool layout; it is refused otherwise."</span><span class="p">)</span>
 
     <span class="c1"># This is a pure python field, not a pybind field. It is only for the Pytorch backend.</span>
     <span class="n">mamba_ssm_stochastic_rounding</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
@@ -10003,6 +10171,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="n">_DEFAULT_PREFILL_CAPTURE_NUM_TOKENS</span> <span class="o">=</span> <span class="p">[</span><span class="mi">2</span><span class="o">**</span><span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">8</span><span class="p">)</span>
                                        <span class="p">]</span> <span class="o">+</span> <span class="p">[</span><span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="mi">3073</span><span class="p">,</span> <span class="mi">256</span><span class="p">)]</span>
+<span class="n">_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS</span> <span class="o">=</span> <span class="mi">8192</span>
 
 
 <div class="viewcode-block" id="TorchCompileConfig">
@@ -11089,8 +11258,9 @@ window.runMermaid = runMermaid;</script>
                 <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">feature</span><span class="si">}</span><span class="s2"> is not supported together with a KV connector."</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">sleep_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">feature</span><span class="si">}</span><span class="s2"> requires KVCacheManagerV2, which does not support "</span>
-                <span class="s2">"sleep_config."</span><span class="p">)</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">feature</span><span class="si">}</span><span class="s2"> with sleep_config is not supported; "</span>
+                <span class="s2">"pool restoration for this configuration has not been qualified."</span>
+            <span class="p">)</span>
         <span class="n">sparse</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">sparse_attention_config</span>
         <span class="k">if</span> <span class="n">sparse</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">sparse</span><span class="o">.</span><span class="n">algorithm</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"dsa"</span><span class="p">,</span>
                                                            <span class="s2">"deepseek_v4"</span><span class="p">):</span>
@@ -11215,11 +11385,6 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        ragged path at all or takes it with a kernel that mis-attributes rows.</span>
 <span class="sd">        A hard error at construction is the only signal that survives.</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="s2">"DSpark confidence scheduling supports only the embedded "</span>
-                <span class="s2">"DeepSeek-V4 draft. Standalone DSpark retains native "</span>
-                <span class="s2">"verification; disable confidence scheduling for that path."</span><span class="p">)</span>
         <span class="n">speculative_config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
         <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">speculative_config</span><span class="p">,</span> <span class="s2">"acceptance_rate_window_size"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
                 <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">speculative_config</span><span class="p">,</span> <span class="s2">"acceptance_rate_threshold"</span><span class="p">,</span>
@@ -11260,6 +11425,14 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"with one uniform speculative stride, which cannot represent "</span>
                 <span class="s2">"packed per-request verify windows. Disable LoRA or disable "</span>
                 <span class="s2">"confidence scheduling."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_locality_domains</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"speculative_config.enable_confidence_scheduling=True does not yet "</span>
+                <span class="s2">"support locality domains. Fork-join attention splits the "</span>
+                <span class="s2">"generation rows between the domains by request, which "</span>
+                <span class="s2">"cannot represent packed per-request verify windows. Set "</span>
+                <span class="s2">"enable_locality_domains=False or disable confidence "</span>
+                <span class="s2">"scheduling."</span><span class="p">)</span>
         <span class="c1"># `fit_ragged_verify_lens` plans against the padded row count and</span>
         <span class="c1"># reserves tokens for the CUDA-graph padding rows, so it presumes those</span>
         <span class="c1"># rows exist. With padding off, `_get_padded_batch` adds none: the batch</span>
@@ -11768,6 +11941,9 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="p">:</span>
                     <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"DSpark max_draft_len must be &gt; 0; got "</span>
                                      <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">.._torch.models.checkpoints.dspark_config</span><span class="w"> </span><span class="kn">import</span> \
+                    <span class="n">resolve_dspark_checkpoint</span>
+                <span class="n">resolve_dspark_checkpoint</span><span class="p">(</span><span class="n">spec_cfg</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">)</span>
                 <span class="c1"># Same convention as MTP (see resolve_mtp_checkpoint_source):</span>
                 <span class="c1"># an unset speculative_model means "the draft lives in the</span>
                 <span class="c1"># target checkpoint". For DSpark that is the embedded</span>
@@ -11961,6 +12137,15 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"checkpoint_format will be set to HF."</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">=</span> <span class="n">CheckpointFormat</span><span class="o">.</span><span class="n">HF</span>
 
+        <span class="n">beam_loader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">==</span> <span class="s2">"beam_nvfp4"</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader</span><span class="w"> </span><span class="kn">import</span> \
+                <span class="n">BeamNvfp4CheckpointLoader</span>
+            <span class="n">beam_loader</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span><span class="p">,</span>
+                                     <span class="n">BeamNvfp4CheckpointLoader</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">beam_loader</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">modeling_v2</span> <span class="o">!=</span> <span class="s2">"require"</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"Beam NVFP4 checkpoint loading requires modeling_v2='require'"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -12071,16 +12256,45 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_per_layer_dynamic_eplb_cuda_graph">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">validate_per_layer_dynamic_eplb_cuda_graph</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Per-layer dynamic EPLB plans cannot be captured in CUDA graphs."""</span>
-        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">moe_config</span><span class="o">.</span><span class="n">load_balancer</span><span class="p">,</span> <span class="s2">"mode"</span><span class="p">,</span>
-                   <span class="kc">None</span><span class="p">)</span> <span class="o">!=</span> <span class="s2">"per_layer_dynamic"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Restrict CUDA graphs with per-layer dynamic EPLB.</span>
+
+<span class="sd">        Decode CUDA graphs are off. Prefill graphs must be breakable, whose</span>
+<span class="sd">        eager breaks leave the MoE layers in captured segments. A planner whose</span>
+<span class="sd">        layers join them through the parent MoE graph (HALO-Q) needs its fixed</span>
+<span class="sd">        capture bucket under attention DP. HALO-R's layer calls hand the device</span>
+<span class="sd">        a constant READY value and route target, so it needs neither.</span>
+<span class="sd">        """</span>
+        <span class="n">load_balancer</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">moe_config</span><span class="o">.</span><span class="n">load_balancer</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">load_balancer</span><span class="p">,</span> <span class="n">MoePerLayerDynamicLoadBalancerConfig</span><span class="p">):</span>
             <span class="k">return</span> <span class="bp">self</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">prefill_cuda_graph_backend</span> <span class="o">!=</span> <span class="n">PrefillCudaGraphBackend</span><span class="o">.</span><span class="n">DISABLED</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">prefill_cuda_graph_backend</span> <span class="o">==</span> <span class="n">PrefillCudaGraphBackend</span><span class="o">.</span><span class="n">PIECEWISE</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="s2">"per-layer dynamic EPLB does not support prefill CUDA graphs"</span><span class="p">)</span>
+                <span class="s2">"per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">prefill_cuda_graph_backend</span> <span class="o">==</span> <span class="n">PrefillCudaGraphBackend</span><span class="o">.</span><span class="n">BREAKABLE</span><span class="p">:</span>
+            <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry</span><span class="w"> </span><span class="kn">import</span> \
+                <span class="n">PER_LAYER_DYNAMIC_PLANNERS</span>
+            <span class="n">planner</span> <span class="o">=</span> <span class="n">PER_LAYER_DYNAMIC_PLANNERS</span><span class="p">[</span><span class="n">load_balancer</span><span class="o">.</span><span class="n">planner</span><span class="p">]</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">planner</span><span class="o">.</span><span class="n">supports_breakable_prefill_cuda_graphs</span><span class="p">:</span>
+                <span class="n">capturable_planners</span> <span class="o">=</span> <span class="s2">" or "</span><span class="o">.</span><span class="n">join</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"planner='</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">'"</span>
+                    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">spec</span> <span class="ow">in</span> <span class="n">PER_LAYER_DYNAMIC_PLANNERS</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="n">spec</span><span class="o">.</span><span class="n">supports_breakable_prefill_cuda_graphs</span><span class="p">)</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"per-layer dynamic EPLB does not support breakable prefill "</span>
+                    <span class="sa">f</span><span class="s2">"CUDA graphs except with </span><span class="si">{</span><span class="n">capturable_planners</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">bucket</span> <span class="o">=</span> <span class="n">_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS</span>
+            <span class="k">if</span> <span class="n">planner</span><span class="o">.</span><span class="n">uses_parent_moe_graph</span> <span class="ow">and</span> <span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">prefill_capture_num_tokens</span> <span class="o">!=</span> <span class="p">[</span><span class="n">bucket</span><span class="p">]</span>
+                    <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_attention_dp</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"per-layer dynamic EPLB with breakable prefill requires "</span>
+                    <span class="sa">f</span><span class="s2">"prefill_capture_num_tokens=[</span><span class="si">{</span><span class="n">bucket</span><span class="si">}</span><span class="s2">] and enable_attention_dp=True"</span>
+                <span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cuda_graph_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"per-layer dynamic EPLB does not support CUDA "</span>
-                           <span class="s2">"graphs; setting cuda_graph_config to None."</span><span class="p">)</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+                <span class="s2">"per-layer dynamic EPLB does not support decode CUDA "</span>
+                <span class="s2">"graphs; setting cuda_graph_config to None."</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">cuda_graph_config</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
@@ -12538,9 +12752,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       

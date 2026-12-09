@@ -31,6 +31,7 @@ _____________
    llm_sampling
    llm_kv_cache_connector_adp
    llm_lmcache_connector
+   eval_gsm8k
 
 Slurm
 _____

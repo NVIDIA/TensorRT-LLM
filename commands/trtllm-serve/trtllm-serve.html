@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -379,6 +379,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -407,6 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -419,6 +421,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -555,6 +558,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -577,12 +581,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -594,6 +601,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -601,13 +609,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -772,8 +780,10 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 <p class="admonition-title">Note</p>
 <ul class="simple">
 <li><p>Pass <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span> <span class="pre">1</span></code> (or set <code class="docutils literal notranslate"><span class="pre">num_serve_frontends:</span> <span class="pre">1</span></code> in the <code class="docutils literal notranslate"><span class="pre">--config</span></code> YAML) to run a single frontend.</p></li>
-<li><p>The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With <code class="docutils literal notranslate"><span class="pre">--port</span> <span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">--report_addr</span></code>, <code class="docutils literal notranslate"><span class="pre">orchestrator_type</span></code> (<code class="docutils literal notranslate"><span class="pre">rpc</span></code> / <code class="docutils literal notranslate"><span class="pre">ray</span></code>), <code class="docutils literal notranslate"><span class="pre">enable_resource_governor</span></code> or <code class="docutils literal notranslate"><span class="pre">--enable_sleep_mode</span></code> it falls back to one frontend and logs why; an explicit <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span></code> greater than 1 fails instead. <code class="docutils literal notranslate"><span class="pre">--grpc</span></code> also keeps one frontend unless <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span></code> is given (only <code class="docutils literal notranslate"><span class="pre">--grpc-protocol</span> <span class="pre">openengine</span></code> supports more).</p></li>
-<li><p>Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>, <code class="docutils literal notranslate"><span class="pre">/kv_cache_events</span></code>, profiling and the Anthropic batches API to it, and <code class="docutils literal notranslate"><span class="pre">/prometheus/metrics</span></code> covers every frontend. Per-process state is not shared: the stateful Responses API store (<code class="docutils literal notranslate"><span class="pre">store</span></code> / <code class="docutils literal notranslate"><span class="pre">previous_response_id</span></code>) is disabled, <code class="docutils literal notranslate"><span class="pre">/health</span></code> describes the frontend that answered, and each frontend writes its own per-request perf metrics file.</p></li>
+<li><p>The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With <code class="docutils literal notranslate"><span class="pre">--port</span> <span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">--report_addr</span></code>, <code class="docutils literal notranslate"><span class="pre">orchestrator_type</span></code> (<code class="docutils literal notranslate"><span class="pre">rpc</span></code> / <code class="docutils literal notranslate"><span class="pre">ray</span></code>), <code class="docutils literal notranslate"><span class="pre">enable_resource_governor</span></code>, <code class="docutils literal notranslate"><span class="pre">--enable_sleep_mode</span></code> or <code class="docutils literal notranslate"><span class="pre">--enable_checkpoint_mode</span></code> it falls back to one frontend and logs why; an explicit <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span></code> greater than 1 fails instead. <code class="docutils literal notranslate"><span class="pre">--grpc</span></code> also keeps one frontend unless <code class="docutils literal notranslate"><span class="pre">--num_serve_frontends</span></code> is given (only <code class="docutils literal notranslate"><span class="pre">--grpc-protocol</span> <span class="pre">openengine</span></code> supports more).</p></li>
+<li><p>Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>, <code class="docutils literal notranslate"><span class="pre">/kv_cache_events</span></code>, profiling and the Anthropic batches API to it, and <code class="docutils literal notranslate"><span class="pre">/prometheus/metrics</span></code> covers every frontend. Per-process state is not shared: the stateful Responses API store (<code class="docutils literal notranslate"><span class="pre">store</span></code> / <code class="docutils literal notranslate"><span class="pre">previous_response_id</span></code>) is disabled, <code class="docutils literal notranslate"><span class="pre">/health</span></code> checks the frontend that answered as well as shared startup readiness when affinity is enabled, and each frontend writes its own per-request perf metrics file.</p></li>
+<li><p>Attached HTTP frontends accept requests only after the launcher answers <code class="docutils literal notranslate"><span class="pre">/health</span></code> (any HTTP status, so authentication middleware does not block startup), and exit if the launcher exits first. <code class="docutils literal notranslate"><span class="pre">TLLM_FRONTEND_READY_TIMEOUT</span></code> (300 seconds by default) bounds each launcher-owned wait for the attached frontends to initialize and, with frontend affinity enabled, for all their ports to listen. With affinity enabled, <code class="docutils literal notranslate"><span class="pre">/health</span></code> does not report 200 on any frontend until this wait completes, for static disaggregated configurations as well as disaggregated-cluster registration. It does not impose a separate deadline on an attached frontend waiting for the launcher. After startup, an attached frontend shuts down if the launcher’s <code class="docutils literal notranslate"><span class="pre">/health</span></code> fails three consecutive checks after it has once returned 200.</p></li>
+<li><p>During serving, forwarding has a 120-second timeout. A forwarding timeout returns HTTP 504 with <code class="docutils literal notranslate"><span class="pre">x-should-retry:</span> <span class="pre">false</span></code>, but the request may still execute; this is not cancellation or an exactly-once guarantee. Clients that ignore the header or retry manually can repeat an operation. A late <code class="docutils literal notranslate"><span class="pre">/kv_cache_events</span></code> or <code class="docutils literal notranslate"><span class="pre">/metrics</span></code> call can consume data without delivering it to the caller.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">SO_REUSEPORT</span></code> would also let a second server of the same user join the port and take part of its traffic, so the launcher refuses a port that another server already uses.</p></li>
 <li><p>Every extra frontend is a full Python process that imports TensorRT LLM and loads the tokenizer, so budget host memory accordingly.</p></li>
 </ul>
@@ -922,6 +932,7 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 <span class="w">    </span>--config<span class="w"> </span>./config.yml
 </pre></div>
 </div>
+<p>For Cosmos3 Reasoner text, image and video requests, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/models/core/cosmos3">Cosmos3 Reasoner serving examples</a>. Start with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">&lt;model&gt;</span></code> without VisualGen flags. For static-FP8 Nano and Super checkpoints, include the root <code class="docutils literal notranslate"><span class="pre">hf_quant_config.json</span></code> alongside the checkpoint weights.</p>
 </section>
 <section id="multimodal-chat-api">
 <h3>Multimodal Chat API<a class="headerlink" href="#multimodal-chat-api" title="Link to this heading">#</a></h3>
@@ -1453,6 +1464,29 @@ aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.</p>
 </section>
+<section id="speculative-decoding-counters">
+<h3>Speculative decoding counters<a class="headerlink" href="#speculative-decoding-counters" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">trtllm_spec_decode_num_drafts_total</span></code> counts request verification rounds that
+contain draft tokens. Together with <code class="docutils literal notranslate"><span class="pre">trtllm_spec_decode_num_accepted_tokens_total</span></code>,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>(
+  1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+    / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+)
+and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) &gt; 0)
+</pre></div>
+</div>
+<p>The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 <code class="docutils literal notranslate"><span class="pre">specDecodingStats</span></code> report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.</p>
+<p>With attention DP, the Prometheus collector updates these three counters from
+rank 0’s speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0’s requests.</p>
+</section>
 </section>
 <section id="runtime-profiling-endpoints">
 <span id="id2"></span><h2>Runtime Profiling Endpoints<a class="headerlink" href="#runtime-profiling-endpoints" title="Link to this heading">#</a></h2>
@@ -1768,19 +1802,19 @@ Single-GPU only: the command does not expose tensor/pipeline parallelism.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-host">
 <span class="sig-name descname"><span class="pre">--host</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;host&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-host" title="Link to this definition">#</a></dt>
-<dd><p>Hostname of the server.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Hostname of the server.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-port">
 <span class="sig-name descname"><span class="pre">--port</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;port&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-port" title="Link to this definition">#</a></dt>
-<dd><p>Port of the server.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Port of the server.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-log_level">
 <span class="sig-name descname"><span class="pre">--log_level</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;log_level&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-log_level" title="Link to this definition">#</a></dt>
-<dd><p>The logging level.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> The logging level.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
 <dd class="field-odd"><p>internal_error | error | warning | info | verbose | debug | trace</p>
@@ -1791,55 +1825,55 @@ Single-GPU only: the command does not expose tensor/pipeline parallelism.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_batch_size">
 <span class="sig-name descname"><span class="pre">--max_batch_size</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_batch_size&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_batch_size" title="Link to this definition">#</a></dt>
-<dd><p>Maximum batch size coalesced into a single encode() call.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Maximum batch size coalesced into a single encode() call.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_num_tokens">
 <span class="sig-name descname"><span class="pre">--max_num_tokens</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_num_tokens&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_num_tokens" title="Link to this definition">#</a></dt>
-<dd><p>Maximum number of batched input tokens in each encode() call.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Maximum number of batched input tokens in each encode() call.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_queue_delay">
 <span class="sig-name descname"><span class="pre">--max_queue_delay</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_delay&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_queue_delay" title="Link to this definition">#</a></dt>
-<dd><p>Dynamic-batching hold window in seconds: how long an incoming request waits for others to join its batch before being dispatched (mirrors Triton’s max_queue_delay_microseconds).</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Dynamic-batching hold window in seconds: how long an incoming request waits for others to join its batch before being dispatched (mirrors Triton’s max_queue_delay_microseconds).</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_queue_size">
 <span class="sig-name descname"><span class="pre">--max_queue_size</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_size&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_queue_size" title="Link to this definition">#</a></dt>
-<dd><p>Maximum number of in-flight queued requests; further requests are rejected with HTTP 429 (mirrors Triton’s max_queue_size).</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Maximum number of in-flight queued requests; further requests are rejected with HTTP 429 (mirrors Triton’s max_queue_size).</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-trust_remote_code">
 <span class="sig-name descname"><span class="pre">--trust_remote_code</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-trust_remote_code" title="Link to this definition">#</a></dt>
-<dd><p>Flag for HF transformers.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Flag for HF transformers.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-config">
 <span id="cmdoption-trtllm-serve-embeddings-extra_llm_api_options"></span><span class="sig-name descname"><span class="pre">--config</span></span><span class="sig-prename descclassname"></span><span class="sig-prename descclassname"><span class="pre">,</span> </span><span class="sig-name descname"><span class="pre">--extra_llm_api_options</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;extra_llm_api_options&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-config" title="Link to this definition">#</a></dt>
-<dd><p>Path to a YAML configuration file. Explicit CLI flags take precedence over values in this file.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Path to a YAML configuration file. Explicit CLI flags take precedence over values in this file.</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-hf_revision">
 <span id="cmdoption-trtllm-serve-embeddings-revision"></span><span class="sig-name descname"><span class="pre">--hf_revision</span></span><span class="sig-prename descclassname"></span><span class="sig-prename descclassname"><span class="pre">,</span> </span><span class="sig-name descname"><span class="pre">--revision</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;revision&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-hf_revision" title="Link to this definition">#</a></dt>
-<dd><p>The revision to use for the HuggingFace model (branch name, tag name, or commit id).</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> The revision to use for the HuggingFace model (branch name, tag name, or commit id).</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-metadata_server_config_file">
 <span class="sig-name descname"><span class="pre">--metadata_server_config_file</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;metadata_server_config_file&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-metadata_server_config_file" title="Link to this definition">#</a></dt>
-<dd><p>Path to metadata server config file</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Path to metadata server config file</p>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-telemetry">
 <span id="cmdoption-trtllm-serve-embeddings-no-telemetry"></span><span class="sig-name descname"><span class="pre">--telemetry</span></span><span class="sig-prename descclassname"></span><span class="sig-prename descclassname"><span class="pre">,</span> </span><span class="sig-name descname"><span class="pre">--no-telemetry</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-telemetry" title="Link to this definition">#</a></dt>
-<dd><p>Enable or disable anonymous usage telemetry collection.</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Enable or disable anonymous usage telemetry collection.</p>
 </dd></dl>
 
 <p class="rubric">Arguments</p>
@@ -2417,7 +2451,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for reasoning models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3_5 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | kimi_k31 | musespark</p>
+<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3_5 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | mistral_large_4 | musespark | inkling</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2428,7 +2462,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for tool models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | glm4 | glm47 | minimax_m2 | minimax_m3 | musespark | poolside_v1</p>
+<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | inkling | glm4 | glm47 | minimax_m2 | minimax_m3 | mistral_large_4 | musespark | poolside_v1</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2583,6 +2617,12 @@ wrote them.</p>
 </dd></dl>
 
 <dl class="std option">
+<dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-enable_checkpoint_mode">
+<span class="sig-name descname"><span class="pre">--enable_checkpoint_mode</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-enable_checkpoint_mode" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Enable experimental resident checkpoint lifecycle and authenticated control endpoints.</p>
+</dd></dl>
+
+<dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-enable_sleep_mode">
 <span class="sig-name descname"><span class="pre">--enable_sleep_mode</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-enable_sleep_mode" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Enable runtime-memory checkpointing and authenticated HTTP control endpoints.</p>
@@ -2675,6 +2715,7 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#queue-statistics">Queue statistics</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#records-without-a-forward-pass">Records without a forward pass</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-dp-statistics">Attention-DP statistics</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#speculative-decoding-counters">Speculative decoding counters</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-profiling-endpoints">Runtime Profiling Endpoints</a><ul class="nav section-nav flex-column">
@@ -2790,9 +2831,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       

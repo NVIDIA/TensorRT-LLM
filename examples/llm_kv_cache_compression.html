@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -375,6 +375,7 @@
 <li class="toctree-l2"><a class="reference internal" href="llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -403,6 +404,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -415,6 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -551,6 +554,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -573,12 +577,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -590,6 +597,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -597,13 +605,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -697,7 +705,7 @@
                   
   <section id="kv-cache-compression">
 <h1>KV Cache Compression<a class="headerlink" href="#kv-cache-compression" title="Link to this heading">#</a></h1>
-<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/d4314fac700084dddd87118c0570dc5732df2e1e/examples/llm-api/llm_kv_cache_compression.py">NVIDIA/TensorRT-LLM</a>.</p>
+<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/1921d69f852a4cae110b7414739a24e1d5f8d818/examples/llm-api/llm_kv_cache_compression.py">NVIDIA/TensorRT-LLM</a>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="linenos">  1</span><span class="c1"># SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</span>
 <span class="linenos">  2</span><span class="c1"># SPDX-License-Identifier: Apache-2.0</span>
 <span class="linenos">  3</span><span class="c1">#</span>
@@ -714,8 +722,8 @@
 <span class="linenos"> 14</span><span class="c1"># limitations under the License.</span>
 <span class="linenos"> 15</span><span class="sa">r</span><span class="sd">"""Configure KV cache compression with TensorRT-LLM.</span>
 <span class="linenos"> 16</span>
-<span class="linenos"> 17</span><span class="sd">This example shows the two available compression methods. Currently, only one</span>
-<span class="linenos"> 18</span><span class="sd">KV cache compression method can be enabled for each LLM instance.</span>
+<span class="linenos"> 17</span><span class="sd">This example shows the available compression methods. Currently, only one KV</span>
+<span class="linenos"> 18</span><span class="sd">cache compression method can be enabled for each LLM instance.</span>
 <span class="linenos"> 19</span>
 <span class="linenos"> 20</span><span class="sd">NVFP4 cold-page quantization</span>
 <span class="linenos"> 21</span><span class="sd">----------------------------</span>
@@ -731,121 +739,169 @@
 <span class="linenos"> 31</span><span class="sd">A short request can remain entirely on the GPU. Use a workload with enough KV</span>
 <span class="linenos"> 32</span><span class="sd">pressure to trigger offload when validating the cold-page codec path.</span>
 <span class="linenos"> 33</span>
-<span class="linenos"> 34</span><span class="sd">TriAttention</span>
-<span class="linenos"> 35</span><span class="sd">------------</span>
-<span class="linenos"> 36</span><span class="sd">TriAttention periodically evicts less important decode tokens. It requires an</span>
-<span class="linenos"> 37</span><span class="sd">offline calibration file produced for the selected model.</span>
-<span class="linenos"> 38</span>
-<span class="linenos"> 39</span><span class="sd">```bash</span>
-<span class="linenos"> 40</span><span class="sd">python llm_kv_cache_compression.py \</span>
-<span class="linenos"> 41</span><span class="sd">    --compression-method triattention \</span>
-<span class="linenos"> 42</span><span class="sd">    --model Qwen/Qwen3-8B \</span>
-<span class="linenos"> 43</span><span class="sd">    --calibration-path /path/to/qwen3-8b-calibration.pt</span>
-<span class="linenos"> 44</span><span class="sd">```</span>
-<span class="linenos"> 45</span><span class="sd">"""</span>
-<span class="linenos"> 46</span>
-<span class="linenos"> 47</span><span class="kn">import</span><span class="w"> </span><span class="nn">argparse</span>
-<span class="linenos"> 48</span>
-<span class="linenos"> 49</span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span><span class="p">,</span> <span class="n">SamplingParams</span>
-<span class="linenos"> 50</span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-<span class="linenos"> 51</span>    <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">,</span>
-<span class="linenos"> 52</span>    <span class="n">KvCacheConfig</span><span class="p">,</span>
-<span class="linenos"> 53</span>    <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">,</span>
-<span class="linenos"> 54</span><span class="p">)</span>
-<span class="linenos"> 55</span>
-<span class="linenos"> 56</span><span class="n">_DEFAULT_MODELS</span> <span class="o">=</span> <span class="p">{</span>
-<span class="linenos"> 57</span>    <span class="s2">"nvfp4-cold-page"</span><span class="p">:</span> <span class="s2">"Qwen/Qwen3.5-4B"</span><span class="p">,</span>
-<span class="linenos"> 58</span>    <span class="s2">"triattention"</span><span class="p">:</span> <span class="s2">"Qwen/Qwen3-8B"</span><span class="p">,</span>
-<span class="linenos"> 59</span><span class="p">}</span>
+<span class="linenos"> 34</span><span class="sd">TurboQuant cold-page quantization</span>
+<span class="linenos"> 35</span><span class="sd">---------------------------------</span>
+<span class="linenos"> 36</span><span class="sd">Like NVFP4 cold pages, Attention KV keeps its runtime dtype on the GPU, and</span>
+<span class="linenos"> 37</span><span class="sd">KVCacheManagerV2 encodes a Page with TurboQuant only while the Page resides in</span>
+<span class="linenos"> 38</span><span class="sd">Host or Disk storage. TurboQuant stores 2 to 4 bits per value and runs on GPUs</span>
+<span class="linenos"> 39</span><span class="sd">with compute capability 8.0 or newer.</span>
+<span class="linenos"> 40</span>
+<span class="linenos"> 41</span><span class="sd">```bash</span>
+<span class="linenos"> 42</span><span class="sd">python llm_kv_cache_compression.py \</span>
+<span class="linenos"> 43</span><span class="sd">    --compression-method turboquant-cold-page \</span>
+<span class="linenos"> 44</span><span class="sd">    --model Qwen/Qwen3-8B \</span>
+<span class="linenos"> 45</span><span class="sd">    --turboquant-bits 3</span>
+<span class="linenos"> 46</span><span class="sd">```</span>
+<span class="linenos"> 47</span>
+<span class="linenos"> 48</span><span class="sd">TriAttention</span>
+<span class="linenos"> 49</span><span class="sd">------------</span>
+<span class="linenos"> 50</span><span class="sd">TriAttention periodically evicts less important decode tokens. It requires an</span>
+<span class="linenos"> 51</span><span class="sd">offline calibration file produced for the selected model.</span>
+<span class="linenos"> 52</span>
+<span class="linenos"> 53</span><span class="sd">```bash</span>
+<span class="linenos"> 54</span><span class="sd">python llm_kv_cache_compression.py \</span>
+<span class="linenos"> 55</span><span class="sd">    --compression-method triattention \</span>
+<span class="linenos"> 56</span><span class="sd">    --model Qwen/Qwen3-8B \</span>
+<span class="linenos"> 57</span><span class="sd">    --calibration-path /path/to/qwen3-8b-calibration.pt</span>
+<span class="linenos"> 58</span><span class="sd">```</span>
+<span class="linenos"> 59</span><span class="sd">"""</span>
 <span class="linenos"> 60</span>
-<span class="linenos"> 61</span>
-<span class="linenos"> 62</span><span class="k">def</span><span class="w"> </span><span class="nf">_generate</span><span class="p">(</span>
-<span class="linenos"> 63</span>    <span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
-<span class="linenos"> 64</span>    <span class="n">kv_cache_config</span><span class="p">:</span> <span class="n">KvCacheConfig</span><span class="p">,</span>
-<span class="linenos"> 65</span>    <span class="n">compression_config</span><span class="p">:</span> <span class="n">ColdPageQuantizationCompressionConfig</span>
-<span class="linenos"> 66</span>    <span class="o">|</span> <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">,</span>
-<span class="linenos"> 67</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos"> 68</span>    <span class="k">with</span> <span class="n">LLM</span><span class="p">(</span>
-<span class="linenos"> 69</span>        <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
-<span class="linenos"> 70</span>        <span class="n">backend</span><span class="o">=</span><span class="s2">"pytorch"</span><span class="p">,</span>
-<span class="linenos"> 71</span>        <span class="n">trust_remote_code</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-<span class="linenos"> 72</span>        <span class="n">max_seq_len</span><span class="o">=</span><span class="mi">4096</span><span class="p">,</span>
-<span class="linenos"> 73</span>        <span class="n">max_batch_size</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
-<span class="linenos"> 74</span>        <span class="n">kv_cache_config</span><span class="o">=</span><span class="n">kv_cache_config</span><span class="p">,</span>
-<span class="linenos"> 75</span>        <span class="n">kv_cache_compression_config</span><span class="o">=</span><span class="n">compression_config</span><span class="p">,</span>
-<span class="linenos"> 76</span>    <span class="p">)</span> <span class="k">as</span> <span class="n">llm</span><span class="p">:</span>
-<span class="linenos"> 77</span>        <span class="n">outputs</span> <span class="o">=</span> <span class="n">llm</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
-<span class="linenos"> 78</span>            <span class="p">[</span><span class="s2">"Explain why prefix caching helps agentic workloads."</span><span class="p">],</span>
-<span class="linenos"> 79</span>            <span class="n">SamplingParams</span><span class="p">(</span><span class="n">max_tokens</span><span class="o">=</span><span class="mi">128</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="mf">0.0</span><span class="p">),</span>
-<span class="linenos"> 80</span>        <span class="p">)</span>
-<span class="linenos"> 81</span>        <span class="nb">print</span><span class="p">(</span><span class="n">outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">text</span><span class="p">)</span>
-<span class="linenos"> 82</span>
-<span class="linenos"> 83</span>
-<span class="linenos"> 84</span><span class="k">def</span><span class="w"> </span><span class="nf">run_nvfp4_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos"> 85</span><span class="w">    </span><span class="sd">"""Keep active KV unchanged and quantize only Host/Disk Pages."""</span>
-<span class="linenos"> 86</span>    <span class="n">_generate</span><span class="p">(</span>
-<span class="linenos"> 87</span>        <span class="n">model</span><span class="p">,</span>
-<span class="linenos"> 88</span>        <span class="n">KvCacheConfig</span><span class="p">(</span>
-<span class="linenos"> 89</span>            <span class="n">use_kv_cache_manager_v2</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-<span class="linenos"> 90</span>            <span class="n">dtype</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
-<span class="linenos"> 91</span>            <span class="n">host_cache_size</span><span class="o">=</span><span class="mi">8</span> <span class="o">&lt;&lt;</span> <span class="mi">30</span><span class="p">,</span>
-<span class="linenos"> 92</span>        <span class="p">),</span>
-<span class="linenos"> 93</span>        <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">(</span><span class="n">quant</span><span class="o">=</span><span class="s2">"nvfp4"</span><span class="p">),</span>
-<span class="linenos"> 94</span>    <span class="p">)</span>
-<span class="linenos"> 95</span>
-<span class="linenos"> 96</span>
-<span class="linenos"> 97</span><span class="k">def</span><span class="w"> </span><span class="nf">run_triattention</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">calibration_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos"> 98</span><span class="w">    </span><span class="sd">"""Periodically compact decode KV using offline calibration."""</span>
-<span class="linenos"> 99</span>    <span class="n">_generate</span><span class="p">(</span>
-<span class="linenos">100</span>        <span class="n">model</span><span class="p">,</span>
-<span class="linenos">101</span>        <span class="n">KvCacheConfig</span><span class="p">(</span>
-<span class="linenos">102</span>            <span class="n">use_kv_cache_manager_v2</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-<span class="linenos">103</span>            <span class="n">enable_block_reuse</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-<span class="linenos">104</span>            <span class="n">dtype</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
-<span class="linenos">105</span>        <span class="p">),</span>
-<span class="linenos">106</span>        <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">(</span>
-<span class="linenos">107</span>            <span class="n">budget</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
-<span class="linenos">108</span>            <span class="n">beta</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span>
-<span class="linenos">109</span>            <span class="n">eviction_mode</span><span class="o">=</span><span class="s2">"union"</span><span class="p">,</span>
-<span class="linenos">110</span>            <span class="n">calibration_path</span><span class="o">=</span><span class="n">calibration_path</span><span class="p">,</span>
-<span class="linenos">111</span>        <span class="p">),</span>
-<span class="linenos">112</span>    <span class="p">)</span>
-<span class="linenos">113</span>
-<span class="linenos">114</span>
-<span class="linenos">115</span><span class="k">def</span><span class="w"> </span><span class="nf">parse_arguments</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">argparse</span><span class="o">.</span><span class="n">Namespace</span><span class="p">:</span>
-<span class="linenos">116</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">()</span>
-<span class="linenos">117</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">118</span>        <span class="s2">"--compression-method"</span><span class="p">,</span>
-<span class="linenos">119</span>        <span class="n">choices</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="n">_DEFAULT_MODELS</span><span class="p">),</span>
-<span class="linenos">120</span>        <span class="n">default</span><span class="o">=</span><span class="s2">"nvfp4-cold-page"</span><span class="p">,</span>
-<span class="linenos">121</span>    <span class="p">)</span>
-<span class="linenos">122</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">123</span>        <span class="s2">"--model"</span><span class="p">,</span>
-<span class="linenos">124</span>        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-<span class="linenos">125</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"Model path or Hugging Face ID. Each method has a default model."</span><span class="p">,</span>
-<span class="linenos">126</span>    <span class="p">)</span>
-<span class="linenos">127</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">128</span>        <span class="s2">"--calibration-path"</span><span class="p">,</span>
-<span class="linenos">129</span>        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-<span class="linenos">130</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"TriAttention calibration .pt produced for the selected model."</span><span class="p">,</span>
-<span class="linenos">131</span>    <span class="p">)</span>
-<span class="linenos">132</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_args</span><span class="p">()</span>
-<span class="linenos">133</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">compression_method</span> <span class="o">==</span> <span class="s2">"triattention"</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">calibration_path</span><span class="p">:</span>
-<span class="linenos">134</span>        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"--calibration-path is required for TriAttention"</span><span class="p">)</span>
-<span class="linenos">135</span>    <span class="k">return</span> <span class="n">args</span>
-<span class="linenos">136</span>
-<span class="linenos">137</span>
-<span class="linenos">138</span><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">139</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parse_arguments</span><span class="p">()</span>
-<span class="linenos">140</span>    <span class="n">model</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span> <span class="ow">or</span> <span class="n">_DEFAULT_MODELS</span><span class="p">[</span><span class="n">args</span><span class="o">.</span><span class="n">compression_method</span><span class="p">]</span>
-<span class="linenos">141</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">compression_method</span> <span class="o">==</span> <span class="s2">"nvfp4-cold-page"</span><span class="p">:</span>
-<span class="linenos">142</span>        <span class="n">run_nvfp4_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
-<span class="linenos">143</span>    <span class="k">else</span><span class="p">:</span>
-<span class="linenos">144</span>        <span class="n">run_triattention</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">calibration_path</span><span class="p">)</span>
-<span class="linenos">145</span>
+<span class="linenos"> 61</span><span class="kn">import</span><span class="w"> </span><span class="nn">argparse</span>
+<span class="linenos"> 62</span>
+<span class="linenos"> 63</span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span><span class="p">,</span> <span class="n">SamplingParams</span>
+<span class="linenos"> 64</span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+<span class="linenos"> 65</span>    <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">,</span>
+<span class="linenos"> 66</span>    <span class="n">KvCacheConfig</span><span class="p">,</span>
+<span class="linenos"> 67</span>    <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">,</span>
+<span class="linenos"> 68</span><span class="p">)</span>
+<span class="linenos"> 69</span>
+<span class="linenos"> 70</span><span class="n">_DEFAULT_MODELS</span> <span class="o">=</span> <span class="p">{</span>
+<span class="linenos"> 71</span>    <span class="s2">"nvfp4-cold-page"</span><span class="p">:</span> <span class="s2">"Qwen/Qwen3.5-4B"</span><span class="p">,</span>
+<span class="linenos"> 72</span>    <span class="s2">"turboquant-cold-page"</span><span class="p">:</span> <span class="s2">"Qwen/Qwen3-8B"</span><span class="p">,</span>
+<span class="linenos"> 73</span>    <span class="s2">"triattention"</span><span class="p">:</span> <span class="s2">"Qwen/Qwen3-8B"</span><span class="p">,</span>
+<span class="linenos"> 74</span><span class="p">}</span>
+<span class="linenos"> 75</span>
+<span class="linenos"> 76</span>
+<span class="linenos"> 77</span><span class="k">def</span><span class="w"> </span><span class="nf">_generate</span><span class="p">(</span>
+<span class="linenos"> 78</span>    <span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+<span class="linenos"> 79</span>    <span class="n">kv_cache_config</span><span class="p">:</span> <span class="n">KvCacheConfig</span><span class="p">,</span>
+<span class="linenos"> 80</span>    <span class="n">compression_config</span><span class="p">:</span> <span class="n">ColdPageQuantizationCompressionConfig</span>
+<span class="linenos"> 81</span>    <span class="o">|</span> <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">,</span>
+<span class="linenos"> 82</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos"> 83</span>    <span class="k">with</span> <span class="n">LLM</span><span class="p">(</span>
+<span class="linenos"> 84</span>        <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
+<span class="linenos"> 85</span>        <span class="n">backend</span><span class="o">=</span><span class="s2">"pytorch"</span><span class="p">,</span>
+<span class="linenos"> 86</span>        <span class="n">trust_remote_code</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="linenos"> 87</span>        <span class="n">max_seq_len</span><span class="o">=</span><span class="mi">4096</span><span class="p">,</span>
+<span class="linenos"> 88</span>        <span class="n">max_batch_size</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
+<span class="linenos"> 89</span>        <span class="n">kv_cache_config</span><span class="o">=</span><span class="n">kv_cache_config</span><span class="p">,</span>
+<span class="linenos"> 90</span>        <span class="n">kv_cache_compression_config</span><span class="o">=</span><span class="n">compression_config</span><span class="p">,</span>
+<span class="linenos"> 91</span>    <span class="p">)</span> <span class="k">as</span> <span class="n">llm</span><span class="p">:</span>
+<span class="linenos"> 92</span>        <span class="n">outputs</span> <span class="o">=</span> <span class="n">llm</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
+<span class="linenos"> 93</span>            <span class="p">[</span><span class="s2">"Explain why prefix caching helps agentic workloads."</span><span class="p">],</span>
+<span class="linenos"> 94</span>            <span class="n">SamplingParams</span><span class="p">(</span><span class="n">max_tokens</span><span class="o">=</span><span class="mi">128</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="mf">0.0</span><span class="p">),</span>
+<span class="linenos"> 95</span>        <span class="p">)</span>
+<span class="linenos"> 96</span>        <span class="nb">print</span><span class="p">(</span><span class="n">outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">text</span><span class="p">)</span>
+<span class="linenos"> 97</span>
+<span class="linenos"> 98</span>
+<span class="linenos"> 99</span><span class="k">def</span><span class="w"> </span><span class="nf">run_nvfp4_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">100</span><span class="w">    </span><span class="sd">"""Keep active KV unchanged and quantize only Host/Disk Pages."""</span>
+<span class="linenos">101</span>    <span class="n">_generate</span><span class="p">(</span>
+<span class="linenos">102</span>        <span class="n">model</span><span class="p">,</span>
+<span class="linenos">103</span>        <span class="n">KvCacheConfig</span><span class="p">(</span>
+<span class="linenos">104</span>            <span class="n">use_kv_cache_manager_v2</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="linenos">105</span>            <span class="n">dtype</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+<span class="linenos">106</span>            <span class="n">host_cache_size</span><span class="o">=</span><span class="mi">8</span> <span class="o">&lt;&lt;</span> <span class="mi">30</span><span class="p">,</span>
+<span class="linenos">107</span>        <span class="p">),</span>
+<span class="linenos">108</span>        <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">(</span><span class="n">quant</span><span class="o">=</span><span class="s2">"nvfp4"</span><span class="p">),</span>
+<span class="linenos">109</span>    <span class="p">)</span>
+<span class="linenos">110</span>
+<span class="linenos">111</span>
+<span class="linenos">112</span><span class="k">def</span><span class="w"> </span><span class="nf">run_turboquant_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">bits</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">113</span><span class="w">    </span><span class="sd">"""Keep active KV unchanged and store Host/Disk Pages with TurboQuant."""</span>
+<span class="linenos">114</span>    <span class="n">seed_option</span> <span class="o">=</span> <span class="p">{}</span> <span class="k">if</span> <span class="n">seed</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{</span><span class="s2">"turboquant_seed"</span><span class="p">:</span> <span class="n">seed</span><span class="p">}</span>
+<span class="linenos">115</span>    <span class="n">_generate</span><span class="p">(</span>
+<span class="linenos">116</span>        <span class="n">model</span><span class="p">,</span>
+<span class="linenos">117</span>        <span class="n">KvCacheConfig</span><span class="p">(</span>
+<span class="linenos">118</span>            <span class="n">use_kv_cache_manager_v2</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="linenos">119</span>            <span class="n">dtype</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+<span class="linenos">120</span>            <span class="n">host_cache_size</span><span class="o">=</span><span class="mi">8</span> <span class="o">&lt;&lt;</span> <span class="mi">30</span><span class="p">,</span>
+<span class="linenos">121</span>        <span class="p">),</span>
+<span class="linenos">122</span>        <span class="n">ColdPageQuantizationCompressionConfig</span><span class="p">(</span>
+<span class="linenos">123</span>            <span class="n">quant</span><span class="o">=</span><span class="s2">"turboquant"</span><span class="p">,</span>
+<span class="linenos">124</span>            <span class="n">turboquant_bits</span><span class="o">=</span><span class="n">bits</span><span class="p">,</span>
+<span class="linenos">125</span>            <span class="o">**</span><span class="n">seed_option</span><span class="p">,</span>
+<span class="linenos">126</span>        <span class="p">),</span>
+<span class="linenos">127</span>    <span class="p">)</span>
+<span class="linenos">128</span>
+<span class="linenos">129</span>
+<span class="linenos">130</span><span class="k">def</span><span class="w"> </span><span class="nf">run_triattention</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">calibration_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">131</span><span class="w">    </span><span class="sd">"""Periodically compact decode KV using offline calibration."""</span>
+<span class="linenos">132</span>    <span class="n">_generate</span><span class="p">(</span>
+<span class="linenos">133</span>        <span class="n">model</span><span class="p">,</span>
+<span class="linenos">134</span>        <span class="n">KvCacheConfig</span><span class="p">(</span>
+<span class="linenos">135</span>            <span class="n">use_kv_cache_manager_v2</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="linenos">136</span>            <span class="n">enable_block_reuse</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="linenos">137</span>            <span class="n">dtype</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+<span class="linenos">138</span>        <span class="p">),</span>
+<span class="linenos">139</span>        <span class="n">TriAttentionKvCacheCompressionConfig</span><span class="p">(</span>
+<span class="linenos">140</span>            <span class="n">budget</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
+<span class="linenos">141</span>            <span class="n">beta</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span>
+<span class="linenos">142</span>            <span class="n">eviction_mode</span><span class="o">=</span><span class="s2">"union"</span><span class="p">,</span>
+<span class="linenos">143</span>            <span class="n">calibration_path</span><span class="o">=</span><span class="n">calibration_path</span><span class="p">,</span>
+<span class="linenos">144</span>        <span class="p">),</span>
+<span class="linenos">145</span>    <span class="p">)</span>
 <span class="linenos">146</span>
-<span class="linenos">147</span><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
-<span class="linenos">148</span>    <span class="n">main</span><span class="p">()</span>
+<span class="linenos">147</span>
+<span class="linenos">148</span><span class="k">def</span><span class="w"> </span><span class="nf">parse_arguments</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">argparse</span><span class="o">.</span><span class="n">Namespace</span><span class="p">:</span>
+<span class="linenos">149</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">()</span>
+<span class="linenos">150</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">151</span>        <span class="s2">"--compression-method"</span><span class="p">,</span>
+<span class="linenos">152</span>        <span class="n">choices</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="n">_DEFAULT_MODELS</span><span class="p">),</span>
+<span class="linenos">153</span>        <span class="n">default</span><span class="o">=</span><span class="s2">"nvfp4-cold-page"</span><span class="p">,</span>
+<span class="linenos">154</span>    <span class="p">)</span>
+<span class="linenos">155</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">156</span>        <span class="s2">"--model"</span><span class="p">,</span>
+<span class="linenos">157</span>        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<span class="linenos">158</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"Model path or Hugging Face ID. Each method has a default model."</span><span class="p">,</span>
+<span class="linenos">159</span>    <span class="p">)</span>
+<span class="linenos">160</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">161</span>        <span class="s2">"--calibration-path"</span><span class="p">,</span>
+<span class="linenos">162</span>        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<span class="linenos">163</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"TriAttention calibration .pt produced for the selected model."</span><span class="p">,</span>
+<span class="linenos">164</span>    <span class="p">)</span>
+<span class="linenos">165</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">166</span>        <span class="s2">"--turboquant-bits"</span><span class="p">,</span>
+<span class="linenos">167</span>        <span class="nb">type</span><span class="o">=</span><span class="nb">float</span><span class="p">,</span>
+<span class="linenos">168</span>        <span class="n">choices</span><span class="o">=</span><span class="p">(</span><span class="mf">2.0</span><span class="p">,</span> <span class="mf">3.0</span><span class="p">,</span> <span class="mf">4.0</span><span class="p">),</span>
+<span class="linenos">169</span>        <span class="n">default</span><span class="o">=</span><span class="mf">4.0</span><span class="p">,</span>
+<span class="linenos">170</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"TurboQuant bits per value."</span><span class="p">,</span>
+<span class="linenos">171</span>    <span class="p">)</span>
+<span class="linenos">172</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">173</span>        <span class="s2">"--turboquant-seed"</span><span class="p">,</span>
+<span class="linenos">174</span>        <span class="nb">type</span><span class="o">=</span><span class="nb">int</span><span class="p">,</span>
+<span class="linenos">175</span>        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<span class="linenos">176</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"Seed of the TurboQuant rotation matrices (default: the configuration default)."</span><span class="p">,</span>
+<span class="linenos">177</span>    <span class="p">)</span>
+<span class="linenos">178</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_args</span><span class="p">()</span>
+<span class="linenos">179</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">compression_method</span> <span class="o">==</span> <span class="s2">"triattention"</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">calibration_path</span><span class="p">:</span>
+<span class="linenos">180</span>        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"--calibration-path is required for TriAttention"</span><span class="p">)</span>
+<span class="linenos">181</span>    <span class="k">return</span> <span class="n">args</span>
+<span class="linenos">182</span>
+<span class="linenos">183</span>
+<span class="linenos">184</span><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">185</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parse_arguments</span><span class="p">()</span>
+<span class="linenos">186</span>    <span class="n">model</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span> <span class="ow">or</span> <span class="n">_DEFAULT_MODELS</span><span class="p">[</span><span class="n">args</span><span class="o">.</span><span class="n">compression_method</span><span class="p">]</span>
+<span class="linenos">187</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">compression_method</span> <span class="o">==</span> <span class="s2">"nvfp4-cold-page"</span><span class="p">:</span>
+<span class="linenos">188</span>        <span class="n">run_nvfp4_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
+<span class="linenos">189</span>    <span class="k">elif</span> <span class="n">args</span><span class="o">.</span><span class="n">compression_method</span> <span class="o">==</span> <span class="s2">"turboquant-cold-page"</span><span class="p">:</span>
+<span class="linenos">190</span>        <span class="n">run_turboquant_cold_page</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">turboquant_bits</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">turboquant_seed</span><span class="p">)</span>
+<span class="linenos">191</span>    <span class="k">else</span><span class="p">:</span>
+<span class="linenos">192</span>        <span class="n">run_triattention</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">calibration_path</span><span class="p">)</span>
+<span class="linenos">193</span>
+<span class="linenos">194</span>
+<span class="linenos">195</span><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
+<span class="linenos">196</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
 </section>
@@ -975,9 +1031,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       

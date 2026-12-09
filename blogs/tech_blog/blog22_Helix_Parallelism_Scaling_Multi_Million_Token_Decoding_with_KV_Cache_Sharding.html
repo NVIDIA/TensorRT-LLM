@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding &#8212; TensorRT LLM</title>
+    <title>Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding &#8212; TensorRT LLM</title>
   
   
   
@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc6';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -73,13 +73,13 @@
     <link rel="index" title="Index" href="../../genindex.html" />
     <link rel="search" title="Search" href="../../search.html" />
     <link rel="next" title="Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell" href="blog21_Temporal_Correlation_Meets_Sparse_Attention.html" />
-    <link rel="prev" title="Joint Optimization of Agent Applications and TensorRT-LLM" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html" />
+    <link rel="prev" title="Joint Optimization of Agent Applications and TensorRT LLM" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html" />
 
 
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc5" />
+  <meta name="docsearch:version" content="1.4.0rc6" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -379,6 +379,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
@@ -407,6 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -419,6 +421,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
@@ -555,6 +558,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/speculative-decoding.html">Speculative Decoding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
@@ -577,12 +581,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/overview.html">Architecture Overview</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/api-change.html">LLM API Change Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
@@ -594,6 +601,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
@@ -601,13 +609,13 @@
 <li class="toctree-l1"><a class="reference internal" href="blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
-<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT-LLM</a></li>
-<li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
@@ -679,7 +687,7 @@
         <i class="fa-solid fa-house"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</span></li>
   </ul>
 </nav>
 </div>
@@ -697,7 +705,7 @@
                 <article class="bd-article">
                   
   <section class="tex2jax_ignore mathjax_ignore" id="helix-parallelism-in-tensorrt-llm-scaling-multi-million-token-decoding-with-kv-cache-sharding">
-<h1>Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding<a class="headerlink" href="#helix-parallelism-in-tensorrt-llm-scaling-multi-million-token-decoding-with-kv-cache-sharding" title="Link to this heading">#</a></h1>
+<h1>Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding<a class="headerlink" href="#helix-parallelism-in-tensorrt-llm-scaling-multi-million-token-decoding-with-kv-cache-sharding" title="Link to this heading">#</a></h1>
 <p>By NVIDIA TensorRT LLM Team</p>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading">#</a></h2>
@@ -720,7 +728,7 @@
 <li><p><a class="reference internal" href="#distributed-kv-concatenation">Distributed KV Concatenation</a></p></li>
 </ul>
 </li>
-<li><p><a class="reference internal" href="#implementation-in-tensorrt-llm">Implementation in TensorRT-LLM</a></p>
+<li><p><a class="reference internal" href="#implementation-in-tensorrt-llm">Implementation in TensorRT LLM</a></p>
 <ul>
 <li><p><a class="reference internal" href="#configuration">Configuration</a></p></li>
 <li><p><a class="reference internal" href="#model-integration">Model Integration</a></p></li>
@@ -741,7 +749,7 @@
 <p>Modern AI applications increasingly rely on models that combine large parameter counts with multi-million-token context windows. Whether it is AI agents following months of conversation, legal assistants reasoning through gigabytes of case law, or coding copilots navigating sprawling repositories, preserving long-range context is essential for relevance and coherence. At the same time, users expect fast, interactive responses.</p>
 <p>Helix Parallelism addresses the two dominant bottlenecks in long-context decoding: KV cache streaming and FFN weight loading. It does so by using different parallelism strategies for attention and FFN within each transformer layer, allowing the same pool of GPUs to operate in the configuration best suited to each stage’s bottleneck. In this blog, we focus on sequence parallelism for attention and tensor parallelism (with optional expert parallelism for MoE) for the FFN.</p>
 <p>Compared to conventional parallelism approaches, Helix delivers up to <strong>32x</strong> concurrency improvement and <strong>1.8x</strong> interactivity improvement for 1M sequence length on DeepSeek-R1 with GB300 silicon NVL72, pushing forward the throughput-latency Pareto frontier and making real-time inference with ultra-long sequences practical.</p>
-<p>This blog describes how Helix Parallelism is implemented in TensorRT-LLM, covering the algorithm, architecture, configuration, kernel-level details, and how to get started. For the full algorithmic description, see the original paper: <a class="reference external" href="https://arxiv.org/pdf/2507.07120">Helix Parallelism: Rethinking Sharding Strategies for Interactive Multi-Million-Token LLM Decoding</a>.</p>
+<p>This blog describes how Helix Parallelism is implemented in TensorRT LLM, covering the algorithm, architecture, configuration, kernel-level details, and how to get started. For the full algorithmic description, see the original paper: <a class="reference external" href="https://arxiv.org/pdf/2507.07120">Helix Parallelism: Rethinking Sharding Strategies for Interactive Multi-Million-Token LLM Decoding</a>.</p>
 </section>
 <section id="decoding-bottlenecks-at-scale">
 <h2>Decoding Bottlenecks at Scale<a class="headerlink" href="#decoding-bottlenecks-at-scale" title="Link to this heading">#</a></h2>
@@ -829,7 +837,7 @@
 <li><p><strong>Dense FFNs</strong> (EP=1): All N GPUs collaborate in tensor-parallel fashion (TP_F = N), each holding a shard of size H×(F/N), to amortize weight-read costs across all available devices.</p></li>
 <li><p><strong>MoE FFNs</strong> (EP &gt; 1): The N GPUs are repartitioned into a TP_F × EP grid. Tokens are routed to appropriate experts, TP is applied within each expert group, and intra-expert All-Reduce + inter-expert All-Gather produce the final output.</p></li>
 </ul>
-<p>In TensorRT-LLM, this reprovisioning is implemented through the <code class="docutils literal notranslate"><span class="pre">repurpose_helix_cp_to_tp()</span></code> method in the <code class="docutils literal notranslate"><span class="pre">Mapping</span></code> class. The model holds two mappings:</p>
+<p>In TensorRT LLM, this reprovisioning is implemented through the <code class="docutils literal notranslate"><span class="pre">repurpose_helix_cp_to_tp()</span></code> method in the <code class="docutils literal notranslate"><span class="pre">Mapping</span></code> class. The model holds two mappings:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">mapping_with_cp</span></code>: the original mapping with CP ranks (used by attention layers)</p></li>
 <li><p>A repurposed mapping where <code class="docutils literal notranslate"><span class="pre">tp_size</span> <span class="pre">=</span> <span class="pre">tp_size</span> <span class="pre">×</span> <span class="pre">cp_size</span></code> and <code class="docutils literal notranslate"><span class="pre">cp_size</span> <span class="pre">=</span> <span class="pre">1</span></code> (used by FFN/MoE layers)</p></li>
@@ -838,14 +846,14 @@
 <section id="distributed-kv-concatenation">
 <h3>Distributed KV Concatenation<a class="headerlink" href="#distributed-kv-concatenation" title="Link to this heading">#</a></h3>
 <p>During decoding, each newly generated token is broadcast to all KVP GPUs for query computation. However, Helix staggers the KV cache updates across KVP ranks in round-robin fashion to prevent DRAM hot spots: tokens 1-32 go to KVP rank 0, tokens 33-64 to KVP rank 1, and so on, cycling through all KVP ranks. This staged concatenation guarantees uniform KV growth and balanced memory usage regardless of batch size or sequence length.</p>
-<p>TensorRT-LLM’s <code class="docutils literal notranslate"><span class="pre">partition_context_for_helix()</span></code> function implements this partitioning: given the full input token sequence, it assigns blocks of tokens to CP ranks based on <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code>, with position IDs preserved for correct rotary embeddings.</p>
+<p>TensorRT LLM’s <code class="docutils literal notranslate"><span class="pre">partition_context_for_helix()</span></code> function implements this partitioning: given the full input token sequence, it assigns blocks of tokens to CP ranks based on <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code>, with position IDs preserved for correct rotary embeddings.</p>
 </section>
 </section>
 <section id="implementation-in-tensorrt-llm">
-<h2>Implementation in TensorRT-LLM<a class="headerlink" href="#implementation-in-tensorrt-llm" title="Link to this heading">#</a></h2>
+<h2>Implementation in TensorRT LLM<a class="headerlink" href="#implementation-in-tensorrt-llm" title="Link to this heading">#</a></h2>
 <section id="configuration">
 <h3>Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h3>
-<p>Helix is exposed through TensorRT-LLM’s context parallelism framework. The relevant configuration parameters are:</p>
+<p>Helix is exposed through TensorRT LLM’s context parallelism framework. The relevant configuration parameters are:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Parameter</p></th>
@@ -896,7 +904,7 @@
 </section>
 <section id="model-integration">
 <h3>Model Integration<a class="headerlink" href="#model-integration" title="Link to this heading">#</a></h3>
-<p>Helix in TensorRT-LLM supports all three major attention variants on Blackwell GPU architecture: Multi-Latent Attention (MLA), Grouped-Query Attention (GQA), and Multi-Head Attention (MHA).</p>
+<p>Helix in TensorRT LLM supports all three major attention variants on Blackwell GPU architecture: Multi-Latent Attention (MLA), Grouped-Query Attention (GQA), and Multi-Head Attention (MHA).</p>
 <p>The integration in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/models/modeling_deepseekv3.py"><code class="docutils literal notranslate"><span class="pre">DeepseekV3ForCausalLM</span></code></a> demonstrates the rank reprovisioning pattern, driven by helpers in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/mapping.py"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/mapping.py</span></code></a>:</p>
 <ol class="arabic simple">
 <li><p>During model initialization, when <code class="docutils literal notranslate"><span class="pre">has_cp_helix()</span></code> is true, a deep copy of the original mapping (with CP) is saved as <code class="docutils literal notranslate"><span class="pre">mapping_with_cp</span></code>.</p></li>
@@ -915,7 +923,7 @@
 </section>
 <section id="kv-cache-management">
 <h3>KV Cache Management<a class="headerlink" href="#kv-cache-management" title="Link to this heading">#</a></h3>
-<p>Helix changes both how the KV cache moves from the prefill (context) server to the decode (generation) server, and how it grows on the generation server during the decode loop. Both pieces are handled inside TensorRT-LLM’s existing KV cache infrastructure, gated on <code class="docutils literal notranslate"><span class="pre">gen_cp_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>.</p>
+<p>Helix changes both how the KV cache moves from the prefill (context) server to the decode (generation) server, and how it grows on the generation server during the decode loop. Both pieces are handled inside TensorRT LLM’s existing KV cache infrastructure, gated on <code class="docutils literal notranslate"><span class="pre">gen_cp_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>.</p>
 <section id="cache-transmission-from-prefill-to-decode">
 <h4>Cache transmission from prefill to decode<a class="headerlink" href="#cache-transmission-from-prefill-to-decode" title="Link to this heading">#</a></h4>
 <p>The prefill server runs without context parallelism (<code class="docutils literal notranslate"><span class="pre">ctx_cp_size</span> <span class="pre">=</span> <span class="pre">1</span></code>) and produces the full KV cache for a request, while the generation server runs Helix with <code class="docutils literal notranslate"><span class="pre">gen_cp_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>. As the cache crosses the wire, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/batch_manager/mlaCacheFormatter.cpp"><code class="docutils literal notranslate"><span class="pre">MLACacheFormatter</span></code></a> and the split/concat kernels in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/executor/cache_transmission/cacheSplitConcat.cu"><code class="docutils literal notranslate"><span class="pre">cacheSplitConcat.cu</span></code></a> spread the KV blocks across generation-side CP ranks in a round-robin fashion, balancing the cache as evenly as possible (the lowest-indexed ranks receive one extra block when the total isn’t divisible by <code class="docutils literal notranslate"><span class="pre">gen_cp_size</span></code>). The prefill server stays Helix-unaware: the Helix-friendly layout is materialized purely by the formatter during transfer.</p>
@@ -951,7 +959,7 @@
 </section>
 <section id="composability">
 <h3>Composability<a class="headerlink" href="#composability" title="Link to this heading">#</a></h3>
-<p>Helix is implemented as an additional dimension on top of TensorRT-LLM’s existing parallelism and runtime stack, so it composes seamlessly with the rest of the framework rather than replacing any of it:</p>
+<p>Helix is implemented as an additional dimension on top of TensorRT LLM’s existing parallelism and runtime stack, so it composes seamlessly with the rest of the framework rather than replacing any of it:</p>
 <ul class="simple">
 <li><p><strong>Tensor Parallelism (TP)</strong>: Helix multiplies onto the attention TP_A factor (with the constraint TP_A ≤ K) and is then repurposed into a wider TP_F group for FFN/MoE layers via <code class="docutils literal notranslate"><span class="pre">repurpose_helix_cp_to_tp()</span></code>.</p></li>
 <li><p><strong>Pipeline Parallelism (PP)</strong>: PP is orthogonal to KVP. Each pipeline stage independently applies the Helix attention/FFN split across its own GPU pool.</p></li>
@@ -974,7 +982,7 @@
 </section>
 <section id="performance-results-deepseek-r1-moe-mla">
 <h2>Performance Results: DeepSeek-R1 (MoE, MLA)<a class="headerlink" href="#performance-results-deepseek-r1-moe-mla" title="Link to this heading">#</a></h2>
-<p>The following results for DeepSeek-R1 are obtained on GB300 NVL72 using TensorRT-LLM with FP4 precision in disaggregated serving mode (Helix on the generation servers).</p>
+<p>The following results for DeepSeek-R1 are obtained on GB300 NVL72 using TensorRT LLM with FP4 precision in disaggregated serving mode (Helix on the generation servers).</p>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog22_dsr1_fp4_pareto.png" alt="DeepSeek-R1 FP4 throughput-latency Pareto on GB300 NVL72 with Helix, with parallelism configuration (concurrency, KVP, TP/DP, EP, PP) annotated at each Pareto point" width="1000">
@@ -989,13 +997,13 @@
 <section id="future-work">
 <h2>Future Work<a class="headerlink" href="#future-work" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p><strong>HOP-B pipelining</strong>: Implement fine-grained batch-wise pipelining in TensorRT-LLM to overlap All-to-All communication with attention computation, delivering up to 12% additional improvement for dense models.</p></li>
-<li><p><strong>Speculative decoding support</strong>: Extend Helix to compose with TensorRT-LLM’s speculative decoding (e.g. MTP, EAGLE-3, NGram, draft model) so that long-context decode workloads can additionally benefit from multi-token-per-step generation.</p></li>
+<li><p><strong>HOP-B pipelining</strong>: Implement fine-grained batch-wise pipelining in TensorRT LLM to overlap All-to-All communication with attention computation, delivering up to 12% additional improvement for dense models.</p></li>
+<li><p><strong>Speculative decoding support</strong>: Extend Helix to compose with TensorRT LLM’s speculative decoding (e.g. MTP, EAGLE-3, NGram, draft model) so that long-context decode workloads can additionally benefit from multi-token-per-step generation.</p></li>
 </ul>
 </section>
 <section id="acknowledgment">
 <h2>Acknowledgment<a class="headerlink" href="#acknowledgment" title="Link to this heading">#</a></h2>
-<p>Helix Parallelism in TensorRT-LLM is the result of a close collaboration between NVIDIA Research, DevTech, and the TensorRT-LLM team, spanning algorithm design, kernel engineering, runtime integration, and distributed systems. It is a concrete example of a state-of-the-art research idea, originally proposed in the <a class="reference external" href="https://arxiv.org/pdf/2507.07120">Helix paper</a>, being co-designed with hardware-aware kernels and brought all the way into a production-grade inference stack. We hope that this work helps the developer community deploy long-context LLM inference more efficiently on NVIDIA GPU systems.</p>
+<p>Helix Parallelism in TensorRT LLM is the result of a close collaboration between NVIDIA Research, DevTech, and the TensorRT LLM team, spanning algorithm design, kernel engineering, runtime integration, and distributed systems. It is a concrete example of a state-of-the-art research idea, originally proposed in the <a class="reference external" href="https://arxiv.org/pdf/2507.07120">Helix paper</a>, being co-designed with hardware-aware kernels and brought all the way into a production-grade inference stack. We hope that this work helps the developer community deploy long-context LLM inference more efficiently on NVIDIA GPU systems.</p>
 </section>
 </section>
 
@@ -1015,7 +1023,7 @@
       <i class="fa-solid fa-angle-left"></i>
       <div class="prev-next-info">
         <p class="prev-next-subtitle">previous</p>
-        <p class="prev-next-title">Joint Optimization of Agent Applications and TensorRT-LLM</p>
+        <p class="prev-next-title">Joint Optimization of Agent Applications and TensorRT LLM</p>
       </div>
     </a>
     <a class="right-next"
@@ -1065,7 +1073,7 @@
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#distributed-kv-concatenation">Distributed KV Concatenation</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#implementation-in-tensorrt-llm">Implementation in TensorRT-LLM</a><ul class="nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#implementation-in-tensorrt-llm">Implementation in TensorRT LLM</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#model-integration">Model Integration</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#request-handling-for-helix">Request Handling for Helix</a></li>
@@ -1173,9 +1181,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 01, 2026.</p>
+  <p>Last updated on December 08, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/1921d69">1921d69</a>.</p>
   
 </div></div>
       
