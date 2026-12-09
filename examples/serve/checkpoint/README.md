@@ -68,6 +68,9 @@ or reuses this deployment's matching PageBroker. It does not adopt arbitrary
 containers or grant access to Docker. The health command checks the local
 deployment and queries the broker's capabilities; it does **not** prove a CUDA
 restore. If the site disallows this deployment, stop before preparing a source.
+Only one setup can run per deployment at a time. Buildx uses the private
+`build/context` files recorded in `build/inputs.json`. The S2 revision in
+the deployment receipt identifies the earlier experiment; it is not a build input.
 If the initial host check fails before setup creates any resources, correct the
 host configuration and retry with the same empty deployment directory.
 If setup created resources, preserve the directory and its setup report. Rerun
@@ -75,6 +78,11 @@ setup only with matching build inputs and a matching deployment receipt. After
 a checkout change or reboot, do not adopt existing resources by name or restart
 the broker to clear a failure. The broker does not restart automatically.
 Have the host owner verify resource ownership and isolation before reprovisioning.
+If Docker created an export container but did not return its ID, keep
+`build/export-intent.json`. Match its unique name, label and image to the full
+container ID. Remove only that verified container in the never-started
+`created` state; do not force removal. An empty lookup after a timeout does
+not prove that the create request was never sent.
 
 ## Run one capture and restore
 
@@ -86,7 +94,10 @@ Have the host owner verify resource ownership and isolation before reprovisionin
    weights and the source's control key. Do not share it or use a production key
    for this experiment.
 2. Prepare a trusted local image containing Python 3.10 or later on the executable
-   path as `python3` for readiness and listener checks. Include the merged engine controls, model and tokenizer at
+   path as `python3` for readiness and listener checks. The image must also
+   support `/bin/sleep infinity` as the inert restore entrypoint. Before engine
+   preparation, the adapter briefly runs this command in the source and reaps it.
+   Include the merged engine controls, model and tokenizer at
    `/model`, populated runtime/kernel caches, and this [resident TP1 configuration](resident-tp1.yaml)
    at `/etc/trtllm/resident-tp1.yaml`. Pin the image by digest. Choose a new
    template ID and supply the engine key in the operator environment. The launcher

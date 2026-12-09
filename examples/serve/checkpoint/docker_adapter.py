@@ -84,8 +84,12 @@ def _json(raw: bytes) -> dict:
     return value
 
 
-class _NotDispatched(TimeoutError):
+class _NotDispatched(OSError):
     """The live adapter did not invoke the Docker CLI."""
+
+
+class _DispatchTimeout(TimeoutError, _NotDispatched):
+    """The budget expired before the Docker CLI was invoked."""
 
 
 class _HelperFailed(RuntimeError):
@@ -97,11 +101,15 @@ class _HelperFailed(RuntimeError):
 def _run(args: list[str], deadline: float, data: bytes = b"") -> bytes:
     _require(tuple(args[:2]) == deployment.DOCKER, "Expected the fixed local Docker daemon")
     attached = args[2:4] == ["start", "--attach"]
-    with tempfile.TemporaryDirectory() as config:
+    try:
+        private_config = tempfile.TemporaryDirectory()
+    except OSError as exc:
+        raise _NotDispatched("Cannot allocate private Docker configuration") from exc
+    with private_config as config:
         try:
             timeout = _remaining(deadline)
         except TimeoutError as exc:
-            raise _NotDispatched("Checkpoint deadline expired before Docker dispatch") from exc
+            raise _DispatchTimeout("Checkpoint deadline expired before Docker dispatch") from exc
         result = subprocess.run(
             [*deployment.DOCKER, "--config", config, *args[2:]],
             input=data,
@@ -527,6 +535,7 @@ class Adapter:
             _save(self.broker_pending, broker_op, deadline=self.deadline)
         self.save("helper-" + token, {"helper": helper})
         confirmed_exit = None
+        start_unsent = False
         try:
             request = {
                 "operation": op,
@@ -567,6 +576,9 @@ class Adapter:
                     "Incomplete Snapshot transaction result",
                 )
                 confirmed_exit = 0
+        except _NotDispatched:
+            start_unsent = True
+            raise
         except _HelperFailed as exc:
             if mutating and exc.receipt == {
                 "operation": op,
@@ -580,7 +592,9 @@ class Adapter:
         finally:
             # A timeout is not an exit. Never remove a running helper or claim containment.
             _remaining(self.deadline)
-            state = self.retire_helper(helper, intent, confirmed_exit=confirmed_exit)
+            state = self.retire_helper(
+                helper, intent, never_started=start_unsent, confirmed_exit=confirmed_exit
+            )
         _require(
             state["Status"] == "exited" and state["ExitCode"] == 0 and not state["OOMKilled"],
             "Snapshot helper failed",

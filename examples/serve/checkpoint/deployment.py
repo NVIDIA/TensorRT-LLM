@@ -7,6 +7,7 @@ host-side client for Snapshot's capabilities RPC.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import socket
 import stat
 import struct
@@ -65,6 +67,7 @@ _IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 _GPU = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _LABEL = "com.nvidia.trtllm.warp.deployment"
 _INPUT_LABEL = "com.nvidia.trtllm.warp.build-inputs"
+_EXPORT_LABEL = "com.nvidia.trtllm.warp.export"
 _BROKER_USER = "0:0"
 _BROKER_SOCKET = "pagebroker/control/pagebroker.sock"
 _BROKER_ARGS = [
@@ -162,18 +165,17 @@ def _hash(path: Path) -> str:
         return digest.hexdigest()
 
 
-def _inputs() -> dict:
+def _inputs(context: Path | None = None) -> dict:
+    context = DRIVER if context is None else context
     return {
         "snapshot": SNAPSHOT_REVISION,
-        "s2": S2_REVISION,
         "agent": AGENT_DIGEST,
-        "broker": BROKER_IMAGE,
-        "files": {name: _hash(DRIVER / name) for name in _DRIVER_FILES},
+        "files": {name: _hash(context / name) for name in _DRIVER_FILES},
     }
 
 
-def _input_digest() -> str:
-    return hashlib.sha256(json.dumps(_inputs(), sort_keys=True).encode()).hexdigest()
+def _input_digest(inputs: dict) -> str:
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
 def _write(path: Path, value: dict) -> None:
@@ -289,6 +291,7 @@ def load_deployment(path: Path) -> Deployment:
         cfg["version"] != 1
         or cfg["allow_privileged_host_driver"] is not True
         or cfg["build_inputs"] != _inputs()
+        or cfg.get("broker_image") != BROKER_IMAGE
         or cfg["root"] != str(root)
         or not _GPU.fullmatch(cfg["gpu"])
         or not _IMAGE.fullmatch(cfg["host_image"])
@@ -363,7 +366,7 @@ def host_helper_args(config: Deployment, attempt: str) -> list[str]:
     ]
 
 
-def _verify_driver(image: str, deadline: float) -> None:
+def _verify_driver(image: str, deadline: float, *, inputs: dict | None = None) -> None:
     info = _inspect("image", image, deadline)
     labels = info["Config"]["Labels"]
     if (
@@ -373,7 +376,7 @@ def _verify_driver(image: str, deadline: float) -> None:
         or info["Config"]["Entrypoint"] != ["/usr/local/bin/trtllm-snapshot-host"]
         or labels.get("com.nvidia.trtllm.snapshot.revision") != SNAPSHOT_REVISION
         or labels.get("com.nvidia.trtllm.snapshot.agent.digest") != AGENT_DIGEST
-        or labels.get(_INPUT_LABEL) != _input_digest()
+        or labels.get(_INPUT_LABEL) != _input_digest(_inputs() if inputs is None else inputs)
     ):
         raise ValueError("Host driver differs from pinned build inputs")
 
@@ -505,10 +508,17 @@ def _ensure_service(config: Deployment, deadline: float) -> None:
         raise ValueError("PageBroker previously stopped; inspect retained logs before intervention")
 
 
-def _build(root: Path, deadline: float) -> str:
+def _build(root: Path, deadline: float) -> tuple[str, dict]:
     build = root / "build"
     build.mkdir(mode=0o700)
-    _write(build / "inputs.json", _inputs())
+    context = build / "context"
+    context.mkdir(mode=0o700)
+    for name in _DRIVER_FILES:
+        dest = context / name
+        dest.parent.mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(DRIVER / name, dest, follow_symlinks=False)
+    inputs = _inputs(context)
+    _write(build / "inputs.json", inputs)
     tag = f"warp-snapshot-host:build-{secrets.token_hex(16)}"
     with (build / "build.log").open("x") as log:
         _run(
@@ -528,8 +538,8 @@ def _build(root: Path, deadline: float) -> str:
                 "--build-context",
                 f"snapshot=https://github.com/ai-dynamo/snapshot.git#{SNAPSHOT_REVISION}",
                 "--label",
-                f"{_INPUT_LABEL}={_input_digest()}",
-                str(DRIVER),
+                f"{_INPUT_LABEL}={_input_digest(inputs)}",
+                str(context),
             ],
             deadline,
             log=log,
@@ -537,9 +547,43 @@ def _build(root: Path, deadline: float) -> str:
     image = _inspect("image", tag, deadline)["Id"]
     if not _IMAGE.fullmatch(image):
         raise ValueError("Expected immutable host image ID from buildx")
-    _verify_driver(image, deadline)
+    _verify_driver(image, deadline, inputs=inputs)
     _write(build / "result.json", {"image": image, "tag": tag})
-    return image
+    return image, inputs
+
+
+def _retire_export(name: str, token: str, image: str, cid: str | None) -> None:
+    deadline = time.monotonic() + 10
+    if cid is None:
+        cid = _docker(
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            f"name=^/{name}$",
+            "--format",
+            "{{.ID}}",
+            deadline=deadline,
+        )
+        if not cid:
+            # A late create can still land; retain the intent for operator inspection.
+            return
+    if not re.fullmatch("[0-9a-f]{64}", cid):
+        raise ValueError("No immutable export container ID")
+    obj = _inspect("container", cid, deadline)
+    if not (
+        obj["Id"] == cid
+        and obj["Name"] == "/" + name
+        and obj["Image"] == image
+        and obj["Config"]["Labels"].get(_EXPORT_LABEL) == token
+        and obj["State"]["Status"] == "created"
+        and obj["State"]["Running"] is False
+        and obj["State"]["Pid"] == 0
+    ):
+        raise ValueError("Export container ownership or stopped state is unconfirmed")
+    if _docker("rm", cid, deadline=deadline) != cid:
+        raise ValueError("Export container removal is unconfirmed")
 
 
 def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
@@ -551,18 +595,35 @@ def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
         raise ValueError("Deployment and Docker storage must not overlap")
     for name in _PRIVATE_DIRS:
         (root / name).mkdir(mode=0o700)
-    image = _build(root, deadline)
+    image, inputs = _build(root, deadline)
+    if inputs != _inputs():
+        raise ValueError("Driver checkout changed during setup")
     _docker("pull", "--platform=linux/amd64", BROKER_IMAGE, deadline=deadline)
     # This container is never started. Export only files provided by the pinned image.
-    cid = _docker("create", "--pull=never", "--network=none", image, deadline=deadline)
-    if not re.fullmatch("[0-9a-f]{64}", cid):
-        raise ValueError("No immutable export container ID")
+    token = secrets.token_hex(16)
+    name = "warp-export-" + token
+    _write(root / "build/export-intent.json", {"name": name, "token": token, "image": image})
+    cid = None
     try:
+        result = _docker(
+            "create",
+            "--pull=never",
+            "--network=none",
+            "--name",
+            name,
+            "--label",
+            f"{_EXPORT_LABEL}={token}",
+            image,
+            deadline=deadline,
+        )
+        if not re.fullmatch("[0-9a-f]{64}", result):
+            raise ValueError("No immutable export container ID")
+        cid = result
         _write(root / "build/export.json", {"id": cid, "image": image})
-        for name, src in _ASSETS.items():
-            _docker("cp", "-L", f"{cid}:{src}", str(root / name), deadline=deadline)
+        for destination, src in _ASSETS.items():
+            _docker("cp", "-L", f"{cid}:{src}", str(root / destination), deadline=deadline)
     finally:
-        _docker("rm", cid, deadline=time.monotonic() + 10)
+        _retire_export(name, token, image, cid)
     _write(
         root / "deployment.json",
         {
@@ -574,7 +635,9 @@ def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
             "gpu": gpu,
             "id": secrets.token_hex(16),
             "host_image": image,
-            "build_inputs": _inputs(),
+            "build_inputs": inputs,
+            "broker_image": BROKER_IMAGE,
+            "provenance": {"s2": S2_REVISION},
             "assets": {name: _hash(root / name) for name in _ASSETS},
         },
     )
@@ -612,6 +675,18 @@ def setup(root: Path, gpu: str, *, allow_privileged_host_driver: bool = False) -
     # A host preflight has no install side effects. Leave the root untouched on failure.
     deadline = time.monotonic() + 1800
     storage = _host(gpu, deadline)
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Deployment is busy; setup did not start") from exc
+        return _setup_locked(root, gpu, storage, deadline)
+    finally:
+        os.close(fd)
+
+
+def _setup_locked(root: Path, gpu: str, storage: Path, deadline: float) -> dict:
     evidence = root / f"setup-{secrets.token_hex(8)}.json"
     try:
         health = _provision(root, gpu, storage, deadline)
