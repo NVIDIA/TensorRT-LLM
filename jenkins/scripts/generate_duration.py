@@ -359,7 +359,12 @@ def main():
         if not specs:
             raise SystemExit("No test-db specs loaded; cannot query per-stage-family durations.")
         print(f"\nQuerying per-stage-family durations (latest {args.recent_runs} runs)...")
-        stage_durations = query_opensearch_stage_durations(args.days, specs, args.recent_runs)
+        try:
+            stage_durations = query_opensearch_stage_durations(args.days, specs, args.recent_runs)
+        except (OSError, RuntimeError, KeyError) as e:
+            # The shared file above is still written; stages keep the previous stage file.
+            print(f"  Warning: per-stage-family durations not written: {e}")
+            return
         with open(args.stage_durations_file, "w") as file:
             json.dump(stage_durations, file, indent=1)
             file.write("\n")

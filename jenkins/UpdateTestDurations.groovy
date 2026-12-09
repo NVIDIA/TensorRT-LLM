@@ -190,7 +190,12 @@ pipeline {
                     // Always archive the freshly generated file so the user can download
                     // it and upload manually if the job later refuses to auto-commit.
                     archiveArtifacts(
-                        artifacts: "${LLM_ROOT}/new_test_durations.json,${LLM_ROOT}/new_stage_test_durations.json",
+                        artifacts: "${LLM_ROOT}/new_test_durations.json",
+                        fingerprint: true)
+                    // A failed per-stage query leaves no stage file; the shared file still updates.
+                    archiveArtifacts(
+                        artifacts: "${LLM_ROOT}/new_stage_test_durations.json",
+                        allowEmptyArchive: true,
                         fingerprint: true)
 
                     // Sanity gate for DRY_RUN only: fetch TARGET_REPO baseline via HTTP
@@ -211,7 +216,7 @@ pipeline {
                                 script: """curl -sSf "https://raw.githubusercontent.com/${TARGET_REPO}/${params.TARGET_BRANCH}/${STAGE_DURATION_FILE_PATH}" \
                                     -o ${LLM_ROOT}/target_stage_test_durations.json""",
                                 returnStatus: true)
-                            if (stageBaseline == 0) {
+                            if (stageBaseline == 0 && fileExists("${LLM_ROOT}/new_stage_test_durations.json")) {
                                 sanityCheckItemCount(
                                     "${LLM_ROOT}/target_stage_test_durations.json",
                                     "${LLM_ROOT}/new_stage_test_durations.json",
@@ -263,7 +268,8 @@ pipeline {
                                 sanityCheckItemCount(
                                     "${LLM_ROOT}/${DURATION_FILE_PATH}",
                                     "${LLM_ROOT}/new_test_durations.json")
-                                if (fileExists("${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}")) {
+                                def newStageFile = fileExists("${LLM_ROOT}/new_stage_test_durations.json")
+                                if (newStageFile && fileExists("${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}")) {
                                     sanityCheckItemCount(
                                         "${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}",
                                         "${LLM_ROOT}/new_stage_test_durations.json",
@@ -271,7 +277,9 @@ pipeline {
                                 }
 
                                 sh "cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
-                                sh "cp ${LLM_ROOT}/new_stage_test_durations.json ${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}"
+                                if (newStageFile) {
+                                    sh "cp ${LLM_ROOT}/new_stage_test_durations.json ${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}"
+                                }
 
                                 def changeCount = sh(
                                     script: "cd ${LLM_ROOT} && git status --porcelain ${DURATION_FILE_PATH} ${STAGE_DURATION_FILE_PATH} | wc -l",
