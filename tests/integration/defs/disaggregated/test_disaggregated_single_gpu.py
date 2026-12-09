@@ -33,10 +33,10 @@ from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams
 from tensorrt_llm._utils import set_mpi_comm
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, CudaGraphConfig,
                                  KvCacheConfig, MpiCommSession)
 from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, SchedulerConfig
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
 
 # With the Ray orchestrator, workers spawned through MPI hang inside ray.init()
 # on the Open MPI 5 shipped by the DLFW 26.08 base image: the raylet forked from
