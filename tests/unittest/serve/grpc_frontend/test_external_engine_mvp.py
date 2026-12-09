@@ -1256,7 +1256,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
                 in (state_after_abort["cancelled_reasons"])
             )
 
-            # 6. get_stats / aget_stats (K15 NaN stripped, per-rank dedupe), kv capacity, and 501s
+            # 6. get_stats / aget_stats (NaN stripped, per-rank dedupe), kv capacity/events, and 501s
             stats = proxy.get_stats(timeout=2.0)
             assert len(stats) == 2
             assert {s["attentionDpRank"] for s in stats} == {0, 1}
@@ -1264,18 +1264,30 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
             assert "newActiveRequestsQueueLatencyMS" not in rank0_stat
             # Repeat call deduplicates already-seen (rank, iter) entries.
             assert proxy.get_stats(timeout=1.0) == []
+            assert proxy.get_stats(timeout=None) == []
 
             async def _drain_aget_stats() -> list[dict[str, object]]:
                 return [entry async for entry in proxy.aget_stats(timeout=1.0)]
 
             assert asyncio.run(_drain_aget_stats()) == []
 
+            async def _drain_aget_stats_none() -> list[dict[str, object]]:
+                return [entry async for entry in proxy.aget_stats(timeout=None)]
+
+            assert asyncio.run(_drain_aget_stats_none()) == []
+
+            assert proxy.get_kv_events(timeout=1.0) == []
+
+            async def _drain_kv_events() -> list[dict[str, object]]:
+                return [ev async for ev in proxy.aget_kv_events(timeout=1.0)]
+
+            assert asyncio.run(_drain_kv_events()) == []
+
             kv_cap = proxy.get_kv_cache_capacity()
             assert kv_cap == {
-                "maxBlocks": 64,
+                "maxNumBlocks": 64,
                 "tokensPerBlock": 32,
-                "maxTokens": 2048,
-                "hostBlocks": 16,
+                "maxNumTokens": 2048,
             }
             with pytest.raises(EngineUnsupportedError):
                 proxy.start_profile()

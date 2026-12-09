@@ -39,7 +39,21 @@ from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
 # yapf: enable
 from .tokenizer import TransformersTokenizer, load_hf_tokenizer
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
-from .utils import download_hf_model, print_traceback_on_error
+from .utils import (download_hf_model, download_hf_partial,
+                    print_traceback_on_error)
+
+_REMOTE_METADATA_PATTERNS: list[str] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "vocab*",
+    "merges.txt",
+    "chat_template*",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "tekken.json",
+]
 
 
 class ModelLoader:
@@ -399,10 +413,12 @@ class CachedModelLoader:
     def __init__(self,
                  llm_args: LlmArgs,
                  mpi_session: Optional[MpiSession] = None,
-                 is_attached_frontend: bool = False):
+                 is_attached_frontend: bool = False,
+                 metadata_only_download: bool = False):
         self.llm_args = llm_args
         self.mpi_session = mpi_session
         self._is_attached_frontend = is_attached_frontend
+        self._metadata_only_download = metadata_only_download
         self._hf_model_dir: Optional[Path] = None
 
     def _submit_to_all_workers(
@@ -424,7 +440,12 @@ class CachedModelLoader:
         Also updates the model_obj.model_dir with the local model dir.
         """
         if model_obj.is_hub_model:
-            if self._is_attached_frontend:
+            if self._metadata_only_download:
+                model_dir = download_hf_partial(
+                    model_obj.model_name,
+                    allow_patterns=_REMOTE_METADATA_PATTERNS,
+                    revision=revision)
+            elif self._is_attached_frontend:
                 # Attached frontends have no MPI session; resolve the cached
                 # snapshot locally, independent of their CUDA device index.
                 model_dir = download_hf_model(model_obj.model_name, revision)
@@ -441,7 +462,8 @@ class CachedModelLoader:
     def __call__(self) -> Optional[Path]:
 
         # Download speculative model from HuggingFace if needed (all backends)
-        if (self.llm_args.speculative_config is not None and
+        if (not self._metadata_only_download
+                and self.llm_args.speculative_config is not None and
                 self.llm_args.speculative_config.speculative_model is not None):
             spec_model_obj = _ModelWrapper(
                 self.llm_args.speculative_config.speculative_model)

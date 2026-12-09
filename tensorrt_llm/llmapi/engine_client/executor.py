@@ -48,6 +48,7 @@ from .result import GenerationResult, IterationResult
 if TYPE_CHECKING:
     from ..._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from ...executor.worker import GenerationExecutorWorker
+    from .grpc_proxy import GenerationExecutorGrpcProxy
     from .proxy import GenerationExecutorProxy
 
 __all__ = [
@@ -590,7 +591,8 @@ class GenerationExecutor(ABC):
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[BaseLlmArgs] = None,
         **args,
-    ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker"]:
+    ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker",
+               "GenerationExecutorGrpcProxy"]:
         if world_size == 0:
             world_size = mpi_world_size()
 
@@ -646,6 +648,25 @@ class GenerationExecutor(ABC):
                     "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
                     "not support num_postprocess_workers > 0")
             from .grpc_proxy import GenerationExecutorGrpcProxy
+            raw_tok_dir = args.get("tokenizer_dir")
+            if raw_tok_dir is None and llm_args is not None:
+                cand_tok = getattr(llm_args, "tokenizer", None)
+                if isinstance(cand_tok, (str, Path)) and str(cand_tok):
+                    raw_tok_dir = cand_tok
+            if raw_tok_dir is None and tokenizer is not None:
+                hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+                cand_name = getattr(hf_tok, "name_or_path", None)
+                if isinstance(cand_name, (str, Path)) and str(cand_name):
+                    raw_tok_dir = cand_name
+            resolved_tok_dir: Optional[Path] = None
+            if isinstance(raw_tok_dir, (str, Path)) and str(raw_tok_dir):
+                cand_path = Path(raw_tok_dir)
+                if cand_path.is_dir():
+                    resolved_tok_dir = cand_path
+            if resolved_tok_dir is None and hf_model_dir is not None:
+                model_path = Path(hf_model_dir)
+                if model_path.is_dir():
+                    resolved_tok_dir = model_path
             logger.info(f"Connecting to external trtllm.engine.v1 server at "
                         f"{engine_endpoint.strip()!r}")
             return GenerationExecutorGrpcProxy(
@@ -653,6 +674,7 @@ class GenerationExecutor(ABC):
                 tokenizer=tokenizer,
                 llm_args=llm_args,
                 hf_model_dir=hf_model_dir,
+                tokenizer_dir=resolved_tok_dir,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)
 

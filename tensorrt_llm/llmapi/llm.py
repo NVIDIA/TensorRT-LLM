@@ -591,6 +591,10 @@ class BaseLLM:
             self._encoder_executor = None
 
             self._hf_model_dir: Optional[Path] = None
+            self._tokenizer_dir: Optional[Path] = (
+                Path(tokenizer)
+                if isinstance(tokenizer,
+                              (str, Path)) and str(tokenizer) else None)
             self._hf_model_config = None
             # The EOS token id or ids config.json names, for a tokenizer and
             # a generation_config.json that name none.
@@ -1900,7 +1904,8 @@ class BaseLLM:
         model_loader = CachedModelLoader(
             self.args,
             mpi_session=self.mpi_session,
-            is_attached_frontend=self._is_attached_frontend)
+            is_attached_frontend=self._is_attached_frontend,
+            metadata_only_download=self._is_remote_engine_frontend)
         self._hf_model_dir = model_loader()
 
     def _try_load_tokenizer(self) -> Optional[TokenizerBase]:
@@ -2507,6 +2512,7 @@ class _TorchLLM(BaseLLM):
             is_llm_executor=True,
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
+            tokenizer_dir=self._tokenizer_dir,
             llm_args=self.args)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:

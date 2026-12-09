@@ -8,6 +8,8 @@ import ast
 import asyncio
 import json
 import struct
+import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -1259,10 +1261,15 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
 
 
 def test_finalize_step_responses_direct_and_parity() -> None:
-    """finalize_step_responses matches proxy_decode_raw_frame and handles errors/beam/logprobs."""
+    """finalize_step_responses matches proxy_decode_raw_frame across logprobs, errors, and beams."""
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.codec import _decode_frame_rows
-    from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        ChannelTag,
+        finalize_step_responses,
+        pack_raw_frame,
+        proxy_decode_raw_frame,
+    )
 
     rows = [
         wire_codec.FrameRow(
@@ -1293,8 +1300,29 @@ def test_finalize_step_responses_direct_and_parity() -> None:
                 )
             ),
         ),
+        wire_codec.FrameRow(
+            handle=13,
+            seq=0,
+            tokens=[10, 11],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=(
+                wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE
+            ),
+        ),
+        wire_codec.FrameRow(
+            handle=13,
+            seq=1,
+            tokens=[12, 13],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=(
+                wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE
+            ),
+        ),
     ]
-    step_rsps = _decode_frame_rows(rows, 3, unlink_shm=True)
     results_map = {
         11: SimpleNamespace(
             sampling_params=SimpleNamespace(
@@ -1302,19 +1330,672 @@ def test_finalize_step_responses_direct_and_parity() -> None:
                 logprobs_simple_format=True,
                 return_perf_metrics=False,
             )
-        )
+        ),
+        13: SimpleNamespace(
+            sampling_params=SimpleNamespace(
+                use_beam_search=True,
+                logprobs_simple_format=False,
+                return_perf_metrics=False,
+            )
+        ),
     }
+
+    step_rsps = _decode_frame_rows(rows, 3, unlink_shm=False)
     row_errors: list[tuple[int, Exception]] = []
     finalized = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
     assert row_errors == []
-    assert len(finalized) == 2
-    ok_rsp = finalized[0]
-    assert ok_rsp.client_id == 11
-    assert ok_rsp.result is not None
-    assert ok_rsp.result.is_final is True
-    assert ok_rsp.result.output_token_ids == [[5, 6]]
+
+    # Parity check against proxy_decode_raw_frame on the identical ServerMessage bytes.
+    frame = wire_codec.encode_frame(rows, frame_seq=3)
+    raw = pack_raw_frame(
+        ChannelTag.SERVER_MESSAGE,
+        0,
+        pb.session_pb2.ServerMessage(frame=frame).SerializeToString(),
+        hmac_key=None,
+    )
+    via_proxy = proxy_decode_raw_frame(
+        raw,
+        hmac_key=None,
+        results_map=results_map,
+        verify_hmac=False,
+    )
+    assert via_proxy is not None
+    assert len(finalized) == len(via_proxy) == 3
+
+    ok_rsp, ok_proxy = finalized[0], via_proxy[0]
+    assert ok_rsp.client_id == ok_proxy.client_id == 11
+    assert ok_rsp.result is not None and ok_proxy.result is not None
+    assert ok_rsp.result.is_final is True and ok_proxy.result.is_final is True
+    assert ok_rsp.result.output_token_ids == ok_proxy.result.output_token_ids == [[5, 6]]
     assert ok_rsp.result.log_probs == [pytest.approx([-0.2, -0.4])]
-    err_rsp = finalized[1]
-    assert isinstance(err_rsp, ErrorResponse)
-    assert err_rsp.client_id == 12
-    assert "engine failed" in err_rsp.error_msg
+    assert ok_proxy.result.log_probs == [pytest.approx([-0.2, -0.4])]
+
+    err_rsp, err_proxy = finalized[1], via_proxy[1]
+    assert isinstance(err_rsp, ErrorResponse) and isinstance(err_proxy, ErrorResponse)
+    assert err_rsp.client_id == err_proxy.client_id == 12
+    assert "engine failed" in err_rsp.error_msg and "engine failed" in err_proxy.error_msg
+
+    beam_rsp, beam_proxy = finalized[2], via_proxy[2]
+    assert beam_rsp.client_id == beam_proxy.client_id == 13
+    assert beam_rsp.result is not None and beam_proxy.result is not None
+    assert (
+        beam_rsp.result.output_token_ids
+        == beam_proxy.result.output_token_ids
+        == [
+            [10, 11],
+            [12, 13],
+        ]
+    )
+    assert beam_rsp.result.is_final is True and beam_proxy.result.is_final is True
+
+
+def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> None:
+    """Sink mode treats unknown finish codes as terminal error and isolates sink exceptions."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+        cancelled_on_server: list[tuple[int, int]] = []
+        cancel_seen = asyncio.Event()
+
+        class _BadFinishSessionSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=91,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=1,
+                                progress_interval_ms=50,
+                                session_stall_timeout_ms=2000,
+                            ),
+                        )
+                    )
+                )
+                fseq = 0
+                bseq = 0
+                async for msg in request_iterator:
+                    which = msg.WhichOneof("payload")
+                    if which == "submit_batch":
+                        bseq += 1
+                        ack = pb.common_pb2.SubmitAck(batch_seq=bseq)
+                        rows: list[wire_codec.FrameRow] = []
+                        for r in msg.submit_batch.requests:
+                            h = int(r.handle)
+                            if list(r.prompt_tokens) == [77]:
+                                # Unknown finish reason without REQUEST_DONE.
+                                rows.append(
+                                    wire_codec.FrameRow(
+                                        handle=h,
+                                        seq=0,
+                                        tokens=[],
+                                        finish=999,
+                                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                                    )
+                                )
+                            else:
+                                rows.append(
+                                    wire_codec.FrameRow(
+                                        handle=h,
+                                        seq=0,
+                                        tokens=[10],
+                                        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                                    )
+                                )
+                        fseq += 1
+                        frame = wire_codec.encode_frame(rows, frame_seq=fseq, acks=[ack])
+                        await context.write(pb.session_pb2.ServerMessage(frame=frame))
+                    elif which == "cancel_batch":
+                        for item in msg.cancel_batch.cancels:
+                            cancelled_on_server.append((int(item.handle), int(item.reason)))
+                        if len(cancelled_on_server) >= 2:
+                            cancel_seen.set()
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_BadFinishSessionSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        sink_calls = 0
+
+        def _flaky_sink(fseq: int, rows: list[wire_codec.FrameRow]) -> None:
+            nonlocal sink_calls
+            del fseq
+            sink_calls += 1
+            if any(int(r.finish) != 999 for r in rows):
+                raise RuntimeError("boom in sink")
+
+        try:
+            sess = SessionClient(
+                channel,
+                endpoint=f"127.0.0.1:{port}",
+                frame_sink=_flaky_sink,
+            )
+            await sess.open(timeout=5.0)
+            s_unknown = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[77],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            await asyncio.wait_for(s_unknown.wait_accepted(), timeout=5.0)
+            # Wait briefly for frame delivery.
+            deadline = time.monotonic() + 5.0
+            while sess.inflight_count > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert sess.inflight_count == 0
+            assert s_unknown.done is True
+
+            # Second request triggers sink exception; session reader must stay alive and pop inflight.
+            s_sink_exc = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[1, 2],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            await asyncio.wait_for(cancel_seen.wait(), timeout=5.0)
+            assert sess.connected is True
+            assert sess.inflight_count == 0
+            assert s_sink_exc.done is True
+            assert sink_calls == 2
+            assert (s_unknown.handle, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED) in (
+                cancelled_on_server
+            )
+            assert (s_sink_exc.handle, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED) in (
+                cancelled_on_server
+            )
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=True)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_grpc_proxy_edge_cases_and_contracts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify metadata-only download, stats/KV contracts, rollback, reassembly, stops, and redaction."""
+    import concurrent.futures
+
+    from tensorrt_llm.executor import (
+        GenerationExecutor,
+        GenerationRequest,
+        GenerationResult,
+        RequestError,
+    )
+    from tensorrt_llm.executor.result import RequestOutput
+    from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.llmapi.llm_utils import CachedModelLoader
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # Metadata-only download uses download_hf_partial and skips speculative draft downloads.
+    partial_calls: list[tuple[str, list[str], bool]] = []
+    full_calls: list[str] = []
+
+    def _fake_partial(repo: str, patterns: list[str], use_hf_default_cache: bool = False) -> Path:
+        partial_calls.append((repo, list(patterns), use_hf_default_cache))
+        out = tmp_path / "partial_hf_meta"
+        out.mkdir(exist_ok=True)
+        return out
+
+    def _fake_full(repo: str, use_hf_default_cache: bool = False) -> Path:
+        del use_hf_default_cache
+        full_calls.append(repo)
+        return tmp_path
+
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_partial", _fake_partial)
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model", _fake_full)
+    fake_llm_args = SimpleNamespace(
+        model="org/remote-model",
+        revision=None,
+        speculative_config=SimpleNamespace(speculative_model="org/draft-model"),
+        is_attached_frontend=True,
+    )
+    loader = CachedModelLoader(
+        fake_llm_args,
+        llm_build_stats=SimpleNamespace(model_init_time=0.0),
+        metadata_only_download=True,
+    )
+    resolved_dir, _ = loader()
+    assert resolved_dir == tmp_path / "partial_hf_meta"
+    assert len(partial_calls) == 1
+    assert partial_calls[0][0] == "org/remote-model"
+    assert "*.json" in partial_calls[0][1]
+    assert full_calls == []
+
+    # GenerationExecutor.create forwards explicit tokenizer_dir to GenerationExecutorGrpcProxy.
+    captured_proxy_kwargs: dict[str, object] = {}
+
+    class _DummyProxy:
+        def __init__(self, endpoint: str, **kwargs: object) -> None:
+            captured_proxy_kwargs["endpoint"] = endpoint
+            captured_proxy_kwargs.update(kwargs)
+
+    tok_dir = tmp_path / "custom_tok"
+    tok_dir.mkdir()
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy",
+        _DummyProxy,
+    )
+    GenerationExecutor.create(
+        tmp_path,
+        tokenizer=None,
+        llm_args=SimpleNamespace(tokenizer=None),
+        tokenizer_dir=tok_dir,
+    )
+    assert captured_proxy_kwargs["tokenizer_dir"] == tok_dir
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+
+    # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
+    def _make_stub_proxy() -> GenerationExecutorGrpcProxy:
+        proxy = object.__new__(GenerationExecutorGrpcProxy)
+        proxy.endpoint = "10.23.45.67:50051"
+        proxy._closing = False
+        proxy.doing_shutdown = False
+        proxy._engine_dead = False
+        proxy._fatal_error = None
+        proxy._healthy = True
+        proxy._verified_ready = True
+        proxy._reconnecting = False
+        proxy._control_timeout = 2.0
+        proxy._results = {}
+        proxy._results_lock = threading.Lock()
+        proxy._client_id_lock = threading.Lock()
+        proxy._client_to_handle = {}
+        proxy._handle_to_client = {}
+        proxy._stop_entries_by_client = {}
+        proxy._frag_states = {}
+        proxy._wire_decode_logged_handles = set()
+        proxy._reentrant_close_task = None
+        proxy._ack_tasks = set()
+        proxy._health_task = None
+        proxy._session = None
+        proxy._control = None
+        proxy._channel = None
+        proxy._loop = None
+        proxy._thread = None
+        proxy._last_iter_seen_by_rank = {}
+        proxy._last_load_stat_key = None
+        proxy._capabilities = CapabilityCache()
+        proxy._next_client_id = 0
+        proxy._handle_background_error = lambda error=None: None
+        return proxy
+
+    # get_kv_events / aget_kv_events return empty without AssertionError.
+    proxy = _make_stub_proxy()
+    assert proxy.get_kv_events(timeout=1.0) == []
+    assert proxy.get_kv_events(timeout=None) == []
+
+    async def _drain_kv_events() -> list[dict[str, object]]:
+        return [ev async for ev in proxy.aget_kv_events(timeout=None)]
+
+    assert asyncio.run(_drain_kv_events()) == []
+
+    # get_stats/aget_stats accept timeout=None and enforce total timeout bound.
+    recorded_rpc_timeouts: list[float] = []
+    proxy._start_event_loop_thread()
+    try:
+
+        async def _slow_fetch_stats(*, rpc_timeout: float | None = None) -> list[dict[str, object]]:
+            if rpc_timeout is not None:
+                recorded_rpc_timeouts.append(rpc_timeout)
+            await asyncio.sleep(0.5)
+            return [{"iter": 1}]
+
+        monkeypatch.setattr(proxy, "_fetch_stats", _slow_fetch_stats)
+        t0 = time.monotonic()
+        assert proxy.get_stats(timeout=0.05) == []
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.45
+        assert recorded_rpc_timeouts and recorded_rpc_timeouts[-1] == pytest.approx(0.05)
+
+        async def _fast_fetch_stats(*, rpc_timeout: float | None = None) -> list[dict[str, object]]:
+            if rpc_timeout is not None:
+                recorded_rpc_timeouts.append(rpc_timeout)
+            return [{"iter": 7}]
+
+        monkeypatch.setattr(proxy, "_fetch_stats", _fast_fetch_stats)
+        assert proxy.get_stats(timeout=None) == [{"iter": 7}]
+        assert recorded_rpc_timeouts[-1] == pytest.approx(2.0)
+
+        async def _drain_none_timeout() -> list[dict[str, object]]:
+            return [e async for e in proxy.aget_stats(timeout=None)]
+
+        assert asyncio.run(_drain_none_timeout()) == [{"iter": 7}]
+
+        # _run_coro_sync raises RuntimeError on loop thread & reentrant shutdown completes.
+        async def _check_loop_thread_guard() -> None:
+            async def _noop() -> int:
+                return 1
+
+            with pytest.raises(RuntimeError, match="own event loop thread"):
+                proxy._run_coro_sync(_noop())
+
+        asyncio.run_coroutine_threadsafe(_check_loop_thread_guard(), proxy._loop).result(
+            timeout=5.0
+        )
+
+        close_finished = threading.Event()
+        orig_async_close = proxy._async_close
+
+        async def _tracked_async_close() -> None:
+            await asyncio.sleep(0.05)
+            await orig_async_close()
+            close_finished.set()
+
+        monkeypatch.setattr(proxy, "_async_close", _tracked_async_close)
+        loop_thread = proxy._thread
+        assert loop_thread is not None
+        proxy._loop.call_soon_threadsafe(proxy.shutdown)
+        assert close_finished.wait(timeout=5.0)
+        loop_thread.join(timeout=5.0)
+        assert not loop_thread.is_alive()
+    finally:
+        proxy.shutdown()
+
+    # submit() timeout rollback aborts/cancels orphaned handle.
+    proxy_c5 = _make_stub_proxy()
+    aborted_handles: list[tuple[int, int]] = []
+    proxy_c5._start_event_loop_thread()
+    try:
+
+        class _FakeSessionC5:
+            def abort_inflight_handle(
+                self, handle: int, *, reason: int = 0, send_cancel: bool = True
+            ) -> None:
+                del send_cancel
+                aborted_handles.append((handle, reason))
+
+        proxy_c5._session = _FakeSessionC5()
+        abort_done = threading.Event()
+
+        def _fake_abort_on_loop(handle: int, reason: int) -> None:
+            proxy_c5._session.abort_inflight_handle(handle, reason=reason, send_cancel=True)
+            abort_done.set()
+
+        monkeypatch.setattr(proxy_c5, "_abort_handle_on_loop", _fake_abort_on_loop)
+
+        def _timeout_run(coro: object, *, timeout: float | None = None) -> None:
+            del timeout
+            close_fn = getattr(coro, "close", None)
+            if callable(close_fn):
+                close_fn()
+            with proxy_c5._results_lock:
+                cid = next(iter(proxy_c5._results))
+                proxy_c5._client_to_handle[cid] = 42
+                proxy_c5._handle_to_client[42] = cid
+            raise concurrent.futures.TimeoutError("submit timed out")
+
+        monkeypatch.setattr(proxy_c5, "_run_coro_sync", _timeout_run)
+        with pytest.raises(concurrent.futures.TimeoutError):
+            proxy_c5.submit(
+                GenerationRequest(
+                    prompt_token_ids=[1, 2],
+                    sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+                )
+            )
+        assert abort_done.wait(timeout=5.0)
+        assert aborted_handles == [(42, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)]
+        assert proxy_c5._results == {}
+        assert proxy_c5._client_to_handle == {}
+    finally:
+        proxy_c5.shutdown()
+
+    # Multi-fragment PromptLogprobs reassembly across consecutive frames.
+    proxy_c9 = _make_stub_proxy()
+    req_c9 = GenerationRequest(
+        prompt_token_ids=[10, 20, 30, 40],
+        sampling_params=SamplingParams(
+            max_tokens=4, end_id=2, pad_id=0, return_prompt_logprobs=True
+        ),
+    )
+    req_c9.set_id(1)
+    res_c9 = GenerationResult(req_c9, executor=proxy_c9)
+    proxy_c9._results[1] = res_c9
+    proxy_c9._client_to_handle[1] = 101
+    proxy_c9._handle_to_client[101] = 1
+
+    frag1 = encode_prompt_logprobs([-0.1, -0.2], [10, 20], start=0, has_more=True)
+    frag2 = encode_prompt_logprobs([-0.3, -0.4], [30, 40], start=2, has_more=False)
+    row1 = wire_codec.FrameRow(
+        handle=101,
+        seq=0,
+        tokens=[5],
+        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+        extra=pb.output_pb2.RowExtra(
+            prompt_info=pb.output_pb2.PromptInfo(prompt_len=4, prompt_logprobs=frag1)
+        ),
+    )
+    row2 = wire_codec.FrameRow(
+        handle=101,
+        seq=0,
+        tokens=[6],
+        finish=pb.common_pb2.FINISH_REASON_END_ID,
+        row_flags=(
+            wire_codec.ROW_FLAG_SEQ_FINAL
+            | wire_codec.ROW_FLAG_REQUEST_DONE
+            | wire_codec.ROW_FLAG_HAS_EXTRA
+        ),
+        extra=pb.output_pb2.RowExtra(
+            prompt_info=pb.output_pb2.PromptInfo(prompt_len=4, prompt_logprobs=frag2)
+        ),
+    )
+    proxy_c9._on_frame_rows(1, [row1])
+    proxy_c9._on_frame_rows(2, [row2])
+    out_c9 = res_c9.result(timeout=5.0)
+    assert out_c9.outputs[0].token_ids == [5, 6]
+    assert out_c9.outputs[0].prompt_logprobs == pytest.approx([-0.1, -0.2, -0.3, -0.4])
+    assert proxy_c9._frag_states == {}
+
+    # stop_index resolution (extra EOS, user stop_token_id, and string stop mismatch).
+    class _MiniTok:
+        def decode(self, token_ids: list[int], **kwargs: object) -> str:
+            del kwargs
+            vocab = {10: "foo", 11: "bar", 12: "STOP", 13: "!", 99: "<extra_eos>"}
+            return "".join(vocab.get(t, "") for t in token_ids)
+
+        def encode(self, text: str, **kwargs: object) -> list[int]:
+            del kwargs
+            return [12] if text == "STOP" else [10]
+
+    tok = _MiniTok()
+
+    # (a) Extra EOS hit via STOP_SEQUENCE -> rewritten to END_ID (stop_reason=None, untrimmed).
+    proxy_c10 = _make_stub_proxy()
+    sp_a = SamplingParams(max_tokens=8, end_id=2, pad_id=0, include_stop_str_in_output=False)
+    req_a = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_a)
+    req_a.set_id(1)
+    res_a = GenerationResult(req_a, executor=proxy_c10)
+    proxy_c10._results[1] = res_a
+    proxy_c10._client_to_handle[1] = 201
+    proxy_c10._handle_to_client[201] = 1
+    proxy_c10._stop_entries_by_client[1] = ([(99, (99,))], set())
+    proxy_c10._on_frame_rows(
+        1,
+        [
+            wire_codec.FrameRow(
+                handle=201,
+                seq=0,
+                tokens=[10, 99],
+                finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE,
+                stop_index=0,
+            )
+        ],
+    )
+    out_a = res_a.result(timeout=5.0)
+    assert out_a.outputs[0].finish_reason == "stop"
+    assert out_a.outputs[0].stop_reason is None
+    assert out_a.outputs[0].token_ids == [10, 99]
+
+    # (b) User stop_token_id hit -> stop_reason=11 and trimmed when include_stop_str_in_output=False.
+    sp_b = SamplingParams(
+        max_tokens=8, end_id=2, pad_id=0, stop_token_ids=[11], include_stop_str_in_output=False
+    )
+    req_b = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_b)
+    req_b.set_id(2)
+    res_b = GenerationResult(req_b, executor=proxy_c10)
+    proxy_c10._results[2] = res_b
+    proxy_c10._client_to_handle[2] = 202
+    proxy_c10._handle_to_client[202] = 2
+    proxy_c10._stop_entries_by_client[2] = ([(11, (11,))], {11})
+    proxy_c10._on_frame_rows(
+        2,
+        [
+            wire_codec.FrameRow(
+                handle=202,
+                seq=0,
+                tokens=[10, 11],
+                finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE,
+                stop_index=0,
+            )
+        ],
+    )
+    out_b = res_b.result(timeout=5.0)
+    assert out_b.outputs[0].finish_reason == "stop"
+    assert out_b.outputs[0].stop_reason == 11
+    assert out_b.outputs[0].token_ids == [10]
+
+    # (c) String stop with differing tokenization -> detokenized text trimmed & stop_reason="STOP".
+    sp_c = SamplingParams(
+        max_tokens=8, end_id=2, pad_id=0, stop=["STOP"], include_stop_str_in_output=False
+    )
+    sp_c._stop_word_ids = [[999]]  # Force token-id tail mismatch against engine sequence [12].
+    req_c = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_c)
+    req_c.set_id(3)
+    res_c = GenerationResult(req_c, executor=proxy_c10)
+    out_c_wrap = RequestOutput._from_generation_result(res_c, "hi", tok)
+    proxy_c10._results[3] = res_c
+    proxy_c10._client_to_handle[3] = 203
+    proxy_c10._handle_to_client[203] = 3
+    proxy_c10._stop_entries_by_client[3] = ([("STOP", (12,))], set())
+    proxy_c10._on_frame_rows(
+        3,
+        [
+            wire_codec.FrameRow(
+                handle=203,
+                seq=0,
+                tokens=[10, 12],
+                finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE,
+                stop_index=0,
+            )
+        ],
+    )
+    out_c_wrap.result(timeout=5.0)
+    assert out_c_wrap.outputs[0].finish_reason == "stop"
+    assert out_c_wrap.outputs[0].stop_reason == "STOP"
+    assert out_c_wrap.outputs[0].text == "foo"
+
+    # RowExtra.error.message containing raw endpoint/IP is redacted before reaching caller.
+    proxy_c11 = _make_stub_proxy()
+    req_c11 = GenerationRequest(
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+    )
+    req_c11.set_id(1)
+    res_c11 = GenerationResult(req_c11, executor=proxy_c11)
+    proxy_c11._results[1] = res_c11
+    proxy_c11._client_to_handle[1] = 301
+    proxy_c11._handle_to_client[301] = 1
+    proxy_c11._on_frame_rows(
+        1,
+        [
+            wire_codec.FrameRow(
+                handle=301,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_REQUEST_DONE | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                        message="failed connecting to 10.23.45.67:50051 / 192.168.1.9:9000",
+                    )
+                ),
+            )
+        ],
+    )
+    with pytest.raises(RequestError) as exc_info:
+        res_c11.result(timeout=5.0)
+    err_text = str(exc_info.value)
+    assert "10.23.45.67" not in err_text
+    assert "192.168.1.9" not in err_text
+    assert "<redacted>" in err_text
+
+    # Non-inline SHM PromptLogprobs is rejected without touching /dev/shm.
+    proxy_c15 = _make_stub_proxy()
+    aborted_c15: list[int] = []
+
+    class _FakeSessionC15:
+        def abort_inflight_handle(
+            self, handle: int, *, reason: int = 0, send_cancel: bool = True
+        ) -> None:
+            del reason, send_cancel
+            aborted_c15.append(handle)
+
+    proxy_c15._session = _FakeSessionC15()
+    req_c15 = GenerationRequest(
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+    )
+    req_c15.set_id(1)
+    res_c15 = GenerationResult(req_c15, executor=proxy_c15)
+    proxy_c15._results[1] = res_c15
+    proxy_c15._client_to_handle[1] = 401
+    proxy_c15._handle_to_client[401] = 1
+    proxy_c15._on_frame_rows(
+        1,
+        [
+            wire_codec.FrameRow(
+                handle=401,
+                seq=0,
+                tokens=[5],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_REQUEST_DONE
+                | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(
+                        prompt_logprobs=pb.output_pb2.PromptLogprobs(
+                            shm=pb.common_pb2.ShmLocation(
+                                name="/trtllm_se_should_not_read", size=16
+                            )
+                        )
+                    )
+                ),
+            )
+        ],
+    )
+    with pytest.raises(RequestError):
+        res_c15.result(timeout=5.0)
+    assert aborted_c15 == [401]

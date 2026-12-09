@@ -49,6 +49,18 @@ _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
 _DEFAULT_CHANNEL_MAX_SEND_BYTES = 64 << 20
 _DEFAULT_MAX_QUEUED_ROWS = 16384
+_KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
+    {
+        int(pb.common_pb2.FINISH_REASON_NOT_FINISHED),
+        int(pb.common_pb2.FINISH_REASON_END_ID),
+        int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE),
+        int(pb.common_pb2.FINISH_REASON_LENGTH),
+        int(pb.common_pb2.FINISH_REASON_TIMED_OUT),
+        int(pb.common_pb2.FINISH_REASON_CANCELLED),
+        int(pb.common_pb2.FINISH_REASON_ERROR),
+        int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
+    }
+)
 
 
 def _retry_scope_for_phase(phase: int) -> int:
@@ -884,7 +896,7 @@ class SessionClient:
                 remaining.append((req, stream))
         self._pending_submits = remaining
         if sink_cancel_rows and self._frame_sink is not None:
-            self._frame_sink(self._local_consumed_frame_seq, sink_cancel_rows)
+            self._invoke_frame_sink(self._local_consumed_frame_seq, sink_cancel_rows)
         return locally_cancelled
 
     async def _flush_pending_cancels(self) -> bool:
@@ -1252,9 +1264,40 @@ class SessionClient:
             )
         )
 
+    def abort_inflight_handle(
+        self,
+        handle: int,
+        *,
+        reason: int = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+        send_cancel: bool = True,
+    ) -> None:
+        """Drop ``handle`` from in-flight tracking (used by frame_sink consumers on decode failure)."""
+        h = int(handle)
+        stream = self._inflight.pop(h, None)
+        self._decoder.clear_handle(h)
+        if stream is not None:
+            stream.done = True
+        if send_cancel:
+            self.cancel(h, reason=reason)
+
+    def _invoke_frame_sink(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
+        assert self._frame_sink is not None
+        try:
+            self._frame_sink(frame_seq, rows)
+        except Exception as exc:
+            logger.exception("SessionClient frame_sink raised on frame_seq=%d", frame_seq)
+            seen_handles: set[int] = set()
+            for row in rows:
+                h = int(row.handle)
+                if h in seen_handles:
+                    continue
+                seen_handles.add(h)
+                self._fail_inflight_decode_error(h, raw_row_flags=int(row.row_flags), exc=exc)
+
     def _forward_rows_to_sink(self, frame_seq: int, raw_rows: list[wire_codec.FrameRow]) -> None:
         assert self._frame_sink is not None
         kept_rows: list[wire_codec.FrameRow] = []
+        completed_handles: list[tuple[int, RequestStream, bool]] = []
         for raw_row in raw_rows:
             handle = int(raw_row.handle)
             stream = self._inflight.get(handle)
@@ -1263,17 +1306,23 @@ class SessionClient:
             raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
             if not stream.accepted:
                 stream._mark_accepted()
-            if int(raw_row.finish) == pb.common_pb2.FINISH_REASON_ERROR:
-                self._inflight.pop(handle, None)
-                stream.done = True
-                if not raw_request_done:
-                    self.cancel(handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
-            elif raw_request_done:
-                self._inflight.pop(handle, None)
-                stream.done = True
+            finish_code = int(raw_row.finish)
+            is_err = (
+                finish_code == pb.common_pb2.FINISH_REASON_ERROR
+                or finish_code not in _KNOWN_FINISH_REASONS
+            )
+            if is_err or raw_request_done:
+                completed_handles.append((handle, stream, is_err and not raw_request_done))
             kept_rows.append(raw_row)
-        if kept_rows:
-            self._frame_sink(frame_seq, kept_rows)
+        if not kept_rows:
+            return
+        self._invoke_frame_sink(frame_seq, kept_rows)
+        for handle, stream, need_cancel in completed_handles:
+            if self._inflight.get(handle) is stream:
+                self._inflight.pop(handle, None)
+                stream.done = True
+                if need_cancel:
+                    self.cancel(handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
 
     def _apply_frame(
         self,

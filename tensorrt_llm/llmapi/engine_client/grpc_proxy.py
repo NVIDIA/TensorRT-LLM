@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import ipaddress
 import math
 import os
 import re
+import struct
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -17,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 import grpc
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -39,6 +42,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.control import (
 )
 from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     EngineClientError,
+    EngineProtocolError,
     EngineStartupError,
     EngineUnavailableError,
     EngineUnsupportedError,
@@ -195,10 +199,163 @@ def _sanitize_non_finite(value: object) -> object:
     return value
 
 
+_MAX_CONTINUATION_ENTRIES = 1_000_000
+_MAX_CONTINUATION_FRAGMENTS = 10_000
+
+
+def _append_bounded_slice(
+    buf: list[_T],
+    items: Sequence[_T],
+    *,
+    offset: int,
+    label: str,
+) -> None:
+    if not items:
+        return
+    if offset != len(buf):
+        raise EngineProtocolError(f"{label} offset={offset} != current {len(buf)}")
+    if len(buf) + len(items) > _MAX_CONTINUATION_ENTRIES:
+        raise EngineProtocolError(
+            f"{label} entries {len(buf) + len(items)} exceed limit {_MAX_CONTINUATION_ENTRIES}"
+        )
+    buf.extend(items)
+
+
+@dataclasses.dataclass(slots=True)
+class _FragmentAssemblyState:
+    """Per-(client_id, seq) reassembly state for multi-row PromptLogprobs / TimeBreakdown."""
+
+    plp_start: int = 0
+    plp_entries: list[object] = dataclasses.field(default_factory=list)
+    plp_ids: list[int] = dataclasses.field(default_factory=list)
+    plp_fragments: int = 0
+    plp_active: bool = False
+    tb_steps: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    tb_ctx_chunks: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    tb_ctx_gpu_forward_ms: float | None = None
+    tb_ctx_gpu_sample_ms: float | None = None
+    tb_fragments: int = 0
+    tb_active: bool = False
+
+    def feed_prompt_logprobs(self, plp: dict[str, object]) -> dict[str, object] | None:
+        raw_start = plp.get("start", 0)
+        frag_start = int(raw_start) if isinstance(raw_start, int) else 0
+        frag_entries = list(plp["entries"]) if isinstance(plp.get("entries"), list) else []
+        raw_ids = plp.get("ids")
+        frag_ids = (
+            [int(t) for t in raw_ids if isinstance(t, int)] if isinstance(raw_ids, list) else []
+        )
+        has_more = bool(plp.get("has_more", False))
+        if not self.plp_active and not has_more:
+            return plp
+        if not self.plp_active:
+            if len(frag_ids) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"PromptLogprobs entries {len(frag_ids)} exceed limit {_MAX_CONTINUATION_ENTRIES}"
+                )
+            self.plp_start = frag_start
+            self.plp_entries = frag_entries
+            self.plp_ids = frag_ids
+            self.plp_fragments = 1
+            self.plp_active = True
+            return None
+        self.plp_fragments += 1
+        if self.plp_fragments > _MAX_CONTINUATION_FRAGMENTS:
+            raise EngineProtocolError(
+                f"PromptLogprobs continuation fragments {self.plp_fragments} "
+                f"exceed limit {_MAX_CONTINUATION_FRAGMENTS}"
+            )
+        expected = self.plp_start + len(self.plp_ids)
+        if frag_start != expected:
+            raise EngineProtocolError(
+                f"PromptLogprobs continuation start={frag_start} != expected {expected}"
+            )
+        if len(self.plp_ids) + len(frag_ids) > _MAX_CONTINUATION_ENTRIES:
+            raise EngineProtocolError(
+                f"PromptLogprobs entries {len(self.plp_ids) + len(frag_ids)} "
+                f"exceed limit {_MAX_CONTINUATION_ENTRIES}"
+            )
+        self.plp_entries.extend(frag_entries)
+        self.plp_ids.extend(frag_ids)
+        if has_more:
+            return None
+        merged: dict[str, object] = {
+            "start": self.plp_start,
+            "count": len(self.plp_ids),
+            "has_more": False,
+            "entries": self.plp_entries,
+            "ids": self.plp_ids,
+        }
+        self.plp_entries, self.plp_ids, self.plp_fragments, self.plp_active = [], [], 0, False
+        return merged
+
+    def feed_time_breakdown(self, tb: dict[str, object]) -> dict[str, object] | None:
+        raw_steps = tb.get("steps")
+        frag_steps = (
+            [s for s in raw_steps if isinstance(s, dict)] if isinstance(raw_steps, list) else []
+        )
+        raw_ctx = tb.get("ctx_chunks")
+        frag_ctx = [c for c in raw_ctx if isinstance(c, dict)] if isinstance(raw_ctx, list) else []
+        steps_off = int(tb["steps_offset"]) if isinstance(tb.get("steps_offset"), int) else 0
+        ctx_off = (
+            int(tb["ctx_chunks_offset"]) if isinstance(tb.get("ctx_chunks_offset"), int) else 0
+        )
+        has_more = bool(tb.get("has_more", False))
+        if not self.tb_active and not has_more:
+            return tb
+        self.tb_fragments += 1
+        if self.tb_fragments > _MAX_CONTINUATION_FRAGMENTS:
+            raise EngineProtocolError(
+                f"TimeBreakdown continuation fragments {self.tb_fragments} "
+                f"exceed limit {_MAX_CONTINUATION_FRAGMENTS}"
+            )
+        _append_bounded_slice(
+            self.tb_steps, frag_steps, offset=steps_off, label="TimeBreakdown steps"
+        )
+        _append_bounded_slice(
+            self.tb_ctx_chunks, frag_ctx, offset=ctx_off, label="TimeBreakdown ctx_chunks"
+        )
+        raw_fwd = tb.get("ctx_gpu_forward_ms")
+        if isinstance(raw_fwd, (int, float)):
+            self.tb_ctx_gpu_forward_ms = float(raw_fwd)
+        raw_smp = tb.get("ctx_gpu_sample_ms")
+        if isinstance(raw_smp, (int, float)):
+            self.tb_ctx_gpu_sample_ms = float(raw_smp)
+        self.tb_active = has_more
+        if has_more:
+            return None
+        merged: dict[str, object] = {
+            "steps": self.tb_steps,
+            "ctx_chunks": self.tb_ctx_chunks,
+            "steps_offset": 0,
+            "ctx_chunks_offset": 0,
+            "has_more": False,
+        }
+        if self.tb_ctx_gpu_forward_ms is not None:
+            merged["ctx_gpu_forward_ms"] = self.tb_ctx_gpu_forward_ms
+        if self.tb_ctx_gpu_sample_ms is not None:
+            merged["ctx_gpu_sample_ms"] = self.tb_ctx_gpu_sample_ms
+        self.tb_steps, self.tb_ctx_chunks, self.tb_fragments = [], [], 0
+        self.tb_ctx_gpu_forward_ms = None
+        self.tb_ctx_gpu_sample_ms = None
+        return merged
+
+
+class _EmptyAsyncIterable:
+    """Empty async iterable returned by ``GenerationExecutorGrpcProxy.aget_kv_events``."""
+
+    def __aiter__(self) -> AsyncIterator[dict[str, object]]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[dict[str, object]]:
+        if False:
+            yield {}
+
+
 class _GrpcStatsAsyncIterable:
     """Async iterable returned by ``GenerationExecutorGrpcProxy.aget_stats``."""
 
-    def __init__(self, proxy: GenerationExecutorGrpcProxy, timeout: float) -> None:
+    def __init__(self, proxy: GenerationExecutorGrpcProxy, timeout: float | None) -> None:
         self._proxy = proxy
         self._timeout = timeout
 
@@ -255,7 +412,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._client_id_lock = threading.Lock()
         self._client_to_handle: dict[int, int] = {}
         self._handle_to_client: dict[int, int] = {}
+        self._stop_entries_by_client: dict[
+            int, tuple[list[tuple[int | str, tuple[int, ...]]], set[int]]
+        ] = {}
+        self._frag_states: dict[tuple[int, int], _FragmentAssemblyState] = {}
         self._wire_decode_logged_handles: set[int] = set()
+        self._reentrant_close_task: asyncio.Task[None] | None = None
         self._engine_dead = False
         self._engine_lost_notified = False
         self._healthy = False
@@ -376,6 +538,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if callable(close_fn):
                 close_fn()
             raise EngineUnavailableError("gRPC proxy event loop is not running")
+        if self._thread is not None and threading.current_thread() is self._thread:
+            close_fn = getattr(coro, "close", None)
+            if callable(close_fn):
+                close_fn()
+            raise RuntimeError(
+                "Synchronous GenerationExecutorGrpcProxy methods cannot be called "
+                "from the proxy's own event loop thread"
+            )
         try:
             fut: concurrent.futures.Future[_T] = asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError as exc:
@@ -568,34 +738,52 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._cap_notice_gen += 1
             self._build_request_mapper()
 
+    def _clear_client_state_locked(self, client_id: int) -> int | None:
+        """Remove all per-request state for ``client_id`` (caller must hold ``_results_lock``)."""
+        self._results.pop(client_id, None)
+        handle = self._client_to_handle.pop(client_id, None)
+        if handle is not None:
+            self._handle_to_client.pop(handle, None)
+        self._stop_entries_by_client.pop(client_id, None)
+        self._wire_decode_logged_handles.discard(client_id)
+        for key in [k for k in self._frag_states if k[0] == client_id]:
+            self._frag_states.pop(key, None)
+        return handle
+
     def _fail_all_pending_results(self, error: BaseException | str) -> None:
         """Deliver a terminal error to every pending GenerationResult so none hangs."""
+        async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
         with self._results_lock:
             pending = list(self._results.items())
             self._results.clear()
             self._client_to_handle.clear()
             self._handle_to_client.clear()
+            self._stop_entries_by_client.clear()
+            self._frag_states.clear()
             self._wire_decode_logged_handles.clear()
-
-        if not pending:
-            return
-
-        async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
-        for client_id, result in pending:
-            item: EngineDeadError | ErrorResponse = (
-                error
+            safe_error_str = (
+                None
                 if isinstance(error, EngineDeadError)
-                else ErrorResponse(client_id, str(error), client_id)
+                else redact_addresses(str(error), self.endpoint)
             )
-            queue = result.queue
-            try:
-                if isinstance(queue, _SyncQueue):
-                    queue.put_nowait(item)
-                    async_queues_by_loop.setdefault(queue.loop, []).append(queue)
-                else:
-                    queue.put(item)
-            except Exception:
-                pass
+            for client_id, result in pending:
+                item: EngineDeadError | ErrorResponse = (
+                    error
+                    if isinstance(error, EngineDeadError)
+                    else ErrorResponse(client_id, safe_error_str or "", client_id)
+                )
+                queue = result.queue
+                try:
+                    if isinstance(queue, _SyncQueue):
+                        queue.put_nowait(item)
+                        async_queues_by_loop.setdefault(queue.loop, []).append(queue)
+                    else:
+                        queue.put(item)
+                except Exception as queue_exc:
+                    logger.debug(
+                        f"Failed to enqueue terminal error for request {client_id} "
+                        f"(ignored): {queue_exc!r}"
+                    )
 
         for ev_loop, queues in async_queues_by_loop.items():
             try:
@@ -763,19 +951,36 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         with self._client_id_lock:
             return super()._get_next_client_id()
 
-    def _pop_result_mapping(self, client_id: int) -> None:
+    def _pop_result_mapping(self, client_id: int) -> int | None:
         with self._results_lock:
-            self._results.pop(client_id, None)
-            handle = self._client_to_handle.pop(client_id, None)
-            if handle is not None:
-                self._handle_to_client.pop(handle, None)
-            self._wire_decode_logged_handles.discard(client_id)
+            return self._clear_client_state_locked(client_id)
+
+    def _redact_response_item(
+        self, res: ZmqStepResponse | ErrorResponse | ResponseWrapper
+    ) -> ZmqStepResponse | ErrorResponse | ResponseWrapper:
+        """Redact raw endpoints/addresses from user-visible error messages."""
+        if isinstance(res, ErrorResponse):
+            safe_msg = redact_addresses(res.error_msg, self.endpoint)
+            if safe_msg != res.error_msg:
+                return ErrorResponse(res.client_id, safe_msg, res.request_id)
+            return res
+        inner = res._response if isinstance(res, ResponseWrapper) else res
+        if isinstance(inner, ZmqStepResponse) and inner.has_error():
+            raw_msg = str(inner.error_msg or "")
+            safe_msg = redact_addresses(raw_msg, self.endpoint)
+            if safe_msg != raw_msg:
+                inner.error_msg = safe_msg
+                if isinstance(inner.error_info, dict) and "message" in inner.error_info:
+                    inner.error_info = dict(inner.error_info)
+                    inner.error_info["message"] = safe_msg
+        return res
 
     def _deliver_responses(
         self, items: Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper]
     ) -> None:
         async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
-        for res in items:
+        for raw_res in items:
+            res = self._redact_response_item(raw_res)
             client_id = int(res.client_id)
             with self._results_lock:
                 result = self._results.get(client_id)
@@ -790,18 +995,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     )
                 )
                 if is_terminal:
-                    self._results.pop(client_id, None)
-                    handle = self._client_to_handle.pop(client_id, None)
-                    if handle is not None:
-                        self._handle_to_client.pop(handle, None)
-                    self._wire_decode_logged_handles.discard(client_id)
+                    self._clear_client_state_locked(client_id)
 
-            queue = result.queue
-            if isinstance(queue, _SyncQueue):
-                queue.put_nowait(res)
-                async_queues_by_loop.setdefault(queue.loop, []).append(queue)
-            else:
-                queue.put(res)
+                queue = result.queue
+                if isinstance(queue, _SyncQueue):
+                    queue.put_nowait(res)
+                    async_queues_by_loop.setdefault(queue.loop, []).append(queue)
+                else:
+                    queue.put(res)
 
         for ev_loop, queues in async_queues_by_loop.items():
             try:
@@ -810,6 +1011,93 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 logger.warning(
                     "grpc_proxy: EventLoopShutdownError because caller event loop is not running"
                 )
+
+    def _validate_inline_row_extra(self, extra: ProtoMessage | None) -> None:
+        """Reject non-inline PromptLogprobs/TimeBreakdown payloads on the inline-only gRPC client."""
+        if extra is None:
+            return
+        if extra.HasField("prompt_info") and extra.prompt_info.HasField("prompt_logprobs"):
+            ref_kind = extra.prompt_info.prompt_logprobs.WhichOneof("payload_ref")
+            if ref_kind in ("shm", "blob"):
+                raise EngineProtocolError(
+                    f"PromptLogprobs payload_ref={ref_kind} is not supported on inline-only client"
+                )
+        if extra.HasField("final_info") and extra.final_info.HasField("time_breakdown"):
+            ref_kind = extra.final_info.time_breakdown.WhichOneof("payload_ref")
+            if ref_kind in ("shm", "blob"):
+                raise EngineProtocolError(
+                    f"TimeBreakdown payload_ref={ref_kind} is not supported on inline-only client"
+                )
+
+    def _reassemble_step_fragments(self, step_rsp: ZmqStepResponse) -> None:
+        """Reassemble multi-row ``has_more`` PromptLogprobs and TimeBreakdown fragments in place."""
+        res = step_rsp.result
+        if res is None:
+            return
+        key = (int(step_rsp.client_id), int(res.sequence_index))
+        is_terminal_row = bool(
+            res.row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+        )
+        st = self._frag_states.get(key)
+        if res.prompt_logprobs is not None:
+            if st is None and bool(res.prompt_logprobs.get("has_more", False)):
+                st = _FragmentAssemblyState()
+                self._frag_states[key] = st
+            if st is not None:
+                res.prompt_logprobs = st.feed_prompt_logprobs(res.prompt_logprobs)
+        if res.time_breakdown_metrics is not None:
+            if st is None and bool(res.time_breakdown_metrics.get("has_more", False)):
+                st = _FragmentAssemblyState()
+                self._frag_states[key] = st
+            if st is not None:
+                res.time_breakdown_metrics = st.feed_time_breakdown(res.time_breakdown_metrics)
+        if st is not None:
+            if is_terminal_row and (st.plp_active or st.tb_active):
+                self._frag_states.pop(key, None)
+                kind = "PromptLogprobs" if st.plp_active else "TimeBreakdown"
+                raise EngineProtocolError(
+                    f"Incomplete {kind} continuation on terminal row "
+                    f"(client_id={step_rsp.client_id}, seq={res.sequence_index})"
+                )
+            if not st.plp_active and not st.tb_active:
+                self._frag_states.pop(key, None)
+
+    def _resolve_stop_sequence_row(
+        self,
+        row: wire_codec.FrameRow,
+        stop_meta: tuple[list[tuple[int | str, tuple[int, ...]]], set[int]] | None,
+    ) -> wire_codec.FrameRow:
+        """Map extra-EOS STOP_SEQUENCE hits back to END_ID using mapped stop_sequence_entries."""
+        if (
+            int(row.finish) != pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+            or row.stop_index == wire_codec.NO_STOP_INDEX
+            or stop_meta is None
+        ):
+            return row
+        entries, user_stop_token_ids = stop_meta
+        idx = int(row.stop_index)
+        if not (0 <= idx < len(entries)):
+            return row
+        label, _seq_tokens = entries[idx]
+        if isinstance(label, int) and label not in user_stop_token_ids:
+            return wire_codec.FrameRow(
+                handle=row.handle,
+                seq=row.seq,
+                tokens=row.tokens,
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=row.row_flags,
+                stop_index=wire_codec.NO_STOP_INDEX,
+                replace_from=row.replace_from,
+                cum_logprob=row.cum_logprob,
+                decoding_iter=row.decoding_iter,
+                cached_tokens=row.cached_tokens,
+                avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+                lp_sampled=row.lp_sampled,
+                lp_rank=row.lp_rank,
+                lp_topk=row.lp_topk,
+                extra=row.extra,
+            )
+        return row
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
         """SessionClient frame_sink callback running on the background asyncio loop."""
@@ -820,6 +1108,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 client_id = self._handle_to_client.get(int(row.handle))
                 if client_id is None or client_id not in self._results:
                     continue
+                stop_meta = self._stop_entries_by_client.get(client_id)
                 if client_id != int(row.handle):
                     row = wire_codec.FrameRow(
                         handle=client_id,
@@ -838,18 +1127,78 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         lp_topk=row.lp_topk,
                         extra=row.extra,
                     )
+                row = self._resolve_stop_sequence_row(row, stop_meta)
                 remapped_rows.append(row)
 
         if not remapped_rows:
             return
 
+        # Decode with unlink_shm=False (gRPC sessions are inline-only and must never unlink
+        # host /dev/shm paths). Because _decode_frame_rows(..., unlink_shm=False) does not
+        # catch per-row exceptions internally, isolate each row explicitly here and group
+        # CONTEXT_DONE rows per client_id so multi-beam handoff redistribution stays intact.
         row_errors: list[tuple[int, Exception]] = []
-        step_rsps = _decode_frame_rows(
-            remapped_rows,
-            frame_seq,
-            unlink_shm=True,
-            failed_handles_out=row_errors,
-        )
+        step_rsps: list[ZmqStepResponse] = []
+        idx = 0
+        n_rows = len(remapped_rows)
+        while idx < n_rows:
+            row = remapped_rows[idx]
+            if int(row.finish) == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
+                batch = [row]
+                cid = int(row.handle)
+                idx += 1
+                while (
+                    idx < n_rows
+                    and int(remapped_rows[idx].handle) == cid
+                    and int(remapped_rows[idx].finish) == pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+                ):
+                    batch.append(remapped_rows[idx])
+                    idx += 1
+            else:
+                batch = [row]
+                cid = int(row.handle)
+                idx += 1
+            try:
+                for b_row in batch:
+                    self._validate_inline_row_extra(b_row.extra)
+                decoded_batch = _decode_frame_rows(
+                    batch,
+                    frame_seq,
+                    unlink_shm=False,
+                    failed_handles_out=row_errors,
+                )
+                for step_rsp in decoded_batch:
+                    if not step_rsp.has_error():
+                        self._reassemble_step_fragments(step_rsp)
+                step_rsps.extend(decoded_batch)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                struct.error,
+                RuntimeError,
+                DecodeError,
+                EngineProtocolError,
+            ) as row_exc:
+                row_errors.append((cid, row_exc))
+                generic_msg = "Failed to decode response payload"
+                step_rsps.append(
+                    ZmqStepResponse(
+                        client_id=cid,
+                        request_id=cid,
+                        result=None,
+                        error_msg=generic_msg,
+                        error_info={
+                            "code": int(pb.common_pb2.ERROR_CODE_INTERNAL),
+                            "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
+                            "message": generic_msg,
+                            "engine_fatal": False,
+                        },
+                        frame_seq=frame_seq,
+                    )
+                )
+
         finalized = finalize_step_responses(
             step_rsps,
             results_map=results_snapshot,
@@ -857,7 +1206,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
 
         if row_errors:
-            handles_to_cancel: list[int] = []
+            handles_to_abort: list[int] = []
             with self._results_lock:
                 for bad_cid, row_exc in row_errors:
                     if bad_cid not in self._results:
@@ -870,17 +1219,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         )
                     handle = self._client_to_handle.get(bad_cid)
                     if handle is not None:
-                        handles_to_cancel.append(handle)
+                        handles_to_abort.append(handle)
             session = self._session
             if session is not None:
-                for handle in handles_to_cancel:
+                for handle in handles_to_abort:
                     try:
-                        session.cancel(
-                            handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                        session.abort_inflight_handle(
+                            handle,
+                            reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+                            send_cancel=True,
                         )
                     except Exception as abort_exc:
                         logger.debug(
-                            f"Failed to cancel handle {handle} after decode error "
+                            f"Failed to abort handle {handle} after decode error "
                             f"(ignored): {abort_exc}"
                         )
 
@@ -901,7 +1252,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if self._engine_dead or self._fatal_error is not None:
                 self._fail_all_pending_results(EngineDeadError(self._fatal_error))
                 return
-            self._deliver_responses([ErrorResponse(client_id, str(exc), client_id)])
+            safe_msg = redact_addresses(str(exc), self.endpoint)
+            self._deliver_responses([ErrorResponse(client_id, safe_msg, client_id)])
 
     async def _async_submit(
         self,
@@ -972,15 +1324,33 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if request.arrival_time is not None
             else None
         )
-        raw_lp_names = getattr(request.sampling_params, "logits_processor_names", None)
-        lp_names: Sequence[str] | None = (
-            list(raw_lp_names) if isinstance(raw_lp_names, Sequence) else None
+        raw_user_stop_ids = getattr(request.sampling_params, "stop_token_ids", None)
+        user_stop_token_ids: set[int] = (
+            {int(t) for t in raw_user_stop_ids} if raw_user_stop_ids else set()
         )
 
+        # Re-check that this client_id was not cleared by a concurrent disconnect,
+        # engine loss, or submit() timeout before registering mappings and submitting.
         with self._results_lock:
+            if (
+                client_id not in self._results
+                or self._closing
+                or self._engine_dead
+                or self._fatal_error is not None
+            ):
+                session.release_allocated_handle(handle)
+                if self._closing or self._engine_dead or self._fatal_error is not None:
+                    raise EngineDeadError(
+                        self._fatal_error
+                        or RuntimeError("GenerationExecutorGrpcProxy is shutting down")
+                    )
+                raise EngineUnavailableError(
+                    "Request cancelled or session disconnected prior to submit"
+                )
             self._client_to_handle[client_id] = handle
             self._handle_to_client[handle] = client_id
 
+        submitted = False
         try:
             mapped = mapper.prepare_request(
                 handle=handle,
@@ -1000,19 +1370,64 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 arrival_time_ns=arrival_time_ns,
                 trace_headers=request.trace_headers,
                 logit_bias=None,
-                logits_processor_names=lp_names,
+                logits_processor_names=None,
                 tokenizer=self._tokenizer,
                 prompt_adapter_request=request.prompt_adapter_request,
                 return_time_breakdown=eff_return_time_breakdown,
                 validate=True,
                 max_request_bytes=max_req_bytes,
             )
+            with self._results_lock:
+                if (
+                    client_id not in self._results
+                    or self._closing
+                    or self._engine_dead
+                    or self._fatal_error is not None
+                ):
+                    if self._closing or self._engine_dead or self._fatal_error is not None:
+                        raise EngineDeadError(
+                            self._fatal_error
+                            or RuntimeError("GenerationExecutorGrpcProxy is shutting down")
+                        )
+                    raise EngineUnavailableError(
+                        "Request cancelled or session disconnected prior to submit"
+                    )
+                if mapped.stop_sequence_entries:
+                    self._stop_entries_by_client[client_id] = (
+                        list(mapped.stop_sequence_entries),
+                        user_stop_token_ids,
+                    )
             stream = session.submit(mapped.request, validate=False)
+            submitted = True
+            with self._results_lock:
+                still_live = (
+                    client_id in self._results
+                    and not self._closing
+                    and not self._engine_dead
+                    and self._fatal_error is None
+                )
+            if not still_live:
+                if self._closing or self._engine_dead or self._fatal_error is not None:
+                    raise EngineDeadError(
+                        self._fatal_error
+                        or RuntimeError("GenerationExecutorGrpcProxy is shutting down")
+                    )
+                raise EngineUnavailableError(
+                    "Request cancelled or session disconnected during submit"
+                )
         except BaseException:
             with self._results_lock:
                 self._client_to_handle.pop(client_id, None)
                 self._handle_to_client.pop(handle, None)
-            session.release_allocated_handle(handle)
+                self._stop_entries_by_client.pop(client_id, None)
+            if submitted:
+                session.abort_inflight_handle(
+                    handle,
+                    reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+                    send_cancel=True,
+                )
+            else:
+                session.release_allocated_handle(handle)
             raise
 
         ack_task = asyncio.create_task(
@@ -1021,6 +1436,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
         self._ack_tasks.add(ack_task)
         ack_task.add_done_callback(self._ack_tasks.discard)
+
+    def _abort_handle_on_loop(self, handle: int, reason: int) -> None:
+        session = self._session
+        if session is not None:
+            session.abort_inflight_handle(handle, reason=reason, send_cancel=True)
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         """Submit a ``GenerationRequest`` to the remote gRPC engine."""
@@ -1057,7 +1477,18 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=max(self._control_timeout, 5.0),
             )
         except BaseException:
-            self._pop_result_mapping(client_id)
+            orphaned_handle = self._pop_result_mapping(client_id)
+            if orphaned_handle is not None:
+                loop = self._loop
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(
+                            self._abort_handle_on_loop,
+                            orphaned_handle,
+                            pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+                        )
+                    except RuntimeError:
+                        pass
             raise
 
         self._handle_background_error()
@@ -1106,7 +1537,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 out.append(sanitized)
         return out
 
-    async def _fetch_stats(self) -> list[dict[str, object]]:
+    async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
         out: list[dict[str, object]] = []
         if self._session is not None:
             out.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
@@ -1114,6 +1545,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return out
         if self._control is None:
             return []
+        eff_rpc_timeout = (
+            self._control_timeout
+            if rpc_timeout is None
+            else min(self._control_timeout, max(float(rpc_timeout), 0.0))
+        )
         caps = self._capabilities.capabilities
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
             since_iter: int | None = None
@@ -1123,14 +1559,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 since_iter = min(self._last_iter_seen_by_rank.values())
             try:
                 resp = await self._control.get_iteration_stats(
-                    since_iter=since_iter, timeout=self._control_timeout
+                    since_iter=since_iter, timeout=eff_rpc_timeout
                 )
                 out.extend(self._collect_new_iteration_stats(resp.stats))
                 return out
             except grpc.aio.AioRpcError:
                 return []
         try:
-            load = await self._control.get_load(timeout=self._control_timeout)
+            load = await self._control.get_load(timeout=eff_rpc_timeout)
             key = (
                 int(load.running_requests),
                 int(load.queued_requests),
@@ -1145,12 +1581,15 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         except grpc.aio.AioRpcError:
             return []
 
-    def get_stats(self, timeout: float = 2.0) -> list[dict[str, object]]:
+    def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
         if self._loop is None or self._closing or self._loop.is_closed():
             return []
+        eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
         try:
-            eff_timeout = max(float(timeout), 0.0) + self._control_timeout
-            return self._run_coro_sync(self._fetch_stats(), timeout=eff_timeout)
+            return self._run_coro_sync(
+                self._fetch_stats(rpc_timeout=eff_timeout),
+                timeout=eff_timeout,
+            )
         except (
             TimeoutError,
             concurrent.futures.TimeoutError,
@@ -1159,24 +1598,36 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         ):
             return []
 
-    async def _aget_stats_entries(self, timeout: float) -> list[dict[str, object]]:
+    async def _aget_stats_entries(self, timeout: float | None) -> list[dict[str, object]]:
         loop = self._loop
         if loop is None or self._closing or loop.is_closed():
             return []
+        eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
         try:
-            cfut = asyncio.run_coroutine_threadsafe(self._fetch_stats(), loop)
+            cfut = asyncio.run_coroutine_threadsafe(
+                self._fetch_stats(rpc_timeout=eff_timeout), loop
+            )
         except RuntimeError:
             return []
-        eff_timeout = max(float(timeout), 0.0) + self._control_timeout
         try:
             return await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
         except (asyncio.TimeoutError, TimeoutError, RuntimeError):
             cfut.cancel()
             return []
 
-    def aget_stats(self, timeout: float = 2.0) -> _GrpcStatsAsyncIterable:
+    def aget_stats(self, timeout: float | None = 2.0) -> _GrpcStatsAsyncIterable:
         """Return an async iterable yielding iteration stats dicts from the remote engine."""
-        return _GrpcStatsAsyncIterable(self, float(timeout))
+        return _GrpcStatsAsyncIterable(self, None if timeout is None else float(timeout))
+
+    def get_kv_events(self, timeout: float | None = None) -> list[dict[str, object]]:
+        """KV cache event streaming is not exposed over trtllm.engine.v1; return empty list."""
+        del timeout
+        return []
+
+    def aget_kv_events(self, timeout: float | None = None) -> _EmptyAsyncIterable:
+        """KV cache event streaming is not exposed over trtllm.engine.v1; return empty async iterable."""
+        del timeout
+        return _EmptyAsyncIterable()
 
     def get_kv_cache_capacity(self) -> dict[str, int]:
         if self._loop is None or self._control is None or self._closing or self._loop.is_closed():
@@ -1186,11 +1637,15 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._control.get_kv_capacity(timeout=self._control_timeout),
                 timeout=self._control_timeout + 1.0,
             )
+            max_blocks = int(resp.max_blocks)
+            tokens_per_block = int(resp.tokens_per_block)
+            if max_blocks <= 0 or tokens_per_block <= 0:
+                return {}
+            max_tokens = int(resp.max_tokens) or max_blocks * tokens_per_block
             return {
-                "maxBlocks": int(resp.max_blocks),
-                "tokensPerBlock": int(resp.tokens_per_block),
-                "maxTokens": int(resp.max_tokens),
-                "hostBlocks": int(resp.host_blocks),
+                "maxNumBlocks": max_blocks,
+                "tokensPerBlock": tokens_per_block,
+                "maxNumTokens": max_tokens,
             }
         except (
             grpc.aio.AioRpcError,
@@ -1318,28 +1773,53 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
         loop = self._loop
         thread = self._thread
-        if loop is not None and not loop.is_closed():
-            if thread is not None and threading.current_thread() is thread:
-                # Re-entrant shutdown from loop thread: schedule close + stop.
-                loop.create_task(self._async_close())
-                loop.call_soon(loop.stop)
-            else:
-                try:
-                    fut = asyncio.run_coroutine_threadsafe(self._async_close(), loop)
-                    fut.result(timeout=min(self._control_timeout + 5.0, 10.0))
-                except Exception as exc:
-                    logger.debug(f"gRPC proxy async close error during shutdown (ignored): {exc!r}")
-                try:
-                    loop.call_soon_threadsafe(loop.stop)
-                except RuntimeError:
-                    pass
-                if thread is not None and thread.is_alive():
-                    thread.join(timeout=5.0)
-        elif thread is not None and thread.is_alive() and threading.current_thread() is not thread:
-            thread.join(timeout=5.0)
+        reentrant = (
+            loop is not None
+            and not loop.is_closed()
+            and thread is not None
+            and threading.current_thread() is thread
+        )
+        if reentrant:
+            assert loop is not None
+            if self._reentrant_close_task is None or self._reentrant_close_task.done():
+                close_task = loop.create_task(self._async_close())
+                self._reentrant_close_task = close_task
 
-        self._loop = None
-        self._thread = None
+                def _stop_after_close(t: asyncio.Task[None]) -> None:
+                    try:
+                        t.exception()
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    self._loop = None
+                    self._thread = None
+                    if not loop.is_closed():
+                        loop.stop()
+
+                close_task.add_done_callback(_stop_after_close)
+        elif loop is not None and not loop.is_closed():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._async_close(), loop)
+                fut.result(timeout=min(self._control_timeout + 5.0, 10.0))
+            except Exception as exc:
+                logger.debug(f"gRPC proxy async close error during shutdown (ignored): {exc!r}")
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5.0)
+            self._loop = None
+            self._thread = None
+        else:
+            if (
+                thread is not None
+                and thread.is_alive()
+                and threading.current_thread() is not thread
+            ):
+                thread.join(timeout=5.0)
+            self._loop = None
+            self._thread = None
+
         self._fail_all_pending_results(
             EngineDeadError(
                 self._fatal_error or RuntimeError("GenerationExecutorGrpcProxy shut down")
