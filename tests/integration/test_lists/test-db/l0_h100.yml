@@ -123,10 +123,6 @@ l0_h100:
   - unittest/_torch/modeling/test_prompt_embeds_model_forward.py
   - unittest/_torch/modeling/test_modeling_deepseekv3.py
   - unittest/_torch/modeling/test_modeling_deepseekv32.py
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_sanity
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_chunked_prefill
-  # Breakable prefill CUDA graphs (BCG) on the hybrid Mamba path; mpi_ray_parity (Ray id runs in the ray stage below).
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph[tp1] TIMEOUT (90)
   - unittest/_torch/modeling/test_multimodal_encoder_graph.py
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3_vision_cuda_graph_replay_matches_eager
   # Register the full EXAONE suite on Hopper to include the SM90-only
@@ -177,7 +173,6 @@ l0_h100:
   - accuracy/test_llm_api_pytorch_encode.py::TestEncoderEncode::test_qwen3_text_embedding_cuda_graph_matches_eager[qwen3-embedding-0.6b]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=2]
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
-  - accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
   - accuracy/test_llm_api_pytorch.py::TestQwen4_35B_A3B::test_fp8_mtp3 TIMEOUT (60)
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu_mtp[DeepSeek-V3-Lite-fp8]
@@ -261,7 +256,6 @@ l0_h100:
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[True-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[True-Qwen3-0.6B]
-    - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph -k "tp1" TIMEOUT (90)
     - unittest/executor/test_ray_sleep_state.py
     - unittest/executor/test_ray_sleep_process.py
     - unittest/_torch/ray_orchestrator/single_gpu/test_llm_sleep.py
@@ -417,9 +411,7 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=0]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestMistralSmall24B::test_auto_dtype[forced_chunked_prefill]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL::test_auto_dtype[forced_chunked_prefill]
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNemotron_Nano_12B_V2_VL::test_auto_dtype[forced_chunked_prefill]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
-  - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_fp8]
   # ---- moved to post-merge (MoE CI optimization) ----
   - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
   # SM90 runs of the SM-agnostic MoE checks that pre-merge runs on B200 (l0_b200).
