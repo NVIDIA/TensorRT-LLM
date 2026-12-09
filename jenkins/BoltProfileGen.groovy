@@ -70,6 +70,8 @@ AARCH64_TRIPLE = "aarch64-linux-gnu"
 
 LLM_DOCKER_IMAGE = env.dockerImage
 AGENT_IMAGE = env.dockerImage ? env.dockerImage.replace("aarch64", "x86_64") : env.dockerImage
+// Registry host of the CI images
+ARTIFACTORY_DOCKER_HOST = "artifactory.nvidia.com"
 
 // ---- bolt-specific params ---------------------------------------------------
 // Declared in the parameters{} block below and/or passed by launchJob; each
@@ -281,6 +283,14 @@ def bashRemoteScriptFile(pipeline, remote, String script, String localPath, Stri
     pipeline.writeFile(file: localPath, text: script)
     Utils.copyFileToRemoteHost(pipeline, remote, localPath, remotePath)
     return "\"bash ${remotePath}\""
+}
+
+// An image address in the enroot URI form that pyxis takes, <host>#<path>. This is the
+// conversion L0_Test.groovy makes for its SLURM jobs. An address already in that form
+// is returned as it is.
+def enrootImage(String image)
+{
+    return (image ?: "").replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +658,7 @@ def submitProfileGen(pipeline, String readHelper)
         //    SLURM allocation from the config, so we don't pass node counts.
         def modelsRoot = env.boltModelsRoot ?: "${scratch}/llm-models"
         def trtllmSrc = "${ws}/TensorRT-LLM/src"
-        def imageEnroot = (LLM_DOCKER_IMAGE ?: "").replace("urm.nvidia.com/", "urm.nvidia.com#")
+        def imageEnroot = enrootImage(LLM_DOCKER_IMAGE)
         // Cluster values for the harness .conf, AUTO-DERIVED from the same resolved
         // SLURM partition the merge job uses -- so a plain `/bot run` works with
         // nothing to set by hand. `partition.name` is the SLURM partition name
@@ -813,8 +823,8 @@ CONF
 def submitMerge(pipeline, remote, String ws, String fdataRoot, String outDir, String partArgs)
 {
     // Match the enroot URI form used for the collect jobs (imageEnroot): pyxis
-    // expects urm.nvidia.com#<path>, not urm.nvidia.com/<path>.
-    def mergeImage = (LLM_DOCKER_IMAGE ?: "").replace("urm.nvidia.com/", "urm.nvidia.com#")
+    // expects <host>#<path>, not <host>/<path>.
+    def mergeImage = enrootImage(LLM_DOCKER_IMAGE)
     // Point TOOLKIT_HOST at the extracted tree (no separate ${ws}/toolkit copy).
     def toolkitHost = "${ws}/TensorRT-LLM/src/scripts/bolt"
     def cmd = "cd ${toolkitHost} && " +

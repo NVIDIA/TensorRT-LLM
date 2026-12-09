@@ -151,11 +151,14 @@ ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
 LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
 
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
+
 // DLFW torch image
-DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.11-py3"
+DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.11-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
-MODEL_EXPRESS_SERVER_IMAGE = "urm.nvidia.com/docker/nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
+MODEL_EXPRESS_SERVER_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
 MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-alpine"
 
 //Ubuntu base image
@@ -8380,7 +8383,7 @@ pipeline {
         //Workspace normally is: /home/jenkins/agent/workspace/LLM/L0_MergeRequest@tmp/
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
-        GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
+        GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
         PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1

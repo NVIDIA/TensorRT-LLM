@@ -26,7 +26,9 @@ if [ -z "${CONTAINER_IMAGE:-}" ]; then
         exit 1
     fi
 
-    # Change "urm.nvidia.com/sw-tensorrt-docker/..." to "urm.nvidia.com#sw-tensorrt-docker/..." to bypass credentials
+    # enroot takes the registry as "<host>#<path>": change "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/..."
+    # to "artifactory.nvidia.com#sw-tensorrt-llm-docker-local/...". The import needs credentials for that host in
+    # enroot's .credentials file.
     DOCKER_IMAGE="${DOCKER_IMAGE/\//#}"
     echo "CONTAINER_IMAGE was not set, using Docker image $DOCKER_IMAGE"
 

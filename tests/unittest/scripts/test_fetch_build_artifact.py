@@ -1601,9 +1601,9 @@ AWS_ALONE = (
     "or testResultsDirTarget, because uploadArtifacts sends a target as it is written. No "
     "pipeline file uses the library's llmArtifactsTargets or uploadToTargets, which add urm. No "
     "pipeline file holds a name of a primary or of an optional secondary location, in code or in "
-    "a comment, and none names the urm location for llm-artifacts in its code: as a string, as "
-    "an entry of LLM_ARTIFACTS_LOCATIONS, by its credential, or by an address under urm's "
-    "Artifactory root other than its PyPI and GitHub mirrors."
+    "a comment, and none names urm in its code: as a location string, as an entry of "
+    "LLM_ARTIFACTS_LOCATIONS, by its credential, or by an address on its host, which rules out "
+    "its PyPI and GitHub mirrors and its container registry as well."
 )
 
 PIPELINES = sorted(
@@ -1623,16 +1623,19 @@ LOCATION_CHOICE_NAMES = (
     "FETCH_SECONDARY_FAILED",
 )
 
-# How code names the urm location for llm-artifacts: as a string, as an entry of the shared
-# library's locations, by its credential, and by an address under urm's Artifactory root, whole
-# or completed by a constant or an interpolated path. The PyPI and GitHub mirrors under that
-# root are other services, and so is the container registry, which is not under it.
+# How code names urm: its location for llm-artifacts as a string, as an entry of the shared
+# library's locations and by its credential, and any address on its host. The host covers its
+# Artifactory root, whole or completed by a constant or an interpolated path, its PyPI and
+# GitHub mirrors, and its container registry. Its dots may be escaped, as in a regular expression.
 URM_LOCATION_NAMES = re.compile(
     r"""["']urm["']"""
     r"|LLM_ARTIFACTS_LOCATIONS\.urm\b"
     r"|urm-artifactory-creds"
-    r"|urm\.nvidia\.com/artifactory(?!/(?:api/pypi|github-go-remote)\b)"
+    r"|urm\\*\.nvidia\\*\.com"
 )
+
+# The address a pipeline file gives GITHUB_MIRROR, in an environment block or a make argument.
+GITHUB_MIRROR_ADDRESS = re.compile(r"""\bGITHUB_MIRROR=["']?(https?://[^\s"']+)""")
 
 # An upload target in the repository on artifactory.nvidia.com: this run's folder of outputs, or
 # a legacy path that the shared library maps.
@@ -1655,7 +1658,7 @@ def _code_lines(block: str) -> list[str]:
 
 
 def _urm_location_names(text: str) -> list[str]:
-    """The lines of Groovy code in ``text`` that name the urm location for llm-artifacts."""
+    """The lines of Groovy code in ``text`` that name urm, as a location or by its host."""
     return [line for line in _code_lines(text) if URM_LOCATION_NAMES.search(line)]
 
 
@@ -1780,6 +1783,12 @@ def test_pipelines_do_not_name_the_urm_location(pipeline: str) -> None:
         "url: 'https://urm.nvidia.com/artifactory',",
         'upload(pattern, target) // goes to "urm"',
         '* @param location "aws" or "urm"',
+        'DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"',
+        'def image = "urm.nvidia.com/sw-tensorrt-docker/tensorrt-llm:latest"',
+        'sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/simple"',
+        'GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"',
+        'def enroot = image.replace("urm.nvidia.com/", "urm.nvidia.com#")',
+        r"if (url ==~ /https:\/\/urm\.nvidia\.com\/.*/) {",
     ],
     ids=[
         "double-quoted",
@@ -1793,6 +1802,12 @@ def test_pipelines_do_not_name_the_urm_location(pipeline: str) -> None:
         "plugin-server-url",
         "comment-after-code",
         "block-comment",
+        "container-registry",
+        "team-registry",
+        "pypi-mirror",
+        "github-mirror",
+        "registry-host",
+        "escaped-host",
     ],
 )
 def test_urm_location_check_finds_each_name(line: str) -> None:
@@ -1802,26 +1817,36 @@ def test_urm_location_check_finds_each_name(line: str) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        'DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"',
-        'def image = "urm.nvidia.com/sw-tensorrt-docker/tensorrt-llm:latest"',
-        'sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/simple"',
-        'GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"',
-        'def enroot = image.replace("urm.nvidia.com/", "urm.nvidia.com#")',
         'UPLOAD_PATH = "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"',
         '// uploadArtifacts goes to "urm" when a call names no location.',
     ],
     ids=[
-        "container-registry",
-        "team-registry",
-        "pypi-mirror",
-        "github-mirror",
-        "registry-host",
         "legacy-path",
         "whole-line-comment",
     ],
 )
-def test_urm_location_check_passes_other_services_and_comments(line: str) -> None:
+def test_urm_location_check_passes_legacy_paths_and_comments(line: str) -> None:
     assert _urm_location_names(f"def before = 1\n    {line}\n") == []
+
+
+def test_pipelines_set_one_github_mirror() -> None:
+    # This repository has no Groovy file that the pipeline files all load, so each one that sets
+    # the mirror writes the address itself.
+    mirrors = {}
+    for pipeline in PIPELINES:
+        text = (REPO_ROOT / pipeline).read_text()
+        addresses = GITHUB_MIRROR_ADDRESS.findall(text)
+        # Every assignment of the mirror gives an address that is read here.
+        assigned = len(re.findall(r"\bGITHUB_MIRROR\s*=(?!=)", text))
+        assert assigned == len(addresses), (
+            f"{pipeline}: sets GITHUB_MIRROR {assigned} time(s), {len(addresses)} of them with an "
+            "address that this test can read"
+        )
+        if addresses:
+            mirrors[pipeline] = sorted(set(addresses))
+    assert mirrors, "no pipeline file sets GITHUB_MIRROR"
+    distinct = {address for addresses in mirrors.values() for address in addresses}
+    assert len(distinct) == 1, f"the pipeline files set different GitHub mirrors: {mirrors}"
 
 
 @pytest.mark.parametrize("pipeline", ["jenkins/L0_Test.groovy", "jenkins/L0_MergeRequest.groovy"])

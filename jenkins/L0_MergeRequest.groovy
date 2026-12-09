@@ -98,6 +98,9 @@ withCredentials([string(credentialsId: 'gitlab-llm-repo-id', variable: 'GITLAB_P
 
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
+// Docker Hub image, pulled through the proxy, for the pods of preparation() and of the
+// OSS-Compliance-Check lookup
+BUILDPACK_SCM_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
 
 // Container configuration
 def getContainerURIs()
@@ -822,7 +825,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
 
 def preparation(pipeline, testFilter, globalVars)
 {
-    def image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
+    def image = BUILDPACK_SCM_IMAGE
     def setupPipelineSpec = createKubernetesPodConfig(image, "package", "amd64", "Setup Environment")
     trtllm_utils.launchKubernetesPod(pipeline, setupPipelineSpec, "trt-llm", {
         def targetBranchInfo = [:]
@@ -2828,7 +2831,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         // pod instead (same image used by preparation()'s mergeWaiveList.py call).
                         def scanMode = isNightlyRelease ? 'release' : 'pre_merge'
                         def cached
-                        def packageImage = "urm.nvidia.com/docker/buildpack-deps:trixie-scm"
+                        def packageImage = BUILDPACK_SCM_IMAGE
                         trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package", "amd64", "OSS-Compliance-Check"), "trt-llm", {
                             trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
                             cached = findCachedPLCSourceScanResult(env.gitlabCommit, scanMode)
