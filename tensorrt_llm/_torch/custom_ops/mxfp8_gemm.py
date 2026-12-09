@@ -307,7 +307,7 @@ class Sm107MXFP8GemmRunner(TunableRunner):
 
 
 class MXFP8GemmUnifiedRunner(TunableRunner):
-    """Compare explicit FlashInfer, CUTLASS, Swap-AB and SM107 tactics in one tuner."""
+    """Compare explicit FlashInfer, CUTLASS, Swap-AB, Dense/Split-K CuTe DSL and SM107 tactics."""
 
     # Graph warmup visits each capture shape; cache and profiling use that exact M. The ranks of
     # the tuning group time a share of the tactics each, and compile each FlashInfer CuTe DSL kernel
@@ -346,6 +346,11 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
     def unique_id(self) -> tuple:
         return (self.output_dtype, self.allowed_backends)
 
+    def tactic_space_key(self) -> tuple[str, ...] | None:
+        if "cutedsl_splitk" in self.runners and is_force_deterministic():
+            return ("force_deterministic",)
+        return None
+
     @classmethod
     def share_library_kernel_caches(cls) -> None:
         """Share FlashInfer's cache of CuTe DSL MXFP8 kernels across the processes that share JIT
@@ -372,20 +377,9 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:
-            # Prefer deterministic CuTe DSL backends when falling back without a tuned tactic,
-            # skipping cutedsl_splitk when FORCE_DETERMINISTIC=1.
-            preferred = [
-                name
-                for name in ("cutedsl_dense", "cutedsl_swap_ab", *self.runners)
-                if name in self.runners
-                and not (name == "cutedsl_splitk" and is_force_deterministic())
-            ]
-            seen: set[str] = set()
-            for name in preferred:
-                if name in seen:
+            for name, runner in self.runners.items():
+                if name == "cutedsl_splitk" and is_force_deterministic():
                     continue
-                seen.add(name)
-                runner = self.runners[name]
                 supported = (
                     runner._supports(inputs)
                     if isinstance(runner, FlashInferMXFP8GemmRunner)
@@ -408,8 +402,8 @@ def agree_mxfp8_tactics(custom_op: str) -> None:
     its slowest rank. Collective.
 
     The GEMM's PARALLEL tuning already left every rank of the group the fastest entry of each
-    profile that all of them tuned; the vote settles the quantizer, which each rank tunes on its
-    own, and any GEMM profile only some ranks tuned."""
+    profile that all of them tuned; the vote settles the independently-tuned quantizer, CSA2
+    Q-B/O-A projections, and any GEMM profile only some ranks tuned."""
     from ..attention.backends.sparse.csa2.projection import CSA2_GROUPED_OUTPUT_AUTOTUNED_OP
     from ..attention.backends.sparse.csa2.query_projection import CSA2_FP8_QUERY_AUTOTUNED_OP
     from .torch_custom_ops import _MXFP8_QUANTIZE_AUTOTUNED_OP

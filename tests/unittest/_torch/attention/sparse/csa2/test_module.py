@@ -3925,8 +3925,14 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
     unswizzle = torch.ops.trtllm.block_scale_interleave_reverse
 
     quantized, scales = inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    bf16_runner = GroupedOutputMXFP8Runner(quantize_output=False)
     runner = GroupedOutputMXFP8Runner(quantize_output=True)
     runner_inputs = [quantized, scales, weight, weight_scale, alpha]
+    bf16_tactics = bf16_runner.get_valid_tactics(runner_inputs, None)
+    assert bf16_tactics
+    for tactic in bf16_tactics:
+        bf16_out = bf16_runner(runner_inputs, tactic=tactic)
+        assert torch.equal(bf16_out, bf16_ref), tactic
     tactics = runner.get_valid_tactics(runner_inputs, None)
     assert tactics
     for tactic in tactics:
@@ -3992,6 +3998,29 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
     assert torch.equal(cap_q.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(
         unswizzle(cap_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Production call without prequantized must derive matching lookup shapes and hit tuned_tactic.
+    captured_tactics.clear()
+    prod_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(prod_graph):
+        prod_q, prod_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    prod_graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(prod_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(prod_sf.view(sf_rows, -1))[:rows],
         unswizzle(expected_scale.view(sf_rows, -1))[:rows],
     )
 

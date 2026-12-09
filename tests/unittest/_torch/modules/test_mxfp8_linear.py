@@ -1788,9 +1788,9 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
     det_out = unified(inputs, tactic=("cutedsl_splitk", tactic))
     assert torch.equal(det_out, expected)
 
-    # Prime/re-tune the loaded Split-K cache entry under FORCE_DETERMINISTIC=1: warmup evicts
-    # the stale Split-K entry and selects/caches the best deterministic winner for CUDA graph
-    # capture and fresh-input replay.
+    # Under FORCE_DETERMINISTIC=1, tactic_space_key() separates the deterministic cache key from
+    # the loaded non-deterministic Split-K entry so warmup tunes the best deterministic winner in
+    # a single lockstep choose_one and caches it for CUDA graph capture and fresh-input replay.
     with flashinfer_mxfp8_autotune():
         warm_det = custom_ops_module.mxfp8_gemm_autotuned(
             *inputs, output_dtype=torch.bfloat16, allowed_backends=allowed
@@ -1821,8 +1821,40 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
     )
     assert torch.equal(cap_det, expected_fresh)
 
-    # Cover 2-CTA Split-K configurations (indices 3 and 4, 128 < M <= 256) eagerly & in graphs.
+    # Reverse direction: a cache saved under FORCE_DETERMINISTIC=1 must not block a subsequent
+    # non-deterministic warmup run from profiling ("cutedsl_splitk", k) candidates.
+    det_cache_path = tmp_path / "det-only-cache.json"
+    det_tuner = AutoTuner()
+    det_key = det_tuner.profiling_cache.get_cache_key(
+        custom_ops_module._MXFP8_GEMM_AUTOTUNED_OP,
+        unified,
+        tuple(t.shape for t in inputs),
+        unified.tuning_config,
+    )
+    assert det_key != key
+    det_tuner.profiling_cache[det_key] = (0, ("cutedsl_dense", 0), 0.1)
+    det_tuner.profiling_cache.save_cache(det_cache_path, rank=0)
+    reloaded_nondet = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", reloaded_nondet)
+    reloaded_nondet.profiling_cache.load_cache(det_cache_path, rank=0)
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    profiled_backends: set[str] = set()
+    orig_unified_fwd = MXFP8GemmUnifiedRunner.forward
+
+    def spy_unified_fwd(self, inps, tactic=-1):
+        if isinstance(tactic, tuple) and len(tactic) == 2:
+            profiled_backends.add(tactic[0])
+        return orig_unified_fwd(self, inps, tactic=tactic)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MXFP8GemmUnifiedRunner, "forward", spy_unified_fwd)
+        with flashinfer_mxfp8_autotune():
+            custom_ops_module.mxfp8_gemm_autotuned(
+                *inputs, output_dtype=torch.bfloat16, allowed_backends=allowed
+            )
+    assert "cutedsl_splitk" in profiled_backends
+
+    # Cover 2-CTA Split-K configurations (indices 3 and 4, 128 < M <= 256) eagerly & in graphs.
     m2, n2, k2 = 192, 512, 4096
     inputs2 = _mxfp8_swapab_inputs(m2, n2, k2)
     expected2 = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner.run_gemm(
@@ -1836,6 +1868,10 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
             F.cosine_similarity(eager2.float().flatten(), expected2.float().flatten(), dim=0).item()
             > 0.9999
         )
+        assert (
+            (eager2.float() - expected2.float()).norm() / expected2.float().norm()
+        ).item() < 2e-2
+        torch.testing.assert_close(eager2.float(), expected2.float(), rtol=5e-2, atol=5e-2)
         g2 = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g2):
             cap2 = runner(inputs2, tactic=tid2)
@@ -1845,6 +1881,8 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
             F.cosine_similarity(cap2.float().flatten(), expected2.float().flatten(), dim=0).item()
             > 0.9999
         )
+        assert ((cap2.float() - expected2.float()).norm() / expected2.float().norm()).item() < 2e-2
+        torch.testing.assert_close(cap2.float(), expected2.float(), rtol=5e-2, atol=5e-2)
 
 
 @pytest.mark.skipif(
@@ -1927,3 +1965,71 @@ def test_mxfp8_cutedsl_and_grouped_output_cache_occupancy_queries(monkeypatch):
     reserved_clusters = mxfp8_swapab.cached_max_active_clusters(out.device.index, 1)
     assert queries == [1]
     assert reserved_clusters is not None and reserved_clusters < full_clusters
+
+
+@pytest.mark.cpu_only
+def test_mxfp8_splitk_row_window_tactic_space_key_and_sm107_gates(monkeypatch):
+    """Pin projection_backends Split-K row window (12..256), MXFP8GemmUnifiedRunner
+    tactic_space_key determinism discrimination, untuned fallback order, and SM107 gates."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (
+        MXFP8_DEFAULT_BACKENDS,
+        MXFP8GemmUnifiedRunner,
+    )
+    from tensorrt_llm._torch.modules import mxfp8_swapab
+
+    with_splitk = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk")
+    monkeypatch.setattr(csa2_proj, "mxfp8_splitk_allowed", lambda: True)
+    assert "cutedsl_splitk" not in csa2_proj.projection_backends(11, with_splitk)
+    assert "cutedsl_splitk" in csa2_proj.projection_backends(12, with_splitk)
+    assert "cutedsl_splitk" in csa2_proj.projection_backends(256, with_splitk)
+    assert "cutedsl_splitk" not in csa2_proj.projection_backends(257, with_splitk)
+
+    monkeypatch.setattr(csa2_proj, "mxfp8_splitk_allowed", lambda: False)
+    for rows in (11, 12, 256, 257):
+        assert "cutedsl_splitk" not in csa2_proj.projection_backends(rows, with_splitk)
+
+    unified_default = MXFP8GemmUnifiedRunner(torch.bfloat16, MXFP8_DEFAULT_BACKENDS)
+    unified_splitk = MXFP8GemmUnifiedRunner(torch.bfloat16, with_splitk)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    assert unified_default.tactic_space_key() is None
+    assert unified_splitk.tactic_space_key() is None
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert unified_default.tactic_space_key() is None
+    assert unified_splitk.tactic_space_key() == ("force_deterministic",)
+
+    # Non-datacenter Blackwell (e.g. SM107) must return no tactics from dense / split-K runners.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setattr(mxfp8_swapab, "is_blackwell_datacenter", lambda: False)
+    dummy = [torch.empty((24, 256), dtype=torch.float8_e4m3fn)] * 4
+    assert mxfp8_swapab.MXFP8DenseCuTeDSLRunner(torch.bfloat16).get_valid_tactics(dummy, None) == []
+    assert (
+        mxfp8_swapab.MXFP8SplitKCuTeDSLRunner(torch.bfloat16).get_valid_tactics(dummy, None) == []
+    )
+
+    # Untuned fallback (tactic=-1) preserves caller backend order, skipping only cutedsl_splitk
+    # under FORCE_DETERMINISTIC=1.
+    called: list[str] = []
+
+    class _StubRunner:
+        def __init__(self, name: str):
+            self.name = name
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0]
+
+        def __call__(self, inputs, tactic=-1):
+            called.append(self.name)
+            return torch.empty(1)
+
+    ordered = MXFP8GemmUnifiedRunner(torch.bfloat16, ("trtllm_cutlass", "cutedsl_swap_ab"))
+    ordered.runners = {k: _StubRunner(k) for k in ordered.runners}
+    ordered(dummy, tactic=-1)
+    assert called == ["trtllm_cutlass"]
+
+    called.clear()
+    splitk_first = MXFP8GemmUnifiedRunner(torch.bfloat16, ("cutedsl_splitk", "cutedsl_dense"))
+    splitk_first.runners = {k: _StubRunner(k) for k in splitk_first.runners}
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    splitk_first(dummy, tactic=-1)
+    assert called == ["cutedsl_dense"]

@@ -444,8 +444,9 @@ def test_rank_divergent_tuning_uses_no_group_collectives(monkeypatch):
 @skip_pre_blackwell
 @torch.inference_mode()
 def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
-    """Verify the refactored use_sm107_mma path disables reclaim_sc, wide_fp8_epi, and SM103
-    TMA row padding, and that FP8QueryGemmRunner row-range filtering uses explicit tactic bounds."""
+    """Verify the use_sm107_mma path disables reclaim_sc, wide_fp8_epi, and SM103 TMA row
+    padding, that SM107 excludes (128, 256) tiles, and that FP8QueryGemmRunner row-range
+    filtering uses explicit tactic bounds."""
     import cutlass.cute as cute
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
@@ -477,6 +478,22 @@ def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
         valid = runner.get_valid_tactics(inp, None)
         assert (4 in valid) == expect_idx4, (m, valid)
 
+    # Non-datacenter Blackwell (SM107) must exclude the (128, 256) tiles (indices 0 and 1).
+    inp24 = [
+        torch.empty((24, 256), dtype=torch.float8_e4m3fn, device="cuda"),
+        dummy_ws,
+        dummy_w,
+        dummy_ws,
+        dummy_alpha,
+        torch.empty((24,), dtype=torch.int32, device="cuda"),
+        dummy_cs,
+    ]
+    with monkeypatch.context() as mp:
+        mp.setattr(query_projection, "is_blackwell_datacenter", lambda: False)
+        sm107_valid = runner.get_valid_tactics(inp24, None)
+        assert 0 not in sm107_valid and 1 not in sm107_valid
+        assert sm107_valid
+
     # Exercise _run_fp8_query_gemm(..., use_sm107_mma=True) and confirm kernel kwargs & m_exec.
     m, heads, k = 24, 8, 256
     act, act_s, w, w_s, alpha, pos, cos_sin = _problem(m, heads, k=k, seed=77)
@@ -500,6 +517,9 @@ def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
 
         return _compiled
 
+    monkeypatch.setattr(
+        query_projection, "_max_active_clusters", lambda cluster_size, device_index=None: 148
+    )
     monkeypatch.setattr(query_projection, "_kernel_type", lambda: _FakeKernel)
     monkeypatch.setattr(cute, "compile", _fake_compile)
     monkeypatch.setattr(query_projection, "_COMPILED", {})

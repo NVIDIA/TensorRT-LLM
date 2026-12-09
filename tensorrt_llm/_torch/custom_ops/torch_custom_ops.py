@@ -881,7 +881,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside
@@ -890,29 +891,9 @@ def _choose_mxfp8_tactic(custom_op: str,
         from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
     # One tuning context per call of the op: its start and end log at debug level.
-    tuner = AutoTuner.get()
-    tuning_config = getattr(runner, "tuning_config")
     with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True, quiet=True):
-        _, tactic = tuner.choose_one(custom_op, [runner], tuning_config, inputs)
-    if (tune and isinstance(tactic, tuple) and len(tactic) == 2
-            and tactic[0] == "cutedsl_splitk"):
-        from ..modules.mxfp8_swapab import is_force_deterministic
-
-        if is_force_deterministic():
-            # Evict stale non-deterministic Split-K cache entry and tune the fastest
-            # deterministic backend for this shape.
-            cache_key = tuner.profiling_cache.get_cache_key(
-                custom_op,
-                runner,
-                tuple(t.shape for t in inputs),
-                tuning_config,
-            )
-            tuner.profiling_cache.cache.pop(cache_key, None)
-            with autotune(tune_mode=True,
-                          skip_dynamic_tuning_buckets=True,
-                          quiet=True):
-                _, tactic = tuner.choose_one(custom_op, [runner], tuning_config,
-                                             inputs)
+        _, tactic = AutoTuner.get().choose_one(custom_op, [runner],
+                                               runner.tuning_config, inputs)
     return tactic
 
 

@@ -673,6 +673,8 @@ class FP8QueryGemmRunner(TunableRunner):
                 continue
             if tactic.tile[1] == 256 and n % 256 != 0:
                 continue
+            if tactic.tile == (128, 256) and not is_blackwell_datacenter():
+                continue
             valid.append(idx)
         return valid
 

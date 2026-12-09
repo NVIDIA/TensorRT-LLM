@@ -168,8 +168,7 @@ def _quantized_outputs(
         from ..mxfp8_swapab import alloc_tma_padded
 
         q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
-        # Padding scale rows [m, pad_up(m, 128)) are zeroed in-kernel (no per-step memset or
-        # shared static buffer aliasing).
+        # The kernel zeroes padding scale rows [m, pad_up(m, 128)).
         sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
         return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:

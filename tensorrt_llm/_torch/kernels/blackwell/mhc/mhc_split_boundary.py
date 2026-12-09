@@ -1482,7 +1482,9 @@ class MhcPostCollapseNormKernel:
     ) -> None:
         """MXFP8 of the token's 8 output values: the 4 threads of a 32-element block share its
         absolute maximum, its first thread stores the scale. Active token CTAs also zero trailing
-        128-row padding scales ``[m, pad_up(m, 128))`` in-kernel with coalesced 32-bit stores."""
+        128-row padding scales ``[m, pad_up(m, 128))`` with coalesced 32-bit stores so the scale
+        buffer matches ``torch.ops.trtllm.mxfp8_quantize(out, True)`` byte for byte and SM103
+        TMA-padded GEMMs reading padded rows ``[m, target_m)`` never see uninitialized UE8M0 bytes."""
         vals = [out_bf[v].to(Float32) for v in range(VEC)]
         amax = Float32(0.0)
         for v in cutlass.range_constexpr(VEC):

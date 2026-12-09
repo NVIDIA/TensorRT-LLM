@@ -38,7 +38,7 @@ from typing import NamedTuple
 import torch
 
 from tensorrt_llm import _jit_share as jit_share
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
 from ..autotuner import OptimizationProfile, TunableRunner, TuningConfig
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -174,7 +174,7 @@ def is_force_deterministic() -> bool:
 
 def mxfp8_splitk_allowed() -> bool:
     """Single runtime predicate governing SM100/SM103 Split-K MXFP8 GEMM eligibility."""
-    return get_sm_version() in (100, 103) and not is_force_deterministic()
+    return is_blackwell_datacenter() and not is_force_deterministic()
 
 
 def _pad(x: int, a: int) -> int:
@@ -234,10 +234,6 @@ def _supports_blackwell_index(device_index: int | None) -> bool:
 
 def _supports_blackwell_device(device: torch.device) -> bool:
     return device.type == "cuda" and _supports_blackwell_index(device.index)
-
-
-def _supports_swapab_device(device: torch.device) -> bool:
-    return _supports_blackwell_device(device)
 
 
 @lru_cache(maxsize=8)
@@ -526,7 +522,7 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
-        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+        if not is_blackwell_datacenter() or not _valid_mxfp8_inputs(self.output_dtype, inputs):
             return []
         act, _, weight, _ = inputs
         m, k = act.shape
@@ -560,7 +556,7 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
         return valid
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
-        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+        if not is_blackwell_datacenter() or not _valid_mxfp8_inputs(self.output_dtype, inputs):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Dense CuTe DSL GEMM")
         if tactic == -1:
             valid_tactics = self.get_valid_tactics(inputs, None)
@@ -599,7 +595,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
-        if is_force_deterministic():
+        if not mxfp8_splitk_allowed():
             return []
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             return []
@@ -637,7 +633,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if is_force_deterministic():
             raise ValueError("MXFP8 Split-K CuTe DSL GEMM is disabled when FORCE_DETERMINISTIC=1")
-        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+        if not is_blackwell_datacenter() or not _valid_mxfp8_inputs(self.output_dtype, inputs):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Split-K CuTe DSL GEMM")
         if tactic == -1:
             valid_tactics = self.get_valid_tactics(inputs, None)

@@ -150,7 +150,7 @@ def _bf16x2_abs_max(a: cutlass.Uint32,
 @cute.jit
 def _absmax_tree_16(values: cute.Tensor,
                     base: cutlass.Constexpr) -> cutlass.Float32:
-    """Balanced 4-way FP32 abs-max reduction over 16 consecutive elements."""
+    """Balanced pairwise FP32 abs-max reduction tree over 16 consecutive elements."""
     a0 = cute.arch.fmax(
         cute.arch.fmax(
             cute.arch.fmax(values[base + 0].to(cutlass.Float32),
@@ -3230,7 +3230,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 sm100_utils.make_smem_layout_epi(cutlass.Float8E4M3FN, c_layout,
                                                  epi_tile, 1))
         c_bytes = c_bytes_per_stage * num_c_stage
-        # Account for 1024-byte alignment padding when sC is reclaimed plus any extra SMEM.
+        # Account for 2048-byte alignment slack when sC is reclaimed plus any extra SMEM.
         align_slack = (2048 if skip_c_smem else 0) + extra_smem_bytes
 
         # Calculate A/B/SFA/SFB stages:

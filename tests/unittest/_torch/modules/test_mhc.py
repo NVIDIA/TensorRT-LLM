@@ -3453,7 +3453,7 @@ def test_split_boundary_side_stream_in_cuda_graph() -> None:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("m", [1, 24, 48, 96, 130])
+@pytest.mark.parametrize("m", [1, 24, 48, 96, 130, 200])
 @torch.inference_mode()
 def test_mhc_in_kernel_scale_padding_and_tma_pad_bitwise(m: int) -> None:
     """In-kernel padding-row scale zeroing matches mxfp8_quantize bit for bit across all 128-row

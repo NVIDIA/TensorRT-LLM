@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -57,6 +58,8 @@ _PREFETCH_OUTPUT_CTAS = 8
 _PREFETCH_OUTPUT_BUDGET_NS = 24000
 # The fused decode splits a step's tokens over at most this many CTAs each (kMaxCombineSplits).
 _DECODE_MAX_SPLITS = 8
+# One-shot guard so multi-layer models do not repeat the inactive enable_mxfp8_splitk warning.
+_WARNED_SPLITK_INACTIVE = False
 
 # 8-column tiles per CTA of the small-M Q-A + KV and Q-B projections of full 16-row steps: half the
 # CTAs, each loading the step's rows once for both (the same bits). Smaller steps take
@@ -300,11 +303,18 @@ class DeepseekV41Attention(nn.Module):
         enable_splitk = bool(sparse_params is not None and sparse_params.enable_mxfp8_splitk)
         splitk_backends = (
             [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
-            if projection_quantization == "mxfp8"
-            and enable_splitk
-            and get_sm_version() in (100, 103)
+            if projection_quantization == "mxfp8" and enable_splitk and is_blackwell_datacenter()
             else None
         )
+        if enable_splitk and splitk_backends is None:
+            global _WARNED_SPLITK_INACTIVE
+            if not _WARNED_SPLITK_INACTIVE:
+                _WARNED_SPLITK_INACTIVE = True
+                logger.warning(
+                    "[CSA2] enable_mxfp8_splitk=True has no effect on projection_quantization=%s "
+                    "or non-SM100/SM103 hardware (requires MXFP8 projections and SM100/SM103).",
+                    projection_quantization,
+                )
         self.wq_a = Linear(
             hidden_size,
             q_lora_rank,

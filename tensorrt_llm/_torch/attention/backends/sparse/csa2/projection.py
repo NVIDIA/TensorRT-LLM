@@ -1242,6 +1242,23 @@ def _valid_grouped_output_tactics(rows: int, rank: int, quantize_output: bool) -
     return valid
 
 
+def _grouped_output_lookup(
+    device_index: int | None,
+    tactic: _GroupedOutputTactic,
+    rank: int,
+    depth: int,
+    groups: int,
+    quantize_output: bool,
+) -> tuple[int | None, tuple | None]:
+    active = _max_active_clusters_for(device_index, tactic.cluster)
+    if active is None:
+        return None, None
+    key = _grouped_output_cache_key(
+        device_index, tactic, rank, depth, groups, quantize_output, active
+    )
+    return active, key
+
+
 def _run_grouped_output_mxfp8(
     quantized: torch.Tensor,
     scales: torch.Tensor,
@@ -1263,14 +1280,9 @@ def _run_grouped_output_mxfp8(
     tile, cluster = tactic.tile, tactic.cluster
     reclaim_sc = quantize_output
     wide_fp8_epi = quantize_output and tile[1] % 64 == 0 and rank % 64 == 0
-    active = _max_active_clusters_for(quantized.device.index, cluster)
     store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
-    key = (
-        None
-        if active is None
-        else _grouped_output_cache_key(
-            quantized.device.index, tactic, rank, depth, groups, quantize_output, active
-        )
+    active, key = _grouped_output_lookup(
+        quantized.device.index, tactic, rank, depth, groups, quantize_output
     )
     if (key is None or key not in store) and torch.cuda.is_current_stream_capturing():
         logger.warning(
@@ -1372,7 +1384,9 @@ class GroupedOutputMXFP8Runner(TunableRunner):
             quantized.shape[1], weight.shape[1], self.quantize_output
         )
 
-    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1):
+    def forward(
+        self, inputs: list[torch.Tensor], *, tactic: int = -1
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         quantized, scales, weight, weight_scale, alpha = inputs
         if tactic == -1:
             cfg = _default_grouped_output_tactic(quantized.shape[1])
@@ -1478,13 +1492,8 @@ def grouped_output_mxfp8(
                 if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
                 else _COMPILED
             )
-            active = _max_active_clusters_for(output.device.index, cfg.cluster)
-            key = (
-                None
-                if active is None
-                else _grouped_output_cache_key(
-                    output.device.index, cfg, rank, depth, groups, quantize_output, active
-                )
+            _, key = _grouped_output_lookup(
+                output.device.index, cfg, rank, depth, groups, quantize_output
             )
             if key is None or key not in store:
                 # If no exact-row profile existed (e.g. warmup pass skipped), reuse any already
@@ -1492,22 +1501,15 @@ def grouped_output_mxfp8(
                 fallback_tactic: int | None = None
                 if tactic == -1:
                     for cand_idx in _valid_grouped_output_tactics(rows, rank, quantize_output):
-                        cand_cfg = _GROUPED_OUTPUT_TACTICS[cand_idx]
-                        cand_active = _max_active_clusters_for(
-                            output.device.index, cand_cfg.cluster
-                        )
-                        if cand_active is None:
-                            continue
-                        cand_key = _grouped_output_cache_key(
+                        _, cand_key = _grouped_output_lookup(
                             output.device.index,
-                            cand_cfg,
+                            _GROUPED_OUTPUT_TACTICS[cand_idx],
                             rank,
                             depth,
                             groups,
                             quantize_output,
-                            cand_active,
                         )
-                        if cand_key in store:
+                        if cand_key is not None and cand_key in store:
                             fallback_tactic = cand_idx
                             break
                 if fallback_tactic is not None:
