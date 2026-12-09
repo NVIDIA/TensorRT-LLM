@@ -512,7 +512,7 @@ static nb::list tokenList(std::vector<kv::TokenIdExt> const& tokens)
         else
         {
             auto const& context = tok.mmItemContext();
-            if (context.uuid.has_value())
+            if (context.uuid.has_value() || context.promptEmbed)
             {
                 result.append(nb::cast(context));
             }
@@ -1066,7 +1066,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
             "__init__",
-            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid)
+            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid, bool promptEmbed)
             {
                 if (nb::len(digestBytes) != kv::kDIGEST_LEN)
                 {
@@ -1074,13 +1074,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 kv::Digest digest;
                 std::memcpy(digest.data(), digestBytes.c_str(), kv::kDIGEST_LEN);
-                new (self) kv::MmItemContext{digest, std::move(uuid)};
+                new (self) kv::MmItemContext{digest, std::move(uuid), promptEmbed};
             },
-            nb::arg("digest"), nb::arg("uuid") = std::nullopt)
+            nb::arg("digest"), nb::arg("uuid") = std::nullopt, nb::arg("prompt_embed") = false)
         .def_prop_ro("digest",
             [](kv::MmItemContext const& self)
             { return nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size()); })
         .def_ro("uuid", &kv::MmItemContext::uuid)
+        .def_ro("prompt_embed", &kv::MmItemContext::promptEmbed)
         .def(
             "__eq__",
             [](kv::MmItemContext const& self, nb::handle other)
@@ -1107,7 +1108,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::MmItemContext const& self)
             {
                 auto digest = nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size());
-                return nb::make_tuple(nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid));
+                return nb::make_tuple(
+                    nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid, self.promptEmbed));
             });
 
     // ---- KV cache events ----------------------------------------------------

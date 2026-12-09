@@ -48,25 +48,6 @@ from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, reg
 TRTLLM_GEN_LSE_LN2 = math.log(2.0)
 
 
-# A model-provided form of the non-causal merge below (``set_dflash_merge_future_override``), or None.
-_MERGE_FUTURE_OVERRIDE: Optional[Callable[..., bool]] = None
-
-
-# MV2-EXCEPTION(op): set_dflash_merge_future_override - the M3.1 targets install their one-launch future-block merge for
-# the shared DFlash drafter forward, which the engine's draft-model factory builds; the forward has no protected merge
-# step a model-owned drafter could override. None keeps the stock merge.
-def set_dflash_merge_future_override(merge: Optional[Callable[..., bool]]) -> None:
-    """Register ``merge`` as the non-causal block merge of :func:`dflash_trtllm_windowed_block_attention`, or None to
-    restore the built-in one. Process-wide.
-
-    ``merge(out, lse_log2, query, block_key, block_value, scale, window_right)`` adds the later block keys to the
-    causal ``out`` [B * blk, Hq, D] in place, given the decode's base-2 log-sum-exp ``lse_log2`` [B * blk, Hq], and
-    returns True; returning False (operands it does not take) leaves ``out`` untouched for the built-in merge.
-    """
-    global _MERGE_FUTURE_OVERRIDE
-    _MERGE_FUTURE_OVERRIDE = merge
-
-
 def dflash_merge_future_block_attention(
     out_causal: torch.Tensor,
     lse_causal: torch.Tensor,
@@ -138,6 +119,7 @@ def dflash_trtllm_windowed_block_attention(
     counters: torch.Tensor,
     out: torch.Tensor,
     enable_pdl: bool = False,
+    merge_future_op: Optional[Callable[..., bool]] = None,
 ) -> None:
     """Block attention through the trtllm-gen decode kernel, into ``out``.
 
@@ -156,6 +138,8 @@ def dflash_trtllm_windowed_block_attention(
         out: [B * blk, Hq, D] output.
         enable_pdl: launch the decode with programmatic dependent launch (the
             same kernel and inputs, overlapping the previous kernel's tail).
+        merge_future_op: the drafter's one-launch form of the non-causal merge
+            (``DFlashForCausalLM._dflash_merge_future_op``), or None for the built-in one.
     """
     B, block_size, num_heads, head_dim = query.shape
     window_left, window_right = window_size
@@ -187,8 +171,7 @@ def dflash_trtllm_windowed_block_attention(
     if merge_future:
         block_key = block_key.to(layer_cache.dtype)
         block_value = block_value.to(layer_cache.dtype)
-        override = _MERGE_FUTURE_OVERRIDE
-        if override is not None and override(
+        if merge_future_op is not None and merge_future_op(
             out, decoded[1], query, block_key, block_value, head_dim**-0.5, window_right
         ):
             return
@@ -711,6 +694,11 @@ class DFlashForCausalLM(nn.Module):
     # all-reduce and the next add + RMSNorm runs fused into it; the optional op is a target's one-launch variant.
     _dflash_fused_ar_norm = False
     _dflash_fused_ar_norm_op = None
+    # MV2-EXCEPTION(op): _dflash_merge_future_op - a target's one-launch form of the non-causal block merge for this
+    # drafter (``merge(out, lse_log2, query, block_key, block_value, scale, window_right)`` adds the later block keys
+    # to the causal ``out`` in place and returns True, or False for operands it does not take, which keeps the
+    # built-in merge). Set per drafter, so it never outlives the model that installed it; None keeps the built-in one.
+    _dflash_merge_future_op = None
     # Windowed decode cap (see DFlashWorker.enable_window_capped_decode): batches of at most this many requests pass
     # the TRTLLM-Gen decode a window-bounded max_seq_len (0 = off).
     _dflash_window_cap_max_batch = 0
@@ -2278,6 +2266,7 @@ class DFlashForCausalLM(nn.Module):
                         self._dflash_trtllm_gen_counters,
                         out_flat,
                         enable_pdl=self._dflash_attn_pdl,
+                        merge_future_op=self._dflash_merge_future_op,
                     )
                 else:
                     dflash_trtllm_folded_block_attention(

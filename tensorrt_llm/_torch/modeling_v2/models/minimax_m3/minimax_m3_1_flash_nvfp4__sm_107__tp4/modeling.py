@@ -7306,7 +7306,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4(
         self._spec_fold = spec_fold
         self.runtime_hooks = _runtime_hooks(spec_fold)
         # The drafter's non-causal block merge as one CUDA launch (kill: TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1).
-        _dflash_merge.install()
+        _dflash_merge.install(self.draft_model)
         _log_tailbk(self.spec_worker)
         _install_topp_det()
         _install_rej_mc()

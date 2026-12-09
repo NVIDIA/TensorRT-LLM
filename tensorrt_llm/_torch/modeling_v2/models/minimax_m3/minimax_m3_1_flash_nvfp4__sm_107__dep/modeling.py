@@ -355,7 +355,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         self._pad_mask = _pad.PadMask(mapping.rank)
         self._pad_layers = 0
         _install_sampler_overrides()
-        self._dflash_merge = _dflash_merge.install()
+        self._dflash_merge = _dflash_merge.install(getattr(self, "draft_model", None))
 
     def cache_derived_state(self) -> None:
         """The built-in model's derived state, then, once the weights are real and before the executor sizes its KV

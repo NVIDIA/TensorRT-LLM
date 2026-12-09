@@ -131,11 +131,16 @@ CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 
 class MmItemContext:
-    def __init__(self, digest: bytes, uuid: str | None = None) -> None: ...
+    def __init__(
+        self, digest: bytes, uuid: str | None = None, prompt_embed: bool = False
+    ) -> None: ...
     @property
     def digest(self) -> bytes: ...
     @property
     def uuid(self) -> str | None: ...
+    # Keys a prompt-embedding row: hashed like any digest, but KV cache events treat it as text.
+    @property
+    def prompt_embed(self) -> bool: ...
 
 TokenIdExt = Union[TokenId, bytes, MmItemContext]
 

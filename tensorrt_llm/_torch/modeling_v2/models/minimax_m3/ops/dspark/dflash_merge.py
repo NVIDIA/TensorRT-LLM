@@ -6,8 +6,8 @@ A non-causal sliding-window drafter layer runs the trtllm-gen causal decode with
 each block query ``j``, the block keys ``j < k <= j + window_right`` (``modeling_dflash``'s eager merge). The family's
 CUDA op does that in one launch, within one bf16 ULP of the eager form on ``|out| >= 1/16`` (not bitwise).
 
-``install`` registers it as the merge of the built-in DFlash windowed block attention, where the runtime takes one
-(``modeling_dflash.set_dflash_merge_future_override``); operands outside the op's contract keep the eager merge.
+``install`` hands it to one drafter as the merge of its built-in DFlash windowed block attention
+(``DFlashForCausalLM._dflash_merge_future_op``); operands outside the op's contract keep the eager merge.
 ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1`` installs nothing. Read at import.
 """
 
@@ -98,17 +98,16 @@ def merge_later_keys_(
     return True
 
 
-def install() -> bool:
-    """Register the CUDA merge with the built-in DFlash windowed block attention; returns whether it is registered.
-    Process-wide; installs nothing with ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1`` or without the family op."""
-    if not NATIVE_DFLASH_MERGE:
+def install(draft_model) -> bool:
+    """Hand the CUDA merge to ``draft_model``'s built-in DFlash windowed block attention; returns whether it took it.
+    Only that drafter uses it. Installs nothing with ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1``, for a drafter
+    without the DFlash merge hook (None, Eagle3), or without the family op."""
+    if not NATIVE_DFLASH_MERGE or not hasattr(draft_model, "_dflash_merge_future_op"):
         return False
-    from tensorrt_llm._torch.models import modeling_dflash
-
     try:
         if not hasattr(family_ops(), "minimax_m31_dflash_merge_later_keys"):
             return False
     except NoTarget:
         return False
-    modeling_dflash.set_dflash_merge_future_override(merge_later_keys_)
+    draft_model._dflash_merge_future_op = merge_later_keys_
     return True
