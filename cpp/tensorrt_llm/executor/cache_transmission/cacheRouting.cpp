@@ -62,6 +62,10 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     auto const& peerParConfig = peerCacheState.getParallelConfig();
     auto const& selfParConfig = selfCacheState.getParallelConfig();
 
+    validateParallelConfig(peerParConfig);
+    validateParallelConfig(selfParConfig);
+    TLLM_CHECK_WITH_INFO(selfRank >= 0, "Invalid selfRank: %d (must be non-negative)", selfRank);
+
     auto const peerPPNum = peerParConfig.mPipelineParallelism;
     auto const selfPPNum = selfParConfig.mPipelineParallelism;
     auto const peerTPNum = peerParConfig.mTensorParallelism;
@@ -72,6 +76,10 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     auto const selfCPRank = selfRank % selfCPNum;
     auto const selfTPRank = (selfRank % (selfTPNum * selfCPNum)) / selfCPNum;
     auto const selfPPRank = selfRank / (selfTPNum * selfCPNum);
+
+    TLLM_CHECK(selfNumLayerPerPP.size() == static_cast<size_t>(selfPPNum));
+    TLLM_CHECK_WITH_INFO(
+        selfPPRank >= 0 && selfPPRank < selfPPNum, "Invalid selfPPRank %d for selfPPNum %d", selfPPRank, selfPPNum);
 
     int peerPPRankStart = 0;
     int mDomainPPSize = 1;
@@ -89,7 +97,6 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     }
 
     TLLM_CHECK(peerNumLayerPerPP.size() == static_cast<size_t>(peerPPNum));
-    TLLM_CHECK(selfNumLayerPerPP.size() == static_cast<size_t>(selfPPNum));
     int selfStartLayerId = 0;
     // global start layer id for selfPPrank, which is the sum of the layer num of the previous PP ranks.
     // compute the target PP ranks and layer num need to be fetched from each target PP rank, according to [global start
@@ -120,6 +127,7 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
         }
     }
     mDomainPPSize = static_cast<int>(targetPeerPPRanks.size());
+    TLLM_CHECK_WITH_INFO(mDomainPPSize > 0, "No overlapping peer PP ranks found");
     peerPPRankStart = targetPeerPPRanks.front();
     peerPPRankEnd = peerPPRankStart + mDomainPPSize;
     TLLM_CHECK(targetPeerPPLayerNum.size() == static_cast<size_t>(mDomainPPSize));
@@ -194,10 +202,14 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
 
     if (selfNbHeadsPerLayer * selfTPSizePerDPGroup > peerNbHeadsPerLayer * peerTPSizePerDPGroup)
     {
+        TLLM_CHECK_WITH_INFO(
+            peerNbHeadsPerLayer > 0, "Invalid peerNbHeadsPerLayer: %d (must be positive)", peerNbHeadsPerLayer);
         mDupHeadFactor = (selfNbHeadsPerLayer * selfTPSizePerDPGroup) / (peerNbHeadsPerLayer * peerTPSizePerDPGroup);
     }
     if (peerNbHeadsPerLayer * peerTPSizePerDPGroup > selfNbHeadsPerLayer * selfTPSizePerDPGroup)
     {
+        TLLM_CHECK_WITH_INFO(
+            selfNbHeadsPerLayer > 0, "Invalid selfNbHeadsPerLayer: %d (must be positive)", selfNbHeadsPerLayer);
         mPeerDupHeadFactor
             = (peerNbHeadsPerLayer * peerTPSizePerDPGroup) / (selfNbHeadsPerLayer * selfTPSizePerDPGroup);
     }

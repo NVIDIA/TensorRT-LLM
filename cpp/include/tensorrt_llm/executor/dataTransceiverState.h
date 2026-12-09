@@ -23,6 +23,7 @@
 #include "tensorrt_llm/runtime/modelConfig.h"
 #include "tensorrt_llm/runtime/worldConfig.h"
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <variant>
@@ -430,6 +431,59 @@ private:
     // RNN/Mamba cache state (optional, for hybrid models)
     std::optional<RnnCacheState> mRnnCacheState;
 };
+
+[[nodiscard]] inline char const* checkParallelConfigError(CacheState::ParallelConfig const& config) noexcept
+{
+    if (config.mTensorParallelism <= 0)
+    {
+        return "tensorParallelism must be positive";
+    }
+    if (config.mPipelineParallelism <= 0)
+    {
+        return "pipelineParallelism must be positive";
+    }
+    if (config.mContextParallelism <= 0)
+    {
+        return "contextParallelism must be positive";
+    }
+    auto const maxSize = static_cast<int64_t>(std::numeric_limits<SizeType32>::max());
+    int64_t const tpCp = static_cast<int64_t>(config.mTensorParallelism) * config.mContextParallelism;
+    if (tpCp > maxSize || tpCp * config.mPipelineParallelism > maxSize)
+    {
+        return "TP * CP * PP overflows SizeType32";
+    }
+    if (config.mEnableAttentionDP)
+    {
+        if (config.mDPsize <= 0)
+        {
+            return "DPsize must be positive when attention DP is enabled";
+        }
+        if ((config.mTensorParallelism % config.mDPsize) != 0)
+        {
+            return "tensorParallelism must be divisible by DPsize";
+        }
+        if (config.mDPrank < 0 || config.mDPrank >= config.mDPsize)
+        {
+            return "DPrank must be in [0, DPsize)";
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline bool isValidParallelConfig(CacheState::ParallelConfig const& config) noexcept
+{
+    return checkParallelConfigError(config) == nullptr;
+}
+
+inline void validateParallelConfig(CacheState::ParallelConfig const& config)
+{
+    if (char const* err = checkParallelConfigError(config); err != nullptr)
+    {
+        TLLM_THROW("Invalid parallel config: %s (TP=%d, PP=%d, CP=%d, enableAttentionDP=%d, DPrank=%d, DPsize=%d)", err,
+            config.mTensorParallelism, config.mPipelineParallelism, config.mContextParallelism,
+            static_cast<int>(config.mEnableAttentionDP), config.mDPrank, config.mDPsize);
+    }
+}
 
 struct MpiState
 {

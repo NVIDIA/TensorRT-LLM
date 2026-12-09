@@ -1491,3 +1491,64 @@ TEST(SerializeUtilsTest, CacheStateIndexerKCache)
     EXPECT_EQ(state.getIndexerLayerNumPerPP(), indexerLayerNumPerPP);
     EXPECT_EQ(state, state2);
 }
+
+TEST(SerializeUtilsTest, CacheStateParallelConfigValidation)
+{
+    using texec::kv_cache::CacheState;
+
+    auto roundTripCacheState = [](texec::SizeType32 tp, texec::SizeType32 pp, texec::SizeType32 cp,
+                                   bool enableAttentionDP, int dpRank, int dpSize)
+    {
+        CacheState state{std::vector<texec::SizeType32>{1}, /*sizePerHead=*/64, /*tokensPerBlock=*/16, tp, pp, cp,
+            std::vector<texec::SizeType32>{1}, tensorrt_llm::DataType::kHALF, CacheState::AttentionType::kMLA,
+            /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
+        std::ostringstream oss;
+        texec::Serialization::serialize(state, oss);
+        std::istringstream iss(oss.str());
+        return texec::Serialization::deserializeCacheState(iss);
+    };
+
+    auto roundTripRequestInfo = [](texec::SizeType32 tp, texec::SizeType32 pp, texec::SizeType32 cp,
+                                    bool enableAttentionDP, int dpRank, int dpSize)
+    {
+        CacheState cacheState{std::vector<texec::SizeType32>{1}, /*sizePerHead=*/64, /*tokensPerBlock=*/16, tp, pp, cp,
+            std::vector<texec::SizeType32>{1}, tensorrt_llm::DataType::kHALF, CacheState::AttentionType::kMLA,
+            /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
+        texec::DataTransceiverState transState{cacheState, texec::kv_cache::CommState{0, "127.0.0.1"}};
+        tensorrt_llm::batch_manager::RequestInfo requestInfo{42, transState};
+        std::ostringstream oss;
+        tensorrt_llm::batch_manager::RequestInfo::serialize(requestInfo, oss);
+        std::istringstream iss(oss.str());
+        return tensorrt_llm::batch_manager::RequestInfo::deserialize(iss);
+    };
+
+    auto defaultDpOff = roundTripCacheState(2, 1, 1, false, 0, 0);
+    EXPECT_FALSE(defaultDpOff.getParallelConfig().mEnableAttentionDP);
+    EXPECT_EQ(defaultDpOff.getParallelConfig().mDPsize, 0);
+
+    auto validDpEqualTp = roundTripCacheState(2, 1, 1, true, 1, 2);
+    EXPECT_TRUE(validDpEqualTp.getParallelConfig().mEnableAttentionDP);
+    EXPECT_EQ(validDpEqualTp.getParallelConfig().mDPsize, 2);
+    EXPECT_EQ(validDpEqualTp.getParallelConfig().mDPrank, 1);
+
+    auto validDpDividesTp = roundTripCacheState(4, 1, 1, true, 1, 2);
+    EXPECT_EQ(validDpDividesTp.getParallelConfig().mDPsize, 2);
+
+    auto validReq = roundTripRequestInfo(2, 1, 1, true, 0, 2);
+    EXPECT_EQ(validReq.getRequestId(), 42u);
+
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, -1), std::exception);
+    EXPECT_THROW(
+        (void) roundTripCacheState(std::numeric_limits<texec::SizeType32>::min(), 1, 1, true, 0, -1), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, 4), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(4, 1, 1, true, 0, 3), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, -1, 2), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 2, 2), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(0, 1, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(-2, 1, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 0, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 0, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(65536, 1, 65536, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripRequestInfo(2, 1, 1, true, 0, 0), std::exception);
+}

@@ -292,7 +292,7 @@ private:
     std::vector<std::optional<size_t>> mCacheBufferIds;
     std::vector<uint8_t> mBufferKinds;
     mutable SenderState mSenderState;
-    bool mNeedSendMetadata{true};
+    mutable std::atomic<bool> mNeedSendMetadata{true};
     bool mHasLoadRemoteAgent{false};
 };
 

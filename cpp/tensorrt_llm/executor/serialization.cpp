@@ -506,6 +506,7 @@ kv_cache::CacheState Serialization::deserializeCacheState(std::istream& is)
         contextParallelism, attentionLayerNumPerPP, dataType, attentionType, kvFactor, enableAttentionDP, DPrank,
         DPsize, enableBlockReuse, enablePartialReuse, hasIndexerKCache, indexerDimPerHead, indexerKCacheQuantBlockSize,
         indexerKCacheUseFp4, indexerLayerNumPerPP};
+    kv_cache::validateParallelConfig(cacheState.getParallelConfig());
     if (rnnModelConfig.has_value())
     {
         cacheState.setRnnConfig(
