@@ -17,11 +17,12 @@
 
 // SM103 (Blackwell Ultra, sm_103a) exact-softmax Sparse MLA engine for CSA2 context and decode.
 // Strictly exact FP32 online softmax (kPScale=448.0, ex2.approx.ftz.f32, minNaN clamp, tcgen05.ld.red):
-//   - csa2Sm103HalfRingKernel<kOutputMode, kDynamic12w>: 6x32 KiB half-slot SMEM ring for decode gen_fmha
-//     (maxKeys > 128; 12w dynamic PACE=1 @ 768t or 10w static PACE=2 @ 640t; BF16 / grouped MXFP8).
+//   - csa2Sm103HalfRingKernel<kOutputMode, kWide12w>: 6x32 KiB half-slot SMEM ring for decode gen_fmha
+//     (maxKeys > 128; 12w PACE=1 @ 768t or 10w PACE=2 @ 640t; deterministic launch-local partitioning,
+//     zero mutable global state; BF16 / grouped MXFP8).
 //   - csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>: static 2-epilogue-WG SWA-128 kernel (512t) for
 //     maxKeys <= 128 (context FP8-128 & decode BF16/MXFP8).
-// Dynamic work counters are reset by the last exiting CTA for allocation-free CUDA-graph safety.
+// Launches are allocation-free, multi-stream safe, and CUDA-graph capture-safe.
 
 #pragma once
 
@@ -49,10 +50,6 @@ constexpr int kHalfSlotBytes = 32768;
 constexpr int kTokQueue = 16;
 constexpr int kPace12w = 1;
 constexpr int kPace10w = 2;
-constexpr uint64_t kL2EvictFirst = 0x12F0000000000000ULL;
-
-// Per-device work-stealing [0] and completion [1] counters; zero at load and reset by the last exiting CTA.
-__device__ int32_t csa2Sm103WorkCounters[2];
 
 struct SharedStorageHalfRing
 {
@@ -100,13 +97,11 @@ __device__ __forceinline__ float fmax3f(float a, float b, float c)
     return r;
 }
 
-__device__ __forceinline__ float2 mulFtzF32x2(float2 a, float2 b)
+__device__ __forceinline__ uint64_t l2EvictFirstPolicy()
 {
-    float2 c;
-    asm("mul.ftz.f32x2 %0, %1, %2;"
-        : "=l"(reinterpret_cast<uint64_t&>(c))
-        : "l"(reinterpret_cast<uint64_t const&>(a)), "l"(reinterpret_cast<uint64_t const&>(b)));
-    return c;
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
 }
 
 #define CSA2_SM103_TMEM_LD_RED32(OP_SUFFIX, ADDR, V_PTR, OUT_MAX)                                                      \
@@ -422,7 +417,7 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
-            float2 const a = mulFtzF32x2(x[2 * i], factor2), b = mulFtzF32x2(x[2 * i + 1], factor2);
+            float2 const a = mulF32x2(x[2 * i], factor2), b = mulF32x2(x[2 * i + 1], factor2);
             q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
         }
         asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst + 32 * j), "r"(q[0]),
@@ -434,6 +429,7 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
         = exponents;
 }
 
+//! Writes canonical +0.0 bytes and zero scales for decode tokens with lens[t] <= 0.
 template <OutputMode kOutputMode>
 __device__ __forceinline__ void zeroEmptyToken(KernelParams const& p, int head, int oHalf, int token)
 {
@@ -539,8 +535,21 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
     float const l = sm.rowSum[statsSlot][head] + sm.rowSum[statsSlot][head + 64];
     float const m = sm.rowMaxFinal[statsSlot][head];
     mbarArrive(&sm.statsEmpty[statsSlot]);
-    float const denom = l + kPScale * exp2Approx(sinkLog2 - m);
-    float const oScale = (denom > 0.0F) ? (bmm2 / denom) : 0.0F;
+
+    float oScale = 0.0F;
+    if (p.attnSinks == nullptr)
+    {
+        oScale = (l > 0.0F) ? (bmm2 / l) : (isnan(l) ? NAN : 0.0F);
+    }
+    else
+    {
+        // Rebase PV numerator and sink to a common max so large finite sinks never overflow exp2(sinkLog2 - m).
+        float const mCommon = fmaxf(m, sinkLog2);
+        float const pvWeight = exp2Approx(m - mCommon);
+        float const sinkTerm = kPScale * exp2Approx(sinkLog2 - mCommon);
+        float const denom = l * pvWeight + sinkTerm;
+        oScale = (denom > 0.0F) ? ((bmm2 * pvWeight) / denom) : (isnan(denom) ? NAN : 0.0F);
+    }
 
     mbarWait(&sm.pvDone[pvSlot][0], pvPar);
     tcFenceAfter();
@@ -555,7 +564,6 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
     loadAndStoreOutputHalf<kOutputMode, 1>(p, oBase, oEmpty1, oScale, head, oHalf, token, cosSin);
 }
 
-template <bool kDynamic>
 __device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelParams const& p, int pushItem)
 {
     int const qi = pushItem & (kTokQueue - 1);
@@ -563,10 +571,7 @@ __device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelP
     {
         mbarWait(&sm.tokEmpty[qi], ((pushItem >> 4) - 1) & 1);
     }
-    int const span = static_cast<int>(gridDim.x);
-    int const tok = (!kDynamic)
-        ? (static_cast<int>(blockIdx.x) + pushItem * span)
-        : ((pushItem == 0) ? static_cast<int>(blockIdx.x) : (span + atomicAdd(&csa2Sm103WorkCounters[0], 1)));
+    int const tok = static_cast<int>(blockIdx.x) + pushItem * static_cast<int>(gridDim.x);
     bool const valid = tok < p.numTokens;
     sm.tokId[qi] = valid ? tok : p.numTokens;
     sm.tokKeys[qi] = valid ? tokenKeyCount<true>(p, tok) : 0;
@@ -667,13 +672,16 @@ __device__ __forceinline__ float exactRowMax64(float s[64], float mA, float mB, 
     return fmaxf(mA, mB);
 }
 
-//! Exact FP32 exp2 + E4M3 P store (kPScale = 448.0, minNaN clamp).
-__device__ __forceinline__ float exactSoftmaxWriteP(
-    float const s[64], float scaleLog2, float mNew, uint8_t* pRow, int keyHalf, int hSwiz)
+//! Exact FP32 exp2 + E4M3 P store (kPScale = 448.0). Uses single-FMA scaling for normal magnitudes and centers
+//! raw dot products before scaling when |mNew * scaleLog2| >= 64 so extreme logits never lose precision.
+template <bool kPartial, bool kCentered>
+__device__ __forceinline__ float exactSoftmaxWritePImpl(float const s[64], float scaleLog2, float mNewRaw,
+    float mNewScaled, int valid, uint8_t* pRow, int keyHalf, int hSwiz)
 {
-    float const negM = kLog2PScale - mNew;
     float2 const scale2 = make_float2(scaleLog2, scaleLog2);
-    float2 const negM2 = make_float2(negM, negM);
+    float const bias = kCentered ? -mNewRaw : (kLog2PScale - mNewScaled);
+    float2 const bias2 = make_float2(bias, bias);
+    float2 const log2PScale2 = make_float2(kLog2PScale, kLog2PScale);
     float2 sums = make_float2(0.0F, 0.0F);
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk)
@@ -683,12 +691,28 @@ __device__ __forceinline__ float exactSoftmaxWriteP(
         for (int q = 0; q < 4; ++q)
         {
             int const j = blk * 16 + q * 4;
-            float2 const x01 = fmaF32x2(make_float2(s[j + 0], s[j + 1]), scale2, negM2);
-            float2 const x23 = fmaF32x2(make_float2(s[j + 2], s[j + 3]), scale2, negM2);
-            float const p0 = exp2Approx(minNaN(x01.x, kLog2PScale));
-            float const p1 = exp2Approx(minNaN(x01.y, kLog2PScale));
-            float const p2 = exp2Approx(minNaN(x23.x, kLog2PScale));
-            float const p3 = exp2Approx(minNaN(x23.y, kLog2PScale));
+            float2 x01, x23;
+            if constexpr (kCentered)
+            {
+                x01 = fmaF32x2(addF32x2(make_float2(s[j + 0], s[j + 1]), bias2), scale2, log2PScale2);
+                x23 = fmaF32x2(addF32x2(make_float2(s[j + 2], s[j + 3]), bias2), scale2, log2PScale2);
+            }
+            else
+            {
+                x01 = fmaF32x2(make_float2(s[j + 0], s[j + 1]), scale2, bias2);
+                x23 = fmaF32x2(make_float2(s[j + 2], s[j + 3]), scale2, bias2);
+            }
+            float p0 = exp2Approx(minNaN(x01.x, kLog2PScale));
+            float p1 = exp2Approx(minNaN(x01.y, kLog2PScale));
+            float p2 = exp2Approx(minNaN(x23.x, kLog2PScale));
+            float p3 = exp2Approx(minNaN(x23.y, kLog2PScale));
+            if constexpr (kPartial)
+            {
+                p0 = (j + 0 < valid) ? p0 : 0.0F;
+                p1 = (j + 1 < valid) ? p1 : 0.0F;
+                p2 = (j + 2 < valid) ? p2 : 0.0F;
+                p3 = (j + 3 < valid) ? p3 : 0.0F;
+            }
             sums = addF32x2(sums, addF32x2(make_float2(p0, p2), make_float2(p1, p3)));
             pk[q] = toE4m3x2(p0, p1) | (toE4m3x2(p2, p3) << 16);
         }
@@ -698,9 +722,24 @@ __device__ __forceinline__ float exactSoftmaxWriteP(
     return sums.x + sums.y;
 }
 
+__device__ __forceinline__ float exactSoftmaxWriteP(
+    float const s[64], float scaleLog2, float mNewRaw, int valid, uint8_t* pRow, int keyHalf, int hSwiz)
+{
+    float const mNewScaled = mNewRaw * scaleLog2;
+    if (__all_sync(0xFFFFFFFFU, valid == 64 && fabsf(mNewScaled) < 64.0F))
+    {
+        return exactSoftmaxWritePImpl<false, false>(s, scaleLog2, mNewRaw, mNewScaled, 64, pRow, keyHalf, hSwiz);
+    }
+    if (valid == 64)
+    {
+        return exactSoftmaxWritePImpl<false, true>(s, scaleLog2, mNewRaw, mNewScaled, 64, pRow, keyHalf, hSwiz);
+    }
+    return exactSoftmaxWritePImpl<true, true>(s, scaleLog2, mNewRaw, mNewScaled, valid, pRow, keyHalf, hSwiz);
+}
+
 template <typename SmemT>
-__device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase, uint32_t laneOffset, int sb, int par,
-    int valid, float scaleLog2, int t, int warp, float s[64])
+__device__ __forceinline__ float loadSAndReduceMax(
+    SmemT& sm, uint32_t tmemBase, uint32_t laneOffset, int sb, int par, int valid, int t, int warp, float s[64])
 {
     mbarWait(&sm.sFull[sb], par);
     tcFenceAfter();
@@ -710,10 +749,10 @@ __device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase,
     tcFenceBefore();
     mbarArrive(&sm.sEmpty[sb]);
 
-    float mx = exactRowMax64(s, mA, mB, valid);
+    float const mx = exactRowMax64(s, mA, mB, valid);
     sm.rowMax[sb][t] = mx;
     namedBarrierSync(kSoftmaxBarrier + (warp & 1), 64);
-    return fmaxf(mx, sm.rowMax[sb][t ^ 64]) * scaleLog2;
+    return fmaxf(mx, sm.rowMax[sb][t ^ 64]);
 }
 
 #endif // CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED
@@ -721,25 +760,24 @@ __device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase,
 } // namespace sm103Detail
 
 // ============================================================================================================
-// KERNEL 1: SM103 Exact-Softmax Half-Slot Ring Kernel (Decode gen_fmha: 12w dynamic PACE=1 & 10w static PACE=2)
+// KERNEL 1: SM103 Exact-Softmax Half-Slot Ring Kernel (Decode gen_fmha: 12w PACE=1 & 10w PACE=2, launch-local)
 // ============================================================================================================
-template <OutputMode kOutputMode, bool kDynamic12w>
-__global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
+template <OutputMode kOutputMode, bool kWide12w>
+__global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
     csa2Sm103HalfRingKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
         __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ KernelParams const p)
 {
 #if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
     using namespace sm103Detail;
-    constexpr int kProdWarps = kDynamic12w ? 12 : 10;
-    constexpr uint32_t kSmRegs = kDynamic12w ? 112U : 128U;
-    constexpr uint32_t kEpiRegs = kDynamic12w ? 192U : 184U;
+    constexpr int kProdWarps = kWide12w ? 12 : 10;
+    constexpr uint32_t kSmRegs = kWide12w ? 112U : 128U;
+    constexpr uint32_t kEpiRegs = kWide12w ? 192U : 184U;
     constexpr uint32_t kCtrlRegs = 32U;
-    constexpr uint32_t kProdRegs = kDynamic12w ? 48U : 56U;
+    constexpr uint32_t kProdRegs = kWide12w ? 48U : 56U;
     // Empty decode tokens bypass QK/PV/softmax, so one leader per consumer warp arrives on tokEmpty.
     constexpr uint32_t kTokEmptyArrivals = 10U + kProdWarps;
     static_assert(
-        (kDynamic12w ? (kSmRegs + kEpiRegs + kCtrlRegs + 3U * kProdRegs) : (kSmRegs + kEpiRegs + 3U * kProdRegs))
-            <= 480U,
+        (kWide12w ? (kSmRegs + kEpiRegs + kCtrlRegs + 3U * kProdRegs) : (kSmRegs + kEpiRegs + 3U * kProdRegs)) <= 480U,
         "CTA register budget exceeded");
 
     extern __shared__ __align__(1024) uint8_t smemRaw[];
@@ -770,15 +808,14 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
         {
             mbarInit(&sm.tokFull[i], 1);
             mbarInit(&sm.tokEmpty[i], kTokEmptyArrivals);
-            if constexpr (kDynamic12w)
+            if constexpr (kWide12w)
             {
                 mbarInit(&sm.prodReq[i], 1);
             }
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
-    uint32_t const tmemBase
-        = allocTmemAndSync(sm, tid, warp, kDynamic12w ? 32 * 12 : 32 * 9, tmapBank, tmapQ, tmapTile);
+    uint32_t const tmemBase = allocTmemAndSync(sm, tid, warp, kWide12w ? 32 * 12 : 32 * 9, tmapBank, tmapQ, tmapTile);
 
     if (warp < 4)
     {
@@ -801,20 +838,19 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
             {
                 continue;
             }
-            float mRun = -INFINITY, lRun = 0.0F;
+            float mRunRaw = -INFINITY, lRun = 0.0F;
             for (int k = 0; k < blocks; ++k, ++g)
             {
                 int const sb = g & 1;
                 int const valid = max(0, min(64, keys - k * kBlockKeys - keyHalf * 64));
                 float s[64];
-                float const mx
-                    = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (g >> 1) & 1, valid, scaleLog2, t, warp, s);
+                float const mxRaw = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (g >> 1) & 1, valid, t, warp, s);
 
-                float mNew = mx;
+                float mNewRaw = mxRaw;
                 if (k > 0)
                 {
-                    mNew = fmaxf(mRun, mx);
-                    float const alpha = exp2Approx(mRun - mNew);
+                    mNewRaw = fmaxf(mRunRaw, mxRaw);
+                    float const alpha = exp2Approx((mRunRaw - mNewRaw) * scaleLog2);
                     lRun *= alpha;
                     int const asb = ag & 1;
                     if (ag >= 2)
@@ -832,13 +868,13 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                 {
                     mbarWait(&sm.pEmpty[sb], ((g >> 1) - 1) & 1);
                 }
-                lRun += exactSoftmaxWriteP(s, scaleLog2, mNew, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+                lRun += exactSoftmaxWriteP(s, scaleLog2, mNewRaw, valid, sm.p[sb] + pRowOff, keyHalf, hSwiz);
                 fenceProxyAsyncSmem();
                 mbarArrive(&sm.pFull[sb]);
-                mRun = mNew;
+                mRunRaw = mNewRaw;
             }
-            publishRowStats(
-                sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, nzItem, t, head, keyHalf, lRun, mRun);
+            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, nzItem, t, head, keyHalf, lRun,
+                mRunRaw * scaleLog2);
             ++nzItem;
         }
     }
@@ -886,7 +922,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
     }
     else
     {
-        if constexpr (kDynamic12w)
+        if constexpr (kWide12w)
         {
             if (warp < 12)
             {
@@ -963,7 +999,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                 }
             }
         }
-        else if (warp == (kDynamic12w ? 9 : 12))
+        else if (warp == (kWide12w ? 9 : 12))
         {
             if (electOne())
             {
@@ -1015,7 +1051,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                 }
             }
         }
-        else if (kDynamic12w && warp < 12)
+        else if (kWide12w && warp < 12)
         {
             if (warp == 10 && lane == 0)
             {
@@ -1026,7 +1062,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                         int const reqIdx = pushItem - kPace12w;
                         mbarWait(&sm.prodReq[reqIdx & (kTokQueue - 1)], (reqIdx >> 4) & 1);
                     }
-                    if (!pushNextToken<true>(sm, p, pushItem))
+                    if (!pushNextToken(sm, p, pushItem))
                     {
                         break;
                     }
@@ -1035,21 +1071,22 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
         }
         else
         {
-            int const pw = kDynamic12w ? (warp - 12) : (warp < 12 ? warp - 9 : warp - 10);
+            int const pw = kWide12w ? (warp - 12) : (warp < 12 ? warp - 9 : warp - 10);
             bool const isP0 = (pw == 0 && lane == 0);
             int const gatherIdx = lane * kProdWarps + pw;
             int pushItem = 0, hState = 0;
+            uint64_t const qPolicy = isP0 ? l2EvictFirstPolicy() : 0ULL;
             auto pushOneSync = [&]()
             {
-                if constexpr (!kDynamic12w)
+                if constexpr (!kWide12w)
                 {
                     if (isP0 && pushItem >= 0)
                     {
-                        pushItem = pushNextToken<false>(sm, p, pushItem) ? (pushItem + 1) : -1;
+                        pushItem = pushNextToken(sm, p, pushItem) ? (pushItem + 1) : -1;
                     }
                 }
             };
-            if constexpr (!kDynamic12w)
+            if constexpr (!kWide12w)
             {
                 for (int i = 0; i < kPace10w; ++i)
                 {
@@ -1067,7 +1104,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                     {
                         break;
                     }
-                    if constexpr (kDynamic12w)
+                    if constexpr (kWide12w)
                     {
                         if (isP0)
                         {
@@ -1090,23 +1127,19 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                 int4 rows = loadBankRows(p, token, 0, keys, lane);
                 while (token < p.numTokens)
                 {
-                    if constexpr (kDynamic12w)
+                    int const blocks = blockCount(keys);
+                    bool const lastBlock = (k + 1 == blocks);
+                    if constexpr (kWide12w)
                     {
                         if (k == 0 && isP0)
                         {
                             mbarArrive(&sm.prodReq[item & (kTokQueue - 1)]);
                         }
                     }
-                    int const blocks = blockCount(keys);
-                    int nextToken = token, nextKeys = keys, nextItem = item, nextK = k + 1;
-                    if (nextK == blocks)
-                    {
-                        nextItem = item + 1;
-                        nextK = 0;
-                        advanceNonEmpty(nextItem, nextToken, nextKeys);
-                    }
-                    int4 const nextRows = nextToken < p.numTokens ? loadBankRows(p, nextToken, nextK, nextKeys, lane)
-                                                                  : make_int4(0, 0, 0, 0);
+                    // Prefetch intra-token indices only; cross-token advance runs after issuing the final KV block so
+                    // long runs of empty tokens cannot wrap tokEmpty before epilogue completes the active token.
+                    int4 const nextRows
+                        = (!lastBlock) ? loadBankRows(p, token, k + 1, keys, lane) : make_int4(0, 0, 0, 0);
                     if (k == 0)
                     {
                         int const hs = hState & 7;
@@ -1124,7 +1157,7 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                             for (int c = 0; c < 4; ++c)
                             {
                                 tmaLoad3dHint(&tmapQ, &sm.halfFull[hs][c >> 1], sm.half[hs] + c * kQChunkBytes, 128 * c,
-                                    0, token, kL2EvictFirst);
+                                    0, token, qPolicy);
                             }
                             pushOneSync();
                         }
@@ -1169,35 +1202,28 @@ __global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
                         advHalf();
                     }
 
-                    token = nextToken;
-                    k = nextK;
-                    keys = nextKeys;
-                    item = nextItem;
-                    rows = nextRows;
+                    if (!lastBlock)
+                    {
+                        ++k;
+                        rows = nextRows;
+                    }
+                    else
+                    {
+                        ++item;
+                        advanceNonEmpty(item, token, keys);
+                        if (token < p.numTokens)
+                        {
+                            k = 0;
+                            rows = loadBankRows(p, token, 0, keys, lane);
+                        }
+                    }
                 }
             }
         }
     }
 
     deallocTmem(warp, tmemBase);
-    if constexpr (kDynamic12w)
-    {
-        if (tid == 0)
-        {
-            __threadfence();
-            if (atomicAdd(&csa2Sm103WorkCounters[1], 1) == static_cast<int>(gridDim.x) - 1)
-            {
-                atomicExch(&csa2Sm103WorkCounters[0], 0);
-                atomicExch(&csa2Sm103WorkCounters[1], 0);
-                __threadfence();
-                pdlLaunchDependents();
-            }
-        }
-    }
-    else
-    {
-        pdlLaunchDependents();
-    }
+    pdlLaunchDependents();
 #else
     asm volatile("trap;");
 #endif
@@ -1259,16 +1285,16 @@ __global__ void __launch_bounds__(512, 1)
             int valid = keys - keyHalf * 64;
             valid = valid < 0 ? 0 : (valid > 64 ? 64 : valid);
             float s[64];
-            float const mx
-                = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (item >> 1) & 1, valid, scaleLog2, t, warp, s);
+            float const mxRaw = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (item >> 1) & 1, valid, t, warp, s);
             if (item >= 2)
             {
                 mbarWait(&sm.pEmpty[sb], ((item >> 1) - 1) & 1);
             }
-            float const rowSum = exactSoftmaxWriteP(s, scaleLog2, mx, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+            float const rowSum = exactSoftmaxWriteP(s, scaleLog2, mxRaw, valid, sm.p[sb] + pRowOff, keyHalf, hSwiz);
             fenceProxyAsyncSmem();
             mbarArrive(&sm.pFull[sb]);
-            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, item, t, head, keyHalf, rowSum, mx);
+            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, item, t, head, keyHalf, rowSum,
+                mxRaw * scaleLog2);
             ++item;
         }
     }
@@ -1390,6 +1416,7 @@ __global__ void __launch_bounds__(512, 1)
         else
         {
             int const pw = warp - 14, producerThread = pw * 32 + lane;
+            uint64_t const qPolicy = (producerThread == 0) ? l2EvictFirstPolicy() : 0ULL;
             int it = 0;
             for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
             {
@@ -1412,7 +1439,7 @@ __global__ void __launch_bounds__(512, 1)
                     {
                         mbarArriveExpectTx(&sm.slotFull[qSlot][c], kQChunkBytes);
                         tmaLoad3dHint(&tmapQ, &sm.slotFull[qSlot][c], sm.slot[qSlot] + c * kQChunkBytes, 128 * c, 0,
-                            token, kL2EvictFirst);
+                            token, qPolicy);
                     }
                 }
                 ++it;

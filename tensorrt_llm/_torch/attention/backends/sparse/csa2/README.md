@@ -76,12 +76,21 @@ most 640 staged rows per query (128 SWA rows plus up to 512 main rows) is staged
 instead and attended by the `gen_fmha` core (`gen_fmha.py`). Its
 independent-query staging allocates both pools as one bank
 (`CSA2TrtllmMetadata.gen_fmha_bank`) and publishes each query's indices as rows
-of that bank; the core, launched with PDL after the staging, reads the same FP8
-query, BMM scales, sink and staged E4M3 rows as the native generation kernel.
-When the precompiled SM103 CUDA op `torch.ops.trtllm.csa2_sparse_gen_fmha`
-(`cpp/tensorrt_llm/kernels/csa2SparseContext`) is available, it runs with exact
-FP32 online softmax (E4M3 P, scale 448) and falls back to the CuTe DSL kernel
-(`attention/kernels/blackwell/sparse_mla/`) otherwise. With eight local o_a
+of that bank; the core, optionally launched with PDL (`TRTLLM_ENABLE_PDL`)
+after staging, reads the same FP8 query, BMM scales, sink and staged E4M3 rows
+as the native generation kernel. When the precompiled SM103 (`sm_103a`) CUDA op
+`torch.ops.trtllm.csa2_sparse_gen_fmha`
+(`cpp/tensorrt_llm/kernels/csa2SparseContext`) is compiled into the binary and
+running on an SM103 GPU, `gen_fmha.py` dispatches to it when operands satisfy
+the native alignment and stride contract, running exact FP32 online softmax
+(`ex2.approx.ftz.f32`, E4M3 P scaled by 448, no lazy rescaling or `f16x2`
+approximation) and writing canonical `+0.0` bytes for empty (`lens <= 0`)
+direct-op decode rows. In production one-bank staging, row 0 is the first SWA
+row and staging keeps all live-prefix indices in bounds; direct callers relying
+on invalid-index clamping to row 0 keep row 0 zeroed, and out-of-range RoPE
+positions clamp to row 0. When the `sm_103a` image is absent or an operand does
+not meet the native contract, `gen_fmha.py` falls back to the CuTe DSL kernel
+(`attention/kernels/blackwell/sparse_mla/`). With eight local o_a
 groups it writes the grouped MXFP8 o_a input instead of BF16, as the fused
 decode does. The module asks `gen_fmha_serves` before projecting and the backend
 decides per tile in `gen_fmha_applies`, from what a captured graph fixes;

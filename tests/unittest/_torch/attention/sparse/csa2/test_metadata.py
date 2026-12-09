@@ -3071,3 +3071,52 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
     metadata.on_update_kv_lens()
     metadata.prepare_indexer(1)
     assert calls == [True, False, False]
+
+
+@pytest.mark.cpu_only
+def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch):
+    """Non-SM103 capability and missing SM103 op fail closed in gen_fmha Python dispatch helpers."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch):
+    """On non-SM103 CUDA GPUs, csa2_sparse_gen_fmha fails closed without module-level fused-decode skip."""
+    import tensorrt_llm  # noqa: F401
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    dev = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(dev) != (10, 3):
+        assert not torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+        with pytest.raises(RuntimeError, match="SM103"):
+            torch.ops.trtllm.csa2_sparse_gen_fmha(
+                torch.zeros((128, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 64, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 128), device="cuda", dtype=torch.int32),
+                torch.ones((4,), device="cuda", dtype=torch.int32),
+                torch.ones((2,), device="cuda", dtype=torch.float32),
+                torch.ones((1,), device="cuda", dtype=torch.float32),
+                None,
+                torch.empty((4, 64, 512), device="cuda", dtype=torch.bfloat16),
+            )
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(dev)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        gen_fmha._gen_fmha_sm103_op_supported.cache_clear()

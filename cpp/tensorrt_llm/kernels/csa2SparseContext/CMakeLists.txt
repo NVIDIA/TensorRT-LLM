@@ -23,6 +23,10 @@ add_library(csa2_sparse_context_src OBJECT csa2SparseContext.cu)
 # that family the target compiles a trapping placeholder and isSupported()
 # reports false.
 set_cuda_architectures(csa2_sparse_context_src 100f 103)
+if("103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+  target_compile_definitions(csa2_sparse_context_src
+                             PRIVATE CSA2_SPARSE_MLA_HAS_SM103_IMAGE=1)
+endif()
 
 set_property(TARGET csa2_sparse_context_src PROPERTY POSITION_INDEPENDENT_CODE
                                                      ON)
