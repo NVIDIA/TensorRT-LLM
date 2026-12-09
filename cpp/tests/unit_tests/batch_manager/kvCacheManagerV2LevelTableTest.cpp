@@ -228,9 +228,10 @@ Cells everyCell(std::vector<Lv> const& levels, bool demoteFirst = false)
             TransitionKind kind = TransitionKind::kAlgorithm;
             if (dst > src)
             {
-                kind = dst != successor                                  ? TransitionKind::kAlgorithm
-                    : ((op == LevelConversion::kEncode && precision(dst) != kHigh) || readInPlace) ? TransitionKind::kBoth
-                                                                         : TransitionKind::kPressure;
+                kind = dst != successor ? TransitionKind::kAlgorithm
+                    : ((op == LevelConversion::kEncode && precision(dst) != kHigh) || readInPlace)
+                    ? TransitionKind::kBoth
+                    : TransitionKind::kPressure;
             }
             else if (dst == 0 || (readInPlace && op == LevelConversion::kRawCopy))
             {
@@ -285,8 +286,7 @@ TEST(KvCacheManagerV2LevelTableTest, RulesLevelListsAreValidated)
     EXPECT_THROW(check({Lv::kGpuLo}), std::invalid_argument);
     // One precision per tier, and no remote tier.
     EXPECT_THROW(validateLevelFormats({CacheTier::GPU_MEM, CacheTier::HOST_MEM}, {kHigh}), std::invalid_argument);
-    EXPECT_THROW(
-        validateLevelFormats({CacheTier::GPU_MEM, CacheTier::REMOTE}, {kHigh, kHigh}), std::invalid_argument);
+    EXPECT_THROW(validateLevelFormats({CacheTier::GPU_MEM, CacheTier::REMOTE}, {kHigh, kHigh}), std::invalid_argument);
 }
 
 constexpr size_t kPageBytes = 1UL << 20;
@@ -1226,8 +1226,8 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     CacheLevel const hostLo{3};
     auto manager = makeManager({{}, {window.value()}, {kept.value()}, {window.value()}});
     auto& storage = manager->storage();
-    EXPECT_EQ(render(storage.transitionMatrix()),
-        (Rows{". P:enc T:enc -", "- . - P:copy", "R:dec - . -", "- R:copy - ."}));
+    EXPECT_EQ(
+        render(storage.transitionMatrix()), (Rows{". P:enc T:enc -", "- . - P:copy", "R:dec - . -", "- R:copy - ."}));
     EXPECT_EQ(storage.evictionSuccessor(kHotLevel), gpuLo);
     EXPECT_EQ(storage.pressureTarget(kHotLevel, kept), gpuLo);
     EXPECT_EQ(storage.pressureTarget(kHotLevel, window), hostHi) << "its layer group's own pressure target";
@@ -1605,7 +1605,6 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
     EXPECT_GT(f.storage->getStatistics(CacheLevel{1}, loPg1).total, 2)
         << "compressible group 1 got no usable gpu.lo pool";
 }
-
 
 //! A second distinct compressed codec (1/4 page size, fills with 0xCC on decode) to verify multiple compressed formats
 //! coexisting simultaneously on GPU (e.g. ZipCache / MiKV style: format 0 native + format 1 4-bit + format 2 2-bit).

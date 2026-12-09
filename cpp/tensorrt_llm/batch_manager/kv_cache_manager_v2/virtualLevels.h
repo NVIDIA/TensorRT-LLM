@@ -188,8 +188,8 @@ inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vecto
         }
         if (!seen.emplace(group, format).second)
         {
-            throw std::invalid_argument(level + ": duplicate format " + std::to_string(format)
-                + " within the same hardware group");
+            throw std::invalid_argument(
+                level + ": duplicate format " + std::to_string(format) + " within the same hardware group");
         }
     }
 }

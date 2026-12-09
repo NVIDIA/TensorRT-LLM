@@ -125,6 +125,7 @@ struct HostDropStats
     std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration.
     std::atomic<int64_t> timeouts{0}; //!< Lossless ring only: waits that spent the budget without enough slots.
 };
+
 // Immutable bidirectional mapping between lifecycles and pool groups.
 class LifeCyclePoolGroupMapping
 {

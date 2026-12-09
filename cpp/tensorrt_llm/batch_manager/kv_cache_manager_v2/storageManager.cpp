@@ -297,8 +297,7 @@ bool StorageManager::submitColdPageCodec(
 
 namespace
 {
-std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleStorageCodec(
-    std::unique_ptr<IKvCacheColdPageCodec> codec)
+std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleStorageCodec(std::unique_ptr<IKvCacheColdPageCodec> codec)
 {
     std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
     if (codec != nullptr)
@@ -316,8 +315,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
     : StorageManager(lifeCycles, config, tokensPerBlock, wrapSingleStorageCodec(std::move(coldPageCodec)),
-          std::move(swaScratchReuse), typicalBatch, constraints, initialPoolRatio, std::move(eventSink),
-          maxUtilForResume, coldTierOffloadMinPriority, coldTypicalBatch, enableStats)
+        std::move(swaScratchReuse), typicalBatch, constraints, initialPoolRatio, std::move(eventSink), maxUtilForResume,
+        coldTierOffloadMinPriority, coldTypicalBatch, enableStats)
 {
 }
 
@@ -341,8 +340,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     std::vector<bool> layoutUsed;
     if (mHasVirtualLevels)
     {
-        if (config.levelFormats.size() != config.cacheTiers.size()
-            || config.levelFormats[kHotLevel] != kNativeFormat)
+        if (config.levelFormats.size() != config.cacheTiers.size() || config.levelFormats[kHotLevel] != kNativeFormat)
         {
             throw std::invalid_argument("level_formats: one entry per cache tier, the first one native (0)");
         }
@@ -424,9 +422,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         levelTiers.push_back(cacheTierOf(config.cacheTiers[level]));
     }
-    mReadInPlaceLevels = mHasVirtualLevels
-        ? readInPlaceLevelsOf(levelTiers, config.levelFormats.raw())
-        : TypedVec<CacheLevel, bool>(config.cacheTiers.size(), false);
+    mReadInPlaceLevels = mHasVirtualLevels ? readInPlaceLevelsOf(levelTiers, config.levelFormats.raw())
+                                           : TypedVec<CacheLevel, bool>(config.cacheTiers.size(), false);
     for (CacheLevel level{1}; level < mReadInPlaceLevels.size(); ++level)
     {
         if (mReadInPlaceLevels[level])
@@ -660,7 +657,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 ? remaining
                 : (origTotal > 0 ? roundDown(static_cast<size_t>(static_cast<double>(totalReadBytes)
                                                  * (static_cast<double>(orig) / static_cast<double>(origTotal))),
-                                       gpuGranularity)
+                       gpuGranularity)
                                  : 0);
             share = std::min(share, remaining);
             readInPlaceQuotas[lv] = share;
@@ -729,9 +726,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             {
                 size_t const compressibleBudget = wholeAligned - nonReadBytes;
                 double const lowShare = static_cast<double>(totalReadQuota) / static_cast<double>(whole.quota);
-                size_t const minReadQuota = totalReadQuota > 0
-                    ? std::min(compressibleBudget, gpuGranularity * gpuReadLevels.size())
-                    : 0;
+                size_t const minReadQuota
+                    = totalReadQuota > 0 ? std::min(compressibleBudget, gpuGranularity * gpuReadLevels.size()) : 0;
                 size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
                 if (targetReadQuota < minReadQuota && compressibleBudget >= minReadQuota + gpuGranularity)
                 {
@@ -1057,9 +1053,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // The transition matrix: who may take each ordered pair of levels. Always built. Without a format list it
     // is generated from the labels of the levels: every chain is "the next level" and every return ends at level
     // 0, which is what the manager did before it had a matrix.
-    mTransitions = LevelTransitionMatrix(levelTiers,
-        mHasVirtualLevels ? config.levelFormats.raw() : std::vector<CacheFormat>{}, mLevelFormat.raw(),
-        mHasVirtualLevels ? config.transitionCells : std::vector<LevelTransitionCell>{});
+    mTransitions
+        = LevelTransitionMatrix(levelTiers, mHasVirtualLevels ? config.levelFormats.raw() : std::vector<CacheFormat>{},
+            mLevelFormat.raw(), mHasVirtualLevels ? config.transitionCells : std::vector<LevelTransitionCell>{});
     // Where the pages evicted from each level fall: the kPressure / kBoth entry of its row.
     mEvictNext = mTransitions.pressureSuccessors();
     mHasLiveSuccessor = computeHasLiveSuccessor(mEvictNext, TypedVec<CacheLevel, bool>(numCacheLevels(), false));
@@ -1126,8 +1122,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             static constexpr char const* kGroupNames[] = {"gpu", "host", "disk"};
             VirtualLevel const virtualLevelOf = virtualLevel(level);
             chains += (level == kHotLevel ? "" : "; ") + std::to_string(level.value()) + " "
-                + kGroupNames[static_cast<int>(virtualLevelOf.memory)] + ".fmt"
-                + std::to_string(virtualLevelOf.format) + " -> "
+                + kGroupNames[static_cast<int>(virtualLevelOf.memory)] + ".fmt" + std::to_string(virtualLevelOf.format)
+                + " -> "
                 + (mEvictNext[level].has_value() ? std::to_string(mEvictNext[level]->value()) : std::string("drop"));
             // The pressure entries a page has to name (kPagePressure), after the successor.
             auto const& targets = mTransitions.pressureTargets(level);
@@ -3444,8 +3440,7 @@ CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) 
 CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 {
     // Only committed attention pages (and incoming disagg pages) are read in place.
-    if (page.cacheLevel == kHotLevel
-        || (!page.isCommitted() && !static_cast<UncommittedPage const&>(page).incoming))
+    if (page.cacheLevel == kHotLevel || (!page.isCommitted() && !static_cast<UncommittedPage const&>(page).incoming))
     {
         return kHotLevel;
     }
@@ -4665,8 +4660,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // page lives in a level of another format it can never take that copy back, so release it here.
                 if (mHasVirtualLevels && !defrag && dstLevel != kHotLevel && !mRetainedByPage.empty())
                 {
-                    if (auto kept = mRetainedByPage.find(srcPages.at(i).get()); kept != mRetainedByPage.end()
-                        && cacheFormat(kept->second->level) != cacheFormat(dstLevel))
+                    if (auto kept = mRetainedByPage.find(srcPages.at(i).get());
+                        kept != mRetainedByPage.end() && cacheFormat(kept->second->level) != cacheFormat(dstLevel))
                     {
                         eraseRetainedCopy(kept->second);
                         ++mDiskCopyCounters.reclaimed;

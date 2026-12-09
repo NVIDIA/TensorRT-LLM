@@ -94,7 +94,9 @@ class LevelConversion(enum.Enum):
 
     RAW_COPY = 0  # same format on both sides
     ENCODE = 1  # level 0 -> format f below it (lossless pack for f=0, registered codec for f>0)
-    DECODE = 2  # format f below level 0 -> level 0 (lossless unpack for f=0, registered codec for f>0)
+    DECODE = (
+        2  # format f below level 0 -> level 0 (lossless unpack for f=0, registered codec for f>0)
+    )
     UNSUPPORTED = 3  # between two different formats below level 0: refused
 
 class TransitionKind(enum.Enum):

@@ -2598,8 +2598,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_level_page_indices",
-            [](kv::KvCache const& self, int level, int layerGroupId, int beamIdx)
-            {
+            [](kv::KvCache const& self, int level, int layerGroupId, int beamIdx) {
                 return self.getLevelPageIndices(
                     kv::CacheLevel{level}, kv::LayerGroupId{layerGroupId}, kv::BeamIndex{beamIdx});
             },
@@ -2641,8 +2640,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 std::vector<std::vector<int>> const& inPlaceBlocks, std::optional<int> dstLevel)
             {
                 auto const ordinals = toBlockOrdinalLists(inPlaceBlocks);
-                auto const target = dstLevel.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*dstLevel}}
-                                                         : std::nullopt;
+                auto const target
+                    = dstLevel.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*dstLevel}} : std::nullopt;
                 nb::gil_scoped_release release;
                 return self.resizeWithIncomingLevels(capacity, historyLength, ordinals, target);
             },
@@ -4169,8 +4168,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "can_convert",
             [](kv::KvCacheManager& self, int dstLevel, int srcLevel)
             { return self.storage().canConvert(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
-            nb::arg("dst_level"), nb::arg("src_level"),
-            "False only between two different formats below level 0.")
+            nb::arg("dst_level"), nb::arg("src_level"), "False only between two different formats below level 0.")
         .def(
             "pressure_target",
             [](kv::KvCacheManager& self, int level, int layerGroupId) -> std::optional<int>
@@ -4194,9 +4192,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "conversion_pages",
             [](kv::KvCacheManager& self, std::optional<int> layerGroupId)
             {
-                static constexpr std::pair<char const*, kv::LevelConversion> kOps[] = {
-                    {"RAW_COPY", kv::LevelConversion::kRawCopy}, {"ENCODE", kv::LevelConversion::kEncode},
-                    {"DECODE", kv::LevelConversion::kDecode}};
+                static constexpr std::pair<char const*, kv::LevelConversion> kOps[]
+                    = {{"RAW_COPY", kv::LevelConversion::kRawCopy}, {"ENCODE", kv::LevelConversion::kEncode},
+                        {"DECODE", kv::LevelConversion::kDecode}};
                 // Plain counters read without the manager lock: taking it here, with the GIL held, could wait
                 // for a migration that is itself waiting for the GIL (a Python cold-page codec).
                 nb::dict result;

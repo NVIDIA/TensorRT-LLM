@@ -25,10 +25,10 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    NATIVE_FORMAT,
     AttentionLayerConfig,
     AttnLifeCycle,
     BufferConfig,
-    NATIVE_FORMAT,
     GpuCacheTierConfig,
     HostCacheTierConfig,
     KVCacheManager,

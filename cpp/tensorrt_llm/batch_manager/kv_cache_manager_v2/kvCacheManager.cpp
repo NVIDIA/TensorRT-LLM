@@ -2172,8 +2172,7 @@ void KvCacheManager::tryUpdateTargetRatios()
             // beam factor no matter how wide the requests that produced them were.
             auto const lifeCycleRatio
                 = mStorage->ratioFromLength(*coldLevel, tokensPerBlock, avgReusedLength, avgReusedLength);
-            mTargetRatioListCold[static_cast<size_t>(fmt)]
-                = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
+            mTargetRatioListCold[static_cast<size_t>(fmt)] = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
         }
     }
 }

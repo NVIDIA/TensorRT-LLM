@@ -484,8 +484,7 @@ public:
     //! LogicError for a manager without a read-in-place level, a request that is not ACTIVE, is in a Batch, has
     //! more than one beam or has SWA scratch reuse on; nothing changes then either.
     bool resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
-        std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks,
-        std::optional<CacheLevel> dstLevel = std::nullopt);
+        std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks, std::optional<CacheLevel> dstLevel = std::nullopt);
 
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.

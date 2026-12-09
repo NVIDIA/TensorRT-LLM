@@ -26,9 +26,9 @@ import torch
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    NATIVE_FORMAT,
     AttentionLayerConfig,
     BufferConfig,
-    NATIVE_FORMAT,
     GpuCacheTierConfig,
     HostCacheTierConfig,
     KVCacheManager,
@@ -351,9 +351,7 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
         second = None
         assert first.resume(stream.cuda_stream)
         assert first.get_page_info(0)["pressure_target"].tolist() == [host_hi, -1, -1, host_hi]
-        assert (
-            manager.conversion_pages(0)["DECODE"] == 4
-        )
+        assert manager.conversion_pages(0)["DECODE"] == 4
         first.close()
         first = None
         # Pages nobody runs with, through the prompt.
