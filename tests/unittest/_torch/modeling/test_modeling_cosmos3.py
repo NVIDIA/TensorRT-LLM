@@ -4,12 +4,11 @@
 import copy
 import os
 
+import _cosmos3_test_utils
 import numpy as np
 import pytest
-import test_modeling_qwen3vl as _qwen3vl
 import torch
-from test_modeling_qwen3vl import QWEN3_VL_8B_CONFIG
-from test_modeling_qwen3vl import TestQwen3VLScenario as _TestQwen3VLScenario
+from _cosmos3_test_utils import COSMOS3_BASE_CONFIG, Cosmos3Scenario
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.configs import Cosmos3Config
@@ -41,14 +40,8 @@ def cosmos3_nano_checkpoint(root=None) -> str:
 
 COSMOS3_NANO_PATH = cosmos3_nano_checkpoint()
 
-COSMOS3_TEST_CONFIG = copy.deepcopy(QWEN3_VL_8B_CONFIG)
-COSMOS3_TEST_CONFIG.update(
-    {
-        "architectures": ["Cosmos3ForConditionalGeneration"],
-        "model_type": "cosmos3",
-        "_name_or_path": COSMOS3_NANO_PATH,
-    }
-)
+COSMOS3_TEST_CONFIG = copy.deepcopy(COSMOS3_BASE_CONFIG)
+COSMOS3_TEST_CONFIG["_name_or_path"] = COSMOS3_NANO_PATH
 
 
 class _FakeVideoCapture:
@@ -131,10 +124,9 @@ def test_cosmos3_preserves_prepared_video_frame_count(
     assert decoded_video.metadata["frames_indices"] == list(range(prepared_frame_count))
 
 
-# TestQwen3VL is a unittest.TestCase subclass, which pytest collects
-# regardless of the ``Test*`` name filter. To prevent that we reference it only via
-# through _qwen3vl module.
-class TestCosmos3(_qwen3vl.TestQwen3VL):
+# Cosmos3MropeTestBase is a unittest.TestCase subclass, which pytest collects
+# regardless of the ``Test*`` name filter when imported directly into module globals.
+class TestCosmos3(_cosmos3_test_utils.Cosmos3MropeTestBase):
     def setUp(self):
         if not os.path.isdir(os.path.join(COSMOS3_NANO_PATH, "transformer")):
             self.skipTest(f"Cosmos3-Nano checkpoint not found at {COSMOS3_NANO_PATH}")
@@ -150,10 +142,8 @@ class TestCosmos3(_qwen3vl.TestQwen3VL):
         )
         model.load_weights(weights, weight_mapper)
 
-    def setup_scenario(self, scenario: _TestQwen3VLScenario):
-        # Bypass TestQwen3VL.setup_scenario: with skip_hf_inference the dummy
-        # HF module has no weights, so disable_fuse_rope must not reload them.
-        super(_qwen3vl.TestQwen3VL, self).setup_scenario(scenario)
+    def setup_scenario(self, scenario: Cosmos3Scenario):
+        super().setup_scenario(scenario)
         if scenario.disable_fuse_rope:
             self.trtllm_model, self.model_config = self.create_trtllm_model(
                 load_weights=False,
