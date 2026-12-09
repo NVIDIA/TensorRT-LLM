@@ -342,6 +342,15 @@ std::vector<std::size_t> LoraCache::claimPagesWithEvict(SizeType32 numPages)
     return pageIds.value();
 }
 
+std::list<LoraCache::TaskIdType>::iterator LoraCache::moveTaskToDoneLocked(TaskValue& taskValue)
+{
+    auto const next = std::next(taskValue.it);
+    mDoneTasks.splice(mDoneTasks.begin(), mInProgressTasks, taskValue.it);
+    taskValue.it = mDoneTasks.begin();
+    taskValue.inProgress = false;
+    return next;
+}
+
 void LoraCache::markTaskDone(TaskIdType taskId)
 {
     TLLM_LOG_DEBUG("%s start", __PRETTY_FUNCTION__);
@@ -352,17 +361,9 @@ void LoraCache::markTaskDone(TaskIdType taskId)
         return;
     }
     auto& taskValue = *(mCacheMap.at(taskId));
-    bool inProgress = taskValue.inProgress;
-    bool loaded = taskValue.loaded;
-    if (inProgress)
+    if (taskValue.inProgress && taskValue.loaded)
     {
-        if (loaded)
-        {
-            mInProgressTasks.erase(taskValue.it);
-            mDoneTasks.push_front(taskId);
-            taskValue.it = mDoneTasks.begin();
-            taskValue.inProgress = false;
-        }
+        moveTaskToDoneLocked(taskValue);
     }
     taskValue.done = true;
     TLLM_LOG_DEBUG("%s stop", __PRETTY_FUNCTION__);
@@ -375,16 +376,10 @@ void LoraCache::markAllDone()
     for (auto it = mInProgressTasks.rbegin(), nit = it; it != mInProgressTasks.rend(); it = nit)
     {
         nit = std::next(it);
-        auto taskId = *it;
         auto& taskValue = *(mCacheMap.at(*it));
-        bool inProgress = taskValue.inProgress;
-        bool loaded = taskValue.loaded;
-        if (inProgress && loaded)
+        if (taskValue.inProgress && taskValue.loaded)
         {
-            nit = decltype(it){mInProgressTasks.erase(taskValue.it)};
-            mDoneTasks.push_front(taskId);
-            taskValue.it = mDoneTasks.begin();
-            taskValue.inProgress = false;
+            nit = decltype(it){moveTaskToDoneLocked(taskValue)};
         }
         taskValue.done = true;
     }
@@ -860,6 +855,10 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
         {
             deviceCache.bumpTaskInProgress(taskId);
             taskValue->loaded = true;
+            if (taskValue->done && taskValue->inProgress)
+            {
+                moveTaskToDoneLocked(*taskValue);
+            }
             return std::nullopt;
         }
 
@@ -878,19 +877,83 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     TaskValuePtr otherTaskValue = optOtherTaskValuePtr.value();
 
     std::vector<size_t> newPageIds{};
+    std::vector<size_t> usedCopyStreamIndices{};
+
+    struct CopyTaskRollbackGuard
+    {
+        LoraCache& hostCache;
+        LoraCache& deviceCache;
+        TaskIdType taskId;
+        TaskValuePtr const& hostTaskValue;
+        TaskValuePtr const& deviceTaskValue;
+        std::vector<size_t>& claimedDevicePages;
+        std::vector<size_t>& submittedCopyStreams;
+        bool active{true};
+
+        ~CopyTaskRollbackGuard() noexcept
+        {
+            if (!active)
+            {
+                return;
+            }
+            bool streamsDrained = true;
+            for (auto const streamIdx : submittedCopyStreams)
+            {
+                try
+                {
+                    deviceCache.mDeviceBufferManagers[streamIdx]->getStream().synchronize();
+                }
+                catch (std::exception const& e)
+                {
+                    TLLM_LOG_ERROR("Failed to synchronize LoRA copy stream during copyTask rollback: %s", e.what());
+                    streamsDrained = false;
+                }
+                catch (...)
+                {
+                    TLLM_LOG_ERROR("Failed to synchronize LoRA copy stream during copyTask rollback");
+                    streamsDrained = false;
+                }
+            }
+            if (!streamsDrained)
+            {
+                // Keep claimed destination pages and host task pinned rather than recycling memory
+                // that an un-synchronized asynchronous copy may still read or write.
+                return;
+            }
+            try
+            {
+                if (!claimedDevicePages.empty())
+                {
+                    std::lock_guard<std::mutex> pageLk(deviceCache.mPagesMutex);
+                    deviceCache.mCachePageManager->releasePages(claimedDevicePages);
+                }
+                std::scoped_lock lk(hostCache.mCacheMutex, deviceCache.mCacheMutex);
+                deviceCache.mInProgressTasks.erase(deviceTaskValue->it);
+                deviceCache.mCacheMap.erase(taskId);
+                hostTaskValue->loaded = true;
+                if (hostTaskValue->done && hostTaskValue->inProgress)
+                {
+                    hostCache.moveTaskToDoneLocked(*hostTaskValue);
+                }
+            }
+            catch (std::exception const& e)
+            {
+                TLLM_LOG_ERROR("Failed during copyTask rollback cleanup: %s", e.what());
+            }
+            catch (...)
+            {
+                TLLM_LOG_ERROR("Failed during copyTask rollback cleanup");
+            }
+        }
+    } rollbackGuard{*this, deviceCache, taskId, taskValue, otherTaskValue, newPageIds, usedCopyStreamIndices};
+
     try
     {
         newPageIds = deviceCache.claimPagesWithEvict(neededPages);
     }
-    catch (std::runtime_error& e)
+    catch (std::runtime_error const& e)
     {
-        {
-            std::lock_guard<std::mutex> lk(deviceCache.mCacheMutex);
-            deviceCache.mInProgressTasks.erase(otherTaskValue->it);
-            deviceCache.mCacheMap.erase(taskId);
-            taskValue->loaded = true;
-            throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
-        }
+        throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
     }
 
     auto oldToNewPageIds = copyTaskMapPages(*otherTaskValue, *taskValue, newPageIds, deviceCache);
@@ -913,6 +976,11 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
             = ITensor::view(ITensor::slice(ITensor::view(oldPagePtr, flatPageShape), 0, copySize), copyShape);
         TensorPtr dest
             = ITensor::view(ITensor::slice(ITensor::view(newPagePtr, flatPageShape), 0, copySize), copyShape);
+        if (std::find(usedCopyStreamIndices.begin(), usedCopyStreamIndices.end(), bufferManagerOffset)
+            == usedCopyStreamIndices.end())
+        {
+            usedCopyStreamIndices.push_back(bufferManagerOffset);
+        }
         deviceCache.mDeviceBufferManagers[bufferManagerOffset]->copy(*source, *dest);
         deviceCache.mDeviceBufferManagers[bufferManagerOffset]->getStream().record(copyEvents[eventIdx++]);
         bufferManagerOffset = (bufferManagerOffset + 1) % deviceCache.mDeviceBufferManagers.size();
@@ -921,30 +989,23 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     {
         event.synchronize();
     }
+    usedCopyStreamIndices.clear();
 
-    bool otherIsDone;
+    rollbackGuard.active = false;
+
     {
-        // otherTaskValue belongs to deviceCache's mCacheMap, so it must be guarded by
-        // deviceCache's mCacheMutex, not this (host) cache's mCacheMutex.
-        std::lock_guard<std::mutex> lk(deviceCache.mCacheMutex);
-        otherIsDone = otherTaskValue->done;
+        std::scoped_lock lk(mCacheMutex, deviceCache.mCacheMutex);
         otherTaskValue->loadInProgress = false;
         otherTaskValue->loaded = true;
-    }
-    if (otherIsDone)
-    {
-        deviceCache.markTaskDone(taskId);
-    }
-
-    bool isDone;
-    {
-        std::lock_guard<std::mutex> lk(mCacheMutex);
-        isDone = taskValue->done;
+        if (otherTaskValue->done && otherTaskValue->inProgress)
+        {
+            deviceCache.moveTaskToDoneLocked(*otherTaskValue);
+        }
         taskValue->loaded = true;
-    }
-    if (isDone)
-    {
-        markTaskDone(taskId);
+        if (taskValue->done && taskValue->inProgress)
+        {
+            moveTaskToDoneLocked(*taskValue);
+        }
     }
     TLLM_LOG_DEBUG("%s stop", __PRETTY_FUNCTION__);
 }
@@ -967,7 +1028,7 @@ bool LoraCache::fits(TensorPtr config) const
         std::lock_guard<std::mutex> lk(mPagesMutex);
         availablePages = mCachePageManager->numAvailablePages();
     }
-    return neededPages < availablePages;
+    return neededPages <= availablePages;
 }
 
 std::string to_string(LoraCache::TaskLayerModuleConfig const& v)

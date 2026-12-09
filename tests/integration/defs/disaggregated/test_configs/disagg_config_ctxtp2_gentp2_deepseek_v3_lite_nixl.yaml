@@ -5,6 +5,7 @@ backend: pytorch
 disable_overlap_scheduler: true
 context_servers:
   num_instances: 1
+  max_batch_size: 8
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   cache_transceiver_config:
@@ -12,6 +13,7 @@ context_servers:
     transceiver_runtime: PYTHON
 generation_servers:
   num_instances: 1
+  max_batch_size: 8
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   cache_transceiver_config:
