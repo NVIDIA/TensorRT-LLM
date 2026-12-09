@@ -60,10 +60,10 @@ from .engine.model_setup import (
 )
 from .engine.multimodal import (
     MultimodalItemScheduler,
-    bind_mrope_delta_cache,
     check_layer_registries_in_language_model,
     is_multimodal,
     keeps_text_prefill_body,
+    maybe_bind_mrope_delta_cache,
     mm_encoder_cache_enabled,
     setup_mm_encoder_attn_metadata,
     setup_mm_encoder_cuda_graphs,
@@ -348,7 +348,7 @@ class ModelEngine:
             enable_overlap_headroom=self.enable_overlap_headroom,
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
-        self.mrope_deltas = bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
+        self.mrope_deltas = maybe_bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
         # Seats for the generation-only requests a disaggregated worker admits
         # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
         # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
