@@ -27,7 +27,7 @@ import torch
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.llmapi import DFlashDecodingConfig
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="DFlash worker allocates CUDA context-cache buffers"
@@ -111,6 +111,31 @@ def test_context_cache_spans_the_full_seq_slot_pool_on_a_graph_bucket(monkeypatc
     assert worker._batch_to_slot_buffer.tensor.shape == (4,)
 
 
+def test_paired_reuse_fallback_raises_under_repurposed_helix_mapping(monkeypatch) -> None:
+    """A paired draft pool with no draft block offsets in the metadata falls back
+    to the private arena. Under the worker's repurposed Helix mapping the
+    initialization raises, and raises again on the next forward."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.speculative.dflash.validate_dflash_trtllm_gen_runtime",
+        lambda **kwargs: None,
+    )
+    mapping = Mapping(
+        world_size=8, rank=0, tp_size=4, cp_size=2, cp_config={"cp_type": CpType.HELIX}
+    ).repurpose_helix_cp_to_tp()
+    config = DFlashDecodingConfig(max_draft_len=7, attention_backend="TRTLLM")
+    worker = DFlashWorker(config, mapping)
+    draft_model = _FakeDraftModel()
+    worker.set_draft_model(draft_model)
+    paired = SimpleNamespace(enable_joint_kv_cache_reuse=True, max_seq_len=64)
+    spec_metadata = SimpleNamespace(max_num_requests=2, num_seq_slots=2)
+    attn_metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace(max_seq_len=64))
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Helix context parallelism"):
+            worker._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata, paired)
+    assert not worker._ctx_buf_inited
+
+
 def test_generation_step_keeps_the_dummy_slot_context_empty():
     """Padding and ADP dummy rows must not accumulate drafter context.
 
@@ -159,6 +184,7 @@ def test_generation_step_keeps_the_dummy_slot_context_empty():
     spec_metadata = SimpleNamespace(
         hidden_size=hidden,
         runtime_draft_len=max_draft_len,
+        is_ragged_verify=False,
         get_hidden_states=lambda num_tokens: captured[:num_tokens],
     )
     attn_metadata = SimpleNamespace(
@@ -188,3 +214,24 @@ def test_generation_step_keeps_the_dummy_slot_context_empty():
         real_len = 5 + 2 * (step + 1)
         assert worker._ctx_len.tolist() == [real_len, 0, 0]
         assert inputs["num_ctx_per_req"].tolist() == [real_len, 0]
+
+
+def test_ragged_step_gathers_each_requests_target_rows_by_window():
+    """A ragged step packs fewer target rows per request; past its window a request repeats
+    its last row, so the K + 1 rows per request stay request-major."""
+    max_draft_len = 3
+    config = DFlashDecodingConfig(
+        max_draft_len=max_draft_len, attention_backend="TRTLLM", mask_token_id=0
+    )
+    worker = DFlashWorker(config, Mapping())
+    # One context token, then generation requests verifying 2 and 4 tokens.
+    captured = torch.arange(7, dtype=torch.float32).unsqueeze(1)
+    spec_metadata = SimpleNamespace(
+        is_ragged_verify=True,
+        qo_indptr=torch.tensor([0, 2, 6]),
+        verify_lens=torch.tensor([2, 4]),
+    )
+
+    rows = worker._gen_target_rows(captured, spec_metadata, gen_start=1, num_gens=2)
+
+    assert rows.squeeze(1).tolist() == [1, 2, 2, 2, 3, 4, 5, 6]

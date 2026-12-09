@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
@@ -315,6 +316,7 @@ def _install_sampler_overrides() -> None:
 
 
 @disable_v2_by_default
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration):
     """MiniMax-M3.1 DEP generation worker, sm_107: the built-in model, checked and identified, with its own kernels.
 

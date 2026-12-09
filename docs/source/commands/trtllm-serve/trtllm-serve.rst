@@ -90,8 +90,10 @@ At high concurrency a single serving process is host-bound: one asyncio event lo
 .. note::
 
    * Pass ``--num_serve_frontends 1`` (or set ``num_serve_frontends: 1`` in the ``--config`` YAML) to run a single frontend.
-   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor`` or ``--enable_sleep_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
-   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` describes the frontend that answered, and each frontend writes its own per-request perf metrics file.
+   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor``, ``--enable_sleep_mode`` or ``--enable_checkpoint_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
+   * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` checks the frontend that answered as well as shared startup readiness when affinity is enabled, and each frontend writes its own per-request perf metrics file.
+   * Attached HTTP frontends accept requests only after the launcher answers ``/health`` (any HTTP status, so authentication middleware does not block startup), and exit if the launcher exits first. ``TLLM_FRONTEND_READY_TIMEOUT`` (300 seconds by default) bounds each launcher-owned wait for the attached frontends to initialize and, with frontend affinity enabled, for all their ports to listen. With affinity enabled, ``/health`` does not report 200 on any frontend until this wait completes, for static disaggregated configurations as well as disaggregated-cluster registration. It does not impose a separate deadline on an attached frontend waiting for the launcher. After startup, an attached frontend shuts down if the launcher's ``/health`` fails three consecutive checks after it has once returned 200.
+   * During serving, forwarding has a 120-second timeout. A forwarding timeout returns HTTP 504 with ``x-should-retry: false``, but the request may still execute; this is not cancellation or an exactly-once guarantee. Clients that ignore the header or retry manually can repeat an operation. A late ``/kv_cache_events`` or ``/metrics`` call can consume data without delivering it to the caller.
    * ``SO_REUSEPORT`` would also let a second server of the same user join the port and take part of its traffic, so the launcher refuses a port that another server already uses.
    * Every extra frontend is a full Python process that imports TensorRT LLM and loads the tokenizer, so budget host memory accordingly.
 
@@ -186,6 +188,8 @@ Then, start the server with the configuration file:
    trtllm-serve Qwen/Qwen2-VL-7B-Instruct \
        --config ./config.yml
 
+For Cosmos3 Reasoner text, image and video requests, see the `Cosmos3 Reasoner serving examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/models/core/cosmos3>`_. Start with ``trtllm-serve <model>`` without VisualGen flags. For static-FP8 Nano and Super checkpoints, include the root ``hf_quant_config.json`` alongside the checkpoint weights.
+
 Multimodal Chat API
 ~~~~~~~~~~~~~~~~~~~
 
@@ -214,6 +218,8 @@ The Responses API takes an image as an ``input_image`` content part whose ``imag
    ]}
 
 Images referenced by ``file_id`` and ``input_file`` content are not supported; a request that carries them is rejected with a 400 error.
+
+The ``image_embeds`` and ``video_embeds`` parts described below are accepted in Responses input as well, unchanged.
 
 Multimodal Modality Coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -304,6 +310,57 @@ model.
          {"type": "text", "text": "What's in this video?"},
          {"type": "video_url", "video_url": {"url": "https://example.com/video.mp4"}}
      ]}
+
+**Video embeddings**
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 also take precomputed video embeddings, with
+the video's grid and timing.
+
+* Using "video_embeds" with base64-encoded data (Qwen3-VL timing):
+
+  .. code-block:: json
+
+     {"role": "user", "content": [
+         {"type": "text", "text": "What happens in this video?"},
+         {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "fps": 2.0, "frames_indices": [0, 1, 2, 3, 4, 5, 6, 7]}}
+     ]}
+
+* The same part for Qwen2.5-VL, which takes ``second_per_grid_ts`` instead:
+
+  .. code-block:: json
+
+     {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "second_per_grid_ts": 1.0}}
+
+.. note::
+   `data` is a base64 `torch.save` float tensor of shape `[rows, width]`, and
+   `video_grid_thw` is the video's grid `[t, h, w]` from the model's video
+   processor. `width` is the text model's `hidden_size` for Qwen2.5-VL and
+   Qwen3.5; for Qwen3-VL it is `hidden_size * (1 + len(deepstack_visual_indexes))`,
+   with the deepstack levels after the main embedding, as the TRT-LLM vision
+   encoder emits them. Image embeddings use the same width. Qwen3-VL and
+   Qwen3.5 take either `video_timestamps` (one per temporal patch) or `fps`
+   with `frames_indices`, where `fps` is the source frame rate the indices
+   count in; Qwen2.5-VL takes only `second_per_grid_ts`. Other keys are
+   rejected, and a key sent as `null` counts as absent.
+
+.. note::
+   The embedding parts of one request share a byte limit,
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
+   base64 length before anything is decoded. It applies to ``image_embeds``
+   and ``video_embeds`` alike, and counts every embeddings part the request
+   carries, resent conversation history included. Each part counts as at
+   least 64 KiB, so the default limit admits at most 4,096 embeddings parts
+   per request. Both take float16, bfloat16 or float32
+   tensors; cast float64 embeddings before sending them. Tensors holding NaN,
+   Inf or values outside +-1024 are rejected. The bound catches malformed
+   input; it does not make embeddings from untrusted clients safe. On a model
+   served in float16, rows crafted within the bound can still overflow, and
+   the NaN logits of a sampled request can then fail the sampler's device-side
+   assert, which ends every in-flight request until the server is restarted.
+   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
+   untrusted clients away from a model served in float16, for example with a
+   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
+   server of the deployment, which refuses every embeddings part with a 400.
 
 **Audio**
 
@@ -534,6 +591,33 @@ When updating dashboards, retain ``dp_rank`` to inspect individual ranks or
 aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.
+
+Speculative decoding counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trtllm_spec_decode_num_drafts_total`` counts request verification rounds that
+contain draft tokens. Together with ``trtllm_spec_decode_num_accepted_tokens_total``,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:
+
+.. code-block:: text
+
+   (
+     1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+       / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+   )
+   and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) > 0)
+
+The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 ``specDecodingStats`` report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.
+
+With attention DP, the Prometheus collector updates these three counters from
+rank 0's speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0's requests.
 
 .. _runtime-profiling-endpoints:
 
