@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _REQUIRED = ("name", "batch_size", "input_len")
 _FIELDS = _REQUIRED + ("kv_len", "iterations")
+
+#: The environment variable that pins the draft tokens a speculative decoding step accepts.
+FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,48 @@ def load_cases(path: str) -> List[BreakdownCase]:
     """The cases in the YAML (or JSON) file ``path``: a list of :class:`BreakdownCase` mappings."""
     with open(path) as f:
         return parse_cases(yaml.safe_load(f))
+
+
+def forced_acceptance(environ: Mapping[str, str]) -> float:
+    """The acceptance ``environ`` pins (:data:`FORCE_ACCEPTED_TOKENS_ENV`), 0 when unset."""
+    value = environ.get(FORCE_ACCEPTED_TOKENS_ENV, "0")
+    try:
+        forced = float(value)
+    except ValueError:
+        raise ValueError(f"{FORCE_ACCEPTED_TOKENS_ENV}={value!r} is not a number") from None
+    if forced < 0:
+        raise ValueError(f"{FORCE_ACCEPTED_TOKENS_ENV}={value!r} is negative")
+    return forced
+
+
+def pinned_tokens_per_step(forced: float, draft_len: int) -> Tuple[int, ...]:
+    """The tokens a generation request can emit in a step whose acceptance is pinned to ``forced``.
+
+    One-engine speculative decoding forces the count: of the step's ``draft_len`` drafts it accepts
+    ``int(forced)``, and one more with probability ``forced - int(forced)``, at most ``draft_len``;
+    the request emits them and the target's own token.
+    """
+    if forced <= 0:
+        raise ValueError(f"a pinned acceptance is positive, not {forced}")
+    tokens = min(int(forced) + 1, draft_len + 1)
+    if forced > int(forced) and tokens < draft_len + 1:
+        return (tokens, tokens + 1)
+    return (tokens,)
+
+
+def check_pinned_acceptance(
+    cases: Sequence[BreakdownCase], *, one_engine_spec_decode: bool, forced: float
+) -> None:
+    """Raise unless the decode cases of one-engine speculative decoding run a pinned acceptance.
+
+    Their requests verify random draft tokens, which the target's tokens do not match: unpinned,
+    their steps would accept no draft, as a served step does not.
+    """
+    if one_engine_spec_decode and forced <= 0 and any(case.is_decode for case in cases):
+        raise ValueError(
+            "the decode cases of speculative decoding verify random draft tokens: pin the "
+            f"acceptance of their steps with {FORCE_ACCEPTED_TOKENS_ENV}"
+        )
 
 
 def engine_llm_args(

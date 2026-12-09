@@ -9,10 +9,14 @@ import yaml
 
 from tensorrt_llm.tools.e2e_breakdown import report
 from tensorrt_llm.tools.e2e_breakdown.cases import (
+    FORCE_ACCEPTED_TOKENS_ENV,
     BreakdownCase,
+    check_pinned_acceptance,
     engine_llm_args,
+    forced_acceptance,
     load_cases,
     parse_cases,
+    pinned_tokens_per_step,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -180,6 +184,44 @@ def test_engine_llm_args_capture_the_greedy_graphs(variants, captured):
     assert capture(False) == {"batch_sizes": [1], **graphs}
 
 
+@pytest.mark.parametrize(
+    "forced, draft_len, tokens",
+    [
+        # Two drafts always, a third with probability 0.25, and the target's token.
+        (2.25, 4, (3, 4)),
+        (2.68, 7, (3, 4)),
+        (2.0, 4, (3,)),
+        # At most every draft: the fractional part has no draft left to accept.
+        (4.5, 4, (5,)),
+        (6.0, 4, (5,)),
+        (3.5, 4, (4, 5)),
+    ],
+)
+def test_pinned_tokens_per_step(forced, draft_len, tokens):
+    assert pinned_tokens_per_step(forced, draft_len) == tokens
+
+
+def test_forced_acceptance():
+    assert forced_acceptance({}) == 0.0
+    assert forced_acceptance({FORCE_ACCEPTED_TOKENS_ENV: "2.25"}) == 2.25
+    for value, message in (("two", "not a number"), ("-1", "negative")):
+        with pytest.raises(ValueError, match=message):
+            forced_acceptance({FORCE_ACCEPTED_TOKENS_ENV: value})
+    with pytest.raises(ValueError, match="positive"):
+        pinned_tokens_per_step(0.0, 4)
+
+
+def test_check_pinned_acceptance():
+    cases = parse_cases(_CASES)
+    prefill = [case for case in cases if not case.is_decode]
+    with pytest.raises(ValueError, match=FORCE_ACCEPTED_TOKENS_ENV):
+        check_pinned_acceptance(cases, one_engine_spec_decode=True, forced=0.0)
+    check_pinned_acceptance(cases, one_engine_spec_decode=True, forced=2.25)
+    # A prefill step verifies no drafts; nor does an engine without one-engine drafting.
+    check_pinned_acceptance(prefill, one_engine_spec_decode=True, forced=0.0)
+    check_pinned_acceptance(cases, one_engine_spec_decode=False, forced=0.0)
+
+
 def _segments(scale):
     """One forward's segments: model segments around two layers of different kinds."""
     return [
@@ -255,6 +297,26 @@ def test_aggregate(result):
     }
     assert [layer["layer"] for layer in case["layers"]] == [0, 1]
     assert case["layers"][1]["kind"] == "mla-moe"
+
+
+def test_aggregate_tokens_per_step(result):
+    # Without one-engine speculative decoding, no acceptance and no tokens per step.
+    assert result["forced_acceptance"] is None
+    assert "tokens_per_step" not in result["cases"]["decode_b1_kv8k"]
+    ranks = [_rank_result(0, [1.0], [1.0], 1.0), _rank_result(1, [1.0], [1.0], 1.0)]
+    for rank, tokens in zip(ranks, ([3.0, 4.0], [3.0, 3.0])):
+        rank["forced_acceptance"] = 2.25
+        rank["cases"]["decode_b1_kv8k"]["tokens_per_step"] = tokens
+    pinned = report.aggregate(parse_cases([_CASES[0]]), ranks)
+    assert pinned["forced_acceptance"] == 2.25
+    case = pinned["cases"]["decode_b1_kv8k"]
+    assert case["tokens_per_step"] == pytest.approx(3.25)
+    assert [rank["tokens_per_step"] for rank in case["ranks"]] == [3.5, 3.0]
+    assert f"({FORCE_ACCEPTED_TOKENS_ENV}=2.25)" in report.format_table(pinned)
+    # A rank that read another pin accepted other counts.
+    ranks[1]["forced_acceptance"] = 0.0
+    with pytest.raises(RuntimeError, match="different acceptances"):
+        report.aggregate(parse_cases([_CASES[0]]), ranks)
 
 
 def test_aggregate_layers_without_a_kind():

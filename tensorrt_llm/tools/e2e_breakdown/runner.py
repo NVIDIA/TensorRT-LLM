@@ -19,6 +19,11 @@ tensor-parallel group run the same ids. Under attention DP every rank runs the c
 own, with ids of its own, so the experts see the tokens of all ranks as in serving. A DFlash2
 drafter maps every dummy request to its dummy slot, whose history is zero: the drafter part of a
 step is cheaper than in serving.
+
+Under one-engine speculative decoding the random draft tokens match none of the target's, so the
+decode cases need the acceptance of their steps pinned (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``,
+as perf-sanity pins it): the tool refuses to run them without it, checks that every replayed step's
+requests accepted a pinned count, and reports the tokens per step.
 """
 
 from __future__ import annotations
@@ -61,7 +66,14 @@ from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
 
-from .cases import BreakdownCase, engine_llm_args
+from .cases import (
+    FORCE_ACCEPTED_TOKENS_ENV,
+    BreakdownCase,
+    check_pinned_acceptance,
+    engine_llm_args,
+    forced_acceptance,
+    pinned_tokens_per_step,
+)
 
 #: One iteration of a case: its segments in forward order.
 Forward = List[breakdown.Segment]
@@ -109,14 +121,20 @@ def build_llm_args(
         )
         return TorchLlmArgs(**merged)
 
-    spec_config = llm_args(config).speculative_config
+    serving = llm_args(config)
+    spec_config = serving.speculative_config
     tokens_per_decode_step = 1 if spec_config is None else spec_config.tokens_per_gen_step
+    one_engine = spec_config is not None and spec_config.spec_dec_mode.use_one_engine()
+    # The ranks run with this process's environment and the configuration's overrides on top.
+    check_pinned_acceptance(
+        cases,
+        one_engine_spec_decode=one_engine,
+        forced=forced_acceptance({**os.environ, **(serving.env_overrides or {})}),
+    )
     # One-engine speculative decoding captures a decode graph per sampling variant, unless the
     # graphs are planned before the variant is known (confidence scheduling).
-    greedy_graphs_only = (
-        spec_config is not None
-        and spec_config.spec_dec_mode.use_one_engine()
-        and not getattr(spec_config, "enable_confidence_scheduling", False)
+    greedy_graphs_only = one_engine and not getattr(
+        spec_config, "enable_confidence_scheduling", False
     )
     args = llm_args(
         engine_llm_args(
@@ -184,6 +202,7 @@ def run_rank(spec: RankSpec) -> Dict[str, Any]:
             return {
                 "rank": global_mpi_rank(),
                 "tokens_per_decode_step": runner.tokens_per_decode_step,
+                "forced_acceptance": runner.forced_acceptance,
                 "layer_kinds": runner.layer_kinds(),
                 "cases": cases,
             }
@@ -353,6 +372,15 @@ class BreakdownRunner:
         self._config = self._factory._config
         self.draft_len = get_static_draft_len(self._config.spec_config)
         self.tokens_per_decode_step = self._factory.get_runtime_tokens_per_gen_step(self.draft_len)
+        spec_config = llm_args.speculative_config
+        # A one-engine speculative decoding forward verifies the drafts and accepts some: this
+        # rank's pinned acceptance (as its worker read it) and the token counts it allows.
+        self.forced_acceptance: Optional[float] = None
+        self._pinned_tokens: Optional[Tuple[int, ...]] = None
+        if spec_config is not None and spec_config.spec_dec_mode.use_one_engine():
+            self.forced_acceptance = forced_acceptance(os.environ)
+            if self.forced_acceptance > 0:
+                self._pinned_tokens = pinned_tokens_per_step(self.forced_acceptance, self.draft_len)
         self._vocab_size = _vocab_size(self.model_engine.model)
         self._cache_regions = cache_regions(self.kv_cache_manager)
         self._batch_stack = contextlib.ExitStack()
@@ -373,18 +401,21 @@ class BreakdownRunner:
         """Warm up the cases, then every case's reference and probed forwards.
 
         Each value is one timed iteration's. The result is ``{case: {"forward_ms": [...],
-        "probed_forward_ms": [...], "segments": [{"name", "layer", "ms": [...]}]}}``.
+        "probed_forward_ms": [...], "segments": [{"name", "layer", "ms": [...]}]}}``; under
+        one-engine speculative decoding a decode case also has ``"tokens_per_step": [...]``, the
+        tokens its requests emitted per unprobed step, on average.
         """
         self.warm_up(cases)
         start = time.perf_counter()
         reference: Dict[str, List[Forward]] = {}
         probed: Dict[str, List[Forward]] = {}
+        tokens: Dict[str, List[float]] = {}
         decode = [case for case in cases if case.is_decode]
         with _without_gc():
             for case in decode:
                 assert self._graph_recording is not None
                 logger.info(f"E2E breakdown: {case.name}, unprobed graph replays")
-                reference[case.name] = self._replays(
+                reference[case.name], tokens[case.name] = self._replays(
                     case, self._graph_recording, case.iterations or iterations, warmup
                 )
             for case in cases:
@@ -398,11 +429,14 @@ class BreakdownRunner:
                 recording = self._capture_decode_graphs(bracket=False)
                 for case in decode:
                     logger.info(f"E2E breakdown: {case.name}, probed graph replays")
-                    probed[case.name] = self._replays(
+                    probed[case.name], _ = self._replays(
                         case, recording, case.iterations or iterations, warmup
                     )
         logger.info(f"E2E breakdown: measured the cases in {time.perf_counter() - start:.1f} s")
-        return {case.name: _case_result(reference[case.name], probed[case.name]) for case in cases}
+        return {
+            case.name: _case_result(reference[case.name], probed[case.name], tokens.get(case.name))
+            for case in cases
+        }
 
     def warm_up(self, cases: Sequence[BreakdownCase]) -> None:
         """Compile and tune the kernels of the cases' forwards, and capture their decode graphs.
@@ -465,9 +499,9 @@ class BreakdownRunner:
             f"E2E breakdown: warmed up the {len(cases)} cases in {time.perf_counter() - start:.1f} s"
         )
 
-    def _forward(self, batch: ScheduledRequests) -> None:
+    def _forward(self, batch: ScheduledRequests) -> Any:
         with torch.cuda.stream(self.executor.execution_stream), torch.inference_mode():
-            self.model_engine.forward(
+            return self.model_engine.forward(
                 batch,
                 self.resource_manager,
                 None,
@@ -481,17 +515,22 @@ class BreakdownRunner:
         recording: breakdown.Recording,
         iterations: int,
         warmup: int,
-    ) -> List[Forward]:
-        """Replay ``case``'s decode graph; the segments of each timed replay."""
+    ) -> Tuple[List[Forward], List[float]]:
+        """Replay ``case``'s decode graph; the segments and the tokens per step of each timed replay.
+
+        The tokens per step (``_tokens_per_step``) are those of one-engine speculative decoding,
+        and none without it.
+        """
         batch, fed_ids = self._decode_batch(case)
         expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
         try:
-            forwards = []
+            forwards: List[Forward] = []
+            tokens: List[float] = []
             for iteration in range(warmup + iterations):
                 _align_ranks()
                 with torch.cuda.stream(self.executor.execution_stream):
                     recording.reset()
-                    self._forward(batch)
+                    outputs = self._forward(batch)
                 replayed = recording.stamped()
                 if len(replayed) != 1:
                     raise RuntimeError(
@@ -499,11 +538,38 @@ class BreakdownRunner:
                         "graph; a decode case replays the graph of its batch size"
                     )
                 self._check(case, replayed[0], expected, recording, fed_ids, iteration == 0)
+                emitted = self._tokens_per_step(case, outputs)
                 if iteration >= warmup:
                     forwards.append(recording.segments(replayed[0]))
-            return forwards
+                    if emitted is not None:
+                        tokens.append(emitted)
+            return forwards, tokens
         finally:
             self.release_batch()
+
+    def _tokens_per_step(self, case: BreakdownCase, outputs: Any) -> Optional[float]:
+        """The tokens a request of ``case`` emitted in the step that returned ``outputs``, on average.
+
+        They are its accepted drafts and the target's token; None without one-engine speculative
+        decoding. The step's outputs are read after it ran (``Recording.stamped`` synchronizes).
+        Under a pinned acceptance every request must have emitted a count the pin allows.
+        """
+        if self.forced_acceptance is None:
+            return None
+        counts = outputs.get("new_tokens_lens") if isinstance(outputs, Mapping) else None
+        if counts is None:
+            raise RuntimeError(
+                f"case {case.name}: the forward returned no new_tokens_lens, the tokens each "
+                "request accepted"
+            )
+        emitted = counts[: case.batch_size].tolist()
+        if self._pinned_tokens is not None and not set(emitted) <= set(self._pinned_tokens):
+            raise RuntimeError(
+                f"case {case.name}: the step's requests emitted {sorted(set(emitted))} tokens, "
+                f"where {FORCE_ACCEPTED_TOKENS_ENV}={self.forced_acceptance} allows "
+                f"{list(self._pinned_tokens)} of {self.draft_len} drafts and the target's token"
+            )
+        return sum(emitted) / len(emitted)
 
     def _eager_forwards(
         self, case: BreakdownCase, bracket: bool, iterations: int, warmup: int
@@ -731,12 +797,14 @@ class BreakdownRunner:
         self._graph_recording = None
 
 
-def _case_result(reference: List[Forward], probed: List[Forward]) -> Dict[str, Any]:
+def _case_result(
+    reference: List[Forward], probed: List[Forward], tokens_per_step: Optional[List[float]] = None
+) -> Dict[str, Any]:
     layout = [(segment.name, segment.layer) for segment in probed[0]]
     for forward in probed[1:]:
         if [(segment.name, segment.layer) for segment in forward] != layout:
             raise RuntimeError("the probed forwards of a case fired different probes")
-    return {
+    result: Dict[str, Any] = {
         "forward_ms": [sum(segment.ms for segment in forward) for forward in reference],
         "probed_forward_ms": [sum(segment.ms for segment in forward) for forward in probed],
         "segments": [
@@ -744,3 +812,6 @@ def _case_result(reference: List[Forward], probed: List[Forward]) -> Dict[str, A
             for i, (name, layer) in enumerate(layout)
         ],
     }
+    if tokens_per_step:
+        result["tokens_per_step"] = tokens_per_step
+    return result

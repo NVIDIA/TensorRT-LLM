@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from tensorrt_llm._torch.modeling_v2.breakdown import FORWARD_END
 
-from .cases import BreakdownCase
+from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
 
 #: The kind of the layers a ModelCore names no kind for (``breakdown_layer_kinds``).
 DEFAULT_LAYER_KIND = "layer"
@@ -41,9 +41,13 @@ def aggregate(
         raise ValueError("no rank results")
     kinds = {int(layer): kind for layer, kind in ranks[0]["layer_kinds"].items()}
     tokens_per_decode_step = ranks[0]["tokens_per_decode_step"]
+    forced = [result.get("forced_acceptance") for result in ranks]
+    if any(value != forced[0] for value in forced):
+        raise RuntimeError(f"the ranks pinned different acceptances: {forced}")
     return {
         "world_size": len(ranks),
         "tokens_per_decode_step": tokens_per_decode_step,
+        "forced_acceptance": forced[0],
         "cases": {
             case.name: _aggregate_case(
                 case,
@@ -93,6 +97,20 @@ def _aggregate_case(
         for name, ms in segments.items():
             kind["segments_ms"][name] = kind["segments_ms"].get(name, 0.0) + ms
             kind["total"] += ms
+    ranks = [
+        {
+            "rank": rank,
+            "forward_ms": _mean(result["forward_ms"]),
+            "probed_forward_ms": _mean(result["probed_forward_ms"]),
+        }
+        for rank, result in zip(rank_ids, measured)
+    ]
+    # The tokens a request emitted per step, under one-engine speculative decoding.
+    tokens: Dict[str, Any] = {}
+    if all(result.get("tokens_per_step") for result in measured):
+        for entry, result in zip(ranks, measured):
+            entry["tokens_per_step"] = _mean(result["tokens_per_step"])
+        tokens["tokens_per_step"] = _mean([entry["tokens_per_step"] for entry in ranks])
     return {
         "phase": case.phase,
         "batch_size": case.batch_size,
@@ -100,6 +118,7 @@ def _aggregate_case(
         "kv_len": case.kv_len,
         "num_tokens": case.num_tokens(tokens_per_decode_step),
         "iterations": len(measured[0]["probed_forward_ms"]),
+        **tokens,
         "forward_ms": forward,
         "probed_forward_ms": probed,
         "probe_overhead_ms": probed - forward,
@@ -114,14 +133,7 @@ def _aggregate_case(
             }
             for layer in sorted(layers)
         ],
-        "ranks": [
-            {
-                "rank": rank,
-                "forward_ms": _mean(result["forward_ms"]),
-                "probed_forward_ms": _mean(result["probed_forward_ms"]),
-            }
-            for rank, result in zip(rank_ids, measured)
-        ],
+        "ranks": ranks,
     }
 
 
@@ -198,6 +210,11 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             f"  {'forward (probed)':<28}{case_result['probed_forward_ms']:>10.3f} ms"
             f"  (+{case_result['probe_overhead_ms']:.3f})"
         )
+        if "tokens_per_step" in case_result:
+            lines.append(
+                f"  {'tokens per request, step':<28}{case_result['tokens_per_step']:>10.3f}"
+                f"     ({FORCE_ACCEPTED_TOKENS_ENV}={result['forced_acceptance']})"
+            )
         probed = case_result["probed_forward_ms"] or 1.0
         for segment, ms in case_result["model_segments_ms"].items():
             label = "after the last probe" if segment == FORWARD_END else segment

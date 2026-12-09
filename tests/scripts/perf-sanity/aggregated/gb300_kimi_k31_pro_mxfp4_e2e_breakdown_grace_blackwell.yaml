@@ -7,7 +7,9 @@
 # batch and token limits, sparse attention, speculative decoding and kernel environment. Its cases
 # are the batches that role typically runs. The tool times one forward of each case and splits it
 # at the target's probes into the modules of every layer (attn, moe or mlp, mhc), summed per
-# module and per layer kind (KDA or MLA, MoE or dense). No server or client runs.
+# module and per layer kind (KDA or MLA, MoE or dense). No server or client runs. Every config pins
+# the DFlash2 acceptance at its perf-sanity case's value (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS),
+# which the tool requires of decode cases: it rejects their random draft tokens otherwise.
 #
 # Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV
 # cache and KDA state; prefill cases run eagerly after kv_len cached tokens, also the chunks of up
