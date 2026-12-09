@@ -577,7 +577,10 @@ class TestServingChatTemplateGather:
     """Cover the asyncio.gather integration in the serving chat-template paths."""
 
     @pytest.mark.asyncio
-    async def test_resource_governor_convert_messages(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("model_type", "loads_media"), [("resolved-model-type", False), ("mistral_common", True)]
+    )
+    async def test_resource_governor_convert_messages(self, monkeypatch, model_type, loads_media):
         from unittest.mock import Mock
 
         import tensorrt_llm.serve.resource_governor as rg
@@ -605,7 +608,7 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(rg, "parse_chat_messages_coroutines", fake_parse)
         # Must resolve the top-level model type, matching the serving call
         # sites (not the raw model_config.model_type).
-        monkeypatch.setattr(rg, "resolve_top_level_model_type", lambda cfg: "resolved-model-type")
+        monkeypatch.setattr(rg, "resolve_top_level_model_type", lambda cfg: model_type)
 
         captured = {}
 
@@ -629,11 +632,12 @@ class TestServingChatTemplateGather:
         # Returns only token_ids, not the (mm_data, mm_embeddings) tuple.
         assert token_ids == [1, 2, 3]
         # Uses the top-level resolver and forwards the real placeholder counts.
-        assert captured["model_type"] == "resolved-model-type"
+        assert captured["model_type"] == model_type
         assert captured["mm_placeholder_counts"] == [{}]
-        # Parses with the server's media settings, and leaves the media undecoded
-        # for a renderer that does not read it.
-        assert parse_calls == [(governor.multimodal_server_config, {"resolve_media": False})]
+        # Parses with the server's media settings, and decodes the media only for
+        # a renderer that reads it, which then renders from it.
+        assert parse_calls == [(governor.multimodal_server_config, {"resolve_media": loads_media})]
+        assert captured.get("mm_data") == ({"image": ["data"]} if loads_media else None)
 
     @staticmethod
     def _stub_responses_rendering(monkeypatch, conversation, mm_result, item_order=None):

@@ -878,8 +878,8 @@ _MEDIA_IO_KWARGS_HELP = (
     "summed over the request's videos, plus any audio extracted from "
     "them. N is a positive integer number of bytes, "
     "or null for no limit; the default is 8 GiB and requests cannot change "
-    "it. The limit applies to each request, so the worst case on one host "
-    "is about N x --num_serve_frontends x --num_media_load_workers. "
+    "it. The limit applies to each request, so each request holding decoded "
+    "video at the same time can use up to N. "
     "Context servers started by disaggregated_mpi_worker use the default.")
 
 
