@@ -1206,22 +1206,30 @@ def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(
     executor.model_engine = types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
     executor.enable_iter_perf_stats = False
     executor.enable_early_first_token_response = False
-    gathered = []
-    # The batch's response gather publishes the merged flush; capture it there.
-    executor._handle_responses = Mock(
-        side_effect=lambda **kwargs: gathered.append(executor._merged_transfer_flush)
+    executor.perf_manager = types.SimpleNamespace(get_timestamp=lambda: 0, enabled=False)
+    executor._has_pending_preemption = Mock(return_value=False)
+    executor._disagg_coordinator = Mock()
+    # The real batch response path runs; only the transport and the release are stubbed.
+    del executor._enqueue_responses
+    events = []
+    executor._gather_and_publish_responses = Mock(
+        side_effect=lambda responses: events.append(("publish", list(responses)))
+    )
+    executor._terminate_request = Mock(
+        side_effect=lambda request: events.append(("terminate", request))
     )
 
     # Every remaining request fails, so no later iteration would flush them.
     executor._process_previous_batch()
 
-    (merged,) = gathered
-    responses, terminations = merged
-    assert [(rid, r.error_msg) for rid, r in responses] == [
+    (publish, published), *terminations = events
+    assert publish == "publish"
+    assert [(rid, r.error_msg) for rid, r in published] == [
         (0, NONFINITE_LOGITS_ERROR),
         (1, NONFINITE_LOGITS_ERROR),
     ]
-    assert terminations == requests
+    assert terminations == [("terminate", request) for request in requests]
+    assert executor._merged_transfer_flush is None
     assert executor.active_requests == []
 
 
