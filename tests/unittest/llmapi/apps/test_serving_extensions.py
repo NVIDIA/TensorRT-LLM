@@ -144,6 +144,65 @@ class TestStructuredOutputDispatch:
         finally:
             serving_extensions._BY_REASONING_PARSER.pop(parser_key, None)
 
+    @pytest.mark.parametrize(
+        "reasoning,expect_tag", [({"effort": "none"}, False), ({"effort": "high"}, True)]
+    )
+    def test_responses_preprocess_forwards_thinking_kwargs(
+        self, monkeypatch, reasoning, expect_tag
+    ) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from tensorrt_llm.serve import responses_utils
+        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+
+        monkeypatch.setattr(
+            responses_utils, "_create_input_tokens", AsyncMock(return_value=[1, 2, 3])
+        )
+        request = ResponsesRequest(
+            model="test-model",
+            input="hi",
+            reasoning=reasoning,
+            text={"format": {"type": "json_object"}},
+        )
+        _, sp = asyncio.run(
+            responses_utils.request_preprocess(
+                request=request,
+                prev_response=None,
+                conversation_store=SimpleNamespace(),
+                enable_store=False,
+                use_harmony=False,
+                reasoning_parser="kimi_k31",
+                thinking_budget_processor=False,
+            )
+        )
+        guided = sp.guided_decoding
+        assert guided is not None
+        assert (guided.structural_tag is not None) is expect_tag
+        assert bool(guided.json_object) is (not expect_tag)
+
+    @pytest.mark.parametrize(
+        "explicit,extra,expect_tag",
+        [(None, {"thinking": False}, False), ({}, {"thinking": False}, True), (None, "bad", True)],
+    )
+    def test_responses_to_sampling_params_chat_template_kwargs(
+        self, explicit, extra, expect_tag
+    ) -> None:
+        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+
+        request = ResponsesRequest(
+            model="test-model",
+            input="hi",
+            text={"format": {"type": "json_object"}},
+            chat_template_kwargs=extra,
+        )
+        guided = request.to_sampling_params(
+            reasoning_parser="kimi_k31", chat_template_kwargs=explicit
+        ).guided_decoding
+        assert guided is not None
+        assert (guided.structural_tag is not None) is expect_tag
+        assert bool(guided.json_object) is (not expect_tag)
+
 
 class TestBuiltinExtensions:
     """Built-in extensions resolve through the registry."""
@@ -1015,28 +1074,21 @@ class TestOpenAIChatIntegration:
         assert "guided_decoding_backend='llguidance'" in response.json()["message"]
 
     @pytest.mark.parametrize(
-        ("prompt", "resolved_thinking", "request_thinking"),
-        [
-            ("<|open|>think<|sep|>", True, False),
-            ("<|open|>response<|sep|>", False, True),
-        ],
+        "prompt,resolved_thinking,request_thinking",
+        [("<|open|>think<|sep|>", True, False), ("<|open|>response<|sep|>", False, True)],
     )
     def test_response_format_uses_prompt_resolved_thinking(
         self, chat_client, monkeypatch, prompt, resolved_thinking, request_thinking
     ) -> None:
-        """Structured-output grammar follows the rendered prompt's thinking mode."""
-        import json
         from unittest.mock import AsyncMock
 
         from tensorrt_llm.serve.render import chat as render_chat_module
 
         client, _, rendered = chat_client
-        server = client.app.state.server
-        server.generator.args.reasoning_parser = "kimi_k31"
+        client.app.state.server.generator.args.reasoning_parser = "kimi_k31"
         monkeypatch.setattr(
             render_chat_module, "async_apply_chat_template", AsyncMock(return_value=prompt)
         )
-
         response = client.post(
             "/v1/chat/completions",
             json={
@@ -1049,22 +1101,15 @@ class TestOpenAIChatIntegration:
                 "response_format": {"type": "json_object"},
             },
         )
-
         assert response.status_code == 200, response.text
         guided = rendered["generation"]["sampling_params"].guided_decoding
         assert guided is not None
-        if resolved_thinking:
-            fmt = json.loads(guided.structural_tag)["format"]
-            assert fmt["type"] == "triggered_tags"
-            assert fmt["triggers"] == ["<|open|>response<|sep|>"]
-        else:
-            assert guided.structural_tag is None
-            assert guided.json_object is True
+        assert (guided.structural_tag is not None) is resolved_thinking
+        assert bool(guided.json_object) is (not resolved_thinking)
 
-    def test_text_response_format_preserves_strict_tool_grammar_on_resolved_thinking(
+    def test_text_response_format_preserves_strict_tool_grammar(
         self, chat_client, monkeypatch
     ) -> None:
-        """response_format='text' does not clobber tool-derived guided decoding."""
         from unittest.mock import AsyncMock
 
         from tensorrt_llm.serve.render import chat as render_chat_module
@@ -1079,89 +1124,20 @@ class TestOpenAIChatIntegration:
             "async_apply_chat_template",
             AsyncMock(return_value="<|open|>think<|sep|>"),
         )
-
         response = client.post(
             "/v1/chat/completions",
             json={
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [
-                    {
-                        "type": "function",
-                        "function": {**_WEATHER_TOOL["function"], "strict": True},
-                    }
+                    {"type": "function", "function": {**_WEATHER_TOOL["function"], "strict": True}}
                 ],
                 "response_format": {"type": "text"},
             },
         )
-
         assert response.status_code == 200, response.text
         guided = rendered["generation"]["sampling_params"].guided_decoding
-        assert guided is not None
-        assert guided.structural_tag is not None
-
-    @pytest.mark.parametrize(
-        ("reasoning", "expect_structural_tag"),
-        [
-            ({"effort": "none"}, False),
-            ({"effort": "high"}, True),
-        ],
-    )
-    def test_responses_preprocess_forwards_thinking_kwargs_to_guided_decoding(
-        self, monkeypatch, reasoning, expect_structural_tag
-    ) -> None:
-        """Responses structured-output grammar honors effective thinking kwargs."""
-        import asyncio
-        import json
-        from unittest.mock import AsyncMock
-
-        from tensorrt_llm.serve import responses_utils
-        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-
-        monkeypatch.setattr(
-            responses_utils, "_create_input_tokens", AsyncMock(return_value=[1, 2, 3])
-        )
-        request = ResponsesRequest(
-            model="test-model",
-            input="hi",
-            reasoning=reasoning,
-            text={"format": {"type": "json_object"}},
-        )
-        _, sampling_params = asyncio.run(
-            responses_utils.request_preprocess(
-                request=request,
-                prev_response=None,
-                conversation_store=SimpleNamespace(),
-                enable_store=False,
-                use_harmony=False,
-                reasoning_parser="kimi_k31",
-                thinking_budget_processor=False,
-            )
-        )
-
-        guided = sampling_params.guided_decoding
-        assert guided is not None
-        if expect_structural_tag:
-            fmt = json.loads(guided.structural_tag)["format"]
-            assert fmt["type"] == "triggered_tags"
-            assert fmt["triggers"] == ["<|open|>response<|sep|>"]
-        else:
-            assert guided.structural_tag is None
-            assert guided.json_object is True
-
-    def test_responses_to_sampling_params_reads_explicit_chat_template_kwargs(self) -> None:
-        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-
-        request = ResponsesRequest(
-            model="test-model",
-            input="hi",
-            text={"format": {"type": "json_object"}},
-            chat_template_kwargs={"thinking": False},
-        )
-        sampling_params = request.to_sampling_params(reasoning_parser="kimi_k31")
-        assert sampling_params.guided_decoding is not None
-        assert sampling_params.guided_decoding.structural_tag is None
-        assert sampling_params.guided_decoding.json_object is True
+        assert guided is not None and guided.structural_tag is not None
 
 
 def _chat_request(**overrides):

@@ -1987,6 +1987,8 @@ class ResponsesRequest(OpenAIBaseModel):
             effective_kwargs = (chat_template_kwargs if chat_template_kwargs
                                 is not None else getattr(
                                     self, "chat_template_kwargs", None))
+            if not isinstance(effective_kwargs, dict):
+                effective_kwargs = None
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
                 self.text.format,
                 reasoning_parser=reasoning_parser,

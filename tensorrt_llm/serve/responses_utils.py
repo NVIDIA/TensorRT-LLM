@@ -1727,17 +1727,16 @@ async def request_preprocess(
     thinking_budget_processor: bool = True,
 ) -> tuple[PromptInputs, SamplingParams]:
 
-    model_type = resolve_top_level_model_type(model_config)
-    effective_chat_template_kwargs = (None if use_harmony else
-                                      reasoning_chat_template_kwargs(
-                                          request, model_type=model_type))
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
             get_harmony_adapter().get_stop_tokens() if use_harmony else []
         },
         reasoning_parser=reasoning_parser,
-        chat_template_kwargs=effective_chat_template_kwargs,
+        chat_template_kwargs=(
+            {} if use_harmony else reasoning_chat_template_kwargs(
+                request,
+                model_type=resolve_top_level_model_type(model_config))),
     )
 
     prev_response_id = request.previous_response_id
