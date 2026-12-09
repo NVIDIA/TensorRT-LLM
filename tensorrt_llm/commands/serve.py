@@ -1762,6 +1762,7 @@ def serve(
             "--media_io_kwargs": media_io_kwargs is not None,
             "--video_pruning_rate": video_pruning_rate is not None,
             "--post_processor_hook": post_processor_hook,
+            "--enable_prompt_embeds": enable_prompt_embeds,
         }
         used = [name for name, value in conflicting.items() if value]
         if used:
