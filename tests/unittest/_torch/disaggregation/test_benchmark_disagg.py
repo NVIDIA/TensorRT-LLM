@@ -1345,6 +1345,8 @@ class TestFailFastDuringBenchmarkFill:
         ex.inflight_req_ids = set()
         ex.kv_connector_manager = None
         ex.enable_partial_reuse_for_disagg = False
+        ex._overlap_request_id_holds = {}
+        ex._overlap_deferred_request_id_releases = {}
 
         init_reqs = [_make_active_request(in_init=True) for _ in range(num_init_requests)]
         ready_reqs = [_make_active_request() for _ in range(5)]

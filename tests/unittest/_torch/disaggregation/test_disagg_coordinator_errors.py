@@ -376,6 +376,8 @@ def _executor_with_real_error_path(
     monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.kv_connector_manager = None
     executor.sampler = Mock(spec=["release_request"])
     executor.active_requests = []

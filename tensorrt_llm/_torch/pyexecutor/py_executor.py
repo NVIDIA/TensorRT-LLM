@@ -11474,8 +11474,7 @@ class PyExecutor:
             if self.dist.world_size > 1:
                 replica_retirement_pending = bool(
                     self._pending_request_id_releases
-                    or self._cp_retired_request_ids
-                    or self._cp_ready_request_id_releases)
+                    or self._cp_retired_request_ids)
             total_num_live_requests = len(active_requests)
             total_num_active_requests = total_num_live_requests
             if self.adp_router.exclude_retiring_requests:
@@ -11532,7 +11531,6 @@ class PyExecutor:
                 and not waiting_queue and self._cp_retired_request_ids
                 and not self.canceled_req_ids and not self.is_shutdown
                 and not self._pending_request_id_releases
-                and not self._cp_ready_request_id_releases
                 and not self._overlap_deferred_request_id_releases
                 and not self._overlap_request_id_holds)
         self._fetch_and_enqueue_requests(

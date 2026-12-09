@@ -5992,6 +5992,8 @@ def test_non_last_pp_rank_drains_every_relay_send():
 @pytest.mark.parametrize("loop", ["overlap", "pp"])
 def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     batch = ScheduledRequests()

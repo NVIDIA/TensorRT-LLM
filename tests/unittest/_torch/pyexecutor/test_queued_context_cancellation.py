@@ -9,6 +9,7 @@ qualify in-flight transfer cancellation or GPU/NIXL retirement.
 
 import datetime
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from queue import Empty
@@ -163,6 +164,30 @@ def _checked_broadcast(
     group: FakeDistGroup, rank: int, requests: list[RequestQueueItem]
 ) -> list[RequestQueueItem]:
     return group.rank(rank)._gather(group.world_rendezvous(), "broadcast", requests)[0]
+
+
+def _checked_tp_fetch_pair(
+    root: PyExecutor, peer: PyExecutor
+) -> tuple[FakeDistGroup, Callable[[int], list[LlmRequest]]]:
+    group = FakeDistGroup(2, 2)
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = engine.dist.tp_rank = rank
+        engine.dist.tp_size = engine.dist.world_size = 2
+        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
+            group.world_rendezvous(), "allgather", releases
+        )
+        engine.request_broadcaster = Mock()
+        engine.request_broadcaster.broadcast.side_effect = (
+            lambda requests, rank=rank, **_kwargs: _checked_broadcast(group, rank, requests)
+        )
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+
+    def fetch(rank: int) -> list[LlmRequest]:
+        engine = (root, peer)[rank]
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    return group, fetch
 
 
 def _transfer_manager(request: LlmRequest | None = None) -> AsyncTransferManager:
@@ -916,12 +941,9 @@ def test_owner_retirement_poll_waits_for_both_transfer_orders(
     )
     transfer_by_rank = [{request_id: request}, {request_id: request}]
     transfer_by_rank[0 if root_first else 1].clear()
-    group = FakeDistGroup(2, 2)
+    group, fetch = _checked_tp_fetch_pair(root, peer)
 
     for rank, engine in enumerate((root, peer)):
-        engine.dist.rank = engine.dist.tp_rank = rank
-        engine.dist.world_size = engine.dist.tp_size = 2
-        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
         engine._disagg_coordinator = SimpleNamespace(
             has_retiring_gen_receives=False,
             supports_logical_context_cancellation=lambda _request: False,
@@ -931,18 +953,6 @@ def test_owner_retirement_poll_waits_for_both_transfer_orders(
             has_any_inflight_requests=lambda rank=rank: bool(transfer_by_rank[rank]),
             requests_in_transfer=lambda rank=rank: transfer_by_rank[rank],
         )
-        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
-        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
-            group.world_rendezvous(), "allgather", releases
-        )
-        engine.request_broadcaster = Mock()
-        engine.request_broadcaster.broadcast.side_effect = (
-            lambda requests, rank=rank, **_kwargs: _checked_broadcast(group, rank, requests)
-        )
-
-    def fetch(rank: int) -> list[LlmRequest]:
-        engine = (root, peer)[rank]
-        return engine._fetch_new_requests(engine.waiting_queue, [])
 
     queue.mark_dispatched_request_ids([item])
     if root_first:
@@ -1009,34 +1019,16 @@ def test_local_overlap_hold_does_not_wait_for_remote_retirement(executor: PyExec
     batch.append_context_request(held_request)
     executor._hold_overlap_request_ids(batch)
     assert executor._overlap_request_id_holds == {id(held_request): 1}
-    group = FakeDistGroup(2, 2)
-    for rank, engine in enumerate((executor, peer)):
-        engine.dist.rank = engine.dist.tp_rank = rank
-        engine.dist.tp_size = engine.dist.world_size = 2
-        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
-        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
-            group.world_rendezvous(), "allgather", releases
-        )
-        engine.request_broadcaster = Mock()
-        engine.request_broadcaster.broadcast.side_effect = (
-            lambda requests, rank=rank, **_kwargs: _checked_broadcast(group, rank, requests)
-        )
-        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    group, fetch = _checked_tp_fetch_pair(executor, peer)
+    for engine in (executor, peer):
         engine._free_request_resources = Mock()
         engine._release_multimodal_resources = Mock()
 
     peer._do_terminate_request(peer_request)
     assert peer._pending_request_id_releases == [(request_id, None)]
-    assert group.run(lambda rank: (executor, peer)[rank]._exchange_cp_request_id_releases()) == [
-        None,
-        None,
-    ]
+    group.run(lambda rank: (executor, peer)[rank]._exchange_cp_request_id_releases())
     assert executor._cp_retired_request_ids == {(request_id, None): {1}}
     executor._next_request_id_vote_time = float("inf")
-
-    def fetch(rank: int) -> list[LlmRequest]:
-        engine = (executor, peer)[rank]
-        return engine._fetch_new_requests(engine.waiting_queue, [])
 
     assert group.run(fetch) == [[], []]
     assert [payload for name, payload in group.rank(1).calls if name == "allgather"] == [
@@ -1728,19 +1720,8 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
         for _ in range(2)
     )
     peer = _make_executor()
-    group = FakeDistGroup(2, 2)
-    for rank, engine in enumerate((executor, peer)):
-        engine.dist.rank = engine.dist.tp_rank = rank
-        engine.dist.tp_size = engine.dist.world_size = 2
-        engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
-        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
-            group.world_rendezvous(), "allgather", releases
-        )
-        engine.request_broadcaster = Mock()
-        engine.request_broadcaster.broadcast.side_effect = (
-            lambda requests, rank=rank, **_kwargs: _checked_broadcast(group, rank, requests)
-        )
-        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    group, fetch = _checked_tp_fetch_pair(executor, peer)
+    for engine in (executor, peer):
         engine._free_request_resources = Mock()
         engine._release_multimodal_resources = Mock()
     executor.executor_request_queue.mark_dispatched_request_ids([item])
@@ -1750,10 +1731,6 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
     peer._do_terminate_request(peer_request)
     executor._do_terminate_request(root_request)
     assert peer._overlap_deferred_request_id_releases == {id(peer_request): peer_request}
-
-    def fetch(rank: int) -> list[LlmRequest]:
-        engine = (executor, peer)[rank]
-        return engine._fetch_new_requests(engine.waiting_queue, [])
 
     assert group.run(fetch) == [[], []]
     for engine in (executor, peer):
@@ -1858,6 +1835,23 @@ def test_cp_partial_retirement_uses_the_same_fetch_on_both_ranks(executor: PyExe
     assert executor.executor_request_queue.get_from_request_queue.call_args.args[
         0
     ] == datetime.timedelta(0)
+    assert executor._pending_request_id_releases == []
+    assert peer.async_transfer_manager.has_any_inflight_requests()
+
+    for engine in (executor, peer):
+        engine._fetch_and_enqueue_requests = Mock(wraps=engine._fetch_and_enqueue_requests)
+    for engine in (executor, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine._fetch_and_enqueue_requests.call_args.kwargs["pending_request_id_releases"]
+        engine.dist.tp_allreduce.assert_not_called()
+        assert engine.request_broadcaster.broadcast.call_count == 2
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert leader_row[-1][3] == 1
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert peer.async_transfer_manager.has_any_inflight_requests()
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
 
 
 @pytest.mark.parametrize("gather_all", [False, True])
@@ -1949,6 +1943,8 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     executor._gather_and_publish_responses([])
     if gather_all:
         other._gather_and_publish_responses([])
+    assert executor._pending_request_id_releases == []
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
     assert request_id in executor._response_channel.result_wait_queues
     with pytest.raises(ValueError, match="already in use"):
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
@@ -1959,6 +1955,7 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     if gather_all:
         other._gather_and_publish_responses([])
         assert request_id not in other._response_channel.result_wait_queues
+    assert executor._cp_retired_request_ids == {}
     assert request_id not in executor._response_channel.result_wait_queues
     assert (
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
@@ -1996,102 +1993,14 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
         == request_id
     )
+    assert executor._pending_request_id_releases == []
+    assert executor._cp_retired_request_ids == {}
+    for engine in (executor, other):
+        engine.dist.cp_allgather.assert_not_called()
     assert [
         [row[4] for name, row in group.rank(rank).calls if name == "cp_allgather_int64"]
         for rank in (0, 1)
     ] == [[1, 0, 1, 0], [0, 1, 0, 1]]
-
-
-def test_cp_inline_retirement_releases_id_only_after_both_owners_report(
-    executor: PyExecutor,
-) -> None:
-    request_id = 1 << 40
-    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
-    item = executor.executor_request_queue.request_queue.get_nowait()
-    request = executor_request_to_llm_request(
-        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
-    )
-    executor.enable_attention_dp = True
-    executor.gather_all_responses = False
-    executor.dist.cp_size = 2
-    executor.dist.world_size = 2
-    executor.dist.tp_rank = 0
-    executor.dist.has_cp_helix = True
-    executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
-
-    other = object.__new__(PyExecutor)
-    other.dist = SimpleNamespace(
-        rank=1, cp_size=2, pp_size=1, world_size=2, mapping=SimpleNamespace(pp_rank=0, cp_rank=1)
-    )
-    other.enable_attention_dp = True
-    other.gather_all_responses = False
-    other._pending_request_id_releases = []
-    other._overlap_request_id_holds = {}
-    other._overlap_deferred_request_id_releases = {}
-    other._free_request_resources = Mock()
-    other._release_multimodal_resources = Mock()
-    other._response_channel = ResponseChannel()
-    other_request = executor_request_to_llm_request(
-        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
-    )
-
-    inline_rounds = []
-
-    def gather_inline_releases(row):
-        inline_rounds.append((row[4], len(other._pending_request_id_releases)))
-        other_row = np.zeros_like(row)
-        other_row[6::2] = -1
-        other_row[3:5] = len(other._pending_request_id_releases)
-        if other._pending_request_id_releases:
-            other_row[5] = other._pending_request_id_releases[0][0]
-        return np.asarray([row, other_row])
-
-    executor.dist.cp_allgather_int64 = gather_inline_releases
-    executor.dist.tp_allgather_int64 = lambda row: np.asarray([row])
-    executor.dist.tp_gather = lambda responses: [responses]
-    executor.dist.cp_allgather = Mock(side_effect=AssertionError("object gather is unnecessary"))
-    executor.adp_router = DefaultADPRouter(executor.dist)
-    executor._stage_responses = False
-    executor._free_request_resources = Mock()
-    executor._release_multimodal_resources = Mock()
-    executor._response_channel.register([request_id], Mock())
-
-    executor._do_terminate_request(request)
-    with pytest.raises(ValueError, match="already in use"):
-        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
-
-    executor.adp_router.gather_all_rank_states(
-        [],
-        num_pending_request_id_releases=1,
-        local_request_id_releases=tuple(executor._pending_request_id_releases),
-    )
-    executor._exchange_cp_request_id_releases()
-    executor._gather_and_publish_responses([])
-
-    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
-    assert request_id in executor._response_channel.result_wait_queues
-    with pytest.raises(ValueError, match="already in use"):
-        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
-
-    other._do_terminate_request(other_request)
-    assert other._pending_request_id_releases == [(request_id, None)]
-    executor.adp_router.gather_all_rank_states(
-        [],
-        num_pending_request_id_releases=0,
-        local_request_id_releases=tuple(executor._pending_request_id_releases),
-    )
-    executor._exchange_cp_request_id_releases()
-    executor._gather_and_publish_responses([])
-
-    assert inline_rounds == [(1, 0), (0, 1)]
-    assert executor.dist.cp_allgather.call_count == 0
-    assert executor._pending_request_id_releases == []
-    assert executor._cp_retired_request_ids == {}
-    assert request_id not in executor._response_channel.result_wait_queues
-    assert (
-        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
-        == request_id
-    )
 
 
 def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -> None:

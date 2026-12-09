@@ -102,6 +102,8 @@ def test_asymmetric_admission_failure_uses_request_error_path(parallelism):
 
 def test_admission_failure_delivers_one_error_and_cleans_up_once():
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._reset_scheduler_failure_state()
     executor._is_kv_manager_v2 = True
     executor.dist = SimpleNamespace(

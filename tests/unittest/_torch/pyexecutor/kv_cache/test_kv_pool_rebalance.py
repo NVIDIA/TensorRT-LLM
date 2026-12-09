@@ -93,6 +93,8 @@ def _make_executor(
     gets its own coverage in ``TestRebalanceCheckThrottle``.
     """
     exe = MagicMock(spec=PyExecutor)
+    exe._overlap_request_id_holds = {}
+    exe._overlap_deferred_request_id_releases = {}
 
     # Gate inputs.
     exe.enable_kv_pool_rebalance = enable_kv_pool_rebalance
@@ -1186,6 +1188,8 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     *wants* to queue, so a slot left empty can only be the drain's doing.
     """
     exe = object.__new__(PyExecutor)
+    exe._overlap_request_id_holds = {}
+    exe._overlap_deferred_request_id_releases = {}
 
     profiler = MagicMock()
     profiler.__enter__.return_value = MagicMock()

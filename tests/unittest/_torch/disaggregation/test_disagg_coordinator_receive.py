@@ -1217,6 +1217,8 @@ def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExec
     """``_closing_executor`` whose synchronized flush enqueues responses and
     terminates requests for real; only the sampler and resource release are mocks."""
     executor = _closing_executor(coordinator, active)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     del executor._enqueue_responses
     del executor._terminate_request
     executor.dist = SimpleNamespace(
