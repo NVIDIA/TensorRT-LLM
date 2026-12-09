@@ -208,6 +208,9 @@ default pre-merge set:
 /bot run --extra-stage "stage-A,stage-B"
 ```
 
+Stages matched by `--extra-stage` use their original test lists and shard
+assignments. CBTS still applies to the other eligible stages.
+
 Both options accept stage names and wildcard patterns defined in
 `jenkins/L0_Test.groovy`. Explicit Post-merge stage test doesn't need
 `ci: post-merge approved` PR label to run. However, the `"*"`,
