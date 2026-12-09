@@ -1774,3 +1774,62 @@ def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> Non
     assert f"--rootdir {real_src_str}/tests/integration/defs" in base_cmd
     assert f"LLM_ROOT={real_src_str}" in base_cmd
     assert symlink_src not in base_cmd
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "net_devices", "expect_override"),
+    (
+        ("1", "mlx5_1:1,mlx5_2:1", True),
+        ("2", "mlx5_1:1,mlx5_2:1", False),
+        ("1", "ens300np0", False),
+    ),
+    ids=("single-node-ib", "multi-node-ib", "single-node-eth"),
+)
+def test_slurm_env_setup_overrides_single_node_ib_ucx(
+    tmp_path: Path, num_nodes: str, net_devices: str, expect_override: bool
+) -> None:
+    site_dir = tmp_path / "site"
+    (site_dir / "tensorrt_llm" / "libs").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("UCX_", "SLURM_")) and k != "LD_LIBRARY_PATH"
+    }
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "SLURM_JOB_NUM_NODES": num_nodes,
+            "UCX_TLS": "all",
+            "UCX_NET_DEVICES": net_devices,
+            "UCX_IB_TRAFFIC_CLASS": "41",
+        }
+    )
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            '&& printf "UCX_TLS=%s\\nUCX_NET_DEVICES=%s\\nUCX_IB_TRAFFIC_CLASS=%s\\n" '
+            '"${UCX_TLS:-}" "${UCX_NET_DEVICES:-}" "${UCX_IB_TRAFFIC_CLASS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    vals = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    if expect_override:
+        assert vals["UCX_TLS"] == "sm,self,cuda_copy,cuda_ipc,tcp"
+        assert vals["UCX_NET_DEVICES"] == "lo"
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == ""
+    else:
+        assert vals["UCX_TLS"] == "all"
+        assert vals["UCX_NET_DEVICES"] == net_devices
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"

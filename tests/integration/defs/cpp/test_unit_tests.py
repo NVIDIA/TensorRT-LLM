@@ -64,9 +64,10 @@ def test_unit_tests(build_google_tests, test_group, build_dir, request):
 
     cpp_env = {**_os.environ}
     if test_group == "executor":
-        # Match test_multi_gpu.py: force TCP for Mooncake local unit tests so
+        # Match test_multi_gpu.py: force TCP on loopback for Mooncake local unit tests so
         # RDMA HCAs without GPUDirect peermem do not fail CUDA memory registration.
         cpp_env.setdefault("MC_FORCE_TCP", "1")
+        cpp_env.setdefault("TLLM_MOONCAKE_IP_ADDR", "127.0.0.1")
 
     _cpp.parallel_run_ctest(ctest_command,
                             cwd=build_dir,
