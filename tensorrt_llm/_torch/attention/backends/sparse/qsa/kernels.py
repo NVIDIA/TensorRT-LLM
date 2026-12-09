@@ -163,7 +163,16 @@ def triton_qsa_unscale_block_table(
 
 
 @triton.jit(
-    do_not_specialize=["num_seqs", "src_rows", "dst_rows", "width", "qsa_pool", "qsa_row_stride"]
+    do_not_specialize=[
+        "num_seqs",
+        "src_rows",
+        "dst_rows",
+        "width",
+        "col_start",
+        "live_width",
+        "qsa_pool",
+        "qsa_row_stride",
+    ]
 )
 def _qsa_copy_block_offsets_kernel(
     src,  # int32 [pools, src_rows, 2, width]: the manager's host table (read through its device mapping)
