@@ -4028,8 +4028,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release release;
                 return self.poolGroupDescs().raw();
             })
-        // The cold-page codec, run against caller-owned memory for a KV connector's store; see
-        // KvCacheManager::coldPageCodec() for when it may be called.
         .def(
             "set_host_drop_hook",
             [](kv::KvCacheManager& self, nb::object callback)
@@ -4154,6 +4152,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 out["timeouts"] = c.timeouts.load();
                 return out;
             })
+        // The cold-page codec, run against caller-owned memory for a KV connector's store; see
+        // KvCacheManager::coldPageCodec() for when it may be called.
         .def(
             "cold_page_bytes",
             [](kv::KvCacheManager& self, int layerGroupId)

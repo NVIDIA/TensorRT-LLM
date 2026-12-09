@@ -214,6 +214,17 @@ def _may_encode_pages(llm_args: TorchLlmArgs) -> bool:
     return True
 
 
+def _sync_local_ranks() -> None:
+    """Synchronize local MPI ranks on this node; no-op for a single rank or without MPI."""
+    try:
+        from tensorrt_llm._utils import local_mpi_barrier, local_mpi_size
+
+        if local_mpi_size() > 1:
+            local_mpi_barrier()
+    except Exception:  # noqa: BLE001 - a missing communicator must not block startup
+        pass
+
+
 def _wait_event(event: Optional[torch.cuda.Event]) -> None:
     """Block the calling thread until `event` has completed, skipping finished events."""
     if event is not None:
@@ -257,6 +268,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # unaffordable total by killing the process rather than by failing the
         # allocation.
         may_encode_pages = _may_encode_pages(llm_args)
+        self._budgeted_staging = self._config.stage_through_host or may_encode_pages
         validate_node_budget(
             self._config,
             may_encode_pages=may_encode_pages,
@@ -577,16 +589,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         half = max(aligned, min(wanted_half, MAX_STAGING_BUFFER_BYTES // 2))
         half = pad_up(half, ENCODED_GROUP_ALIGNMENT)
         capacity = 2 * half
-        if capacity > MAX_STAGING_BUFFER_BYTES:
-            # Startup budgeted MAX_STAGING_BUFFER_BYTES per direction before
-            # mounting the local segment; re-check only the outstanding
-            # oversized staging arenas against current available memory.
-            validate_node_budget(
-                self._config,
-                may_encode_pages=True,
-                staging_bytes_per_direction=capacity,
-                include_segment=False,
-            )
+        if not self._budgeted_staging or capacity > MAX_STAGING_BUFFER_BYTES:
+            # Startup either skipped staging (for example active NVFP4 falling
+            # back to FP8 KV on SM107) or budgeted at most MAX_STAGING_BUFFER_BYTES
+            # per direction before mounting the local segment. Re-check only the
+            # outstanding staging arenas and synchronize local ranks before any
+            # rank allocates so staggered ranks do not double-count each other.
+            try:
+                validate_node_budget(
+                    self._config,
+                    may_encode_pages=True,
+                    staging_bytes_per_direction=capacity,
+                    include_segment=False,
+                )
+            finally:
+                _sync_local_ranks()
         if half < wanted_half:
             logger.warning(
                 f"mooncake-store rank {self._rank} stages fewer than "

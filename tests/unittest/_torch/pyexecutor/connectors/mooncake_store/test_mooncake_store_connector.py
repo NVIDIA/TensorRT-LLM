@@ -2332,6 +2332,137 @@ def test_oversized_codec_arena_does_not_double_charge_mounted_segment(
         tight_worker.shutdown()
 
 
+def test_sm107_fallback_codec_rechecks_node_budget_when_startup_skipped_staging(
+    store_config, fake_store, monkeypatch
+):
+    """If startup skipped staging (active NVFP4 + cold-page NVFP4, stage_through_host=False)
+    but a runtime fallback still creates a codec, `_open_encoded_staging` must re-check the node
+    budget even when `capacity <= MAX_STAGING_BUFFER_BYTES`."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    set_pool_setting(store_config, global_segment_size=0, transfer_batch_size=1)
+    codec = FakeCodec({0: 256})  # capacity = 2 * 512 = 1024 B per direction -> 2048 B for `both`
+    llm_args = make_llm_args()
+    llm_args.kv_cache_config.dtype = "nvfp4"
+    llm_args.kv_cache_compression_config = SimpleNamespace(
+        algorithm="quantization_for_cold_page", quant="nvfp4"
+    )
+
+    # Not enough headroom for both 1024 B arenas -> must be refused at layout registration.
+    tight_available = validation.NODE_BUDGET_RESERVE_BYTES + 1024
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=tight_available, **kwargs
+        ),
+    )
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    assert worker._budgeted_staging is False
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            worker.register_kv_cache_layout(codec_layout(codec))
+        assert fake_store.registered == []
+    finally:
+        worker.shutdown()
+
+    # With enough headroom for both 1024 B arenas (2048 B), registration succeeds.
+    enough_available = validation.NODE_BUDGET_RESERVE_BYTES + 2048
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=enough_available, **kwargs
+        ),
+    )
+    ok_worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(ok_worker)
+    try:
+        ok_worker.register_kv_cache_layout(codec_layout(codec))
+        assert ok_worker._load_arena.capacity == 1024
+        assert ok_worker._save_arena.capacity == 1024
+    finally:
+        ok_worker.shutdown()
+
+
+def test_staggered_local_ranks_do_not_double_count_oversized_arenas(
+    store_config, fake_store, monkeypatch
+):
+    """Two staggered local ranks checking oversized arenas synchronize before either allocates,
+    so rank 1 does not double-count rank 0's resident arenas (and both fail cleanly if tight)."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging, validation
+
+    gib = 1 << 30
+    page_bytes = 576 << 20  # 1152 MiB/dir -> 2.25 GiB per `both` rank; 4.5 GiB for 2 ranks
+    set_pool_setting(store_config, global_segment_size=0)
+    codec = FakeCodec({0: page_bytes})
+
+    def run_two_staggered_ranks(headroom_bytes: int):
+        available = [validation.NODE_BUDGET_RESERVE_BYTES + headroom_bytes]
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5.0)
+        rank0_checked = threading.Event()
+
+        class TrackingPinnedBuffer:
+            def __init__(self, nbytes: int):
+                self.nbytes = nbytes
+                self.address = 0x400000
+                self.device_address = 0x400000
+                self.numa_node = 0
+                with lock:
+                    available[0] -= nbytes
+
+            def close(self):
+                pass
+
+        def fake_budget(config, **kwargs):
+            with lock:
+                cur = available[0]
+            try:
+                validation.validate_node_budget(
+                    config, ranks_on_node=2, available_bytes=cur, **kwargs
+                )
+            finally:
+                if kwargs.get("include_segment") is False:
+                    rank0_checked.set()
+
+        monkeypatch.setattr(codec_staging, "PinnedHostBuffer", TrackingPinnedBuffer)
+        monkeypatch.setattr(worker_module, "validate_node_budget", fake_budget)
+        monkeypatch.setattr(worker_module, "_sync_local_ranks", barrier.wait)
+
+        llm_args = make_llm_args()
+        llm_args.kv_cache_compression_config = "configured"
+        workers = [MooncakeStoreConnectorWorker(llm_args) for _ in range(2)]
+        fake_store.workers.extend(workers)
+        outcomes: list[object] = [None, None]
+
+        def register(idx: int):
+            if idx == 1:
+                assert rank0_checked.wait(timeout=5.0)
+            try:
+                workers[idx].register_kv_cache_layout(codec_layout(codec))
+                outcomes[idx] = "ok"
+            except Exception as exc:
+                outcomes[idx] = exc
+
+        threads = [threading.Thread(target=register, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        for w in workers:
+            w.shutdown()
+        return outcomes
+
+    # 5 GiB headroom >= 4.5 GiB (2 ranks x 2.25 GiB): both staggered ranks must succeed.
+    assert run_two_staggered_ranks(5 * gib) == ["ok", "ok"]
+    # 4 GiB headroom < 4.5 GiB: both ranks reject without deadlocking.
+    tight_outcomes = run_two_staggered_ranks(4 * gib)
+    assert all(isinstance(o, ValueError) and "cannot afford" in str(o) for o in tight_outcomes)
+
+
 def test_node_budget_counts_codec_arenas_without_stage_through_host():
     """A cold-page codec stages through pinned arenas whatever stage_through_host says."""
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation

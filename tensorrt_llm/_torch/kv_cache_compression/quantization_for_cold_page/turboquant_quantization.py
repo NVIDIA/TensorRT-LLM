@@ -435,8 +435,9 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
     _FORMAT_NAME = "TurboQuant"
     _RANGE_ALIGNMENT = 16
     _RANGE_ALIGNMENT_UNIT = "TurboQuant rotation pieces"
-    # The rotation is drawn on the CPU from `turboquant_seed` and the codebooks follow from the
-    # bits, so the config names the encoding with no runtime state to add.
+    # The rotation is drawn on the CPU from `turboquant_seed`, the codebooks follow from the bits,
+    # and fractional-bit split masks are stored inside each encoded page, so the config names the
+    # encoding with no extra runtime state in the fingerprint.
     cold_page_format_version = _COLD_PAGE_FORMAT_VERSION
 
     def __init__(
