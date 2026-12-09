@@ -957,8 +957,13 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     assert len(queued) == 1
     assert scalar_ctx.mrope_position_ids_handle is None
     assert scalar_ctx.mrope_position_deltas_handle is None
-    # Request B's rejection must not release Request A's queued mRoPE handles.
+    # Request B's rejection must not release Request A's queued mRoPE handles, and
+    # Request A's submitted disaggregated_params carries the propagated mRoPE handles.
     assert release_counts == {id(h): 0 for h in exported_handles}
+    queued_disagg = queued[0]["disaggregated_params"]
+    assert queued_disagg is not scalar_ctx
+    assert queued_disagg.mrope_position_ids_handle is exported_handles[0]
+    assert queued_disagg.mrope_position_deltas_handle is exported_handles[1]
     queued_params = queued[0]["multimodal_params"]
     assert (
         queued_params.multimodal_data["mrope_config"]["mrope_position_ids"] is exported_handles[0]
@@ -970,13 +975,68 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     queued_params.release_handles()
     assert release_counts == {id(h): 1 for h in exported_handles}
 
-    # Broadcasting a scalar DisaggregatedParams that already carries IPC handles is rejected upfront.
+    # Repeated object references in a list or tuple stay isolated for the same reason.
+    for container in (list, tuple):
+        queued.clear()
+        seq_handles = [
+            export([3, 1, len(token_ids)], f"{container.__name__}_ids"),
+            export([1, 1], f"{container.__name__}_deltas"),
+        ]
+        export_iter = iter(seq_handles)
+        for h in seq_handles:
+            release_counts[id(h)] = 0
+        shared_ctx = DisaggregatedParams(request_type="context_only")
+        with patch(
+            "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+            side_effect=lambda r, *a, **k: r,
+        ):
+            with pytest.raises(ValueError, match="too long"):
+                llm.generate(
+                    [prompt_a, prompt_b],
+                    disaggregated_params=container([shared_ctx, shared_ctx]),
+                    use_tqdm=False,
+                )
+        assert len(queued) == 1
+        assert shared_ctx.mrope_position_ids_handle is None
+        assert shared_ctx.mrope_position_deltas_handle is None
+        assert queued[0]["disaggregated_params"].mrope_position_ids_handle is seq_handles[0]
+        assert queued[0]["disaggregated_params"].mrope_position_deltas_handle is seq_handles[1]
+        assert [release_counts[id(h)] for h in seq_handles] == [0, 0]
+        queued[0]["multimodal_params"].release_handles()
+        assert [release_counts[id(h)] for h in seq_handles] == [1, 1]
+
+    # Aligned tuple dispatches each DisaggregatedParams to its matching prompt in order.
+    queued.clear()
+    distinct_a = DisaggregatedParams(request_type="context_only", disagg_request_id=11)
+    distinct_b = DisaggregatedParams(request_type="context_only", disagg_request_id=22)
+    with patch(
+        "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+        side_effect=lambda r, *a, **k: r,
+    ):
+        llm.generate(
+            [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3, 4]}],
+            disaggregated_params=(distinct_a, distinct_b),
+            use_tqdm=False,
+        )
+    assert [entry["disaggregated_params"] for entry in queued] == [distinct_a, distinct_b]
+
+    # Broadcasting a scalar carrying IPC handles or passing a mismatched sequence length
+    # is rejected before submitting any prompt.
+    queued.clear()
+    shared_embed = export([4, 16], "shared_embed")
     populated = DisaggregatedParams(
         request_type="context_and_generation",
-        multimodal_embedding_handles=[export([4, 16], "shared_embed")],
+        multimodal_embedding_handles=[shared_embed],
         multimodal_hashes=[[1] * 8],
     )
-    with pytest.raises(ValueError, match="one DisaggregatedParams per prompt"):
-        llm.generate([prompt_a, prompt_b], disaggregated_params=populated, use_tqdm=False)
-    assert len(queued) == 1
-    assert release_counts.get(id(populated.multimodal_embedding_handles[0]), 0) == 0
+    for bad_params, pattern in [
+        (populated, "one DisaggregatedParams per prompt"),
+        ([distinct_a], "does not match number of prompts"),
+        ([distinct_a, distinct_b, distinct_a], "does not match number of prompts"),
+        ((distinct_a,), "does not match number of prompts"),
+        ((distinct_a, distinct_b, distinct_a), "does not match number of prompts"),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            llm.generate([prompt_a, prompt_b], disaggregated_params=bad_params, use_tqdm=False)
+    assert queued == []
+    assert release_counts.get(id(shared_embed), 0) == 0

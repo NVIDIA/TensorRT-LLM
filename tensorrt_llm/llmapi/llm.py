@@ -915,25 +915,14 @@ class BaseLLM:
                 raise ValueError(
                     f"priority must be a float in [0.0, 1.0], got {priority}")
 
-        if len(request_inputs_list) > 1 and isinstance(disaggregated_params,
-                                                       DisaggregatedParams):
-            if _handoff_exports(disaggregated_params):
-                raise ValueError(
-                    "Batched generate() requires one DisaggregatedParams per "
-                    "prompt when carrying multimodal IPC handles.")
-            # Isolate per-prompt copies so in-place mRoPE propagation on one
-            # request cannot leak into or be released by a sibling prompt.
-            disaggregated_params = [
-                replace(disaggregated_params) for _ in request_inputs_list
-            ]
-        elif (isinstance(disaggregated_params, list)
-              and len(disaggregated_params) != len(request_inputs_list)):
+        if (len(request_inputs_list) > 1
+                and isinstance(disaggregated_params, DisaggregatedParams)
+                and _handoff_exports(disaggregated_params)):
             raise ValueError(
-                f"disaggregated_params list length ({len(disaggregated_params)}) "
-                f"does not match number of prompts ({len(request_inputs_list)})"
-            )
-        elif (isinstance(disaggregated_params, Sequence)
-              and not isinstance(disaggregated_params, list)):
+                "Batched generate() requires one DisaggregatedParams per "
+                "prompt when carrying multimodal IPC handles.")
+        if (isinstance(disaggregated_params, Sequence)
+                and not isinstance(disaggregated_params, (str, bytes))):
             disaggregated_params = list(disaggregated_params)
             if len(disaggregated_params) != len(request_inputs_list):
                 raise ValueError(
@@ -1017,7 +1006,8 @@ class BaseLLM:
             ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
         exports_in_params = isinstance(inputs, PreprocessedInputs)
-        multimodal_params = inputs.multimodal_params if exports_in_params else None
+        multimodal_params = (inputs.multimodal_params if isinstance(
+            inputs, PreprocessedInputs) else None)
         try:
             if self._encode_only:
                 raise RuntimeError(
@@ -1046,7 +1036,7 @@ class BaseLLM:
                                or inputs.get("prompt_embeds_mask") is not None):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
 
-            if exports_in_params:
+            if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
                 if multimodal_params is not None:
@@ -1095,6 +1085,29 @@ class BaseLLM:
                 raise ValueError(
                     "prompt_embeds of a generation-only request must match "
                     "the context request's.")
+
+            if (disaggregated_params is not None
+                    and multimodal_params is not None
+                    and multimodal_params.multimodal_data is not None):
+                mrope_config = multimodal_params.multimodal_data.get(
+                    "mrope_config")
+                if isinstance(mrope_config, dict):
+                    mrope_position_ids = mrope_config.get("mrope_position_ids")
+                    mrope_position_deltas = mrope_config.get(
+                        "mrope_position_deltas")
+                    if (mrope_position_ids is not None
+                            and mrope_position_deltas is not None and
+                        (disaggregated_params.mrope_position_ids_handle
+                         is not mrope_position_ids
+                         or disaggregated_params.mrope_position_deltas_handle
+                         is not mrope_position_deltas)):
+                        # Copy before attaching mRoPE handles so P -> D propagation
+                        # never mutates a caller-owned DisaggregatedParams.
+                        disaggregated_params = replace(
+                            disaggregated_params,
+                            mrope_position_ids_handle=mrope_position_ids,
+                            mrope_position_deltas_handle=mrope_position_deltas,
+                        )
 
             if (not self.args.mm_encoder_only
                     and disaggregated_params is not None and
@@ -1417,23 +1430,6 @@ class BaseLLM:
                 else:
                     # Convert to shared tensor handle to reduce IPC overhead
                     multimodal_params.to_handle("multimodal_data")
-                    if (disaggregated_params is not None) and (
-                            "mrope_config"
-                            in multimodal_params.multimodal_data):
-                        # Propagate mRoPE handles during context-only P -> D so decode-only
-                        # can rebuild mrope_config without raw multimodal inputs.
-                        mrope_config = multimodal_params.multimodal_data[
-                            "mrope_config"]
-                        mrope_position_ids = mrope_config.get(
-                            "mrope_position_ids")
-                        mrope_position_deltas = mrope_config.get(
-                            "mrope_position_deltas")
-                        if (mrope_position_ids is not None
-                                and mrope_position_deltas is not None):
-                            disaggregated_params.mrope_position_ids_handle = (
-                                mrope_position_ids)
-                            disaggregated_params.mrope_position_deltas_handle = (
-                                mrope_position_deltas)
         else:
             raise TypeError(
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
