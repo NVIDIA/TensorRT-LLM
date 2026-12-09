@@ -255,6 +255,8 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     warmup.mapping = (
         Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type}) if cp_type else Mapping()
     )
+    warmup._dummy_requests = None
+    warmup._power_probe_resolved = False
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
