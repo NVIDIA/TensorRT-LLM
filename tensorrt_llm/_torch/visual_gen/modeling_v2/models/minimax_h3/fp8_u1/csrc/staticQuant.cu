@@ -75,7 +75,7 @@ __global__ void h3QuantVec8(
     int64_t const tailStart = vecElements * kVecSize;
     for (int64_t i = tailStart + threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x; i < numel; i += stride)
     {
-        output[i] = __nv_fp8_e4m3(static_cast<float>(input[i]) * factor);
+        output[i] = __nv_fp8_e4m3(__bfloat162float(input[i]) * factor);
     }
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     cudaTriggerProgrammaticLaunchCompletion();

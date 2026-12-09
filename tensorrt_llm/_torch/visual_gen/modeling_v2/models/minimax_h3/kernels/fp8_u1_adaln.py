@@ -10,9 +10,18 @@ from .fused_adaln import _ld, _st
 
 
 @triton.jit
+def _round_bf16(value):
+    # Preserve the family's BF16 boundary even without an intervening store.
+    bits = tl.inline_asm_elementwise(
+        "cvt.rn.bf16.f32 $0, $1;", "=h,f", [value], dtype=tl.int16, is_pure=True, pack=1
+    )
+    return (bits.to(tl.int32) << 16).to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _st_fp8(ptr, off, D, factor, val, CH: tl.constexpr):
     c = off + tl.arange(0, CH)
-    rounded = val.to(tl.bfloat16).to(tl.float32)
+    rounded = _round_bf16(val)
     code = tl.minimum(tl.maximum(rounded * factor, -448.0), 448.0).to(tl.float8e4nv)
     tl.store(ptr + c, code, mask=c < D)
 
@@ -95,7 +104,7 @@ def _adaln_fp8_kernel(
             xi = x4
         else:
             xi = x5
-        n = (xi * r * _ld(w_ptr, i * CH, D, CH)).to(tl.bfloat16).to(tl.float32)
+        n = _round_bf16(xi * r * _ld(w_ptr, i * CH, D, CH))
         _st_fp8(
             om,
             i * CH,
@@ -150,10 +159,10 @@ def _gated_adaln_fp8_kernel(
     ss = tl.sum(vf * vf, axis=0)
     r = tl.math.rsqrt(ss / D + eps)
     wf = tl.load(w_ptr + c, mask=mask, other=0.0).to(tl.float32)
-    nb = (vb.to(tl.float32) * r * wf).to(tl.bfloat16)
+    nb = _round_bf16(vb.to(tl.float32) * r * wf)
     sf = tl.load(mb + scale_off + c, mask=mask, other=0.0).to(tl.float32)
     hf = tl.load(mb + shift_off + c, mask=mask, other=0.0).to(tl.float32)
-    rounded = (nb.to(tl.float32) * (1.0 + sf) + hf).to(tl.bfloat16).to(tl.float32)
+    rounded = _round_bf16(nb * (1.0 + sf) + hf)
     factor = tl.load(factor_ptr).to(tl.float32)
     code = tl.minimum(tl.maximum(rounded * factor, -448.0), 448.0).to(tl.float8e4nv)
     tl.store(m_ptr + r64 * m_stride + c, code, mask=mask)
