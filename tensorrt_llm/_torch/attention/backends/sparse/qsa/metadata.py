@@ -21,6 +21,21 @@ from .kernels import (
 )
 from .params import QSASparseMetadataParams
 
+#: On by default (opt-out with =0): copy only rows whose block-table key changed between steps.
+_QSA_COPY_INCR = os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+#: On by default (opt-out with =0): truncate copied block-offset columns to active max kv_len.
+_QSA_COPY_TRUNC = os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
 
 # Keep inherited dataclass fields while intercepting one QSA-only constructor arg.
 @dataclass(init=False)
@@ -508,7 +523,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 self._qsa_prev_req_ids = _prev_rids
             _cur_rids = tuple(self.request_ids)
             if (
-                os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1") != "0"
+                _QSA_COPY_INCR
                 and last[i] is not None
                 and _prev_rids[i] == _cur_rids
                 and len(key) == len(last[i]) == num_seqs
@@ -540,12 +555,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                         for _ci, _rv in enumerate(_chg):
                             _b[_ci] = _rv
                         _chg_t = _b[: len(_chg)]
-            if (
-                _lw is None
-                and os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "1") != "0"
-                and kv_lens is not None
-                and len(kv_lens) > 0
-            ):
+            if _lw is None and _QSA_COPY_TRUNC and kv_lens is not None and len(kv_lens) > 0:
                 _tpb = max(1, int(getattr(manager, "tokens_per_block", 32)))
                 _lw = ((int(max(kv_lens)) + 128 + _tpb - 1) // _tpb + 15) & ~15
             triton_qsa_copy_block_offsets(

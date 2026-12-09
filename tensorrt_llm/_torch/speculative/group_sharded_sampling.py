@@ -49,6 +49,15 @@ from ..distributed.peer_buffers import PeerBuffers, PeerTransport
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
+#: On by default (opt-out with =0): use 1-CTA-per-row slice stats kernel for >= 512 total rows.
+_GSS_1CTA = os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
 # Logit columns per chunk of a row's slice, and int32 words per program of the row push.
 _BLOCK = 4096
 _PUSH_WORDS = 4096
@@ -613,7 +622,8 @@ class GroupShardedVerify:
         spans_nodes = group_size > mapping.gpus_per_node
         _allowed_gs = (
             (2, 4, 8, 16)
-            if os.environ.get("TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_16", "0") != "0"
+            if os.environ.get("TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_16", "0").strip().lower()
+            in ("1", "true", "yes", "on")
             else (2, 4, 8)
         )
         if (
@@ -775,7 +785,7 @@ class GroupShardedVerify:
                 NRANKS=g,
                 BLOCK=128,
             )
-        elif os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 512:
+        elif _GSS_1CTA and total >= 512:
             self._fused_argmax_active = False
             _slice_stats_1cta_kernel[(total,)](
                 slice_logits,
