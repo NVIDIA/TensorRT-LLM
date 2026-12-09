@@ -44,6 +44,7 @@ from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
+from ..disaggregated_params import DisaggScheduleStyle
 from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
                                     value_range)
 from ..llmapi.engine_client.executor import GenerationExecutor
@@ -492,6 +493,15 @@ class BaseWorker(GenerationExecutor):
         if int(prompt_embeds.positions[-1]) >= request.prompt_len:
             raise RequestError(
                 "prompt_embeds positions exceed the prompt length.")
+        if (request_type in ("context_only", "generation_only")
+                and request.disaggregated_params.schedule_style
+                == DisaggScheduleStyle.GENERATION_FIRST
+                and (request.sampling_params.best_of or 1) > 1):
+            # Child candidates share the parent's id and only it receives KV;
+            # the handoff carries no per-beam first-token log probs.
+            raise RequestError(
+                "prompt_embeds with disaggregated schedule_style "
+                "generation_first supports only n=1 and best_of=1.")
         if (request_type in ("context_only", "generation_only")
                 and not self._cache_manager_keys_rows()):
             # The V1 transceiver looks up transferred blocks without the

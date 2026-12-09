@@ -1370,6 +1370,25 @@ def test_prompt_embeds_disaggregated_deployment_checks(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("beam", [False, True])
+def test_prompt_embeds_generation_first_rejects_candidates(beam: bool) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1, n=2, top_k=4, use_beam_search=beam),
+        prompt_embeds=pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only",
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
+    worker = _prompt_embeds_worker("float16", keys_rows=True)
+    with pytest.raises(RequestError, match="only n=1 and best_of=1"):
+        BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "v2, connector, keys_rows",
     [(True, None, True), (False, None, False), (True, object(), False)],
