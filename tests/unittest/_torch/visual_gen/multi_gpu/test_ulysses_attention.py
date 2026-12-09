@@ -461,7 +461,7 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
             patch.object(transport, "push", wraps=transport.push) as pushes,
         ):
             native_output = attention(*inputs[0], **kwargs)
-        torch.testing.assert_close(native_output, expected[0])
+        torch.testing.assert_close(native_output, expected[1])
         # Native waits must also join outgoing publications before FMHA.
         assert [
             call.kwargs["record_publication"]
