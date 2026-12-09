@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.exaone4_5_weight_mapper import (
 from tensorrt_llm._torch.models.modeling_exaone4_5 import (
     Exaone4_5_ForConditionalGeneration,
     Exaone4_5Config,
+    Exaone4_5InputProcessor,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -270,6 +271,21 @@ def test_exaone4_5_language_model_shares_attention_registry(monkeypatch) -> None
 
     (llm_model_config,) = built
     assert llm_model_config.extra_attrs is model_config.extra_attrs
+
+
+@pytest.mark.cpu_only
+def test_exaone4_5_processor_rejects_media_it_cannot_read() -> None:
+    """With a tokenizer in place of the HF processor, media is an error that names the cause."""
+    processor = object.__new__(Exaone4_5InputProcessor)
+    # Before transformers 5.8, AutoProcessor returns the tokenizer.
+    processor._processor = object.__new__(PreTrainedTokenizerBase)
+    request = {
+        "prompt": "<vision><|image_pad|></vision>",
+        "multi_modal_data": {"image": [torch.zeros(3, 28, 28)]},
+    }
+
+    with pytest.raises(ValueError, match="need its HF processor .transformers >= 5.8."):
+        processor.call_with_text_prompt(request, None)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
