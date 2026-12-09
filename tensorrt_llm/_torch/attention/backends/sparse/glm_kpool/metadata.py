@@ -25,14 +25,26 @@ from .cache_manager import Glm5NextCacheManager
 
 
 class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
+    # Number of pre-allocated pinned staging buffers rotated across async H2D
+    # copies so overlap-scheduled steps never overwrite an in-flight source or
+    # trigger per-step pinned allocations.
+    _GLM_STAGING_RING_SIZE: int = 3
     # Blocks of each request that its staged row of glm_block_tables covers
     # (None until prepare() has staged the table).
     _glm_staged_num_blocks: list[int] | None = None
+    _glm_block_tables_cpu_ring: list[torch.Tensor] | None = None
+    _glm_staging_events: list[torch.cuda.Event] | None = None
+    _glm_staging_in_flight: list[bool] | None = None
+    _glm_staging_slot: int = 0
 
     def __init__(self, max_batch_size: int, chunk_size: int, max_num_tokens: int) -> None:
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
         self.glm_block_tables: torch.Tensor | None = None
         self._glm_block_tables_cpu: torch.Tensor | None = None
+        self._glm_block_tables_cpu_ring = None
+        self._glm_staging_events = None
+        self._glm_staging_in_flight = None
+        self._glm_staging_slot = 0
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
         self._glm_staged_num_blocks = None
@@ -43,15 +55,52 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             self.glm_block_tables = torch.zeros(
                 self.max_batch_size, width, dtype=torch.long, device="cuda"
             )
-            self._glm_block_tables_cpu = torch.zeros(
-                self.max_batch_size, width, dtype=torch.long, pin_memory=prefer_pinned()
-            )
+            pinned = prefer_pinned()
+            self._glm_block_tables_cpu_ring = [
+                torch.zeros(self.max_batch_size, width, dtype=torch.long, pin_memory=pinned)
+                for _ in range(self._GLM_STAGING_RING_SIZE)
+            ]
+            self._glm_block_tables_cpu = self._glm_block_tables_cpu_ring[0]
+            self._glm_staging_events = [
+                torch.cuda.Event() for _ in range(self._GLM_STAGING_RING_SIZE)
+            ]
+            self._glm_staging_in_flight = [False] * self._GLM_STAGING_RING_SIZE
+            self._glm_staging_slot = 0
         elif self.glm_block_tables.shape[1] < width:
             raise RuntimeError(
                 "glm5_next block-table buffer would need to grow from "
                 f"{self.glm_block_tables.shape[1]} to {width} pages mid-run; "
                 "captured CUDA graphs would keep reading the old buffer"
             )
+
+    def _glm_acquire_staging(self) -> tuple[torch.Tensor, int | None]:
+        ring = self._glm_block_tables_cpu_ring
+        if not ring:
+            assert self._glm_block_tables_cpu is not None
+            return self._glm_block_tables_cpu, None
+        slot = self._glm_staging_slot
+        self._glm_staging_slot = (slot + 1) % len(ring)
+        if self._glm_staging_in_flight and self._glm_staging_in_flight[slot]:
+            assert self._glm_staging_events is not None
+            event = self._glm_staging_events[slot]
+            if not event.query():
+                event.synchronize()
+            self._glm_staging_in_flight[slot] = False
+        return ring[slot], slot
+
+    def _glm_mark_staging_copied(self, slot: int | None) -> None:
+        if (
+            slot is None
+            or self._glm_staging_events is None
+            or self._glm_staging_in_flight is None
+            or self.glm_block_tables is None
+            or not self.glm_block_tables.is_cuda
+        ):
+            return
+        self._glm_staging_events[slot].record(
+            torch.cuda.current_stream(self.glm_block_tables.device)
+        )
+        self._glm_staging_in_flight[slot] = True
 
     def prepare(self, attn_metadata) -> None:
         manager = attn_metadata.kv_cache_manager
@@ -89,12 +138,13 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         self._glm_ensure_tables(width)
         batch_request_ids = list(request_ids)[:batch]
         pages = manager.get_batch_slot_tables(batch_request_ids)
-        staging = self._glm_block_tables_cpu
+        staging, slot = self._glm_acquire_staging()
         staging[:batch].zero_()
         for row, page_ids in enumerate(pages):
             if page_ids:
                 staging[row, : len(page_ids)].copy_(torch.as_tensor(page_ids, dtype=torch.long))
         self.glm_block_tables[:batch].copy_(staging[:batch], non_blocking=True)
+        self._glm_mark_staging_copied(slot)
         self._glm_staged_num_blocks = self._glm_num_blocks(manager, batch_request_ids)
 
     @staticmethod
@@ -132,14 +182,21 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         if not changed:
             return
         pages = manager.get_batch_slot_tables([batch_request_ids[row] for row in changed])
+        staging, slot = self._glm_acquire_staging()
+        copied = False
         for row, page_ids in zip(changed, pages):
-            if page_ids:
-                # A fresh pinned source: a later prepare cannot overwrite an
-                # in-flight transfer, and the decode loop does not wait for it.
-                host_row = torch.tensor(
-                    page_ids, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()
+            prev_blocks = staged[row]
+            new_len = len(page_ids)
+            copy_len = max(new_len, prev_blocks)
+            if new_len:
+                staging[row, :new_len].copy_(torch.as_tensor(page_ids, dtype=torch.long))
+            if new_len < prev_blocks:
+                staging[row, new_len:prev_blocks].zero_()
+            if copy_len:
+                self.glm_block_tables[row, :copy_len].copy_(
+                    staging[row, :copy_len], non_blocking=True
                 )
-                self.glm_block_tables[row, : len(page_ids)].copy_(host_row, non_blocking=True)
-            if len(page_ids) < staged[row]:
-                self.glm_block_tables[row, len(page_ids) : staged[row]].zero_()
+                copied = True
             staged[row] = num_blocks[row]
+        if copied:
+            self._glm_mark_staging_copied(slot)

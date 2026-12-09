@@ -514,6 +514,70 @@ def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
     manager.get_batch_slot_tables.assert_not_called()
 
 
+def test_steady_gen_step_rotates_preallocated_staging_ring_with_event_guard():
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import metadata as glm_metadata
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    class _FakeEvent:
+        def __init__(self, ready: bool = True) -> None:
+            self.ready = ready
+            self.synced = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.synced += 1
+            self.ready = True
+
+    slots = {7: [20], 9: [30]}
+    manager = _slot_table_manager(slots)
+    prepared = object.__new__(Glm5NextMamba2Metadata)
+    prepared.glm_block_tables = torch.zeros(4, 8, dtype=torch.long)
+    ring = [torch.zeros(4, 8, dtype=torch.long) for _ in range(3)]
+    events = [_FakeEvent(ready=False), _FakeEvent(ready=True), _FakeEvent(ready=True)]
+    prepared._glm_block_tables_cpu_ring = ring
+    prepared._glm_block_tables_cpu = ring[0]
+    prepared._glm_staging_events = events
+    prepared._glm_staging_in_flight = [False, False, False]
+    prepared._glm_staging_slot = 0
+
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[10, 10]),
+        request_ids=[7, 9],
+        seq_lens=torch.ones(2, dtype=torch.long),
+        num_contexts=0,
+    )
+    with (
+        patch.object(KimiK3MambaMetadata, "prepare"),
+        patch.object(KimiK3MambaMetadata, "prepare_steady_gen_step"),
+        patch("torch.tensor", side_effect=AssertionError("hot path must not allocate new tensors")),
+        patch.object(
+            glm_metadata,
+            "prefer_pinned",
+            side_effect=AssertionError("hot path must reuse pre-allocated pinned staging ring"),
+        ),
+    ):
+        # prepare() uses ring slot 0; mark it in-flight as CUDA would.
+        prepared.prepare(metadata)
+        prepared._glm_staging_in_flight[0] = True
+        assert prepared._glm_staging_slot == 1
+
+        # Consecutive growths rotate slots 1 -> 2 -> 0 without allocating pinned tensors.
+        for next_slot, expected_ring_slot in ((31, 2), (32, 0), (33, 1)):
+            slots[9].append(next_slot)
+            manager.kv_cache_map[9].num_blocks = len(slots[9])
+            prepared.prepare_steady_gen_step(metadata)
+            assert prepared._glm_staging_slot == expected_ring_slot
+
+    # Wrapping back onto in-flight slot 0 synchronized its event once; ready slots did not.
+    assert events[0].synced == 1
+    assert events[1].synced == 0
+    assert events[2].synced == 0
+    assert prepared.glm_block_tables[1, :4].tolist() == [30, 31, 32, 33]
+
+
 @pytest.mark.parametrize("heads", [16, 64])
 def test_backend_output_keeps_flat_contract_without_copy(heads):
     storage = torch.randn(3, 64, 512)
