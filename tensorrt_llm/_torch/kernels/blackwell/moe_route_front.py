@@ -114,15 +114,10 @@ _DEP16_ROUTE_6144 = os.environ.get(
     "no",
     "off",
 )
-#: Off by default (opt-in with =1): stage per-word prefix counts in SMEM for 6144-row ids32 routing.
+#: On by default (opt-out with =0): stage per-word prefix counts in SMEM for 6144-row ids32 routing.
 _DEP16_ROUTE_PREFIX = os.environ.get(
-    "TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX", "0"
-).strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
+    "TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX", "1"
+).strip().lower() not in ("0", "false", "no", "off")
 #: The most rows a launch takes (clusters of 16, four tokens a warp, four mask words an expert).
 WIDE_MAX_ROWS = 2048
 #: The most routed rows (``ids_in``) a launch takes (clusters of 16, eight tokens a warp, eight mask words an expert).
