@@ -745,7 +745,7 @@ class OpenAIServer(_VideoRoutesMixin):
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False):
+            enable_prompt_embeds: bool = False) -> None:
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "

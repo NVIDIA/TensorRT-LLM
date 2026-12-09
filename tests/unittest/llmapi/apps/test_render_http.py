@@ -172,7 +172,7 @@ class TestStandaloneApp:
         assert response.status_code == 400
         assert "Multimodal" in response.json()["message"]
 
-    def test_completion_render_refuses_prompt_embeds(self, client) -> None:
+    def test_completion_render_refuses_prompt_embeds(self, client: TestClient) -> None:
         body = {"model": "m", "prompt": "hello world"}
         assert client.post("/v1/completions/render", json=body).status_code == 200
         response = client.post("/v1/completions/render", json={**body, "prompt_embeds": "AAAA"})

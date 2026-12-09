@@ -6,7 +6,7 @@ import base64
 import io
 import os
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List
+from typing import Any, Iterator
 
 import openai
 import pytest
@@ -61,7 +61,7 @@ def _b64(tensor: torch.Tensor) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _greedy() -> Dict[str, Any]:
+def _greedy() -> dict[str, Any]:
     """Sampling arguments for a deterministic comparison."""
     return {"max_tokens": MAX_TOKENS, "temperature": 0.0}
 
@@ -79,7 +79,7 @@ def test_completion_matches_token_prompt(
     client: openai.OpenAI, model_path: str, tokenizer: Any, embed_table: torch.Tensor
 ) -> None:
     """A whole-prompt payload of token embeddings reproduces the token prompt."""
-    ids: List[int] = tokenizer.encode("The capital of France is", add_special_tokens=False)
+    ids: list[int] = tokenizer.encode("The capital of France is", add_special_tokens=False)
     by_ids = client.completions.create(model=model_path, prompt=ids, **_greedy())
     by_embeds = _complete(client, model_path, prompt_embeds=_b64(embed_table[ids]))
     assert by_embeds.choices[0].text == by_ids.choices[0].text

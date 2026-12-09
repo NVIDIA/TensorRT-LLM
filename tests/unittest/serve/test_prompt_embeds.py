@@ -7,8 +7,9 @@ import gc
 import io
 import json
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 import pytest
@@ -46,13 +47,13 @@ def _b64(tensor: torch.Tensor) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _part(tensor: torch.Tensor) -> Dict[str, Any]:
+def _part(tensor: torch.Tensor) -> dict[str, Any]:
     """A chat content part carrying ``tensor``."""
     return {"type": "prompt_embeds", "prompt_embeds": {"data": _b64(tensor)}}
 
 
 @pytest.fixture
-def serve_env(tmp_path) -> Iterator[ServeTestEnv]:
+def serve_env(tmp_path: Path) -> Iterator[ServeTestEnv]:
     """An isolated serve environment."""
     with isolated_serve_env(tmp_path) as env:
         yield env
@@ -69,7 +70,7 @@ def _completion(client: TestClient, **body: Any) -> httpx.Response:
     return client.post("/v1/completions", json={"model": "fake-model", "max_tokens": 1, **body})
 
 
-def _chat(client: TestClient, messages: List[Dict[str, Any]], **body: Any) -> httpx.Response:
+def _chat(client: TestClient, messages: list[dict[str, Any]], **body: Any) -> httpx.Response:
     """POST /v1/chat/completions."""
     return client.post(
         "/v1/chat/completions",
@@ -156,7 +157,9 @@ def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
     assert server.generator.generate_calls == []
 
 
-def test_completion_request_byte_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
+def test_completion_request_byte_limit(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Payloads of one request share the byte limit."""
     monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, "10000")
     payload = _b64(torch.zeros(16, HIDDEN))  # ~5 KB each
@@ -169,7 +172,9 @@ def test_completion_request_byte_limit(serve_env: ServeTestEnv, monkeypatch) -> 
     assert len(server.generator.generate_calls) == 1
 
 
-def test_completion_byte_limit_counts_whole_storage(serve_env: ServeTestEnv, monkeypatch) -> None:
+def test_completion_byte_limit_counts_whole_storage(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A small view saved with a large storage is charged for all of it."""
     limit = 1_000_000
     monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, str(limit))
@@ -190,7 +195,9 @@ def test_completion_byte_limit_counts_whole_storage(serve_env: ServeTestEnv, mon
     assert len(server.generator.generate_calls) == 1
 
 
-def test_completion_byte_limit_counts_whole_archive(serve_env: ServeTestEnv, monkeypatch) -> None:
+def test_completion_byte_limit_counts_whole_archive(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Each payload's whole decoded archive, not only its storage, is charged."""
     payload = _b64(torch.zeros(16, HIDDEN))
     archive = len(base64.b64decode(payload))
@@ -229,7 +236,9 @@ def test_completion_empty_prompt_beside_payload(
     assert len(response.json()["choices"]) == 1
 
 
-def test_completion_line_wrapped_payload_near_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
+def test_completion_line_wrapped_payload_near_limit(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Line breaks in a payload do not count toward the request byte limit."""
     payload = _b64(torch.zeros(16, HIDDEN))
     limit = len(base64.b64decode(payload))
@@ -252,7 +261,7 @@ def test_completion_line_wrapped_payload_near_limit(serve_env: ServeTestEnv, mon
     ],
 )
 def test_completion_request_validation(
-    serve_env: ServeTestEnv, body: Dict[str, Any], match: str
+    serve_env: ServeTestEnv, body: dict[str, Any], match: str
 ) -> None:
     """Missing prompts and options that need prompt text are rejected."""
     if match in ("echo", "truncate_prompt_tokens"):
@@ -275,7 +284,7 @@ def test_chat_rejected_when_disabled(serve_env: ServeTestEnv) -> None:
     assert server.generator.generate_calls == []
 
 
-def test_chat_request_byte_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
+def test_chat_request_byte_limit(serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     """Parts of one chat request share the configured byte limit."""
     monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, "10000")
     part = _part(torch.zeros(16, HIDDEN))  # ~5 KB each
@@ -310,7 +319,7 @@ def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
     inputs = call.inputs
     assert set(inputs) == {"prompt_token_ids", "prompt_embeds"}
 
-    def enc(text: str) -> List[int]:
+    def enc(text: str) -> list[int]:
         return server.tokenizer.encode(text, add_special_tokens=False)
 
     # The fake template renders <|role|>content per message; text parts join with "\n".
@@ -337,7 +346,7 @@ def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
     ],
 )
 def test_chat_unsupported_combinations(
-    serve_env: ServeTestEnv, extra: Dict[str, Any], content_extra: List[Any], match: str
+    serve_env: ServeTestEnv, extra: dict[str, Any], content_extra: list[Any], match: str
 ) -> None:
     """Combinations whose positions the server cannot map are rejected."""
     server, client = _client(serve_env)
@@ -386,7 +395,7 @@ _EMPTY_PART = {"type": "prompt_embeds", "data": ""}
     ids=["part_beside_image", "bad_part_after_image", "bad_part_in_later_message"],
 )
 def test_chat_part_with_image_rejected(
-    serve_env: ServeTestEnv, contents: List[List[Dict[str, Any]]], match: str
+    serve_env: ServeTestEnv, contents: list[list[dict[str, Any]]], match: str
 ) -> None:
     """A refused part closes the parked image loads (this URL is never fetched)."""
     server = serve_env.build_openai_server(
@@ -578,7 +587,7 @@ def test_splice_text_after_part_reads_as_continuation(offsets: bool) -> None:
         tokenizer=hf if offsets else SimpleNamespace(is_fast=False, encode=hf.encode)
     )
 
-    def tokenize(text: str, add_special_tokens: bool) -> List[int]:
+    def tokenize(text: str, add_special_tokens: bool) -> list[int]:
         return hf.encode(text, add_special_tokens=add_special_tokens)
 
     part = ChatPromptEmbedsPart(marker="<M>", data="")
@@ -599,18 +608,18 @@ def test_splice_text_after_part_reads_as_continuation(offsets: bool) -> None:
     assert hf.encode("\nok</s> fine", add_special_tokens=False) != in_context[len(head) + 1 :]
 
 
-def _identity_tokenize(text: str, add_special_tokens: bool) -> List[int]:
+def _identity_tokenize(text: str, add_special_tokens: bool) -> list[int]:
     """One id per character; 99 stands for a BOS token."""
     return ([99] if add_special_tokens else []) + [ord(c) for c in text]
 
 
-def _bos_eos_tokenize(text: str, add_special_tokens: bool) -> List[int]:
+def _bos_eos_tokenize(text: str, add_special_tokens: bool) -> list[int]:
     """One id per character; 99 and 98 stand for BOS and EOS."""
     ids = [ord(c) for c in text]
     return [99] + ids + [98] if add_special_tokens else ids
 
 
-def _identity_continuation(text: str) -> List[int]:
+def _identity_continuation(text: str) -> list[int]:
     """One id per character, as text reads mid-prompt."""
     return [ord(c) for c in text]
 
@@ -680,7 +689,7 @@ class _MergingTokenizer:
         self.merges = merges
         self.is_fast = is_fast
 
-    def _tokens(self, text: str) -> List[tuple]:
+    def _tokens(self, text: str) -> list[tuple]:
         tokens, i = [], 0
         while i < len(text):
             step = 2 if text[i : i + 2] in self.merges else 1
@@ -688,12 +697,12 @@ class _MergingTokenizer:
             i += step
         return tokens
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return [token for token, _ in self._tokens(text)]
 
     def __call__(
         self, text: str, add_special_tokens: bool, return_offsets_mapping: bool
-    ) -> Dict[str, List]:
+    ) -> dict[str, list]:
         tokens = self._tokens(text)
         return {"input_ids": [t for t, _ in tokens], "offset_mapping": [o for _, o in tokens]}
 

@@ -765,7 +765,9 @@ def _json_raw_request(body: dict) -> Request:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["user", "tool"])
-async def test_chat_prompt_embeds_part_is_refused(streaming_server, role: str) -> None:
+async def test_chat_prompt_embeds_part_is_refused(
+    streaming_server: OpenAIDisaggServer, role: str
+) -> None:
     """No disaggregated worker serves chat prompt_embeds parts, so the proxy refuses them.
 
     A tool message with tool_call_id validates its content lazily, so only the
