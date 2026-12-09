@@ -4,6 +4,11 @@ set -e
 set -x
 
 role=${1}
+case "${role}" in
+    CTX) server_role=context ;;
+    GEN) server_role=generation ;;
+    *) echo "Unknown worker role: ${role}" >&2; exit 1 ;;
+esac
 instance_id=${2}
 model_path=${3}
 port=${4}
@@ -95,4 +100,4 @@ fi
 ${nsys_prefix} trtllm-llmapi-launch ${numa_bind_cmd} \
     ${trtllm_serve_cmd} ${model_path} \
         --host $(hostname) --port ${port} \
-        --config ${config_file}
+        --config ${config_file} --server_role "${server_role}"

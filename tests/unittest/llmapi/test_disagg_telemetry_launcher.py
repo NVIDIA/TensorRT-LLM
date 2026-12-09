@@ -435,11 +435,15 @@ def test_launch_disaggregated_server_sets_worker_role(
     server_type,
     expected_role,
 ) -> None:
-    """Worker launch maps disagg server type to telemetry role env."""
+    """Publish the topology's role to both the proxy and prestarted model ranks."""
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
     monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
 
-    llm_args = {"model": "dummy/model"}
+    role_env = serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value
+    llm_args = {
+        "model": "dummy/model",
+        "env_overrides": {role_env: "stale", "KEEP": "1"},
+    }
     server_config = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
     disagg_config = SimpleNamespace(
         server_configs=[server_config],
@@ -457,10 +461,14 @@ def test_launch_disaggregated_server_sets_worker_role(
     mock_launch_server.assert_called_once_with(
         host="127.0.0.1",
         port=8000,
-        llm_args=llm_args,
+        llm_args={
+            "model": "dummy/model",
+            "env_overrides": {role_env: expected_role, "KEEP": "1"},
+        },
         allow_request_chat_template=False,
         multi_frontend_enabled=False,
     )
+    assert llm_args["env_overrides"] == {role_env: "stale", "KEEP": "1"}
 
 
 def test_rank_info_key_is_carried_by_transceiver_config():

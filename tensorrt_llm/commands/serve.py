@@ -661,6 +661,16 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+def _publish_worker_role(llm_args: dict, role: str) -> dict:
+    """Publish the launcher's role locally and to prestarted MPI ranks."""
+    key = str(DisaggLauncherEnvs.TLLM_DISAGG_ROLE)
+    os.environ[key] = role
+    if not role:
+        return llm_args
+    overrides = {**(llm_args.get("env_overrides") or {}), key: role}
+    return {**llm_args, "env_overrides": overrides}
+
+
 def launch_server(
         host: str,
         port: int,
@@ -694,16 +704,7 @@ def launch_server(
     # Publish an explicit serving role before constructing/spawning the model.
     # Remote-tail context workers use it to omit generation-only weights.
     if server_role is not None:
-        role = server_role.name.lower()
-        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
-        # MPI workers can predate this process (trtllm-llmapi-launch) and then
-        # never see the variable above; forward it through worker_main's
-        # explicit environment overrides as well.
-        llm_args["env_overrides"] = {
-            **(llm_args.get("env_overrides") or {}),
-            DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
-            role,
-        }
+        llm_args = _publish_worker_role(llm_args, server_role.name.lower())
 
     backend = llm_args["backend"]
     model = served_model_name or llm_args["model"]
@@ -3711,10 +3712,8 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
     assert instance_idx is not None, f"{DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX} should be set by the launcher"
     disagg_config = parse_disagg_config_file(disagg_config_file)
     server_cfg = disagg_config.server_configs[int(instance_idx)]
-
-    # Set disagg role for telemetry (server_cfg.type is 'ctx' or 'gen')
-    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = _DISAGG_SERVER_ROLES.get(
-        server_cfg.type, "")
+    role = _DISAGG_SERVER_ROLES.get(server_cfg.type, "")
+    llm_args = _publish_worker_role(llm_args, role)
 
     logger.info(
         f"rank {mpi_rank()} for index {instance_idx} launch the disagg server")

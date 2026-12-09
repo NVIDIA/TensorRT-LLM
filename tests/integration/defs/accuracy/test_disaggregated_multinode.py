@@ -44,6 +44,7 @@ import requests
 from test_common.cluster_env import apply_ucx_env
 
 from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, LlmArgs
 from tensorrt_llm.llmapi.tokenizer import DeepseekV4Tokenizer
 
@@ -258,8 +259,10 @@ def worker() -> Iterator[Optional[RemoteOpenAIServer]]:
     _require_two_node_allocation()
     if _is_context_node():
         port = CTX_SERVER_PORT
+        role = ServerRole.CONTEXT
     elif _is_generation_node():
         port = GEN_SERVER_PORT
+        role = ServerRole.GENERATION
     else:
         yield None
         return
@@ -273,6 +276,7 @@ def worker() -> Iterator[Optional[RemoteOpenAIServer]]:
         llmapi_launch=False,
         rank=0,
         extra_config=_worker_config(enable_dspark=_is_generation_node()),
+        role=role,
     ) as server:
         yield server
 

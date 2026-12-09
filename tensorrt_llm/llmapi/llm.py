@@ -31,7 +31,7 @@ import transformers
 from tqdm import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm._utils import mpi_disabled, normalize_disagg_role
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -489,6 +489,14 @@ class BaseLLM:
                 except (TypeError, ValueError):
                     world_size = 1
                 kwargs["gpus_per_node"] = max(1, world_size)
+            # Python and gRPC deployments can set the role after external MPI
+            # ranks have started. Carry that role in the worker arguments too.
+            role_env = "TRTLLM_DISAGG_ROLE"
+            role = os.environ.get(role_env)
+            if (role and role_env not in (env_overrides or {})
+                    and normalize_disagg_role(role)):
+                env_overrides = {**(env_overrides or {}), role_env: role}
+                kwargs["env_overrides"] = env_overrides
             if kwargs.get("backend") == "pytorch":
                 # This must precede TorchLlmArgs validators and GPU probes.
                 moe_config = kwargs.get("moe_config")
