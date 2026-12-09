@@ -1519,7 +1519,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
-        accepted = self._request_sender.send(pickle.dumps(request))
+        accepted = self._request_sender.send(
+            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
         return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
