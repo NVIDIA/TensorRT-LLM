@@ -60,7 +60,8 @@ from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
+                                                  ReasoningParserFactory)
 from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
@@ -750,15 +751,20 @@ def _response_format_to_guided_decoding_params(
         if stag_format is None:
             return guided_decoding_params
     else:
-        if isinstance(chat_template_kwargs, dict):
-            thinking = chat_template_kwargs.get("thinking")
-            enable_thinking = chat_template_kwargs.get("enable_thinking")
-            if ((thinking is False or enable_thinking is False)
-                    and thinking is not True and enable_thinking is not True):
-                return guided_decoding_params
-        # Force thinking and then trigger user constraint
+        kwargs = chat_template_kwargs if isinstance(chat_template_kwargs,
+                                                    dict) else None
         parser = ReasoningParserFactory.create_reasoning_parser(
-            reasoning_parser)
+            reasoning_parser, chat_template_kwargs=kwargs)
+        vals = ((kwargs or {}).get("thinking"), (kwargs
+                                                 or {}).get("enable_thinking"))
+        starts_in_reasoning = getattr(parser, "reasoning_at_start", True)
+        if isinstance(getattr(parser, "_parser", None),
+                      IdentityReasoningParser):
+            starts_in_reasoning = False
+        if (any(v is False for v in vals) and not any(v is True for v in vals)
+                and not starts_in_reasoning):
+            return guided_decoding_params
+        # Force thinking and then trigger user constraint
         stag_format = {
             "type":
             "sequence",
@@ -1926,6 +1932,7 @@ class ResponsesRequest(OpenAIBaseModel):
     prompt_token_ids_b64: Optional[str] = None
 
     # doc: end-responses-extra-params
+    _resolved_thinking: Optional[bool] = PrivateAttr(default=None)
 
     @field_validator("prompt_token_ids_b64")
     @classmethod

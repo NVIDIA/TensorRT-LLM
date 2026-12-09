@@ -145,20 +145,22 @@ class TestStructuredOutputDispatch:
             serving_extensions._BY_REASONING_PARSER.pop(parser_key, None)
 
     @pytest.mark.parametrize(
-        "reasoning,rendered_prompt,expect_tag",
+        "reasoning_parser,reasoning,rendered_prompt,expect_tag",
         [
-            ({"effort": "none"}, None, False),
-            ({"effort": "high"}, None, True),
-            (None, "<|open|>response<|sep|>", False),
-            ({"effort": "none"}, "<|open|>think<|sep|>", True),
+            ("kimi_k31", {"effort": "none"}, None, False),
+            ("kimi_k31", {"effort": "high"}, None, True),
+            ("kimi_k31", None, "<|open|>response<|sep|>", False),
+            ("kimi_k31", {"effort": "none"}, "<|open|>think<|sep|>", True),
+            ("deepseek-r1", {"effort": "none"}, None, True),
         ],
     )
     def test_responses_preprocess_forwards_thinking_kwargs(
-        self, monkeypatch, reasoning, rendered_prompt, expect_tag
+        self, monkeypatch, reasoning_parser, reasoning, rendered_prompt, expect_tag
     ) -> None:
         import asyncio
         from unittest.mock import AsyncMock
 
+        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
         from tensorrt_llm.serve import responses_utils
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 
@@ -180,7 +182,7 @@ class TestStructuredOutputDispatch:
                 conversation_store=SimpleNamespace(),
                 enable_store=False,
                 use_harmony=False,
-                reasoning_parser="kimi_k31",
+                reasoning_parser=reasoning_parser,
                 thinking_budget_processor=False,
             )
         )
@@ -188,6 +190,12 @@ class TestStructuredOutputDispatch:
         assert guided is not None
         assert (guided.structural_tag is not None) is expect_tag
         assert bool(guided.json_object) is (not expect_tag)
+        if not expect_tag:
+            parser = ReasoningParserFactory.create_reasoning_parser(
+                reasoning_parser,
+                chat_template_kwargs=responses_utils.reasoning_chat_template_kwargs(request),
+            )
+            assert parser.parse("{}").content == "{}"
 
 
 class TestBuiltinExtensions:
@@ -1060,12 +1068,13 @@ class TestOpenAIChatIntegration:
         assert "guided_decoding_backend='llguidance'" in response.json()["message"]
 
     @pytest.mark.parametrize(
-        "reasoning_parser,prompt,resolved_thinking,request_thinking",
+        "reasoning_parser,prompt,expect_tag,request_thinking",
         [
             ("kimi_k31", "<|open|>think<|sep|>", True, False),
             ("kimi_k31", "<|open|>response<|sep|>", False, True),
             ("glm47", "<think>", True, False),
             ("glm47", "<think></think>", False, True),
+            ("deepseek-r1", "<think>", True, False),
         ],
     )
     def test_response_format_uses_prompt_resolved_thinking(
@@ -1074,7 +1083,7 @@ class TestOpenAIChatIntegration:
         monkeypatch,
         reasoning_parser,
         prompt,
-        resolved_thinking,
+        expect_tag,
         request_thinking,
     ) -> None:
         from unittest.mock import AsyncMock
@@ -1101,8 +1110,8 @@ class TestOpenAIChatIntegration:
         assert response.status_code == 200, response.text
         guided = rendered["generation"]["sampling_params"].guided_decoding
         assert guided is not None
-        assert (guided.structural_tag is not None) is resolved_thinking
-        assert bool(guided.json_object) is (not resolved_thinking)
+        assert (guided.structural_tag is not None) is expect_tag
+        assert bool(guided.json_object) is (not expect_tag)
 
 
 def _chat_request(**overrides):

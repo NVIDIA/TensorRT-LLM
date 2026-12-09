@@ -77,14 +77,22 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.openai_protocol import (
-    ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
-    InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
-    OutputTokensDetails, ReasoningAssistantMessage, ResponseInputOutputItem,
-    ResponsesRequest, ResponsesResponse, ResponseUsage,
-    StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
-    _response_format_text_config_to_guided_decoding_params,
-    to_disaggregated_params)
+from tensorrt_llm.serve.openai_protocol import (ChatCompletionMessageParam,
+                                                ChatCompletionToolsParam,
+                                                FunctionDefinition,
+                                                InputTokensDetails,
+                                                NamespacedFunctionToolParam,
+                                                OpenAIBaseModel,
+                                                OutputTokensDetails,
+                                                ReasoningAssistantMessage,
+                                                ResponseInputOutputItem,
+                                                ResponsesRequest,
+                                                ResponsesResponse,
+                                                ResponseUsage,
+                                                StreamingResponsesResponse,
+                                                UCompletionRequest,
+                                                UCompletionResponse,
+                                                to_disaggregated_params)
 from tensorrt_llm.serve.render import (RenderResources,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
@@ -1715,24 +1723,7 @@ async def request_preprocess(
     thinking_budget_processor: bool = True,
 ) -> tuple[PromptInputs, SamplingParams]:
 
-    chat_template_kwargs = (
-        None if use_harmony else reasoning_chat_template_kwargs(
-            request, model_type=resolve_top_level_model_type(model_config)))
-    sampling_params = request.to_sampling_params(
-        default_sampling_params={
-            "stop_token_ids":
-            get_harmony_adapter().get_stop_tokens() if use_harmony else []
-        },
-        reasoning_parser=reasoning_parser,
-        chat_template_kwargs=chat_template_kwargs,
-    )
-
     prev_response_id = request.previous_response_id
-
-    # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
-        sampling_params.return_perf_metrics = True
-
     prev_msgs = []
     if enable_store and prev_response_id is not None:
         prev_msgs = await conversation_store.get_conversation_history(
@@ -1771,8 +1762,7 @@ async def request_preprocess(
             chat_template=chat_template,
         )
 
-    if (not use_harmony and reasoning_parser and request.text is not None
-            and request.text.format is not None
+    if (not use_harmony and reasoning_parser
             and ReasoningParserFactory.resolves_thinking_from_prompt(
                 reasoning_parser)):
         thinking = (ReasoningParserFactory.resolve_prefilled_thinking(
@@ -1780,16 +1770,23 @@ async def request_preprocess(
         if thinking is None and request.disaggregated_params is not None:
             thinking = request.disaggregated_params.resolved_thinking
         if thinking is not None:
-            sampling_params.guided_decoding = (
-                _response_format_text_config_to_guided_decoding_params(
-                    request.text.format,
-                    reasoning_parser=reasoning_parser,
-                    chat_template_kwargs={
-                        **(chat_template_kwargs or {}),
-                        "thinking": thinking,
-                        "enable_thinking": thinking,
-                    },
-                ))
+            request._resolved_thinking = thinking
+
+    sampling_params = request.to_sampling_params(
+        default_sampling_params={
+            "stop_token_ids":
+            get_harmony_adapter().get_stop_tokens() if use_harmony else []
+        },
+        reasoning_parser=reasoning_parser,
+        chat_template_kwargs=(
+            None if use_harmony else reasoning_chat_template_kwargs(
+                request,
+                model_type=resolve_top_level_model_type(model_config))),
+    )
+
+    # TODO: better way to enable metrics
+    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+        sampling_params.return_perf_metrics = True
 
     if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
         # A multimodal prompt is submitted as text; token ids are decoded.
@@ -1841,28 +1838,32 @@ def reasoning_chat_template_kwargs(request,
     kwargs = dict(raw) if isinstance(raw, Mapping) else {}
     client_keys = frozenset(kwargs)
     reasoning = getattr(request, "reasoning", None)
-    if reasoning is None:
-        return kwargs
-    effort = getattr(reasoning, "effort", None)
-    if isinstance(effort, str) and effort:
-        # Serve-derived, so it goes through the model's normalizer (identity
-        # unless the model registers one). None means "leave the template
-        # default"; a model whose template cannot turn reasoning off maps
-        # `none` to one of its levels instead.
-        effort = normalize_reasoning_effort(effort, model_type)
-    if effort == "none":
-        kwargs.setdefault("thinking", False)
-        return kwargs
-    if isinstance(effort, str) and effort:
-        # A kwarg the client wrote stays verbatim.
-        kwargs.setdefault("reasoning_effort", effort)
-    # A `reasoning` object asks a reasoning model to reason; without an
-    # effort it reasons at the model's default effort.
-    kwargs.setdefault("thinking", True)
-    if template_source is not None:
-        injected = [key for key in kwargs if key not in client_keys]
-        for key in unreferenced_chat_template_kwargs(template_source, injected):
-            del kwargs[key]
+    if reasoning is not None:
+        effort = getattr(reasoning, "effort", None)
+        if isinstance(effort, str) and effort:
+            # Serve-derived, so it goes through the model's normalizer (identity
+            # unless the model registers one). None means "leave the template
+            # default"; a model whose template cannot turn reasoning off maps
+            # `none` to one of its levels instead.
+            effort = normalize_reasoning_effort(effort, model_type)
+        if effort == "none":
+            kwargs.setdefault("thinking", False)
+        else:
+            if isinstance(effort, str) and effort:
+                # A kwarg the client wrote stays verbatim.
+                kwargs.setdefault("reasoning_effort", effort)
+            # A `reasoning` object asks a reasoning model to reason; without an
+            # effort it reasons at the model's default effort.
+            kwargs.setdefault("thinking", True)
+            if template_source is not None:
+                injected = [key for key in kwargs if key not in client_keys]
+                for key in unreferenced_chat_template_kwargs(
+                        template_source, injected):
+                    del kwargs[key]
+    resolved = getattr(request, "_resolved_thinking", None)
+    if template_source is None and isinstance(resolved, bool):
+        kwargs["thinking"] = resolved
+        kwargs["enable_thinking"] = resolved
     return kwargs
 
 
@@ -2481,6 +2482,10 @@ def _create_response(
         response.finish_reason = finish_reason
         response.disaggregated_params = to_disaggregated_params(
             final_res.outputs[0].disaggregated_params)
+        resolved_thinking = getattr(request, "_resolved_thinking", None)
+        if (response.disaggregated_params is not None
+                and isinstance(resolved_thinking, bool)):
+            response.disaggregated_params.resolved_thinking = resolved_thinking
         response.prompt_token_ids = getattr(final_res, "prompt_token_ids", None)
 
     _responses_debug_log("========== Response ===========")
