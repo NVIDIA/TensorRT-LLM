@@ -121,17 +121,19 @@ def _random_qkv(
     device: torch.device,
     seed: int = 0,
     q_scale: float = 1.0,
+    kv_seq_len: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normal Q and K, V with a per-channel offset, as [B, S, H, D] bfloat16.
 
     The scores have standard deviation ``q_scale``: 1 gives nearly uniform attention weights,
-    4 gives rows that a few keys dominate.
+    4 gives rows that a few keys dominate. ``kv_seq_len`` gives K and V a length of their own.
     """
     gen = torch.Generator(device=device).manual_seed(seed)
     shape = (batch_size, seq_len, num_heads, HEAD_DIM)
+    kv_shape = (batch_size, kv_seq_len or seq_len, num_heads, HEAD_DIM)
     q = torch.randn(shape, generator=gen, device=device) * q_scale
-    k = torch.randn(shape, generator=gen, device=device)
-    v = torch.randn(shape, generator=gen, device=device)
+    k = torch.randn(kv_shape, generator=gen, device=device)
+    v = torch.randn(kv_shape, generator=gen, device=device)
     v = v + torch.randn((1, 1, num_heads, HEAD_DIM), generator=gen, device=device)
     return q.bfloat16(), k.bfloat16(), v.bfloat16()
 
@@ -162,9 +164,9 @@ def _kernels(
         v_dtype,
         kwargs.get("rank"),
         bases=kwargs.get("bases", "shared"),
+        kv_seq_len=k.shape[1],
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
-        kv_seq_len=k.shape[1],
     operands = deco_attention.prepare(q, k, v, workspace, v_dtype, **kwargs)
     return deco_attention.attention(operands, torch.empty_like(q))
 
@@ -613,9 +615,9 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 @pytest.mark.parametrize(
-    "batch_size, seq_len, num_heads",
-    [(1, 1024, 4), (2, 333, 3), (1, 1, 1)],
-    ids=["tiles", "partial_tile", "one_token"],
+    "batch_size, seq_len, num_heads, kv_seq_len",
+    [(1, 1024, 4, None), (2, 333, 3, None), (1, 1, 1, None), (2, 333, 3, 777), (1, 1024, 4, 200)],
+    ids=["tiles", "partial_tile", "one_token", "longer_keys", "shorter_keys"],
 )
 def test_deco_forward_matches_sdpa(
     require_deco_kernels,
@@ -625,13 +627,17 @@ def test_deco_forward_matches_sdpa(
     batch_size: int,
     seq_len: int,
     num_heads: int,
+    kv_seq_len: int | None,
 ) -> None:
     """The output follows the scores: its error against FP32 SDPA stays below half the error of
-    an attention that ignores Q and K (uniform weights) on rows that a few keys dominate."""
+    an attention that ignores Q and K (uniform weights) on rows that a few keys dominate. The
+    last two cases are cross-attention, with keys and values of another length."""
     device = require_deco_kernels(v_dtype)
-    if seq_len < deco_attention.min_seq_len(v_dtype):
+    if min(seq_len, kv_seq_len or seq_len) < deco_attention.min_seq_len(v_dtype):
         pytest.skip(f"The {v_dtype} PV kernel of this GPU takes at least one key tile.")
-    q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
+    q, k, v = _random_qkv(
+        batch_size, seq_len, num_heads, device, q_scale=4.0, kv_seq_len=kv_seq_len
+    )
     attn = _backend(num_heads, deco_recipe(v_dtype))
 
     out = attn.forward(q, k, v)
@@ -905,12 +911,6 @@ def test_deco_basis_spans_the_leading_eigenspace(
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
         assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
-
-
-def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None:
-    """A caller's draw of more than 512 rows reaches the later sampling chunks of the
-    preparation: two draws that share their first 512 rows and differ in the 513th, an outlier
-    row, give different bases. Passing the first basis again restores its attention output."""
     # Cross-attention: the rows of K lie in its own sequence, here past the length of Q.
     k, v = (torch.cat((x, x.flip(1)), dim=1) for x in (k, v))
     rows = (rounds, rounds + seq_len)
@@ -918,6 +918,12 @@ def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None
     basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
     share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
     assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
+
+
+def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None:
+    """A caller's draw of more than 512 rows reaches the later sampling chunks of the
+    preparation: two draws that share their first 512 rows and differ in the 513th, an outlier
+    row, give different bases. Passing the first basis again restores its attention output."""
     device = require_deco_kernels()
     seq_len = 1024
     q, k, v = _random_qkv(1, seq_len, 2, device, q_scale=4.0)
@@ -1041,18 +1047,18 @@ def test_deco_kernel_api_host_checks(
         assert torch.equal(attn.forward(misaligned, k, v), attn.forward(q, k, v))
     with pytest.raises(ValueError, match="empty dimension"):
         deco_attention.prepare(q[:, :0], k[:, :0], v[:, :0], workspace, "fp8")
-    # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
-    # of one element is rejected, not misread.
-    ints = torch.zeros(9, dtype=torch.int32, device=device)
-    lens = ints[1:2].fill_(shape[1])
-    rows = ints[1:9].copy_(torch.arange(8, dtype=torch.int32, device=device))
-    with pytest.raises(ValueError, match="aligned"):
     # Cross-attention keeps the batch and heads of q and takes no valid_seq_lens.
     with pytest.raises(ValueError, match="batch and heads"):
         deco_attention.prepare(q, k[:, :, :1], v[:, :, :1], workspace, "fp8")
     full = torch.full((1,), 128, dtype=torch.int32, device=device)
     with pytest.raises(ValueError, match="one shape"):
         deco_attention.prepare(q, k[:, :128], v[:, :128], workspace, "fp8", valid_seq_lens=full)
+    # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
+    # of one element is rejected, not misread.
+    ints = torch.zeros(9, dtype=torch.int32, device=device)
+    lens = ints[1:2].fill_(shape[1])
+    rows = ints[1:9].copy_(torch.arange(8, dtype=torch.int32, device=device))
+    with pytest.raises(ValueError, match="aligned"):
         deco_attention.prepare(q, k, v, workspace, "fp8", valid_seq_lens=lens)
     with pytest.raises(ValueError, match="aligned"):
         deco_attention.prepare(q, k, v, workspace, "fp8", rows=rows)
@@ -1215,8 +1221,8 @@ def test_deco_forward_keeps_its_caller_compiled(require_deco_kernels, deco_recip
 def test_deco_delegates_unsupported_calls(
     require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cross-attention, a causal mask and other dtypes run on VANILLA, unquantized; the layer
-    notes its first delegated call with what keeps it from the kernels."""
+    """Cross-attention with a key padding mask, a causal mask and other dtypes run on VANILLA,
+    unquantized; the layer notes its first delegated call with what keeps it from the kernels."""
     device = require_deco_kernels()
     num_heads = 2
     q, k, v = _random_qkv(1, 256, num_heads, device)
@@ -1238,7 +1244,7 @@ def test_deco_delegates_unsupported_calls(
     ref = _sdpa(q, k[:, :128], v[:, :128], attn_mask=key_mask[:, None, None, :])
     assert _relative_error(out, ref) < 2e-2
     # A layer whose first delegated call is cross-attention notes that.
-    _backend(num_heads, deco_recipe()).forward(q, k[:, :128], v[:, :128])
+    _backend(num_heads, deco_recipe()).forward(q, k[:, :128], v[:, :128], key_padding_mask=key_mask)
     assert len(notes) == 2 and "cross-attention" in notes[1]
 
     out = attn.forward(q, k, v, attention_mask=PredefinedAttentionMask.CAUSAL)
@@ -1266,8 +1272,8 @@ def test_deco_delegates_unsupported_calls(
 def test_deco_delegates_short_calls(
     require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A self-attention call over fewer than ``MIN_SEQ_LEN`` rows, such as the text sequence
-    of a token refiner, runs on VANILLA, with the note; a call of that many rows runs on the
+    """A call over fewer than ``MIN_SEQ_LEN`` query or key rows, such as the text sequence of a
+    token refiner, runs on VANILLA, with the note; a call of that many rows runs on the
     kernels."""
     device = require_deco_kernels()
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", MIN_SEQ_LEN)
@@ -1295,6 +1301,9 @@ def test_deco_delegates_short_calls(
     assert not kernel_calls
     attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device))
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
+    # Cross-attention counts the shorter of its two sequences.
+    attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device, kv_seq_len=MIN_SEQ_LEN - 1))
+    assert len(kernel_calls) == 1
 
 
 @pytest.mark.cpu_only
