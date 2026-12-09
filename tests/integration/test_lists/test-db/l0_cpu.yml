@@ -100,6 +100,7 @@ l0_cpu:
   - unittest/_torch/modeling
   - unittest/_torch/modeling_v2/test_modeling_v2_native_loader.py
   - unittest/_torch/modeling_v2/test_modeling_v2_package_location.py
+  - unittest/_torch/modeling_v2/comm/test_modeling_v2_rank_job.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_routing.py
   # Kimi K3 kernels: source parity with V1 / the reference.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_situ/test_k3r_situ.py
@@ -187,6 +188,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_ltx23_pipeline_config.py
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_ltx23_retake_initialization.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_ltx2_transformer.py
@@ -547,7 +549,6 @@ l0_cpu:
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py
   - unittest/_torch/modeling_v2/test_modeling_v2_mnnvl_workspace.py
   - unittest/_torch/modeling_v2/comm/test_modeling_v2_rank_equality.py
-  - unittest/_torch/modeling_v2/comm/test_modeling_v2_rank_job.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_modeling_v2_mnnvl_mcast_workspace.py
   # The GPU stages run with -m "not cpu_only", so this entry is what runs it.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_tp16_moetp4ep4_decode_step.py
@@ -607,7 +608,6 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention/test_modeling_v2_m3_n_valid_contract.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/spec/test_modeling_v2_m3_wide_draft_logits.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_draft_attention_bcg_route.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_minimax_h3_vsa.py
