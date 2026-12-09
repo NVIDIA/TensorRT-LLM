@@ -28,7 +28,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
-from tensorrt_llm.bindings.executor import FinishReason, RequestType, SamplingConfig
+from tensorrt_llm.bindings.executor import (FinishReason, RequestType,
+                                            SamplingConfig)
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -1141,6 +1142,8 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
         BaseWorker.supports_logical_context_cancellation, worker)
     worker._handle_background_error = MethodType(lambda self: None, worker)
     worker._get_logprob_params.return_value = None
+    worker._effective_cache_salt = MethodType(BaseWorker._effective_cache_salt,
+                                              worker)
     worker._enqueue_request = Mock(
         wraps=MethodType(BaseWorker._enqueue_request, worker))
     worker.mapping = SimpleNamespace(cp_size=1)
@@ -1227,7 +1230,8 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
         sender = Mock(_closed=False)
         queue = Mock(spec=["get", "hmac_key"], hmac_key=b"test-wire-key")
         proxy = Mock(spec=GenerationExecutorProxy,
-                     postproc_config=None,
+                     _frontend_postproc_pool=None,
+                     peer_protocol_minor=2,
                      _serve_engine_wire_mode=case,
                      _request_sender=sender,
                      _frontend_id=0,
