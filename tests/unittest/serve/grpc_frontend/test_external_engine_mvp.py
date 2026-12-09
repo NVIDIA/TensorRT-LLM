@@ -1503,7 +1503,7 @@ def test_llm_construction_via_env_endpoint_on_cpu(
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
         # Simulate a CPU-only frontend host: neither get_sm_version nor
         # torch.cuda.device_count may be needed when constructing a remote LLM.
-        monkeypatch.setattr("tensorrt_llm.llmapi.startup_checks.get_sm_version", lambda: 80)
+        monkeypatch.setattr("tensorrt_llm.executor.startup_checks.get_sm_version", lambda: 80)
         cuda_probe_calls: list[int] = []
 
         def _forbid_cuda_device_count() -> int:
