@@ -2433,10 +2433,10 @@ class NemotronHMultimodalInputProcessor(
                     if stream is not None:
                         output_lengths["video"][i] += int(next(streams).sum())
                 video_data["audio"] = audio_data
-            if evs_ids is not None and len(videos) > 1 and images is None and audios is None:
-                extra["multimodal_item_run_cu_offsets"] = list(
-                    accumulate(map(len, num_tokens_per_frame_lst), initial=0)
-                )
+            if evs_ids is not None and images is None and audios is None:
+                # The prompt holds one framed part per pair of frame label and slot count.
+                parts = map(min, map(len, frame_separators_lst), map(len, num_tokens_per_frame_lst))
+                extra["multimodal_item_run_cu_offsets"] = list(accumulate(parts, initial=0))
             multimodal_data["video"] = video_data
 
         if audios is not None:

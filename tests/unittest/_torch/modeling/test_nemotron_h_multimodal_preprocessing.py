@@ -2336,6 +2336,40 @@ class TestFastPathVideoWithExtractedAudio:
         audio_features = proc._audio_extractor.audio_token_count(len(audio.samples))
         assert lengths[audio_index] - lengths[1 - audio_index] == audio_features
 
+    def test_one_evs_video_is_placed_by_its_run_count(self):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {proc.img_context_token: 20, proc.img_start_token: 500, proc.img_end_token: 501}
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        video = VideoData([Image.new("RGB", (64, 64))] * 2, self._video_metadata())
+        ids, extra = proc.call_with_token_ids(
+            {"prompt_token_ids": [21], "multi_modal_data": {"video": [video]}}, None
+        )
+        refs = (("video", 0),)
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        counts = extra.get("multimodal_item_run_cu_offsets")
+        _, layout = proc.find_mm_item_positions(ids, refs, metadata, item_run_cu_offsets=counts)
+        assert layout.multimodal_item_run_cu_offsets == [0, 2]
+        # A framing token typed apart from the two frames is not a run of the video.
+        typed = [500, 100, *ids]
+        assert (
+            proc.find_mm_item_positions(typed, refs, metadata, item_run_cu_offsets=counts) is None
+        )
+        # The text path writes one framed part per sampling index, also for two frames.
+        video = VideoData(video.frames, self._video_metadata(1))
+        ids, extra = proc.call_with_text_prompt(
+            {"prompt": "<video>", "multi_modal_data": {"video": [video]}}, None
+        )
+        counts = extra["multimodal_item_run_cu_offsets"]
+        assert counts == [0, 1]
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        assert proc.find_mm_item_positions(ids, refs, metadata, item_run_cu_offsets=counts)
+
 
 class TestNemotronEpdEvs:
     @staticmethod
