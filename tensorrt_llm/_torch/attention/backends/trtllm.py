@@ -2642,14 +2642,21 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             f"The max KV cache length of input sequences ({max_kv_len}) "
             f"exceeds the KV cache manager's maximum supported length "
             f"({self.kv_cache_manager.max_seq_len}).")
+        precomputed = getattr(self, "_precomputed_steady_block_table_keys",
+                              None)
+        self._precomputed_steady_block_table_keys = None
         keys = []
-        for manager, block_offsets, last_key in zip(
-            (self.kv_cache_manager, self.draft_kv_cache_manager),
-            (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets),
-                self._steady_block_table_keys):
+        for idx, (manager, block_offsets, last_key) in enumerate(
+                zip((self.kv_cache_manager, self.draft_kv_cache_manager),
+                    (self.kv_cache_block_offsets,
+                     self.draft_kv_cache_block_offsets),
+                    self._steady_block_table_keys)):
             key = None
             if manager is not None:
-                key = manager.batch_block_table_key(self.request_ids)
+                if precomputed is not None and precomputed[idx] is not None:
+                    key = precomputed[idx]
+                else:
+                    key = manager.batch_block_table_key(self.request_ids)
                 if key is None or key != last_key:
                     manager.copy_batch_block_offsets(block_offsets,
                                                      self.request_ids,

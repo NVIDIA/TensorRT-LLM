@@ -27,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     DEFAULT_RUNTIME_HOOKS,
     ExecutorEvents,
     MsaRuntimePolicy,
+    QsaRuntimePolicy,
     RuntimeHooks,
     runtime_hooks_of,
 )
@@ -964,11 +965,60 @@ def test_m3_hooks_are_immutable_once_declared():
         (RuntimeHooks(pack_step_inputs=True, skip_greedy_rng_upload=True), False),
         (RuntimeHooks(skip_unchanged_h2d=True), True),
         (RuntimeHooks(msa=MsaRuntimePolicy(skip_unchanged_block_offsets=True)), True),
+        (RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True)), True),
     ],
-    ids=["default", "no_skip_of_metadata", "h2d_skip", "msa_block_offset_skip"],
+    ids=[
+        "default",
+        "no_skip_of_metadata",
+        "h2d_skip",
+        "msa_block_offset_skip",
+        "qsa_steady_decode_skip",
+    ],
 )
 def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, skips):
     assert hooks.skips_unchanged_metadata_uploads is skips
+
+
+def test_cold_page_codec_reused_and_respects_config_precedence(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    codec_calls = []
+    sentinel_model_codec = object()
+    sentinel_cfg_codec = object()
+
+    def make_model_codec(kv_cfg):
+        codec_calls.append(kv_cfg)
+        return sentinel_model_codec
+
+    model = types.SimpleNamespace(runtime_hooks=RuntimeHooks(cold_page_codec=make_model_codec))
+    creator = object.__new__(_util.KvCacheCreator)
+    creator._model_engine = types.SimpleNamespace(model=model)
+    creator._llm_args = types.SimpleNamespace(kv_cache_compression_config=None)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+
+    est_cfg, real_cfg = object(), object()
+    first = creator._create_kv_cache_compression_manager(est_cfg)
+    second = creator._create_kv_cache_compression_manager(real_cfg)
+    assert first is sentinel_model_codec
+    assert second is sentinel_model_codec
+    assert codec_calls == [est_cfg]
+
+    # Explicit kv_cache_compression_config takes precedence over RuntimeHooks.cold_page_codec.
+    cfg_calls = []
+    monkeypatch.setattr(
+        _util,
+        "create_kv_cache_compression_manager",
+        lambda cfg, **kw: cfg_calls.append((cfg, kw)) or sentinel_cfg_codec,
+    )
+    explicit_cfg = types.SimpleNamespace(algorithm="quantization_for_cold_page")
+    creator._llm_args = types.SimpleNamespace(kv_cache_compression_config=explicit_cfg)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+    got = creator._create_kv_cache_compression_manager(real_cfg)
+    assert got is sentinel_cfg_codec
+    assert len(cfg_calls) == 1 and cfg_calls[0][0] is explicit_cfg
+    assert codec_calls == [est_cfg]
 
 
 @pytest.mark.parametrize(
@@ -984,3 +1034,33 @@ def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, 
 def test_integer_hook_policy_is_decided_only_from_known_values(expression, expected):
     walk = _AllOffWalk("sample.py")
     assert walk.value(ast.parse(expression, mode="eval").body, {}) is expected
+
+
+@pytest.mark.cpu_only
+def test_cold_page_codec_receives_unstripped_kv_cache_config(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    seen_cfgs = []
+    sentinel_provider = object()
+
+    def _codec(cfg):
+        seen_cfgs.append(cfg)
+        return sentinel_provider
+
+    creator = object.__new__(KvCacheCreator)
+    unstripped = SimpleNamespace(host_cache_size=1 << 20)
+    stripped = SimpleNamespace(host_cache_size=None)
+    creator._kv_cache_config = unstripped
+    creator._llm_args = SimpleNamespace(kv_cache_compression_config=None)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(runtime_hooks=RuntimeHooks(cold_page_codec=_codec))
+    )
+    p1 = creator._create_kv_cache_compression_manager(stripped)
+    p2 = creator._create_kv_cache_compression_manager(unstripped)
+    assert p1 is sentinel_provider and p2 is sentinel_provider
+    assert seen_cfgs == [unstripped]

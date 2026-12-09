@@ -23,7 +23,10 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
 from cutlass import Int32, Int64
+from cutlass._mlir.dialects import llvm as _llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cutlass_dsl import T as _T
+from cutlass.cutlass_dsl import dsl_user_op as _dsl_op
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -46,7 +49,6 @@ from .moe_decode_front import (
     _ld_v4,
     _max_u32,
     _popc,
-    _red_or_shared,
     _sel_eq,
     _sel_lt,
     _smem_addr,
@@ -89,10 +91,107 @@ from .ptx_helpers import (
     sum_tree,
 )
 
+
+@_dsl_op
+def _ld_u16(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .u16 t; ld.global.u16 t, [$1]; cvt.u32.u16 $0, t; }",
+            "=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@_dsl_op
+def _st_u16(addr: Int64, v: Int32, *, loc=None, ip=None) -> None:
+    _llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+        "{ .reg .u16 t; cvt.u16.u32 t, $1; st.global.u16 [$0], t; }",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@_dsl_op
+def _red_or_shared(saddr: Int32, mask: Int32, *, loc=None, ip=None) -> None:
+    _llvm.inline_asm(
+        None,
+        [saddr.ir_value(loc=loc, ip=ip), mask.ir_value(loc=loc, ip=ip)],
+        "red.shared.or.b32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@_dsl_op
+def _ctz_u32(v: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [v.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 r; brev.b32 r, $1; clz.b32 $0, r; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@_dsl_op
+def _ld_shared_i32(saddr: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [saddr.ir_value(loc=loc, ip=ip)],
+            "ld.shared.u32 $0, [$1];",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@_dsl_op
+def _st_shared_i32(saddr: Int32, v: Int32, *, loc=None, ip=None) -> None:
+    _llvm.inline_asm(
+        None,
+        [saddr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+        "st.shared.u32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 SF_VEC = 16
 SEG_CAP = 512  # segments per call (experts x row chunks); >= 128 + m * top_k / n_max for every supported m
 RCP6 = 0.16666667163372039795  # fp32(1 / 6)
-N_MAX = (16, 32, 64)  # MMA N (rows per segment) the engine compiles for
+N_MAX = (16, 24, 32, 64)  # MMA N (rows per segment) the engine compiles for
 MAX_LOCAL_EXPERTS = (
     128  # per-expert scalars and segment tables are staged for this many local experts
 )
@@ -139,6 +238,31 @@ __all__ = [
 def _st_global_u8(addr: Int64, v) -> None:
     cute.arch.inline_ptx(
         "{ .reg .b16 t; cvt.u16.u32 t, {$r1}; st.global.u8 [{$r0}], t; }", read_only_args=[addr, v]
+    )
+
+
+def _st_global_v2_b32(addr: Int64, v0, v1) -> None:
+    cute.arch.inline_ptx("st.global.v2.b32 [{$r0}], {{$r1}, {$r2}};", read_only_args=[addr, v0, v1])
+
+
+def _st_global_v2_b32_hint(addr: Int64, v0, v1, pol: Int64) -> None:
+    cute.arch.inline_ptx(
+        "st.global.L2::cache_hint.v2.b32 [{$r0}], {{$r1}, {$r2}}, {$r3};",
+        read_only_args=[addr, v0, v1, pol],
+    )
+
+
+def _policy_evict_normal() -> Int64:
+    return cute.arch.inline_ptx(
+        "createpolicy.fractional.L2::evict_normal.b64 {$w0}, 1.0;", write_only_types=[Int64]
+    )
+
+
+def _sel_i64(p: Int32, a: Int64, b: Int64) -> Int64:
+    return cute.arch.inline_ptx(
+        "{ .reg .pred q; setp.ne.s32 q, {$r0}, 0; selp.b64 {$w0}, {$r1}, {$r2}, q; }",
+        write_only_types=[Int64],
+        read_only_args=[p, a, b],
     )
 
 
@@ -209,6 +333,21 @@ def _sel_f32(p, a, b):
     )
 
 
+def _cp_async_16_zero(dst: Int32, src: Int64) -> None:
+    """16 zero bytes at dst through the cp.async path (src-size 0: nothing is read), so they complete on the stage's
+    barrier like the stage's other copies."""
+    cute.arch.inline_ptx(
+        "cp.async.cg.shared.global [{$r0}], [{$r1}], 16, 0;", read_only_args=[dst, src]
+    )
+
+
+def _cp_async_4_zero(dst: Int32, src: Int64) -> None:
+    """4 zero bytes at dst through the cp.async path (src-size 0)."""
+    cute.arch.inline_ptx(
+        "cp.async.ca.shared.global [{$r0}], [{$r1}], 4, 0;", read_only_args=[dst, src]
+    )
+
+
 def _st_shared_v4(addr, a, b, c, d) -> None:
     cute.arch.inline_ptx(
         "st.shared.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};", read_only_args=[addr, a, b, c, d]
@@ -274,6 +413,10 @@ class MoeNvfp4Engine(PersistentMoeEngine):
     own permuted index -> token copy, which its activation loader waits for (:meth:`_route_deferred`)."""
 
     fc2_wait_in_scheduler = True
+    # FC2 over an intermediate size that is a multiple of 128 but not of tile_k (Qwen3.8's 640 at tile_k 256): the
+    # last stage's weights and scales past K are TMA zero fill, its activation chunks and scale words cp.async zero
+    # fill, so its MMAs add zero products, as the trtllm-gen FC2 cubin's zero-filled K tile does.
+    k2_tail_ok = True
 
     def __init__(
         self,
@@ -286,10 +429,41 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         release_after_wait: bool,
         route_top_k: int = 0,
         route_lists: int = 0,
+        fc2_wait_in_scheduler: bool = True,
+        vec_fc1_store: bool = False,
+        vec_fc2_store: bool = False,
+        fast_k2_tail: bool = False,
+        weight_evict_first: bool = True,
+        smart_evict: bool = False,
+        fc2_chunk: int = 1,
+        ctas_per_sm: int = 1,
+        pf_ktiles: int = 0,
+        pf_units: int = 1,
+        ownk_rows: int = 0,
+        ownk_top_k: int = 10,
+        ownk_max_exp: int = 64,
     ):
         assert tile_k in (256, 512) and n_max in N_MAX
         super().__init__(hidden, inter, n_max, num_stages, tile_k)
-        self.release = Release.AFTER_WAIT if release_after_wait else Release.POOL_SPENT
+        self.fc2_wait_in_scheduler = fc2_wait_in_scheduler
+        self.vec_fc1_store = vec_fc1_store
+        self.vec_fc2_store = vec_fc2_store
+        self.fast_k2_tail = fast_k2_tail
+        self.weight_evict_first = weight_evict_first
+        self.smart_evict = smart_evict
+        self.fc2_chunk = fc2_chunk
+        self.ctas_per_sm = ctas_per_sm
+        self.pf_ktiles = pf_ktiles
+        self.pf_units = pf_units
+        self.ownk_rows = ownk_rows
+        self.ownk_top_k = ownk_top_k
+        self.ownk_max_exp = ownk_max_exp
+        self.ownk_mw = (ownk_rows + 31) // 32 if ownk_rows > 0 else 1
+        self.release = (
+            None
+            if release_after_wait == -1
+            else (Release.AFTER_WAIT if release_after_wait else Release.POOL_SPENT)
+        )
         self.route = route_top_k > 0
         self.route_top_k = route_top_k
         self.route_lists = route_lists
@@ -479,7 +653,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             cluster=(1, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.ctas_per_sm,
         )
 
     # ------------------------------------------------------------------------------------------------------------
@@ -553,6 +727,10 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             ex_a1: cute.struct.MemRange[cutlass.Float32, 128]
             ex_c: cute.struct.MemRange[cutlass.Float32, 128]
             ex_a2: cute.struct.MemRange[cutlass.Float32, 128]
+            ownk_mask: cute.struct.MemRange[
+                cutlass.Int32, self.ownk_max_exp * self.ownk_mw if self.ownk_rows > 0 else 1
+            ]
+            ownk_r0: cute.struct.MemRange[cutlass.Int32, 128 if self.ownk_rows > 0 else 1]
 
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
@@ -638,6 +816,33 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                     s_a1[ei] = _ld_nc_f32(alpha1_addr + Int64(ei) * 4)
                     s_c[ei] = _ld_nc_f32(scale_c_addr + Int64(ei) * 4)
                     s_a2[ei] = _ld_nc_f32(alpha2_addr + Int64(ei) * 4)
+        s_ownk_mask_ptr = Int32(storage.ownk_mask.data_ptr().toint())
+        s_ownk_r0 = storage.ownk_r0.get_tensor(cute.make_layout(128 if self.ownk_rows > 0 else 1))
+        if cutlass.const_expr(self.ownk_rows > 0):
+            mask_words: cutlass.Constexpr = self.ownk_max_exp * self.ownk_mw
+            for _zi in cutlass.range_constexpr(-(-mask_words // NT)):
+                _idx = tidx + _zi * NT
+                if _idx < mask_words:
+                    _st_shared_i32(s_ownk_mask_ptr + _idx * 4, Int32(0))
+        if cutlass.const_expr(self.pf_ktiles > 0):
+            if warp_idx == 0:
+                _thr_p = tiled_mma.get_slice(0)
+                _acl_p = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
+                _g1_p = cute.local_tile(mA1, (TILE_M, self.tile_k), (None, None, None))
+                _, _t1g_p = cpasync.tma_partition(
+                    tma_a1,
+                    0,
+                    _acl_p,
+                    cute.group_modes(sA, 0, 3),
+                    cute.group_modes(_thr_p.partition_A(_g1_p), 0, 3),
+                )
+                for _pu in cutlass.range_constexpr(self.pf_units):
+                    _u = bidx + Int32(_pu) * gdx
+                    _ex = _u // Int32(self.m1_tiles)
+                    _mt = _u % Int32(self.m1_tiles)
+                    if _ex < n_exp:
+                        for _pkt in cutlass.range_constexpr(self.pf_ktiles):
+                            cute.prefetch(tma_a1, _t1g_p[(None, _mt, _pkt, _ex)])
         # gen is loaded here and used after the table scan, so its latency overlaps the scan's loads
         gen = self.wait_dependency(state_addr, route_done)
 
@@ -662,6 +867,64 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 lane,
                 sb_base,
             )
+        elif cutlass.const_expr(self.ownk_rows > 0):
+            mw_c: cutlass.Constexpr = self.ownk_mw
+            tk_c: cutlass.Constexpr = self.ownk_top_k
+            tot_picks: cutlass.Constexpr = self.ownk_rows * tk_c
+            cute.arch.barrier()
+            for _pi in cutlass.range_constexpr(-(-tot_picks // NT)):
+                _i = tidx + _pi * NT
+                if _i < tot_picks:
+                    _tok = _i // tk_c
+                    _kk = _i - _tok * tk_c
+                    _eid = _ld_u16(cand_addr + Int64(_tok * 24 + _kk) * 2)
+                    _lid = _eid - local_start
+                    if _lid >= Int32(0):
+                        if _lid < n_exp:
+                            _red_or_shared(
+                                s_ownk_mask_ptr + (_lid * mw_c + (_tok >> 5)) * 4,
+                                Int32(1) << (_tok & 31),
+                            )
+            cute.arch.barrier()
+            if warp_idx == 0:
+                ec_per_lane: cutlass.Constexpr = -(-self.ownk_max_exp // 32)
+                e_cnt = cute.make_rmem_tensor((ec_per_lane,), Int32)
+                e_nseg = cute.make_rmem_tensor((ec_per_lane,), Int32)
+                my_seg = Int32(0)
+                for _qi in cutlass.range_constexpr(ec_per_lane):
+                    _e = lane * ec_per_lane + _qi
+                    _c = Int32(0)
+                    if _e < n_exp:
+                        for _w in cutlass.range_constexpr(mw_c):
+                            _c = _c + _popc(_ld_shared_i32(s_ownk_mask_ptr + (_e * mw_c + _w) * 4))
+                    e_cnt[_qi] = _c
+                    _ns = (_c + Int32(self.n_max - 1)) // Int32(self.n_max)
+                    e_nseg[_qi] = _ns
+                    my_seg = my_seg + _ns
+                incl_s = my_seg
+                for _off in (1, 2, 4, 8, 16):
+                    _t = cute.arch.shuffle_sync_up(incl_s, _off)
+                    if lane >= _off:
+                        incl_s = incl_s + _t
+                base_s = incl_s - my_seg
+                for _qi in cutlass.range_constexpr(ec_per_lane):
+                    _e = lane * ec_per_lane + _qi
+                    _c = e_cnt[_qi]
+                    _ns = e_nseg[_qi]
+                    if _e < n_exp:
+                        _r0_e = base_s * Int32(self.n_max)
+                        s_ownk_r0[_e] = _r0_e
+                        for _s in cutlass.range(_ns, unroll=1):
+                            _seg = base_s + _s
+                            _rem = _c - _s * Int32(self.n_max)
+                            s_seg_e[_seg] = _e
+                            s_seg_r0[_seg] = _r0_e + _s * Int32(self.n_max)
+                            s_seg_n[_seg] = cutlass.min(Int32(self.n_max), _rem)
+                    base_s = base_s + _ns
+                if lane == 31:
+                    s_nseg[0] = incl_s
+            nexp = Int32(0)
+            anysplit = Int32(0)
         else:
             # ---- expert segments from the tile tables (whole CTA). Per 256 tiles one round of independent loads: the
             # tile's expert, its neighbours' and its row limit; a tile starts an expert if its expert differs from the
@@ -739,7 +1002,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         # split experts into segments of <= n_max rows: with no expert above n_max rows the segments are the experts,
         # written by every thread in one step; else warp 0 (4 experts per lane, warp prefix of the chunk counts)
         slow = Int32(1)
-        if cutlass.const_expr(RT > 0):
+        if cutlass.const_expr(RT > 0 and self.ownk_rows == 0):
             if anysplit == 0:
                 slow = Int32(0)
                 for xi in cutlass.range(tidx, nexp, NT, unroll=1):
@@ -749,34 +1012,37 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                     s_seg_n[xi] = s_exp_lim[xi] - r0f
                 if tidx == 0:
                     s_nseg[0] = nexp
-        if warp_idx + Int32(32) * (Int32(1) - slow) == 0:
-            cnts = cute.make_rmem_tensor((4,), Int32)
-            mysum = Int32(0)
-            for qi in cutlass.range_constexpr(4):
-                xi = lane * 4 + qi
-                c = Int32(0)
-                if xi < nexp:
-                    c = (s_exp_lim[xi] - s_exp_y0[xi] * self.tile + (self.n_max - 1)) // self.n_max
-                cnts[qi] = c
-                mysum = mysum + c
-            incl = mysum
-            for off2 in (1, 2, 4, 8, 16):
-                t = cute.arch.shuffle_sync_up(incl, off2)
-                if lane >= off2:
-                    incl = incl + t
-            pos = incl - mysum
-            for qi in cutlass.range_constexpr(4):
-                xi = lane * 4 + qi
-                if xi < nexp:
-                    r0 = s_exp_y0[xi] * self.tile
-                    rows = s_exp_lim[xi] - r0
-                    for ch in cutlass.range(cnts[qi], unroll=1):
-                        s_seg_e[pos] = s_exp_e[xi]
-                        s_seg_r0[pos] = r0 + ch * self.n_max
-                        s_seg_n[pos] = cutlass.min(rows - ch * self.n_max, self.n_max)
-                        pos = pos + 1
-            if lane == 31:
-                s_nseg[0] = incl
+        if cutlass.const_expr(self.ownk_rows == 0):
+            if warp_idx + Int32(32) * (Int32(1) - slow) == 0:
+                cnts = cute.make_rmem_tensor((4,), Int32)
+                mysum = Int32(0)
+                for qi in cutlass.range_constexpr(4):
+                    xi = lane * 4 + qi
+                    c = Int32(0)
+                    if xi < nexp:
+                        c = (
+                            s_exp_lim[xi] - s_exp_y0[xi] * self.tile + (self.n_max - 1)
+                        ) // self.n_max
+                    cnts[qi] = c
+                    mysum = mysum + c
+                incl = mysum
+                for off2 in (1, 2, 4, 8, 16):
+                    t = cute.arch.shuffle_sync_up(incl, off2)
+                    if lane >= off2:
+                        incl = incl + t
+                pos = incl - mysum
+                for qi in cutlass.range_constexpr(4):
+                    xi = lane * 4 + qi
+                    if xi < nexp:
+                        r0 = s_exp_y0[xi] * self.tile
+                        rows = s_exp_lim[xi] - r0
+                        for ch in cutlass.range(cnts[qi], unroll=1):
+                            s_seg_e[pos] = s_exp_e[xi]
+                            s_seg_r0[pos] = r0 + ch * self.n_max
+                            s_seg_n[pos] = cutlass.min(rows - ch * self.n_max, self.n_max)
+                            pos = pos + 1
+                if lane == 31:
+                    s_nseg[0] = incl
         cute.arch.barrier()
         nseg = s_nseg[0]
         cnt_base, pool_addr, u1, u2, n1 = self.begin_call(state_addr, gen, nseg, bidx, tidx, gdx)
@@ -807,6 +1073,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 q_full,
                 u1,
                 bidx,
+                nseg,
             )
         elif warp_idx == 1:
             if cutlass.const_expr(self.route):
@@ -814,9 +1081,12 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             self.load_b(
                 ab_full,
                 ab_empty,
+                s_seg_e,
                 s_seg_r0,
                 s_seg_n,
                 s_tok,
+                s_ownk_mask_ptr,
+                s_ownk_r0,
                 sb_base,
                 sfb_base,
                 xq_addr,
@@ -829,6 +1099,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 u1,
                 lane,
                 bidx,
+                cnt_base,
             )
         elif warp_idx == 2:
             self.mma(
@@ -850,9 +1121,14 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 u1,
             )
         elif warp_idx == 3:
-            self.scheduler(
-                s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, cnt_base, lane, route_done
-            )
+            if cutlass.const_expr(self.fc2_chunk > 1):
+                self._scheduler_chunked(
+                    s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, cnt_base, lane, route_done
+                )
+            else:
+                self.scheduler(
+                    s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, cnt_base, lane, route_done
+                )
         elif warp_idx >= EPI_WARP0:
             if cutlass.const_expr(self.route):
                 self._route_deferred(
@@ -877,6 +1153,18 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 )
                 _fence_gpu()
                 cute.arch.mbarrier_arrive(route_done)
+            if cutlass.const_expr(self.ownk_rows > 0):
+                self._write_ownk_e2p_wts(
+                    cand_addr,
+                    wts_addr,
+                    e2p_addr,
+                    local_start,
+                    n_exp,
+                    s_ownk_mask_ptr,
+                    s_ownk_r0,
+                    tidx,
+                    bidx,
+                )
             self.epilogue(
                 acc_full,
                 acc_empty,
@@ -903,6 +1191,51 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         return
 
     # ------------------------------------------------------------------------------------------------------------
+    @cute.jit
+    def _write_ownk_e2p_wts(
+        self,
+        cand_addr,
+        wts_addr,
+        e2p_addr,
+        local_start,
+        n_exp,
+        s_ownk_mask_ptr,
+        s_ownk_r0,
+        tidx,
+        bidx,
+    ):
+        if bidx == 0:
+            mw_e: cutlass.Constexpr = self.ownk_mw
+            tk_e: cutlass.Constexpr = self.ownk_top_k
+            ep_t: cutlass.Constexpr = 128 * EPI_GROUPS
+            tot_e: cutlass.Constexpr = self.ownk_rows * tk_e
+            etid = tidx - 128
+            for _ei in cutlass.range_constexpr(-(-tot_e // ep_t)):
+                _idx = etid + _ei * ep_t
+                if _idx < tot_e:
+                    _tok = _idx // tk_e
+                    _kk = _idx - _tok * tk_e
+                    _eid = _ld_u16(cand_addr + Int64(_tok * 24 + _kk) * 2)
+                    _w16 = _ld_u16(cand_addr + Int64(_tok * 24 + tk_e + _kk) * 2)
+                    _st_u16(wts_addr + Int64(_idx) * 2, _w16)
+                    _lid = _eid - local_start
+                    _perm = Int32(-1)
+                    if _lid >= Int32(0):
+                        if _lid < n_exp:
+                            _tw = _tok >> 5
+                            _tb = _tok & 31
+                            _rank = Int32(0)
+                            for _w in cutlass.range_constexpr(mw_e):
+                                if _w < _tw:
+                                    _rank = _rank + _popc(
+                                        _ld_shared_i32(s_ownk_mask_ptr + (_lid * mw_e + _w) * 4)
+                                    )
+                            _bm = _ld_shared_i32(s_ownk_mask_ptr + (_lid * mw_e + _tw) * 4)
+                            _below = (Int32(1) << _tb) - Int32(1)
+                            _rank = _rank + _popc(_bm & _below)
+                            _perm = s_ownk_r0[_lid] + _rank
+                    _st_global_b32(e2p_addr + Int64(_idx) * 4, _perm)
+
     @cute.jit
     def _route_prologue(
         self,
@@ -1127,6 +1460,41 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 _st_b16(wts_addr + o * Int64(2), _div_bf16(ex[k], ssum))
 
     @cute.jit
+    def _scheduler_chunked(
+        self, s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, cnt_base, lane, release_bar=None
+    ):
+        from .ptx_helpers import _atom_add_relaxed
+
+        C: cutlass.Constexpr = self.fc2_chunk
+        if lane == 0:
+            k = Int32(0)
+            for j in cutlass.range(n1, unroll=1):
+                self._push(s_q, q_full, k, bidx + j * gdx)
+                k = k + 1
+            if cutlass.const_expr(release_bar is not None and self.release == Release.AFTER_WAIT):
+                cute.arch.mbarrier_wait(release_bar, 0)
+                cute.arch.griddepcontrol_launch_dependents()
+            t = u2
+            if u2 > 0:
+                t = _atom_add_relaxed(pool_addr, Int32(C))
+            while t < u2:
+                tn = _atom_add_relaxed(pool_addr, Int32(C))
+                if cutlass.const_expr(self.release == Release.POOL_SPENT):
+                    if tn >= u2:
+                        if cutlass.const_expr(release_bar is not None):
+                            cute.arch.mbarrier_wait(release_bar, 0)
+                        cute.arch.griddepcontrol_launch_dependents()
+                if cutlass.const_expr(self.fc2_wait_in_scheduler):
+                    self.wait_fc1_done(cnt_base, t // self.m2_tiles)
+                for c in cutlass.range_constexpr(C):
+                    if t + c < u2:
+                        self._push(s_q, q_full, k, u1 + t + c)
+                        k = k + 1
+                t = tn
+            self._push(s_q, q_full, k, Int32(-1))
+            self._push(s_q, q_full, k + 1, Int32(-1))
+
+    @cute.jit
     def load_a(
         self,
         ab_full,
@@ -1148,6 +1516,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         q_full,
         u1,
         bidx,
+        nseg,
     ):
         """Weights + scales of every unit, back to back through the ring (constant data)."""
         thr_mma = tiled_mma.get_slice(0)
@@ -1189,13 +1558,22 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         t2ss = cute.filter_zeros(t2ss)
         t2sg = cute.filter_zeros(t2sg)
         st = make_pipeline_state(PipelineUserType.Producer, self.num_stages)
-        wp = _policy_evict_first()
+        wp_ef = _policy_evict_first()
+        wp_en = _policy_evict_normal()
+        wp_default = wp_ef if cutlass.const_expr(self.weight_evict_first) else wp_en
         k = Int32(0)
         g = self.first_unit(s_q, q_full, u1, bidx)
         self.take(q_full, 0)
         while g >= 0:
             is1, seg, mt = self.decode(g, u1)
             ex = s_seg_e[seg]
+            wp = wp_default
+            if cutlass.const_expr(self.smart_evict):
+                keep = Int32(0)
+                if seg + 1 < nseg:
+                    if s_seg_e[seg + 1] == ex:
+                        keep = Int32(1)
+                wp = _sel_i64(keep, wp_en, wp_ef)
             if is1 != 0:
                 for kt in cutlass.range(self.k1_tiles, unroll=1):
                     cute.arch.mbarrier_wait(ab_empty + st.index, st.phase)
@@ -1282,6 +1660,10 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         else:
             # the segment's intermediate scales: final once its counter read 8 (lines of one 8-row tile belong to one
             # segment, so this SM has not cached them earlier in the call; L1 starts each kernel clean)
+            # K tail (k2_tail): the last stage's chunks and scale words past the intermediate size are zero fill
+            tail_c = self.k2_tail // 32
+            tail_g = self.k2_tail // 64
+            last = kt == self.k2_tiles - 1
             for n in cutlass.range(lane, rows, 32, unroll=1):
                 r = r0 + n
                 src = h_addr + Int64(r) * Int64(self.inter // 2) + Int64(kt * (kc * 16))
@@ -1293,12 +1675,25 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 dbase = sb_stage + (n >> 3) * 1024 + (n & 7) * 128
                 n7 = n & 7
                 for c in cutlass.range_constexpr(kc):
-                    _cp_async_16(
-                        dbase + ((c >> 3) * rb) + (((c & 7) ^ n7) << 4), src + Int64(c * 16)
-                    )
+                    dst = dbase + ((c >> 3) * rb) + (((c & 7) ^ n7) << 4)
+                    if cutlass.const_expr(self.k2_tail > 0 and c >= tail_c):
+                        if last:
+                            if cutlass.const_expr(not self.fast_k2_tail):
+                                _cp_async_16_zero(dst, src)
+                        else:
+                            _cp_async_16(dst, src + Int64(c * 16))
+                    else:
+                        _cp_async_16(dst, src + Int64(c * 16))
                 sbase = sfb_stage + (n & 31) * 16 + (n >> 5) * 4
                 for g in cutlass.range_constexpr(kg):
-                    _cp_async_4(sbase + g * 512, ssrc + Int64(g * 32))
+                    if cutlass.const_expr(self.k2_tail > 0 and g >= tail_g):
+                        if last:
+                            if cutlass.const_expr(not self.fast_k2_tail):
+                                _cp_async_4_zero(sbase + g * 512, ssrc)
+                        else:
+                            _cp_async_4(sbase + g * 512, ssrc + Int64(g * 32))
+                    else:
+                        _cp_async_4(sbase + g * 512, ssrc + Int64(g * 32))
         _cp_async_commit()
 
     @cute.jit
@@ -1306,9 +1701,12 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         self,
         ab_full,
         ab_empty,
+        s_seg_e,
         s_seg_r0,
         s_seg_n,
         s_tok,
+        s_ownk_mask_ptr,
+        s_ownk_r0,
         sb_base,
         sfb_base,
         xq_addr,
@@ -1321,6 +1719,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         u1,
         lane,
         bidx,
+        cnt_base,
     ):
         """Activation rows of every unit: FC1 gathers x rows by permuted index -> token, FC2 reads the segment's
         intermediate rows (ready: the scheduler acquired its counter before queueing the unit). Every lane arms an
@@ -1338,9 +1737,36 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 kts = self.k1_tiles
                 # token of each row (read only while issuing: in-flight copies already hold their addresses)
                 cute.arch.sync_warp()
-                for n in cutlass.range(lane, rows, 32, unroll=1):
-                    s_tok[n] = _ld_s32(p2t_addr + Int64(r0 + n) * 4)
+                if cutlass.const_expr(self.ownk_rows > 0):
+                    _ex_b = s_seg_e[seg]
+                    _clo = r0 - s_ownk_r0[_ex_b]
+                    _chi = _clo + rows
+                    mw_b: cutlass.Constexpr = self.ownk_mw
+                    _m = Int32(0)
+                    if lane < mw_b:
+                        _m = _ld_shared_i32(s_ownk_mask_ptr + (_ex_b * mw_b + lane) * 4)
+                    _mc = _popc(_m)
+                    _incl = _mc
+                    for _off in (1, 2, 4, 8, 16):
+                        _t = cute.arch.shuffle_sync_up(_incl, _off)
+                        if lane >= _off:
+                            _incl = _incl + _t
+                    _pre = _incl - _mc
+                    _cur = _pre
+                    while _m != Int32(0):
+                        _bit = _ctz_u32(_m)
+                        if _cur >= _clo:
+                            if _cur < _chi:
+                                s_tok[_cur - _clo] = lane * Int32(32) + _bit
+                        _cur = _cur + Int32(1)
+                        _m = _m & (_m - Int32(1))
+                else:
+                    for n in cutlass.range(lane, rows, 32, unroll=1):
+                        s_tok[n] = _ld_s32(p2t_addr + Int64(r0 + n) * 4)
                 cute.arch.sync_warp()
+            else:
+                if cutlass.const_expr(not self.fc2_wait_in_scheduler):
+                    self.wait_fc1_done(cnt_base, seg)
             for kt in cutlass.range(kts, unroll=1):
                 cute.arch.mbarrier_wait(ab_empty + st.index, st.phase)
                 self._b_stage(
@@ -1428,17 +1854,43 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 cute.arch.mbarrier_wait(ab_full + ab_st.index, ab_st.phase)
                 cute.copy(copy_sfa, tCsSFA_s2t[(None, None, None, None, ab_st.index)], tCtSFA_s2t)
                 cute.copy(copy_sfb, tCsSFB_s2t[(None, None, None, None, ab_st.index)], tCtSFB_s2t)
-                for kp in cutlass.range(num_kphases, unroll_full=True):
-                    tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                    tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                    cute.gemm(
-                        tiled_mma,
-                        tCtAcc,
-                        tCrA[(None, None, kp, ab_st.index)],
-                        tCrB[(None, None, kp, ab_st.index)],
-                        tCtAcc,
-                    )
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                if cutlass.const_expr(self.fast_k2_tail and self.k2_tail > 0):
+                    if (g >= u1) & (_kt == kts - 1):
+                        for kp in cutlass.range(self.k2_tail // 64, unroll_full=True):
+                            tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                            tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                            cute.gemm(
+                                tiled_mma,
+                                tCtAcc,
+                                tCrA[(None, None, kp, ab_st.index)],
+                                tCrB[(None, None, kp, ab_st.index)],
+                                tCtAcc,
+                            )
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    else:
+                        for kp in cutlass.range(num_kphases, unroll_full=True):
+                            tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                            tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                            cute.gemm(
+                                tiled_mma,
+                                tCtAcc,
+                                tCrA[(None, None, kp, ab_st.index)],
+                                tCrB[(None, None, kp, ab_st.index)],
+                                tCtAcc,
+                            )
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                else:
+                    for kp in cutlass.range(num_kphases, unroll_full=True):
+                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                        cute.gemm(
+                            tiled_mma,
+                            tCtAcc,
+                            tCrA[(None, None, kp, ab_st.index)],
+                            tCrB[(None, None, kp, ab_st.index)],
+                            tCtAcc,
+                        )
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 with cute.arch.elect_one():
                     tcgen05.commit(ab_empty + ab_st.index, None, self.cta_group)
                 ab_st.advance()
@@ -1526,16 +1978,22 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                         qv = _mul_rn(_mul_rn(hv, osc), c)
                         byte = _e2m1x2(cute.arch.shuffle_sync_down(qv, 16), qv)
                         # lane j < 8 holds code byte j of the row's 8 (columns 16 wq + 2 j, + 1)
-                        if lane < 8:
-                            if nrow < rows:
-                                r = r0 + nrow
-                                _st_global_u8(
-                                    h_addr
-                                    + Int64(r) * Int64(self.inter // 2)
-                                    + Int64(mt * 32 + wq * 8 + lane),
-                                    byte,
-                                )
-                                if lane == 0:
+                        if cutlass.const_expr(self.vec_fc1_store):
+                            b1 = cute.arch.shuffle_sync_down(byte, 1)
+                            u16 = byte | (b1 << Int32(8))
+                            u16_hi = cute.arch.shuffle_sync_down(u16, 2)
+                            u32 = u16 | (u16_hi << Int32(16))
+                            u32_hi = cute.arch.shuffle_sync_down(u32, 4)
+                            if lane == 0:
+                                if nrow < rows:
+                                    r = r0 + nrow
+                                    _st_global_v2_b32(
+                                        h_addr
+                                        + Int64(r) * Int64(self.inter // 2)
+                                        + Int64(mt * 32 + wq * 8),
+                                        u32,
+                                        u32_hi,
+                                    )
                                     saddr = (
                                         hsf_addr
                                         + (Int64(r >> 3) * Int64(self.groups) + Int64(mt)) * 32
@@ -1543,6 +2001,24 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                                         + Int64(wq)
                                     )
                                     _st_global_u8(saddr, sfb)
+                        else:
+                            if lane < 8:
+                                if nrow < rows:
+                                    r = r0 + nrow
+                                    _st_global_u8(
+                                        h_addr
+                                        + Int64(r) * Int64(self.inter // 2)
+                                        + Int64(mt * 32 + wq * 8 + lane),
+                                        byte,
+                                    )
+                                    if lane == 0:
+                                        saddr = (
+                                            hsf_addr
+                                            + (Int64(r >> 3) * Int64(self.groups) + Int64(mt)) * 32
+                                            + Int64(r & 7) * 4
+                                            + Int64(wq)
+                                        )
+                                        _st_global_u8(saddr, sfb)
                 cute.arch.fence_view_async_tmem_load()
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, True)
@@ -1557,14 +2033,27 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                     for t in cutlass.range_constexpr(8):
                         partner = cute.arch.shuffle_sync_down(rAcc[t], 8)
                         nrow = ch * 8 + t
-                        if lead:
-                            if nrow < rows:
-                                r = r0 + nrow
-                                _st_global_b32_hint(
-                                    out_addr + (Int64(r) * Int64(self.hidden) + col) * 2,
-                                    _scale_pack_bf16x2(rAcc[t], partner, s),
-                                    op,
-                                )
+                        if cutlass.const_expr(self.vec_fc2_store):
+                            p01 = _scale_pack_bf16x2(rAcc[t], partner, s)
+                            p23 = cute.arch.shuffle_sync_down(p01, 16)
+                            if q < 8:
+                                if nrow < rows:
+                                    r = r0 + nrow
+                                    _st_global_v2_b32_hint(
+                                        out_addr + (Int64(r) * Int64(self.hidden) + col) * 2,
+                                        p01,
+                                        p23,
+                                        op,
+                                    )
+                        else:
+                            if lead:
+                                if nrow < rows:
+                                    r = r0 + nrow
+                                    _st_global_b32_hint(
+                                        out_addr + (Int64(r) * Int64(self.hidden) + col) * 2,
+                                        _scale_pack_bf16x2(rAcc[t], partner, s),
+                                        op,
+                                    )
                 cute.arch.fence_view_async_tmem_load()
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, False)
@@ -1597,6 +2086,21 @@ def moe_nvfp4_engine(
     tile_k: int,
     release_after_wait: bool = False,
     spare_sms: int = 0,
+    fc2_wait_in_scheduler: bool = True,
+    vec_fc1_store: bool = False,
+    vec_fc2_store: bool = False,
+    fast_k2_tail: bool = False,
+    weight_evict_first: bool = True,
+    smart_evict: bool = False,
+    fc2_chunk: int = 1,
+    ctas_per_sm: int = 1,
+    num_stages_override: int = 0,
+    pf_ktiles: int = 0,
+    pf_units: int = 1,
+    ownk_lg: Optional[torch.Tensor] = None,
+    ownk_local_start: int = 0,
+    ownk_e2p: Optional[torch.Tensor] = None,
+    ownk_wts: Optional[torch.Tensor] = None,
     candidates: Optional[torch.Tensor] = None,
     topk_ids: Optional[torch.Tensor] = None,
     topk_weights: Optional[torch.Tensor] = None,
@@ -1619,7 +2123,15 @@ def moe_nvfp4_engine(
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
     per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
-    num_stages = min(10, ring_smem_bytes(xq.device) // per_stage)
+    if num_stages_override > 0:
+        num_stages = num_stages_override
+    elif ctas_per_sm > 1:
+        from ...cute_dsl_utils import smem_optin_bytes
+
+        ring_budget = (smem_optin_bytes(xq.device) // ctas_per_sm) - 14336
+        num_stages = max(2, min(10, ring_budget // per_stage))
+    else:
+        num_stages = min(10, ring_smem_bytes(xq.device) // per_stage)
     args = (
         gmem_ptr(w31, cutlass.Float4E2M1FN, 32),
         gmem_ptr(w31_sf, cutlass.Float8E4M3FN, 16),
@@ -1643,8 +2155,24 @@ def moe_nvfp4_engine(
         Int32(e),
     )
     route_lists, route_top_k = 0, 0
+    ownk_rows, ownk_top_k, ownk_max_exp = 0, 10, 64
     route_args = ()
-    if candidates is not None:
+    if ownk_lg is not None:
+        ownk_rows = int(ownk_lg.shape[0])
+        ownk_top_k = int(ownk_e2p.shape[1]) if ownk_e2p.dim() == 2 else 10
+        ownk_max_exp = 64 if e <= 64 else 128
+        assert ownk_rows <= 1024 and ownk_lg.dtype == torch.int16 and ownk_lg.shape[1] == 24
+        route_args = (
+            Int64(ownk_lg.data_ptr()),
+            Int64(0),
+            Int64(ownk_wts.data_ptr()),
+            Int64(ownk_e2p.data_ptr()),
+            Int64(0),
+            Int64(0),
+            Int32(ownk_rows),
+            Int32(ownk_local_start),
+        )
+    elif candidates is not None:
         m = xq.shape[0]
         assert candidates.dim() == 3 and candidates.shape[0] == m <= ROUTE_MAX_ROWS
         _, route_lists, route_top_k = candidates.shape
@@ -1677,13 +2205,49 @@ def moe_nvfp4_engine(
         release_after_wait,
         route_top_k,
         route_lists,
+        fc2_wait_in_scheduler,
+        vec_fc1_store,
+        vec_fc2_store,
+        fast_k2_tail,
+        weight_evict_first,
+        smart_evict,
+        fc2_chunk,
+        ctas_per_sm,
+        pf_ktiles,
+        pf_units,
+        ownk_rows,
+        ownk_top_k,
+        ownk_max_exp,
     )
-    launch(
-        lambda: MoeNvfp4Engine(*config),
-        (MoeNvfp4Engine, e, *config),
-        args,
-        xq.device,
-        spare_sms,
-        tail_args=route_args,
-    )
+    if ctas_per_sm == 1:
+        launch(
+            lambda: MoeNvfp4Engine(*config),
+            (MoeNvfp4Engine, e, *config),
+            args,
+            xq.device,
+            spare_sms,
+            tail_args=route_args,
+        )
+    else:
+        from ...cute_dsl_utils import sm_reserve
+        from ...flashinfer_utils import get_env_enable_pdl
+        from . import moe_persistent_engine as _pe
+
+        use_pdl = get_env_enable_pdl()
+        key = (MoeNvfp4Engine, e, *config, use_pdl)
+        grid_ctas = Int32(
+            (
+                torch.cuda.get_device_properties(xq.device).multi_processor_count
+                - spare_sms
+                - sm_reserve()
+            )
+            * ctas_per_sm
+        )
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        fn = _pe._COMPILED.get(key)
+        if fn is None:
+            engine = MoeNvfp4Engine(*config)
+            engine.use_pdl = use_pdl
+            fn = _pe._COMPILED[key] = cute.compile(engine, *args, grid_ctas, stream, *route_args)
+        fn(*args, grid_ctas, stream, *route_args)
     return out

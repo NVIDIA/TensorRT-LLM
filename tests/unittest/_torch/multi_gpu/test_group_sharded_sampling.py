@@ -437,3 +437,38 @@ if __name__ == "__main__":
     tensorrt_llm.mpi_barrier()
     if tensorrt_llm.mpi_rank() == 0:
         print(f"GROUP_SHARDED_OK ranks={tensorrt_llm.mpi_world_size()}", flush=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("group_size, expect_accept", [(4, False), (8, True)])
+def test_group_sharded_verify_declines_subgroup_when_mpi_disabled(
+    monkeypatch, group_size, expect_accept
+):
+    from tensorrt_llm import _utils as tllm_utils
+    from tensorrt_llm._torch.speculative import group_sharded_sampling as gss
+
+    monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: True)
+    called = []
+    fake_buffers = types.SimpleNamespace(
+        group=None,
+        nbytes=0,
+        transport=gss.PeerTransport.MNNVL,
+        ptrs=None,
+        own=None,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        gss.PeerBuffers,
+        "create",
+        classmethod(lambda cls, grp, nbytes, transport=None: called.append(grp) or fake_buffers),
+    )
+    monkeypatch.setattr(
+        gss.GroupShardedVerify, "__init__", lambda self, group, weight, max_rows, buffers: None
+    )
+    mapping = Mapping(world_size=8, rank=0, gpus_per_node=4, tp_size=8, pp_size=1)
+    weight = torch.empty((128, 64), dtype=torch.bfloat16)
+    got = gss.GroupShardedVerify.create(
+        mapping, weight, group_size, 32, transport=gss.PeerTransport.MNNVL
+    )
+    assert (got is not None) is expect_accept
+    assert bool(called) is expect_accept

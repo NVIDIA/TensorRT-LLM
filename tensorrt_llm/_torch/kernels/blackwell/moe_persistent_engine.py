@@ -37,7 +37,7 @@ from .ptx_helpers import (
 )
 
 TILE_M = 128
-NUM_ACC = 2  # TMEM accumulator buffers (unit k uses buffer k % NUM_ACC)
+NUM_ACC = 4  # TMEM accumulator buffers (unit k uses buffer k % NUM_ACC)
 EPI_GROUPS = 2  # groups of four epilogue warps taking alternate units
 EPI_WARP0 = 4
 THREADS = 128 + 128 * EPI_GROUPS
@@ -69,16 +69,22 @@ class PersistentMoeEngine:
     (``wait_fc1_done``) and the weight loader may stream the unit's weights before FC1 is complete."""
 
     fc2_wait_in_scheduler: bool = True
+    #: Whether the engine's FC2 runs a K tail: an intermediate size that is not a multiple of ``tile_k`` (but of 128)
+    #: takes ``ceil(inter / tile_k)`` stages, the last one's K past ``inter`` zero-filled (the subclass loads it so).
+    k2_tail_ok: bool = False
     release: Release = Release.END
     # Launched as a programmatic dependent (TRTLLM_ENABLE_PDL); set by launch() before compiling.
     use_pdl: bool = True
 
     def __init__(self, hidden: int, inter: int, n_max: int, num_stages: int, tile_k: int) -> None:
-        assert hidden % tile_k == 0 and inter % tile_k == 0
+        assert hidden % tile_k == 0
+        assert inter % tile_k == 0 or (self.k2_tail_ok and inter % 128 == 0)
         assert (2 * inter) % TILE_M == 0 and hidden % TILE_M == 0
         self.hidden, self.inter = hidden, inter
         self.n_max, self.num_stages, self.tile_k = n_max, num_stages, tile_k
-        self.k1_tiles, self.k2_tiles = hidden // tile_k, inter // tile_k
+        self.k1_tiles, self.k2_tiles = hidden // tile_k, -(-inter // tile_k)
+        # K of the last FC2 stage that holds data (0: every stage is full)
+        self.k2_tail = inter % tile_k
         self.m1_tiles, self.m2_tiles = (2 * inter) // TILE_M, hidden // TILE_M
         self.cta_group = tcgen05.CtaGroup.ONE
         self.acc_dtype = cutlass.Float32

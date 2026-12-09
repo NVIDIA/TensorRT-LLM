@@ -1,6 +1,7 @@
+import os
+
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 from typing import Optional
 
 import torch
@@ -756,6 +757,18 @@ def commit_gdn_cached_replay_history_layers(
     assert triton.next_power_of_2(commit_block_v) == commit_block_v
     assert commit_block_v <= V and commit_pipeline_stages > 0
 
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "1") != "0"
+        and K == 128
+        and V == 128
+        and ssm_states.dtype == torch.bfloat16
+        and history_size <= 16
+        and N <= 64
+    ):
+        commit_block_v = 64
+        commit_pipeline_stages = 3
+        persistent_waves = 4
+        use_large_workload_mapping = True
     commit_nv = triton.cdiv(V, commit_block_v)
     num_sms = torch.cuda.get_device_properties(ssm_states.device).multi_processor_count
     total_tiles = N * num_layers * HV * commit_nv
