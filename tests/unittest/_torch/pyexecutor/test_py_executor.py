@@ -1202,11 +1202,16 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
         channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
         return channel.await_any(0, **_NO_SHUTDOWN)
 
-    # The parent's first termination only pauses it, which is no retirement.
-    for request_id, is_child, finished, reopened in [
-        (1, False, False, False),
-        (10, True, True, False),
-        (1, False, True, True),
+    # The parent's first termination only pauses it, which is no retirement;
+    # a failed KV transfer ends it as a finish does.
+    running, transfer_error = (
+        LlmRequestState.GENERATION_IN_PROGRESS,
+        LlmRequestState.DISAGG_TRANS_ERROR,
+    )
+    for request_id, is_child, finished, state, reopened in [
+        (1, False, False, running, False),
+        (10, True, True, running, False),
+        (1, False, False, transfer_error, True),
     ]:
         PyExecutor._do_terminate_request(
             executor,
@@ -1215,7 +1220,7 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
                 is_child=is_child,
                 parent_request_id=1 if is_child else None,
                 is_finished=finished,
-                state=LlmRequestState.GENERATION_IN_PROGRESS,
+                state=state,
                 py_sequence_group=group,
             ),
         )
@@ -6261,6 +6266,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     batch = ScheduledRequests()
+    batch.added_inflight_req_ids = [7]
     metadata = object()
     executor._is_kv_manager_v2 = True
     executor.model_engine = types.SimpleNamespace(
@@ -6318,6 +6324,8 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                 members_only=True,
             )
         )
+        # Only the handled microbatch's survivors may retire.
+        executor._handle_responses.assert_called_once_with(handled_inflight_ids=[7])
 
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
