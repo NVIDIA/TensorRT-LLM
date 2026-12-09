@@ -964,7 +964,9 @@ class MultimodalDataTracker:
         gathered concurrently, so e.g. image downloads and video downloads
         overlap instead of running sequentially. The first failure, or the
         caller's cancellation, cancels the loads still running and the
-        decoded-memory budget, and is raised once the loads have stopped.
+        decoded-memory budget, and is raised once the load tasks have stopped.
+        A decode already running in a worker thread stops only at its next
+        budget check, and not at all when the request has no budget.
         """
 
         async def _retrieve(
