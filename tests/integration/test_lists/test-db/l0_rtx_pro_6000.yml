@@ -37,6 +37,9 @@ l0_rtx_pro_6000:
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_attention_deco.py
   - unittest/_torch/visual_gen/test_attention_cudnn.py
+  # FLUX 3 NVFP4 CuTe DSL kernels (SM120) and the blocks that dispatch to them.
+  - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py -k "sm120"
   # - unittest/_torch/modeling -k "modeling_qwen3" # https://nvbugs/5234573
   - unittest/_torch/attention/test_attention_mla.py
   - unittest/_torch/attention/test_pixtral_head104_attention.py

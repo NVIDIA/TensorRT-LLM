@@ -2791,6 +2791,55 @@ def test_unified_estimation_scales_by_target_pool_groups_only(
     )
 
 
+def test_unified_estimation_adds_appended_draft_groups_when_manager_describes_target_layers() -> (
+    None
+):
+    """A manager declaring ``describes_own_target_layers = True`` adds the draft specs' pool
+    groups on top of the target model's groups instead of counting the draft specs alone."""
+
+    class SelfDescribingManager(KVCacheManagerV2):
+        describes_own_target_layers = True
+
+    tpb = 32
+    spec_config = SimpleNamespace(
+        tokens_per_gen_step=1,
+        spec_dec_mode=SimpleNamespace(is_dflash=lambda: True, use_one_engine=lambda: False),
+    )
+    # Two target pool groups (sliding + full) plus one appended draft pool group = 3 groups.
+    max_seq_len = 2048
+    max_attention_window = [64, max_seq_len]
+    baseline = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    baseline._kv_cache_manager_cls = SelfDescribingManager
+    baseline._speculative_config = spec_config
+    baseline._build_unified_dflash_layer_specs = lambda kv_cache_config: ()
+
+    unified = _make_creator(
+        tpb,
+        [_make_mock_request(128)],
+        False,
+        1,
+        model_max_seq_len=max_seq_len,
+        max_attention_window=max_attention_window,
+    )
+    unified._kv_cache_manager_cls = SelfDescribingManager
+    unified._speculative_config = spec_config
+    draft_only_specs = (_fp8_target_bf16_draft_specs(draft_window=128)[-1],)
+    unified._build_unified_dflash_layer_specs = lambda kv_cache_config: draft_only_specs
+
+    # Baseline scales by the 2 target pool groups; unified adds the 1 draft pool group.
+    assert _get_num_storage_pool_groups(draft_only_specs, tpb) == 1
+    assert unified._get_token_num_for_estimation() * 2 == (
+        baseline._get_token_num_for_estimation() * 3
+    )
+
+
 def test_unified_fp8_target_bf16_draft_in_one_life_cycle_is_one_pool_group():
     """Pages of different sizes in one life cycle share a pool group."""
     specs = _fp8_target_bf16_draft_specs(draft_window=None)
