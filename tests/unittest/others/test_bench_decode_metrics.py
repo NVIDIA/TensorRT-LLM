@@ -174,14 +174,21 @@ def test_default_non_streaming_report_serializes_unavailable_decode_metrics(
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"),
-    [("N/A", None), ("0.0000", 0.0), ("300.0000", 300.0), (None, None)],
-    ids=["unavailable", "zero", "measured", "missing"],
+    ("value", "expected_token"),
+    [
+        ("N/A \t", "N/A"),
+        ("0.0000", "0.0000"),
+        ("300.0000", "300.0000"),
+        (None, None),
+        ("N/A (unavailable)", None),
+    ],
+    ids=["unavailable", "zero", "measured", "missing", "invalid-unavailable"],
 )
-def test_offline_perf_reader_handles_tpot(value: str | None, expected: float | None) -> None:
+def test_offline_perf_reader_handles_tpot(value: str | None, expected_token: str | None) -> None:
     from defs.perf import test_perf
 
     metric_type = test_perf.PerfMetricType.OUTPUT_TOKEN_TIME
+    metric_regex = test_perf.BENCH_PERF_METRIC_LOG_QUERIES[metric_type]
     reader = cast(
         test_perf.MultiMetricPerfTest,
         SimpleNamespace(
@@ -190,13 +197,27 @@ def test_offline_perf_reader_handles_tpot(value: str | None, expected: float | N
                 cmd_idx=1,
                 metric_name="mean_tpot",
                 metric_type=metric_type,
-                metric_regex=test_perf.BENCH_PERF_METRIC_LOG_QUERIES[metric_type],
+                metric_regex=metric_regex,
             ),
         ),
     )
-    if value is None:
+    tpot_line = (
+        f"Average time-per-output-token [TPOT] (ms):        {value}\r\n"
+        if value is not None
+        else ""
+    )
+    log = (
+        "Average time-to-first-token [TTFT] (ms):          100.0000\r\n"
+        f"{tpot_line}"
+        "Per User Output Speed (tps/user):                 N/A\r\n"
+    )
+    match = metric_regex.search(log)
+    if expected_token is None:
         with pytest.raises(RuntimeError, match="Cannot find perf result for mean_tpot"):
-            test_perf.MultiMetricPerfTest.get_perf_result(reader, {1: "Total Latency (ms): 1000"})
+            test_perf.MultiMetricPerfTest.get_perf_result(reader, {1: log})
+        assert match is None
     else:
-        logs = {1: f"Average time-per-output-token [TPOT] (ms):        {value}\r\n"}
-        assert test_perf.MultiMetricPerfTest.get_perf_result(reader, logs) == expected
+        expected = None if expected_token == "N/A" else float(expected_token)
+        assert test_perf.MultiMetricPerfTest.get_perf_result(reader, {1: log}) == expected
+        assert match is not None
+        assert match[1] == expected_token
