@@ -66,6 +66,8 @@ def test_initialize_returns_before_loading_kernels_on_non_sm107(monkeypatch, dev
 
 @pytest.mark.cpu_only
 def test_initialize_block_ops_mixed_whole_block_gate(monkeypatch):
+    monkeypatch.setattr(block_ops.ops.gate_up_swiglu, "AVAILABLE", True)
+    monkeypatch.setattr(block_ops.ops.projection_residual, "AVAILABLE", True)
     probed = []
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 7))
 
@@ -82,15 +84,13 @@ def test_initialize_block_ops_mixed_whole_block_gate(monkeypatch):
             transformer_blocks=blocks,
         )
 
-    real_import = __import__
+    def no_shared_memory(device_index):
+        probed.append(device_index)
+        return 0
 
-    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if "fp8_u1" in name or (fromlist and "fp8_u1" in fromlist):
-            probed.append(name)
-            raise ImportError("stop after gate")
-        return real_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr("builtins.__import__", fake_import)
+    monkeypatch.setattr(
+        block_ops.ops.projection_residual, "block_shared_memory_bytes", no_shared_memory
+    )
 
     for rejected in (
         [torch.float8_e4m3fn] * 50,
