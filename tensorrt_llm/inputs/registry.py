@@ -46,7 +46,9 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .media_io import MEDIA_IO_REGISTRY, VideoMediaIO, read_media_bytes
+from .media_io import (MEDIA_IO_REGISTRY, VideoMediaIO, hash_local_file,
+                       is_local_media_url, local_file_identity,
+                       read_media_bytes)
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -242,9 +244,10 @@ class BaseMultimodalInputProcessor(ABC):
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
 
-    # Whether `__call__` decodes encoded video bytes with the processor's own
-    # decoder. The encoded size limit of the standard decoder then does not
-    # apply to the caller's own bytes, files and data URIs.
+    # Whether `__call__` decodes encoded video bytes and local video files
+    # with the processor's own decoder. The encoded size limit of the standard
+    # decoder then does not apply to the caller's own bytes, files and data
+    # URIs, and a local file reaches `__call__` as its resolved path.
     decodes_video_bytes: ClassVar[bool] = False
 
     # Set by `_init_tokenization_cache`; None (no cache) for a processor that
@@ -1905,6 +1908,8 @@ def create_input_processor_with_hash(
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return input_processor(inputs, sampling_params)
+        # Read once: a concurrent first request can change it meanwhile.
+        hashing_supported = input_processor.multimodal_hashing_supported
         encoded_videos = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
@@ -1919,7 +1924,16 @@ def create_input_processor_with_hash(
                     preferences.get(modality), None)
             values = []
             for item in items:
-                if isinstance(item, (bytes, str, Path)):
+                if (loader is None and input_processor.decodes_video_bytes and
+                    (isinstance(item, Path)
+                     or isinstance(item, str) and is_local_media_url(item))):
+                    # The processor's decoder opens the file. Hash it in
+                    # place, unless item hashing is off for the processor,
+                    # and hand over its resolved path.
+                    encoded_videos[len(values)] = hash_local_file(
+                        item, hashing_supported is not False)
+                    item = encoded_videos[len(values)][0]
+                elif isinstance(item, (bytes, str, Path)):
                     # The standard video decoder rejects an item over the
                     # encoded size limit, so do not read one.
                     item = read_media_bytes(
@@ -1960,7 +1974,6 @@ def create_input_processor_with_hash(
                 )
             refs = ordered_refs
         decoded_media = inputs.get("multi_modal_data") or {}
-        hashing_supported = input_processor.multimodal_hashing_supported
         with MultimodalHasher.capture_settings(decoded_media) as settings:
             prompt_ids, extra = input_processor(inputs, sampling_params)
         # Read the processor's own output, before the wrapper adds to it.
@@ -2016,6 +2029,22 @@ def create_input_processor_with_hash(
                 f"{type(input_processor).__name__} cannot place the media "
                 f"items {list(refs)} in the prompt")
         refs, layout = spans
+        for index, source in encoded_videos.items():
+            if not isinstance(source, tuple):
+                continue
+            # The digest of a file hashed in place must key the frames the
+            # processor decoded, so the file must be unchanged and still
+            # there. A racing writer is missed if it rewrites within a
+            # timestamp tick or swaps a link back; a FIFO swapped in later
+            # can block the decoder.
+            path, _, identity = source
+            videos = settings.media["video"]
+            video = videos[index] if isinstance(videos, list) else videos
+            was_decoded = isinstance(video, VideoData)
+            if not was_decoded or identity != local_file_identity(path, path):
+                raise ValueError(
+                    f"video file {path!r} changed during the request or "
+                    f"was not decoded by {type(input_processor).__name__}")
         try:
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
                                                        processed, refs,
@@ -2027,10 +2056,10 @@ def create_input_processor_with_hash(
                     if video.raw_bytes_hash is None:
                         # The processor decoded the clip itself. The source and
                         # the sampling metadata identify its frames.
-                        video = replace(
-                            video,
-                            raw_bytes_hash=MultimodalHasher.source_digest(
-                                source).hex())
+                        if not isinstance(source, tuple):
+                            source = (None,
+                                      MultimodalHasher.source_digest(source))
+                        video = replace(video, raw_bytes_hash=source[1].hex())
                     media["video"][index] = video
             hashes, uuids = MultimodalHasher.apply_mm_hashes(
                 media,
