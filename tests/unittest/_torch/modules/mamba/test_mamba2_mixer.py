@@ -198,25 +198,48 @@ def test_mamba2_decode_copies_misaligned_views(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("backend", ["native", "flashinfer"])
-@pytest.mark.parametrize("mb1_draft_len", [2, 1], ids=["fixed_mtp2", "shortened_draft1"])
+@pytest.mark.parametrize(
+    ("backend", "mb1_draft_len", "use_mtp_custom_op"),
+    [
+        pytest.param("native", 2, False, id="fixed_mtp2-native"),
+        pytest.param("native", 1, False, id="shortened_draft1-native"),
+        pytest.param("flashinfer", 2, False, id="fixed_mtp2-flashinfer"),
+        pytest.param("flashinfer", 1, False, id="shortened_draft1-flashinfer"),
+        pytest.param("native", 1, True, id="shortened_draft1-custom_op_fallback"),
+    ],
+)
 def test_mamba2_speculative_verify_banked_shortened_draft(
-    backend: str, mb1_draft_len: int, monkeypatch: pytest.MonkeyPatch
+    backend: str,
+    mb1_draft_len: int,
+    use_mtp_custom_op: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Shortened dynamic draft verify on PP bank 1 must not overwrite pending bank 0 states."""
     mixer = _make_decode_mixer()
+    mixer._use_mtp_custom_op = use_mtp_custom_op
     ssu_impl = (
         mamba2_mixer_mod.selective_state_update_native
         if backend == "native"
         else mamba2_mixer_mod.selective_state_update_fi
     )
     seen_cache_steps: list[int] = []
+    custom_op_calls: list[int] = []
 
     def spy_ssu(*args: object, **kwargs: object):
         seen_cache_steps.append(int(kwargs["cache_steps"]))
         return ssu_impl(*args, **kwargs)
 
     monkeypatch.setattr(mixer, "selective_state_update_func", spy_ssu)
+    if use_mtp_custom_op:
+        custom_op_impl = mamba2_mixer_mod.selective_state_update_mtp_ssm_cache_trtllm
+
+        def spy_custom_op(*args: object, **kwargs: object):
+            custom_op_calls.append(int(args[8]))
+            return custom_op_impl(*args, **kwargs)
+
+        monkeypatch.setattr(
+            mamba2_mixer_mod, "selective_state_update_mtp_ssm_cache_trtllm", spy_custom_op
+        )
 
     max_batch, storage_steps, num_banks = 2, 3, 2
     slots = 6
@@ -305,7 +328,12 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     mb1_init_ssm = ssm_state.clone()
     out_mb1 = run_verify(1, [2, 3], mb1_draft_len, zxbcdt_mb1.clone())
 
-    assert seen_cache_steps == [storage_steps, storage_steps]
+    if use_mtp_custom_op:
+        # Full-width microbatch 0 uses the custom op; shortened microbatch 1 falls back to ssu_func.
+        assert custom_op_calls == [storage_steps]
+        assert seen_cache_steps == [storage_steps]
+    else:
+        assert seen_cache_steps == [storage_steps, storage_steps]
     # Pending bank 0 states must stay bitwise intact after bank 1 verifies.
     assert torch.equal(intermediate_ssm[:max_batch], before_ssm[:max_batch])
     assert torch.equal(intermediate_conv[:max_batch], before_conv[:max_batch])
@@ -338,3 +366,6 @@ def test_mamba2_speculative_verify_banked_shortened_draft(
     assert torch.equal(
         intermediate_conv[max_batch : max_batch * 2, :mb1_width], ref_conv[:max_batch, :mb1_width]
     )
+    if use_mtp_custom_op:
+        assert custom_op_calls == [storage_steps]
+        assert seen_cache_steps == [storage_steps, storage_steps]

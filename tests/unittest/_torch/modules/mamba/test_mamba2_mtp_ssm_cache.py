@@ -327,3 +327,135 @@ class TestMamba2MTPSSMCache:
                 if slot != -1:
                     expected_state[slot].copy_(intermediate_kernel[row, -1])
             torch.testing.assert_close(backing, expected_backing, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_native_triton_tree_parent_addressing_with_extra_capacity():
+    """Native Triton SSU tree-parent reads must address by allocated strides on nonzero cache rows."""
+    from tensorrt_llm._torch.modules.mamba.selective_state_update import selective_state_update
+
+    device = "cuda"
+    dtype = torch.bfloat16
+    batch_size, runtime_steps, storage_steps = 2, 4, 5
+    num_cache_rows = 4
+    nheads, ngroups, head_dim, ssm_dim = 4, 2, 8, 16
+
+    # With A=0, dt=1, dt_bias=0, dt_softplus=False, B=1, D=0, and C[..., 0]=1 (else 0),
+    # each step computes state_t = state_{parent(t)} + x_t and out_t = state_t[..., 0]
+    # exactly. Starting from initial state 0 with parent [-1, 0, 0, 1]:
+    #   row 2, x=[1, 2, 4, 8] -> states [1, 3, 5, 11]
+    #     (step 2 branching from step 0 gives 5 vs linear 7;
+    #      step 3 branching back to non-adjacent nonzero parent 1 gives 11 vs register 13 or step-0 9)
+    #   row 3, x=[2, 4, 8, 16] -> states [2, 6, 10, 22] (row-2 aliasing at step 3 yields 19)
+    state = torch.zeros(4, nheads, head_dim, ssm_dim, device=device, dtype=dtype)
+    x_steps = torch.tensor(
+        [[1.0, 2.0, 4.0, 8.0], [2.0, 4.0, 8.0, 16.0]], device=device, dtype=dtype
+    )
+    x = x_steps[:, :, None, None].expand(batch_size, runtime_steps, nheads, head_dim).contiguous()
+    dt = torch.ones(batch_size, runtime_steps, nheads, head_dim, device=device, dtype=torch.float32)
+    A = torch.zeros(nheads, head_dim, ssm_dim, device=device, dtype=torch.float32)
+    B = torch.ones(batch_size, runtime_steps, ngroups, ssm_dim, device=device, dtype=dtype)
+    C = torch.zeros(batch_size, runtime_steps, ngroups, ssm_dim, device=device, dtype=dtype)
+    C[..., 0] = 1.0
+    D = torch.zeros(nheads, head_dim, device=device, dtype=torch.float32)
+    dt_bias = torch.zeros(nheads, head_dim, device=device, dtype=torch.float32)
+    state_batch_indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    intermediate_state_indices = torch.tensor([2, 3], device=device, dtype=torch.int32)
+    retrieve_parent_token = torch.tensor(
+        [[-1, 0, 0, 1], [-1, 0, 0, 1]], device=device, dtype=torch.int32
+    )
+
+    sentinel = -9.0
+    inter_kernel = torch.full(
+        (num_cache_rows, storage_steps, nheads, head_dim, ssm_dim),
+        sentinel,
+        device=device,
+        dtype=dtype,
+    )
+    out_kernel = torch.zeros(
+        batch_size, runtime_steps, nheads, head_dim, device=device, dtype=dtype
+    )
+
+    # Pass runtime_steps as cache_steps to verify native Triton still uses allocated strides.
+    selective_state_update(
+        state,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D=D,
+        dt_bias=dt_bias,
+        dt_softplus=False,
+        state_batch_indices=state_batch_indices,
+        out=out_kernel,
+        disable_state_update=True,
+        intermediate_states_buffer=inter_kernel,
+        cache_steps=runtime_steps,
+        intermediate_state_indices=intermediate_state_indices,
+        retrieve_parent_token=retrieve_parent_token,
+    )
+    torch.cuda.synchronize()
+
+    expected_steps = torch.tensor(
+        [[1.0, 3.0, 5.0, 11.0], [2.0, 6.0, 10.0, 22.0]], device=device, dtype=dtype
+    )
+    expected_out = expected_steps[:, :, None, None].expand_as(out_kernel)
+    expected_inter = expected_steps[:, :, None, None, None].expand_as(
+        inter_kernel[2:, :runtime_steps]
+    )
+
+    assert torch.equal(out_kernel, expected_out)
+    assert torch.equal(inter_kernel[2:, :runtime_steps], expected_inter)
+    assert torch.equal(state, torch.zeros_like(state))
+    # Non-target rows (bank 0) and trailing unused step capacity must stay bitwise untouched.
+    assert torch.equal(inter_kernel[:2], torch.full_like(inter_kernel[:2], sentinel))
+    assert torch.equal(
+        inter_kernel[2:, runtime_steps:],
+        torch.full_like(inter_kernel[2:, runtime_steps:], sentinel),
+    )
+
+
+@pytest.mark.cpu_only
+def test_native_triton_rejects_insufficient_intermediate_step_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Native Triton SSU must reject an intermediate buffer narrower than runtime T before launch."""
+    from tensorrt_llm._torch.modules.mamba import selective_state_update as ssu_mod
+
+    class _NoLaunchKernel:
+        def __getitem__(self, _grid):
+            raise RuntimeError("Triton kernel must not launch when intermediate step capacity < T")
+
+    monkeypatch.setattr(ssu_mod, "_selective_scan_update_kernel", _NoLaunchKernel())
+
+    device = "cpu"
+    dtype = torch.bfloat16
+    batch_size, runtime_steps, storage_steps = 1, 3, 2
+    nheads, ngroups, head_dim, ssm_dim = 4, 2, 8, 16
+
+    state = torch.zeros(batch_size, nheads, head_dim, ssm_dim, device=device, dtype=dtype)
+    x = torch.zeros(batch_size, runtime_steps, nheads, head_dim, device=device, dtype=dtype)
+    dt = torch.zeros_like(x, dtype=torch.float32)
+    A = torch.zeros(nheads, head_dim, ssm_dim, device=device, dtype=torch.float32)
+    B = torch.zeros(batch_size, runtime_steps, ngroups, ssm_dim, device=device, dtype=dtype)
+    C = torch.zeros_like(B)
+    out = torch.zeros_like(x)
+    too_short_inter = torch.zeros(
+        batch_size, storage_steps, nheads, head_dim, ssm_dim, device=device, dtype=dtype
+    )
+
+    # Pass cache_steps=runtime_steps so rejection must come from the buffer's actual step dim (2).
+    with pytest.raises(AssertionError, match=r"step dim \(2\) must be >= T \(3\)"):
+        ssu_mod.selective_state_update(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            out=out,
+            disable_state_update=True,
+            intermediate_states_buffer=too_short_inter,
+            cache_steps=runtime_steps,
+        )
