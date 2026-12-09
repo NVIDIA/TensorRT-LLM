@@ -409,7 +409,7 @@ def test_no_hint_and_legacy_request_state_default_to_none() -> None:
 
 def test_executor_admits_hint_snapshot() -> None:
     """Executor admission passes hints into the real GenerationRequest."""
-    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
     executor = MagicMock()
     GenerationExecutor.generate_async(
