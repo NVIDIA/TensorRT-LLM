@@ -77,22 +77,14 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.openai_protocol import (ChatCompletionMessageParam,
-                                                ChatCompletionToolsParam,
-                                                FunctionDefinition,
-                                                InputTokensDetails,
-                                                NamespacedFunctionToolParam,
-                                                OpenAIBaseModel,
-                                                OutputTokensDetails,
-                                                ReasoningAssistantMessage,
-                                                ResponseInputOutputItem,
-                                                ResponsesRequest,
-                                                ResponsesResponse,
-                                                ResponseUsage,
-                                                StreamingResponsesResponse,
-                                                UCompletionRequest,
-                                                UCompletionResponse,
-                                                to_disaggregated_params)
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
+    InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
+    OutputTokensDetails, ReasoningAssistantMessage, ResponseInputOutputItem,
+    ResponsesRequest, ResponsesResponse, ResponseUsage,
+    StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
+    _response_format_text_config_to_guided_decoding_params,
+    to_disaggregated_params)
 from tensorrt_llm.serve.render import (RenderResources,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
@@ -1723,7 +1715,25 @@ async def request_preprocess(
     thinking_budget_processor: bool = True,
 ) -> tuple[PromptInputs, SamplingParams]:
 
+    model_type = (None if use_harmony else
+                  resolve_top_level_model_type(model_config))
+    sampling_params = request.to_sampling_params(
+        default_sampling_params={
+            "stop_token_ids":
+            get_harmony_adapter().get_stop_tokens() if use_harmony else []
+        },
+        reasoning_parser=reasoning_parser,
+        chat_template_kwargs=(None if use_harmony else
+                              reasoning_chat_template_kwargs(
+                                  request, model_type=model_type)),
+    )
+
     prev_response_id = request.previous_response_id
+
+    # TODO: better way to enable metrics
+    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+        sampling_params.return_perf_metrics = True
+
     prev_msgs = []
     if enable_store and prev_response_id is not None:
         prev_msgs = await conversation_store.get_conversation_history(
@@ -1771,22 +1781,14 @@ async def request_preprocess(
             thinking = request.disaggregated_params.resolved_thinking
         if thinking is not None:
             request._resolved_thinking = thinking
-
-    sampling_params = request.to_sampling_params(
-        default_sampling_params={
-            "stop_token_ids":
-            get_harmony_adapter().get_stop_tokens() if use_harmony else []
-        },
-        reasoning_parser=reasoning_parser,
-        chat_template_kwargs=(
-            None if use_harmony else reasoning_chat_template_kwargs(
-                request,
-                model_type=resolve_top_level_model_type(model_config))),
-    )
-
-    # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
-        sampling_params.return_perf_metrics = True
+            if request.text is not None and request.text.format is not None:
+                sampling_params.guided_decoding = (
+                    _response_format_text_config_to_guided_decoding_params(
+                        request.text.format,
+                        reasoning_parser=reasoning_parser,
+                        chat_template_kwargs=reasoning_chat_template_kwargs(
+                            request, model_type=model_type),
+                    ))
 
     if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
         # A multimodal prompt is submitted as text; token ids are decoded.

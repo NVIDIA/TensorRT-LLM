@@ -151,6 +151,7 @@ class TestStructuredOutputDispatch:
             ("kimi_k31", {"effort": "high"}, None, True),
             ("kimi_k31", None, "<|open|>response<|sep|>", False),
             ("kimi_k31", {"effort": "none"}, "<|open|>think<|sep|>", True),
+            ("deepseek_v4", {"effort": "none"}, None, False),
             ("deepseek-r1", {"effort": "none"}, None, True),
         ],
     )
