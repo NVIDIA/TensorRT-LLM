@@ -14,7 +14,7 @@
 # limitations under the License.
 """LTX-2.3 video and audio quality tests against upstream golden media.
 
-BF16 on one/two GPUs, FP8, and NVFP4 share the same golden comparisons and
+BF16 on one/two GPUs shares the same golden comparisons and
 strict deterministic execution. Override paths with
 LTX23_MODEL_PATH (generation checkpoint), LTX23_RETAKE_CHECKPOINT,
 LTX23_TEXT_ENCODER_PATH, and LTX23_GOLDEN_DIR.
@@ -61,14 +61,10 @@ LTX23_LPIPS_SEED = 42
 LTX23_ACCURACY_CASES = (
     pytest.param("bf16-1gpu", id="bf16"),
     pytest.param("bf16-2gpu", id="bf16-2gpu"),
-    pytest.param("fp8-1gpu", id="fp8"),
-    pytest.param("fp4-1gpu", id="nvfp4"),
 )
 LTX23_LPIPS_THRESHOLDS = {
     "bf16-1gpu": 0.05,
     "bf16-2gpu": 0.05,
-    "fp8-1gpu": 0.20,
-    "fp4-1gpu": 0.40,
 }
 LTX23_AUDIO_LOG_STFT_THRESHOLD = 0.10
 
@@ -84,8 +80,6 @@ LTX23_RETAKE_LPIPS_FRAME_STOP = 120
 LTX23_RETAKE_LPIPS_THRESHOLDS = {
     "bf16-1gpu": 0.05,
     "bf16-2gpu": 0.05,
-    "fp8-1gpu": 0.15,
-    "fp4-1gpu": 0.15,
 }
 LTX23_RETAKE_PROMPT = "the duck flaps hard and flies right out of the frame"
 

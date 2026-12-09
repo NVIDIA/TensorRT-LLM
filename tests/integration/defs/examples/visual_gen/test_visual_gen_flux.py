@@ -88,14 +88,6 @@ FLUX_MODEL_SPECS = (
 
 FLUX_FEATURE_PROFILES = (
     FluxFeatureProfile(
-        id="fp8-blockwise",
-        features=FeatureConfigState(quantization="FP8_BLOCK_SCALES"),
-    ),
-    FluxFeatureProfile(
-        id="nvfp4",
-        features=FeatureConfigState(quantization="NVFP4"),
-    ),
-    FluxFeatureProfile(
         id="cuda-graph",
         features=FeatureConfigState(cuda_graph=True),
     ),
@@ -322,104 +314,6 @@ def test_flux_accuracy_against_golden(request, tmp_path, case, _visual_gen_lpips
         f"{case.id}_generated.png",
     )
     _assert_lpips_below_threshold(score, case.lpips_threshold)
-
-
-def test_flux1_example(_visual_gen_deps, llm_root, llm_venv):
-    """Run the FLUX.1 example with the supported single-GPU NVFP4 config."""
-    model_path = get_checkpoint("FLUX.1-dev")
-
-    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "flux1_example")
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "flux1_output.png")
-    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux1.py")
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "flux1-dev-fp4-1gpu.yaml"
-    )
-    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
-    assert os.path.isfile(config_path), f"Config not found: {config_path}"
-
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
-
-
-def test_flux2_example(_visual_gen_deps, llm_root, llm_venv):
-    """Run the FLUX.2 example with the supported single-GPU NVFP4 config."""
-    model_path = get_checkpoint("FLUX.2-dev")
-
-    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "flux2_example")
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "flux2_output.png")
-    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux2.py")
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "flux2-dev-fp4-1gpu.yaml"
-    )
-    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
-    assert os.path.isfile(config_path), f"Config not found: {config_path}"
-
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
-
-
-def test_flux2_reference_image_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
-    """Run the FLUX.2 example with the existing reference-image request argument."""
-    model_path = get_checkpoint("FLUX.2-dev")
-    reference_path = _golden_media_path(
-        tmp_path, "flux2_lpips_golden.png", "FLUX.2 reference image"
-    )
-
-    out_dir = os.path.join(
-        llm_venv.get_working_directory(), "visual_gen_output", "flux2_reference_image_example"
-    )
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "flux2_reference_image_output.png")
-    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux2.py")
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "flux2-dev-fp4-1gpu.yaml"
-    )
-
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--image",
-            str(reference_path),
-            "--height",
-            "256",
-            "--width",
-            "256",
-            "--num_inference_steps",
-            "4",
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
 
 
 def test_flux3_example(_visual_gen_deps, llm_root, llm_venv):

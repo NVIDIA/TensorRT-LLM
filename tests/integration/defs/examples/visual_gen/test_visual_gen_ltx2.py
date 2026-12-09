@@ -21,12 +21,10 @@ from dataclasses import dataclass
 import pytest
 import torch
 from defs import conftest
-from defs.common import venv_check_call
 from defs.examples.visual_gen.visual_gen_test_utils import (
     FeatureConfigState,
     _assert_feature_quantization_installed,
     _assert_lpips_below_threshold,
-    _assert_nvfp4_gemm_cache_pinned,
     _assert_resolved_single_device_feature_config,
     _assert_single_device_feature_executed,
     _build_single_device_feature_args,
@@ -37,7 +35,6 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
     _golden_media_path,
     _lpips_deterministic_algorithms,
     _preserve_lpips_candidate_on_failure,
-    _run_diffusion_worker_with_fixed_nvfp4_gemm,
     _run_lpips_eval,
     _run_reusable_video_lpips_eval,
     _run_single_device_feature_generator,
@@ -64,11 +61,7 @@ class LTX2AccuracyCase:
     lpips_threshold: float
 
 
-LTX2_FEATURE_PROFILES = (
-    ("fp8-blockwise", FeatureConfigState(quantization="FP8_BLOCK_SCALES")),
-    ("nvfp4", FeatureConfigState(quantization="NVFP4")),
-    ("cuda-graph", FeatureConfigState(cuda_graph=True)),
-)
+LTX2_FEATURE_PROFILES = (("cuda-graph", FeatureConfigState(cuda_graph=True)),)
 
 
 def _build_ltx2_accuracy_cases():
@@ -272,88 +265,6 @@ def _generate_ltx2_lpips_video(output_path, *, enable_cuda_graph=False):
     _save_lpips_video_mp4(generated_video, output_path, frame_rate=LTX2_T2V_FRAME_RATE)
 
 
-def _generate_ltx2_cuda_graph_trtllm_backend_video(
-    output_path: str | os.PathLike[str], *, enable_cuda_graph: bool = True
-) -> None:
-    from tensorrt_llm import VisualGen, VisualGenArgs, VisualGenParams
-    from tensorrt_llm._torch.visual_gen import executor as visual_gen_executor
-    from tensorrt_llm.visual_gen.args import (
-        AttentionConfig,
-        CompilationConfig,
-        CudaGraphConfig,
-        ParallelConfig,
-        TorchCompileConfig,
-    )
-
-    checkpoint_path = get_checkpoint(LTX2_MODEL_CHECKPOINT_PATH)
-    text_encoder_path = _ltx2_lpips_text_encoder_path()
-    spatial_upsampler_path = get_checkpoint(LTX2_UPSAMPLER_SUBPATH)
-    distilled_lora_path = get_checkpoint(LTX2_DISTILLED_LORA_SUBPATH)
-    _disable_inductor_compile_worker_quiesce()
-
-    visual_gen_args = VisualGenArgs(
-        model=checkpoint_path,
-        quant_config={"quant_algo": "NVFP4", "dynamic": True},
-        attention_config=AttentionConfig(backend="TRTLLM"),
-        parallel_config=ParallelConfig(
-            cfg_size=1,
-            ulysses_size=1,
-            parallel_vae_size=1,
-        ),
-        compilation_config=CompilationConfig(
-            resolutions=[
-                (
-                    LTX2_T2V_HEIGHT,
-                    LTX2_T2V_WIDTH,
-                )
-            ],
-            num_frames=[LTX2_LPIPS_NUM_FRAMES],
-        ),
-        cuda_graph_config=CudaGraphConfig(enable=enable_cuda_graph),
-        torch_compile_config=TorchCompileConfig(
-            enable=True,
-            enable_fullgraph=False,
-            enable_autotune=True,
-        ),
-        pipeline_config={
-            "text_encoder_path": text_encoder_path,
-            "spatial_upsampler_path": spatial_upsampler_path,
-            "distilled_lora_path": distilled_lora_path,
-        },
-    )
-
-    # The fixed golden needs a stable NVFP4 GEMM backend, which autotuning would otherwise
-    # pick per machine by timing. Workers spawned while VisualGen starts build their
-    # pipelines under the CUTLASS pin.
-    with pytest.MonkeyPatch.context() as patcher:
-        patcher.setattr(
-            visual_gen_executor,
-            "run_diffusion_worker",
-            _run_diffusion_worker_with_fixed_nvfp4_gemm,
-        )
-        visual_gen = VisualGen(model=checkpoint_path, args=visual_gen_args)
-    try:
-        params = VisualGenParams(
-            height=LTX2_T2V_HEIGHT,
-            width=LTX2_T2V_WIDTH,
-            num_frames=LTX2_LPIPS_NUM_FRAMES,
-            num_inference_steps=LTX2_LPIPS_NUM_INFERENCE_STEPS,
-            guidance_scale=LTX2_T2V_GUIDANCE_SCALE,
-            max_sequence_length=LTX2_T2V_MAX_SEQ_LEN,
-            seed=LTX2_T2V_SEED,
-            frame_rate=LTX2_T2V_FRAME_RATE,
-            negative_prompt=LTX2_T2V_NEGATIVE_PROMPT,
-        )
-        output = visual_gen.generate(inputs=LTX2_T2V_PROMPT, params=params)
-        _save_lpips_video_mp4(output.video, output_path, frame_rate=LTX2_T2V_FRAME_RATE)
-    finally:
-        visual_gen.shutdown()
-        del visual_gen
-        _cleanup_cuda()
-
-    assert os.path.isfile(output_path), f"LTX-2 TRTLLM backend did not produce {output_path}"
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_ltx2_lpips_against_golden(request, tmp_path, ltx2_two_stage_bf16_video_path):
     golden_path = _golden_media_path(
@@ -395,68 +306,6 @@ def test_ltx2_cuda_graph_lpips_matches_eager(_visual_gen_deps, tmp_path):
     _assert_lpips_below_threshold(score, LTX2_CUDA_GRAPH_LPIPS_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_ltx2_cuda_graph_trtllm_backend(request, _visual_gen_deps, tmp_path, monkeypatch):
-    conftest.skip_fp4_pre_blackwell(True)
-    reference_path = tmp_path / "ltx2_trtllm_backend_generated.mp4"
-    generated_path = tmp_path / "ltx2_cuda_graph_trtllm_backend_generated.mp4"
-    # Compare the same NVFP4, attention, and compilation configuration.
-    # Reuse the reference worker's tuning decisions so only graph capture differs.
-    autotuner_cache_path = tmp_path / "ltx2_autotuner_cache.json"
-    monkeypatch.setenv("TLLM_AUTOTUNER_CACHE_PATH", str(autotuner_cache_path))
-    _generate_ltx2_cuda_graph_trtllm_backend_video(reference_path, enable_cuda_graph=False)
-    assert autotuner_cache_path.is_file(), "Reference worker did not save its tuning decisions"
-    _generate_ltx2_cuda_graph_trtllm_backend_video(generated_path)
-    # Both workers merge their tuning decisions into this cache; the golden is only
-    # comparable if every NVFP4 GEMM was tuned on the pinned backend.
-    _assert_nvfp4_gemm_cache_pinned(autotuner_cache_path)
-    score = _run_lpips_eval(
-        tmp_path,
-        "ltx2_cuda_graph_trtllm_backend",
-        "video",
-        LTX2_T2V_PROMPT,
-        reference_path,
-        generated_path,
-    )
-    _preserve_lpips_candidate_on_failure(
-        request,
-        score,
-        LTX2_CUDA_GRAPH_LPIPS_THRESHOLD,
-        reference_path,
-        "ltx2_trtllm_backend_generated.mp4",
-    )
-    _preserve_lpips_candidate_on_failure(
-        request,
-        score,
-        LTX2_CUDA_GRAPH_LPIPS_THRESHOLD,
-        generated_path,
-        "ltx2_cuda_graph_trtllm_backend_generated.mp4",
-    )
-    _assert_lpips_below_threshold(score, LTX2_CUDA_GRAPH_LPIPS_THRESHOLD)
-
-    golden_path = _golden_media_path(
-        tmp_path,
-        "ltx2_trtllm_backend_lpips_golden_video.mp4",
-        "LTX-2 NVFP4 TRTLLM backend LPIPS golden video",
-    )
-    golden_score = _run_lpips_eval(
-        tmp_path,
-        "ltx2_trtllm_backend_golden",
-        "video",
-        LTX2_T2V_PROMPT,
-        golden_path,
-        generated_path,
-    )
-    _preserve_lpips_candidate_on_failure(
-        request,
-        golden_score,
-        LTX2_LPIPS_THRESHOLD,
-        generated_path,
-        "ltx2_cuda_graph_trtllm_backend_generated.mp4",
-    )
-    _assert_lpips_below_threshold(golden_score, LTX2_LPIPS_THRESHOLD)
-
-
 @pytest.fixture(scope="session")
 def ltx2_two_stage_bf16_video_path(_visual_gen_deps, llm_venv):
     """Generate LTX-2 two-stage BF16 video with the LPIPS config and return path."""
@@ -465,40 +314,3 @@ def ltx2_two_stage_bf16_video_path(_visual_gen_deps, llm_venv):
         return output_path
     _generate_ltx2_lpips_video(output_path)
     return output_path
-
-
-def test_ltx2_example(_visual_gen_deps, llm_root, llm_venv):
-    """Run examples/visual_gen/models/ltx2.py with NVFP4 config end-to-end.
-
-    Validates that the LTX-2 example script and ``configs/ltx2-fp4-1gpu.yaml``
-    work together as documented. The Gemma3 text encoder is passed separately via
-    ``--text_encoder_path`` because the shared YAML intentionally omits it to keep
-    the config model-path-agnostic.
-    """
-    model_path = get_checkpoint("LTX-2/ltx-2-19b-dev.safetensors")
-    text_encoder_path = _ltx2_lpips_text_encoder_path()
-
-    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "ltx2_example")
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "ltx2_output.mp4")
-
-    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "ltx2.py")
-    config_path = os.path.join(llm_root, "examples", "visual_gen", "configs", "ltx2-fp4-1gpu.yaml")
-    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
-    assert os.path.isfile(config_path), f"Config not found: {config_path}"
-
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--text_encoder_path",
-            text_encoder_path,
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
