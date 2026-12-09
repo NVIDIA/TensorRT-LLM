@@ -846,6 +846,8 @@ class TestRequestVideoDecodeBudget:
 
     # Counted peak bytes of ten 64x64 frames in the default uint8 format.
     TEN_FRAMES_PEAK_BYTES = 10 * 64 * 64 * 3 * 2
+    # Counted bytes of the float32 audio that the stubbed extractor returns.
+    AUDIO_BYTES = 1000 * 4
     # The budget's error, which names the server setting.
     LIMIT_ERROR = r"for this request would exceed \d+ bytes\..*`video\.max_decoded_frame_bytes`"
 
@@ -889,9 +891,35 @@ class TestRequestVideoDecodeBudget:
         tracker.add_data("video", sibling())
         tracker.add_data("video", failing())
         with pytest.raises(ValueError, match="decode failed"):
-            await tracker.retrieve_all_async()
+            await asyncio.wait_for(tracker.retrieve_all_async(), timeout=30)
         budget.cancel.assert_called_once_with()
         assert sibling_cancelled.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_caller_cancels_the_loads_and_the_budget(self) -> None:
+        budget = _chat_utils._DecodedVideoBudget(100)
+        running = budget.reserve(10, 10)
+        tracker = MultimodalDataTracker(model_type=_MM_MODEL_TYPE, decoded_memory_budget=budget)
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def slow_load() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        tracker.add_data("video", slow_load())
+        retrieval = asyncio.create_task(tracker.retrieve_all_async())
+        await asyncio.wait_for(started.wait(), timeout=30)
+        retrieval.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(retrieval, timeout=30)
+        assert cancelled.is_set()
+        with pytest.raises(ValueError, match="cancelled"):
+            running.check_cancelled()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -901,8 +929,18 @@ class TestRequestVideoDecodeBudget:
             ({}, 40, 1, LIMIT_ERROR),
             ({"max_decoded_frame_bytes": 2 * TEN_FRAMES_PEAK_BYTES - 1}, 10, 2, LIMIT_ERROR),
             ({"max_decoded_frame_bytes": None}, 40, 2, None),
+            # The default limit fits the ten frames exactly, so their audio exceeds it.
+            ({"extract_audio": True}, 10, 1, LIMIT_ERROR),
+            ({"extract_audio": True, "max_decoded_frame_bytes": 1 << 30}, 10, 1, None),
         ],
-        ids=["within_default_limit", "over_default_limit", "videos_share_limit", "limit_disabled"],
+        ids=[
+            "within_default_limit",
+            "over_default_limit",
+            "videos_share_limit",
+            "limit_disabled",
+            "audio_shares_limit",
+            "audio_within_limit",
+        ],
     )
     async def test_request_decode_is_bounded(
         self,
@@ -916,6 +954,12 @@ class TestRequestVideoDecodeBudget:
         monkeypatch.setattr(
             _chat_utils, "_DEFAULT_MAX_DECODED_VIDEO_FRAME_BYTES", self.TEN_FRAMES_PEAK_BYTES
         )
+
+        def extract_audio(source, *, decoded_memory_reserver):
+            decoded_memory_reserver(self.AUDIO_BYTES, self.AUDIO_BYTES)
+            return np.zeros(self.AUDIO_BYTES // 4, dtype=np.float32), 16000
+
+        monkeypatch.setattr(media_io, "extract_audio_from_video", extract_audio)
 
         class _StubConfig:
             model_type = _MM_MODEL_TYPE
@@ -933,6 +977,8 @@ class TestRequestVideoDecodeBudget:
             return
         mm_data, _ = await mm_coroutine
         assert [len(video.frames) for video in mm_data["video"]] == [num_frames] * num_videos
+        if server_video_kwargs.get("extract_audio"):
+            assert [video.audio.samples.nbytes for video in mm_data["video"]] == [self.AUDIO_BYTES]
 
 
 class TestMediaIoKwargsLoaderForwarding:
