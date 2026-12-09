@@ -904,6 +904,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         }
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
+            if offload_ok and ratio == 2 and owner not in cand_sources:
+                offload_pieces.setdefault(owner, [])
             max_positions = self.csa2_global_max_positions[owner]
             raw = []
             for request in range(requests):

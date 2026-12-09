@@ -97,7 +97,7 @@ def peer_offload_v2_own_first() -> bool:
 
 
 def peer_offload_v2_timeout_ms() -> int:
-    return _env_int(PEER_OFFLOAD_V2_TIMEOUT_MS_ENV, 5000, 1, 600_000)
+    return _env_int(PEER_OFFLOAD_V2_TIMEOUT_MS_ENV, 30_000, 1, 600_000)
 
 
 def peer_offload_v2_slot_bytes() -> tuple[int, int]:
