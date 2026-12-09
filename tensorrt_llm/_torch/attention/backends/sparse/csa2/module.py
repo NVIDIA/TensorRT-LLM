@@ -519,15 +519,10 @@ class DeepseekV41Attention(nn.Module):
             and self.wq_a.mxfp8_allowed_backends == self.wkv.mxfp8_allowed_backends
         )
 
-    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+    def _can_fuse_prefill_weights(self) -> bool:
         return (
             getattr(self, "_fused_qkv_weight", None) is not None
             and self._fuse_prefill_projection
-            and hidden_states.shape[0] > 0
-            and hidden_states.dtype == torch.bfloat16
-            and not is_torch_compiling()
-            and not _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
-            and not _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             and all(
                 isinstance(linear.quant_method, MXFP8LinearMethod)
                 and linear.quant_method.use_cutlass
@@ -535,6 +530,53 @@ class DeepseekV41Attention(nn.Module):
                 for linear in (self.wq_a, self.wq_b, self.wkv)
             )
         )
+
+    def _can_fuse_prefill_step(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            hidden_states.shape[0] > 0
+            and hidden_states.dtype == torch.bfloat16
+            and not is_torch_compiling()
+            and not _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
+            and not _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
+        )
+
+    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+        return self._can_fuse_prefill_weights() and self._can_fuse_prefill_step(hidden_states)
+
+    def _supports_fused_query_rope(self) -> bool:
+        from .backend import CSA2TrtllmAttention
+
+        backend = self.backend
+        return (
+            isinstance(backend, CSA2TrtllmAttention)
+            and self._fuse_q_rope_projection
+            and self.qk_head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and not self.rotary_emb.is_neox
+            and self.wq_a.weight is not None
+            and self.wq_a.weight.shape[0] % 128 == 0
+            and self.wq_a.weight.shape[0] <= 8192
+            and self._fuse_q_norm_quant
+            and backend.compute_backend == "trtllm"
+            and backend.native_fp8
+            and isinstance(backend.sparse_params, CSA2Params)
+            and not backend.sparse_params.use_packed_sparse_attention
+            and self._can_fuse_prefill_weights()
+            and is_sm_100f()
+        )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the fused query RoPE GEMM and FP8 fixup kernel before serving."""
+        if (
+            max_num_tokens < 1024
+            or not self._supports_fused_query_rope()
+            or self.wq_b.weight is None
+            or not self.wq_b.weight.is_cuda
+        ):
+            return 0
+        from .query_projection import prewarm_query_gemm_rope
+
+        return prewarm_query_gemm_rope(self.wq_b.weight.device, quantize=True, fixup=True)
 
     def _project_query_and_swa(
         self,
@@ -724,6 +766,8 @@ class DeepseekV41Attention(nn.Module):
         q_out: torch.Tensor | None = None,
         fp8_only: bool = False,
         latent_mxfp8: bool = False,
+        swa_publish_target: tuple[torch.Tensor, torch.Tensor] | None = None,
+        swa_published_flag: list[bool] | None = None,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None, torch.Tensor
     ]:
@@ -732,9 +776,16 @@ class DeepseekV41Attention(nn.Module):
         With ``positions``, the Q-B GEMM applies RoPE and writes the BF16 Q into ``q_out``
         (allocated when None) plus its unit-scale E4M3 into ``quant_q`` when given. With
         ``latent_mxfp8`` (and the fused norm), ``qr`` is the normalized latent's MXFP8
-        values and scales, as the index-Q projection consumes it, instead of BF16.
+        values and scales, as the index-Q projection consumes it, instead of BF16. When
+        ``swa_publish_target`` is supplied on SM103, Q-Norm+MXFP8 and SWA K-Norm+RoPE+FP8
+        scatter run in a single fused launch and ``swa_published_flag[0]`` is set to True.
         """
-        from .projection import dense_or_native_mxfp8_gemm, native_mxfp8_gemm, rms_norm_mxfp8
+        from .projection import (
+            dense_or_native_mxfp8_gemm,
+            fused_qnorm_mxfp8_swa_scatter,
+            native_mxfp8_gemm,
+            rms_norm_mxfp8,
+        )
 
         quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
         combined = native_mxfp8_gemm(
@@ -747,14 +798,41 @@ class DeepseekV41Attention(nn.Module):
         rank = self.wq_a.weight.shape[0]
         latent, swa = combined[:, :rank], combined[:, rank:]
         if self._fuse_q_norm_quant and rank % 128 == 0 and rank <= 8192:
-            qr, quantized, scales = rms_norm_mxfp8(
-                latent,
-                self.q_norm.weight,
-                self.q_norm.variance_epsilon,
-                normalized=not latent_mxfp8,
-            )
-            if latent_mxfp8:
+            fused_res = None
+            if (
+                swa_publish_target is not None
+                and latent_mxfp8
+                and positions is not None
+                and not self.rotary_emb.is_neox
+                and rank == 1280
+                and combined.shape[1] == 1792
+            ):
+                swa_pool_t, swa_slots_t = swa_publish_target
+                fused_res = fused_qnorm_mxfp8_swa_scatter(
+                    combined,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    self.kv_norm.weight,
+                    self.kv_norm.variance_epsilon,
+                    positions.reshape(-1).int(),
+                    self.rotary_emb.rotary_cos_sin.view(-1, self.qk_rope_head_dim),
+                    swa_pool_t,
+                    swa_slots_t,
+                )
+            if fused_res is not None:
+                quantized, scales = fused_res
                 qr = quantized, scales
+                if swa_published_flag is not None:
+                    swa_published_flag[0] = True
+            else:
+                qr, quantized, scales = rms_norm_mxfp8(
+                    latent,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    normalized=not latent_mxfp8,
+                )
+                if latent_mxfp8:
+                    qr = quantized, scales
             if positions is not None and fp8_only:
                 from .query_projection import fp8_query_gemm
 
@@ -1831,21 +1909,11 @@ class DeepseekV41Attention(nn.Module):
         # Captured context tiles use generation FMHA instead of the shared Q/KV context scale.
         fused_query = (
             hidden_states.shape[0] >= 1024
-            and self._fuse_q_rope_projection
             and attn_metadata.num_ctx_tokens >= 1024
             and not attn_metadata.is_cuda_graph
-            and self.qk_head_dim == 512
-            and self.qk_rope_head_dim == 64
-            and not self.rotary_emb.is_neox
-            and self.wq_a.weight.shape[0] % 128 == 0
-            and self.wq_a.weight.shape[0] <= 8192
-            and self._fuse_q_norm_quant
-            and self.backend.compute_backend == "trtllm"
-            and self.backend.native_fp8
-            and not self.backend.sparse_params.use_packed_sparse_attention
-            and self._can_fuse_prefill_projection(hidden_states)
+            and self._supports_fused_query_rope()
+            and self._can_fuse_prefill_step(hidden_states)
             and not torch.cuda.is_current_stream_capturing()
-            and is_sm_100f()
         )
         # A direct-decode forward leaves the query RoPE to its attention launch.
         extra_width = 0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk
@@ -1878,7 +1946,7 @@ class DeepseekV41Attention(nn.Module):
             # On this stream: a slot resolution it may launch precedes the side stream's fork.
             attn_metadata.enter_layer(self.layer)
         quant_q = q_amax = None
-        unit_q = touched = False
+        unit_q = touched = swa_fused_done = False
         if fused_query:
             shape = (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim)
             quant_q = torch.empty(shape, dtype=torch.float8_e4m3fn, device=hidden_states.device)
@@ -1903,15 +1971,45 @@ class DeepseekV41Attention(nn.Module):
                 if unit_q
                 else torch.empty(shape, dtype=self.dtype, device=hidden_states.device)
             )
+            swa_publish_target = None
+            latent_mxfp8 = getattr(self, "_mxfp8_query_latent", False)
+            kv_mgr = attn_metadata.kv_cache_manager
+            has_swa_fn = getattr(kv_mgr, "has_swa_cache", None)
+            get_swa_fn = getattr(kv_mgr, "get_swa_buffer", None)
+            from .projection import _sm103_norm_quant_supported
+
+            if (
+                latent_mxfp8
+                and not self.rotary_emb.is_neox
+                and self.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
+                and attn_metadata.num_ctx_tokens == shape[0]
+                and callable(has_swa_fn)
+                and callable(get_swa_fn)
+                and has_swa_fn(self.layer.layer_idx)
+                and _sm103_norm_quant_supported()
+                and self.layer.layer_idx >= getattr(attn_metadata, "csa2_query_layer_start", 0)
+                and self.layer.layer_idx > getattr(attn_metadata, "_csa2_last_layer", -1)
+            ):
+                attn_metadata.resolve_swa_slots()
+                swa_publish_target = (
+                    get_swa_fn(self.layer.layer_idx),
+                    attn_metadata.csa2_swa_write_slots[self.layer.layer_idx],
+                )
             # Only the index-Q projection reads the normalized latent, as MXFP8 operands.
+            swa_pub_flag = [False]
             qr, _, swa = self._project_prefill_query_and_swa(
                 hidden_states,
                 positions=positions,
                 quant_q=quant_q,
                 q_out=q,
                 fp8_only=unit_q,
-                latent_mxfp8=getattr(self, "_mxfp8_query_latent", False),
+                latent_mxfp8=latent_mxfp8,
+                swa_publish_target=swa_publish_target,
+                swa_published_flag=swa_pub_flag,
             )
+            swa_fused_done = swa_pub_flag[0]
+            if swa_fused_done:
+                attn_metadata.enter_layer(self.layer)
         else:
             # The direct decode attends the BF16 Q and applies its RoPE itself.
             fp8_query = (
@@ -2074,7 +2172,7 @@ class DeepseekV41Attention(nn.Module):
             query_rope=(positions.reshape(-1), self.rotary_emb.rotary_cos_sin) if direct else None,
             output_rope=rotated_back,
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
-            rows_published=publish_rows,
+            rows_published=publish_rows or swa_fused_done,
         )
         if unit_q and output_fp8 is not None:
             # The fused context kernel writes the O-A input instead of the BF16 output.
