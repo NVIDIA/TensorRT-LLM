@@ -8696,24 +8696,17 @@ def stage_shared_rows(
         )
 
     prev_format = getattr(metadata, "_csa2_shared_format", None)
-    use_v3 = (
-        dec_bank_v3
-        and has_main
-        and (compact or prev_format == "v3")
-        and can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count)
-    )
-    decode_v3 = None
-    if use_v3:
-        main_base, need_wl = int(1 + plan.swa_rows), _dec_bank_v3_wl_cap(plan.main_rows, count)
-        p, m = plan, metadata
-        if not _wl_ready(m, device, need_wl):
-            if not compact:
-                use_v3 = False
-            else:
-                m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
-                m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
-                m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
-                m._csa2_wl_cap, reuse_main = need_wl, False
+    use_v3 = dec_bank_v3 and has_main and (compact or prev_format == "v3")
+    use_v3 = use_v3 and can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count)
+    decode_v3, p, m, main_base = None, plan, metadata, int(1 + plan.swa_rows)
+    if use_v3 and not _wl_ready(m, device, need_wl := _dec_bank_v3_wl_cap(p.main_rows, count)):
+        if not compact:
+            use_v3 = False
+        else:
+            m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
+            m._csa2_wl_cap, reuse_main = need_wl, False
     if use_v3:
         reuse_main = reuse_main and (not compact or prev_format == "v3")
         m._csa2_shared_format = None
@@ -8733,19 +8726,19 @@ def stage_shared_rows(
                 vis, logical = _as_int64(vis).contiguous(), main_logical
                 ok_s = main_slots is not None and main_slots.dtype == torch.int64
                 slots = main_slots if ok_s else _constant_zeros(device, (1, 1), torch.int64)
-            ro = [main_pool, swa_slots, logical, slots, p.query_positions, tbl]
-            ro += [p.query_requests, p.swa_first, p.swa_floors, p.swa_offsets, p.main_offsets, vis]
+            ro = [main_pool, swa_slots, logical, slots, p.query_positions, tbl, p.query_requests]
+            ro += [p.swa_first, p.swa_floors, p.swa_offsets, p.main_offsets, vis]
             dims = [int(bank.shape[0]), main_base, int(swa_pool.shape[0]), int(ps), int(mp)]
             dims += [int(p.num_requests), int(capacity), int(p.window)]
             outs = (p.swa_starts, selected, m.prepared_indices, m.prepared_lens)
             wl = (m._csa2_wl_rows, m._csa2_wl_slots, m._csa2_wl_meta)
             op_c = torch.ops.trtllm.csa2_shared_compact_wl_v3
-            op_c(ro, *outs, *wl, dims, bool(reuse_main), bool(premapped))
+            op_c(ro, *outs, *wl, dims, bool(reuse_main), premapped)
 
         def decode_v3():
             ro = [swa_pool, main_pool, swa_pages, main_pages, p.swa_starts, p.swa_offsets]
-            ro += [p.main_offsets, selected, m._csa2_wl_rows, m._csa2_wl_slots]
-            ro += [quant, q_dequant, kv_scale_quant_orig]
+            ro += [p.main_offsets, selected, m._csa2_wl_rows, m._csa2_wl_slots, quant, q_dequant]
+            ro.append(kv_scale_quant_orig)
             dims = [main_base, int(p.swa_page_size), int(p.main_page_size), int(p.num_requests)]
             dims += [int((not compact) or reuse_main), int(parity)]
             outs = (m._csa2_wl_meta, bank, m.mla_bmm1_scale, m.mla_bmm2_scale)

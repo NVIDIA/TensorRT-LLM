@@ -57,6 +57,18 @@ inline int32_t pow2Shift(int64_t v)
 }
 
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
+__device__ __forceinline__ int32_t ldRelaxedGpu(int32_t const* p)
+{
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void stRelaxedGpu(int32_t* p, int32_t v)
+{
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
 __device__ __forceinline__ void stgV8(void* ptr, U32x8 const& r)
 {
     asm volatile("st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"l"(ptr), "r"(r.v[0]), "r"(r.v[1]), "r"(r.v[2]),
@@ -240,8 +252,10 @@ __launch_bounds__(256) __global__ void prefixGatherFusedV4Kernel(PrefixGatherV4P
         int32_t const* const dp = p.descriptors + i64(findPiece(p.descriptors, p.pieces, 4, r)) * 5;
         int32_t const width = __ldg(dp + 1), start = __ldg(dp + 2);
         i64 const q = i64(__ldg(dp + 3)) + (r - __ldg(dp + 4)), n = p.rows, r64 = r;
-        i64 const vis = p.visibleInt32 ? i64(__ldg(static_cast<int32_t const*>(p.visible) + q))
-                                       : __ldg(static_cast<i64 const*>(p.visible) + q);
+        i64 const vis = (q >= 0 && q < p.visibleLen)
+            ? (p.visibleInt32 ? i64(__ldg(static_cast<int32_t const*>(p.visible) + q))
+                              : __ldg(static_cast<i64 const*>(p.visible) + q))
+            : 0LL;
         int32_t const end = int32_t(min(i64(width), max(i64{0}, vis)));
         p.rowsOut[r64] = start, p.rowsOut[n + r64] = start + end, p.rowsOut[2 * n + r64] = end,
         p.rowsOut[3 * n + r64] = width, p.rowsOut[4 * n + r64] = 0;
@@ -283,7 +297,7 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
                       br = swaBeg + (pos - p.swaWidth + 1 + col) - swaStart;
             bool const ok = reqOk && col < p.swaWidth && sl >= 0 && sl < swaCap && br >= swaBeg && br < swaEnd;
             if (ok)
-                p.selected[br] = 1;
+                stRelaxedGpu(p.selected + br, 1);
             total = emitBallot(ok, br, total, below, cap32, idxRow);
         }
         i64 const domain = mainEnd - mainBeg, limit = min(__ldg(p.p64[5] + q), maxPos);
@@ -310,7 +324,7 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
                 bool const ok = reqOk && lg >= 0 && lg < domain && sl >= 0 && sl < p.mainCapacity;
                 if (ok)
                 {
-                    int32_t cur = p.selected[br];
+                    int32_t cur = ldRelaxedGpu(p.selected + br);
                     if ((cur & kSelBit) == 0 && ((cur = atomicOr(p.selected + br, kSelBit)) & kSelBit) == 0)
                     {
                         uint4 const* const p4 = reinterpret_cast<uint4 const*>(p.mainPool + sl * p.mainStride + 256);
@@ -326,7 +340,7 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
                         if (int32_t const pw = atomicAdd(&p.wl[2][0], 1); pw < p.wlCap && sl < 0x7FFFFFFFLL)
                             p.wl[0][pw] = int32_t(br), p.wl[1][pw] = int32_t(sl);
                         else
-                            p.wl[2][3] = 1;
+                            stRelaxedGpu(&p.wl[2][3], 1);
                     }
                     mainWord = max(mainWord, cur & kScaleMask);
                 }
@@ -337,7 +351,11 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
         for (int32_t col = clamped + lane; col < cap32; col += 32)
             idxRow[col] = -1;
         if (lane == 0)
-            idxRow[0] = (clamped < 1) ? 0 : idxRow[0], p.lengths[q] = max(clamped, 1);
+        {
+            if (clamped < 1)
+                idxRow[0] = 0;
+            p.lengths[q] = max(clamped, 1);
+        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
@@ -421,13 +439,17 @@ __launch_bounds__(256) __global__
         stgV8(p.bank + row * 512LL + firstCh, out);
     }
 
-    if (!overflow)
+    bool const ovf = overflow != 0 || wlCnt < 0 || wlCnt > p.wlCap || wlDec < 0 || wlDec > p.wlCap;
+    if (!ovf)
         for (int32_t idx = (scaleChanged ? 0 : wlDec) + int32_t(blockIdx.x) * 16 + hw; idx < wlCnt;
              idx += int32_t(strideRows))
-            stgV8(p.bank + i64(__ldg(p.wlRows + idx)) * 512LL + firstCh,
-                decodeMainRow32(
-                    p.mainPool + i64(__ldg(p.wlSlots + idx)) * p.mainStride, slane, qpow2, premul, qpair, quant));
-    else if (scaleChanged || wlCnt > wlDec)
+        {
+            i64 const br = __ldg(p.wlRows + idx), sl = __ldg(p.wlSlots + idx);
+            if (br >= 0 && br < p.rows && sl >= 0 && sl < p.mainCapacity)
+                stgV8(p.bank + br * 512LL + firstCh,
+                    decodeMainRow32(p.mainPool + sl * p.mainStride, slane, qpow2, premul, qpair, quant));
+        }
+    else if (scaleChanged || wlCnt > wlDec || wlCnt < 0 || wlDec < 0)
     {
         int32_t mrh = -1;
         i64 meh = -1;

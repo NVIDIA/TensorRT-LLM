@@ -95,10 +95,11 @@ void csa2PrefixGatherV4(at::Tensor const& pages, at::Tensor const& tbl, at::Tens
     chkC(dev, k, {{&pages, at::kByte, 0}, {&desc, at::kInt, 0}, {&sOut, at::kInt, tk}, {&rOut, at::kInt, 0}});
     c10::cuda::CUDAGuard const guard(dev);
     int64_t const cap = (static_cast<int64_t>(pages.numel()) * pages.element_size()) / (4LL * 64LL * 17LL) * 64LL;
-    csa2::runPrefixGatherV4({ptr<uint32_t const>(pages), ptr<int32_t const>(tbl), ptr<int32_t const>(desc),
-                                vis.data_ptr(), ptr<uint32_t>(kOut), ptr<int32_t>(sOut), ptr<int32_t>(rOut),
-                                ptr<uint8_t>(vOut), i32(desc.size(0), k), i32(tbl.size(0), k), i32(tbl.size(1), k),
-                                i32(ps, k), i32(rOut.size(1), k), tStr, maxPos, cap, tk, vis.scalar_type() == at::kInt},
+    csa2::runPrefixGatherV4(
+        {ptr<uint32_t const>(pages), ptr<int32_t const>(tbl), ptr<int32_t const>(desc), vis.data_ptr(),
+            ptr<uint32_t>(kOut), ptr<int32_t>(sOut), ptr<int32_t>(rOut), ptr<uint8_t>(vOut), i32(desc.size(0), k),
+            i32(tbl.size(0), k), i32(tbl.size(1), k), i32(ps, k), i32(rOut.size(1), k), tStr, maxPos, cap, tk,
+            vis.numel(), vis.scalar_type() == at::kInt},
         at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -166,7 +167,7 @@ void csa2SharedDecodeWlV3(std::vector<at::Tensor> const& ro, at::Tensor& wlM, at
         {ptr<float const>(ro[10]), ptr<float const>(ro[11]), ptr<float const>(ro[12])}, ptr<int32_t>(wlM),
         ptr<int32_t>(mSc), ptr<uint8_t>(bank), ptr<float>(bmm1), ptr<float>(bmm2), ptr<uint32_t>(cnt),
         {d[0], d[1], d[2], d[3], d[4], d[5]}, sp.size(0), sp.stride(0), mp.size(0), mp.stride(0), swStr, mnStr,
-        i32(rows, k), i32(swp.size(1), k), i32(mnp.size(1), k), static_cast<float>(smScale)};
+        i32(rows, k), i32(swp.size(1), k), i32(mnp.size(1), k), i32(ro[8].numel(), k), static_cast<float>(smScale)};
     csa2::runSharedDecodeWlV3(p, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

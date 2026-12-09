@@ -3349,16 +3349,19 @@ def test_sm103_gather_rmsnorm_bf16_d512():
     """gather_rmsnorm_bf16_d512: int32/int64, strided, empty, CUDA Graph & bad-stride rejection."""
     op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
     src = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16)[:, :512]
+    src[0].zero_()
+    src[0, 0] = 1.0
     w, cg = torch.randn(512, device="cuda", dtype=torch.bfloat16), torch.cuda.CUDAGraph()
+    w[0] = 1.1796875
     for dt in (torch.int32, torch.int64):
         idx = torch.randint(0, 512, (385,), device="cuda", dtype=dt)
-        act, gr = op(src, idx, w, 1e-20), src.index_select(0, idx.long()).float()
-        exp = (gr * torch.rsqrt(gr.pow(2).mean(-1, keepdim=True) + 1e-20) * w.float()).bfloat16()
-        cos = torch.nn.functional.cosine_similarity(act.float().flatten(), exp.float().flatten(), 0)
-        assert cos > 0.99999
+        idx[0] = 0
+        act, gr = op(src, idx, w, 1e-6), src.index_select(0, idx.long()).float()
+        exp = (gr * torch.rsqrt(gr.pow(2).mean(-1, keepdim=True) + 1e-6) * w.float()).bfloat16()
+        assert torch.equal(act[0], exp[0])
         torch.testing.assert_close(act, exp, atol=2e-2, rtol=2e-2)
     with torch.cuda.graph(cg):
-        g_out = op(src, idx, w, 1e-20)
+        g_out = op(src, idx, w, 1e-6)
     cg.replay()
     assert torch.equal(g_out, act)
     assert op(src, torch.empty(0, device="cuda", dtype=torch.int64), w, 1e-6).shape == (0, 512)

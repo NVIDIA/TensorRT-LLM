@@ -1273,20 +1273,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     mr = self.shared_plan.main_rows
                     owner_serial = (sg[0], sg[2], idx_id, ep, count, mp.data_ptr(), mr)
             compact = serial is None or serial != getattr(self, "_csa2_shared_serial", None)
-            plan, sp, swp, mp = (
-                self.shared_plan,
-                self.shared_pool,
-                inputs.swa_pool,
-                inputs.main_pool,
+            plan, sp = self.shared_plan, self.shared_pool
+            dec_bank_v3 = can_use_dec_bank_v3(
+                sp, inputs.swa_pool, inputs.main_pool, plan, self, count
             )
-            dec_bank_v3 = can_use_dec_bank_v3(sp, swp, mp, plan, self, count)
             prev_fmt = getattr(self, "_csa2_shared_format", None)
             prev_own = getattr(self, "_csa2_shared_owner_serial", None)
             reuse_main = compact and dec_bank_v3 and prev_fmt == "v3" and owner_serial == prev_own
             reuse_main = reuse_main and owner_serial is not None
-            self._csa2_shared_serial, self._csa2_shared_owner_serial = serial, owner_serial
             prev_p = getattr(self, "_csa2_shared_parity", 0)
-            self._csa2_shared_parity = 0 if (compact and not reuse_main) else 1 - prev_p
+            next_p = 0 if (compact and not reuse_main) else 1 - prev_p
+            self._csa2_shared_serial = self._csa2_shared_owner_serial = None
             stage_shared_rows(
                 inputs.swa_pool,
                 inputs.swa_indices,
@@ -1302,10 +1299,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 softmax_scale=softmax_scale,
                 scale=self.__dict__.pop("_csa2_deferred_scale", None),
                 compact=compact,
-                parity=self._csa2_shared_parity,
+                parity=next_p,
                 reuse_main=reuse_main,
                 dec_bank_v3=dec_bank_v3,
             )
+            self._csa2_shared_serial, self._csa2_shared_owner_serial = serial, owner_serial
+            self._csa2_shared_parity = next_p
             return
         bank_extra = 0
         if bank:

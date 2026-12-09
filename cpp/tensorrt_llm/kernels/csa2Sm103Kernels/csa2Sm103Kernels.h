@@ -38,7 +38,7 @@ struct PrefixGatherV4Params
     int32_t *scalesOut, *rowsOut;
     uint8_t* validOut;
     int32_t pieces, tableRows, columns, pageSize, rows;
-    int64_t tableStride, maxPositions, capacity, totalKeys;
+    int64_t tableStride, maxPositions, capacity, totalKeys, visibleLen;
     bool visibleInt32;
 };
 
@@ -66,7 +66,7 @@ struct SharedDecodeWlV3Params
     float *bmm1Scale, *bmm2Scale;
     uint32_t* counter;
     int64_t d[6], swaCapacity, swaStride, mainCapacity, mainStride, swaPageStride, mainPageStride;
-    int32_t rows, swaPageCols, mainPageCols;
+    int32_t rows, swaPageCols, mainPageCols, wlCap;
     float softmaxScale;
 };
 

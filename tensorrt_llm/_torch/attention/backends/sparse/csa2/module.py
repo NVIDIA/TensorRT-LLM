@@ -1198,15 +1198,22 @@ class DeepseekV41Attention(nn.Module):
         ok_m = get_idx is not None and getattr(comp, "ratio", None) == 1
         ok_m = ok_m and getattr(comp, "head_dim", None) == 512 and not neox
         if ok_m and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2:
-            w, cand = comp.norm.weight, get_idx(self.layer.layer_idx, x, global_hidden_states)
-            ok_w = w.is_cuda and w.device == x.device and w.dtype == torch.bfloat16
-            ok_w = ok_w and w.is_contiguous() and w.numel() == 512 and w.data_ptr() % 16 == 0
-            ok_i = cand is not None and cand.is_cuda and cand.device == x.device
-            ok_i = ok_i and cand.is_contiguous() and cand.dim() == 1
-            ok_i = ok_i and cand.dtype in (torch.int32, torch.int64)
-            if ok_w and ok_i and cand.numel() >= int(0.65 * x.shape[0]):
-                from .kernel import sm103_aux_supported
+            from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE, RMSNorm
 
+            from .compressor import COMPRESS_DECODE_MAX_ROWS
+            from .kernel import sm103_aux_supported
+
+            norm, cand = comp.norm, get_idx(self.layer.layer_idx, x, global_hidden_states)
+            ok = IS_FLASHINFER_AVAILABLE and isinstance(norm, RMSNorm) and not norm.use_gemma
+            ok = ok and not norm.use_cuda_tile and norm.nvfp4_scale is None
+            ok = ok and not norm.fp8_per_token_out and norm.fp8_scale is None
+            w = norm.weight if ok else None
+            ok = w is not None and w.is_cuda and w.device == x.device and w.is_contiguous()
+            ok = ok and w.dtype == torch.bfloat16 and w.numel() == 512 and w.data_ptr() % 16 == 0
+            ok = ok and cand is not None and cand.is_cuda and cand.device == x.device
+            ok = ok and cand.is_contiguous() and cand.dim() == 1
+            n_sel = cand.numel() if ok and cand.dtype in (torch.int32, torch.int64) else 0
+            if n_sel > COMPRESS_DECODE_MAX_ROWS and n_sel >= int(0.65 * x.shape[0]):
                 if sm103_aux_supported(x.device.index):
                     return None, cand
         return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None
@@ -1893,16 +1900,12 @@ class DeepseekV41Attention(nn.Module):
             if self.layer.mode == CSA2Mode.FULL
             else None
         )
-        global_source, global_source_indices = (
+        global_source, gi = (
             self._select_global_inputs(hidden_states, attn_metadata, global_hidden_states)
             if self.compressor is not None and not precomputed
             else (None, None)
         )
-        aux_kw = (
-            {"global_source_indices": global_source_indices}
-            if global_source_indices is not None
-            else {}
-        )
+        aux_kw = {"global_source_indices": gi} if gi is not None else {}
         overlap = (
             self.aux_stream is not None
             and do_multi_stream()
@@ -1930,7 +1933,7 @@ class DeepseekV41Attention(nn.Module):
                 index_ready = self._descriptors_done
             if (
                 self.layer.mode == CSA2Mode.FULL
-                and (global_source is not None or global_source_indices is not None)
+                and (global_source is not None or gi is not None)
                 and attn_metadata.num_ctx_tokens == 0
             ):
                 # The index weights and the paged indexer descriptors need neither each other
@@ -1954,14 +1957,9 @@ class DeepseekV41Attention(nn.Module):
                     self._weights_done.record()
             with torch.cuda.stream(self.aux_stream):
                 self._prepare_start.wait()
-                for tensor in (
-                    hidden_states,
-                    global_source,
-                    global_source_indices,
-                    compressed_positions,
-                ):
-                    if tensor is not None:
-                        tensor.record_stream(self.aux_stream)
+                for t in (hidden_states, global_source, gi, compressed_positions):
+                    if t is not None:
+                        t.record_stream(self.aux_stream)
                 auxiliary = self._prepare_auxiliary(
                     hidden_states,
                     global_source,
