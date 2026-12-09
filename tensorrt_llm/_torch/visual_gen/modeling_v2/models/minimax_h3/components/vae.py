@@ -36,6 +36,7 @@ from ..ops.vae import (
     h3_vae_scale_res_rmsnorm,
     h3_vae_swiglu,
 )
+from ..ops.vae_fp8_conversion import prepare_fp8_decoder
 from ..packing import (
     MINIMAX_H3_PIXEL_MEAN,
     MINIMAX_H3_PIXEL_STD,
@@ -45,6 +46,108 @@ from ..packing import (
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 
 _ROPE_CACHE_MAX_ENTRIES = 16
+_SUPPORTED_VAE_CAPABILITIES = frozenset(((10, 3), (10, 7)))
+_DEFAULT_VAE_GRAPH_MAX_SHAPES = 2
+_VAE_FP8_TILE = (16, 1024, 8)
+_VAE_FP8_QTILE_U1 = (32, 8, 8)
+_VAE_FP8_QTILE_U4 = (64, 4, 8)
+
+
+def _is_supported_fp8_vae_cuda(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in _SUPPORTED_VAE_CAPABILITIES
+    )
+
+
+def configure_u4_video_vae_pre_load(
+    vae, device: torch.device, *, max_shapes: int | None = None
+) -> bool:
+    """Enable VAE decoder chunk CUDA graphs on SM103/SM107 before ``super().post_load_weights()``."""
+    if vae is None or not _is_supported_fp8_vae_cuda(device):
+        return False
+    shapes = int(_DEFAULT_VAE_GRAPH_MAX_SHAPES if max_shapes is None else max_shapes)
+    vae.decoder_graph_max_shapes = shapes
+    logger.info(f"MiniMax-H3 FP8 U4 VAE decoder_graph_max_shapes={shapes}")
+    return True
+
+
+def configure_u4_video_vae_post_load(
+    vae,
+    device: torch.device,
+    *,
+    ulysses_size: int = 4,
+    enable_fp8: bool = True,
+) -> bool:
+    """Convert Video VAE decoder transformer Linears to tiled FP8 on SM103/SM107 after weights load."""
+    if not enable_fp8 or vae is None or not _is_supported_fp8_vae_cuda(device):
+        return False
+    if getattr(vae.decoder, "_h3_fp8_prepared", False):
+        return True
+    if getattr(vae.decoder, "_fused_vae_norms_installed", False):
+        raise ValueError("FP8 VAE preparation requires the original separate Q/K/V modules")
+    qtile = _VAE_FP8_QTILE_U4 if int(ulysses_size) >= 4 else _VAE_FP8_QTILE_U1
+    prepare_fp8_decoder(vae.decoder, mlp_tile=_VAE_FP8_TILE, q_tile=qtile)
+    vae.decoder._h3_fp8_prepared = True
+    logger.info(f"MiniMax-H3 FP8 U4 Video VAE decoder converted to FP8 (ulysses={ulysses_size})")
+    return True
+
+
+class AudioDecodeGraph:
+    """Bounded per-shape CUDA graph replay wrapper for Audio VAE decode (bitwise exact)."""
+
+    def __init__(self, original, *, max_shapes: int = 2):
+        self._original = original
+        self._max_shapes = int(max_shapes)
+        self._cache: dict[tuple, tuple[torch.Tensor, torch.cuda.CUDAGraph, torch.Tensor]] = {}
+
+    def __call__(self, latent: torch.Tensor, *, return_dict: bool = True):
+        if (
+            return_dict is not False
+            or not latent.is_cuda
+            or torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return self._original(latent, return_dict=return_dict)
+        stream = torch.cuda.current_stream(latent.device)
+        if stream.cuda_stream == 0:
+            return self._original(latent, return_dict=return_dict)
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
+        key = (
+            tuple(latent.shape),
+            latent.dtype,
+            latent.device,
+            stream.cuda_stream,
+            autocast_enabled,
+            autocast_dtype,
+        )
+        entry = self._cache.get(key)
+        if entry is None:
+            if len(self._cache) >= self._max_shapes:
+                return self._original(latent, return_dict=return_dict)
+            buf = latent.clone()
+            self._original(buf, return_dict=False)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                (out,) = self._original(buf, return_dict=False)
+            entry = (buf, graph, out)
+            self._cache[key] = entry
+        buf, graph, out = entry
+        buf.copy_(latent)
+        graph.replay()
+        return (out.clone(),)
+
+
+def install_audio_vae_cuda_graph(audio_vae, device: torch.device) -> bool:
+    """Wrap ``audio_vae.decode`` with per-shape CUDA graph replay on SM103/SM107."""
+    if audio_vae is None or not _is_supported_fp8_vae_cuda(device):
+        return False
+    if isinstance(getattr(audio_vae, "decode", None), AudioDecodeGraph):
+        return True
+    audio_vae.decode = AudioDecodeGraph(audio_vae.decode)
+    logger.info("MiniMax-H3 FP8 Audio VAE CUDA graph replay enabled")
+    return True
 
 
 class MiniMaxH3FusedVideoAttnProcessor:
@@ -532,14 +635,33 @@ def install_fused_vae_ffn(
     return selected
 
 
-def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool = True) -> None:
+def _prepare_vae_decoder(
+    vae: TiledAutoencoderKLMiniMaxH3,
+    *,
+    cache_rope: bool = True,
+    fp8_ulysses_size: int | None = None,
+    fp8_tiling: bool = False,
+) -> None:
     """Prepare the FP16 video decoder, install fused CuTe-DSL/Triton/QuACK kernels, and calibrate tile batches."""
     vae.decoder._cache_rope_tables = cache_rope
     for module in vae.decoder.modules():
         if isinstance(module, torch.nn.Linear):
             module.to(torch.float16)
-    install_fused_vae_norms(vae.decoder, cross_block_fusion=True)
-    install_fused_vae_ffn(vae.decoder, backend="auto", tuned=False)
+    if fp8_ulysses_size is None:
+        install_fused_vae_norms(vae.decoder, cross_block_fusion=True)
+        install_fused_vae_ffn(vae.decoder, backend="auto", tuned=False)
+    else:
+        device = next(vae.decoder.parameters()).device
+        configure_u4_video_vae_pre_load(vae, device)
+        if not configure_u4_video_vae_post_load(vae, device, ulysses_size=fp8_ulysses_size):
+            raise ValueError("The admitted FP8 scenario requires a resident SM103/SM107 VAE")
+        if fp8_ulysses_size == 1 or fp8_tiling:
+            vae.enable_tiling(
+                tile_sample_min_height=288,
+                tile_sample_min_width=272,
+                tile_sample_min_overlap_height=32,
+                tile_sample_min_overlap_width=32,
+            )
     vae.calibrate_tile_decode_memory()
 
 

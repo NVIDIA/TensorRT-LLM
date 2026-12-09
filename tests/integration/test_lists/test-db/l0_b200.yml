@@ -615,6 +615,12 @@ l0_b200:
       backend: pytorch
   tests:
   # ------------- PyTorch tests ---------------
+  # Full H3 producer row/tile matrices complement the smaller pre-merge op tests.
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_h3_scenario_fused_fp8_qk.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_h3_scenario_fused_out_a2a.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_h3_scenario_fused_out_quant.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_h3_scenario_fused_quant.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_h3_scenario_vae_decoder_fp8.py
   # Covered by H100 pre_merge for primary HW-agnostic signal; keep B200 runtime
   # canary in post_merge for CUDA IPC / virtual memory / profiling paths.
   - unittest/_torch/misc
@@ -766,3 +772,21 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe
   - unittest/_torch/flashinfer/test_trtllm_flashinfer_symbol_collision.py
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+      - '*b100*'
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: pytorch
+  tests:
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_nvfp4_producers.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_qkv.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cudnn_fp8_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u4_transport.py::test_quantize_static_fp8_and_unpack_u4_output_match_reference

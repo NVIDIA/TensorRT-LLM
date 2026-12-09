@@ -46,6 +46,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
     f"{_TORCH}.utils.get_model_extra_attrs",
+    f"{_TORCH}.utils.Fp4QuantizedTensor",
     f"{_TORCH}.utils.last_positive_power_of_2",
     f"{_V2}._native.load_native_op",
     "tensorrt_llm._utils.get_sm_version",
