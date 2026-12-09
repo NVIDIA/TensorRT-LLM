@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Four GB200 GPUs; long prefix reuse with up to 40 outstanding requests.
+# The snapshot offset is in input tokens and should match the reusable prefix.
+modeling_v2: require
+trust_remote_code: true
+tensor_parallel_size: 4
+moe_expert_parallel_size: 4
+enable_attention_dp: true
+max_batch_size: 40
+max_seq_len: 98304
+max_num_tokens: 4096
+enable_chunked_prefill: true
+stream_interval: 10
+num_postprocess_workers: 4
+cuda_graph_config:
+  max_batch_size: 40
+  batch_sizes:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 14
+  - 15
+  - 16
+  - 17
+  - 18
+  - 19
+  - 20
+  - 21
+  - 22
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+  - 28
+  - 29
+  - 30
+  - 31
+  - 32
+  - 40
+  enable_padding: true
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+  free_gpu_memory_fraction: 0.6
+  mamba_ssm_cache_dtype: float16
+  mamba_ssm_stochastic_rounding: true
+  mamba_ssm_philox_rounds: 5
+  avg_seq_len: 89195
+  mamba_state_config:
+    additional_snapshot_offsets_from_start:
+    - 80352
+  dtype: fp8
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 5
+  use_rejection_sampling: true
+  rejection_sample_method: standard
+per_request_spec_decode_stats: true
+moe_config:
+  backend: CUTEDSL
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens:
+- 256
+- 512
+- 1024
+- 2048
+- 4096
+env_overrides:
+  TRTLLM_USE_MAMBA_REPLAY: "1"
+  TRTLLM_USE_MAMBA_FI_SSD: "0"
+  TRTLLM_ULTRA_CAKE_SSD: "1"
+  FLASHINFER_CAKE_SSD_CHUNK_PARALLEL: auto
+  TRTLLM_ULTRA_MTP_ROW_PICK: "1"
+  TRTLLM_ULTRA_MTP_INPUT_FUSION: "1"
+  TRTLLM_ULTRA_MAMBA_NORM_FP8: "1"
+  TRTLLM_ULTRA_SHARED_RELU2_FP8: "1"
+  TRTLLM_ULTRA_SSM_INIT_FUSION: "1"

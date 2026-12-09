@@ -306,7 +306,9 @@ def test_mtp_input_fusion_flag_defaults_off_and_is_read_once(monkeypatch) -> Non
         moe_intermediate_size=5120,
     )
     mapping = SimpleNamespace(moe_ep_size=4, moe_ep_rank=3)
-    config = SimpleNamespace(pretrained_config=cfg, mapping=mapping)
+    config = SimpleNamespace(
+        pretrained_config=cfg, mapping=mapping, moe_backend_requested="CUTLASS"
+    )
     with torch.device("meta"):
         off = mtp.UltraMtpLayer(config, layer_idx=3)
     assert off.input_fusion is False

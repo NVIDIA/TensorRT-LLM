@@ -36,6 +36,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.distributed import allgather as allgather_payloads
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -59,6 +60,10 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.moe.cute_dsl_nvfp4_mo
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.moe.fp4_block_scale_moe_relu2 import (  # noqa: E501
     ACT_TYPE_RELU2,
     fp4_block_scale_moe_relu2,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.moe_add_rmsnorm import (
+    can_fuse_moe_add_rmsnorm,
+    moe_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.norm.rms_norm_gated_grouped import (  # noqa: E501
     rms_norm_gated_grouped,
@@ -106,6 +111,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
+from ..adp_moe_config import compact_moe_enabled
 from ..adp_moe_layout import (
     AdpMoeLayout,
     gather_compact_moe_payloads,
@@ -522,10 +528,14 @@ class NemotronUltraDep4ModelingV2(DecoderModel):
         super().__init__(model_config)
         requested = str(model_config.moe_backend_requested).upper()
         self.moe_backend = "CUTEDSL" if requested == "CUTEDSL" else "TRTLLM"
-        self.compact_moe = os.environ.get("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "0") == "1"
+        self.compact_moe = compact_moe_enabled(self.moe_backend)
         self.unpad_prefill_moe = os.environ.get("TRTLLM_ULTRA_ADP4_UNPAD_MOE", "0") == "1"
         self.mamba_norm_fp8 = os.environ.get("TRTLLM_ULTRA_MAMBA_NORM_FP8", "0") == "1"
         self.shared_relu2_fp8 = os.environ.get("TRTLLM_ULTRA_SHARED_RELU2_FP8", "0") == "1"
+        default_fusion = "1" if self.moe_backend == "CUTEDSL" else "0"
+        self.moe_output_fusion = (
+            os.environ.get("TRTLLM_ULTRA_MOE_OUTPUT_FUSION", default_fusion) == "1"
+        )
         self.ssm_init_fusion = os.environ.get("TRTLLM_ULTRA_SSM_INIT_FUSION", "0") == "1"
         self.cake_ssd = os.environ.get("TRTLLM_ULTRA_CAKE_SSD", "0") == "1"
         self.cake_d: dict[int, torch.Tensor] = {}
@@ -538,12 +548,12 @@ class NemotronUltraDep4ModelingV2(DecoderModel):
                 "Ultra ADP4 unpadded prefill MoE is validated with MPI collectives only"
             )
         logger.info(f"Ultra Modeling V2 ADP4 MoE backend={self.moe_backend}")
-        logger.info(f"Ultra Modeling V2 ADP4 compact_moe={self.compact_moe}")
         logger.info(f"Ultra Modeling V2 ADP4 unpad_prefill_moe={self.unpad_prefill_moe}")
         logger.info(
             f"Ultra Modeling V2 ADP4 mamba_norm_fp8={self.mamba_norm_fp8}, "
             f"shared_relu2_fp8={self.shared_relu2_fp8}"
         )
+        logger.info(f"Ultra Modeling V2 ADP4 moe_output_fusion={self.moe_output_fusion}")
         logger.info(f"Ultra Modeling V2 ADP4 ssm_init_fusion={self.ssm_init_fusion}")
         logger.info(f"Ultra Modeling V2 ADP4 cake_ssd={self.cake_ssd}")
         self.dims = _weights.MODEL_WEIGHTS.dims(self)
@@ -557,6 +567,26 @@ class NemotronUltraDep4ModelingV2(DecoderModel):
         self._prefill: "PrefillTarget | None" = None
         self._decode: "DecodeTarget | None" = None
         self._breakable: "BreakablePrefillTarget | None" = None
+
+    def moe_output_norm(
+        self,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        phase: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.moe_output_fusion and can_fuse_moe_add_rmsnorm(
+            routed, shared, residual, weight, eps
+        ):
+            result = moe_add_rmsnorm(routed, shared, residual, weight, eps)
+            logger.info_once(
+                f"Ultra Modeling V2 MoE output fusion executed ({phase})",
+                key=f"ultra_moe_output_fusion_{phase}",
+            )
+            return result
+        return flashinfer_fused_add_rmsnorm(routed + shared, residual, weight, eps)
 
     @property
     def mtp_layer_cls(self) -> type[nn.Module]:
@@ -695,6 +725,11 @@ class NemotronUltraDep4ModelingV2(DecoderModel):
         return self._select_target(attn_metadata).forward(attn_metadata, *args, **kwargs)
 
 
+def _breakable_adp_prefill(feature: PrefillCudaGraph) -> bool:
+    return feature.backend.value == "breakable" and feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_breakable_adp_prefill)
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows after them."""
 
@@ -985,11 +1020,13 @@ class PrefillTarget:
                 latent = reducescatter(partial, None, group, pg)[:num_tokens]
                 out = cublas_mm(latent, L.fc2_lat)
                 main.wait_stream(side)
-                out = out + shared
+                x, residual = core.moe_output_norm(out, shared, residual, norm_next, eps, "prefill")
+                continue
             x, residual = flashinfer_fused_add_rmsnorm(out, residual, norm_next, eps)
         return x
 
 
+@PrefillCudaGraph.supported(when=_breakable_adp_prefill)
 class DecodeTarget:
     """The specialization: routed to only when there are no context rows."""
 
@@ -1157,7 +1194,8 @@ class DecodeTarget:
                 latent = reducescatter(partial, None, group, pg)[:num_tokens]
                 out = cublas_mm(latent, L.fc2_lat)
                 main.wait_stream(side)
-                out = out + shared
+                x, residual = core.moe_output_norm(out, shared, residual, norm_next, eps, "decode")
+                continue
             x, residual = flashinfer_fused_add_rmsnorm(out, residual, norm_next, eps)
         return x
 
@@ -1166,6 +1204,7 @@ class DecodeTarget:
 class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
     SpecDecOneEngineForCausalLM[NemotronUltraDep4ModelingV2, PretrainedConfig]
 ):
+    step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
     draft_moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.none"})
@@ -1189,7 +1228,11 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
     def post_load_weights(self):
         # The loader has finished local checkpoint validation on every rank.
         if self.model.compact_moe:
-            _weights.MODEL_WEIGHTS.check_compact_input_scales(self.model)
+            self.model.compact_moe = _weights.MODEL_WEIGHTS.can_exchange_quantized_inputs(
+                self.model
+            )
+            if self.draft_model is not None:
+                self.draft_model.mtp_layers[0].compact_moe = self.model.compact_moe
         super().post_load_weights()
         self.model.post_load_weights()
 

@@ -105,6 +105,15 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-throu
 EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/nemotron-3-super-throughput.yaml
 ```
 
+For long cached prompts on four GB200 GPUs, use the Ultra Modeling V2 profile:
+
+```shell
+trtllm-serve nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
+  --config "${TRTLLM_DIR}/examples/configs/curated/nemotron-3-ultra-gb200-cached-prefill.yaml"
+```
+
+This profile uses attention DP4, expert parallelism across four GPUs, five MTP draft tokens, and breakable prefill CUDA graphs with a 4,096-token budget per rank. The cache settings target 88,400-token inputs with an 80,384-token shared prefix and 795 output tokens. Set the extra Mamba snapshot offset to match your reusable prefix and cache block alignment when changing that workload. For workloads with a wide range of uncached prompt lengths, try `scheduler_config.context_scheduling_policy: shortest_uncached_first` and compare P95 TTFT for both short and long prefills.
+
 Note: if you don't have access to the source code locally, you can manually create the YAML config file using the code in the dropdowns below.
 
 ````{admonition} Show Nemotron v3 Ultra config

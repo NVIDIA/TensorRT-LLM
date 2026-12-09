@@ -979,6 +979,7 @@ class DecodeTarget:
 class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
     SpecDecOneEngineForCausalLM[NemotronUltraTep4ModelingV2, PretrainedConfig]
 ):
+    step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
     draft_moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.none"})

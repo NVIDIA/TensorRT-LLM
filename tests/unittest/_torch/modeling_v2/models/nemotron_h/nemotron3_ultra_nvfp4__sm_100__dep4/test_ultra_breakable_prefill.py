@@ -15,6 +15,9 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
+    breakable,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.breakable import (
     BreakablePrefillTarget,
 )
@@ -179,3 +182,34 @@ def test_ultra_breakable_mamba_refreshes_metadata_and_states():
         assert torch.count_nonzero(actual[active:]).item() == 0, name
         print("ULTRA_BCG_MAMBA_STATE", name, "output_conv_ssm_exact", flush=True)
     runner.clear()
+
+
+def test_attention_reuses_output_across_context_mixed_and_idle_steps(monkeypatch):
+    target = BreakablePrefillTarget.__new__(BreakablePrefillTarget)
+    target.core = SimpleNamespace(
+        dims=SimpleNamespace(q_heads_r=64, kv_heads=2, head_dim=128),
+        _bound=SimpleNamespace(pool_row={0: 0}),
+        kv_unit_scale=None,
+    )
+    out = torch.full((8, 4), -1.0)
+    qkv = torch.arange(32, dtype=out.dtype).view_as(out)
+
+    def write_attention(q, output, **kwargs):
+        assert torch.count_nonzero(output) == 0
+        output.copy_(q)
+
+    monkeypatch.setattr(breakable, "thop_attention", write_attention)
+    monkeypatch.setattr(breakable, "attention_step_args", lambda md: {})
+    for context, generation in [(8, 0), (3, 0), (2, 2), (0, 1), (0, 0)]:
+        md = SimpleNamespace(
+            num_contexts=int(context > 0),
+            num_ctx_tokens=context,
+            num_seqs=int(context > 0) + generation,
+            num_tokens=context + generation,
+            max_seq_len=98304,
+        )
+        target.begin_step(md, None)
+        target._attention_core(qkv, out, 0)
+        active = context + generation
+        torch.testing.assert_close(out[:active], qkv[:active])
+        assert torch.count_nonzero(out[active:]) == 0

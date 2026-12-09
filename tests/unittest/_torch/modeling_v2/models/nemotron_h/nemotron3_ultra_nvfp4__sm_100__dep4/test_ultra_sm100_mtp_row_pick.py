@@ -44,7 +44,7 @@ def _config(*, full_size: bool = False) -> SimpleNamespace:
         enable_attention_dp=True,
         cp_size=1,
     )
-    return SimpleNamespace(pretrained_config=cfg, mapping=mapping)
+    return SimpleNamespace(pretrained_config=cfg, mapping=mapping, moe_backend_requested="CUTLASS")
 
 
 @pytest.mark.cpu_only
@@ -237,3 +237,49 @@ def test_graph_uses_changed_pick_indices_inputs_and_full_kv(monkeypatch) -> None
     assert not torch.equal(captured, original), (
         "graph replay reused the old row selection or inputs"
     )
+
+
+@pytest.mark.cpu_only
+def test_last_query_requires_unpadded_local_context_and_worker_row_pick() -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
+        mtp_last_query,
+    )
+
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_generations=0,
+        num_ctx_tokens=1024,
+        kv_lens_runtime=torch.tensor([81_344, 80_320]),
+        tokens_per_block=32,
+        use_paged_context_fmha=True,
+        kv_cache_manager=Mock(spec=mtp_last_query.KVCacheManagerV2),
+        is_cuda_graph=False,
+        is_cross=False,
+    )
+    pick = torch.tensor([959, 1023])
+    assert mtp_last_query.can_use_last_query(md, 1024, pick)
+    assert not mtp_last_query.can_use_last_query(md, 1024, None)
+    assert not mtp_last_query.can_use_last_query(md, 1025, pick)
+    for name, value in (
+        ("num_contexts", 1),
+        ("num_generations", 1),
+        ("kv_lens_runtime", torch.tensor([81_344, 79_999])),
+        ("tokens_per_block", 64),
+        ("use_paged_context_fmha", False),
+        ("is_cuda_graph", True),
+        ("is_cross", True),
+        ("kv_cache_manager", None),
+    ):
+        altered = SimpleNamespace(**(vars(md) | {name: value}))
+        assert not mtp_last_query.can_use_last_query(altered, 1024, pick)
+
+    short = SimpleNamespace(**(vars(md) | {"num_ctx_tokens": 512}))
+    assert not mtp_last_query.can_use_last_query(short, 512, torch.tensor([479, 511]))
+    oversized = SimpleNamespace(**(vars(md) | {"num_ctx_tokens": 4097}))
+    assert not mtp_last_query.can_use_last_query(oversized, 4097, torch.tensor([3999, 4096]))
+    wide = SimpleNamespace(
+        **(vars(md) | {"num_contexts": 3, "kv_lens_runtime": torch.full((3,), 81_408)})
+    )
+    assert not mtp_last_query.can_use_last_query(wide, 1024, torch.tensor([799, 959, 1023]))

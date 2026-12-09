@@ -14,12 +14,15 @@ FP8 `input_scale` and the KV scales are `[1]`, NVFP4 scalars are 0-d); every
 scalar lands in element 0 of a one-element fp32 parameter.
 """
 
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+
+from tensorrt_llm.logger import logger
 
 SF_BLOCK = 16  # NVFP4: one e4m3 scale per 16 elements along K
 
@@ -694,7 +697,6 @@ class NemotronUltraDep4Weights:
 
         torch.cuda.synchronize()
         self._check_loaded(core, d)
-
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(d, weights, load_mtp=mtp is not None)
         assert leftover == expected, (
@@ -718,18 +720,22 @@ class NemotronUltraDep4Weights:
                 assert bool((v == v[0]).all()), f"layer {i}: {s} differs across experts"
 
     @staticmethod
-    def check_compact_input_scales(core) -> None:
+    def can_exchange_quantized_inputs(core) -> bool:
         from tensorrt_llm._torch.distributed import allgather
 
-        # A prequantized token must have the same global input scale at
-        # its source and at every destination expert window.
+        # A token quantized before exchange needs the same scale at its source
+        # and at every destination expert window.
         local = torch.cat([core.w[f"l{i}_ex_fc1_is"][:1] for i in core.dims.moe_layers]).view(1, -1)
         gathered = allgather(local, core.model_config.mapping, dim=0)
-        if not torch.equal(gathered, gathered[:1].expand_as(gathered)):
+        if torch.equal(gathered, gathered[:1].expand_as(gathered)):
+            return True
+        if core.unpad_prefill_moe or os.environ.get("TRTLLM_ULTRA_ADP4_COMPACT_MOE") == "1":
             raise ValueError(
                 "compact Ultra ADP4 MoE requires identical up_proj.input_scale "
                 "across all expert-parallel ranks"
             )
+        logger.info("Ultra ADP4 using hidden-state exchange for rank-specific input scales")
+        return False
 
     @staticmethod
     def expected_unconsumed(d, weights, *, load_mtp: bool = False) -> set[str]:

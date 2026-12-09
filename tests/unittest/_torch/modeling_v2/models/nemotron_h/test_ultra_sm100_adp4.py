@@ -187,15 +187,36 @@ def test_routed_expert_quantization(targets) -> None:
         routing.route(config, _llm_args(), (10, 0))
 
 
-def test_breakable_prefill_requires_attention_dp(targets) -> None:
-    args = _llm_args()
-    args.prefill_cuda_graph_backend.value = "breakable"
-    with pytest.raises(NoTarget, match="TEP4.*breakable"):
-        routing.route(_model_config(_mapping(enable_attention_dp=False)), args, (10, 0))
-    config = _model_config(_mapping(enable_attention_dp=True))
-    assert routing.route(config, args, (10, 0)) is targets["dep4"]
-    config.moe_backend_requested = "CUTEDSL"
-    assert routing.route(config, args, (10, 0)) is targets["cutedsl"]
+@pytest.mark.parametrize(
+    "attention_dp,backend,expected_target",
+    [(False, "TRTLLM", None), (True, "TRTLLM", "Dep4"), (True, "CUTEDSL", "Dep4CuteDsl")],
+)
+def test_breakable_prefill_requires_attention_dp(
+    monkeypatch: pytest.MonkeyPatch, attention_dp: bool, backend: str, expected_target: str | None
+) -> None:
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 0))
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2="require",
+        prefill_cuda_graph_backend="breakable",
+        kv_cache_config=KvCacheConfig(
+            dtype="fp8", use_kv_cache_manager_v2=True, mamba_ssm_cache_dtype="float16"
+        ),
+    )
+    config = _model_config(_mapping(enable_attention_dp=attention_dp))
+    config.pretrained_config.architectures = ["NemotronHForCausalLM"]
+    config.moe_backend_requested = backend
+    config.moe_tactic = config.moe_load_balancer = None
+    if expected_target is None:
+        with pytest.raises(ValueError, match="TEP4.*breakable"):
+            _router_index.modeling_v2_resolve(config, args)
+    else:
+        target = _router_index.modeling_v2_resolve(config, args)
+        assert target is not None
+        assert target.__name__ == f"ModelingV2Nemotron3UltraNvfp4Sm100{expected_target}"
 
 
 def test_cutedsl_refuses_unvalidated_tep4() -> None:

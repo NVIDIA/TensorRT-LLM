@@ -28,7 +28,9 @@ from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
+from ..adp_moe_config import compact_moe_enabled
 from .attention import ATTENTION_CONSTANTS, attention_step_args
+from .mtp_last_query import can_use_last_query, last_query_attention
 
 _RELU2 = 8  # CUTLASS ActivationType.Relu2.
 _MAX_MOE_TOKENS = 8192
@@ -76,8 +78,9 @@ class UltraMtpLayer(nn.Module):
         self.top_k = cfg.num_experts_per_tok
         self.routed_scale = float(cfg.routed_scaling_factor)
         self.mapping = mapping
-        self.compact_moe = os.environ.get("TRTLLM_ULTRA_ADP4_COMPACT_MOE", "0") == "1"
+        self.compact_moe = compact_moe_enabled(str(model_config.moe_backend_requested).upper())
         self.supports_pick_rows = os.environ.get("TRTLLM_ULTRA_MTP_ROW_PICK", "0") == "1"
+        self.use_last_query = os.environ.get("TRTLLM_ULTRA_MTP_LAST_QUERY", "0") == "1"
         self.input_fusion = os.environ.get("TRTLLM_ULTRA_MTP_INPUT_FUSION", "0") == "1"
         logger.info(f"Ultra Modeling V2 MTP input_fusion={self.input_fusion}")
         latent, intermediate = cfg.moe_latent_size, cfg.moe_intermediate_size
@@ -201,23 +204,49 @@ class UltraMtpLayer(nn.Module):
             eh_input = torch.cat((emb, hidden), dim=-1)
         residual = cublas_mm(eh_input, w["eh_proj"].t())
 
-        qkv = cublas_mm(flashinfer_rmsnorm(residual, w["attn_norm"], eps), w["qkv"].t())
-        attn_out = torch.empty_like(qkv[:, : self.q_rows], memory_format=torch.contiguous_format)
-        attn_out = thop_attention(
-            q=qkv,
-            output=attn_out,
-            local_layer_idx=attn_metadata.kv_cache_manager.layer_offsets[self.layer_idx],
-            num_heads=self.q_heads,
-            num_kv_heads=self.kv_heads,
-            head_size=self.head_dim,
-            attention_window_size=attn_metadata.max_seq_len,
-            kv_scale_orig_quant=self.kv_scale,
-            kv_scale_quant_orig=self.kv_scale,
-            **attention_step_args(attn_metadata),
-            **ATTENTION_CONSTANTS,
-        )
+        attn_input = flashinfer_rmsnorm(residual, w["attn_norm"], eps)
+        attn_out = None
+        if (
+            self.use_last_query
+            and pick_rows is not None
+            and can_use_last_query(attn_metadata, attn_input.shape[0], pick_rows)
+        ):
+            query = cublas_mm(attn_input.index_select(0, pick_rows), w["qkv"][: self.q_rows].t())
+            kv = cublas_mm(attn_input, w["qkv"][self.q_rows :].t())
+            attn_out = last_query_attention(
+                query,
+                kv,
+                pick_rows,
+                attn_metadata,
+                self.layer_idx,
+                self.kv_heads,
+                self.head_dim,
+            )
+            if attn_out is not None:
+                logger.info_once(
+                    "Ultra MTP last-query context attention executed", key="ultra_mtp_last_query"
+                )
+        if attn_out is None:
+            qkv = cublas_mm(attn_input, w["qkv"].t())
+            attn_out = torch.empty_like(
+                qkv[:, : self.q_rows], memory_format=torch.contiguous_format
+            )
+            attn_out = thop_attention(
+                q=qkv,
+                output=attn_out,
+                local_layer_idx=attn_metadata.kv_cache_manager.layer_offsets[self.layer_idx],
+                num_heads=self.q_heads,
+                num_kv_heads=self.kv_heads,
+                head_size=self.head_dim,
+                attention_window_size=attn_metadata.max_seq_len,
+                kv_scale_orig_quant=self.kv_scale,
+                kv_scale_quant_orig=self.kv_scale,
+                **attention_step_args(attn_metadata),
+                **ATTENTION_CONSTANTS,
+            )
+            if pick_rows is not None:
+                attn_out = attn_out[pick_rows]
         if pick_rows is not None:
-            attn_out = attn_out[pick_rows]
             residual = residual[pick_rows]
         attn_out = cublas_mm(attn_out, w["o_proj"].t())
         x, residual = flashinfer_fused_add_rmsnorm(attn_out, residual, w["moe_norm"], eps)
