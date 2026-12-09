@@ -1866,17 +1866,25 @@ def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misse
 
 
 @pytest.mark.parametrize("veto", [False, True], ids=["no_veto", "veto_on_the_last_rank"])
-@pytest.mark.parametrize("tp_size, cp_size", [(4, 1), (2, 2)], ids=["tp4", "tp2_cp2"])
-def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size, cp_size, veto):
+@pytest.mark.parametrize(
+    "tp_size, cp_size, packed",
+    [(4, 1, False), (2, 2, False), (4, 1, True)],
+    ids=["tp4", "tp2_cp2", "tp4_packed"],
+)
+def test_attention_dp_takes_one_pace_verdict_on_every_rank(
+    monkeypatch, tp_size, cp_size, packed, veto
+):
     """Attention DP on four ranks run as threads (PP1): TP4, or TP2 with CP2. With TP4 every
     rank's pace vote rides the loop head's TP allgather. With CP that allgather reaches only a
     rank's own CP slice, so it carries no pace vote; every rank's vote rides
-    ``PyExecutor._can_queue``'s batch-size allgather over TP and CP instead. Each pass runs the
-    coordinator's loop head (``handle_errors_synced``), the executor's ``_can_queue`` and
-    ``pace_idle``. Every rank then paces together or none does, and every rank keeps the same
-    epoch: with a transfer waiting everywhere they all pace, and work that only polling advances,
-    on the last rank alone (with CP, in the other CP slice), keeps every rank on the fixed
-    sleep."""
+    ``PyExecutor._can_queue``'s batch-size allgather over TP and CP instead. With
+    ``enable_packed_sync`` (TP4: the packing needs CP 1) the loop head is the executor's packed
+    exchange, as both executor loops dispatch it (``_adp_loop_head_exchange``, then
+    ``_adp_apply_loop_head_actions``), and every rank's vote rides its all-gather. Each pass runs
+    the loop head, the executor's ``_can_queue`` and ``pace_idle``. Every rank then paces together
+    or none does, and every rank keeps the same epoch: with a transfer waiting everywhere they all
+    pace, and work that only polling advances, on the last rank alone (with CP, in the other CP
+    slice), keeps every rank on the fixed sleep."""
     import numpy as np
 
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
@@ -1932,6 +1940,7 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size,
             cp_rank=cp_rank,
             tp_allgather=tp_allgather,
             tp_cp_allgather_int64=tp_cp_allgather_int64,
+            allgather_ints=lambda values: comm.allgather(list(values)),  # the packed exchange's
         )
         owner = SimpleNamespace(
             dist=dist,
@@ -1970,9 +1979,28 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size,
         executor.dist, executor.enable_attention_dp = dist, True
         executor._disagg_coordinator = c  # what the executor's disagg property returns
         executor.model_engine = SimpleNamespace(cuda_graph_runner=None)
+        if packed:
+            # The packed exchange's other inputs, as _resolve_packed_sync_enabled leaves them: no
+            # fetch hint and no iteration stats. The router carries the extras as the real one
+            # does, after a one-int stand-in for the serialized RankState.
+            def gather_all_rank_states_with_extras(active_requests, extra_ints, **_kwargs):
+                rows = dist.allgather_ints([rank, *extra_ints])
+                return [row[0] for row in rows], [list(row[1:]) for row in rows]
+
+            executor.adp_router = SimpleNamespace(
+                gather_all_rank_states_with_extras=gather_all_rank_states_with_extras
+            )
+            executor.active_requests = []
+            executor.enable_iter_perf_stats = False
+            executor._fetch_hint_enabled = False
+            c._pending_timed_out_requests = []
         paths, epochs, sleeps = [], [], []
         for _ in range(2):
-            assert c.handle_errors_synced() is False  # the loop head, with its TP allgather
+            if packed:  # both executor loops' packed dispatch
+                loop_head = executor._adp_loop_head_exchange()
+                assert executor._adp_apply_loop_head_actions(loop_head) is False
+            else:
+                assert c.handle_errors_synced() is False  # the loop head, with its TP allgather
             can_queue, _ = executor._can_queue(SimpleNamespace(batch_size=0))
             assert can_queue is False
             paced = 0 if c._pace_group is None else c._pace_group.pace.call_count
@@ -1992,3 +2020,21 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size,
     # A vetoed pass takes the fixed sleep once; a parked pass sleeps not at all.
     nap = [coordinator._PACE_IDLE_SECONDS] if veto else []
     assert [sleeps for _, _, sleeps in results] == [[nap, nap]] * world_size
+
+
+def test_the_packed_loop_head_starts_its_pass_as_handle_errors_synced_does() -> None:
+    """The packed attention-DP exchange starts its pass in ``local_error_vote``, as
+    ``handle_errors_synced`` starts its own: an earlier pass's verdict is cleared, so only this
+    pass's vote can let the group park, and the rings so far count as seen, so ``pace_idle`` does
+    not wait through a ring that this pass's polls may have missed."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+
+    c = _coordinator(leader=True)
+    c._paces_on_progress = True
+    c.take_pending_context_failures = Mock(return_value=set())
+    c._registry.active_requests = Mock(return_value=[])
+    c._pace_verdict = True  # an earlier pass's
+    c._progress_seen = -1
+    assert c.local_error_vote() == {"error_ids": [], "blocked_ids": []}
+    assert c._pace_verdict is False
+    assert c._progress_seen == coordinator.TRANSFER_PROGRESS.rings()

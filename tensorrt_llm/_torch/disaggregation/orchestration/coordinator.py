@@ -360,6 +360,19 @@ class DisaggTransferCoordinator:
 
     # -- loop head -----------------------------------------------------------
 
+    def _start_loop_head(self) -> None:
+        """The top of an executor pass, before its loop-head vote.
+
+        Both loop heads start here: ``handle_errors_synced``, and the packed
+        attention-DP exchange through ``local_error_vote``.
+        """
+        if self._paces_on_progress:
+            # What rings from here on, this pass's polls may not have seen, so
+            # pace_idle does not wait through it.
+            self._progress_seen = TRANSFER_PROGRESS.rings()
+        # Only this pass's vote may let the group park.
+        self._pace_verdict = False
+
     @nvtx_range("handle_errors_synced")
     def handle_errors_synced(self) -> bool:
         """Rank-safe disagg cache error and poison handler.
@@ -376,12 +389,7 @@ class DisaggTransferCoordinator:
             request fetch. The decision is uniform across the TP group,
             including ranks without a local failed request.
         """
-        if self._paces_on_progress:
-            # The top of the iteration: what rings from here on, this pass's polls
-            # may not have seen, so pace_idle does not wait through it.
-            self._progress_seen = TRANSFER_PROGRESS.rings()
-        # Only this pass's vote may let the group park.
-        self._pace_verdict = False
+        self._start_loop_head()
         pending_ids = self.take_pending_context_failures()
         pending_requests = (
             [req for req in self._registry.active_requests() if get_unique_rid(req) in pending_ids]
@@ -1955,13 +1963,14 @@ class DisaggTransferCoordinator:
         """This rank's contribution to the ``handle_errors_synced`` vote.
 
         For the packed attention-DP exchange (enable_packed_sync): runs the
-        head of ``handle_errors_synced`` (context sends that failed after
-        leaving the transfer manager are marked ``DISAGG_TRANS_ERROR``) and
-        returns the vote ids of the local error requests and of those whose
-        cleanup is still blocked. The executor ships the two counts on its
-        loop-head all-gather and, on a positive vote, runs
-        ``handle_errors_synced`` itself on every rank.
+        head of ``handle_errors_synced`` (the pass's start, then context sends
+        that failed after leaving the transfer manager are marked
+        ``DISAGG_TRANS_ERROR``) and returns the vote ids of the local error
+        requests and of those whose cleanup is still blocked. The executor
+        ships the two counts on its loop-head all-gather and, on a positive
+        vote, runs ``handle_errors_synced`` itself on every rank.
         """
+        self._start_loop_head()
         pending_ids = self.take_pending_context_failures()
         if pending_ids:
             for req in self._registry.active_requests():
@@ -2277,8 +2286,9 @@ class DisaggTransferCoordinator:
         then votes 0 and checks nothing else: at high ring rates this runs on
         every pass. The executor carries the leader's vote on the request count
         broadcast. With attention DP every rank votes, on the loop head's TP
-        allgather (``loop_head_pace_vote``) or, with CP, on the batch-size
-        allgather over TP and CP (``pace_vote_columns``).
+        allgather or the packed loop-head exchange (``loop_head_pace_vote``)
+        or, with CP, on the batch-size allgather over TP and CP
+        (``pace_vote_columns``).
         """
         rings = TRANSFER_PROGRESS.rings()
         bits = 0
@@ -2311,13 +2321,18 @@ class DisaggTransferCoordinator:
             self._pace_world_rings = sum(vote[1] for vote in votes)
 
     def loop_head_pace_vote(self) -> Optional[Tuple[int, int]]:
-        """This rank's pace vote for the loop head's TP allgather, or None when that does not carry it."""
+        """This rank's pace vote for the loop head's TP allgather or packed exchange, or None.
+
+        None when the loop head does not carry the vote, and then on every rank: the group is
+        installed on every rank or on none, and whether the vote rides the batch-size allgather
+        instead depends only on the layout.
+        """
         if self._pace_group is None or self._pace_rides_batch_gather:
             return None
         return self.pace_vote()
 
     def take_loop_head_pace_votes(self, votes: List[Optional[Tuple[int, int]]]) -> None:
-        """Decide this pass's pace from the loop head's TP allgather, when that carries the votes."""
+        """Decide this pass's pace from the loop head's TP allgather or packed exchange, if it votes."""
         if self._pace_group is None or self._pace_rides_batch_gather:
             return
         self.take_pace_votes([(0, 0) if vote is None else vote for vote in votes])

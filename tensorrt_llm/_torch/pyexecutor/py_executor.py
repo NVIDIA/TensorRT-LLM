@@ -787,6 +787,8 @@ class _ADPLoopHeadResult:
     any_timeout: bool
     rank_states: List
     timed_out_requests: List[LlmRequest]
+    # Every rank's pace vote, when a pace group is up (the same on every rank).
+    pace_votes: Optional[List[Tuple[int, int]]] = None
 
 
 @dataclasses.dataclass
@@ -8435,15 +8437,17 @@ class PyExecutor:
         """Packed loop-head exchange (enable_packed_sync, "Group A").
 
         One int64 tensor all-gather carries, per rank, the disagg transfer
-        error vote counts, the KV-transfer timeout vote and the attention-DP
-        RankState that _fetch_new_requests would otherwise gather itself.
+        error vote counts, the KV-transfer timeout vote, the pace vote while a
+        pace group is up, and the attention-DP RankState that
+        _fetch_new_requests would otherwise gather itself.
         Replaces the coordinator's handle_errors_synced (steady state) and
         handle_timeouts_synced and the RankState all-gather.
         Local state is always *sent*; whether anything happens is decided by
         the gathered vectors in _adp_apply_loop_head_actions.
         """
-        # The head of the coordinator's handle_errors_synced: context sends
-        # that failed after leaving the transfer manager join the vote.
+        # The head of the coordinator's handle_errors_synced: the pass starts,
+        # and context sends that failed after leaving the transfer manager
+        # join the vote.
         local_vote = self.disagg.local_error_vote()
         n_error_ids = len(local_vote["error_ids"])
         n_blocked_ids = len(local_vote["blocked_ids"])
@@ -8465,6 +8469,11 @@ class PyExecutor:
                 len(self.request_accumulated) +
                 self.executor_request_queue.get_request_queue_size())
         extra_ints = [n_error_ids, n_blocked_ids, has_kv_timeout]
+        # The pace vote handle_errors_synced's TP allgather would carry. Every
+        # rank appends it or none does, so the vectors keep one width.
+        pace = self.disagg.loop_head_pace_vote()
+        if pace is not None:
+            extra_ints += list(pace)
         rank_states, vectors = self.adp_router.gather_all_rank_states_with_extras(
             self.active_requests,
             extra_ints,
@@ -8472,12 +8481,15 @@ class PyExecutor:
             num_pending_new_requests=num_pending_new_requests)
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
+        pace_votes = ([(int(vector[3]), int(vector[4]))
+                       for vector in vectors] if pace is not None else None)
 
         return _ADPLoopHeadResult(vectors=vectors,
                                   any_error=any_error,
                                   any_timeout=any_timeout,
                                   rank_states=rank_states,
-                                  timed_out_requests=timed_out)
+                                  timed_out_requests=timed_out,
+                                  pace_votes=pace_votes)
 
     def _adp_apply_loop_head_actions(self, result: _ADPLoopHeadResult) -> bool:
         """Apply the voted loop-head actions (enable_packed_sync).
@@ -8490,11 +8502,16 @@ class PyExecutor:
         today's routing inputs. Otherwise the states are stashed for it. On a
         timeout vote the coordinator fails this rank's drained buffer (an
         empty list on ranks without a timeout, like handle_timeouts_synced).
-        Returns the coordinator's flush-before-idle-fetch flag.
+        Without an error vote, a pace group takes this pass's verdict from the
+        gathered pace votes; on one, handle_errors_synced's own TP allgather
+        carries them again. Returns the coordinator's flush-before-idle-fetch
+        flag.
         """
         flush_transfer_errors = False
         if result.any_error:
             flush_transfer_errors = self.disagg.handle_errors_synced()
+        elif result.pace_votes is not None:
+            self.disagg.take_loop_head_pace_votes(result.pace_votes)
         if result.any_timeout:
             self.disagg.fail_timed_out_synced(result.timed_out_requests)
         if result.any_error or result.any_timeout:
