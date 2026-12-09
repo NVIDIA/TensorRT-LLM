@@ -61,10 +61,10 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_async.py
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_sage_attention.py
   - unittest/_torch/visual_gen/multi_gpu/test_wan_async_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -k "not (test_tp2_ulysses2_vs_single_gpu or test_cfg2_ulysses2_vs_single_gpu or test_attn2d_2x1_ulysses2_vs_single_gpu or test_fp8_tp2_ulysses2_vs_single_gpu)"
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "not test_conv2d_stride2_offset_group_4gpu"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (test_world_size_4 or test_ulysses_fp8_matches_single_gpu[4-2] or test_attn2d_fp8_runs_on_cudnn)"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "not (test_wan_t2v_tp_ulysses_vs_single_gpu or test_wan_t2v_tp3_uneven_vs_single_gpu or test_wan_i2v_tp3_uneven_vs_single_gpu)"
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "not gpu4"
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP"
 - condition:
     ranges:
       system_gpu_count:
@@ -91,17 +91,17 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_partial_vae_groups
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
   - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -k "test_tp2_ulysses2_vs_single_gpu or test_cfg2_ulysses2_vs_single_gpu or test_attn2d_2x1_ulysses2_vs_single_gpu or test_fp8_tp2_ulysses2_vs_single_gpu"
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "test_conv2d_stride2_offset_group_4gpu"
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "gpu4"
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "not (2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat)"
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py
   - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (test_tp_2_ulysses_4 or test_tp_4_ulysses_2 or test_tp_3_ulysses_2_uneven)"
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not test_fp8_block_scales_nccl[8]"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "test_world_size_4 or test_ulysses_fp8_matches_single_gpu[4-2] or test_attn2d_fp8_runs_on_cudnn"
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_cfg2_ring2_ulysses2 or test_attn2d_ulysses_seq_rank_matches_global_rank)"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py -k "not test_cfg2_attn2d2x1_ulysses2_pvae8"
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "TestTPAttention or test_tp_ulysses_combined"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not [8]"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_ulysses2_pvae2
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "not tp8"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "test_wan_t2v_tp_ulysses_vs_single_gpu or test_wan_t2v_tp3_uneven_vs_single_gpu or test_wan_i2v_tp3_uneven_vs_single_gpu"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "not (test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP)"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "not 8gpu"
   # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
@@ -208,10 +208,10 @@ l0_dgx_b200:
   # ------------- MoE communication unit tests (multi-GPU) ---------------
   - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
-  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "test_tp_2_ulysses_4 or test_tp_4_ulysses_2 or test_tp_3_ulysses_2_uneven"
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py::test_fp8_block_scales_nccl[8]
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_cfg2_ring2_ulysses2 or test_attn2d_ulysses_seq_rank_matches_global_rank"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_attn2d2x1_ulysses2_pvae8
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (TestTPAttention or test_tp_ulysses_combined)"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups)"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py -k "not test_cfg2_ulysses2_pvae2"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "tp8"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "8gpu"
   - accuracy/test_glm52.py::TestGLM53FP8::test_dep_mtp[tp_size=8-ep_size=8]
