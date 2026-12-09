@@ -13388,8 +13388,8 @@ class PyExecutor:
     def _send_kv_async(self, scheduled_requests: List[LlmRequest]):
         # Order matters: reaping before the connector registers its transfer
         # can release a request the connector still needs.
-        # A context with non-finite logits has no first token to hand off;
-        # _handle_nonfinite_logits fails it.
+        # A context failing for non-finite logits has no first token to hand
+        # off; _handle_nonfinite_logits fails it.
         blocked = self._nonfinite_request_ids
         self.disagg.send_completed_context(
             scheduled_requests if not blocked else [
@@ -13452,8 +13452,10 @@ class PyExecutor:
             ) if self.previous_batch is not None else []
         else:
             requests = scheduled_requests
+        # A request about to fail for non-finite logits saves nothing.
+        blocked = self._nonfinite_request_ids
         for req in requests:
-            if req.is_finished:
+            if req.is_finished and req.py_request_id not in blocked:
                 self._start_connector_async_save(req)
 
     def _maybe_prefetch_next_iter_mm_encoders(
@@ -13850,11 +13852,9 @@ class PyExecutor:
         """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
-            if sample_state.nonfinite_requests:
-                self._nonfinite_request_ids |= {
-                    request.py_request_id
-                    for request in sample_state.nonfinite_requests
-                }
+            failing = self._nonfinite_failing_ids(sample_state)
+            if failing:
+                self._nonfinite_request_ids |= failing
             self._accumulate_spec_dec_stats(sample_state)
         except Exception as e:
             traceback.print_exc()
@@ -13862,7 +13862,30 @@ class PyExecutor:
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
 
-    def _handle_nonfinite_logits(self, sample_state: SampleState) -> None:
+    @staticmethod
+    def _nonfinite_failing_ids(sample_state: Optional[SampleState]) -> Set[int]:
+        """Ids of a batch's requests that _handle_nonfinite_logits fails.
+
+        The sequences of an n>1 request share one client result, so those
+        sampled in the batch with a flagged one fail with it; a sibling outside
+        the batch may still own a connector load, which must not be failed
+        from here. None after a sampling error, which failed the batch already.
+        """
+        if sample_state is None or not sample_state.nonfinite_requests:
+            return set()
+        group_ids = {
+            r.parent_request_id if r.is_child else r.py_request_id
+            for r in sample_state.nonfinite_requests
+        }
+        return {
+            r.py_request_id
+            for r in sample_state.requests
+            if (r.parent_request_id if r.is_child else r.py_request_id
+                ) in group_ids
+        }
+
+    def _handle_nonfinite_logits(self,
+                                 sample_state: Optional[SampleState]) -> None:
         """Fail the requests whose logits held NaN or +inf in a completed batch.
 
         Call it where the batch's guided decoding failures are handled: after
@@ -13870,30 +13893,20 @@ class PyExecutor:
         was sampled, so no in-flight sampling still uses a failed request's
         sampler resources.
         """
-        if not sample_state.nonfinite_requests:
+        failing = self._nonfinite_failing_ids(sample_state)
+        if not failing:
             return
-        self._nonfinite_request_ids -= {
-            request.py_request_id
-            for request in sample_state.nonfinite_requests
-        }
+        self._nonfinite_request_ids -= failing
         # Caused by one request's inputs, not by server health: fail only
-        # those requests and leave the error budget alone. The sequences of an
-        # n>1 request share one client result, so the ones sampled in this
-        # batch fail together; a sibling outside it may still own a connector
-        # load, which must not be failed from here.
-        group_ids = {
-            r.parent_request_id if r.is_child else r.py_request_id
-            for r in sample_state.nonfinite_requests
-        }
+        # those requests and leave the error budget alone.
         failed = [
             r for r in sample_state.requests
-            if (r.parent_request_id if r.is_child else r.py_request_id
-                ) in group_ids and r in self.active_requests
+            if r.py_request_id in failing and r in self.active_requests
         ]
         if not failed:
             return
         logger.warning(
-            f"Failing request(s) {sorted(group_ids)}: non-finite logits")
+            f"Failing request(s) {sorted(failing)}: non-finite logits")
         self._handle_errors(NONFINITE_LOGITS_ERROR,
                             requests=failed,
                             charge_budget=False)
@@ -15676,10 +15689,7 @@ class PyExecutor:
         return {
             req_id
             for req_id, _ in self._take_capturable_guided_failures(batch_state)
-        } | {
-            request.py_request_id
-            for request in batch_state.sample_state.nonfinite_requests
-        }
+        } | self._nonfinite_failing_ids(batch_state.sample_state)
 
     def _capturable_guided_batch_id(self) -> Optional[int]:
         """Number of the batch last handed to the capturable guided decoder; None without one."""

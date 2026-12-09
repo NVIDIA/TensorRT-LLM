@@ -1145,42 +1145,64 @@ def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     )
 
 
-def test_nonfinite_logits_context_is_not_handed_off_before_it_fails() -> None:
-    requests = [_sequence(i) for i in range(2)]
+def test_nonfinite_logits_group_is_not_handed_off_or_saved_before_it_fails() -> None:
+    # The healthy parent finishes in the step its child is flagged, and fails with it.
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
+    requests = [parent, child, other]
+    for request in requests:
+        request.is_finished = True
     state = SampleState(requests=requests)
 
     def update_requests(sample_state: SampleState, resource_manager: object) -> None:
-        sample_state.nonfinite_requests.append(requests[1])
+        sample_state.nonfinite_requests.append(child)
 
     executor = _nonfinite_logits_executor(requests)
     executor.sampler = Mock(update_requests=Mock(side_effect=update_requests))
     executor._accumulate_spec_dec_stats = Mock()
     disagg = Mock()
     executor._disagg_coordinator = disagg
-    executor._save_kv_to_connector_async = Mock()
+    executor.kv_connector_manager = Mock(capacity_only=False)
+    executor.disable_overlap_scheduler = True
+    executor._start_connector_async_save = Mock()
 
     executor._update_requests(state)
     executor._send_kv_async(requests)
-    assert disagg.send_completed_context.call_args.args[0] == [requests[0]]
+    assert disagg.send_completed_context.call_args.args[0] == [other]
+    executor._start_connector_async_save.assert_called_once_with(other)
 
     executor._handle_nonfinite_logits(state)
-    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(1, NONFINITE_LOGITS_ERROR)]
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [
+        (0, NONFINITE_LOGITS_ERROR),
+        (1, NONFINITE_LOGITS_ERROR),
+    ]
     # Failed and gone from the next batch; nothing stays blocked.
     executor._send_kv_async(list(executor.active_requests))
-    assert disagg.send_completed_context.call_args.args[0] == [requests[0]]
+    assert disagg.send_completed_context.call_args.args[0] == [other]
     assert executor._nonfinite_request_ids == frozenset()
 
 
-def test_nonfinite_logits_requests_get_no_first_token() -> None:
-    requests = [_sequence(i) for i in range(2)]
+def test_nonfinite_logits_groups_get_no_first_token() -> None:
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
     batch = BatchState(
         scheduled_requests=ScheduledRequests(),
-        sample_state=SampleState(requests=requests, nonfinite_requests=[requests[1]]),
+        sample_state=SampleState(requests=[parent, child, other], nonfinite_requests=[child]),
     )
-    executor = _nonfinite_logits_executor(requests)
+    executor = _nonfinite_logits_executor([parent, child, other])
     executor.capturable_guided_decoder = None
 
-    assert executor._failed_request_ids(batch) == {1}
+    assert executor._failed_request_ids(batch) == {0, 1}
+
+
+def test_a_batch_whose_sampling_failed_has_no_nonfinite_logits() -> None:
+    # _sample_async returns None after a sampling error it already handled.
+    executor = _nonfinite_logits_executor([_sequence(0)])
+    executor.capturable_guided_decoder = None
+
+    executor._handle_nonfinite_logits(None)
+
+    assert executor.responses == []
+    batch = BatchState(scheduled_requests=ScheduledRequests(), sample_state=None)
+    assert executor._failed_request_ids(batch) == set()
 
 
 # Memory profiling gathers every response; serving does not.
