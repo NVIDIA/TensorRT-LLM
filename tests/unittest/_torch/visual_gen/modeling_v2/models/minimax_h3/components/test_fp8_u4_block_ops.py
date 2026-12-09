@@ -195,7 +195,6 @@ def test_eligible_requires_static_input_scale_on_fp8_linears():
 
 @pytest.mark.cpu_only
 def test_fp8_fused_ffn_normalizes_scalar_scales_for_gate_up_and_down(monkeypatch):
-    import sys
     import types
 
     block = _HarnessBlock()
@@ -217,14 +216,7 @@ def test_fp8_fused_ffn_normalizes_scalar_scales_for_gate_up_and_down(monkeypatch
         return hidden
 
     fake_ops = types.SimpleNamespace(gate_up=fake_gate_up, down=fake_down)
-    monkeypatch.setitem(
-        sys.modules,
-        "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u1",
-        fake_ops,
-    )
-    import tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops as ops_pkg
-
-    monkeypatch.setattr(ops_pkg, "fp8_u1", fake_ops, raising=False)
+    monkeypatch.setattr(block_ops, "ops", fake_ops)
     monkeypatch.setattr(
         torch.ops.tensorrt_llm,
         "static_quantize_e4m3_per_tensor",

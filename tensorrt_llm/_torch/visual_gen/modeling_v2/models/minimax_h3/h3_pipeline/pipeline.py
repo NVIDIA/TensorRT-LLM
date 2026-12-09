@@ -123,7 +123,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
     def _init_transformer(self) -> None:
         config = self.pipeline_config.primary_model_config
         self.transformer = MiniMaxH3Transformer3DModel(
-            config, attention_cls=trunk_attention_for(config)
+            config, attention_cls=trunk_attention_for(config), scenario=self._h3_scenario
         )
 
     def load_transformer_weights(self, checkpoint_dir: str) -> dict:

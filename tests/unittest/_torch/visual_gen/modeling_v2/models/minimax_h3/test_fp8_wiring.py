@@ -397,3 +397,26 @@ def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(scenar
         with pytest.raises(NotImplementedError, match="VANILLA"):
             ns["__init__"](self_stub, cfg)
         assert super_calls == []
+
+
+@pytest.mark.parametrize("scenario", [None, "fp8_sm103_107_u4", "nvfp4_sm107_u1_u4"])
+def test_registered_pipeline_passes_admission_to_transformer_constructor(scenario):
+    """Stub-only: geometry selection reaches the constructor before weight loading."""
+    tree = ast.parse((FAMILY / "h3_pipeline/pipeline.py").read_text())
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MiniMaxH3Pipeline"
+    )
+    init_fn = next(
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_init_transformer"
+    )
+    config = object()
+    calls = []
+    ns = {
+        "MiniMaxH3Transformer3DModel": lambda cfg, **kw: calls.append((cfg, kw)),
+        "trunk_attention_for": lambda cfg: "attention-class",
+    }
+    exec(compile(ast.Module(body=[init_fn], type_ignores=[]), "pipeline.py", "exec"), ns)
+    ns["_init_transformer"](
+        NS(pipeline_config=NS(primary_model_config=config), _h3_scenario=scenario)
+    )
+    assert calls == [(config, {"attention_cls": "attention-class", "scenario": scenario})]

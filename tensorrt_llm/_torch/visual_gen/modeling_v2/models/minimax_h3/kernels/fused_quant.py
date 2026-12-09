@@ -136,18 +136,19 @@ def _sf_row_base(r64, SF_KTILES):
 
 
 @triton.jit
-def _quant_chunk(m, col0, D, gs, rcp_gs, rcp6, xq_row, sf_ptr, sf_base):
+def _quant_chunk(m, col0, D, gs, rcp_gs, rcp6, xq_row, sf_ptr, sf_base, BLOCK: tl.constexpr = _CH):
     """Quantize the bf16-valued f32 chunk ``m`` (columns [col0, col0 + CH), zero beyond D) and store it."""
-    t = tl.reshape(m, [KB, 16])
+    blocks: tl.constexpr = BLOCK // 16
+    t = tl.reshape(m, [blocks, 16])
     amax = tl.max(tl.abs(t), axis=1)  # [KB] exact (bf16 values)
     sfv = gs * (amax * rcp6)
     sf_b = _e4m3_encode(sfv)  # [KB] int8
     sf_f = sf_b.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     oscale = tl.where(amax != 0.0, _rcp_approx(sf_f * rcp_gs), 0.0)
     scaled = t * oscale[:, None]
-    lo, hi = tl.split(tl.reshape(scaled, [KB, 8, 2]))
+    lo, hi = tl.split(tl.reshape(scaled, [blocks, 8, 2]))
     packed = _e2m1_pack(lo, hi)  # [KB, 8] int8
-    kk = tl.arange(0, KB)
+    kk = tl.arange(0, blocks)
     kidx = col0 // 16 + kk  # [KB] block index along K
     kmask = kidx < D // 16
     qoff = col0 // 2 + kk[:, None] * 8 + tl.arange(0, 8)[None, :]
@@ -289,6 +290,77 @@ def _minimax_h3_adaln_fp4_kernel(
             n = (xi * r * _ld(w_ptr, i * CH, D, CH)).to(tl.bfloat16).to(tl.float32)
             m = _round_bf16(n * (1.0 + _ld(sb, i * CH, D, CH)) + _ld(hb, i * CH, D, CH))
             _quant_chunk(m, i * CH, D, gs, rcp_gs, rcp6, xq_row, sf_ptr, sf_base)
+
+
+@triton.jit
+def _minimax_h3_res_adaln_fp4_kernel(
+    x_ptr,
+    a_ptr,
+    x1_ptr,
+    xq_ptr,
+    sf_ptr,
+    w_ptr,
+    mod_ptr,
+    gmod_ptr,
+    idx_ptr,
+    gs_ptr,
+    rows,
+    x_stride,
+    a_stride,
+    x1_stride,
+    xq_stride,
+    mod_stride,
+    gmod_stride,
+    gate_off,
+    scale_off,
+    shift_off,
+    eps,
+    SEQ,
+    SF_KTILES,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    IS_BATCH1: tl.constexpr,
+):
+    # Match fused_adaln's gated-residual power-of-two reduction and BF16 cache.
+    row = tl.program_id(0)
+    r64 = row.to(tl.int64)
+    sf_base = _sf_row_base(r64, SF_KTILES)
+    if row >= rows:
+        for i in tl.static_range(6):
+            _zero_sf_chunk(i * CH, D, sf_ptr, sf_base)
+    else:
+        seq_pos = row if IS_BATCH1 else row % SEQ
+        mrow = tl.load(idx_ptr + seq_pos).to(tl.int64)
+        mb = mod_ptr + mrow * mod_stride
+        gb = gmod_ptr + mrow * gmod_stride + gate_off
+        c = tl.arange(0, BLOCK_D)
+        mask = c < D
+        xb = tl.load(x_ptr + r64 * x_stride + c, mask=mask, other=0.0)
+        ab = tl.load(a_ptr + r64 * a_stride + c, mask=mask, other=0.0)
+        gv = tl.load(gb + c, mask=mask, other=0.0)
+        vb = (xb.to(tl.float32) + gv.to(tl.float32) * ab.to(tl.float32)).to(tl.bfloat16)
+        tl.store(x1_ptr + r64 * x1_stride + c, vb, mask=mask)
+        vf = vb.to(tl.float32)
+        ss = tl.sum(vf * vf, axis=0)
+        r = tl.math.rsqrt(ss / D + eps)
+        wf = tl.load(w_ptr + c, mask=mask, other=0.0).to(tl.float32)
+        nb = (vb.to(tl.float32) * r * wf).to(tl.bfloat16)
+        sf = tl.load(mb + scale_off + c, mask=mask, other=0.0).to(tl.float32)
+        hf = tl.load(mb + shift_off + c, mask=mask, other=0.0).to(tl.float32)
+        m = _round_bf16(nb.to(tl.float32) * (1.0 + sf) + hf)
+        gs = tl.load(gs_ptr).to(tl.float32)
+        _quant_chunk(
+            m,
+            0,
+            D,
+            gs,
+            _rcp_approx(gs),
+            _rcp_approx(gs * 0.0 + 6.0),
+            xq_ptr + r64 * xq_stride,
+            sf_ptr,
+            sf_base,
+            BLOCK=BLOCK_D,
+        )
 
 
 @triton.jit
@@ -444,6 +516,38 @@ def _launch_adaln(
     if gmod.stride(-1) != 1:
         gmod = gmod.contiguous()
     xq, sf = _alloc(rows, D, x.device)
+    if has_res:
+        block_d = max(128, triton.next_power_of_2(D))
+        _minimax_h3_res_adaln_fp4_kernel[(swizzled_sf_rows(rows),)](
+            x2,
+            a2,
+            x1,
+            xq,
+            sf,
+            w,
+            mod,
+            gmod,
+            idx,
+            gs,
+            rows,
+            x2.stride(0),
+            a2.stride(0),
+            x1.stride(0),
+            xq.stride(0),
+            mod.stride(0),
+            gmod.stride(0),
+            gate_col * D,
+            scale_col * D,
+            shift_col * D,
+            eps,
+            seq_len,
+            swizzled_sf_ktiles(D),
+            D=D,
+            BLOCK_D=block_d,
+            IS_BATCH1=(rows == seq_len),
+            num_warps=num_warps or (8 if block_d >= 2048 else 4),
+        )
+        return x1, xq, sf
     _minimax_h3_adaln_fp4_kernel[(swizzled_sf_rows(rows),)](
         x2,
         a2,

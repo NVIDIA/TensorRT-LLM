@@ -747,6 +747,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         model_config: DiffusionModelConfig,
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
+        scenario: str | None = None,
     ) -> None:
         super().__init__(model_config)
         self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
@@ -876,6 +877,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
         self.rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim, rope_theta)
 
+        # FP8 U4 quantizes the full refiner's heads on every rank. Choose its
+        # geometry before constructing attention runners or loading weights.
+        refiner_config = (
+            model_config.model_copy(update={"visual_gen_mapping": None})
+            if scenario == "fp8_sm103_107_u4"
+            else model_config
+        )
         self.token_refiner = MiniMaxH3TokenRefiner(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
@@ -885,7 +893,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             norm_eps=norm_eps,
             qk_norm_eps=qk_norm_eps,
             final_norm_eps=final_norm_eps,
-            model_config=model_config,
+            model_config=refiner_config,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
         )
         self.transformer_blocks = nn.ModuleList(

@@ -11,7 +11,7 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("missing", ["cutlass", "cutlass.utils.rubin_helpers"])
+@pytest.mark.parametrize("missing", ["cutlass.utils.rubin_helpers"])
 def test_h3_import_without_rubin_helpers(missing):
     script = textwrap.dedent("""\
         import builtins

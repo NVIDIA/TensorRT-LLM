@@ -6,7 +6,8 @@ Reference for each producer: the family's unfused kernel (``fused_adaln.py`` or
 ``trtllm::silu_and_mul``) writing BF16, then ``trtllm::fp4_quantize(x, input_scale, 16, False)``,
 which is what the block runs without the fusion. Codes and swizzled block scales are compared byte
 for byte, and the gated residual the second producer also returns is compared bit for bit.
-AdaLN byte identity uses the family kernel's four-warp reduction split.
+Ungated AdaLN uses the family's four-warp chunk reduction; gated AdaLN uses
+its eight-warp power-of-two reduction at the recipe widths.
 """
 
 import pytest
@@ -42,18 +43,18 @@ def _assert_same_bytes(actual: torch.Tensor, expected: torch.Tensor, what: str) 
     assert torch.equal(actual.reshape(-1), expected.reshape(-1)), what
 
 
-def _adaln_inputs(rows: int, seed: int):
+def _adaln_inputs(rows: int, seed: int, hidden: int = HIDDEN):
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(*shape):
         return torch.randn(shape, generator=gen, device="cuda", dtype=torch.float32)
 
-    x = randn(1, rows, HIDDEN)
+    x = randn(1, rows, hidden)
     x[0, 0, :16] *= 64.0  # an outlier block in the first row
     x[0, rows // 2] = 0.0  # an all-zero row: the norm runs on eps alone
-    a = randn(1, rows, HIDDEN)
-    w = 1.0 + 0.1 * randn(HIDDEN)
-    mod = 0.5 * randn(N_MOD, 6 * HIDDEN)
+    a = randn(1, rows, hidden)
+    w = 1.0 + 0.1 * randn(hidden)
+    mod = 0.5 * randn(N_MOD, 6 * hidden)
     idx = torch.randint(0, N_MOD, (rows,), generator=gen, device="cuda")
     bf16 = torch.bfloat16
     return x.to(bf16), a.to(bf16), w.to(bf16), mod.to(bf16), idx
@@ -71,10 +72,11 @@ def test_norm_mod_fp4_equals_family_norm_then_fp4_quantize(rows):
 
 
 @pytest.mark.parametrize("rows", ROWS)
-def test_gate_res_norm_mod_fp4_equals_family_then_fp4_quantize(rows):
-    x, a, w, mod, idx = _adaln_inputs(rows, seed=rows + 1)
+@pytest.mark.parametrize("hidden", [5120, 5376])
+def test_gate_res_norm_mod_fp4_equals_family_then_fp4_quantize(rows, hidden):
+    x, a, w, mod, idx = _adaln_inputs(rows, seed=rows + 1, hidden=hidden)
     ref_x1, ref = fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
-    ref = ref.reshape(rows, HIDDEN)
+    ref = ref.reshape(rows, hidden)
     gs = _global_scale(ref)
     ref_codes, ref_scales = torch.ops.trtllm.fp4_quantize(ref, gs, 16, False)
     x1, codes, scales = fused_quant._launch_adaln(x, a, w, mod, idx, gs, EPS, 2, 4, 3)
@@ -87,7 +89,7 @@ def test_gate_res_norm_mod_fp4_equals_family_then_fp4_quantize(rows):
 
 
 def test_adaln_fp4_warps_match_family_kernel():
-    # Byte identity with the family AdaLN kernel needs the same reduction split.
+    # Ungated AdaLN retains the family's four-warp chunk reduction.
     assert fused_quant.NUM_WARPS == 4
 
 

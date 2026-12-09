@@ -51,6 +51,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
     H3DenseAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
 )
@@ -128,6 +131,53 @@ def _make_model_config(
         mapping=Mapping(),
         attention=AttentionConfig(backend="VANILLA"),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scenario", [None, "nvfp4_sm107_u1_u4", "fp8_sm103_107_u4"])
+def test_scenario_refiner_geometry_is_chosen_during_construction(monkeypatch, scenario):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention._cudnn_sdpa._library_version",
+        lambda: 90100,
+    )
+    config = _make_model_config(
+        num_layers=1, num_refiner_layers=1, num_attention_heads=56, attention_head_dim=128
+    )
+    group = object()
+    mapping = SimpleNamespace(
+        ulysses_size=4,
+        cp_size=1,
+        ring_size=1,
+        cfg_size=1,
+        seq_size=4,
+        seq_rank=0,
+        seq_group=lambda: group,
+        ulysses_group=group,
+    )
+    config.visual_gen_mapping = mapping
+    config.parallel = ParallelConfig(ulysses_size=4)
+    config.attention = AttentionConfig(
+        backend="CUDNN", quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    )
+    model = h3.MiniMaxH3Transformer3DModel(config, scenario=scenario)
+    trunk = model.transformer_blocks[0].attn.attn
+    refiner = model.token_refiner.refiner_blocks[0].attn.attn
+    assert model.sharder.size == 4
+    assert isinstance(trunk, H3UlyssesAttention)
+    assert trunk.inner.num_heads == 14
+    assert trunk.inner.runner.num_heads == 14
+    if scenario == "fp8_sm103_107_u4":
+        assert model.token_refiner.sharder.size == 1
+        assert not isinstance(refiner, H3UlyssesAttention)
+        assert refiner.num_heads == 56
+        assert refiner.runner.num_heads == 56
+    else:
+        assert model.token_refiner.sharder.size == 4
+        assert isinstance(refiner, H3UlyssesAttention)
+        assert refiner.inner.num_heads == 14
+        assert refiner.inner.runner.num_heads == 14
+    assert config.visual_gen_mapping is mapping
 
 
 def _make_dynamic_fp8_model_config(**overrides: object) -> DiffusionModelConfig:

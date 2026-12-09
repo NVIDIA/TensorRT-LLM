@@ -147,12 +147,14 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
     def test_sm103_and_sm107_configure_chunk_graph_and_fp8_decoder(self):
         for cap in ((10, 3), (10, 7)):
             ns = _load_vae_opt(cap)
-            vae = SimpleNamespace(decoder="DEC", decoder_graph_max_shapes=0)
+            decoder = SimpleNamespace()
+            vae = SimpleNamespace(decoder=decoder, decoder_graph_max_shapes=0)
             dev = SimpleNamespace(type="cuda")
             self.assertTrue(ns["configure_u4_video_vae_pre_load"](vae, dev))
             self.assertEqual(vae.decoder_graph_max_shapes, 2)
             self.assertTrue(ns["configure_u4_video_vae_post_load"](vae, dev, ulysses_size=4))
-            self.assertIn(("convert", "DEC", (16, 1024, 8), (64, 4, 8)), ns["_events"])
+            self.assertIn(("convert", decoder, (16, 1024, 8), (64, 4, 8)), ns["_events"])
+            self.assertTrue(decoder._h3_fp8_prepared)
 
     def test_audio_decode_graph_guards_default_stream_nested_capture_and_max_shapes(self):
         tree = ast.parse(VAE_PATH.read_text())
