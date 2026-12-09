@@ -143,7 +143,7 @@ def test_ull_plan_uses_its_metadata_workspace(
     monkeypatch.setattr(decode, "_reduce_module", lambda: reduce)
     monkeypatch.setattr(decode, "_packed_wave_tasks", lambda device, m_tiles: _SM_COUNT // 2)
     monkeypatch.setattr(decode, "_get_sm_count", lambda device: _SM_COUNT)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: is_cuda_graph)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     metadata = _metadata(num_requests, is_cuda_graph)
     plan = _geometry(decode.packed_plan_geometry, metadata, num_requests, 96, 8)
