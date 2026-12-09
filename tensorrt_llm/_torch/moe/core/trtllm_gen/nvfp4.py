@@ -118,10 +118,10 @@ def _pack(
 ) -> torch.Tensor:
     operand = tensor.view(torch.uint8) if is_scale else tensor
     if cache is None:
-        indices = _cpu_permutation(operand.shape, fc1, is_gated, is_scale)
+        indices = _cpu_permutation(operand.shape, fc1, is_gated, is_scale).to(operand.device)
     else:
         indices = _permutation(operand, cache, fc1=fc1, is_gated=is_gated, is_scale=is_scale)
-    packed = torch.ops.trtllm.shuffle_matrix(operand, indices.to(operand.device))
+    packed = torch.ops.trtllm.shuffle_matrix(operand, indices)
     if is_scale:
         return torch.ops.trtllm.block_scale_interleave(packed).reshape(operand.shape)
     return packed

@@ -801,12 +801,16 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
 
 def _assert_slot_scales_are_the_expert_products(core) -> None:
     """Each trunk layer's per-slot output scales are bitwise the products of the per-expert
-    scalars of the expert each slot holds, in fp32 and in the runner's order."""
+    scalars of the expert each slot holds, in fp32 and in the runner's order. FC1's gate
+    scale takes the gate's `weight_scale_2` and its other scale the up's: the synthetic
+    checkpoint's two differ, so a scale read from the wrong projection fails here."""
     d, w = core.dims, core.w
     for i in range(d.dense_layers, d.num_layers):
         held = torch.tensor(d.slots[i].slot_experts)
         isc1, e_isc2 = w[f"l{i}_mlp_isc1"], w[f"l{i}_e_isc2"][held]
         gate1 = isc1[0] * w[f"l{i}_e_ws2_1"][held]
+        up1 = isc1[0] * w[f"l{i}_e_ws2_1_up"][held]
+        assert not torch.equal(gate1, up1), i
         assert torch.equal(w[f"l{i}_out1_gate_scale"], gate1), i
-        assert torch.equal(w[f"l{i}_out1_scale"], gate1 / e_isc2), i
+        assert torch.equal(w[f"l{i}_out1_scale"], up1 / e_isc2), i
         assert torch.equal(w[f"l{i}_out2_scale"], e_isc2 * w[f"l{i}_e_ws2_2"][held]), i
