@@ -1122,13 +1122,14 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         media = inputs.get("multi_modal_data") or {}
         videos = media.get("video")
         video_items = videos if isinstance(videos, list) else [videos]
+        encoded = (bytes, str, Path)
         if videos is not None and (
-            not isinstance(videos, list) or any(isinstance(video, bytes) for video in video_items)
+            not isinstance(videos, list) or any(isinstance(video, encoded) for video in video_items)
         ):
             image_processor = getattr(self._processor, "image_processor", None)
             sample_fps = getattr(image_processor, "media_proc_cfg", {}).get("sample_fps", 2.0)
             decoded = [
-                _decode_video(video, sample_fps) if isinstance(video, bytes) else video
+                _decode_video(os.fspath(video), sample_fps) if isinstance(video, encoded) else video
                 for video in video_items
             ]
             inputs = {**inputs, "multi_modal_data": {**media, "video": decoded}}

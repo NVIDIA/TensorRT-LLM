@@ -42,6 +42,7 @@ import numpy as np
 import requests
 import soundfile
 import torch
+from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
 from typing_extensions import Self
@@ -1327,6 +1328,21 @@ def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
     return data, samplerate
 
 
+def _stat_regular_file(target: Path | str | int, location: str) -> os.stat_result:
+    """Stat a path or an open descriptor and refuse anything but a regular file."""
+    try:
+        stat = os.stat(target)  # follows symlinks, so a link to a device is caught
+    except OSError as exc:
+        raise ValueError(f"file could not be read: {exc}") from exc
+
+    if not S_ISREG(stat.st_mode):
+        raise ValueError(
+            f"path is not a regular file: {location!r}. Character devices, "
+            "FIFOs and directories cannot be read as media."
+        )
+    return stat
+
+
 def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> bytes:
     """Read a local file, refusing anything that has no end.
 
@@ -1343,16 +1359,7 @@ def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> byt
     callers retain the uncapped default.
     """
     path = Path(_normalize_file_uri(location))
-    try:
-        stat = path.stat()  # follows symlinks, so a link to a device is caught
-    except OSError as exc:
-        raise ValueError(f"file could not be read: {exc}") from exc
-
-    if not S_ISREG(stat.st_mode):
-        raise ValueError(
-            f"path is not a regular file: {location!r}. Character devices, "
-            "FIFOs and directories cannot be read as media."
-        )
+    stat = _stat_regular_file(path, location)
     if max_bytes is not None:
         _check_media_size(stat.st_size, max_bytes)
     try:
@@ -1366,6 +1373,40 @@ def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> byt
     if max_bytes is not None:
         _check_media_size(len(data), max_bytes)
     return data
+
+
+def local_file_identity(target: str | int, location: str) -> tuple[int, ...]:
+    """Return the values that change when a regular file is replaced or rewritten."""
+    stat = _stat_regular_file(target, location)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def hash_local_file(
+    location: str | Path, hashed: bool = True
+) -> tuple[str, bytes | None, tuple[int, ...] | None]:
+    """Hash a path or ``file://`` URI in chunks, without loading the file.
+
+    Returns the resolved path, the BLAKE3 digest and the identity of the opened file.
+    With ``hashed`` false the file is not opened and the last two are None.
+    """
+    path = os.path.realpath(
+        location if isinstance(location, Path) else _normalize_file_uri(location)
+    )
+    _stat_regular_file(path, path)  # Never open a FIFO.
+    if not hashed:
+        return path, None, None
+    digest = blake3()
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)
+        try:
+            identity = local_file_identity(fd, path)
+            while chunk := os.read(fd, _RESPONSE_CHUNK_BYTES):
+                digest.update(chunk)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError(f"file could not be read: {exc}") from exc
+    return path, digest.digest(), identity
 
 
 def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
