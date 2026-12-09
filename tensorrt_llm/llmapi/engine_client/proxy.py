@@ -1271,8 +1271,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         with self._get_admission_lock():
             if getattr(self, "_engine_dead", False):
                 return
-            results = list(self._results.items())
-            self._results.clear()
+            results_map = getattr(self, "_results", None)
+            if not results_map:
+                return
+            results = list(results_map.items())
+            results_map.clear()
         for client_id, result in results:
             try:
                 result.queue.put(
