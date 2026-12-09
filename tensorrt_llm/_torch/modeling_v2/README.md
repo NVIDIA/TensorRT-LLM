@@ -571,6 +571,24 @@ ModelCore does three more, and its innermost step target(s) declare
      forward hands it back, and no call of the layer may follow in that
      forward. The forward's stream joins the balancer's when the scope ends,
      so the hand-back runs beside the rest of the forward.
+8. **Under an alltoall.** A target whose ranks route their own tokens and
+   exchange them with an alltoall (`comm/moe_alltoall`) registers its layers
+   with `EplbLayers.register(..., view=TokenView.ALLTOALL)` and runs the
+   dispatch, the expert kernels and the combine inside `eplb_call`. Each rank
+   then counts only its own tokens' experts, so the histogram the balancer
+   places by is the sum the forward's last dispatch gathers: pass
+   `EplbLayer.local_statistic()` to that dispatch, and the dispatch's gathered
+   statistic to `EplbLayer.gathered()`. Every rank routes every round, also with no tokens
+   of its own, so every rank carries its histogram on the same dispatch. A
+   layer registered with `repeat_count` (a draft layer) runs one pass per draft
+   step: pass `last=True` on the last round of each pass, and the pass that
+   completes `repeat_count` of them completes the histogram its dispatch
+   carries. A forward that runs fewer passes, as when drafting stops early,
+   carries none, and `release` completes an empty statistic on every rank.
+   Such a target passes `offset_by_ep_rank=True` to `eplb_call`, which
+   spreads the ranks' tokens over an expert's replicas; a target that gathers
+   its tokens keeps the default, since there every rank has to pick the same
+   slot.
 
 ### Testing EPLB
 

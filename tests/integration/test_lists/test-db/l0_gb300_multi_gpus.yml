@@ -38,6 +38,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
   # Its four-rank Engram exchange (l0_b300's single-GPU ops/engram entry ignores it).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_adp_exchange.py TIMEOUT (30)
+  # The DeepSeek-R1 target's routed experts over the alltoall of wide expert parallelism.
+  - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_modeling_v2_deepseek_alltoall.py
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_identity_vs_mtp3[dep4]
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_mtp3_acceptance[modeling_v2-dep4]
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_mtp3_acceptance[stock-dep4]

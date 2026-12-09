@@ -40,7 +40,11 @@ four more steps:
    its last expert GEMM: the two ends of the hand-over, placed so that the
    balancer's side of them runs beside the forward's own work. `eplb_call` takes
    the layer on the forward's first call if `prepare` did not, and records which
-   experts the tokens chose, the statistic the balancer places by.
+   experts the tokens chose, the statistic the balancer places by. A target whose
+   ranks each route their own tokens and exchange them with an alltoall registers
+   the layer with `view=TokenView.ALLTOALL`, and its forward's last dispatch
+   carries the statistic: `EplbLayer.local_statistic` goes into that dispatch and
+   `EplbLayer.gathered` takes every rank's back.
 
 `eplb_mode` says whether the engine runs EPLB for a deployment and in which
 mode. A target declares the modes it implements with `@MoeLoadBalancer.supported`
@@ -51,6 +55,7 @@ the Modeling V2 README).
 from __future__ import annotations
 
 import contextlib
+import enum
 import weakref
 from dataclasses import dataclass
 from typing import Callable, Iterator, Mapping, Optional, Sequence
@@ -281,6 +286,17 @@ def _token_rows(ids: torch.Tensor, rows: Optional[Rows]) -> Optional[torch.Tenso
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
+class TokenView(enum.Enum):
+    """Which tokens each rank routes in a layer's MoE round trip (see `EplbLayer`)."""
+
+    #: Every rank routes the same rows, as under attention TP or attention DP over an
+    #: allgather.
+    GATHERED = "gathered"
+    #: Every rank routes its own tokens, and an alltoall carries them to the ranks that
+    #: hold their slots.
+    ALLTOALL = "alltoall"
+
+
 class EplbLayers:
     """The MoE layers a target registers with the engine's load balancer, in the order
     they run, and the scope of one forward over them.
@@ -321,7 +337,14 @@ class EplbLayers:
         # Set while a forward ends; still set after it only if handing back failed.
         self._failed = False
 
-    def register(self, slots: EplbSlots, top_k: int, repeat_count: int = 1) -> "EplbLayer":
+    def register(
+        self,
+        slots: EplbSlots,
+        top_k: int,
+        repeat_count: int = 1,
+        *,
+        view: TokenView = TokenView.GATHERED,
+    ) -> "EplbLayer":
         """Add the next MoE layer to the engine's load balancer with its initial placement
         (`EplbLayer.register`), on the layers' shared stream under online EPLB.
 
@@ -331,6 +354,7 @@ class EplbLayers:
             top_k: Experts each token selects.
             repeat_count: How many times one forward runs the layer, such as the
                 draft steps of a one-model MTP layer.
+            view: Which tokens each rank routes (see `EplbLayer`).
 
         Raises:
             RuntimeError: If no load balancer is active, which means the layer is
@@ -341,7 +365,9 @@ class EplbLayers:
             # Made once, while the model is built: a stream created inside a graph
             # capture is not capturable.
             self._stream = torch.cuda.Stream()
-        return self.add(EplbLayer.register(slots, top_k, repeat_count, aux_stream=self._stream))
+        return self.add(
+            EplbLayer.register(slots, top_k, repeat_count, view=view, aux_stream=self._stream)
+        )
 
     def add(self, layer: "EplbLayer") -> "EplbLayer":
         """Append `layer`, already registered with the balancer, as the next layer a forward
@@ -442,20 +468,53 @@ class EplbLayer:
     The forward's stream joins the balancer's at the end of the forward's scope;
     `close` joins it for one layer earlier.
 
+    How the layer sees a forward's tokens follows the target's MoE round trip, chosen
+    at `register`:
+
+    * Gathered (`TokenView.GATHERED`): every rank routes the same rows, as under attention
+      TP or attention DP over an allgather. Every rank records the same expert ids,
+      which is the statistic of the whole batch, and picks the same slot for each of a
+      token's experts, so the replica choice ignores the rank: the ranks' slot windows
+      then hold each token's experts exactly once between them.
+    * Alltoall (`TokenView.ALLTOALL`): every rank routes its own tokens and an alltoall
+      carries them to the ranks that hold their slots. Every rank counts its own
+      tokens' experts; the forward's last dispatch carries this rank's histogram
+      (`local_statistic`) and returns every rank's, which `gathered` hands the
+      balancer to sum. The target offsets the replica choice by the rank
+      (`offset_by_ep_rank=True`), as the built-in MoE does under attention DP, so the
+      ranks' tokens spread over an expert's replicas. Every rank routes every round of
+      a forward, also with no tokens of its own, so every rank carries a histogram on
+      the same dispatch.
+
     Attributes:
         balancer_layer: The layer's handle in the engine's load balancer.
         slots: The layer's slots on this rank, as loaded; under online EPLB the
             balancer moves experts between them afterwards.
         online: Whether the balancer moves experts between slots while serving.
+        view: Which tokens each rank routes (see above).
+        repeat_count: How many times one forward runs the layer.
     """
 
-    def __init__(self, balancer_layer: SingleLayerMoeLoadBalancer, slots: EplbSlots):
+    def __init__(
+        self,
+        balancer_layer: SingleLayerMoeLoadBalancer,
+        slots: EplbSlots,
+        *,
+        top_k: int = 1,
+        repeat_count: int = 1,
+        view: TokenView = TokenView.GATHERED,
+    ):
         self.balancer_layer = balancer_layer
         self.slots = slots
         self.online = balancer_layer.is_dynamic_routing()
+        self.view = view
+        self.repeat_count = repeat_count
+        self._top_k = top_k
         # The registry and this layer's place in it, set by `EplbLayers.register`.
         self._order: Optional[tuple[weakref.ReferenceType[EplbLayers], int]] = None
         self._bound: Optional[dict[str, int]] = None
+        # Alltoall: every rank's histogram of a forward that ran no tokens, made once.
+        self._no_statistic: Optional[torch.Tensor] = None
         self._reset()
 
     def _reset(self) -> None:
@@ -464,6 +523,12 @@ class EplbLayer:
         # Set when the CPU stage is issued: a hand-back that raised is not issued again.
         self._releasing = False
         self._count_closed = False
+        # Alltoall: calls of this forward that ended a pass over its tokens, whether a
+        # dispatch was handed this rank's histogram, and whether the balancer has the
+        # forward's gathered histogram.
+        self._passes = 0
+        self._handed = False
+        self._gathered = False
         # The ids each statistic of this forward read. The balancer may count them on its
         # own stream, which joins the forward's only when the layer is closed, so they
         # must outlive the caller's references until then.
@@ -476,6 +541,7 @@ class EplbLayer:
         top_k: int,
         repeat_count: int = 1,
         *,
+        view: TokenView = TokenView.GATHERED,
         aux_stream: Optional[torch.cuda.Stream] = None,
     ) -> "EplbLayer":
         """Add the layer to the engine's load balancer with its initial placement. A
@@ -488,6 +554,9 @@ class EplbLayer:
             top_k: Experts each token selects.
             repeat_count: How many times one forward runs the layer, such as the
                 draft steps of a one-model MTP layer.
+            view: Which tokens each rank routes: the same gathered rows on every rank,
+                or its own tokens that an alltoall carries to the slots' ranks (see
+                the class docstring).
             aux_stream: The stream the balancer's side of the layer runs on under
                 online EPLB; None gives the layer a stream of its own.
 
@@ -507,7 +576,12 @@ class EplbLayer:
             slots.num_experts, top_k, slots.local_slots, aux_stream=aux_stream
         )
         balancer_layer.set_initial_weight_assignments(list(slots.global_assignments))
-        return cls(balancer_layer, slots)
+        return cls(balancer_layer, slots, top_k=top_k, repeat_count=repeat_count, view=view)
+
+    @property
+    def alltoall(self) -> bool:
+        """Whether every rank routes its own tokens (`TokenView.ALLTOALL`)."""
+        return self.view is TokenView.ALLTOALL
 
     def _in_scope(self) -> Optional[tuple["EplbLayers", int]]:
         """The registry and this layer's place in it, while one of its forward scopes is
@@ -563,9 +637,9 @@ class EplbLayer:
         slots change only between forwards.
 
         Under online EPLB the first call of a forward takes the layer from the
-        balancer, and every call records the experts its tokens chose. A target
-        that gathers its tokens before routing records the same ids on every rank,
-        which is the statistic of the whole batch.
+        balancer, and every call records the experts its tokens chose: the same ids
+        on every rank when gathered, which is the statistic of the whole batch, and
+        this rank's own when alltoall.
 
         Args:
             token_selected_experts: The router's expert ids.
@@ -573,7 +647,10 @@ class EplbLayer:
                 tokens, as `(start, stop)` ranges, when the others are padding; the
                 statistic leaves padding out. None means every row is a token.
             last: Under online EPLB, no token of this pass over the layer follows
-                these, which completes the statistic here rather than in `release`.
+                these. Gathered, it completes the statistic here rather than in
+                `release`. Alltoall, the pass that completes `repeat_count` of them
+                completes this rank's histogram for the dispatch that follows
+                (`local_statistic`).
             offset_by_ep_rank: Offset the replica an expert's tokens go to by the rank
                 (see `EplbRoute`). Ranks that route the same gathered tokens keep it
                 False, so that they pick the same slots; ranks that each route their
@@ -590,13 +667,55 @@ class EplbLayer:
                     "balancer may be rewriting its slots, so release after the last call"
                 )
             self._take()
-            ids = _token_rows(token_selected_experts, rows)
-            if ids is not None:
-                first = not self._counted_ids
-                self.balancer_layer.update_statistic_with_global_ids(ids, first, last)
-                self._counted_ids.append(ids)
-                self._count_closed = last
+            if self.alltoall:
+                self._count_own(token_selected_experts, rows, last)
+            else:
+                ids = _token_rows(token_selected_experts, rows)
+                if ids is not None:
+                    first = not self._counted_ids
+                    self.balancer_layer.update_statistic_with_global_ids(ids, first, last)
+                    self._counted_ids.append(ids)
+                    self._count_closed = last
+        if token_selected_experts.shape[0] == 0:
+            # A rank with no tokens this round under an alltoall: nothing to route.
+            yield token_selected_experts, None
+            return
         yield eplb_route(token_selected_experts, self.balancer_layer, offset_by_ep_rank), None
+
+    def _count_own(self, token_selected_experts: torch.Tensor, rows: Optional[Rows], last: bool):
+        """Alltoall: add this rank's tokens' experts to its histogram. A call with no
+        tokens of this rank still counts, no rows: the histogram has to exist on every
+        rank for the dispatch that carries it."""
+        ids = _token_rows(token_selected_experts, rows)
+        if ids is None:
+            ids = token_selected_experts[:0]
+        final = last and self._passes + 1 == self.repeat_count
+        self.balancer_layer.update_local_statistic(ids, not self._counted_ids, final)
+        self._counted_ids.append(ids)
+        self._count_closed = final
+        self._passes += int(last)
+
+    def local_statistic(self) -> Optional[torch.Tensor]:
+        """Alltoall, under online EPLB: this rank's histogram of the forward's experts,
+        `[num_experts]`, once the `call` that completes it has counted. The
+        dispatch that follows that call carries it to every rank, and `gathered` takes
+        what it returns. None on every other call, and gathered or without online EPLB.
+
+        Every rank routes every round, so every rank gets it on the same call."""
+        if not (self.online and self.alltoall and self._count_closed and not self._gathered):
+            return None
+        self._handed = True
+        return self.balancer_layer.get_local_statistic_tensor()
+
+    def gathered(self, statistic: torch.Tensor) -> None:
+        """Alltoall: hand the balancer every rank's histogram, `[ep_size, num_experts]`, as
+        the dispatch that carried `local_statistic` returns it. The balancer places by
+        their sum."""
+        assert self.alltoall and self._count_closed and not self._gathered, (
+            "gathered() takes the histogram local_statistic() handed the dispatch, once"
+        )
+        self.balancer_layer.update_statistic_with_gathered_statistic(statistic)
+        self._gathered = True
 
     def release(self) -> None:
         """Hand the layer back to the balancer for this forward, under online EPLB, after
@@ -604,7 +723,18 @@ class EplbLayer:
         rewrite the layer's slots until the next forward takes it. A layer the forward
         did not run is taken first, so that the balancer goes on to the next one. The
         hand-back runs on the balancer's stream, which the forward's joins when the
-        layer is closed. Once per forward: a no-op after that and without online EPLB."""
+        layer is closed. Once per forward: a no-op after that and without online EPLB.
+
+        Alltoall, a forward whose histogram no dispatch carried -- no rank ran the
+        layer, or ran fewer passes than `repeat_count` -- completes an empty one on
+        every rank alike, rather than each rank its own.
+
+        Raises:
+            RuntimeError: Alltoall, if a dispatch was handed this rank's histogram but
+                `gathered` never took what it returned, as when the forward raised in
+                between: the other ranks may have handed the balancer those histograms,
+                and an empty one here would place this rank's slots unlike theirs.
+        """
         if not self.online or self._released:
             return
         if self._releasing:
@@ -613,7 +743,23 @@ class EplbLayer:
                 "forward, and the balancer waits for it: the forward cannot hand it back"
             )
         self._take()
-        if self._counted_ids and not self._count_closed:
+        if self.alltoall:
+            if self._handed and not self._gathered:
+                raise RuntimeError(
+                    "a dispatch carried this rank's EPLB histogram, but gathered() did not "
+                    "take what it returned: the other ranks may hand the balancer those "
+                    "histograms, so completing an empty one here would place this rank's "
+                    "slots unlike theirs"
+                )
+            if not self._gathered:
+                if not self._count_closed:
+                    first = not self._counted_ids
+                    self.balancer_layer.update_local_statistic(self._no_rows(), first, True)
+                self.balancer_layer.get_local_statistic_tensor()
+                self.balancer_layer.update_statistic_with_gathered_statistic(
+                    self._empty_statistic()
+                )
+        elif self._counted_ids and not self._count_closed:
             # No rows count nothing; the call only completes the statistic.
             no_tokens = self._counted_ids[-1][:0]
             self.balancer_layer.update_statistic_with_global_ids(no_tokens, False, True)
@@ -648,6 +794,27 @@ class EplbLayer:
         if self._released and not self._joined:
             self.balancer_layer.done_set_cpu_stage()
             self._joined = True
+
+    def _no_rows(self) -> torch.Tensor:
+        """No rows of expert ids, `[0, top_k]`, on the device the layer counts on: counted,
+        they count nothing but complete a stage."""
+        if self._counted_ids:
+            return self._counted_ids[-1][:0]
+        return torch.empty((0, self._top_k), dtype=torch.int32, device=self._device())
+
+    def _empty_statistic(self) -> torch.Tensor:
+        """Every rank's histogram of a forward that ran no tokens: zeros, `[ep_size,
+        num_experts]`, on the device the layer counts on."""
+        if self._no_statistic is None:
+            ep_size = self.slots.num_slots // self.slots.local_slots
+            self._no_statistic = torch.zeros(
+                (ep_size, self.slots.num_experts), dtype=torch.int32, device=self._device()
+            )
+        return self._no_statistic
+
+    @staticmethod
+    def _device() -> torch.device:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     @property
     def host_experts(self) -> tuple[int, ...]:
@@ -753,7 +920,8 @@ def eplb_call(
     Without EPLB (`eplb` None) every expert has one slot, so the slot ids are the
     expert ids. The plan is None: static and online EPLB change slots only between
     forwards. Enqueue the call's expert kernels inside the context (see the module
-    docstring). `rows` and `last` feed online EPLB's statistic, and
+    docstring); under an alltoall that is the dispatch, the expert GEMMs and the
+    combine. `rows` and `last` feed online EPLB's statistic, and
     `offset_by_ep_rank` picks how an expert's tokens spread over its replicas
     (`EplbLayer.call`).
     """

@@ -19,19 +19,29 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_modeling_v2_deepseek_default_shards import (
-    _TINY,
     _WS1,
     _assert_slot_scales_are_the_expert_products,
     _Checkpoint,
     _default_core,
     _layout_id,
     _mapping,
+    _ranks,
+    _tiny,
     _tiny_keys,
 )
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
+from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
+    EplbLayer,
+    EplbLayers,
+    EplbSlots,
+    TokenView,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
+    modeling as M,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     weights as D,
 )
@@ -43,7 +53,33 @@ from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 pytestmark = pytest.mark.cpu_only
 
+
+@pytest.fixture(autouse=True)
+def _one_torch_thread():
+    """These checks run many small tensor ops: one torch thread a process keeps them from
+    contending with the other test processes of a shared CPU node."""
+    saved = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(saved)
+
+
 _EPLB_LAYOUTS = sorted(routing._EPLB_LAYOUTS)
+
+
+def _load_cases() -> list:
+    """The (layout, mtp) cases of the load checks. Up to dep8 every layout with and without
+    the MTP layer; at wide EP, dep16 (the first alltoall layout) and dep36 (the EPLB-only
+    one) with the MTP layer, which loads the trunk's layers as well. Dep32 splits its slots
+    the way dep36 does, and every layout's slot windows are checked above."""
+    cases = []
+    for layout in _EPLB_LAYOUTS:
+        ws = layout[0]
+        if ws <= 8:
+            cases += [pytest.param(layout, False, id=f"{_layout_id(layout)}-no_mtp")]
+        if ws <= 8 or ws in (16, 36):
+            cases += [pytest.param(layout, True, id=f"{_layout_id(layout)}-mtp")]
+    return cases
 
 
 def _placement(layer: int, num_experts: int, ep_size: int, spare: int) -> list[int]:
@@ -93,7 +129,7 @@ def test_eplb_slots_hold_the_placed_experts(layout):
     """Rank r holds slots [r * S, (r + 1) * S) of every routed layer, S = num_slots / ep,
     and each slot the expert the placement puts there; together the ranks hold every
     expert of every layer, the MTP layer's included."""
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     ep = layout[3]
     held: dict = {}
     for rank in range(layout[0]):
@@ -113,8 +149,7 @@ def test_eplb_slots_hold_the_placed_experts(layout):
     assert all(experts == set(range(cfg.n_routed_experts)) for experts in held.values())
 
 
-@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
-@pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
+@pytest.mark.parametrize("layout, mtp", _load_cases())
 def test_eplb_load_fills_every_slot_with_its_expert(layout, mtp, monkeypatch):
     """`load` under static EPLB: coverage holds both ways, a rank reads each expert's
     tensors once per slot that holds it and no expert it does not hold, and every slot
@@ -122,11 +157,11 @@ def test_eplb_load_fills_every_slot_with_its_expert(layout, mtp, monkeypatch):
     expert."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     keys = _tiny_keys(cfg)
     oracle = _default_core(_WS1, 0, cfg, mtp)
     oracle.manifest = D.MODEL_WEIGHTS.manifest(oracle)
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core, assignments = _eplb_core(layout, rank, cfg, mtp)
         d = core.dims
         core.w = D.MODEL_WEIGHTS.declare(d)
@@ -209,8 +244,7 @@ class _OnlineHandle:
         pass
 
 
-@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
-@pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
+@pytest.mark.parametrize("layout, mtp", _load_cases())
 def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch):
     """`load` under online EPLB, with the ranks on one node, through each routed layer's
     `EplbLayer`: each rank hands the balancer every slot weight of its share of the experts
@@ -220,12 +254,12 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
     balancer may move experts between them, `load` refuses to fill them again."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     keys = _tiny_keys(cfg)
     oracle = _default_core(_WS1, 0, cfg, mtp)
     oracle.manifest = D.MODEL_WEIGHTS.manifest(oracle)
     experts, ranks = cfg.n_routed_experts, layout[0]
-    for rank in range(ranks):
+    for rank in _ranks(ranks):
         core, assignments = _eplb_core(layout, rank, cfg, mtp, updates=2)
         d = core.dims
         assert d.eplb == "online"
@@ -367,15 +401,148 @@ def test_the_shell_hands_every_layer_back_when_the_worker_raises():
 @pytest.mark.parametrize(
     "counts, rows, want",
     [
-        ([3, 5, 0, 5], 5, _DpRows(0, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([3, 5, 0, 5], 3, _DpRows(2, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([3, 5, 0, 5], 0, _DpRows(5, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([4, 4, 4, 4], 4, _DpRows(0, None)),
+        ([3, 5, 0, 5], 5, _DpRows(0, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([3, 5, 0, 5], 3, _DpRows(2, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([3, 5, 0, 5], 0, _DpRows(5, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([4, 4, 4, 4], 4, _DpRows(0, None, (4, 4, 4, 4))),
     ],
     ids=["largest", "smaller", "empty", "equal"],
 )
 def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, want):
     """Each rank pads its block to the largest count, and the gathered rows that are tokens
     are each rank's first `count` rows of its block; with equal counts nothing is padded and
-    every gathered row is a token. A wrong range would skew the online EPLB statistic."""
+    every gathered row is a token. A wrong range would skew the online EPLB statistic. Every
+    rank's count stays with them, for the alltoall's rounds."""
     assert _DpRows.of(counts, rows) == want
+
+
+class _AlltoallHandle:
+    """A balancer layer handle under online EPLB that records what an alltoall layer asks of
+    it, in order."""
+
+    def __init__(self, histogram: torch.Tensor):
+        self.histogram = histogram
+        self.calls: list = []
+
+    def is_dynamic_routing(self):
+        return True
+
+    def start_wait_gpu_stage(self):
+        self.calls.append("wait")
+
+    def done_wait_gpu_stage(self):
+        self.calls.append("waited")
+
+    def update_local_statistic(self, ids, is_first_stage, is_last_stage):
+        self.calls.append(("count_own", ids.shape[0], is_first_stage, is_last_stage))
+
+    def get_local_statistic_tensor(self):
+        self.calls.append("histogram")
+        return self.histogram
+
+    def update_statistic_with_gathered_statistic(self, statistic):
+        self.calls.append(("gathered", statistic.tolist()))
+
+    def start_set_cpu_stage(self):
+        self.calls.append("set")
+
+
+@pytest.mark.parametrize("rank", [0, 1], ids=["with_tokens", "without_tokens"])
+def test_the_alltoall_trunk_hands_its_histogram_to_the_last_rounds_dispatch(rank, monkeypatch):
+    """`_experts_alltoall` under online EPLB, over two alltoall rounds in which only rank 0
+    holds tokens (5 at a capacity of 4): every round counts this rank's own tokens -- none on
+    rank 1 -- the last round's dispatch alone carries the rank's histogram, the balancer gets
+    what that dispatch gathered, once, and the layer goes back after the last round."""
+    experts, top_k, hidden, cap, counts = 8, 2, 32, 4, (5, 0)
+    histogram = torch.arange(experts, dtype=torch.int32)
+    gathered = torch.arange(2 * experts, dtype=torch.int32).reshape(2, experts)
+    dispatched: list = []
+
+    def route(chunk, *args):
+        n = chunk.shape[0]
+        ids = torch.arange(n * top_k, dtype=torch.int32).reshape(n, top_k) % experts
+        return torch.ones(n, top_k), ids
+
+    def dispatch(a2a, xq, xsf, slot_ids, topk_w, sizes, statistic):
+        dispatched.append((list(sizes), statistic))
+        return xq, xsf, slot_ids, topk_w
+
+    def quantize(chunk, *args):
+        n = chunk.shape[0]
+        return (
+            torch.zeros(n, hidden // 2, dtype=torch.uint8),
+            torch.zeros(n * hidden // 16, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(eplb_module, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(M, "cublas_mm", lambda chunk, router: chunk)
+    monkeypatch.setattr(M, "noaux_tc_op", route)
+    monkeypatch.setattr(M, "fp4_quantize", quantize)
+    monkeypatch.setattr(M, "moe_alltoall_dispatch", dispatch)
+    monkeypatch.setattr(M, "moe_alltoall_gathered_statistic", lambda a2a: gathered)
+    monkeypatch.setattr(M, "moe_alltoall_combine_rows", lambda a2a, n, h: torch.zeros(n, h))
+    monkeypatch.setattr(M, "_received_in_runner_calls", lambda run, cap, rows, *received: rows)
+    monkeypatch.setattr(
+        M, "moe_alltoall_combine", lambda a2a, rows: torch.zeros(dispatched[-1][0][rank], hidden)
+    )
+
+    handle = _AlltoallHandle(histogram)
+    layer = EplbLayer(
+        handle, EplbSlots.without_eplb(experts, 2, rank), top_k=top_k, view=TokenView.ALLTOALL
+    )
+    pretrained = SimpleNamespace(
+        n_group=1, topk_group=1, num_experts_per_tok=top_k, routed_scaling_factor=1.0
+    )
+    core = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=pretrained),
+        alltoall=SimpleNamespace(trunk=SimpleNamespace(max_num_tokens_per_rank=cap)),
+        rank=rank,
+    )
+    weights = SimpleNamespace(eplb=layer, router=None, router_bias=None, moe_gscale=None)
+    out = M._experts_alltoall(core, weights, torch.zeros(counts[rank], hidden), counts)
+
+    assert out.shape == (counts[rank], hidden)
+    assert [sizes for sizes, _ in dispatched] == [[4, 0], [1, 0]]
+    assert dispatched[0][1] is None and dispatched[1][1] is histogram
+    own = (4, 1) if rank == 0 else (0, 0)
+    assert handle.calls == [
+        "wait",
+        "waited",
+        ("count_own", own[0], True, False),
+        ("count_own", own[1], False, True),
+        "histogram",
+        ("gathered", gathered.tolist()),
+        "set",
+    ]
+
+
+@pytest.mark.parametrize(
+    "ep, mine, others, want",
+    [
+        (16, True, [True] * 15, True),
+        (16, True, [True] * 14 + [False], False),
+        (16, False, [True] * 15, False),
+        (16, False, [False] * 15, False),
+        (8, True, None, False),
+    ],
+    ids=["every_rank", "one_rank_without", "this_rank_without", "no_rank", "dep8"],
+)
+def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
+    """Every rank probes multi-node NVLink on its own; the ranks take the alltoall only if
+    every one of them has it and all gather otherwise, so no rank enters the alltoall's
+    collectives while another gathers. Below `ALLTOALL_MIN_EP` the ranks gather without
+    asking each other."""
+    gathered: list = []
+
+    def allgather(ok):
+        gathered.append(ok)
+        return [ok, *others]
+
+    monkeypatch.setattr(M.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: mine))
+    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(M, "mpi_allgather", allgather)
+    mapping = SimpleNamespace(
+        enable_attention_dp=True, moe_tp_size=1, moe_ep_size=ep, world_size=ep
+    )
+    assert M._moe_alltoall(mapping) is want
+    assert gathered == ([] if others is None else [mine])
