@@ -5972,8 +5972,11 @@ def create_py_executor_resources(
                                   if scheduler_config is not None else False),
             gen_handoff_seat=gen_handoff_seat,
             gen_init_pause_after_release=gen_init_pause_after_release,
-            reclaim_context_claims=llm_args.kv_cache_config.context_claim_ahead
-            > 0,
+            reclaim_context_claims=getattr(
+                getattr(llm_args, "kv_cache_config", None),
+                "context_claim_ahead",
+                0,
+            ) > 0,
             context_claim_hold=context_claim_hold,
             context_demote_no_walk=context_demote_no_walk,
         )
