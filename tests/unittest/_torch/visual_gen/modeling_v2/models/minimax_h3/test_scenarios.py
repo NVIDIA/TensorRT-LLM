@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import scenarios
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import fp8_scenarios, scenarios
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import nvfp4_scenario
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -136,6 +136,25 @@ def test_selector_leaves_sm100_and_nonmatching_configs_unchanged(monkeypatch):
     assert scenarios.select_scenario(_config()) == "nvfp4_sm107_u1_u4"
     assert scenarios.select_scenario(_config(dynamic=True)) is None
     assert scenarios.select_scenario(_config(backend="VANILLA")) is None
+    assert scenarios.select_scenario(SimpleNamespace()) is None
+
+
+@pytest.mark.parametrize("capability", [(10, 3), (10, 7)])
+def test_missing_transformer_config_declines_on_scenario_devices(monkeypatch, capability):
+    """Synthetic CPU-test configs must decline even when hardware/provider checks pass."""
+    monkeypatch.setattr(scenarios, "device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(
+            major=capability[0], minor=capability[1], multi_processor_count=212
+        ),
+    )
+    monkeypatch.setattr(fp8_scenarios, "GATE_UP_AVAILABLE", True)
+    monkeypatch.setattr(fp8_scenarios, "PROJECTION_AVAILABLE", True)
     assert scenarios.select_scenario(SimpleNamespace()) is None
 
 

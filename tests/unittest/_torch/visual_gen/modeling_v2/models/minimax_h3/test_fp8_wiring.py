@@ -355,8 +355,8 @@ def test_block_consumes_precomputed_conditioning(fused):
     assert calls == ["norm"]
 
 
-@pytest.mark.parametrize("admitted", [False, True])
-def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(admitted):
+@pytest.mark.parametrize("scenario", [None, "fp8_sm103_107_u4", "nvfp4_sm107_u1_u4"])
+def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(scenario):
     """Stub-only: MiniMaxH3Pipeline.__init__ admits CUDNN Ulysses when select_scenario matches."""
     tree = ast.parse((FAMILY / "h3_pipeline/pipeline.py").read_text())
     cls = next(
@@ -368,7 +368,7 @@ def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(admitt
         "DiffusionPipelineConfig": object,
         "PADDED_ATTENTION": "VANILLA",
         "takes_key_padding_mask": lambda attn: attn.backend != "CUDNN",
-        "select_scenario": lambda cfg: "fp8_sm103_107_u4" if admitted else None,
+        "select_scenario": lambda cfg: scenario,
         "super": lambda: NS(__init__=lambda cfg: super_calls.append(cfg)),
     }
     exec(
@@ -390,7 +390,7 @@ def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(admitt
         extra_attrs={},
     )
     self_stub = NS(_setup_text_encoder_group=lambda ws: None)
-    if admitted:
+    if scenario is not None:
         ns["__init__"](self_stub, cfg)
         assert super_calls == [cfg]
     else:
