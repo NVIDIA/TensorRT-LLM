@@ -55,6 +55,7 @@ from safetensors import safe_open
 from transformers import AutoTokenizer
 
 from tensorrt_llm._torch.visual_gen.checkpoints.weight_loader import WeightLoader
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.models.wan.vae_loader import load_wan_vae
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
@@ -78,8 +79,10 @@ from .guardrails import (
     load_safety_checker,
 )
 from .multiview import Cosmos3MultiviewAttentionPolicy, load_multiview_attention_policy
+from .multiview_cuda_graph import Cosmos3MultiviewCUDAGraphRunner
 from .multiview_inputs import (
     Cosmos3MultiviewPrompts,
+    MultiviewHostInputs,
     build_per_view_prompts,
     camera_major_frames,
     flow_unipc_schedule,
@@ -266,12 +269,57 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         self.transformer = Cosmos3VFMTransformer(model_config)
 
     def _setup_cuda_graphs(self) -> None:
-        """Refuse CUDA graphs, which this pipeline does not support."""
-        if self.pipeline_config.cuda_graph.enable:
+        """Wrap the transformer with ``Cosmos3MultiviewCUDAGraphRunner``.
+
+        Same as the base setup for the one transformer component, with the multiview runner:
+        it returns the forward's ``TransformerOutput`` and bounds the graphs and the device
+        constants they read (see ``Cosmos3MultiviewCUDAGraphRunner``).
+
+        Refuses the FLASHINFER attention backend: FlashInfer runs its batched prefill for
+        batched calls (the cross-view attention groups) and for every call on SM10x, and
+        caches that prefill's plan per CUDA stream, so the warmup's plans are not found on
+        the capture stream.
+
+        Refuses CFG parallelism (``cfg_size == 2``): each CFG rank captures graphs for its own
+        caption branch on its own, with nothing that keeps the ranks' captures in step, so a
+        capture failure on one rank leaves the other waiting in the CFG all-gather. Ulysses
+        parallelism without CFG parallelism is allowed.
+        """
+        if not self.pipeline_config.cuda_graph.enable:
+            return
+        if self.offloader.stages():
             raise NotImplementedError(
-                "CUDA graphs are not supported by Cosmos3MultiviewPipeline. "
-                "Disable cuda_graph_config.enable."
+                "CUDA graphs are not supported with visual generation offloading yet. "
+                "Disable either cuda_graph_config.enable or cpu_offload_config.enable."
             )
+        vgm = getattr(self.pipeline_config, "visual_gen_mapping", None)
+        cfg_size = getattr(vgm, "cfg_size", 1)
+        if cfg_size == 2:
+            raise NotImplementedError(
+                "Cosmos3 multiview CUDA graphs do not support CFG parallelism (cfg_size=2). "
+                "Set parallel_config.cfg_size to 1 or disable cuda_graph_config.enable."
+            )
+        if any(
+            getattr(module, "attn_backend", None) == "FLASHINFER"
+            for module in self.transformer.modules()
+        ):
+            raise NotImplementedError(
+                "Cosmos3 multiview CUDA graphs do not support the FLASHINFER attention "
+                "backend. Use attention backend FA4 or CUDNN with cuda_graph_config.enable "
+                "(CUDA graphs are experimental), or disable cuda_graph_config.enable to use "
+                "FLASHINFER."
+            )
+        runner = Cosmos3MultiviewCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=self.transformer
+        )
+        self.transformer.register_cuda_graph_extra_key_fns(runner)
+        compiled = self.pipeline_config.torch_compile.enable and bool(
+            self.pipeline_config.extra_attrs.get("enable_torch_compile", False)
+        )
+        compile_note = " (with torch.compile)" if compiled else ""
+        logger.info(f"CUDA graph runner: wrapping transformer.forward (multiview){compile_note}")
+        self.transformer.forward = runner.wrap(self.transformer.forward)
+        self._cuda_graph_runners[PipelineComponent.TRANSFORMER.value] = runner
 
     def torch_compile(self) -> None:
         """Compile only when the ``enable_torch_compile`` pipeline_config key is true.
@@ -507,7 +555,13 @@ class Cosmos3MultiviewPipeline(BasePipeline):
 
         The class sets no default warmup shapes: warmup runs only for the shapes given by
         ``compilation.resolutions`` and ``compilation.num_frames``, and ``validate_resolution``
-        drops shapes outside the multiview buckets.
+        drops shapes outside the multiview buckets. CUDA graphs are also keyed on the host
+        values listed in ``Cosmos3VFMTransformer._register_multiview_cuda_graph_extra_key_fns``,
+        so a graph captured here is replayed only by a request that matches all of them: every
+        rig camera in checkpoint order, ``text2video``, with a control, and per-camera caption
+        lengths equal to those of the warmup captions. The caption text includes the size,
+        frame count and fps, and the warmup sets no ``per_view_negative_prompt`` (empty
+        unconditional captions), so those must match too for both branches to replay.
         """
         defaults = self.default_generation_params
         cameras = list(self.transformer.multiview_rig.camera_ids)
@@ -579,6 +633,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             self.transformer.multiview_rig.num_embeddings,
         )
         view_ids = rig_ids.to(self.device)
+        host_view_ids = tuple(rig_ids.tolist())
         latent_shape = multiview_latent_shape(
             len(request.views), request.num_frames, request.height, request.width
         )
@@ -597,7 +652,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
 
         def denoise_inputs(
             control_x0: Optional[torch.Tensor], target_x0: torch.Tensor
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Tuple[bool, ...]]:
             num_latent_frames = latent_shape[1]
             target_condition_frames = camera_major_frames(
                 list(request.condition_latent_frames), len(request.views), num_latent_frames
@@ -620,7 +675,10 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                 1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
             )
             noisy_frame_mask[:, :, target_condition_frames] = 0
-            return state, sigmas, timesteps, noisy_frame_mask
+            host_noisy_frames = tuple(
+                frame not in target_condition_frames for frame in range(num_latent_frames)
+            )
+            return state, sigmas, timesteps, noisy_frame_mask, host_noisy_frames
 
         # Every rank decodes the camera media, VAE-encodes it (this pipeline has no parallel
         # VAE), builds the caption inputs and the initial state, schedule and noisy-frame mask
@@ -642,7 +700,16 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             synchronize_media_prepare_status(prepare_error)
         finally:
             prepare_error = None
-        control_x0, target_x0, branches, state, sigmas, timesteps, noisy_frame_mask = model_inputs
+        (
+            control_x0,
+            target_x0,
+            branches,
+            state,
+            sigmas,
+            timesteps,
+            noisy_frame_mask,
+            host_noisy_frames,
+        ) = model_inputs
         del model_inputs
 
         timer.mark_denoise_start()
@@ -661,6 +728,8 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                     view_ids=view_ids,
                     fps=request.fps,
                     step_index=step_index,
+                    host_view_ids=host_view_ids,
+                    host_noisy_frames=host_noisy_frames,
                 )
                 state = sampler.step(velocity, state.unsqueeze(0)).squeeze(0)
         finally:
@@ -990,15 +1059,20 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         fps: float,
         branch: str,
         step_index: int,
+        host_view_ids: Tuple[int, ...],
+        host_noisy_frames: Tuple[bool, ...],
     ) -> torch.Tensor:
         """Masked network velocity of one caption branch, flat ``[control | target]``, or flat
         ``[target]`` without ``has_control``.
+
+        ``host_view_ids`` and ``host_noisy_frames`` are the values of ``view_ids`` and of
+        ``noisy_frame_mask`` on the host.
         """
         del branch, step_index  # Identify the call for callers that wrap this method.
         num_control = int(torch.Size(item_shape).numel()) if has_control else 0
         control = state[:num_control].view(item_shape).to(self.dtype) if has_control else None
         target = state[num_control:].view(item_shape).to(self.dtype)
-        text_ids, text_mask, _ = text
+        text_ids, text_mask, caption_lens = text
         raw_timestep = timestep.reshape(-1)
         # The text tower runs again for every call: each branch reads its own caption.
         self.transformer.reset_cache()
@@ -1012,8 +1086,14 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             fps=fps,
             noisy_frame_mask=noisy_frame_mask,
             offload_context=self.offloader.context_if_requested,
+            # A tensor, not a list: the CUDA-graph runner refreshes tensor arguments only.
             control_latents=control,
             view_ids=view_ids,
+            multiview_host_inputs=MultiviewHostInputs(
+                view_ids=host_view_ids,
+                caption_lens=caption_lens,
+                noisy_frames=host_noisy_frames,
+            ),
         )
         target_velocity = result.video * noisy_frame_mask.to(result.video.dtype)
         if not has_control:

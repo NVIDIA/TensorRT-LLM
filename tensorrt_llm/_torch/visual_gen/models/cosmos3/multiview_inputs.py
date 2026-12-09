@@ -551,6 +551,27 @@ def rig_view_ids(
     return torch.tensor(ids, dtype=torch.long)
 
 
+@dataclass(frozen=True)
+class MultiviewHostInputs:
+    """Host copies of the multiview transformer inputs that key a CUDA graph.
+
+    Passed as ``multiview_host_inputs`` so that keying a CUDA-graph call reads no device
+    tensor back. Each field must equal the value of the input it copies. This is an internal
+    argument that must describe the same request as the tensors (the multiview pipeline builds
+    both from one request): it is checked against them only when a graph is captured, not at
+    replay.
+    """
+
+    view_ids: Tuple[int, ...]
+    """``view_ids``: the cameras' rig ids, in camera order."""
+
+    caption_lens: Tuple[int, ...]
+    """``text_mask``: the real tokens of each camera's caption row."""
+
+    noisy_frames: Tuple[bool, ...]
+    """``noisy_frame_mask``: per camera-major latent frame, True where it is denoised."""
+
+
 def embed_multiview_vision_tokens(
     projected_tokens: torch.Tensor,
     view_ids: torch.Tensor,
@@ -559,6 +580,7 @@ def embed_multiview_vision_tokens(
     tokens_per_frame: int,
     timestep_embed: Optional[torch.Tensor] = None,
     noisy_frames: Optional[torch.Tensor] = None,
+    host_view_ids: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """Add the rig-view and timestep embeddings to one camera-major vision item.
 
@@ -573,6 +595,9 @@ def embed_multiview_vision_tokens(
         noisy_frames: ``[V*T]`` bool, True for the frames being denoised. Required with
             ``timestep_embed``. Without ``timestep_embed`` it is checked to hold no noisy
             frame where it lives; a host (CPU) mask costs no device-to-host copy.
+        host_view_ids: The values of ``view_ids`` as Python ints. When given, the rig ids are
+            checked on these instead of being read back from ``view_ids``, so a device
+            ``view_ids`` costs no device-to-host copy (required under CUDA-graph capture).
 
     Returns:
         A new ``[B, V*T*P, D]`` tensor: tokens + rig row of the token's camera, then + the
@@ -591,7 +616,9 @@ def embed_multiview_vision_tokens(
             f"Cosmos3 multiview: {num_tokens} tokens do not split into {num_views} cameras of "
             f"whole frames of {tokens_per_frame} tokens."
         )
-    ids = view_ids.tolist()
+    ids = view_ids.tolist() if host_view_ids is None else [int(i) for i in host_view_ids]
+    if len(ids) != num_views:
+        raise ValueError(f"Cosmos3 multiview: {len(ids)} host rig ids for {num_views} view ids.")
     if any(not 0 <= view_id < rig_view_embed.num_embeddings - 1 for view_id in ids):
         raise ValueError(
             f"Cosmos3 multiview: rig ids {ids} must be in [0, {rig_view_embed.num_embeddings - 2}]."
@@ -642,6 +669,7 @@ __all__ = [
     "RESOLUTION_TEMPLATE",
     "SYSTEM_PROMPTS",
     "Cosmos3MultiviewPrompts",
+    "MultiviewHostInputs",
     "build_per_view_prompts",
     "control_emphasis",
     "decorate_caption",

@@ -500,6 +500,19 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         model_config = self.pipeline_config.model_configs["transformer"]
         self.transformer = Cosmos3VFMTransformer(model_config)
 
+    def _setup_cuda_graphs(self) -> None:
+        """Refuse CUDA graphs, which this pipeline's transformer calls cannot be captured in.
+
+        Each CFG branch's first transformer forward computes the caption K/V that later steps
+        reuse, and the transformer takes the transfer controls as a list; a captured graph
+        would read neither anew. The refusal applies with or without CPU offloading.
+        """
+        if self.pipeline_config.cuda_graph.enable:
+            raise NotImplementedError(
+                "CUDA graphs are not supported by Cosmos3OmniMoTPipeline. "
+                "Disable cuda_graph_config.enable."
+            )
+
     # =========================================================================
     # Offloading
     # =========================================================================

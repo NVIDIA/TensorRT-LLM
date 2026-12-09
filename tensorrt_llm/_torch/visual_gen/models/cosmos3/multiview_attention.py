@@ -40,9 +40,12 @@ No ``[N, N]`` mask is built and no key is gathered more than once per query.
 """
 
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionBackend
 
 # Tolerance added to both window bounds before the capture-time comparison; capture times are
 # float32 and a key exactly on a bound must not be lost to rounding.
@@ -323,6 +326,66 @@ def attention_with_lse(
         lse = scores.logsumexp(dim=-1)  # [B, H, Nq]
         out = torch.matmul((scores - lse[..., None]).exp(), v_t.to(compute)).to(q.dtype)
     return out.transpose(1, 2), lse.transpose(1, 2)
+
+
+# VisualGen attention backends whose ``forward_with_lse`` can run the passes, with the axis
+# order of the LSE each returns: ``"BHS"`` is ``[B, H, Nq]``, ``"BSH"`` is ``[B, Nq, H]``. All
+# take NHD ``[B, N, H, D]`` Q/K/V and return a float32 natural-log LSE; FLASHINFER accepts only
+# float16/bfloat16 Q/K/V. CUTEDSL also returns a natural-log ``[B, H, Nq]`` LSE; it is not
+# listed because the passes are not validated on it, so it runs them on ATen SDPA.
+LSE_BACKEND_LAYOUTS = {"FA4": "BHS", "FLASHINFER": "BHS", "CUDNN": "BHS"}
+
+
+def backend_attention_with_lse(
+    backend: "AttentionBackend", lse_layout: Literal["BHS", "BSH"]
+) -> AttentionWithLse:
+    """:data:`AttentionWithLse` running an NHD attention backend's ``forward_with_lse``.
+
+    The LSE axis order is read from its shape against the query ``[B, Nq, H, D]``: ``[B, H,
+    Nq]`` is transposed to ``[B, Nq, H]`` and ``[B, Nq, H]`` is kept. When ``H == Nq`` the
+    shape cannot tell the two apart and ``lse_layout`` decides.
+
+    Args:
+        backend: a VisualGen attention backend built for the head counts of the Q/K/V it is
+            given; its ``support_lse()`` must be true.
+        lse_layout: the axis order of the backend's LSE, a value of :data:`LSE_BACKEND_LAYOUTS`.
+
+    Raises:
+        ValueError: on a backend without LSE output or an unknown layout.
+
+    The returned function raises ``RuntimeError`` when the backend returns an LSE of any
+    other shape.
+    """
+    if not backend.support_lse():
+        raise ValueError(
+            f"Cosmos3 multiview attention: {type(backend).__name__} does not return the LSE."
+        )
+    if lse_layout not in ("BHS", "BSH"):
+        raise ValueError(f"Cosmos3 multiview attention: unknown LSE layout {lse_layout!r}.")
+    declared_heads_first = lse_layout == "BHS"
+
+    def attend(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        out, lse = backend.forward_with_lse(q, k, v)
+        batch, num_queries, heads = q.shape[0], q.shape[1], q.shape[2]
+        shape = tuple(lse.shape)
+        if num_queries == heads and shape == (batch, heads, heads):
+            heads_first = declared_heads_first
+        elif shape == (batch, heads, num_queries):
+            heads_first = True
+        elif shape == (batch, num_queries, heads):
+            heads_first = False
+        else:
+            raise RuntimeError(
+                f"Cosmos3 multiview attention: {type(backend).__name__}.forward_with_lse "
+                f"returned an LSE of shape {list(shape)} for a query of shape "
+                f"{list(q.shape)}; expected [B, H, Nq] = {[batch, heads, num_queries]} or "
+                f"[B, Nq, H] = {[batch, num_queries, heads]}."
+            )
+        return out, (lse.transpose(1, 2) if heads_first else lse)
+
+    return attend
 
 
 def merge_attention_outputs(

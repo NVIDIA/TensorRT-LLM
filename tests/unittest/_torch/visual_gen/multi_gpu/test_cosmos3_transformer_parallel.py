@@ -72,6 +72,16 @@ try:
 except ImportError:
     _ATTN2D_AVAILABLE = False
 
+# The FA4 multiview tests need FA4 only, not the attn2d combine kernel.
+try:
+    from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
+        _flash_attn_fwd as _fa4_fwd,
+    )
+
+    _FA4_AVAILABLE = _fa4_fwd is not None
+except ImportError:
+    _FA4_AVAILABLE = False
+
 pytestmark = pytest.mark.cosmos3
 
 # Small Cosmos3 config: 8 Q / 4 KV (GQA), hidden_size = 8 * 64 = 512.
@@ -255,6 +265,15 @@ _MV_ROOT_CONFIG = {
         }
     },
 }
+# The multiview recipe with FA4-sized heads (head_dim 128; MRoPE axes sum to head_dim / 2).
+_COSMOS3_MULTIVIEW_FA4_CONFIG = dict(
+    _COSMOS3_MULTIVIEW_CONFIG,
+    head_dim=128,
+    hidden_size=8 * 128,
+    intermediate_size=1024,
+    rope_axes_dim=[24, 20, 20],
+    rope_scaling={"mrope_interleaved": True, "mrope_section": [24, 20, 20], "rope_type": "default"},
+)
 _MV_FRAMES_PER_VIEW = 5
 _MV_CAPTION_LENS = (9, 6, 7)
 _MV_VIEW_IDS = (1, 0, 5)
@@ -795,15 +814,18 @@ def _build_multiview_ref_and_parallel(
     *,
     cfg_size: int = 1,
     ulysses_size: int = 1,
+    backend: str = "VANILLA",
+    pretrained_dict: dict = _COSMOS3_MULTIVIEW_CONFIG,
 ) -> Tuple[Cosmos3VFMTransformer, Cosmos3VFMTransformer, torch.device]:
     device = torch.device(f"cuda:{dist.get_rank() % torch.cuda.device_count()}")
-    pretrained_dict = _COSMOS3_MULTIVIEW_CONFIG
-    ref_model = _build_multiview_model(_make_model_config(pretrained_dict), device)
+    ref_model = _build_multiview_model(_make_model_config(pretrained_dict, backend=backend), device)
     ref_model.load_weights(
         checkpoint_like_multiview_weights(SimpleNamespace(**pretrained_dict), seed=SEED_WEIGHTS)
     )
     parallel_model = _build_multiview_model(
-        _make_model_config(pretrained_dict, cfg_size=cfg_size, ulysses_size=ulysses_size),
+        _make_model_config(
+            pretrained_dict, cfg_size=cfg_size, ulysses_size=ulysses_size, backend=backend
+        ),
         device,
     )
     parallel_model.load_state_dict(ref_model.state_dict())
@@ -924,6 +946,11 @@ def _multiview_guided_inputs(
         noisy_frame_mask=cond["noisy_frame_mask"],
         view_ids=cond["view_ids"],
         fps=cond["fps"],
+    )
+    # The host copies of view_ids and of the noisy-frame mask (no device sync in the forward).
+    kwargs["host_view_ids"] = _MV_VIEW_IDS
+    kwargs["host_noisy_frames"] = tuple(
+        bool(v) for v in cond["noisy_frame_mask"].flatten().tolist()
     )
     return state, branches, kwargs
 
@@ -1473,6 +1500,135 @@ def _logic_cosmos3_multiview_cfg_vs_single_gpu(rank: int, world_size: int) -> No
     )
 
 
+def _assert_multiview_attention_on_fa4(model: Cosmos3VFMTransformer) -> None:
+    """The decomposed multiview passes run on FA4, not on the ATen default."""
+    for layer in model.gen_layers:
+        assert layer.cross_attention.attn_backend == "FA4"
+        assert layer.cross_attention._multiview_attend is not transformer_cosmos3.attention_with_lse
+
+
+def _logic_cosmos3_multiview_fa4_cfg_vs_single_gpu(rank, world_size):
+    """CFG-2 through ``Cosmos3MultiviewPipeline.guided_velocity`` on FA4 vs the same call on one
+    GPU with FA4. Every CFG rank runs its branch's whole sample on the same kernels and shapes
+    as the single-GPU FA4 model, so its branch velocity is bitwise equal."""
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
+        cfg_size=world_size, backend="FA4", pretrained_dict=_COSMOS3_MULTIVIEW_FA4_CONFIG
+    )
+    vgm = parallel_model.model_config.visual_gen_mapping
+    assert (vgm.cfg_size, vgm.seq_size) == (2, 1)
+    _assert_multiview_attention_on_fa4(parallel_model)
+    text_seed = _cfg_text_seed(rank, tp_size=1, ulysses_size=1, cfg_size=world_size)
+    ref_out = _multiview_forward(ref_model, device, text_seed)
+    parallel_out = _multiview_forward(parallel_model, device, text_seed)
+    diff = (parallel_out.float() - ref_out.float()).abs()
+    if rank == 0:
+        print(f"[multiview fa4 cfg={world_size}] max_abs_diff={diff.max().item():.6e}", flush=True)
+    assert torch.equal(parallel_out, ref_out), (
+        f"Rank {rank}: multiview FA4 CFG output is not bitwise equal to single-GPU FA4 "
+        f"(max_abs_diff {diff.max().item():.6e})"
+    )
+    branch_out, ref_branch_out = _assert_multiview_cfg_guided_velocity(
+        rank, ref_model, parallel_model, device, STRICT, label=f"multiview fa4 cfg={world_size}"
+    )
+    assert torch.equal(branch_out, ref_branch_out), (
+        f"Rank {rank}: the FA4 branch velocity under CFG-2 is not bitwise equal to single-GPU FA4"
+    )
+
+
+def _logic_cosmos3_multiview_fa4_ulysses_vs_single_gpu(rank, world_size):
+    """Ulysses on FA4 vs single-GPU FA4: the sequence-sharded projections and the per-rank FA4
+    calls over fewer heads change kernel shapes, so parity is within the bf16 tolerance."""
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
+        ulysses_size=world_size, backend="FA4", pretrained_dict=_COSMOS3_MULTIVIEW_FA4_CONFIG
+    )
+    _assert_multiview_attention_on_fa4(parallel_model)
+    _assert_multiview_ulysses_active(parallel_model, world_size)
+    ref_out = _multiview_forward(ref_model, device, SEED_COND_TEXT)
+    parallel_out = _multiview_forward(parallel_model, device, SEED_COND_TEXT)
+    if rank == 0:
+        diff = (parallel_out.float() - ref_out.float()).abs()
+        print(
+            f"[multiview fa4 ulysses={world_size}] max_abs_diff={diff.max().item():.6e}, "
+            f"mean_abs_diff={diff.mean().item():.6e}",
+            flush=True,
+        )
+    _assert_parity(
+        parallel_out,
+        ref_out,
+        msg=f"Rank {rank}: multiview FA4 Ulysses output differs from single-GPU FA4",
+    )
+    _assert_multiview_ulysses_parity(
+        rank, parallel_out, ref_out, label=f"multiview fa4 ulysses={world_size}"
+    )
+
+
+def _logic_cosmos3_multiview_cuda_graph_cfg_refused(rank, world_size):
+    """The pipeline's CUDA graph setup refuses the real CFG-2 mapping on every rank, before
+    the transformer forward is wrapped."""
+    _, model, _ = _build_multiview_ref_and_parallel(cfg_size=world_size)
+    vgm = model.model_config.visual_gen_mapping
+    assert (vgm.cfg_size, vgm.seq_size) == (2, 1)
+    pipeline = _multiview_pipeline(model, vgm)
+    # What BasePipeline.__init__ runs with cuda_graph_config.enable.
+    pipeline.pipeline_config.cuda_graph = SimpleNamespace(enable=True)
+    pipeline.pipeline_config.torch_compile = SimpleNamespace(enable=False)
+    pipeline.offloader.stages = lambda: ()
+    pipeline._cuda_graph_runners = {}
+    with pytest.raises(NotImplementedError, match="do not support CFG parallelism"):
+        pipeline._setup_cuda_graphs()
+    assert "forward" not in vars(model), f"Rank {rank}: the transformer forward was wrapped"
+    assert pipeline._cuda_graph_runners == {}
+
+
+def _logic_cosmos3_multiview_cuda_graph_ulysses_vs_eager(rank, world_size):
+    """The Ulysses multiview forward under ``Cosmos3MultiviewCUDAGraphRunner`` (the all-to-all is
+    inside the graph) vs the same model eager, at the same world size: capture on one noisy
+    latent, then replay on another of the same shape (same graph key)."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+        Cosmos3MultiviewCUDAGraphRunner,
+    )
+
+    _, model, device = _build_multiview_ref_and_parallel(ulysses_size=world_size)
+    vgm = model.model_config.visual_gen_mapping
+    assert (vgm.cfg_size, vgm.ulysses_size) == (1, world_size)
+    assert all(layer.cross_attention._sequence_parallel for layer in model.gen_layers)
+    inputs = _multiview_inputs(device, SEED_COND_TEXT)
+    # One control tensor, as the pipeline passes it: the runner refreshes tensor arguments.
+    inputs["control_latents"] = inputs["control_latents"][0]
+    # Same seed on every rank: the Ulysses ranks share the sample.
+    torch.manual_seed(SEED_INPUT + 1)
+    replay_inputs = dict(inputs, hidden_states=torch.randn_like(inputs["hidden_states"]))
+
+    def run(forward, call_inputs):
+        model.reset_cache()
+        with torch.inference_mode():
+            return forward(**call_inputs).video.clone()
+
+    eager = run(model.forward, inputs)
+    assert model.cached_multiview_plan.num_items == 2, "the decomposed multiview path did not run"
+    eager_replay = run(model.forward, replay_inputs)
+    # A replay that returned the capture's stale output would fail the gate.
+    with pytest.raises(AssertionError):
+        assert_feature_parity(eager, eager_replay, STRICT, msg="eager on the two latents")
+    runner = Cosmos3MultiviewCUDAGraphRunner(
+        CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=model
+    )
+    model.register_cuda_graph_extra_key_fns(runner)
+    graphed = runner.wrap(model.forward)
+    for call, call_inputs, expected in (
+        ("capture", inputs, eager),
+        ("replay", replay_inputs, eager_replay),
+    ):
+        out = run(graphed, call_inputs)
+        assert len(runner.graphs) == 1, f"Rank {rank}: {call} ran {len(runner.graphs)} graphs"
+        metrics = assert_feature_parity(
+            out, expected, STRICT, msg=f"Rank {rank}: multiview Ulysses CUDA graph {call} vs eager"
+        )
+        if rank == 0:
+            print(f"[multiview cuda graph {call} ulysses={world_size}] {metrics}", flush=True)
+
+
 def _logic_cosmos3_fp8_tp_vs_single_gpu(rank, world_size):
     ref_model, tp_model, _, device = _build_fp8_ref_and_parallel(tp_size=world_size)
     text_seed = _cfg_text_seed(rank, tp_size=world_size, ulysses_size=1, cfg_size=1)
@@ -1780,6 +1936,34 @@ class TestCosmos3TransformerParallel:
         """CFG-2 guided velocity of a transfer sample (control + target) on VANILLA through the
         pipeline's CFG path vs both branches on one GPU, strict."""
         run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_multiview_cfg_vs_single_gpu)
+
+    def test_multiview_fa4_cfg2_vs_single_gpu(self):
+        """CFG-2 guided velocity on the configured FA4 backend through the pipeline's CFG path vs
+        both branches on one GPU with FA4, strict; the branch velocity is bitwise equal."""
+        assert _FA4_AVAILABLE, "FA4 kernels not available; expected on the Blackwell CI runner"
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_fa4_cfg_vs_single_gpu
+        )
+
+    def test_multiview_fa4_ulysses2_vs_single_gpu(self):
+        """Multiview attention on the configured FA4 backend under Ulysses-2."""
+        assert _FA4_AVAILABLE, "FA4 kernels not available; expected on the Blackwell CI runner"
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_fa4_ulysses_vs_single_gpu
+        )
+
+    def test_multiview_cuda_graph_cfg2_refused(self):
+        """Multiview CUDA graphs are refused with the real CFG-2 mapping."""
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_cuda_graph_cfg_refused
+        )
+
+    def test_multiview_cuda_graph_ulysses2_vs_eager(self):
+        """Multiview CUDA graph capture, then replay on a new latent, under Ulysses-2
+        (all-to-all in the graph) vs eager, strict."""
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_cuda_graph_ulysses_vs_eager
+        )
 
     def test_attn2d_2x1_vs_single_gpu(self):
         assert _ATTN2D_AVAILABLE, (

@@ -31,12 +31,18 @@ import types
 import pytest
 import torch
 import torch.nn.functional as F
+from feature_parity_test_utils import RELAXED, assert_feature_parity
 
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
+from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     CROSS_VIEW_WINDOW_EPS,
+    LSE_BACKEND_LAYOUTS,
     AttentionWithLse,
     Cosmos3MultiviewAttentionPlan,
     attention_with_lse,
+    backend_attention_with_lse,
     build_multiview_attention_plan,
     cross_view_frame_window,
     flatten_per_view_captions,
@@ -53,7 +59,9 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     compute_mrope_position_ids_vision,
     multiview_attention_kernel,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import AttentionConfig
 
 pytestmark = [pytest.mark.cosmos3]
 
@@ -928,28 +936,348 @@ def test_ulysses_local_heads_rejects_a_short_sequence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The attention kernel of the multiview passes
+# The configured attention backend
 # ---------------------------------------------------------------------------
 
 
+class _Fp64LseBackend:
+    """Stand-in backend: float64 reference attention, LSE in ``lse_layout`` order; counts calls."""
+
+    def __init__(self, lse_layout, returns_lse=True):
+        self.lse_layout = lse_layout
+        self.returns_lse = returns_lse
+        self.calls = 0
+
+    def support_lse(self):
+        return self.returns_lse
+
+    def forward_with_lse(self, q, k, v, **kwargs):
+        self.calls += 1
+        out, lse = _attend_fp64(q, k, v)  # lse [B, Nq, H]
+        return out, (lse.transpose(1, 2).contiguous() if self.lse_layout == "BHS" else lse)
+
+
+_NO_RECIPE = types.SimpleNamespace(quant_attention_config=None, sparse_attention_config=None)
+
+_BACKEND_LAYOUTS = [
+    dict(num_views=1, frames=4, patches=2, num_controls=1, caption_lens=(5,)),
+    dict(num_views=3, frames=6, patches=2, num_controls=1, caption_lens=(3, 5, 4)),
+    dict(
+        num_views=3,
+        frames=6,
+        patches=2,
+        num_controls=1,
+        caption_lens=(3, 5, 4),
+        control_attends_sensor=False,
+    ),
+]
+
+
 @pytest.mark.cpu_only
+def test_lse_backend_table_lists_the_supported_backends():
+    # The backend tests below are parametrized over this table; pin its backends so that a
+    # dropped backend fails here instead of silently removing its test cases.
+    assert set(LSE_BACKEND_LAYOUTS) == {"FA4", "FLASHINFER", "CUDNN"}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend_name", sorted(LSE_BACKEND_LAYOUTS))
+@pytest.mark.parametrize("layout", _BACKEND_LAYOUTS)
+def test_lse_backend_kernel_runs_every_pass_on_the_backend(backend_name, layout):
+    """Each pass is one ``forward_with_lse`` call; either LSE axis order merges exactly."""
+    plan = _plan(**layout)
+    q, k, v, kc, vc = (
+        x.double() for x in _random_qkv(plan.num_gen_tokens, plan.num_caption_tokens, seed=8)
+    )
+    backend = _Fp64LseBackend(LSE_BACKEND_LAYOUTS[backend_name])
+    attend = multiview_attention_kernel(backend_name, backend, _NO_RECIPE)
+    assert attend is not attention_with_lse
+    out = multiview_attention(q, k, v, kc, vc, plan, attend)
+    assert backend.calls == len(plan.groups)
+    # Same float64 kernel through the adapter as without it: equal to the last bit.
+    assert torch.equal(out, multiview_attention(q, k, v, kc, vc, plan, _attend_fp64))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend_name", ["VANILLA", "TRTLLM", "CUTEDSL"])
+def test_backends_without_lse_keep_the_default_kernel(backend_name):
+    # CUTEDSL returns an LSE, but the passes are not validated on it.
+    assert backend_name not in LSE_BACKEND_LAYOUTS
+    assert multiview_attention_kernel(backend_name, object(), _NO_RECIPE) is attention_with_lse
+
+
+@pytest.mark.cpu_only
+# TRTLLM is unit-tested here directly; inside the model it is resolved to VANILLA first.
 @pytest.mark.parametrize(
-    "backend_name, warns",
-    [("VANILLA", False), ("TRTLLM", True), ("FA4", True), ("CUDNN", True), ("CUTEDSL", True)],
+    "backend_name, warns", [("VANILLA", False), ("TRTLLM", True), ("CUTEDSL", True)]
 )
-def test_multiview_kernel_is_sdpa_and_warns_once_unless_vanilla(monkeypatch, backend_name, warns):
-    """Every backend runs the passes on ATen SDPA; a backend other than VANILLA is reported once."""
+def test_default_kernel_fallback_warns_once_unless_vanilla(monkeypatch, backend_name, warns):
+    """A configured backend replaced by ATen SDPA is reported once; VANILLA is the default."""
     messages = []
     monkeypatch.setattr(logger, "_appeared_keys", set())
     monkeypatch.setattr(logger, "log", lambda severity, *msg: messages.append(" ".join(msg)))
     for _ in range(2):
-        assert multiview_attention_kernel(backend_name) is attention_with_lse
+        assert multiview_attention_kernel(backend_name, object(), _NO_RECIPE) is attention_with_lse
     if not warns:
         assert messages == []
         return
     assert len(messages) == 1
     assert backend_name in messages[0]
+    assert all(name in messages[0] for name in LSE_BACKEND_LAYOUTS)
     assert "two or more cameras" in messages[0]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        types.SimpleNamespace(quant_attention_config=object(), sparse_attention_config=None),
+        types.SimpleNamespace(quant_attention_config=None, sparse_attention_config=object()),
+    ],
+    ids=["quantized", "sparse"],
+)
+def test_quantized_or_sparse_recipes_keep_the_default_kernel(recipe):
+    backend = _Fp64LseBackend("BHS")
+    assert multiview_attention_kernel("FA4", backend, recipe) is attention_with_lse
+    assert backend.calls == 0
+
+
+@pytest.mark.cpu_only
+def test_ulysses_kernel_calls_the_inner_backend():
+    """Under Ulysses the passes run on the backend built for the rank's heads."""
+    inner = _Fp64LseBackend("BHS")
+    wrapper = UlyssesAttention.__new__(UlyssesAttention)
+    wrapper.inner_backend = inner
+    attend = multiview_attention_kernel("CUDNN", wrapper, _NO_RECIPE)
+    q, k, v = (x.double() for x in _random_qkv(6, 0)[:3])
+    out, lse = attend(q, k, v)
+    assert inner.calls == 1 and out.shape == q.shape and lse.shape == q.shape[:3]
+
+
+@pytest.mark.cpu_only
+def test_backend_attention_with_lse_rejects_a_backend_without_lse_or_a_bad_layout():
+    with pytest.raises(ValueError, match="does not return the LSE"):
+        backend_attention_with_lse(_Fp64LseBackend("BHS", returns_lse=False), "BHS")
+    with pytest.raises(ValueError, match="unknown LSE layout"):
+        backend_attention_with_lse(_Fp64LseBackend("BHS"), "HBS")
+
+
+def _nhd_qkv(num_queries, heads, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    return tuple(
+        torch.randn(2, num_queries, heads, 8, generator=generator, dtype=torch.float64)
+        for _ in range(3)
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("declared", ["BHS", "BSH"])
+@pytest.mark.parametrize("returned", ["BHS", "BSH"])
+def test_backend_lse_layout_is_read_from_its_shape(declared, returned):
+    """With ``Nq != H`` the LSE shape decides the axis order, whatever the table declares."""
+    q, k, v = _nhd_qkv(num_queries=6, heads=4)
+    attend = backend_attention_with_lse(_Fp64LseBackend(returned), declared)
+    out, lse = attend(q, k, v)
+    ref_out, ref_lse = _attend_fp64(q, k, v)
+    assert lse.shape == (2, 6, 4)
+    assert torch.equal(out, ref_out) and torch.equal(lse, ref_lse)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout", ["BHS", "BSH"])
+def test_backend_lse_layout_with_as_many_queries_as_heads_follows_the_table(layout):
+    """With ``Nq == H`` both orders have the same shape; the declared layout is used."""
+    q, k, v = _nhd_qkv(num_queries=4, heads=4, seed=1)
+    attend = backend_attention_with_lse(_Fp64LseBackend(layout), layout)
+    _, lse = attend(q, k, v)
+    _, ref_lse = _attend_fp64(q, k, v)
+    assert torch.equal(lse, ref_lse)
+    # The square LSE is not symmetric, so reading it in the other order would differ.
+    assert not torch.equal(ref_lse, ref_lse.transpose(1, 2))
+
+
+@pytest.mark.cpu_only
+def test_cudnn_lse_with_as_many_queries_as_heads_is_transposed():
+    """CuDNNAttention.forward_with_lse returns ``[B, H, Nq]``; the table must transpose it."""
+    q, k, v = _nhd_qkv(num_queries=4, heads=4, seed=2)
+    backend = _Fp64LseBackend("BHS")  # returns [B, H, Nq] like CuDNNAttention
+    _, lse = backend_attention_with_lse(backend, LSE_BACKEND_LAYOUTS["CUDNN"])(q, k, v)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * q.shape[-1] ** -0.5
+    expected = scores.logsumexp(dim=-1).transpose(1, 2)  # [B, Nq, H]
+    torch.testing.assert_close(lse, expected, rtol=1e-12, atol=1e-12)
+    assert not torch.allclose(expected, expected.transpose(1, 2))
+
+
+class _BadLseBackend(_Fp64LseBackend):
+    def forward_with_lse(self, q, k, v, **kwargs):
+        out, lse = super().forward_with_lse(q, k, v, **kwargs)
+        return out, lse.unsqueeze(-1)
+
+
+@pytest.mark.cpu_only
+def test_backend_lse_of_another_shape_is_a_runtime_error():
+    q, k, v = _nhd_qkv(num_queries=6, heads=4)
+    attend = backend_attention_with_lse(_BadLseBackend("BSH"), "BSH")
+    with pytest.raises(RuntimeError, match=r"LSE of shape \[2, 6, 4, 1\]"):
+        attend(q, k, v)
+
+
+def _require_lse_backend(name):
+    """Skip on GPU architectures that backend ``name`` (of ``LSE_BACKEND_LAYOUTS``) does not
+    support; fail when a backend CI provides cannot be used."""
+    sm = get_sm_version()
+    if name == "FA4":
+        if sm < 90:
+            pytest.skip(f"FA4 needs SM90 or newer, got SM{sm}")
+        from tensorrt_llm._torch.visual_gen.attention.backends import flash_attn4
+
+        if flash_attn4._flash_attn_fwd is None:
+            error = flash_attn4._flash_attn_fwd_import_error
+            pytest.fail(f"FlashAttention 4 is not importable: {error}")
+    elif name == "CUDNN":
+        from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+
+        try:
+            CuDNNAttention.check_library_feature(None)
+        except RuntimeError as error:
+            pytest.fail(f"cuDNN library too old for the attention backend: {error}")
+
+
+def _configured_backend(name, heads=_HEADS, kv_heads=_KV_HEADS):
+    """``(kernel, calls)``: the multiview kernel the transformer selects for VisualGen backend
+    ``name`` (bfloat16, head_dim 128), and the Q shapes of its ``forward_with_lse`` calls.
+
+    Unsupported GPU architectures skip; a backend CI provides that cannot be imported fails.
+    """
+    _require_lse_backend(name)
+    config = AttentionConfig(backend=name)
+    backend = create_attention(
+        backend=name,
+        layer_idx=0,
+        num_heads=heads,
+        head_dim=_HEAD_DIM,
+        num_kv_heads=kv_heads,
+        dtype=torch.bfloat16,
+        attention_config=config,
+        attention_metadata_state=create_attention_metadata_state(),
+    )
+    calls = []
+    forward_with_lse = backend.forward_with_lse
+
+    def counted_forward_with_lse(*args, **kwargs):
+        calls.append(args[0].shape)
+        return forward_with_lse(*args, **kwargs)
+
+    backend.forward_with_lse = counted_forward_with_lse
+    kernel = multiview_attention_kernel(name, backend, config)
+    assert kernel is not attention_with_lse
+    return kernel, calls
+
+
+# The configured backends are flash-style kernels like the ATen flash kernel of
+# ``attention_with_lse`` (bfloat16 probabilities into the PV product, float32 accumulation and
+# LSE), so they take its bfloat16 tolerances above against the float64 reference.
+_BF16_TOLERANCES = _CUDA_TOLERANCES[torch.bfloat16]
+
+
+@_needs_cuda
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("backend_name", sorted(LSE_BACKEND_LAYOUTS))
+def test_cuda_backend_kernel_output_and_natural_log_lse(backend_name, batch):
+    """One call: output and ``[B, Nq, H]`` natural-log LSE vs the float64 reference.
+
+    A log2 LSE would be off by a factor ln 2 (O(1) here), an LSE in the wrong axis order would
+    fail the shape check or put every head's value on the wrong row. ``batch`` 1 and 3 are
+    the same-view and stacked cross-view call shapes. FlashInfer runs batch 3 as a batched
+    prefill; batch 1 is a single prefill on GPUs other than SM10x, a batched prefill on SM10x.
+    """
+    attend, calls = _configured_backend(backend_name)
+    gen = torch.Generator().manual_seed(12)
+    q = 2.0 * torch.randn(batch, 45, _HEADS, _HEAD_DIM, generator=gen)
+    k = torch.randn(batch, 77, _KV_HEADS, _HEAD_DIM, generator=gen)
+    v = torch.randn(batch, 77, _KV_HEADS, _HEAD_DIM, generator=gen)
+    q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+
+    out, lse = attend(*(x.cuda() for x in (q, k, v)))
+    assert len(calls) == 1
+    assert out.shape == (batch, 45, _HEADS, _HEAD_DIM) and lse.shape == (batch, 45, _HEADS)
+    assert lse.dtype == torch.float32
+    expected_out, expected_lse = _attend_fp64(q.double(), k.double(), v.double())
+    torch.testing.assert_close(out.cpu().double(), expected_out, **_BF16_TOLERANCES["out"])
+    torch.testing.assert_close(lse.cpu().double(), expected_lse, **_BF16_TOLERANCES["lse"])
+
+
+def _bf16_checkpoint_qkv(plan, seed):
+    q, k, v, kc, vc = (
+        x.to(torch.bfloat16)
+        for x in _random_qkv(
+            plan.num_gen_tokens,
+            plan.num_caption_tokens,
+            heads=_HEADS,
+            kv_heads=_KV_HEADS,
+            dim=_HEAD_DIM,
+            seed=seed,
+        )
+    )
+    return q * 2, k, v, kc, vc  # exact in bfloat16; peaks the softmax
+
+
+@_needs_cuda
+@pytest.mark.parametrize("layout", _BACKEND_LAYOUTS)
+@pytest.mark.parametrize("backend_name", sorted(LSE_BACKEND_LAYOUTS))
+def test_cuda_backend_multiview_attention_matches_the_float64_dense_reference(backend_name, layout):
+    """Same-view + cross-view passes on the configured backend, merged, vs dense float64."""
+    attend, calls = _configured_backend(backend_name)
+    plan = _plan(device=torch.device("cuda"), **layout)
+    q, k, v, kc, vc = _bf16_checkpoint_qkv(plan, seed=9)
+
+    out = multiview_attention(*(x.cuda() for x in (q, k, v, kc, vc)), plan, attend)
+    assert len(calls) == len(plan.groups)
+    assert out.dtype == torch.bfloat16
+    assert out.shape == (1, plan.num_gen_tokens, _HEADS * _HEAD_DIM)
+    expected = _dense_attention(q, k, v, kc, vc, _dense_mask(**layout))
+    torch.testing.assert_close(out.cpu().double(), expected, **_BF16_TOLERANCES["out"])
+
+
+@_needs_cuda
+@pytest.mark.parametrize(
+    "layout", [_ULYSSES_LAYOUTS[0], _ULYSSES_LAYOUTS[2]], ids=["72-tokens", "30-tokens-cas-off"]
+)
+@pytest.mark.parametrize("backend_name", sorted(LSE_BACKEND_LAYOUTS))
+def test_cuda_backend_ulysses_local_heads_match_the_float64_dense_reference(backend_name, layout):
+    """Two simulated Ulysses ranks on one GPU, each on a backend built for 16/4 local heads,
+    reading its own block of the replicated caption K/V heads."""
+    world_size = 2
+    attend, calls = _configured_backend(
+        backend_name, heads=_HEADS // world_size, kv_heads=_KV_HEADS // world_size
+    )
+    plan = _plan(device=torch.device("cuda"), **layout)
+    q, k, v, kc, vc = _bf16_checkpoint_qkv(plan, seed=10)
+
+    out = _simulated_ulysses_attention(
+        *(x.cuda() for x in (q, k, v, kc, vc)), plan, world_size, pad_seed=3, attend=attend
+    )
+    assert len(calls) == world_size * len(plan.groups)
+    assert all(shape[2] == _HEADS // world_size for shape in calls)
+    expected = _dense_attention(q, k, v, kc, vc, _dense_mask(**layout))
+    torch.testing.assert_close(out.cpu().double(), expected, **_BF16_TOLERANCES["out"])
+
+
+@_needs_cuda
+def test_torch_compile_multiview_attention_matches_eager():
+    """The decomposed multiview attention (default kernel) under torch.compile vs eager."""
+    from torch._dynamo.utils import counters
+
+    plan = _plan(device=torch.device("cuda"), **_BACKEND_LAYOUTS[1])
+    args = [x.cuda() for x in _bf16_checkpoint_qkv(plan, seed=11)]
+    eager = multiview_attention(*args, plan, attention_with_lse)
+
+    torch._dynamo.reset()
+    counters.clear()
+    compiled = torch.compile(multiview_attention, dynamic=None, fullgraph=False)
+    out = compiled(*args, plan, attention_with_lse)
+    assert counters["stats"]["unique_graphs"] > 0, "torch.compile compiled no graph"
+    assert_feature_parity(out, eager, RELAXED, msg="compiled multiview attention vs eager")
 
 
 @pytest.mark.cpu_only

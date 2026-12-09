@@ -1552,26 +1552,406 @@ class TestStrictWeightLoading:
 
 
 # ---------------------------------------------------------------------------
-# CUDA graphs
+# CUDA-graph key
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("offload_stages", [(), (("transformer",),)])
-def test_multiview_pipeline_refuses_cuda_graphs(offload_stages):
-    pipeline = object.__new__(Cosmos3MultiviewPipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=True))
-    pipeline.offloader = SimpleNamespace(stages=lambda: offload_stages)
-    pipeline._cuda_graph_runners = {}
-    pipeline.transformer = SimpleNamespace(forward=None)
-    with pytest.raises(NotImplementedError, match="not supported by Cosmos3MultiviewPipeline"):
+class TestCudaGraphKey:
+    """Inputs that change a multiview forward at equal tensor shapes change its graph key."""
+
+    @staticmethod
+    def _model_and_runner(cfg=None):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+            CUDAGraphRunner,
+            CUDAGraphRunnerConfig,
+        )
+
+        model = Cosmos3VFMTransformer(_model_config(cfg or _reduced_multiview_config()))
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        model.register_cuda_graph_extra_key_fns(runner)
+        return model, runner
+
+    @classmethod
+    def _runner(cls, cfg=None):
+        return cls._model_and_runner(cfg)[1]
+
+    @staticmethod
+    def _inputs(view_ids=(1, 0, 5), caption_lens=(9, 6, 7), condition_frames=(0, 6, 12)):
+        hidden = torch.zeros(1, 48, 18, 4, 6)
+        text_mask = torch.zeros(3, 9, dtype=torch.long)
+        for row, length in enumerate(caption_lens):
+            text_mask[row, :length] = 1
+        mask = torch.ones(1, 1, 18, 1, 1)
+        mask[:, :, list(condition_frames)] = 0
+        return dict(
+            hidden_states=hidden,
+            timestep=torch.tensor([0.993]),
+            raw_timestep=torch.tensor([993]),
+            text_ids=torch.ones(3, 9, dtype=torch.long),
+            text_mask=text_mask,
+            video_shape=(18, 4, 6),
+            fps=30.0,
+            noisy_frame_mask=mask,
+            control_latents=torch.zeros_like(hidden),
+            view_ids=torch.tensor(view_ids),
+        )
+
+    def test_equal_inputs_share_a_key(self):
+        runner = self._runner()
+        assert runner.get_graph_key(**self._inputs()) == runner.get_graph_key(**self._inputs())
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(dict(view_ids=(0, 1, 5)), id="camera_order"),
+            pytest.param(dict(view_ids=(1, 0, 6)), id="camera_subset"),
+            pytest.param(dict(caption_lens=(6, 9, 7)), id="caption_lens"),
+            pytest.param(dict(condition_frames=(0,)), id="noisy_frames"),
+        ],
+    )
+    def test_host_values_at_equal_shapes_change_the_key(self, change):
+        runner = self._runner()
+        base, changed = self._inputs(), self._inputs(**change)
+        assert runner._get_tensor_shape_key(**base) == runner._get_tensor_shape_key(**changed)
+        assert runner.get_graph_key(**base) != runner.get_graph_key(**changed)
+
+    @pytest.mark.parametrize(
+        "kwarg, value",
+        [
+            # fps sets the cross-view window of the attention plan.
+            ("fps", 24.0),
+            ("transfer_share_vision_temporal_positions", False),
+        ],
+    )
+    def test_plan_and_layout_inputs_change_the_key(self, kwarg, value):
+        runner = self._runner()
+        base = self._inputs()
+        changed = {**base, kwarg: value}
+        assert runner.get_graph_key(**base) != runner.get_graph_key(**changed)
+
+    @pytest.mark.parametrize("container", [list, tuple])
+    def test_a_control_list_is_refused_under_the_runner(self, container):
+        # The runner refreshes tensor arguments only: a list's contents would be replayed stale.
+        runner = self._runner()
+        base = self._inputs()
+        controls = container([base["control_latents"]])
+        with pytest.raises(TypeError, match="control_latents as one tensor"):
+            runner.get_graph_key(**{**base, "control_latents": controls})
+
+    def test_a_control_changes_the_key(self):
+        runner = self._runner()
+        base = self._inputs()
+        without = {**base, "control_latents": None}
+        assert dict(runner.get_graph_key(**base))["multiview_control_items"] == 1
+        assert dict(runner.get_graph_key(**without))["multiview_control_items"] == 0
+
+    def test_key_holds_the_host_values_the_capture_reads(self):
+        key = dict(self._runner().get_graph_key(**self._inputs()))
+        assert key["multiview_view_ids"] == (1, 0, 5)
+        assert key["multiview_caption_lens"] == (9, 6, 7)
+        assert key["multiview_noisy_frames"] == tuple(i not in (0, 6, 12) for i in range(18))
+        assert key["multiview_control_items"] == 1
+
+    @staticmethod
+    def _host_inputs(view_ids=(1, 0, 5), caption_lens=(9, 6, 7), condition_frames=(0, 6, 12)):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
+            MultiviewHostInputs,
+        )
+
+        return MultiviewHostInputs(
+            view_ids=view_ids,
+            caption_lens=caption_lens,
+            noisy_frames=tuple(i not in condition_frames for i in range(18)),
+        )
+
+    def test_host_inputs_key_like_the_tensors_they_copy(self):
+        runner = self._runner()
+        inputs = self._inputs()
+        with_host = {**inputs, "multiview_host_inputs": self._host_inputs()}
+        assert runner.get_graph_key(**with_host) == runner.get_graph_key(**inputs)
+
+    def test_host_inputs_key_without_reading_the_tensors(self):
+        # Meta tensors have shapes but no values: any read-back would raise.
+        runner = self._runner()
+        inputs = self._inputs()
+        on_meta = {
+            name: value.to("meta") if isinstance(value, torch.Tensor) else value
+            for name, value in inputs.items()
+        }
+        with pytest.raises((NotImplementedError, RuntimeError)):
+            runner.get_graph_key(**on_meta)
+        host = self._host_inputs(caption_lens=(6, 9, 7), condition_frames=(0,))
+        key = dict(runner.get_graph_key(**on_meta, multiview_host_inputs=host))
+        assert key["multiview_view_ids"] == (1, 0, 5)
+        assert key["multiview_caption_lens"] == (6, 9, 7)
+        assert key["multiview_noisy_frames"] == (False,) + (True,) * 17
+
+    def test_attention_policy_changes_the_key(self):
+        import dataclasses
+
+        model, runner = self._model_and_runner()
+        policy = parse_multiview_attention_policy(_root_config(), model.multiview_rig)
+        model.multiview_attention = policy
+        inputs = self._inputs()
+        key = runner.get_graph_key(**inputs)
+        assert dict(key)["multiview_attention_policy"] == policy
+        for change in (
+            dict(cross_view_window_bounds=(-0.2, 0.0)),
+            dict(control_attends_sensor=not policy.control_attends_sensor),
+        ):
+            model.multiview_attention = dataclasses.replace(policy, **change)
+            assert runner.get_graph_key(**inputs) != key, change
+        model.multiview_attention = policy
+        assert runner.get_graph_key(**inputs) == key
+
+    def test_graph_constants_are_recorded_and_released_by_key(self):
+        model, _ = self._model_and_runner()
+        builds = []
+
+        def constant(key):
+            return model._cuda_graph_constant(key, lambda: builds.append(key) or key)
+
+        with model.record_cuda_graph_constants() as first:
+            for key in ("a", "b", "a"):
+                constant(key)
+        with model.record_cuda_graph_constants() as second:
+            for key in ("b", "c"):
+                constant(key)
+        assert first == {"a", "b"} and second == {"b", "c"}
+        assert builds == ["a", "b", "c"]  # each built once
+        model.release_cuda_graph_constants(keep=second)
+        assert set(model._cuda_graph_constants) == {"b", "c"}
+        model.release_cuda_graph_constants(keep=frozenset())
+        assert model._cuda_graph_constants == {}
+        # Outside a recording, a constant is still built and kept.
+        constant("d")
+        assert set(model._cuda_graph_constants) == {"d"}
+
+    def test_multiview_runner_refuses_a_non_multiview_transformer(self):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        plain = Cosmos3VFMTransformer(
+            _model_config(_reduced_multiview_config(backbone_type=None, multiview=None))
+        )
+        with pytest.raises(NotImplementedError, match="multiview checkpoints only"):
+            Cosmos3MultiviewCUDAGraphRunner(
+                CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=plain
+            )
+
+    def test_multiview_runner_evicts_only_after_a_successful_capture(self, monkeypatch):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+            CUDAGraphRunner,
+            CUDAGraphRunnerConfig,
+        )
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        runner = Cosmos3MultiviewCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=model
+        )
+        runner.MAX_GRAPHS = 1
+
+        def fake_capture(self, key, fn, args, kwargs):
+            # Reads a constant of its own, as a warmup does, then fails or stores a graph.
+            model._cuda_graph_constant(("constant", key), lambda: key)
+            if key == "failing":
+                raise ValueError("warmup failed")
+            self.graphs[key] = SimpleNamespace(reset=lambda: None)
+
+        monkeypatch.setattr(CUDAGraphRunner, "capture", fake_capture)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        runner.capture("a", lambda: None, (), {})
+        assert set(runner.graphs) == {"a"}
+        with pytest.raises(ValueError, match="warmup failed"):
+            runner.capture("failing", lambda: None, (), {})
+        # The failed capture kept the graph and its constant, and dropped its own constant.
+        assert set(runner.graphs) == {"a"}
+        assert set(model._cuda_graph_constants) == {("constant", "a")}
+        runner.capture("b", lambda: None, (), {})
+        assert set(runner.graphs) == {"b"}
+        assert set(model._cuda_graph_constants) == {("constant", "b")}
+
+    def test_multiview_runner_evicts_the_least_recently_used_graph(self, monkeypatch):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+            CUDAGraphRunner,
+            CUDAGraphRunnerConfig,
+        )
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        runner = Cosmos3MultiviewCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=model
+        )
+        runner.MAX_GRAPHS = 2
+
+        def fake_capture(self, key, fn, args, kwargs):
+            # Every graph reads one shared constant and one of its own.
+            model._cuda_graph_constant("shared", lambda: "shared")
+            model._cuda_graph_constant(("own", key), lambda: key)
+            self.graphs[key] = SimpleNamespace(reset=lambda: None)
+            for per_key in (self.graph_outputs, self._graph_output_refs, self.static_inputs):
+                per_key[key] = key
+
+        monkeypatch.setattr(CUDAGraphRunner, "capture", fake_capture)
+        monkeypatch.setattr(CUDAGraphRunner, "replay", lambda self, key, args, kwargs: (None,) * 4)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        runner.capture("a", lambda: None, (), {})
+        runner.capture("b", lambda: None, (), {})
+        # Replaying "a" leaves "b" as the least recently used graph.
+        runner.replay("a", (), {})
+        runner.capture("c", lambda: None, (), {})
+        assert set(runner.graphs) == {"a", "c"}
+        for per_key in (
+            runner.graph_outputs,
+            runner._graph_output_refs,
+            runner.static_inputs,
+            runner._graph_constant_keys,
+        ):
+            assert set(per_key) == {"a", "c"}
+        assert list(runner._recent_keys) == ["a", "c"]
+        # The shared constant stays with the graphs that still read it.
+        assert set(model._cuda_graph_constants) == {"shared", ("own", "a"), ("own", "c")}
+
+    def test_multiview_runner_resets_the_text_cache_before_every_call(self):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        runner = Cosmos3MultiviewCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=model
+        )
+        model.register_cuda_graph_extra_key_fns(runner)
+        runner.allow_capture = False
+        seen = []
+
+        def forward(**kwargs):
+            seen.append((model.cached_kv, model.cached_multiview_plan))
+            return "eager"
+
+        graphed = runner.wrap(forward)
+        stale = object()
+        model.cached_kv, model.cached_multiview_plan = [stale], stale
+        # An uncaptured key with capture disallowed runs eagerly, from an empty text cache.
+        assert graphed(**self._inputs()) == "eager"
+        assert seen == [(None, None)]
+        assert graphed.__wrapped__ is forward
+
+    @staticmethod
+    def _graph_setup_pipeline(pipeline_cls, *, cuda_graph, offload_stages=()):
+        pipeline = object.__new__(pipeline_cls)
+        # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+        torch.nn.Module.__init__(pipeline)
+        pipeline.pipeline_config = SimpleNamespace(
+            cuda_graph=SimpleNamespace(enable=cuda_graph),
+            torch_compile=SimpleNamespace(enable=False),
+        )
+        pipeline.offloader = SimpleNamespace(stages=lambda: offload_stages)
+        pipeline._cuda_graph_runners = {}
+        return pipeline
+
+    def test_omni_pipeline_refuses_cuda_graphs_before_any_capture(self):
+        pipeline = self._graph_setup_pipeline(Cosmos3OmniMoTPipeline, cuda_graph=True)
+        pipeline.transformer = SimpleNamespace(forward=None)
+        with pytest.raises(NotImplementedError, match="not supported by Cosmos3OmniMoTPipeline"):
+            pipeline._setup_cuda_graphs()
+        assert pipeline.transformer.forward is None and pipeline._cuda_graph_runners == {}
+        # With offloading, the same refusal (not the base class's offloading one).
+        offloading = self._graph_setup_pipeline(
+            Cosmos3OmniMoTPipeline, cuda_graph=True, offload_stages=(("transformer",),)
+        )
+        with pytest.raises(NotImplementedError, match="not supported by Cosmos3OmniMoTPipeline"):
+            offloading._setup_cuda_graphs()
+        # Graphs disabled: nothing to refuse.
+        self._graph_setup_pipeline(Cosmos3OmniMoTPipeline, cuda_graph=False)._setup_cuda_graphs()
+
+    def test_multiview_pipeline_wraps_its_transformer_with_the_multiview_runner(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        pipeline = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=True)
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        pipeline.transformer = model
         pipeline._setup_cuda_graphs()
-    assert pipeline.transformer.forward is None and pipeline._cuda_graph_runners == {}
-    # Graphs disabled: nothing to refuse.
-    pipeline.pipeline_config.cuda_graph.enable = False
-    pipeline._setup_cuda_graphs()
-    assert pipeline._cuda_graph_runners == {}
+        runner = pipeline._cuda_graph_runners["transformer"]
+        assert isinstance(runner, Cosmos3MultiviewCUDAGraphRunner)
+        assert model.forward.__wrapped__ == Cosmos3VFMTransformer.forward.__get__(model)
+        assert "multiview_attention_policy" in runner._extra_key_fns
+        offloading = self._graph_setup_pipeline(
+            Cosmos3MultiviewPipeline, cuda_graph=True, offload_stages=(("transformer",),)
+        )
+        offloading.transformer = model
+        with pytest.raises(NotImplementedError, match="not supported with visual generation"):
+            offloading._setup_cuda_graphs()
+
+    @pytest.mark.parametrize("module_type", ["Cosmos3CausalAttention", "Cosmos3CrossAttention"])
+    def test_multiview_pipeline_refuses_cuda_graphs_with_flashinfer(self, module_type):
+        # FlashInfer's batched-prefill plans are per CUDA stream, so a capture after the
+        # runner's warmup would fail inside the first FlashInfer call; refuse at setup.
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        module = next(m for m in model.modules() if type(m).__name__ == module_type)
+        module.attn_backend = "FLASHINFER"
+        forward = model.forward
+        pipeline = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=True)
+        pipeline.transformer = model
+        with pytest.raises(NotImplementedError, match="do not support the FLASHINFER") as error:
+            pipeline._setup_cuda_graphs()
+        assert "FA4 or CUDNN" in str(error.value)
+        assert model.forward == forward and pipeline._cuda_graph_runners == {}
+        # Graphs disabled: FLASHINFER runs eagerly.
+        eager = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=False)
+        eager.transformer = model
+        eager._setup_cuda_graphs()
+        assert eager._cuda_graph_runners == {}
+
+    @pytest.mark.parametrize("ulysses_size", [1, 2])
+    def test_multiview_pipeline_refuses_cuda_graphs_with_cfg_parallelism(self, ulysses_size):
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        forward = model.forward
+        pipeline = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=True)
+        pipeline.pipeline_config.visual_gen_mapping = SimpleNamespace(
+            cfg_size=2, ulysses_size=ulysses_size
+        )
+        pipeline.transformer = model
+        with pytest.raises(NotImplementedError, match=r"do not support CFG parallelism"):
+            pipeline._setup_cuda_graphs()
+        assert model.forward == forward and pipeline._cuda_graph_runners == {}
+        # Graphs disabled: CFG parallelism runs eagerly.
+        eager = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=False)
+        eager.pipeline_config.visual_gen_mapping = SimpleNamespace(cfg_size=2, ulysses_size=1)
+        eager.transformer = model
+        eager._setup_cuda_graphs()
+        assert eager._cuda_graph_runners == {}
+
+    def test_multiview_pipeline_keeps_cuda_graphs_with_ulysses_only(self):
+        model = Cosmos3VFMTransformer(_model_config(_reduced_multiview_config()))
+        pipeline = self._graph_setup_pipeline(Cosmos3MultiviewPipeline, cuda_graph=True)
+        pipeline.pipeline_config.visual_gen_mapping = SimpleNamespace(cfg_size=1, ulysses_size=2)
+        pipeline.transformer = model
+        pipeline._setup_cuda_graphs()
+        assert "transformer" in pipeline._cuda_graph_runners
+
+    def test_non_multiview_checkpoint_keeps_its_key(self):
+        runner = self._runner(_reduced_multiview_config(backbone_type=None, multiview=None))
+        inputs = self._inputs()
+        del inputs["view_ids"]
+        key = runner.get_graph_key(**inputs)
+        # Extra-key callback names are str; tensor-shape names wrap theirs in a ``.name``.
+        extra_names = {name for name, _ in key if isinstance(name, str)}
+        tensor_names = {name.name for name, _ in key if not isinstance(name, str)}
+        assert tensor_names
+        assert not any(name.startswith("multiview_") for name in extra_names | tensor_names)
+        assert "transfer_share_vision_temporal_positions" not in extra_names | tensor_names
 
 
 # ---------------------------------------------------------------------------

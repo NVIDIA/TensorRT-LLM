@@ -14,10 +14,22 @@
 # limitations under the License.
 
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, ContextManager, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Any,
+    Callable,
+    ContextManager,
+    Hashable,
+    Iterator,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import torch
 import torch.nn as nn
@@ -32,7 +44,9 @@ from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, resolved_extra_key
 from tensorrt_llm._torch.visual_gen.kernels.fused_qk_norm import (
     cosmos3_qk_rms_norm,
     cosmos3_qk_rms_norm_supported,
@@ -46,15 +60,18 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import (
     parse_multiview_rig_config,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
+    LSE_BACKEND_LAYOUTS,
     AttentionWithLse,
     Cosmos3MultiviewAttentionPlan,
     attention_with_lse,
+    backend_attention_with_lse,
     build_multiview_attention_plan,
     flatten_per_view_captions,
     multiview_attention,
     multiview_attention_local_heads,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
+    MultiviewHostInputs,
     embed_multiview_vision_tokens,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
@@ -69,6 +86,10 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .parameter_resolver import fill_pretrained_config
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionBackend
+    from tensorrt_llm.visual_gen.args import AttentionConfig
 
 
 def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
@@ -169,22 +190,48 @@ def validate_multiview_parallelism(
         )
 
 
-def multiview_attention_kernel(backend_name: str) -> AttentionWithLse:
-    """The attention that the decomposed multiview passes run on: ``attention_with_lse``.
+def multiview_attention_kernel(
+    backend_name: str, attn: "AttentionBackend", attention_config: "AttentionConfig"
+) -> AttentionWithLse:
+    """The attention that the decomposed multiview passes run on.
 
-    The passes run on ATen SDPA for every attention backend, logged once for a backend
-    other than VANILLA. Only requests with two or more cameras run these passes; a one-camera
-    request runs the configured backend.
+    The configured backend's ``forward_with_lse`` when that backend returns the LSE
+    (``LSE_BACKEND_LAYOUTS``) and no quantized or sparse attention recipe is set; otherwise
+    ``attention_with_lse`` (ATen SDPA), the default, logged once for a backend other than
+    VANILLA. Only requests with two or more cameras run these passes; a one-camera request
+    runs the configured backend. Under Ulysses ``attn`` wraps the backend
+    built for the rank's heads, which the multiview Ulysses path calls after its own
+    all-to-all.
 
     Args:
         backend_name: the module's resolved attention backend (``Attention.attn_backend``).
+        attn: the module's backend, possibly wrapped by ``UlyssesAttention``.
+        attention_config: the ``AttentionConfig`` the module was built with.
     """
-    if backend_name != "VANILLA":
-        logger.warning_once(
-            "Cosmos3 multiview attention of requests with two or more cameras runs on ATen "
-            f"SDPA instead of {backend_name}; one-camera requests run {backend_name}.",
-            key=("cosmos3_multiview_attention_kernel", backend_name),
-        )
+    lse_layout = LSE_BACKEND_LAYOUTS.get(backend_name)
+    if lse_layout is None:
+        if backend_name != "VANILLA":
+            logger.warning_once(
+                "Cosmos3 multiview attention of requests with two or more cameras runs on "
+                f"ATen SDPA instead of {backend_name}; only {', '.join(LSE_BACKEND_LAYOUTS)} "
+                "run it on the configured backend. One-camera requests run the configured "
+                "backend.",
+                key=("cosmos3_multiview_attention_kernel", backend_name),
+            )
+        return attention_with_lse
+    if attention_config.quant_attention_config is not None:
+        recipe = "quantized"
+    elif attention_config.sparse_attention_config is not None:
+        recipe = "sparse"
+    else:
+        backend = attn.inner_backend if isinstance(attn, UlyssesAttention) else attn
+        return backend_attention_with_lse(backend, lse_layout)
+    logger.warning_once(
+        "Cosmos3 multiview attention of requests with two or more cameras runs on ATen SDPA "
+        f"instead of {backend_name}: its log-sum-exp merge is not validated with a {recipe} "
+        "attention recipe. One-camera requests run the configured backend.",
+        key=("cosmos3_multiview_attention_kernel", backend_name, recipe),
+    )
     return attention_with_lse
 
 
@@ -888,7 +935,7 @@ class Cosmos3CrossAttention(Attention):
         self._sequence_parallel = vgm is not None and vgm.seq_size > 1
         self._visual_gen_mapping = vgm
         self._multiview_attend = (
-            multiview_attention_kernel(self.attn_backend)
+            multiview_attention_kernel(self.attn_backend, self.attn, model_config.attention)
             if recipe.multiview
             else attention_with_lse
         )
@@ -1425,6 +1472,19 @@ class Cosmos3LanguageModel(nn.Module):
         return cached_kv
 
 
+# Device read-backs of the multiview inputs that ``MultiviewHostInputs`` copies to the host.
+def _read_back_view_ids(view_ids: torch.Tensor) -> Tuple[int, ...]:
+    return tuple(int(i) for i in torch.as_tensor(view_ids).reshape(-1).tolist())
+
+
+def _read_back_caption_lens(text_mask: torch.Tensor) -> Tuple[int, ...]:
+    return tuple(int(length) for length in text_mask.sum(dim=1).tolist())
+
+
+def _read_back_noisy_frames(noisy_frame_mask: torch.Tensor) -> Tuple[bool, ...]:
+    return tuple(bool(noisy) for noisy in (noisy_frame_mask.reshape(-1) != 0).tolist())
+
+
 class Cosmos3VFMTransformer(BaseDiffusionModel):
     def __init__(self, model_config: DiffusionModelConfig):
         super().__init__(model_config)
@@ -1580,6 +1640,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.cached_freqs_gen_combined = None
         self.cached_multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None
         self.domain_ids_validated = False
+        # Device constants built from host values (rotary tables, multiview attention plans)
+        # for CUDA-graph capture, by the host values that determine them. A captured graph
+        # reads them at their capture-time addresses on every replay, so reset_cache keeps
+        # them; the graph runner releases them with the last graph that reads them
+        # (record_cuda_graph_constants, release_cuda_graph_constants).
+        self._cuda_graph_constants: dict = {}
+        self._cuda_graph_constant_uses: Optional[Set[Hashable]] = None
 
         self.__post_init__()
 
@@ -1841,6 +1908,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         one captured graph would be replayed for all of them.
         Each returns ``None`` when absent, which drops that part of the key --
         a video-only request without a step policy keys on tensor shapes alone.
+        Multiview checkpoints also key on their camera inputs (registered below).
         """
         super().register_cuda_graph_extra_key_fns(runner)
 
@@ -1870,6 +1938,112 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             return None if controller is None else controller.high_precision
 
         runner.register_extra_key_fn("step_precision_a16", _step_precision_key)
+        if self.recipe.multiview:
+            self._register_multiview_cuda_graph_extra_key_fns(runner)
+
+    def _register_multiview_cuda_graph_extra_key_fns(self, runner: CUDAGraphRunner) -> None:
+        """Key multiview graphs on the host values of the multiview inputs (a safe superset).
+
+        The key holds the camera rig ids in camera order, each camera's caption length, the
+        noisy frames, whether a control item is given, whether it shares the target's temporal
+        positions, and the checkpoint's multiview attention policy. The caption lengths, the
+        control item, the shared positions and the policy change what a captured forward
+        computes at equal tensor shapes (caption K/V layout, rotary table, attention plan);
+        together with the tensor shapes and ``fps`` they determine the multiview attention
+        plan. The rig ids and the noisy frames are keyed conservatively: the captured forward
+        reads them from the device ``view_ids`` (rig rows) and ``noisy_frame_mask``
+        (``torch.where``), which a replay refreshes, and the host rig ids are only
+        range-checked. The forward reads these values through ``resolved_extra_key`` while it is
+        captured, so a graph is captured for, and replays only, one set of them.
+
+        The camera ids, caption lengths and noisy frames come from the ``multiview_host_inputs``
+        kwarg when the caller passes it (no device read-back); otherwise they are read back
+        from the tensors. A runner-driven call takes the control as one tensor: the runner
+        refreshes tensor arguments only, so a list's contents would not be read at replay.
+        """
+
+        def _view_ids_key(*args: Any, **kwargs: Any) -> Optional[Tuple[int, ...]]:
+            view_ids = kwargs.get("view_ids")
+            if view_ids is None:
+                return None
+            host = kwargs.get("multiview_host_inputs")
+            if host is not None:
+                return tuple(int(i) for i in host.view_ids)
+            return _read_back_view_ids(view_ids)
+
+        def _caption_lens_key(*args: Any, **kwargs: Any) -> Optional[Tuple[int, ...]]:
+            text_mask = kwargs.get("text_mask")
+            if text_mask is None:
+                return None
+            host = kwargs.get("multiview_host_inputs")
+            if host is not None:
+                return tuple(int(length) for length in host.caption_lens)
+            return _read_back_caption_lens(text_mask)
+
+        def _noisy_frames_key(*args: Any, **kwargs: Any) -> Optional[Tuple[bool, ...]]:
+            mask = kwargs.get("noisy_frame_mask")
+            if mask is None:
+                return None
+            host = kwargs.get("multiview_host_inputs")
+            if host is not None:
+                return tuple(bool(noisy) for noisy in host.noisy_frames)
+            return _read_back_noisy_frames(mask)
+
+        def _control_items_key(*args: Any, **kwargs: Any) -> int:
+            control = kwargs.get("control_latents")
+            if control is None:
+                return 0
+            if not isinstance(control, torch.Tensor):
+                raise TypeError(
+                    "Cosmos3 multiview under CUDA graphs takes control_latents as one tensor, "
+                    f"got {type(control).__name__}."
+                )
+            return 1
+
+        def _share_positions_key(*args: Any, **kwargs: Any) -> Optional[bool]:
+            value = kwargs.get("transfer_share_vision_temporal_positions")
+            return None if value is None else bool(value)
+
+        def _attention_policy_key(
+            *args: Any, **kwargs: Any
+        ) -> Optional[Cosmos3MultiviewAttentionPolicy]:
+            # Read at call time: the policy is set when the checkpoint is loaded.
+            return self.multiview_attention
+
+        runner.register_extra_key_fn("multiview_view_ids", _view_ids_key)
+        runner.register_extra_key_fn("multiview_caption_lens", _caption_lens_key)
+        runner.register_extra_key_fn("multiview_noisy_frames", _noisy_frames_key)
+        runner.register_extra_key_fn("multiview_control_items", _control_items_key)
+        runner.register_extra_key_fn(
+            "transfer_share_vision_temporal_positions", _share_positions_key
+        )
+        runner.register_extra_key_fn("multiview_attention_policy", _attention_policy_key)
+
+    def _cuda_graph_constant(self, key: tuple, build: Callable[[], Any]) -> Any:
+        """``build()`` for ``key``, built once (outside capture, in the runner's warmup)."""
+        if key not in self._cuda_graph_constants:
+            self._cuda_graph_constants[key] = build()
+        if self._cuda_graph_constant_uses is not None:
+            self._cuda_graph_constant_uses.add(key)
+        return self._cuda_graph_constants[key]
+
+    @contextmanager
+    def record_cuda_graph_constants(self) -> Iterator[Set[Hashable]]:
+        """Collect the keys of the CUDA-graph constants read inside the block."""
+        uses: Set[Hashable] = set()
+        self._cuda_graph_constant_uses = uses
+        try:
+            yield uses
+        finally:
+            self._cuda_graph_constant_uses = None
+
+    def release_cuda_graph_constants(self, keep: AbstractSet[Hashable]) -> None:
+        """Drop every CUDA-graph constant whose key is not in ``keep``.
+
+        ``keep`` must hold every constant a live graph reads.
+        """
+        for key in [key for key in self._cuda_graph_constants if key not in keep]:
+            del self._cuda_graph_constants[key]
 
     def reset_cache(self):
         self.cached_kv = None
@@ -1897,6 +2071,34 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         if num_views < 1:
             raise ValueError("Cosmos3 multiview transformer forward needs at least one camera.")
         return num_views
+
+    @staticmethod
+    def _check_resolved_multiview_inputs(
+        view_ids: torch.Tensor,
+        text_mask: Optional[torch.Tensor],
+        noisy_frame_mask: Optional[torch.Tensor],
+    ) -> None:
+        """Refuse a CUDA-graph key whose host values are not the values of the inputs.
+
+        Runs in the runner's warmup calls (outside capture), so a graph is never captured for
+        ``multiview_host_inputs`` that differ from the tensors they copy.
+        """
+        actual = {
+            "multiview_view_ids": _read_back_view_ids(view_ids),
+            "multiview_caption_lens": (
+                None if text_mask is None else _read_back_caption_lens(text_mask)
+            ),
+            "multiview_noisy_frames": (
+                None if noisy_frame_mask is None else _read_back_noisy_frames(noisy_frame_mask)
+            ),
+        }
+        for name, value in actual.items():
+            resolved = resolved_extra_key(name)
+            if resolved != value:
+                raise RuntimeError(
+                    f"Cosmos3 multiview CUDA graph: {name} {resolved} of multiview_host_inputs "
+                    f"does not match the forward inputs {value}."
+                )
 
     def _compute_multiview_rope_freqs(
         self,
@@ -1985,11 +2187,17 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         hidden_states: torch.Tensor,
         offload_context: Callable[[str], ContextManager],
         timestep: torch.Tensor,
+        host_caption_lens: Optional[Tuple[int, ...]] = None,
     ) -> None:
         """Run the text tower on every camera's caption and build the attention plan.
 
         Each caption row is a separate causal sequence; the cached per-layer K/V are the real
         caption tokens of all cameras concatenated in camera order, ``[1, N_captions, H, D]``.
+
+        ``host_caption_lens`` (set only in calls driven by the CUDA-graph runner: its eager
+        warmup calls and the capture) are the caption lengths resolved on the host before the
+        call. Then the lengths are not read from ``text_mask`` and the rotary table and plan are
+        the ones built for these lengths in the runner's warmup.
         """
         if num_control_items > 0 and not share_vision_temporal_positions:
             raise NotImplementedError(
@@ -2011,21 +2219,61 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 "Cosmos3 multiview attention needs the frame rate (cross-view window)."
             )
         policy = self.multiview_attention
-        lengths = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
-        caption_lens = [int(length) for length in lengths.tolist()]
+        if host_caption_lens is None:
+            lengths = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
+            caption_lens = [int(length) for length in lengths.tolist()]
+        else:
+            caption_lens = [int(length) for length in host_caption_lens]
         max_len = max(caption_lens)
-        freqs_und, freqs_gen = self._compute_multiview_rope_freqs(
-            text_mask[:, :max_len],
+
+        def build_freqs() -> Tuple[
+            Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]
+        ]:
+            return self._compute_multiview_rope_freqs(
+                text_mask[:, :max_len],
+                num_views,
+                T,
+                Hp,
+                Wp,
+                fps,
+                hidden_states.device,
+                hidden_states.dtype,
+                num_vision_items=num_control_items + 1,
+                caption_lens=caption_lens,
+            )
+
+        def build_plan() -> Cosmos3MultiviewAttentionPlan:
+            return build_multiview_attention_plan(
+                num_views=num_views,
+                frames_per_view=T // num_views,
+                tokens_per_frame=Hp * Wp,
+                num_control_items=num_control_items,
+                caption_lens=caption_lens,
+                # Capture time between two latent frames of one camera.
+                seconds_per_frame=self.temporal_compression_factor / float(fps),
+                cross_view_window_bounds=policy.cross_view_window_bounds,
+                control_attends_sensor=policy.control_attends_sensor,
+                device=hidden_states.device,
+            )
+
+        layout = (
+            tuple(caption_lens),
             num_views,
             T,
             Hp,
             Wp,
-            fps,
+            float(fps),
+            num_control_items,
+            policy,
             hidden_states.device,
             hidden_states.dtype,
-            num_vision_items=num_control_items + 1,
-            caption_lens=caption_lens,
         )
+        if host_caption_lens is None:
+            freqs_und, freqs_gen = build_freqs()
+        else:
+            freqs_und, freqs_gen = self._cuda_graph_constant(
+                ("multiview_rope", *layout), build_freqs
+            )
         with offload_context("reasoner"):
             per_view_kv = self.language_model(
                 text_ids[:, :max_len], text_mask[:, :max_len], freqs_und, timestep=timestep
@@ -2042,18 +2290,12 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.cached_real_text_lens_host = [total]
         self.cached_text_lengths_uniform = True
         self.cached_freqs_gen = freqs_gen
-        self.cached_multiview_plan = build_multiview_attention_plan(
-            num_views=num_views,
-            frames_per_view=T // num_views,
-            tokens_per_frame=Hp * Wp,
-            num_control_items=num_control_items,
-            caption_lens=caption_lens,
-            # Capture time between two latent frames of one camera.
-            seconds_per_frame=self.temporal_compression_factor / float(fps),
-            cross_view_window_bounds=policy.cross_view_window_bounds,
-            control_attends_sensor=policy.control_attends_sensor,
-            device=hidden_states.device,
-        )
+        if host_caption_lens is None:
+            self.cached_multiview_plan = build_plan()
+        else:
+            self.cached_multiview_plan = self._cuda_graph_constant(
+                ("multiview_plan", *layout), build_plan
+            )
 
     @staticmethod
     def _multiview_noisy_frames(
@@ -2147,6 +2389,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
         view_ids: Optional[torch.Tensor] = None,
+        multiview_host_inputs: Optional[MultiviewHostInputs] = None,
         **kwargs,
     ) -> "TransformerOutput":
         """
@@ -2192,6 +2435,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 camera-major ``[1, C, V*T, H, W]``, ``text_ids``/``text_mask`` hold one caption
                 row per camera, and the generation attention is the decomposed multiview
                 attention (``multiview_attention``).
+            multiview_host_inputs: Multiview checkpoints only, optional: host copies of
+                ``view_ids``, the caption lengths of ``text_mask`` and the noisy frames of
+                ``noisy_frame_mask``. Used only to key CUDA graphs without reading the device;
+                checked against the tensors when a graph is captured. Internal argument: it
+                must describe the same request as the tensors (the multiview pipeline builds
+                both from one request). A replay does not check it, so host values that match
+                a captured graph but differ from the tensors replay that graph silently wrong.
 
         Returns:
             TransformerOutput with video (and image alias) always set.
@@ -2202,8 +2452,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         num_views = 1
         if self.recipe.multiview:
             num_views = self._check_multiview_forward(view_ids)
-        elif view_ids is not None:
-            raise ValueError("Cosmos3 view_ids are only accepted by multiview checkpoints.")
+        elif view_ids is not None or multiview_host_inputs is not None:
+            raise ValueError(
+                "Cosmos3 view_ids and multiview_host_inputs are only accepted by multiview "
+                "checkpoints."
+            )
         if timestep is None:
             raise ValueError("Cosmos3VFMTransformer.forward requires normalized timestep.")
         if raw_timestep is None:
@@ -2234,6 +2487,21 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         else:
             control_lantent_list = list(control_latents)
 
+        # In calls driven by the CUDA-graph runner (its eager warmup calls and the capture),
+        # the runner has resolved the multiview host values before the call
+        # (_register_multiview_cuda_graph_extra_key_fns); None in calls outside the runner.
+        host_view_ids = host_caption_lens = None
+        if self.recipe.multiview:
+            host_view_ids = resolved_extra_key("multiview_view_ids")
+            host_caption_lens = resolved_extra_key("multiview_caption_lens")
+            if host_caption_lens is not None and not torch.cuda.is_current_stream_capturing():
+                # The runner's warmup calls, where a device read-back is allowed.
+                self._check_resolved_multiview_inputs(view_ids, text_mask, noisy_frame_mask)
+        if host_caption_lens is not None:
+            # A captured graph runs the text tower on its static caption inputs at every
+            # replay, so a captured forward never reuses caption K/V of an earlier call.
+            self.cached_kv = None
+
         if self.recipe.multiview:
             # Input projection, then the camera's rig row, then the timestep embedding on
             # the noisy frames only.
@@ -2244,6 +2512,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 tokens_per_frame=Hp * Wp,
                 timestep_embed=time_embed,
                 noisy_frames=self._multiview_noisy_frames(noisy_frame_mask, T, hidden_gen),
+                host_view_ids=host_view_ids,
             )
         elif noisy_frame_mask is not None:
             # Build per-token mask from per-frame mask.
@@ -2277,9 +2546,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 hidden_states=hidden_states,
                 offload_context=offload_context,
                 timestep=timestep,
+                host_caption_lens=host_caption_lens,
             )
         if self.cached_kv is None:
-            self.cached_real_text_lens = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
+            if host_caption_lens is None:
+                self.cached_real_text_lens = text_mask.sum(dim=1).to(
+                    device="cpu", dtype=torch.int32
+                )
+            else:
+                self.cached_real_text_lens = torch.tensor(host_caption_lens, dtype=torch.int32)
             real_text_lens_host = [int(length) for length in self.cached_real_text_lens.tolist()]
             self.cached_real_text_lens_host = real_text_lens_host
             self.cached_text_lengths_uniform = bool(real_text_lens_host) and all(
@@ -2290,17 +2565,42 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             # the required length without copying every cached K/V tensor.
             text_ids_for_cache = text_ids[:, :max_real_len]
             text_mask_for_cache = text_mask[:, :max_real_len]
-            freqs_und, freqs_gen = self._compute_rope_freqs(
-                text_mask_for_cache,
-                T,
-                Hp,
-                Wp,
-                fps,
-                hidden_states.device,
-                hidden_states.dtype,
-                num_vision_items=len(control_lantent_list) + 1,
-                share_vision_temporal_positions=transfer_share_vision_temporal_positions,
-            )
+
+            def build_freqs() -> Tuple[
+                Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]
+            ]:
+                return self._compute_rope_freqs(
+                    text_mask_for_cache,
+                    T,
+                    Hp,
+                    Wp,
+                    fps,
+                    hidden_states.device,
+                    hidden_states.dtype,
+                    num_vision_items=len(control_lantent_list) + 1,
+                    share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                )
+
+            if host_caption_lens is None:
+                freqs_und, freqs_gen = build_freqs()
+            else:
+                # One camera: the rotary table is a function of the caption length, the
+                # shapes, fps and the vision items, built once outside capture.
+                freqs_und, freqs_gen = self._cuda_graph_constant(
+                    (
+                        "rope",
+                        tuple(host_caption_lens),
+                        T,
+                        Hp,
+                        Wp,
+                        None if fps is None else float(fps),
+                        len(control_lantent_list),
+                        bool(transfer_share_vision_temporal_positions),
+                        hidden_states.device,
+                        hidden_states.dtype,
+                    ),
+                    build_freqs,
+                )
             with offload_context("reasoner"):
                 self.cached_kv = self.language_model(
                     text_ids_for_cache,
@@ -2443,6 +2743,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         view_ids,
                         self.rig_view_embed,
                         tokens_per_frame=Hp * Wp,
+                        host_view_ids=host_view_ids,
                     )
                 hidden_controls.append(hidden_control)
                 T_control += hidden_control.shape[1]

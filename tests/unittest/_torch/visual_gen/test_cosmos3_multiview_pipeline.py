@@ -37,13 +37,16 @@ import pytest
 import torch
 import torch.nn as nn
 from cosmos3_multiview_test_weights import checkpoint_like_multiview_weights
+from feature_parity_test_utils import RELAXED, STRICT, assert_feature_parity
 from test_cosmos3_multiview import (
     _model_config,
     _reduced_multiview_config,
     _require_transfer_auto_checkpoint,
     _root_config,
 )
+from test_cosmos3_multiview_attention import _require_lse_backend
 
+from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import guardrails as guardrails_mod
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import multiview_request as request_module
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import (
@@ -57,6 +60,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.guardrails import (
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import parse_multiview_attention_policy
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
+    LSE_BACKEND_LAYOUTS,
     build_multiview_attention_plan,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
@@ -91,6 +95,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_sampler import (
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
     Cosmos3MultiviewPipeline,
+    MultiviewTextInputs,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3CrossAttention,
@@ -2328,6 +2333,20 @@ class TestThreeViewOrchestration:
         reordered.forward(_request(cameras=[LEFT, RIGHT]))
         assert all(call["view_ids"].tolist() == [5, 1] for call in reordered.transformer.calls)
 
+    @pytest.mark.parametrize("model_mode", ["text2video", "image2video", "video2video"])
+    def test_host_inputs_are_the_values_of_the_tensors(self, model_mode):
+        # They key the CUDA graphs without a device read-back, so they must be exact.
+        pipeline = _stub_pipeline()
+        pipeline.forward(_request(model_mode=model_mode, cameras=_M1_CAMERAS, num_frames=9))
+        calls = pipeline.transformer.calls
+        assert len(calls) == 4
+        for call in calls:
+            host = call["multiview_host_inputs"]
+            assert host.view_ids == tuple(call["view_ids"].tolist()) == tuple(_M1_RIG_IDS)
+            assert host.caption_lens == tuple(call["text_mask"].sum(dim=1).tolist())
+            noisy = (call["noisy_frame_mask"].reshape(-1) != 0).tolist()
+            assert host.noisy_frames == tuple(noisy)
+
     @pytest.mark.parametrize("cameras", [_M1_CAMERAS, [LEFT, FRONT, RIGHT], [FRONT, LEFT]])
     def test_caption_rows_are_the_cameras_own_captions_in_request_order(self, cameras):
         pipeline = _stub_pipeline()
@@ -2608,6 +2627,8 @@ class TestRequestsWithoutControl:
             fps=30.0,
             branch="cond",
             step_index=0,
+            host_view_ids=(0,),
+            host_noisy_frames=(False, True),
         )
         velocity = pipeline.branch_velocity(
             state, torch.tensor([[500]]), text, has_control=False, **common
@@ -4586,3 +4607,475 @@ class TestThreeViewForward:
         assert plan.num_gen_tokens == 2 * 3 * _T_VIEW * 2 * 3
         out_padded = self._run(mv, padded)
         assert torch.equal(out_odd, out_padded[..., :3, :5])
+
+
+# ---------------------------------------------------------------------------
+# Transformer forward under the VisualGen CUDA-graph runner (GPU)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+class TestMultiviewCudaGraph:
+    """Capture and replay of the multiview forward equal eager, bit for bit.
+
+    The forward is called the way the multiview pipeline calls it: the text cache is reset
+    before every call, the control latent is one tensor and the rig ids are on the device.
+    """
+
+    @staticmethod
+    def _graphed(model):
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_cuda_graph import (
+            Cosmos3MultiviewCUDAGraphRunner,
+        )
+
+        runner = Cosmos3MultiviewCUDAGraphRunner(
+            CUDAGraphRunnerConfig(use_cuda_graph=True), transformer=model
+        )
+        model.register_cuda_graph_extra_key_fns(runner)
+        return runner, runner.wrap(model.forward)
+
+    @staticmethod
+    def _call(model, forward, inputs, view_ids):
+        model.reset_cache()
+        with torch.inference_mode():
+            return forward(**inputs, view_ids=view_ids).video.clone()
+
+    def test_three_views_replay_equals_eager_and_a_new_camera_order_captures_anew(self):
+        mv = TestThreeViewForward._model()
+        inputs = TestThreeViewForward._inputs()
+        inputs["control_latents"] = inputs["control_latents"][0]
+        order_a = torch.tensor([1, 0, 5], device="cuda")
+        order_b = torch.tensor([5, 1, 0], device="cuda")
+
+        def eager(step_inputs, view_ids):
+            return self._call(mv, mv.forward, step_inputs, view_ids)
+
+        eager_a, eager_b = eager(inputs, order_a), eager(inputs, order_b)
+        assert not torch.equal(eager_a, eager_b)
+
+        runner, graphed = self._graphed(mv)
+
+        def graph(step_inputs, view_ids):
+            return self._call(mv, graphed, step_inputs, view_ids)
+
+        assert torch.equal(graph(inputs, order_a), eager_a)  # capture, then replay
+        assert len(runner.graphs) == 1
+        assert torch.equal(graph(inputs, order_a), eager_a)  # replay
+        assert len(runner.graphs) == 1
+        # Same shapes, another camera order: a graph of its own, not a stale replay.
+        assert torch.equal(graph(inputs, order_b), eager_b)
+        assert len(runner.graphs) == 2
+
+        # New values at the same key replay the graph and follow the new inputs: the latents,
+        # the control and the caption ids (same lengths) are all read at replay time.
+        torch.manual_seed(2)
+        changed = {
+            **inputs,
+            "hidden_states": torch.randn_like(inputs["hidden_states"]),
+            "control_latents": torch.randn_like(inputs["control_latents"]),
+            "text_ids": torch.randint_like(inputs["text_ids"], 1, 64),
+        }
+        replayed = graph(changed, order_a)
+        assert len(runner.graphs) == 2
+        assert not torch.equal(replayed, eager_a)
+        assert torch.equal(replayed, eager(changed, order_a))
+
+    def _assert_replay_on_new_inputs_equals_eager(self, mv, runner, graphed, inputs, view_ids):
+        """New values at the same key replay the graph and follow the new inputs: the latent
+        and, when present, the control are read at replay time."""
+        torch.manual_seed(2)
+        changed = {**inputs, "hidden_states": torch.randn_like(inputs["hidden_states"])}
+        if inputs["control_latents"] is not None:
+            changed["control_latents"] = torch.randn_like(inputs["control_latents"])
+        num_graphs = len(runner.graphs)
+        replayed = self._call(mv, graphed, changed, view_ids)
+        assert len(runner.graphs) == num_graphs
+        eager_old = self._call(mv, mv.forward, inputs, view_ids)
+        eager_new = self._call(mv, mv.forward, changed, view_ids)
+        # A replay that returned the capture's stale output would fail.
+        assert not torch.equal(eager_new, eager_old)
+        assert torch.equal(replayed, eager_new)
+
+    def test_one_view_replay_equals_eager(self):
+        mv, _ = TestSingleViewForward._models()
+        inputs = TestSingleViewForward._inputs()
+        inputs["control_latents"] = inputs["control_latents"][0]
+        view_ids = torch.tensor([0], device="cuda")
+        expected = self._call(mv, mv.forward, inputs, view_ids)
+        runner, graphed = self._graphed(mv)
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), expected)
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), expected)
+        assert len(runner.graphs) == 1
+        self._assert_replay_on_new_inputs_equals_eager(mv, runner, graphed, inputs, view_ids)
+
+    def test_one_view_without_control_replay_equals_eager(self):
+        mv, _ = TestSingleViewForward._models()
+        inputs = {**TestSingleViewForward._inputs(), "control_latents": None}
+        view_ids = torch.tensor([0], device="cuda")
+        expected = self._call(mv, mv.forward, inputs, view_ids)
+        assert expected.shape == inputs["hidden_states"].shape
+        assert torch.isfinite(expected.float()).all()
+        runner, graphed = self._graphed(mv)
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), expected)
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), expected)
+        assert len(runner.graphs) == 1
+        self._assert_replay_on_new_inputs_equals_eager(mv, runner, graphed, inputs, view_ids)
+
+    @staticmethod
+    def _three_view_inputs():
+        inputs = TestThreeViewForward._inputs()
+        inputs["control_latents"] = inputs["control_latents"][0]
+        return inputs
+
+    @staticmethod
+    def _with_caption_lens(inputs, caption_lens):
+        text_mask = torch.zeros_like(inputs["text_mask"])
+        for row, length in enumerate(caption_lens):
+            text_mask[row, :length] = 1
+        return {**inputs, "text_mask": text_mask}
+
+    def test_graphs_and_their_constants_are_bounded_and_released(self):
+        mv = TestThreeViewForward._model()
+        inputs = self._three_view_inputs()
+        other = self._with_caption_lens(inputs, (6, 9, 7))
+        view_ids = torch.tensor([1, 0, 5], device="cuda")
+        eager_a = self._call(mv, mv.forward, inputs, view_ids)
+        eager_b = self._call(mv, mv.forward, other, view_ids)
+        assert mv._cuda_graph_constants == {}  # eager calls build none
+
+        runner, graphed = self._graphed(mv)
+        runner.MAX_GRAPHS = 1
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), eager_a)
+        constants_a = set(mv._cuda_graph_constants)
+        assert len(constants_a) == 2  # the rotary table and the attention plan
+        # Another caption layout evicts the first graph and the constants only it read.
+        assert torch.equal(self._call(mv, graphed, other, view_ids), eager_b)
+        assert len(runner.graphs) == 1
+        constants_b = set(mv._cuda_graph_constants)
+        assert len(constants_b) == 2 and constants_a.isdisjoint(constants_b)
+        assert set(runner._graph_constant_keys.values()) == {frozenset(constants_b)}
+        # The evicted layout is captured again and still equals eager.
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), eager_a)
+        assert len(runner.graphs) == 1 and set(mv._cuda_graph_constants) == constants_a
+
+        runner.clear()
+        assert runner.graphs == {} and mv._cuda_graph_constants == {}
+
+    def test_host_inputs_that_differ_from_the_tensors_are_refused_at_capture(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
+            MultiviewHostInputs,
+        )
+
+        mv = TestThreeViewForward._model()
+        inputs = self._three_view_inputs()
+        view_ids = torch.tensor([1, 0, 5], device="cuda")
+        noisy = tuple(i not in (0, _T_VIEW, 2 * _T_VIEW) for i in range(3 * _T_VIEW))
+        runner, graphed = self._graphed(mv)
+        wrong = MultiviewHostInputs(view_ids=(1, 0, 5), caption_lens=(6, 9, 7), noisy_frames=noisy)
+        with pytest.raises(RuntimeError, match=r"multiview_caption_lens \(6, 9, 7\) .* not match"):
+            self._call(mv, graphed, {**inputs, "multiview_host_inputs": wrong}, view_ids)
+        assert runner.graphs == {} and mv._cuda_graph_constants == {}
+        # Matching host inputs capture, and the graph equals eager.
+        right = MultiviewHostInputs(
+            view_ids=(1, 0, 5), caption_lens=_CAPTION_LENS, noisy_frames=noisy
+        )
+        expected = self._call(mv, mv.forward, inputs, view_ids)
+        with_host = {**inputs, "multiview_host_inputs": right}
+        assert torch.equal(self._call(mv, graphed, with_host, view_ids), expected)
+        assert torch.equal(self._call(mv, graphed, with_host, view_ids), expected)
+        assert len(runner.graphs) == 1
+        # At the graph limit, a capture that fails in warmup evicts no graph and no constant.
+        runner.MAX_GRAPHS = 1
+        constants = set(mv._cuda_graph_constants)
+        with pytest.raises(RuntimeError, match="not match"):
+            self._call(mv, graphed, {**inputs, "multiview_host_inputs": wrong}, view_ids)
+        assert len(runner.graphs) == 1 and set(mv._cuda_graph_constants) == constants
+        assert torch.equal(self._call(mv, graphed, with_host, view_ids), expected)
+        assert len(runner.graphs) == 1
+
+    def test_one_view_after_three_views_uses_no_earlier_plan(self):
+        # The test calls no reset_cache() between the forwards; the runner's wrapper resets
+        # the text cache before each call, so the one-camera forward must not run the
+        # three-camera attention plan of the previous call.
+        mv = TestThreeViewForward._model()
+        three = self._three_view_inputs()
+        one = TestSingleViewForward._inputs()
+        one["control_latents"] = one["control_latents"][0]
+        three_ids = torch.tensor([1, 0, 5], device="cuda")
+        one_ids = torch.tensor([0], device="cuda")
+        expected = self._call(mv, mv.forward, one, one_ids)
+        runner, graphed = self._graphed(mv)
+        self._call(mv, graphed, three, three_ids)
+        assert mv.cached_multiview_plan is not None
+        with torch.inference_mode():
+            got = graphed(**one, view_ids=one_ids).video.clone()
+        assert mv.cached_multiview_plan is None
+        assert torch.equal(got, expected)
+        assert len(runner.graphs) == 2
+
+    def test_eager_fallback_after_a_capture_reads_no_captured_text_cache(self):
+        # No reset_cache() before the direct calls: an eager fallback with another caption
+        # layout must run the text tower, not reuse the K/V the capture left in the pool.
+        mv = TestThreeViewForward._model()
+        inputs = self._three_view_inputs()
+        other = self._with_caption_lens(inputs, (6, 9, 7))
+        view_ids = torch.tensor([1, 0, 5], device="cuda")
+        eager_a = self._call(mv, mv.forward, inputs, view_ids)
+        eager_b = self._call(mv, mv.forward, other, view_ids)
+        assert not torch.equal(eager_a, eager_b)
+
+        runner, graphed = self._graphed(mv)
+        with torch.inference_mode():
+            assert torch.equal(graphed(**inputs, view_ids=view_ids).video.clone(), eager_a)
+            assert mv.cached_kv is not None
+            runner.allow_capture = False
+            got = graphed(**other, view_ids=view_ids).video.clone()
+            assert len(runner.graphs) == 1  # ran eagerly
+            assert torch.equal(got, eager_b)
+            # The captured graph still replays its own layout.
+            assert torch.equal(graphed(**inputs, view_ids=view_ids).video.clone(), eager_a)
+
+    def test_a_new_attention_policy_captures_anew(self):
+        import dataclasses
+
+        mv = TestThreeViewForward._model()
+        inputs = self._three_view_inputs()
+        view_ids = torch.tensor([1, 0, 5], device="cuda")
+        policy = mv.multiview_attention
+        # One latent frame (4 / 30 s) back instead of three.
+        narrow = dataclasses.replace(policy, cross_view_window_bounds=(-0.2, 0.0))
+        eager_wide = self._call(mv, mv.forward, inputs, view_ids)
+        mv.multiview_attention = narrow
+        eager_narrow = self._call(mv, mv.forward, inputs, view_ids)
+        assert not torch.equal(eager_wide, eager_narrow)
+
+        mv.multiview_attention = policy
+        runner, graphed = self._graphed(mv)
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), eager_wide)
+        mv.multiview_attention = narrow
+        assert torch.equal(self._call(mv, graphed, inputs, view_ids), eager_narrow)
+        assert len(runner.graphs) == 2
+        assert len(mv._cuda_graph_constants) == 4  # a rotary table and a plan per policy
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+class TestMultiviewPipelineCudaGraph:
+    """The pipeline's denoising call under ``CudaGraphConfig(enable=True)`` equals eager."""
+
+    @staticmethod
+    def _pipeline(model, cuda_graph):
+        pipeline = object.__new__(Cosmos3MultiviewPipeline)
+        # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+        torch.nn.Module.__init__(pipeline)
+        pipeline.pipeline_config = SimpleNamespace(
+            cuda_graph=SimpleNamespace(enable=cuda_graph),
+            torch_compile=SimpleNamespace(enable=False),
+            torch_dtype=torch.bfloat16,
+            visual_gen_mapping=None,
+        )
+        pipeline.offloader = SimpleNamespace(
+            stages=lambda: (), context_if_requested=lambda name: contextlib.nullcontext()
+        )
+        pipeline._cuda_graph_runners = {}
+        pipeline.transformer = model
+        pipeline.num_train_timesteps = 1000
+        # What BasePipeline.__init__ runs once the transformer exists.
+        pipeline._setup_cuda_graphs()
+        return pipeline
+
+    def test_branch_velocities_with_cuda_graphs_equal_eager(self):
+        mv = TestThreeViewForward._model()
+        inputs = TestThreeViewForward._inputs()
+        control, target = inputs["control_latents"][0], inputs["hidden_states"]
+        item_shape = tuple(target.shape)
+        uncond = TestMultiviewCudaGraph._with_caption_lens(inputs, (6, 9, 7))
+        branches = {
+            "cond": MultiviewTextInputs(inputs["text_ids"], inputs["text_mask"], _CAPTION_LENS),
+            "uncond": MultiviewTextInputs(
+                torch.randint_like(inputs["text_ids"], 1, 64), uncond["text_mask"], (6, 9, 7)
+            ),
+        }
+        torch.manual_seed(3)
+        states = [
+            torch.cat([control.float().reshape(-1), target.float().reshape(-1)]),
+            torch.cat([control.float().reshape(-1), torch.randn_like(target).float().reshape(-1)]),
+        ]
+        noisy = tuple(i not in (0, _T_VIEW, 2 * _T_VIEW) for i in range(3 * _T_VIEW))
+        common = dict(
+            item_shape=item_shape,
+            noisy_frame_mask=inputs["noisy_frame_mask"],
+            view_ids=torch.tensor([1, 0, 5], device="cuda"),
+            fps=30.0,
+            step_index=0,
+            host_view_ids=(1, 0, 5),
+            host_noisy_frames=noisy,
+        )
+        # Transfer states [control | target], then target-only states without controls.
+        target_states = [state[control.numel() :] for state in states]
+        cases = [(state, True) for state in states] + [(state, False) for state in target_states]
+
+        def velocities(pipeline, timestep):
+            timestep = torch.tensor([[timestep]], device="cuda")
+            with torch.inference_mode():
+                return [
+                    pipeline.branch_velocity(
+                        state, timestep, text, branch=name, has_control=has_control, **common
+                    ).clone()
+                    for state, has_control in cases
+                    for name, text in branches.items()
+                ]
+
+        eager_pipeline = self._pipeline(mv, cuda_graph=False)
+        eager = velocities(eager_pipeline, 993.0)
+        # The replay pass runs at a later step's timestep, which the graph reads at replay.
+        eager_later = velocities(eager_pipeline, 500.0)
+        assert "forward" not in vars(mv)
+        # Without controls the velocity is the target only.
+        assert all(v.numel() == target.numel() for v in eager[4:])
+        assert all(torch.isfinite(v).all() for v in eager + eager_later)
+        # A replay that kept the captured timestep would fail.
+        assert not any(torch.equal(e, later) for e, later in zip(eager, eager_later))
+        graphed = self._pipeline(mv, cuda_graph=True)
+        runner = graphed._cuda_graph_runners["transformer"]
+        # Captures cond and uncond graphs with and without the control item, then replays.
+        first = velocities(graphed, 993.0)
+        assert len(runner.graphs) == 4
+        second = velocities(graphed, 500.0)  # replays only
+        assert len(runner.graphs) == 4
+        for got, expected in ((first, eager), (second, eager_later)):
+            assert all(torch.equal(g, e) for g, e in zip(got, expected, strict=True))
+
+
+# ---------------------------------------------------------------------------
+# Three-camera transformer forward, feature on vs off on the same random weights (GPU)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+class TestMultiviewFeatureParity:
+    """The three-camera transfer forward with an attention backend, torch.compile or a CUDA
+    graph vs the same forward without it, gated by ``assert_feature_parity``."""
+
+    _VIEW_IDS = (1, 0, 5)
+
+    @staticmethod
+    def _models(*backends):
+        """One three-camera model per attention backend, all with the same random weights;
+        head_dim 128, the FA4 kernels' size."""
+        cfg = _reduced_multiview_config(
+            head_dim=128,
+            hidden_size=4 * 128,
+            intermediate_size=1024,
+            rope_axes_dim=[24, 20, 20],
+            rope_scaling={
+                "mrope_interleaved": True,
+                "mrope_section": [24, 20, 20],
+                "rope_type": "default",
+            },
+        )
+        models = []
+        for backend in backends:
+            model_config = _model_config(cfg)
+            model_config.attention.backend = backend
+            # One model per pipeline: its own shared attention workspace, as the loader builds.
+            model_config.attention_metadata_state = create_attention_metadata_state()
+            mv = _to_cuda_bf16(Cosmos3VFMTransformer(model_config))
+            mv.multiview_attention = parse_multiview_attention_policy(
+                _root_config(), mv.multiview_rig
+            )
+            models.append(mv)
+        models[0].load_weights(checkpoint_like_multiview_weights(cfg))
+        for mv in models[1:]:
+            mv.load_state_dict(models[0].state_dict())
+        for mv in models:
+            mv.post_load_weights()
+        return models
+
+    @staticmethod
+    def _count_backend_calls(model, backend):
+        """Shapes of the Q of every ``forward_with_lse`` call of the layers' multiview
+        attention backend ``backend``."""
+        calls = []
+        for layer in model.gen_layers:
+            attention = layer.cross_attention
+            assert attention.attn_backend == backend
+            forward_with_lse = attention.attn.forward_with_lse
+
+            def counted(*args, _forward=forward_with_lse, **kwargs):
+                calls.append(args[0].shape)
+                return _forward(*args, **kwargs)
+
+            attention.attn.forward_with_lse = counted
+        return calls
+
+    def _run(self, model, forward, inputs=None):
+        return TestMultiviewCudaGraph._call(
+            model,
+            forward,
+            TestMultiviewCudaGraph._three_view_inputs() if inputs is None else inputs,
+            torch.tensor(self._VIEW_IDS, device="cuda"),
+        )
+
+    @staticmethod
+    def _passes_per_forward(model):
+        return len(model.gen_layers) * len(model.cached_multiview_plan.groups)
+
+    @pytest.mark.parametrize("backend", sorted(LSE_BACKEND_LAYOUTS))
+    def test_attention_backend_matches_vanilla(self, backend):
+        _require_lse_backend(backend)
+        vanilla, model = self._models("VANILLA", backend)
+        calls = self._count_backend_calls(model, backend)
+        expected = self._run(vanilla, vanilla.forward)
+        out = self._run(model, model.forward)
+        # Every same-view and cross-view pass of every layer ran on the backend.
+        assert len(calls) == self._passes_per_forward(model)
+        assert_feature_parity(out, expected, RELAXED, msg=f"multiview forward on {backend}")
+
+    def test_torch_compile_matches_eager(self):
+        from torch._dynamo.eval_frame import OptimizedModule
+        from torch._dynamo.utils import counters
+
+        model = TestThreeViewForward._model()
+        eager = self._run(model, model.forward)
+        pipeline = TestMultiviewPipelineCudaGraph._pipeline(model, cuda_graph=False)
+        pipeline.pipeline_config.torch_compile = TorchCompileConfig(enable=True)
+        pipeline.pipeline_config.extra_attrs = {"enable_torch_compile": True}
+        torch._dynamo.reset()
+        counters.clear()
+        pipeline.torch_compile()
+        assert all(isinstance(layer, OptimizedModule) for layer in model.gen_layers)
+        out = self._run(model, model.forward)
+        assert counters["stats"]["unique_graphs"] > 0, "torch.compile compiled no graph"
+        assert_feature_parity(out, eager, RELAXED, msg="compiled multiview forward")
+
+    @pytest.mark.parametrize("backend", ["CUDNN", "FA4"])
+    def test_cuda_graph_on_backend_matches_eager(self, backend):
+        _require_lse_backend(backend)
+        (model,) = self._models(backend)
+        calls = self._count_backend_calls(model, backend)
+        eager = self._run(model, model.forward)
+        assert len(calls) == self._passes_per_forward(model)
+        # The replay runs on another noisy latent of the same shape (same graph key).
+        replay_inputs = TestMultiviewCudaGraph._three_view_inputs()
+        torch.manual_seed(5)
+        replay_inputs["hidden_states"] = torch.randn_like(replay_inputs["hidden_states"])
+        eager_replay = self._run(model, model.forward, replay_inputs)
+        # A replay that returned the capture's stale output would fail the gate.
+        with pytest.raises(AssertionError):
+            assert_feature_parity(eager, eager_replay, STRICT, msg="eager on the two latents")
+        eager_calls = len(calls)
+        runner, graphed = TestMultiviewCudaGraph._graphed(model)
+        captured = self._run(model, graphed)
+        assert len(runner.graphs) == 1
+        # The warmups and the capture each ran the backend's passes; a replay runs no Python.
+        num_calls = len(calls)
+        passes = self._passes_per_forward(model)
+        assert num_calls - eager_calls == (runner.WARMUP_STEPS + 1) * passes
+        replayed = self._run(model, graphed, replay_inputs)
+        assert len(runner.graphs) == 1 and len(calls) == num_calls
+        for name, out, expected in (
+            ("capture", captured, eager),
+            ("replay", replayed, eager_replay),
+        ):
+            assert_feature_parity(out, expected, STRICT, msg=f"CUDA graph {name} on {backend}")
