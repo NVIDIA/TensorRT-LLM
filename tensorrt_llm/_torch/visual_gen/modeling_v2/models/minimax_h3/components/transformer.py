@@ -37,6 +37,7 @@ from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
 from ..ops.adaln import norm_mod as h3_norm_mod
+from ..ops.fp8_u1 import fp8_u1_output_cast
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
@@ -45,10 +46,18 @@ from .attention import (
     MiniMaxH3VSAAttention,
     _dense_attention_model_config,
 )
+from .cudnn_prefix import configure_refiner_prefix
 from .dense_attention import key_padding, uses_deco_attention
+from .fp8_scenario import FP8_SCENARIOS, forward_fp8_block
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
+from .nvfp4_scenario import (
+    cleanup_nvfp4_transformer,
+    configure_nvfp4_transformer,
+    forward_nvfp4_block,
+    initialize_nvfp4_transformer,
+)
 from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
 
 MINIMAX_H3_MODALITY_NUM = 3
@@ -543,6 +552,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             hidden_size=hidden_size,
             model_config=model_config,
         )
+        self._h3_scenario = None
         self._fused_adaln = h3_adaln_supported(hidden_size, model_config.torch_dtype)
 
     def forward(
@@ -561,6 +571,30 @@ class MiniMaxH3TransformerBlock(nn.Module):
         prev_gate_mlp: Optional[torch.Tensor] = None,
         defer_mlp_residual: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._h3_scenario == "nvfp4_sm107_u1_u4":
+            return forward_nvfp4_block(
+                self,
+                hidden_states,
+                temb,
+                adaln_indices,
+                rotary_emb,
+                key_padding_mask,
+                timestep,
+                valid_seq_len,
+                precomputed_mod=precomputed_mod,
+            )
+        if self._h3_scenario in FP8_SCENARIOS:
+            return forward_fp8_block(
+                self,
+                hidden_states,
+                temb,
+                adaln_indices,
+                rotary_emb,
+                key_padding_mask,
+                timestep,
+                valid_seq_len,
+                precomputed_mod=precomputed_mod,
+            )
         if self._fused_adaln and hidden_states.dtype == torch.bfloat16:
             return self._forward_fused_adaln(
                 hidden_states,
@@ -691,7 +725,11 @@ class MiniMaxH3TransformerBlock(nn.Module):
 def _supports_xblk_adaln(block: nn.Module) -> bool:
     """True when ``block`` (eager or torch.compile-wrapped) supports cross-block AdaLN carry."""
     orig = getattr(block, "_orig_mod", block)
-    return isinstance(orig, MiniMaxH3TransformerBlock) and bool(orig._fused_adaln)
+    return (
+        isinstance(orig, MiniMaxH3TransformerBlock)
+        and orig._h3_scenario is None
+        and bool(orig._fused_adaln)
+    )
 
 
 class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
@@ -880,6 +918,23 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         self.apply_quant_config_exclude_modules()
+
+    def configure_scenario(self, scenario: str | None) -> None:
+        self._h3_scenario = scenario
+        for block in self.transformer_blocks:
+            block._h3_scenario = scenario
+        if scenario == "nvfp4_sm107_u1_u4":
+            configure_nvfp4_transformer(self)
+        elif scenario in FP8_SCENARIOS:
+            self._supports_key_padding_mask = True
+            self._requires_trailing_padding = True
+            configure_refiner_prefix(self)
+
+    def initialize_nvfp4_scenario(self) -> None:
+        initialize_nvfp4_transformer(self)
+
+    def cleanup_nvfp4_scenario(self) -> None:
+        cleanup_nvfp4_transformer(self)
 
     # Family Linears that fuse several checkpoint Linears, and the checkpoint names the
     # fused module stands for, relative to the parent module.
@@ -1353,6 +1408,20 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             ),
         )
 
+        if (
+            getattr(self, "_h3_scenario", None) == "nvfp4_sm107_u1_u4"
+            and key_padding_mask is not None
+        ):
+            valid_seq_len = (
+                layout_info.valid_seq_len_if_padded
+                if layout_info is not None and layout_info.has_existing_padding
+                else (
+                    sequence_length
+                    if layout_info is not None
+                    else int(key_padding_mask[0].sum().item())
+                )
+            )
+
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
         if self._uses_deco:
             attention_inputs["token_tags"] = padded_token_tags
@@ -1418,6 +1487,12 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             unpad_to=sequence_length,
         )
         if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
+            if (
+                getattr(self, "_h3_scenario", None) == "fp8_sm107_u1"
+                and self.proj_out.weight.dtype == torch.float32
+                and self.audio_proj_out.weight.dtype == torch.float32
+            ):
+                packed_hidden_states = fp8_u1_output_cast(packed_hidden_states)
             if layout_info is not None and layout_info.pack_kind == "t2va":
                 a_start = layout_info.n_text
                 v_start = a_start + layout_info.n_audio

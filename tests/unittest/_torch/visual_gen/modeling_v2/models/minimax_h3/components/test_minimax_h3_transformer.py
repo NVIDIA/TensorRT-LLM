@@ -2033,6 +2033,19 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
     torch.testing.assert_close(calls["scale"], torch.tensor(expected_scale))
     torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
 
+    packed = linear.Fp4QuantizedTensor(
+        torch.zeros(1, 2, 16, dtype=torch.uint8), torch.ones(512, dtype=torch.uint8)
+    )
+    monkeypatch.setattr(
+        linear, "tunable_fp4_quantize", lambda *args: pytest.fail("packed input was requantized")
+    )
+    if static:
+        assert projection(packed).shape == (1, 2, 32)
+        torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
+    else:
+        with pytest.raises(ValueError, match="static calibrated consumer"):
+            projection(packed)
+
 
 @pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
 def test_static_projection_rejects_a_high_precision_checkpoint(quant_algo: QuantAlgo) -> None:

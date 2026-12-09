@@ -73,6 +73,9 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
 
 
+from .scenarios import select_scenario
+
+
 def _component_skipped(
     skip_components: list[str | PipelineComponent],
     component: PipelineComponent,
@@ -153,7 +156,10 @@ class H3PipelineBase(BasePipeline):
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
+        self._h3_scenario = select_scenario(pipeline_config)
         super().__init__(pipeline_config)
+        if self._h3_scenario is not None:
+            self.transformer.configure_scenario(self._h3_scenario)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
         return (("text_encoder",), ("transformer",), ("vae",), ("audio_vae",))
@@ -369,6 +375,8 @@ class H3PipelineBase(BasePipeline):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        if getattr(self, "_h3_scenario", None) == "nvfp4_sm107_u1_u4":
+            self.transformer.initialize_nvfp4_scenario()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (
@@ -756,6 +764,8 @@ class H3PipelineBase(BasePipeline):
         return stream
 
     def cleanup(self) -> None:
+        if getattr(self, "_h3_scenario", None) == "nvfp4_sm107_u1_u4":
+            self.transformer.cleanup_nvfp4_scenario()
         self._audio_decode_stream = None
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None

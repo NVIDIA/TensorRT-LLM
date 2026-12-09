@@ -15,7 +15,7 @@ from tensorrt_llm._torch.cute_dsl_utils import (
 from tensorrt_llm._torch.distributed import AllReduce
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
-from tensorrt_llm._torch.utils import get_model_extra_attrs
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, get_model_extra_attrs
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.gemm.bf16_gemm_quack import bf16_gemm_quack
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_block_weight_layout import (
     fp8_block_weight_layout,
@@ -391,14 +391,23 @@ class Linear(nn.Module):
 
     def _nvfp4(self, x, bias):
         orig = x.shape
-        x = x.reshape(-1, orig[-1])
-        if self.has_static_input_scale and not self.force_dynamic_quantization:
-            scale, alpha = self.input_scale, self.alpha
+        if isinstance(x, Fp4QuantizedTensor):
+            if not self.has_static_input_scale or self.force_dynamic_quantization:
+                raise ValueError("Packed NVFP4 inputs require a static calibrated consumer")
+            if not x.is_sf_swizzled or x.reciprocal_scale is not None:
+                raise ValueError("H3 packed NVFP4 inputs require static swizzled scales")
+            q = x.fp4_tensor.reshape(-1, orig[-1])
+            sf = x.scaling_factor
+            alpha = self.alpha
         else:
-            amax = x.abs().amax().float()
-            scale = (448.0 * 6.0) / amax
-            alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
-        q, sf = tunable_fp4_quantize(x, scale, 16)
+            x = x.reshape(-1, orig[-1])
+            if self.has_static_input_scale and not self.force_dynamic_quantization:
+                scale, alpha = self.input_scale, self.alpha
+            else:
+                amax = x.abs().amax().float()
+                scale = (448.0 * 6.0) / amax
+                alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+            q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(
                 q,

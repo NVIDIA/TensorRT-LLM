@@ -3,41 +3,21 @@
 """Admission checks of the MiniMax-H3 pre-quantized scenarios."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import scenarios
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import nvfp4_scenario
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
-
-_NVFP4_SECTION = {"num_bits": 4, "type": "float", "group_size": 16, "dynamic": False}
-_FP8_SECTION = {"num_bits": 8, "type": "float", "dynamic": False}
-_NVFP4_GROUP = {"weights": _NVFP4_SECTION, "input_activations": _NVFP4_SECTION}
-_FP8_GROUP = {"weights": _FP8_SECTION, "input_activations": _FP8_SECTION}
-
-
-def _mixed(nvfp4, fp8):
-    """Checkpoint metadata of a MIXED_PRECISION export with this many Linears per precision."""
-    return {
-        "quant_algo": "MIXED_PRECISION",
-        "config_groups": {
-            "group_0": {
-                **_NVFP4_GROUP,
-                "targets": [f"transformer_blocks.{i}.attn.to_q" for i in range(nvfp4)],
-            },
-            "group_1": {
-                **_FP8_GROUP,
-                "targets": [f"transformer_blocks.{i}.attn.to_k" for i in range(fp8)],
-            },
-        },
-    }
 
 
 def _config(
     *,
     quant_algo=QuantAlgo.NVFP4,
-    checkpoint_quant=None,
     dynamic=False,
     pipeline_dynamic=False,
     backend="cudnn",
@@ -45,6 +25,9 @@ def _config(
     ulysses=1,
     tp_size=1,
     async_ulysses=False,
+    dtype=torch.bfloat16,
+    sparse=None,
+    ring=1,
 ):
     return SimpleNamespace(
         model_configs={
@@ -52,7 +35,8 @@ def _config(
                 quant_config=SimpleNamespace(quant_algo=quant_algo),
                 quant_config_dict=None,
                 dynamic_weight_quant=dynamic,
-                pretrained_config=SimpleNamespace(quantization_config=checkpoint_quant),
+                torch_dtype=dtype,
+                pretrained_config=SimpleNamespace(hidden_size=5376, attention_head_dim=128),
             )
         },
         quant_config=SimpleNamespace(quant_algo=None),
@@ -60,11 +44,14 @@ def _config(
         dynamic_weight_quant=pipeline_dynamic,
         attention=SimpleNamespace(
             backend=backend,
+            sparse_attention_config=sparse,
             quant_attention_config=(
                 None if recipe is None else SimpleNamespace(qk_dtype=recipe[0], v_dtype=recipe[1])
             ),
         ),
-        visual_gen_mapping=None if ulysses is None else SimpleNamespace(ulysses_size=ulysses),
+        visual_gen_mapping=None
+        if ulysses is None
+        else SimpleNamespace(ulysses_size=ulysses, ring_size=ring),
         mapping=SimpleNamespace(tp_size=tp_size),
         parallel=SimpleNamespace(async_ulysses=async_ulysses),
     )
@@ -80,34 +67,10 @@ def test_nvfp4_scenario_serves_static_nvfp4_at_ulysses_1_and_4(sm_107, ulysses):
     scenarios.check_nvfp4_sm_107_u1_u4(_config(ulysses=ulysses))
 
 
-@pytest.mark.parametrize("ulysses", [1, 4])
-@pytest.mark.parametrize(
-    ("serving", "nvfp4", "fp8"), [(QuantAlgo.NVFP4, 3, 1), (QuantAlgo.FP8, 1, 3)]
-)
-def test_nvfp4_scenario_serves_a_mixed_checkpoint_from_its_metadata(
-    sm_107, serving, nvfp4, fp8, ulysses
-):
-    config = _config(quant_algo=serving, checkpoint_quant=_mixed(nvfp4, fp8), ulysses=ulysses)
-    assert set(scenarios.transformer_layer_quant(config)) == {
-        *(f"transformer_blocks.{i}.attn.to_q" for i in range(nvfp4)),
-        *(f"transformer_blocks.{i}.attn.to_k" for i in range(fp8)),
-    }
-    scenarios.check_nvfp4_sm_107_u1_u4(config)
-
-
-def test_uniform_checkpoint_metadata_is_not_a_layer_table():
-    config = _config(checkpoint_quant={"quant_algo": "NVFP4"})
-    assert scenarios.transformer_layer_quant(config) is None
-
-
 def test_static_admission_reads_the_transformer_flag_not_the_pipeline_flag(sm_107):
     scenarios.check_nvfp4_sm_107_u1_u4(_config(dynamic=False, pipeline_dynamic=True))
     with pytest.raises(scenarios.NoScenario, match="dynamic_weight_quant=True"):
         scenarios.check_nvfp4_sm_107_u1_u4(_config(dynamic=True, pipeline_dynamic=False))
-    with pytest.raises(scenarios.NoScenario, match="MIXED_PRECISION checkpoint needs"):
-        scenarios.check_nvfp4_sm_107_u1_u4(
-            _config(checkpoint_quant=_mixed(1, 1), dynamic=True, pipeline_dynamic=False)
-        )
 
 
 @pytest.mark.parametrize(
@@ -118,41 +81,9 @@ def test_static_admission_reads_the_transformer_flag_not_the_pipeline_flag(sm_10
         ((10, 7), {"quant_algo": QuantAlgo.FP8}, "pre-quantized NVFP4 transformer checkpoint"),
         ((10, 7), {"quant_algo": None}, "pre-quantized NVFP4 transformer checkpoint"),
         ((10, 7), {"dynamic": True}, "dynamic_weight_quant=True"),
-        (
-            (10, 7),
-            {"checkpoint_quant": {"quant_algo": "MIXED_PRECISION"}},
-            "metadata is invalid: MIXED_PRECISION quantization_config has no config_groups",
-        ),
-        (
-            (10, 7),
-            {
-                "checkpoint_quant": {
-                    "quant_algo": "MIXED_PRECISION",
-                    "config_groups": {"group_0": {**_NVFP4_GROUP, "targets": []}},
-                }
-            },
-            "metadata is invalid: MIXED_PRECISION group 'group_0' lists no targets",
-        ),
-        (
-            (10, 7),
-            {
-                "checkpoint_quant": {
-                    "quant_algo": "MIXED_PRECISION",
-                    "config_groups": {
-                        "group_0": {
-                            "weights": {"num_bits": 16, "type": "float", "dynamic": False},
-                            "input_activations": {
-                                "num_bits": 16,
-                                "type": "float",
-                                "dynamic": False,
-                            },
-                            "targets": ["transformer_blocks.0.attn.to_q"],
-                        }
-                    },
-                }
-            },
-            "metadata is invalid: MIXED_PRECISION group 'group_0' is not NVFP4",
-        ),
+        ((10, 7), {"dtype": torch.float32}, "BF16 transformer"),
+        ((10, 7), {"sparse": object()}, "dense attention"),
+        ((10, 7), {"ring": 2}, "ring parallelism"),
         ((10, 7), {"backend": "trtllm"}, "attention.backend=CUDNN, found 'TRTLLM'"),
         ((10, 7), {"recipe": None}, "per-tensor FP8 attention recipe"),
         ((10, 7), {"recipe": ("fp8", "bf16")}, "per-tensor FP8 attention recipe"),
@@ -166,3 +97,65 @@ def test_nvfp4_scenario_names_the_requirement_that_failed(monkeypatch, capabilit
     monkeypatch.setattr(scenarios, "device_capability", lambda: capability)
     with pytest.raises(scenarios.NoScenario, match=reason):
         scenarios.check_nvfp4_sm_107_u1_u4(_config(**kwargs))
+
+
+def test_selector_leaves_sm100_and_nonmatching_configs_unchanged(monkeypatch):
+    monkeypatch.setattr(scenarios, "device_capability", lambda: (10, 0))
+    assert scenarios.select_scenario(_config()) is None
+    monkeypatch.setattr(scenarios, "device_capability", lambda: (10, 7))
+    assert scenarios.select_scenario(_config()) == "nvfp4_sm107_u1_u4"
+    assert scenarios.select_scenario(_config(dynamic=True)) is None
+    assert scenarios.select_scenario(_config(backend="VANILLA")) is None
+
+
+@pytest.mark.parametrize("size,packed_output", [(1, True), (4, True), (4, False)])
+def test_nvfp4_attention_wires_prefix_and_packed_exchange(monkeypatch, size, packed_output):
+    """Catch omitted exchange, a local/global prefix mixup and output requantization."""
+    rows, heads, dim = 3, 4, 128
+    projection = Mock(return_value=torch.zeros(1, rows, 64))
+    projection.input_scale = torch.ones(1)
+    attn = SimpleNamespace(
+        _nvfp4_workspace=SimpleNamespace(group_name="group" if size == 4 else None),
+        _nvfp4_runner=object(),
+        _nvfp4_size=size,
+        _nvfp4_rank=size - 1,
+        _nvfp4_group="group" if size == 4 else None,
+        qkv_proj=Mock(return_value=torch.zeros(1, rows, 3 * heads * dim, dtype=torch.bfloat16)),
+        norm_q=SimpleNamespace(weight=torch.ones(dim), variance_epsilon=1e-5),
+        norm_k=SimpleNamespace(weight=torch.ones(dim)),
+        local_num_attention_heads=heads,
+        head_dim=dim,
+        layer_idx=7,
+        to_out=[projection],
+    )
+    descales = torch.ones(3)
+    separate = tuple(torch.zeros(1, rows, heads * dim) for _ in range(3))
+    producer = Mock(return_value=(object(), descales) if size == 4 else (*separate, descales))
+    received = tuple(torch.zeros(1, rows * size, heads // size, dim) for _ in range(3))
+    exchange = Mock(return_value=received)
+    attention = Mock(return_value=torch.zeros_like(received[0]))
+    codes = torch.zeros(1, rows, heads * dim // 2, dtype=torch.uint8)
+    quant_exchange = Mock(return_value=(codes, torch.ones(512, dtype=torch.uint8)))
+    normal_exchange = Mock(return_value=torch.zeros(1, rows, heads, dim))
+    monkeypatch.setattr(nvfp4_scenario, "fp8_qkv", producer)
+    monkeypatch.setattr(nvfp4_scenario, "ulysses_packed_fp8_all_to_all", exchange)
+    monkeypatch.setattr(nvfp4_scenario, "cudnn_fp8_attention", attention)
+    monkeypatch.setattr(nvfp4_scenario, "static_nvfp4_input", lambda p: packed_output)
+    monkeypatch.setattr(nvfp4_scenario, "out_all_to_all_fp4", quant_exchange)
+    monkeypatch.setattr(nvfp4_scenario, "out_quant_fp4", quant_exchange)
+    monkeypatch.setattr(nvfp4_scenario, "exchange_shards", normal_exchange)
+    valid = 2 if size == 1 else 5
+    mask = torch.arange(rows * size)[None] < valid
+    result = nvfp4_scenario.forward_nvfp4_attention(
+        attn, torch.zeros(1, rows, 64), (torch.ones(rows, 96), torch.zeros(rows, 96)), mask, valid
+    )
+    assert result.shape == (1, rows, 64)
+    assert producer.call_args.kwargs["valid_len"].item() == (2 if size == 1 else 0)
+    assert attention.call_args.kwargs["valid_lengths"] == (valid,)
+    assert attention.call_args.args[4] is descales
+    assert exchange.call_count == int(size == 4)
+    assert quant_exchange.call_count == int(packed_output)
+    assert normal_exchange.call_count == int(size == 4 and not packed_output)
+    assert (
+        isinstance(projection.call_args.args[0], nvfp4_scenario.Fp4QuantizedTensor) == packed_output
+    )
