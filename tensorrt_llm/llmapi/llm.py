@@ -50,10 +50,13 @@ from ..disaggregated_params import DisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
-from ..executor.postproc_worker import PostprocParams
-from ..executor.postprocessor_hook import (PostProcessorHook,
-                                           load_post_processor_hook)
-from ..executor.request import DEFAULT_REQUEST_PRIORITY
+from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
+                                          configure_moe_launch_queues)
+from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
+from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
+from ..executor.startup_checks import (check_architecture_registered,
+                                       check_quantization_compute_capability,
+                                       check_visible_gpus)
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
@@ -65,17 +68,14 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
-from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
+from .engine_client.postprocessor_hook import (PostProcessorHook,
+                                               load_post_processor_hook)
 from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
                        TORCH_LLMARGS_EXPLICIT_DOCSTRING,
                        TORCH_LLMARGS_REMOVED_ARGS, ExecutorMemoryType,
                        MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
-from .mpi_session import MpiPoolSession, external_mpi_comm_available
-from .startup_checks import (check_architecture_registered,
-                             check_quantization_compute_capability,
-                             check_visible_gpus)
 from .thinking_budget import add_thinking_budget_logits_processor
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
@@ -1644,7 +1644,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving stats from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime stats.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime stats.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -1697,7 +1697,7 @@ class BaseLLM:
             timeout (float, optional): Max wait time in seconds when retrieving events from queue. Defaults to 2.
 
         Returns:
-            tensorrt_llm.executor.result.IterationResult: An async iterable object containing runtime events.
+            tensorrt_llm.llmapi.engine_client.result.IterationResult: An async iterable object containing runtime events.
         """
         if self._encode_only:
             raise RuntimeError(
