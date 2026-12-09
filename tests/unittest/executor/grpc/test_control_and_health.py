@@ -4042,3 +4042,130 @@ def test_server_blob_quota_consistency_and_rejects_limits_override() -> None:
                     call.cancel()
 
     run_async(_run())
+
+
+def test_enable_cuda_ipc_rejects_ray_orchestrator_fail_closed() -> None:
+    """EngineGrpcServer fails closed on enable_cuda_ipc=True with orchestrator_type='ray'."""
+
+    async def _run() -> None:
+        llm_ray = FakeLLM()
+        llm_ray.args.orchestrator_type = "ray"
+
+        with pytest.raises(
+            ValueError, match=r'enable_cuda_ipc.*orchestrator_type="ray"'
+        ) as exc_info:
+            EngineGrpcServer(
+                "127.0.0.1",
+                0,
+                llm_ray,
+                "m-ray-cuda-ipc-reject",
+                enable_cuda_ipc=True,
+                server_impl="python",
+                health_check_interval_s=0,
+            )
+        assert "rank 0" in str(exc_info.value)
+
+        # Disabling CUDA IPC under Ray succeeds cleanly.
+        srv_ok = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_ray,
+            "m-ray-no-cuda-ipc",
+            enable_cuda_ipc=False,
+            server_impl="python",
+            health_check_interval_s=0,
+        )
+        try:
+            assert srv_ok.blob_store.enable_cuda_ipc is False
+        finally:
+            await srv_ok.stop(grace=0.0)
+
+    run_async(_run())
+
+
+def test_run_stop_waits_for_pending_admission_work_when_no_inflight_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_stop() drains and allocates cancel flush budget for pending admission work."""
+
+    async def _run() -> None:
+        # 1) Pending admission work remains active through drain deadline -> non-zero flush_timeout_s.
+        llm1 = FakeLLM()
+        srv1 = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm1,
+            "m-stop-pending-adm",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        await srv1.start()
+
+        pending_adm = True
+        cancel_timeouts: list[float] = []
+
+        monkeypatch.setattr(srv1.session_servicer, "total_inflight_handles", lambda: 0)
+        monkeypatch.setattr(
+            srv1.session_servicer,
+            "has_pending_admission_work",
+            lambda: pending_adm,
+            raising=False,
+        )
+
+        async def _fake_cancel_1(*, flush_timeout_s: float = 2.0) -> None:
+            nonlocal pending_adm
+            cancel_timeouts.append(flush_timeout_s)
+            pending_adm = False
+
+        monkeypatch.setattr(
+            srv1.session_servicer,
+            "cancel_inflight_for_shutdown",
+            _fake_cancel_1,
+            raising=False,
+        )
+        await srv1.stop(grace=0.4)
+        assert len(cancel_timeouts) == 1
+        assert cancel_timeouts[0] > 0.1
+
+        # 2) Pending admission work clears during drain poll -> cancel called with flush_timeout_s=0.0.
+        llm2 = FakeLLM()
+        srv2 = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm2,
+            "m-stop-pending-adm-clears",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        await srv2.start()
+
+        poll_calls = 0
+        cancel_timeouts_2: list[float] = []
+
+        def _pending_clears_after_first_poll() -> bool:
+            nonlocal poll_calls
+            poll_calls += 1
+            return poll_calls <= 2
+
+        monkeypatch.setattr(srv2.session_servicer, "total_inflight_handles", lambda: 0)
+        monkeypatch.setattr(
+            srv2.session_servicer,
+            "has_pending_admission_work",
+            _pending_clears_after_first_poll,
+            raising=False,
+        )
+
+        async def _fake_cancel_2(*, flush_timeout_s: float = 2.0) -> None:
+            cancel_timeouts_2.append(flush_timeout_s)
+
+        monkeypatch.setattr(
+            srv2.session_servicer,
+            "cancel_inflight_for_shutdown",
+            _fake_cancel_2,
+            raising=False,
+        )
+        await srv2.stop(grace=1.5)
+        assert poll_calls >= 3
+        assert cancel_timeouts_2 == [0.0]
+
+    run_async(_run())

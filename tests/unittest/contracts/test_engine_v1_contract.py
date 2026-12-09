@@ -3633,3 +3633,238 @@ def test_cuda_ipc_memset_async_ctypes_and_bindings_and_request_mapper_forwarding
             cuda_ipc_cancel_event=cancel_ev,
         )
     assert seen_calls == []
+
+
+def test_r4_08_request_timing_and_time_breakdown_clock_alignment() -> None:
+    """R4-[08]: arrival_time excluded from alignment; cross-host offset mapping and uncalibrated omission."""
+    from datetime import timedelta
+
+    from tensorrt_llm.executor.grpc._output_builder import (
+        build_request_timing,
+        build_time_breakdown,
+    )
+
+    # (a) Forwarded earlier arrival_time (< host_accept_ns) must NOT break clock alignment:
+    #     first_scheduled_us, first_token_us, last_token_us, and kv_transfer_*_us are preserved
+    #     directly relative to host_accept_ns.
+    t_accept_s = 1000.0
+    host_accept_ns = int(t_accept_s * 1_000_000_000)
+    terminal_ns = int((t_accept_s + 0.090) * 1_000_000_000)
+
+    rpm_early_arrival = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=t_accept_s - 0.250),  # 250 ms before host accept
+            first_scheduled_time=timedelta(seconds=t_accept_s + 0.008),
+            first_token_time=timedelta(seconds=t_accept_s + 0.030),
+            last_token_time=timedelta(seconds=t_accept_s + 0.075),
+            kv_cache_transfer_start=timedelta(seconds=t_accept_s + 0.002),
+            kv_cache_transfer_end=timedelta(seconds=t_accept_s + 0.006),
+        )
+    )
+    out_early = types.SimpleNamespace(request_perf_metrics=rpm_early_arrival)
+    timing_early = build_request_timing(
+        out_early,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 32_000_000,
+        last_token_ns=host_accept_ns + 78_000_000,
+        first_iter=1,
+        last_iter=3,
+        terminal_ns=terminal_ns,
+    )
+    assert timing_early.host_accept_ns == host_accept_ns
+    assert timing_early.first_scheduled_us == 8_000
+    assert timing_early.first_token_us == 30_000
+    assert timing_early.last_token_us == 75_000
+    assert timing_early.kv_transfer_start_us == 2_000
+    assert timing_early.kv_transfer_end_us == 6_000
+
+    # (b) Cross-host different monotonic clock with paired last_token_ns + last_token_engine_ts_us:
+    #     all RequestTiming engine stamps and TimeBreakdown step/chunk stamps map onto host_accept_ns
+    #     with one offset each (clamped at 0).
+    #     Remote rank-0 clock is at 99_000.0 s; host observes last token at host_accept + 88 ms,
+    #     paired against last_token_engine_ts_us = 99_000_040_000 (99_000.040 s, e.g. from another
+    #     output in the same update, while this output's last_token_time is 99_000.035 s).
+    rpm_remote = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=99_000.000),
+            first_scheduled_time=timedelta(seconds=99_000.005),
+            first_token_time=timedelta(seconds=99_000.020),
+            last_token_time=timedelta(seconds=99_000.035),
+            kv_cache_transfer_start=timedelta(seconds=99_000.001),
+            kv_cache_transfer_end=timedelta(seconds=99_000.004),
+        )
+    )
+    out_remote = types.SimpleNamespace(request_perf_metrics=rpm_remote)
+    last_tok_host_ns = host_accept_ns + 88_000_000
+    timing_remote_paired = build_request_timing(
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 62_000_000,
+        last_token_ns=last_tok_host_ns,
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=host_accept_ns + 90_000_000,
+        last_token_engine_ts_us=99_000_040_000,
+    )
+    # offset_ns = (host_accept + 88 ms) - 99_000.040 s
+    # => mapped(ts) - host_accept = (ts - 99_000.040 s) + 88 ms
+    assert timing_remote_paired.host_accept_ns == host_accept_ns
+    assert timing_remote_paired.kv_transfer_start_us == 49_000
+    assert timing_remote_paired.kv_transfer_end_us == 52_000
+    assert timing_remote_paired.first_scheduled_us == 53_000
+    assert timing_remote_paired.first_token_us == 68_000
+    assert timing_remote_paired.last_token_us == 83_000
+
+    # Without explicit last_token_engine_ts_us, falls back to pairing last_token_ns with lt_us.
+    timing_remote_lt = build_request_timing(
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 62_000_000,
+        last_token_ns=last_tok_host_ns,
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=host_accept_ns + 90_000_000,
+    )
+    # offset aligns 99_000.035 s -> 88_000 us
+    assert timing_remote_lt.kv_transfer_start_us == 54_000
+    assert timing_remote_lt.kv_transfer_end_us == 57_000
+    assert timing_remote_lt.first_scheduled_us == 58_000
+    assert timing_remote_lt.first_token_us == 73_000
+    assert timing_remote_lt.last_token_us == 88_000
+
+    # Attention-DP TimeBreakdown from yet another remote clock (55_000.0 s) aligns independently
+    # from RequestTiming by pairing latest positive token_time across ctx_chunks + steps with last_token_ns.
+    res_remote_tb = types.SimpleNamespace(
+        time_breakdown_metrics={
+            "ctx_chunk_metrics": [
+                {
+                    "forward_start_time": 55_000.005,
+                    "forward_end_time": 55_000.015,
+                    "sample_start_time": None,
+                    "sample_end_time": None,
+                    "token_time": 55_000.020,
+                    "gpu_forward_time": 3.5,
+                    "gpu_sample_time": 0.0,
+                }
+            ],
+            "step_metrics": [
+                {
+                    "iter": 2,
+                    "forward_start_time": 55_000.025,
+                    "forward_end_time": 55_000.030,
+                    "sample_start_time": 55_000.030,
+                    "sample_end_time": 55_000.033,
+                    "token_time": 55_000.035,
+                    "gpu_forward_time": 4.8,
+                    "gpu_sample_time": 2.3,
+                }
+            ],
+            "ctx_gpu_forward_time": 3.5,
+            "ctx_gpu_sample_time": 0.0,
+        }
+    )
+    tb_remote_paired = build_time_breakdown(
+        res_remote_tb,
+        out_early,  # RequestTiming is on host clock, TimeBreakdown is on remote clock -> independent
+        host_accept_ns=host_accept_ns,
+        terminal_ns=host_accept_ns + 90_000_000,
+        last_token_ns=last_tok_host_ns,
+    )
+    # latest token_time = 55_000.035 s paired with 88_000 us => shift by +53_000 us relative to 55_000.000 s
+    assert tb_remote_paired is not None
+    assert len(tb_remote_paired.ctx_chunks) == 1
+    assert tb_remote_paired.ctx_chunks[0].forward_start_us == 58_000
+    assert tb_remote_paired.ctx_chunks[0].forward_end_us == 68_000
+    assert tb_remote_paired.ctx_chunks[0].sample_start_us == 0
+    assert tb_remote_paired.ctx_chunks[0].sample_end_us == 0
+    assert tb_remote_paired.ctx_chunks[0].token_us == 73_000
+    assert len(tb_remote_paired.steps) == 1
+    assert tb_remote_paired.steps[0].forward_start_us == 78_000
+    assert tb_remote_paired.steps[0].forward_end_us == 83_000
+    assert tb_remote_paired.steps[0].sample_start_us == 83_000
+    assert tb_remote_paired.steps[0].sample_end_us == 86_000
+    assert tb_remote_paired.steps[0].token_us == 88_000
+    assert tb_remote_paired.ctx_gpu_forward_ms == pytest.approx(3.5)
+
+    # (c) Cross-host different monotonic clock with NO valid offset pairing:
+    #     - RequestTiming falls back to host-observed first_token_ns/last_token_ns (if present) and
+    #       leaves first_scheduled_us and kv_transfer_*_us unset.
+    #     - TimeBreakdown omits uncalibrated CPU stamps rather than emitting zeros.
+    rpm_remote_sched_only = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=99_000.000),
+            first_scheduled_time=timedelta(seconds=99_000.005),
+            first_token_time=timedelta(0),
+            last_token_time=timedelta(0),
+            kv_cache_transfer_start=timedelta(seconds=99_000.001),
+            kv_cache_transfer_end=timedelta(seconds=99_000.004),
+        )
+    )
+    out_remote_no_pair = types.SimpleNamespace(request_perf_metrics=rpm_remote_sched_only)
+    timing_no_pair = build_request_timing(
+        out_remote_no_pair,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 62_000_000,
+        last_token_ns=host_accept_ns + 88_000_000,
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=host_accept_ns + 90_000_000,
+    )
+    assert timing_no_pair.host_accept_ns == host_accept_ns
+    assert not timing_no_pair.HasField("first_scheduled_us")
+    assert not timing_no_pair.HasField("kv_transfer_start_us")
+    assert not timing_no_pair.HasField("kv_transfer_end_us")
+    assert timing_no_pair.first_token_us == 62_000
+    assert timing_no_pair.last_token_us == 88_000
+
+    # Also when host has neither first_token_ns nor last_token_ns (e.g. cancelled before first token):
+    timing_no_host_tok = build_request_timing(
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=None,
+        last_token_ns=None,
+        first_iter=1,
+        last_iter=1,
+        terminal_ns=host_accept_ns + 90_000_000,
+    )
+    assert not timing_no_host_tok.HasField("first_scheduled_us")
+    assert not timing_no_host_tok.HasField("first_token_us")
+    assert not timing_no_host_tok.HasField("last_token_us")
+    assert not timing_no_host_tok.HasField("kv_transfer_start_us")
+    assert not timing_no_host_tok.HasField("kv_transfer_end_us")
+
+    # TimeBreakdown unaligned with no last_token_ns: CPU stamps are omitted (no zero-stamped steps).
+    tb_no_pair_with_gpu = build_time_breakdown(
+        res_remote_tb,
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        terminal_ns=host_accept_ns + 90_000_000,
+        last_token_ns=None,
+    )
+    assert tb_no_pair_with_gpu is not None
+    assert list(tb_no_pair_with_gpu.steps) == []
+    assert list(tb_no_pair_with_gpu.ctx_chunks) == []
+    assert tb_no_pair_with_gpu.ctx_gpu_forward_ms == pytest.approx(3.5)
+
+    res_remote_tb_cpu_only = types.SimpleNamespace(
+        time_breakdown_metrics={
+            "step_metrics": [
+                {
+                    "iter": 1,
+                    "forward_start_time": 55_000.010,
+                    "forward_end_time": 55_000.015,
+                    "sample_start_time": 55_000.015,
+                    "sample_end_time": 55_000.018,
+                    "token_time": 55_000.020,
+                }
+            ]
+        }
+    )
+    tb_no_pair_cpu_only = build_time_breakdown(
+        res_remote_tb_cpu_only,
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        terminal_ns=host_accept_ns + 90_000_000,
+        last_token_ns=None,
+    )
+    assert tb_no_pair_cpu_only is None

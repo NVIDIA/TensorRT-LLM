@@ -1465,7 +1465,17 @@ class BlobStore:
         preferred_deliveries: Sequence[int],
         max_inline_bytes: int,
     ) -> ProtoMessage:
-        """Serialize a tensor into ``common_pb2.TensorRef`` following delivery preference order."""
+        """Serialize a tensor into ``common_pb2.TensorRef`` following delivery preference order.
+
+        For ``TENSOR_DELIVERY_CUDA_IPC``, each non-empty exported CUDA tensor allocates a
+        dedicated 2 MiB-aligned ``cudaMalloc`` buffer (via
+        ``wire_codec.round_up_cuda_ipc_alloc_bytes``) so consumers cannot map neighboring
+        allocations, and reserves/charges both session and host blob quotas in 2 MiB units
+        (e.g., a 512 KiB tensor holds 2 MiB of GPU memory and blob quota until released).
+        If a subsequent delivery mechanism is listed in ``preferred_deliveries``, a rounded
+        CUDA IPC quota rejection falls back to the next negotiated delivery; otherwise
+        ``BlobQuotaExceededError`` is raised.
+        """
         # Prefer CUDA_IPC directly when tensor is on CUDA and negotiated first (avoids D2H copy).
         # If the session negotiated other deliveries after CUDA_IPC, allow falling back on
         # rounded-size CUDA IPC quota rejection; if no subsequent delivery can carry the tensor,

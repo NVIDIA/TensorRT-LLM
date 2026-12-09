@@ -435,6 +435,18 @@ class EngineGrpcServer:
         preprocessed_inputs_factory: Callable[..., object] | None = None,
         runtime_adapter: EngineRuntimeAdapter | None = None,
     ) -> None:
+        """Initialize the gRPC engine server and its servicers.
+
+        Args:
+            enable_cuda_ipc: Advertise and accept ``TENSOR_DELIVERY_CUDA_IPC`` zero-copy GPU
+                tensor handles. Each non-empty CUDA IPC export allocates a dedicated 2 MiB-aligned
+                GPU buffer (``wire_codec.round_up_cuda_ipc_alloc_bytes``) for isolation and is
+                charged against session and host blob quotas in 2 MiB units (matching pre-admission
+                output-tensor quota estimates when CUDA IPC is the preferred non-inline delivery).
+                Incompatible with ``llm.args.orchestrator_type == "ray"`` (raises ``ValueError``)
+                because Ray may assign rank 0 to a GPU ordinal different from the server process's
+                current CUDA device.
+        """
         self.host = host
         self.port = int(port)
         self._llm = llm
@@ -496,6 +508,18 @@ class EngineGrpcServer:
                 unix_private_reason,
             )
 
+        effective_enable_cuda_ipc = bool(enable_cuda_ipc)
+        orchestrator_type = getattr(getattr(llm, "args", None), "orchestrator_type", None)
+        if orchestrator_type is None:
+            orchestrator_type = getattr(llm, "_orchestrator_type", None)
+        if effective_enable_cuda_ipc and orchestrator_type == "ray":
+            raise ValueError(
+                'enable_cuda_ipc=True is not supported with orchestrator_type="ray": '
+                "Ray may assign rank 0 to a GPU ordinal different from the server process's "
+                "current CUDA device, which can place imported CUDA IPC tensors on the wrong "
+                'GPU. Pass enable_cuda_ipc=False when using orchestrator_type="ray".'
+            )
+
         effective_admin_caps = (
             dict(admin_capabilities)
             if admin_capabilities is not None
@@ -553,7 +577,7 @@ class EngineGrpcServer:
             blob_ttl_ms=blob_ttl_ms,
             chunk_bytes=effective_blob_chunk_bytes,
             enable_shm=effective_enable_shm,
-            enable_cuda_ipc=enable_cuda_ipc,
+            enable_cuda_ipc=effective_enable_cuda_ipc,
             cuda_device_index=engine_cuda_device,
         )
 
@@ -584,7 +608,7 @@ class EngineGrpcServer:
             kv_event_sources=kv_event_sources,
             blob_store=self._blob_store,
             enable_shm=effective_enable_shm,
-            enable_cuda_ipc=enable_cuda_ipc,
+            enable_cuda_ipc=effective_enable_cuda_ipc,
             admin_capabilities=effective_admin_caps,
             server_role=server_role,
             tracing_enabled=tracing_enabled,
@@ -1042,7 +1066,14 @@ class EngineGrpcServer:
             stop_grace = float(grace)
             remaining_grace = max(0.0, stop_grace)
             cancel_fn = getattr(self._session, "cancel_inflight_for_shutdown", None)
-            if self._session.total_inflight_handles() > 0:
+
+            def _has_pending_work() -> bool:
+                pending_admission_fn = getattr(self._session, "has_pending_admission_work", None)
+                return self._session.total_inflight_handles() > 0 or bool(
+                    callable(pending_admission_fn) and pending_admission_fn()
+                )
+
+            if _has_pending_work():
                 stop_started = time.monotonic()
                 if remaining_grace > 0.0:
                     if remaining_grace <= _SHUTDOWN_TRANSPORT_RESERVE_MAX_SECONDS:
@@ -1066,9 +1097,7 @@ class EngineGrpcServer:
                     flush_reserve = 0.0
                 drain_wait = max(0.0, remaining_grace - flush_reserve - transport_reserve)
                 drain_deadline = stop_started + drain_wait
-                while (
-                    self._session.total_inflight_handles() > 0 and time.monotonic() < drain_deadline
-                ):
+                while _has_pending_work() and time.monotonic() < drain_deadline:
                     await asyncio.sleep(
                         min(
                             _SHUTDOWN_DRAIN_POLL_SECONDS,
@@ -1076,9 +1105,7 @@ class EngineGrpcServer:
                         )
                     )
                 if callable(cancel_fn):
-                    cancel_timeout = (
-                        flush_reserve if self._session.total_inflight_handles() > 0 else 0.0
-                    )
+                    cancel_timeout = flush_reserve if _has_pending_work() else 0.0
                     await cancel_fn(flush_timeout_s=cancel_timeout)
                 elapsed = time.monotonic() - stop_started
                 remaining_grace = max(0.0, stop_grace - elapsed)

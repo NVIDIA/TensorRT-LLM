@@ -1623,12 +1623,24 @@ def test_native_pyexecutor_time_breakdown_metrics_from_result() -> None:
     """build_time_breakdown reads result.time_breakdown_metrics in native PyExecutor schema."""
 
     async def _run() -> None:
+        from tensorrt_llm.executor.grpc import session_servicer as ss
+        from tensorrt_llm.executor.grpc.blob_store import BlobStore
+        from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+        t0 = 1000.0
+        clock_state = {"now_ns": int(t0 * 1_000_000_000)}
+
+        def _fake_clock_ns() -> int:
+            return clock_state["now_ns"]
+
         llm = FakeLLM()
         llm.args.return_perf_metrics = True
 
         def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
             ptoks = inputs["prompt_token_ids"]
-            t0 = 1000.0
+            # Advance synthetic host clock to match engine completion (t0 + 25 ms) so
+            # host_accept_ns and engine timestamps share the same monotonic clock domain.
+            clock_state["now_ns"] = int((t0 + 0.025) * 1_000_000_000)
             rpm = types.SimpleNamespace(
                 timing_metrics=types.SimpleNamespace(
                     arrival_time=timedelta(seconds=t0),
@@ -1690,9 +1702,26 @@ def test_native_pyexecutor_time_breakdown_metrics_from_result() -> None:
             return FakeRequestHandle([res])
 
         llm.custom_handler = _handler
-        async with running_server_channel(llm, "m-tb") as (_server, ch):
-            stub = grpc_stubs.SessionServiceStub(ch)
-            call, _acc = await _open_session(stub)
+        caps = build_capabilities(llm)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore()
+        servicer = ss.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+            clock_ns=_fake_clock_ns,
+        )
+        try:
+            sess = ss._SessionState(
+                servicer,
+                session_id=1622,
+                frontend_label="m-tb",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
             req = make_basic_request(
                 handle=1,
                 max_tokens=2,
@@ -1700,8 +1729,18 @@ def test_native_pyexecutor_time_breakdown_metrics_from_result() -> None:
                     metrics=pb.request_pb2.MetricsRequest(perf=True, time_breakdown=True)
                 ),
             )
-            await _submit_requests(call, [req])
-            rows, _ = await _collect_rows_until_done(call, expected_handles=1, timeout=None)
+            await servicer._handle_submit_batch(sess, pb.session_pb2.SubmitBatch(requests=[req]))
+            task = sess.inflight[1].task
+            assert task is not None
+            await asyncio.wait_for(task, timeout=3.0)
+
+            rows: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                if msg.WhichOneof("payload") == "frame":
+                    rows.extend(wire_codec.decode_frame(msg.frame))
 
             final_row = [r for r in rows if r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL][0]
             assert final_row.extra is not None
@@ -1730,7 +1769,9 @@ def test_native_pyexecutor_time_breakdown_metrics_from_result() -> None:
             assert tb.steps[0].gpu_sample_ms == pytest.approx(2.3)
             assert tb.ctx_gpu_forward_ms == pytest.approx(7.7)
             assert tb.ctx_gpu_sample_ms == pytest.approx(1.1)
-            await call.done_writing()
+        finally:
+            servicer.shutdown()
+            store.release_all()
 
     run_async(_run())
 
@@ -9123,13 +9164,13 @@ def test_r3_03_bounded_cuda_ipc_pool_deadline_drain_recheck_and_nonblocking_read
         store = BlobStore(enable_cuda_ipc=True)
 
         # 1) Shared batch deadline + CudaIpcTimeoutError -> OVERLOADED with phase retry scope;
-        #    also verify execution runs on the dedicated trtllm-cuda-ipc thread pool.
+        #    also verify execution runs on the dedicated trtllm-cuda-ipc thread pool sized to
+        #    cuda_ipc_max_pending.
         servicer = ss_mod.SessionServiceServicer(
             llm,
             capabilities=caps,
             blob_store=store,
             cuda_ipc_timeout_s=1.0,
-            cuda_ipc_max_workers=2,
             cuda_ipc_max_pending=2,
         )
         try:
@@ -9349,8 +9390,10 @@ def test_r3_03_bounded_cuda_ipc_pool_deadline_drain_recheck_and_nonblocking_read
             while not entered_slow.is_set():
                 await asyncio.sleep(0.01)
 
-            # While handle 99 is still blocked inside off-loop CUDA IPC mapping, send Progress
-            # AND CancelBatch(handle=99): both must be processed by _reader immediately.
+            # While handle 99 is still blocked inside off-loop CUDA IPC mapping, send Progress,
+            # an unknown CancelBatch(handle=777777), AND CancelBatch(handle=99): both must be
+            # processed immediately, unknown handle must NOT be stored, and queued handle 99 must
+            # record its pending cancel reason.
             await call2.write(
                 pb.session_pb2.ClientMessage(progress=pb.session_pb2.Progress(consumed_frame_seq=7))
             )
@@ -9359,19 +9402,31 @@ def test_r3_03_bounded_cuda_ipc_pool_deadline_drain_recheck_and_nonblocking_read
                     cancel_batch=pb.session_pb2.CancelBatch(
                         cancels=[
                             pb.session_pb2.CancelItem(
+                                handle=777777,
+                                reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+                            ),
+                            pb.session_pb2.CancelItem(
                                 handle=99,
                                 reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
-                            )
+                            ),
                         ]
                     )
                 )
             )
             for _ in range(100):
-                if sess2.consumed_frame_seq == 7 and 99 in sess2._pending_cancel_handles:
+                if (
+                    sess2.consumed_frame_seq == 7
+                    and sess2._pending_cancel_handles.get(99)
+                    == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                ):
                     break
                 await asyncio.sleep(0.01)
             assert sess2.consumed_frame_seq == 7
-            assert 99 in sess2._pending_cancel_handles
+            assert (
+                sess2._pending_cancel_handles.get(99)
+                == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+            )
+            assert 777777 not in sess2._pending_cancel_handles
 
             # Unblock admission -> handle 99 is immediately cancelled and emits CANCELLED row.
             release_slow.set()
@@ -9641,7 +9696,9 @@ def test_r3_06_request_timing_and_time_breakdown_host_accept_anchor() -> None:
     assert tb_same.steps[0].token_us == 85_000
 
     # (b) Remote rank-0 clock mismatch: engine timestamps are on a different monotonic epoch
-    #     far outside [host_accept_ns, terminal_ns]. Must fall back cleanly to host-measured times.
+    #     far outside [host_accept_ns, terminal_ns].
+    #     (b1) When paired token timestamps exist (last_token_ns + last_token_time), a single
+    #          offset maps all engine stamps onto host_accept_ns (preserving first_scheduled_us).
     rpm_remote = types.SimpleNamespace(
         timing_metrics=types.SimpleNamespace(
             arrival_time=timedelta(seconds=99_000.0),
@@ -9663,9 +9720,39 @@ def test_r3_06_request_timing_and_time_breakdown_host_accept_anchor() -> None:
         terminal_ns=host_accept_ns + 90_000_000,
     )
     assert timing_remote.host_accept_ns == host_accept_ns
-    assert not timing_remote.HasField("first_scheduled_us")
-    assert timing_remote.first_token_us == 62_000
+    assert timing_remote.first_scheduled_us == 58_000
+    assert timing_remote.first_token_us == 73_000
     assert timing_remote.last_token_us == 88_000
+
+    #     (b2) When no engine/host token pairing exists, fall back cleanly to host-observed token
+    #          times and leave first_scheduled_us unset.
+    rpm_remote_unpaired = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=99_000.0),
+            first_scheduled_time=timedelta(seconds=99_000.005),
+            first_token_time=None,
+            last_token_time=None,
+        )
+    )
+    out_remote_unpaired = FakeOutput(
+        index=0,
+        token_ids=[10, 11],
+        finish_reason="length",
+        request_perf_metrics=rpm_remote_unpaired,
+    )
+    timing_remote_unpaired = build_request_timing(
+        out_remote_unpaired,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 62_000_000,
+        last_token_ns=host_accept_ns + 88_000_000,
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=host_accept_ns + 90_000_000,
+    )
+    assert timing_remote_unpaired.host_accept_ns == host_accept_ns
+    assert not timing_remote_unpaired.HasField("first_scheduled_us")
+    assert timing_remote_unpaired.first_token_us == 62_000
+    assert timing_remote_unpaired.last_token_us == 88_000
 
     # (c) End-to-end SessionServiceServicer with injected clock_ns verifies MEDIA fetch delay is
     #     captured between host_accept_ns and engine arrival in both RequestTiming and TimeBreakdown.
@@ -9846,7 +9933,7 @@ def test_r3_oov_mm_placeholder_token_ids_wired_into_servicer(
 def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_claiming(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Overflowing per-session background admission keeps SubmitAck batch_seq strictly monotonic."""
+    """Overflowing per-session background admission keeps SubmitAck batch_seq strictly monotonic and unified checks."""
     from tensorrt_llm.executor.grpc import session_servicer as ss
     from tensorrt_llm.executor.grpc.blob_store import BlobStore
     from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
@@ -9858,7 +9945,8 @@ def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_cl
         store = BlobStore()
         servicer = ss.SessionServiceServicer(llm, capabilities=caps, blob_store=store)
         try:
-            monkeypatch.setattr(ss, "_MAX_PENDING_ADMISSION_BATCHES_PER_SESSION", 2)
+            monkeypatch.setattr(ss, "_MAX_PENDING_CUDA_IPC_ADMISSION_BATCHES_PER_SESSION", 2)
+            monkeypatch.setattr(ss, "_request_has_cuda_ipc", lambda _r: True)
             started_first = asyncio.Event()
             release_first = asyncio.Event()
             orig_handle = servicer._handle_submit_batch
@@ -9887,9 +9975,11 @@ def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_cl
                 want_iteration_stats=False,
             )
 
-            # Batch 1 starts executing and blocks; batches 2 and 3 fill the pending queue (cap=2);
-            # batch 4 overflows (handle=4 OVERLOADED, duplicate handle=4 ALREADY_EXISTS) and MUST
-            # wait behind batches 1..3 so SubmitAck.batch_seq is emitted as [1, 2, 3, 4].
+            # Batch 1 starts executing and blocks; batches 2 and 3 fill the pending CUDA IPC queue
+            # (cap=2); batch 4 overflows into a compact entry (handle=4 OVERLOADED, duplicate
+            # handle=4 DUPLICATE_HANDLE, explicit handle=0 accepted into OVERLOADED, missing handle
+            # INVALID_ARGUMENT) and MUST wait behind batches 1..3 so SubmitAck.batch_seq is
+            # emitted as [1, 2, 3, 4] and handles are claimed in strict arrival order.
             b1 = pb.session_pb2.SubmitBatch(
                 requests=[make_basic_request(handle=1, prompt_tokens=[1])]
             )
@@ -9899,20 +9989,29 @@ def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_cl
             b3 = pb.session_pb2.SubmitBatch(
                 requests=[make_basic_request(handle=3, prompt_tokens=[1])]
             )
+            req_missing_handle = pb.request_pb2.Request(
+                prompt_tokens=[1],
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+            )
             b4 = pb.session_pb2.SubmitBatch(
                 requests=[
                     make_basic_request(handle=4, prompt_tokens=[1]),
                     make_basic_request(handle=4, prompt_tokens=[1]),
+                    make_basic_request(handle=0, prompt_tokens=[1]),
+                    req_missing_handle,
+                    make_basic_request(handle=3, prompt_tokens=[1]),
                 ]
             )
-            assert servicer._enqueue_submit_batch_for_session(sess, b1) is None
+            servicer._enqueue_submit_batch_for_session(sess, b1)
             await asyncio.wait_for(started_first.wait(), timeout=2.0)
-            assert servicer._enqueue_submit_batch_for_session(sess, b2) is None
-            assert servicer._enqueue_submit_batch_for_session(sess, b3) is None
-            assert servicer._enqueue_submit_batch_for_session(sess, b4) is None
+            servicer._enqueue_submit_batch_for_session(sess, b2)
+            servicer._enqueue_submit_batch_for_session(sess, b3)
+            servicer._enqueue_submit_batch_for_session(sess, b4)
 
             # Before batch 1 finishes, no ack (not even overflow batch 4) may leapfrog ahead.
             assert sess.pop_next_server_message() is None
+            assert sess._admission_queued_cuda_ipc_batches == 2
+            assert sess._admission_queued_requests == 2
 
             release_first.set()
             assert sess._admission_task is not None
@@ -9933,11 +10032,586 @@ def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_cl
                     acks.extend(msg.frame.acks)
 
             assert [int(a.batch_seq) for a in acks] == [1, 2, 3, 4]
-            assert len(acks[3].rejected) == 2
+            # Batch 3 (queued real batch ahead of compact batch 4) gets handle 3 accepted;
+            # compact batch 4 gets DUPLICATE_HANDLE for handle 3 because handles are claimed at dequeue.
+            assert list(acks[2].rejected) == []
+            assert len(acks[3].rejected) == 5
             assert acks[3].rejected[0].error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
-            assert acks[3].rejected[1].error.code == pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
+            assert acks[3].rejected[1].error.code == pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE
+            assert acks[3].rejected[2].handle == 0
+            assert acks[3].rejected[2].error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert acks[3].rejected[3].error.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert acks[3].rejected[3].error.message == "request.handle is required"
+            assert acks[3].rejected[4].handle == 3
+            assert acks[3].rejected[4].error.code == pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE
+            assert sess._admission_queued_cuda_ipc_batches == 0
+            assert sess._admission_queued_requests == 0
         finally:
             servicer.shutdown()
             store.release_all()
+
+    run_async(_run())
+
+
+def test_r4_admission_backlog_never_closes_session_and_handles_tracker_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-[01]/[03] 70+ buffered text-only SubmitBatches never abort; tracker overflow maps to OVERLOADED."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=100)
+        caps = build_capabilities(llm)
+        limits = build_session_limits(capabilities=caps, overrides={"max_inflight_requests": 4})
+        store = BlobStore()
+        servicer = ss.SessionServiceServicer(llm, capabilities=caps, blob_store=store)
+        try:
+            started_first = asyncio.Event()
+            release_first = asyncio.Event()
+            orig_handle = servicer._handle_submit_batch
+
+            async def _slow_first(
+                sess_arg: ss._SessionState,
+                batch_arg: ProtoMessage,
+                *,
+                assigned_batch_seq: int | None = None,
+            ) -> None:
+                if assigned_batch_seq == 1:
+                    started_first.set()
+                    await release_first.wait()
+                await orig_handle(sess_arg, batch_arg, assigned_batch_seq=assigned_batch_seq)
+
+            monkeypatch.setattr(servicer, "_handle_submit_batch", _slow_first)
+
+            # (a) Enqueue 75 text-only SubmitBatches while batch 1 is stalled: no exception,
+            #     no RESOURCE_EXHAUSTED close, monotonic acks 1..75.
+            sess = ss._SessionState(
+                servicer,
+                session_id=952,
+                frontend_label="burst-75-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            servicer._enqueue_submit_batch_for_session(
+                sess,
+                pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=1, prompt_tokens=[1])]
+                ),
+            )
+            await asyncio.wait_for(started_first.wait(), timeout=2.0)
+            for h in range(2, 76):
+                servicer._enqueue_submit_batch_for_session(
+                    sess,
+                    pb.session_pb2.SubmitBatch(
+                        requests=[make_basic_request(handle=h, prompt_tokens=[1])]
+                    ),
+                )
+            assert not sess.closed
+            assert sess._admission_queued_requests == 4
+            assert sess._admission_queued_cuda_ipc_batches == 0
+            assert len(sess._admission_queue) == 74
+
+            release_first.set()
+            assert sess._admission_task is not None
+            await asyncio.wait_for(sess._admission_task, timeout=5.0)
+            for req_st in list(sess.inflight.values()):
+                if req_st.task is not None:
+                    await asyncio.wait_for(req_st.task, timeout=3.0)
+
+            acks: list[ProtoMessage] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                kind = msg.WhichOneof("payload")
+                if kind == "submit_ack":
+                    acks.append(msg.submit_ack)
+                elif kind == "frame":
+                    acks.extend(msg.frame.acks)
+            assert [int(a.batch_seq) for a in acks] == list(range(1, 76))
+            assert not sess.closed
+            assert sess._admission_queued_requests == 0
+
+            # (b) Compact overflow entry hitting _HandleTrackerOverflowError yields OVERLOADED
+            #     with field="handle" and keeps the session open.
+            sess_ov = ss._SessionState(
+                servicer,
+                session_id=953,
+                frontend_label="handle-tracker-overflow-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            sess_ov._max_handle_intervals = 2
+            assert sess_ov.claim_handle(10)
+            assert sess_ov.claim_handle(20)
+            # Fill req_cap=4 with one queued real batch so the next batch takes the compact path.
+            started_ov = asyncio.Event()
+            release_ov = asyncio.Event()
+
+            async def _slow_ov(
+                sess_arg: ss._SessionState,
+                batch_arg: ProtoMessage,
+                *,
+                assigned_batch_seq: int | None = None,
+            ) -> None:
+                if assigned_batch_seq == 1:
+                    started_ov.set()
+                    await release_ov.wait()
+                await orig_handle(sess_arg, batch_arg, assigned_batch_seq=assigned_batch_seq)
+
+            monkeypatch.setattr(servicer, "_handle_submit_batch", _slow_ov)
+            servicer._enqueue_submit_batch_for_session(
+                sess_ov,
+                pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=11, prompt_tokens=[1])]
+                ),
+            )
+            await asyncio.wait_for(started_ov.wait(), timeout=2.0)
+            servicer._enqueue_submit_batch_for_session(
+                sess_ov,
+                pb.session_pb2.SubmitBatch(
+                    requests=[
+                        make_basic_request(handle=12 + i, prompt_tokens=[1]) for i in range(4)
+                    ]
+                ),
+            )
+            # Handle 999 creates a 3rd disjoint interval (> max 2) on the compact overflow path.
+            servicer._enqueue_submit_batch_for_session(
+                sess_ov,
+                pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=999, prompt_tokens=[1])]
+                ),
+            )
+            release_ov.set()
+            assert sess_ov._admission_task is not None
+            await asyncio.wait_for(sess_ov._admission_task, timeout=3.0)
+            for req_st in list(sess_ov.inflight.values()):
+                if req_st.task is not None:
+                    await asyncio.wait_for(req_st.task, timeout=3.0)
+
+            ov_acks: list[ProtoMessage] = []
+            while True:
+                msg = sess_ov.pop_next_server_message()
+                if msg is None:
+                    break
+                kind = msg.WhichOneof("payload")
+                if kind == "submit_ack":
+                    ov_acks.append(msg.submit_ack)
+                elif kind == "frame":
+                    ov_acks.extend(msg.frame.acks)
+            assert [int(a.batch_seq) for a in ov_acks] == [1, 2, 3]
+            assert not sess_ov.closed
+            assert len(ov_acks[2].rejected) == 1
+            rej = ov_acks[2].rejected[0]
+            assert rej.handle == 999
+            assert rej.error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert rej.error.field == "handle"
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run())
+
+
+def test_r4_05_cuda_ipc_pool_sizing_thread_lifetime_pending_and_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-[05] 4 slow sessions do not stall a 5th; pending follows thread lifetime; CudaIpcCancelledError preserved."""
+    import threading
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        llm = FakeLLM(modalities=("image",))
+        caps = build_capabilities(llm, enable_cuda_ipc=True)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore(enable_cuda_ipc=True)
+        servicer = ss.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+            cuda_ipc_timeout_s=2.0,
+            cuda_ipc_max_pending=16,
+        )
+        try:
+            assert not hasattr(servicer, "_cuda_ipc_max_workers")
+            # 1) 4 slow sessions holding worker threads must NOT stall a 5th session when cap=16.
+            slow_entered = [threading.Event() for _ in range(4)]
+            release_slow = threading.Event()
+            fast_done = threading.Event()
+
+            def _map_multi(
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
+            ) -> object:
+                del self_mapper, cuda_ipc_deadline, cuda_ipc_cancel_event
+                if 1 <= session_id <= 4:
+                    slow_entered[session_id - 1].set()
+                    release_slow.wait(timeout=3.0)
+                else:
+                    fast_done.set()
+                return types.SimpleNamespace(
+                    handle=int(req_m.handle),
+                    phase=int(req_m.phase),
+                    disaggregated_params=None,
+                    lora_request=None,
+                    streaming=True,
+                )
+
+            async def _noop_run_request(
+                _sess_r: ss._SessionState,
+                _req_r: ss._InflightRequest,
+            ) -> None:
+                await asyncio.sleep(0)
+
+            monkeypatch.setattr(ss, "validate_request", lambda *_a, **_kw: None)
+            monkeypatch.setattr(ss, "_request_has_cuda_ipc", lambda _r: True)
+            monkeypatch.setattr(ss.RequestMapper, "map", _map_multi)
+            monkeypatch.setattr(servicer, "_run_request", _noop_run_request)
+
+            sessions = [
+                ss._SessionState(
+                    servicer,
+                    session_id=sid,
+                    frontend_label=f"s-{sid}",
+                    effective_minor=pb.PROTOCOL_MINOR,
+                    capabilities=caps,
+                    limits=limits,
+                    preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+                    want_iteration_stats=False,
+                )
+                for sid in range(1, 6)
+            ]
+            slow_tasks = [
+                asyncio.create_task(
+                    servicer._handle_submit_batch(
+                        sessions[i],
+                        pb.session_pb2.SubmitBatch(
+                            requests=[make_basic_request(handle=1, prompt_tokens=[1])]
+                        ),
+                    )
+                )
+                for i in range(4)
+            ]
+            for ev in slow_entered:
+                for _ in range(200):
+                    if ev.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert ev.is_set()
+
+            assert servicer._cuda_ipc_pending == 4
+            # 5th session finishes immediately while the 4 slow threads are still blocked.
+            t0 = time.monotonic()
+            await asyncio.wait_for(
+                servicer._handle_submit_batch(
+                    sessions[4],
+                    pb.session_pb2.SubmitBatch(
+                        requests=[make_basic_request(handle=1, prompt_tokens=[1])]
+                    ),
+                ),
+                timeout=1.0,
+            )
+            assert fast_done.is_set()
+            assert (time.monotonic() - t0) < 0.8
+
+            release_slow.set()
+            await asyncio.wait_for(asyncio.gather(*slow_tasks), timeout=3.0)
+            for _ in range(100):
+                if servicer._cuda_ipc_pending == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert servicer._cuda_ipc_pending == 0
+            for s in sessions:
+                for req_st in list(s.inflight.values()):
+                    if req_st.task is not None:
+                        req_st.task.cancel()
+                        await asyncio.gather(req_st.task, return_exceptions=True)
+
+            # 2) _cuda_ipc_pending stays incremented across caller timeout until the worker thread
+            #    actually exits, and CudaIpcCancelledError is preserved unchanged.
+            hung_entered = threading.Event()
+            release_hung = threading.Event()
+
+            def _hung_worker() -> ss.MappedRequest:
+                hung_entered.set()
+                release_hung.wait(timeout=3.0)
+                raise RuntimeError("late exit")
+
+            with pytest.raises(wire_codec.CudaIpcTimeoutError, match="dedicated executor"):
+                await servicer._run_cuda_ipc_in_pool(_hung_worker, deadline=time.monotonic() + 0.05)
+            assert hung_entered.is_set()
+            assert servicer._cuda_ipc_pending == 1
+            release_hung.set()
+            for _ in range(100):
+                if servicer._cuda_ipc_pending == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert servicer._cuda_ipc_pending == 0
+
+            def _raise_cancelled() -> ss.MappedRequest:
+                raise wire_codec.CudaIpcCancelledError("producer wait cancelled")
+
+            with pytest.raises(wire_codec.CudaIpcCancelledError, match="producer wait cancelled"):
+                await servicer._run_cuda_ipc_in_pool(
+                    _raise_cancelled, deadline=time.monotonic() + 1.0
+                )
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run())
+
+
+def test_r4_04_shutdown_during_cuda_ipc_emits_draining_acks_for_active_and_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-[04] Shutdown during CUDA IPC emits DRAINING SubmitAcks for both in-progress and queued batches."""
+    import threading
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        llm = FakeLLM(modalities=("image",))
+        caps = build_capabilities(llm, enable_cuda_ipc=True)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore(enable_cuda_ipc=True)
+        servicer = ss.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+            cuda_ipc_timeout_s=5.0,
+        )
+        try:
+            entered = threading.Event()
+            release_worker = threading.Event()
+
+            def _stuck_map(
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
+            ) -> object:
+                del self_mapper, session_id, cuda_ipc_deadline, cuda_ipc_cancel_event
+                # Ignore cuda_ipc_cancel_event to simulate a thread blocked in cudaIpcOpenMemHandle,
+                # forcing cancel_inflight_for_shutdown to force-cancel the admission task after timeout.
+                entered.set()
+                release_worker.wait(timeout=3.0)
+                return types.SimpleNamespace(
+                    handle=int(req_m.handle),
+                    phase=int(req_m.phase),
+                    disaggregated_params=None,
+                    lora_request=None,
+                    streaming=True,
+                )
+
+            monkeypatch.setattr(ss, "validate_request", lambda *_a, **_kw: None)
+            monkeypatch.setattr(ss, "_request_has_cuda_ipc", lambda _r: True)
+            monkeypatch.setattr(ss.RequestMapper, "map", _stuck_map)
+
+            sess = ss._SessionState(
+                servicer,
+                session_id=961,
+                frontend_label="shutdown-ipc-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+                want_iteration_stats=False,
+            )
+            servicer._sessions[sess.session_id] = sess
+
+            servicer._enqueue_submit_batch_for_session(
+                sess,
+                pb.session_pb2.SubmitBatch(
+                    requests=[
+                        make_basic_request(handle=1, prompt_tokens=[1]),
+                        make_basic_request(
+                            handle=2,
+                            prompt_tokens=[1],
+                            phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                        ),
+                    ]
+                ),
+            )
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set()
+            assert servicer.has_pending_admission_work()
+
+            # Queue a second real batch while batch 1 is stuck inside the CUDA IPC worker.
+            servicer._enqueue_submit_batch_for_session(
+                sess,
+                pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=3, prompt_tokens=[1])]
+                ),
+            )
+
+            servicer.begin_draining("shutdown test")
+            await servicer.cancel_inflight_for_shutdown(flush_timeout_s=0.05)
+            release_worker.set()
+            assert not servicer.has_pending_admission_work()
+
+            acks: list[ProtoMessage] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                if msg.WhichOneof("payload") == "submit_ack":
+                    acks.append(msg.submit_ack)
+                elif msg.WhichOneof("payload") == "frame":
+                    acks.extend(msg.frame.acks)
+
+            assert [int(a.batch_seq) for a in acks] == [1, 2]
+            assert [int(r.handle) for r in acks[0].rejected] == [1, 2]
+            assert all(r.error.code == pb.common_pb2.ERROR_CODE_DRAINING for r in acks[0].rejected)
+            assert acks[0].rejected[1].error.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+            assert [int(r.handle) for r in acks[1].rejected] == [3]
+            assert acks[1].rejected[0].error.code == pb.common_pb2.ERROR_CODE_DRAINING
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run())
+
+
+def test_r4_09_time_breakdown_spill_exceeding_max_frame_bytes_falls_back_to_continuation() -> None:
+    """R4-[09] When a BLOB/SHM spill reference pushes the row over max_frame_bytes, release spill and split."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=64)
+        store = BlobStore(enable_shm=False)
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-r4-09-tb-spill",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        try:
+            steps = [
+                pb.output_pb2.StepTiming(
+                    iter=i + 1,
+                    forward_start_us=i * 100,
+                    forward_end_us=i * 100 + 20,
+                    sample_start_us=i * 100 + 20,
+                    sample_end_us=i * 100 + 30,
+                    token_us=i * 100 + 30,
+                )
+                for i in range(25)
+            ]
+            tokens = [5] * 250
+            row = wire_codec.FrameRow(
+                handle=42,
+                seq=0,
+                tokens=tokens,
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(
+                        usage=pb.output_pb2.Usage(prompt_tokens=4, completion_tokens=len(tokens)),
+                        decoding=pb.output_pb2.DecodingStats(decoding_iter=len(steps)),
+                        time_breakdown=pb.output_pb2.TimeBreakdown(steps=steps),
+                    )
+                ),
+            )
+            # Measure exact minimal-tail size (empty final TimeBreakdown at offset=25) and set
+            # max_frame_bytes to minimal_tail_bytes + 8 so the minimal tail fits, while a
+            # BlobLocation spill (~45 B) exceeds max_frame_bytes.
+            minimal_extra = pb.output_pb2.RowExtra()
+            assert row.extra is not None
+            minimal_extra.CopyFrom(row.extra)
+            minimal_extra.final_info.time_breakdown.CopyFrom(
+                pb.output_pb2.TimeBreakdown(steps_offset=len(steps), has_more=False)
+            )
+            minimal_row = dataclasses.replace(
+                row,
+                row_flags=row.row_flags & ~wire_codec.ROW_FLAG_FIRST_ROW,
+                extra=minimal_extra,
+            )
+            fixed_emit_ns = 1_234_567_890_000
+            minimal_bytes = wire_codec.encode_frame(
+                [minimal_row],
+                frame_seq=1,
+                iter_first=1,
+                iter_last=1,
+                emit_time_ns=fixed_emit_ns,
+            ).ByteSize()
+            tight_max = minimal_bytes + 8
+
+            limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=tight_max)
+            servicer = ss.SessionServiceServicer(
+                llm,
+                capabilities=server.capabilities,
+                blob_store=store,
+                clock_ns=lambda: fixed_emit_ns,
+            )
+            sess = ss._SessionState(
+                servicer,
+                session_id=971,
+                frontend_label="r4-09-spill-fallback",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                ),
+                want_iteration_stats=False,
+            )
+            sess._non_streaming_handles.add(42)
+            sess.enqueue_rows([row], iter_no=1)
+
+            out_rows: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                assert msg.WhichOneof("payload") == "frame"
+                assert msg.frame.ByteSize() <= tight_max
+                out_rows.extend(wire_codec.decode_frame(msg.frame))
+
+            # Must succeed via continuation split (no ERROR terminal) and release rejected blob spill.
+            assert len(out_rows) >= 2
+            assert out_rows[-1].finish == pb.common_pb2.FINISH_REASON_LENGTH
+            assert store.session_used_bytes(971) == 0
+            reassembled_iters: list[int] = []
+            for r in out_rows:
+                assert r.extra is not None
+                tb = r.extra.final_info.time_breakdown
+                assert tb.WhichOneof("payload_ref") is None
+                reassembled_iters.extend(int(s.iter) for s in tb.steps)
+            assert reassembled_iters == list(range(1, 26))
+        finally:
+            store.release_all()
+            await server.stop(grace=0.1)
 
     run_async(_run())

@@ -49,6 +49,7 @@ from tensorrt_llm.executor.grpc.capabilities import (  # noqa: E402
     build_session_limits,
     collect_oov_mm_placeholder_token_ids,
     filter_capabilities_for_minor,
+    get_unservable_generation_defaults,
     resolve_effective_session_blob_quota,
     validate_request,
 )
@@ -5016,6 +5017,14 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 2]),
         multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[1]),
     )
+    ho_text = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=986,
+        ctx_endpoint="127.0.0.1:9000",
+    )
+    ho_preproc_gen = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=987,
+        ctx_endpoint="127.0.0.1:9000",
+    )
     media_req = _make_media_request(url="https://example.com/img.png")
     preproc_req = make_basic_request(
         prompt_tokens=[1, 1000, 2],
@@ -5025,9 +5034,21 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
         ),
     )
     gen_only_req = _make_gen_only_request(ho_ok, request_id=985, prompt_tokens=[1, 2])
+    text_gen_only_req = _make_gen_only_request(ho_text, request_id=986, prompt_tokens=[1, 2, 3])
+    preproc_gen_only_req = _make_gen_only_request(
+        ho_preproc_gen,
+        request_id=987,
+        prompt_tokens=[1, 1000, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=1, length=1)],
+        ),
+    )
 
-    # 1) prompt_logprobs (including 0) rejected on MEDIA, PREPROCESSED, and GENERATION_ONLY.
-    for base_req in (media_req, preproc_req, gen_only_req):
+    # 1) prompt_logprobs (including 0) rejected on MEDIA/PREPROCESSED with UNSUPPORTED under OOV
+    #    allowlist, and rejected on every GENERATION_ONLY leg (multimodal or text-only) with
+    #    UNSUPPORTED_IN_DISAGG.
+    for base_req in (media_req, preproc_req):
         r = pb.request_pb2.Request()
         r.CopyFrom(base_req)
         r.output.prompt_logprobs = 0
@@ -5042,8 +5063,22 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
         if base_req is media_req:
             assert validate_request(r, caps, oov_mm_placeholder_token_ids=frozenset()) is None
 
-    # 2) Explicit no_repeat_ngram_size > 0 rejected; explicit 0 allowed.
-    for base_req in (media_req, preproc_req, gen_only_req):
+    for base_gen_req in (gen_only_req, text_gen_only_req):
+        r_gen = pb.request_pb2.Request()
+        r_gen.CopyFrom(base_gen_req)
+        r_gen.output.prompt_logprobs = 0
+        _assert_rejected(
+            r_gen,
+            caps,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            expected_field="output.prompt_logprobs",
+            oov_mm_placeholder_token_ids=allowed_oov,
+        )
+
+    # 2) Explicit no_repeat_ngram_size > 0 rejected on MEDIA, PREPROCESSED (including
+    #    PREPROCESSED GENERATION_ONLY), and GENERATION_ONLY with handoff.multimodal; explicit 0
+    #    allowed. Text-only GENERATION_ONLY with no_repeat_ngram_size=3 is accepted.
+    for base_req in (media_req, preproc_req, preproc_gen_only_req, gen_only_req):
         r_bad = pb.request_pb2.Request()
         r_bad.CopyFrom(base_req)
         r_bad.sampling.no_repeat_ngram_size = 3
@@ -5059,8 +5094,14 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
         r_zero.sampling.no_repeat_ngram_size = 0
         assert validate_request(r_zero, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
 
+    r_text_gen_nr = pb.request_pb2.Request()
+    r_text_gen_nr.CopyFrom(text_gen_only_req)
+    r_text_gen_nr.sampling.no_repeat_ngram_size = 3
+    assert validate_request(r_text_gen_nr, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
+
     # 3) Advertised generation_config default no_repeat_ngram_size > 0 rejects omitted field
-    #    on MEDIA/PREPROCESSED/GENERATION_ONLY, while explicit no_repeat_ngram_size=0 overrides.
+    #    on MEDIA/PREPROCESSED/handoff.multimodal GENERATION_ONLY (with explicit 0 override),
+    #    while text-only GENERATION_ONLY is accepted.
     llm_default_nr = FakeLLM(
         vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",)
     )
@@ -5068,7 +5109,7 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
     llm_default_nr._generation_config_explicit_values = {"no_repeat_ngram_size": 4}
     caps_default_nr = build_capabilities(llm_default_nr)
     assert caps_default_nr.sampling.no_repeat_ngram_size.default_value == 4
-    for base_req in (media_req, preproc_req, gen_only_req):
+    for base_req in (media_req, preproc_req, preproc_gen_only_req, gen_only_req):
         _assert_rejected(
             base_req,
             caps_default_nr,
@@ -5083,9 +5124,359 @@ def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> Non
             validate_request(r_override, caps_default_nr, oov_mm_placeholder_token_ids=allowed_oov)
             is None
         )
+    assert (
+        validate_request(
+            text_gen_only_req, caps_default_nr, oov_mm_placeholder_token_ids=allowed_oov
+        )
+        is None
+    )
 
     # 4) Text-only AGGREGATED request is unaffected by OOV placeholder allowlist.
     text_req = make_basic_request(prompt_tokens=[1, 2, 3])
     text_req.output.prompt_logprobs = 0
     text_req.sampling.no_repeat_ngram_size = 3
     assert validate_request(text_req, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
+
+
+def test_generation_only_rejects_prompt_logprobs_without_oov_allowlist() -> None:
+    """Every PHASE_GENERATION_ONLY request rejects output.prompt_logprobs even without OOV allowlist."""
+    llm = FakeLLM(vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=())
+    caps = build_capabilities(llm)
+    assert caps.logprobs.prompt.supported is True
+
+    ho = pb.disagg_pb2.KvHandoff(disagg_request_id=990, ctx_endpoint="127.0.0.1:9000")
+    for top_k in (0, 2):
+        gen_req = _make_gen_only_request(
+            ho,
+            request_id=990,
+            prompt_tokens=[1, 2, 3],
+            output=pb.request_pb2.OutputOptions(prompt_logprobs=top_k),
+        )
+        _assert_rejected(
+            gen_req,
+            caps,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            expected_field="output.prompt_logprobs",
+            oov_mm_placeholder_token_ids=frozenset(),
+        )
+        _assert_rejected(
+            gen_req,
+            caps,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            expected_field="output.prompt_logprobs",
+            oov_mm_placeholder_token_ids=None,
+        )
+
+    # Context-only and aggregated legs continue to accept output.prompt_logprobs.
+    ctx_req = make_basic_request(
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        prompt_tokens=[1, 2, 3],
+        max_tokens=1,
+        disagg=pb.request_pb2.DisaggParams(
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+        output=pb.request_pb2.OutputOptions(prompt_logprobs=2),
+    )
+    assert validate_request(ctx_req, caps) is None
+    agg_req = make_basic_request(
+        prompt_tokens=[1, 2, 3],
+        output=pb.request_pb2.OutputOptions(prompt_logprobs=2),
+    )
+    assert validate_request(agg_req, caps) is None
+
+
+def test_unservable_generation_defaults_identity_cache_and_clone_lru() -> None:
+    """Identity-checked pinned cache + bounded clone LRU prevent address reuse and sig clobbering."""
+    from tensorrt_llm.executor.grpc import capabilities as cap_mod
+
+    assert not hasattr(cap_mod, "_UNSERVABLE_GEN_DEFAULTS_REFS")
+    assert not hasattr(cap_mod, "_discard_unservable_generation_defaults")
+
+    # (a) CapabilitiesBuilder.build() pins even empty defaults () and enforces exact object identity.
+    llm_empty = FakeLLM(max_beam_width=1)
+    caps_empty = CapabilitiesBuilder(llm_empty).build()
+    assert get_unservable_generation_defaults(caps_empty) == ()
+    with cap_mod._UNSERVABLE_GEN_DEFAULTS_LOCK:
+        pinned_empty = cap_mod._UNSERVABLE_GEN_DEFAULTS_BY_ID.get(id(caps_empty))
+    assert pinned_empty is not None
+    assert pinned_empty[0] is caps_empty
+    assert pinned_empty[1] == ()
+
+    # Reused-address / mismatched-identity entry must never be returned for a different object.
+    sentinel_default = cap_mod.UnservableGenerationDefault(
+        field_name="top_p",
+        configured_value=0.0,
+        neutral_value=1.0,
+        reason="stale sentinel",
+    )
+    unattached_caps = pb.capabilities_pb2.Capabilities()
+    unattached_id = id(unattached_caps)
+    with cap_mod._UNSERVABLE_GEN_DEFAULTS_LOCK:
+        cap_mod._UNSERVABLE_GEN_DEFAULTS_BY_ID[unattached_id] = (
+            caps_empty,
+            (sentinel_default,),
+        )
+        cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_LRU[unattached_id] = (
+            caps_empty,
+            (sentinel_default,),
+        )
+    try:
+        assert get_unservable_generation_defaults(unattached_caps) == ()
+    finally:
+        with cap_mod._UNSERVABLE_GEN_DEFAULTS_LOCK:
+            cap_mod._UNSERVABLE_GEN_DEFAULTS_BY_ID.pop(unattached_id, None)
+            cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.pop(unattached_id, None)
+
+    # (b) Snapshots sharing identical capability signature but distinct generation_config do not
+    #     clobber each other in lookup or validate_request.
+    llm_a = FakeLLM(max_beam_width=1)
+    llm_a.args.generation_config = "auto"
+    llm_a._generation_config_explicit_values = {"top_p": 0.0}
+    caps_a = CapabilitiesBuilder(llm_a).build()
+
+    llm_b = FakeLLM(max_beam_width=1)
+    llm_b.args.generation_config = "auto"
+    llm_b._generation_config_explicit_values = {}
+    caps_b = CapabilitiesBuilder(llm_b).build()
+
+    llm_c = FakeLLM(max_beam_width=1)
+    llm_c.args.generation_config = "auto"
+    llm_c._generation_config_explicit_values = {"length_penalty": -0.5}
+    caps_c = CapabilitiesBuilder(llm_c).build()
+
+    sig_a = cap_mod._capabilities_default_signature(caps_a)
+    assert sig_a is not None
+    assert sig_a == cap_mod._capabilities_default_signature(caps_b)
+    assert sig_a == cap_mod._capabilities_default_signature(caps_c)
+
+    assert [d.field_name for d in get_unservable_generation_defaults(caps_a)] == ["top_p"]
+    assert get_unservable_generation_defaults(caps_b) == ()
+    assert [d.field_name for d in get_unservable_generation_defaults(caps_c)] == ["length_penalty"]
+
+    err_a = validate_request(make_basic_request(), caps_a)
+    assert err_a is not None and err_a.field == "sampling.top_p"
+    assert validate_request(make_basic_request(), caps_b) is None
+    err_c = validate_request(make_basic_request(), caps_c)
+    assert err_c is not None and err_c.field == "sampling.length_penalty"
+
+    # (c) filter_capabilities_for_minor preserves per-snapshot defaults in the bounded LRU
+    #     without leaking entries into _UNSERVABLE_GEN_DEFAULTS_BY_ID.
+    clone_a = filter_capabilities_for_minor(caps_a, 0)
+    clone_b = filter_capabilities_for_minor(caps_b, 0)
+    clone_c = filter_capabilities_for_minor(caps_c, 0)
+    assert [d.field_name for d in get_unservable_generation_defaults(clone_a)] == ["top_p"]
+    assert get_unservable_generation_defaults(clone_b) == ()
+    assert [d.field_name for d in get_unservable_generation_defaults(clone_c)] == ["length_penalty"]
+
+    with cap_mod._UNSERVABLE_GEN_DEFAULTS_LOCK:
+        pinned_count_before = len(cap_mod._UNSERVABLE_GEN_DEFAULTS_BY_ID)
+    last_clone = clone_a
+    for _ in range(cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_MAX + 32):
+        last_clone = filter_capabilities_for_minor(caps_a, 0)
+    with cap_mod._UNSERVABLE_GEN_DEFAULTS_LOCK:
+        assert len(cap_mod._UNSERVABLE_GEN_DEFAULTS_BY_ID) == pinned_count_before
+        assert (
+            len(cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_LRU)
+            <= cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_MAX
+        )
+        last_entry = cap_mod._UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.get(id(last_clone))
+    assert last_entry is not None
+    assert last_entry[0] is last_clone
+    assert [d.field_name for d in get_unservable_generation_defaults(last_clone)] == ["top_p"]
+
+
+def test_output_tensor_quota_rounds_cuda_ipc_exports_to_2mib() -> None:
+    """CUDA_IPC-negotiated requests charge 2 MiB-rounded units in pre-admission quota estimation."""
+    two_mib = 2 * 1024 * 1024
+    # vocab_size=32768 -> 4 tokens * 32768 * 4 = 524288 B (512 KiB).
+    llm = FakeLLM(vocab_size=32768, max_seq_len=64)
+    caps = build_capabilities(llm, enable_cuda_ipc=True)
+    limits = build_session_limits(overrides={"max_inline_tensor_bytes": 256 * 1024})
+
+    class _QuotaSpyStore:
+        def __init__(self, limit_bytes: int) -> None:
+            self.limit_bytes = limit_bytes
+            self.checked_bytes: list[int] = []
+
+        def check_quota(self, session_id: int, size_bytes: int) -> bool:
+            del session_id
+            self.checked_bytes.append(size_bytes)
+            return size_bytes <= self.limit_bytes
+
+    req_ctx = make_basic_request(
+        prompt_tokens=[1, 2, 3, 4],
+        max_tokens=1,
+        streaming=False,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(context_logits=True)
+        ),
+    )
+
+    # 1) CUDA_IPC first charges 2 MiB for a 512 KiB context_logits tensor.
+    spy_ipc = _QuotaSpyStore(limit_bytes=two_mib)
+    assert (
+        validate_request(
+            req_ctx,
+            caps,
+            limits,
+            blob_store=spy_ipc,
+            session_id=1,
+            negotiated_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+        )
+        is None
+    )
+    assert spy_ipc.checked_bytes == [two_mib]
+
+    tight_store = BlobStore(
+        session_quota_bytes=two_mib - 1,
+        host_quota_bytes=4 * two_mib,
+        enable_shm=False,
+        enable_cuda_ipc=True,
+    )
+    _assert_rejected(
+        req_ctx,
+        caps,
+        pb.common_pb2.ERROR_CODE_OVERLOADED,
+        expected_field="output.tensors",
+        expected_retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+        limits=limits,
+        blob_store=tight_store,
+        session_id=1,
+        negotiated_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+    )
+    exact_store = BlobStore(
+        session_quota_bytes=two_mib,
+        host_quota_bytes=4 * two_mib,
+        enable_shm=False,
+        enable_cuda_ipc=True,
+    )
+    assert (
+        validate_request(
+            req_ctx,
+            caps,
+            limits,
+            blob_store=exact_store,
+            session_id=1,
+            negotiated_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ),
+        )
+        is None
+    )
+
+    # 2) Non-CUDA_IPC delivery still charges exact 512 KiB bytes.
+    spy_blob = _QuotaSpyStore(limit_bytes=two_mib)
+    assert (
+        validate_request(
+            req_ctx,
+            caps,
+            limits,
+            blob_store=spy_blob,
+            session_id=1,
+            negotiated_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ),
+        )
+        is None
+    )
+    assert spy_blob.checked_bytes == [512 * 1024]
+
+    # 3) Non-streaming generation_logits rounds each per-sequence export to 2 MiB; streaming
+    #    generation_logits uses BLOB_FETCH and keeps exact bytes while context_logits rounds to 2 MiB.
+    req_multi_gen = make_basic_request(
+        prompt_tokens=[1, 2, 3, 4],
+        max_tokens=1,
+        streaming=False,
+        sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(
+                context_logits=True,
+                generation_logits=True,
+            )
+        ),
+    )
+    spy_multi = _QuotaSpyStore(limit_bytes=4 * two_mib)
+    assert (
+        validate_request(
+            req_multi_gen,
+            caps,
+            limits,
+            blob_store=spy_multi,
+            session_id=1,
+            negotiated_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+        )
+        is None
+    )
+    assert spy_multi.checked_bytes == [3 * two_mib]
+
+    req_stream_both = make_basic_request(
+        prompt_tokens=[1, 2, 3, 4],
+        max_tokens=1,
+        streaming=True,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(
+                context_logits=True,
+                generation_logits=True,
+            )
+        ),
+    )
+    spy_stream = _QuotaSpyStore(limit_bytes=4 * two_mib)
+    assert (
+        validate_request(
+            req_stream_both,
+            caps,
+            limits,
+            blob_store=spy_stream,
+            session_id=1,
+            negotiated_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ),
+        )
+        is None
+    )
+    assert spy_stream.checked_bytes == [two_mib + 128 * 1024]
+
+    # 4) INLINE -> CUDA_IPC still delivers tensors <= max_inline_tensor_bytes inline (0 quota)
+    #    and charges 2 MiB when spilling to CUDA_IPC.
+    req_small_inline = make_basic_request(
+        prompt_tokens=[1],
+        max_tokens=1,
+        streaming=False,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(context_logits=True)
+        ),
+    )
+    spy_inline_ipc = _QuotaSpyStore(limit_bytes=4 * two_mib)
+    assert (
+        validate_request(
+            req_small_inline,
+            caps,
+            limits,
+            blob_store=spy_inline_ipc,
+            session_id=1,
+            negotiated_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+            ),
+        )
+        is None
+    )
+    assert spy_inline_ipc.checked_bytes == []
+    assert (
+        validate_request(
+            req_ctx,
+            caps,
+            limits,
+            blob_store=spy_inline_ipc,
+            session_id=1,
+            negotiated_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+            ),
+        )
+        is None
+    )
+    assert spy_inline_ipc.checked_bytes == [two_mib]

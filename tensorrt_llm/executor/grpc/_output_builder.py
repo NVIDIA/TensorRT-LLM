@@ -575,16 +575,26 @@ def build_request_timing(
     first_iter: int,
     last_iter: int,
     terminal_ns: int | None = None,
+    last_token_engine_ts_us: int | None = None,
 ) -> ProtoMessage:
     """Build ``output_pb2.RequestTiming`` (FI-05) anchored at ``host_accept_ns``.
 
     Per ``output.proto:304-310``, ``t0`` is the host monotonic timestamp when the servicer
-    accepted the request (``host_accept_ns``). When the engine's steady-clock timestamps lie
-    within ``[host_accept_ns, terminal_ns]`` (same monotonic clock domain), every ``*_us`` field
-    is computed directly as ``engine_ts - host_accept_ns`` (including host-side media fetch/decode
-    and queue wait). When engine timestamps fall outside that window (e.g. rank 0 running on
-    another node with a different monotonic epoch), falls back to the host-measured
-    ``first_token_ns`` / ``last_token_ns`` relative to ``host_accept_ns``.
+    accepted the request (``host_accept_ns``). Alignment with the host clock domain is decided
+    solely from post-acceptance ``RequestPerfMetrics`` timestamps (``first_scheduled_time``,
+    ``first_token_time``, ``last_token_time``, ``kv_cache_transfer_start``,
+    ``kv_cache_transfer_end``); ``arrival_time`` is excluded because a co-located frontend may
+    forward an earlier stamp before host acceptance.
+
+    When all positive post-acceptance engine timestamps lie within
+    ``[host_accept_ns - 1 ms, terminal_ns + 1 ms]``, every ``*_us`` field is computed directly as
+    ``engine_ts - host_accept_ns``. When they fall outside that window (e.g. rank 0 running on
+    another node with a different monotonic clock), if a host/engine token timestamp pair exists
+    (preferring ``last_token_ns`` with ``last_token_engine_ts_us`` or ``last_token_time``, falling
+    back to ``first_token_ns`` with ``first_token_time``), all positive engine stamps are shifted
+    onto the host clock with that single offset and clamped at 0. When no pairing exists, falls
+    back to host-measured ``first_token_ns`` / ``last_token_ns`` relative to ``host_accept_ns``
+    and leaves scheduling/KV-transfer stamps unset.
     """
     rpm = getattr(output, "request_perf_metrics", None)
     tm = getattr(rpm, "timing_metrics", None) if rpm is not None else None
@@ -598,8 +608,6 @@ def build_request_timing(
     if host_accept_ns > eff_terminal_ns:
         eff_terminal_ns = host_accept_ns
 
-    raw_arrival_us = _timedelta_to_us(getattr(tm, "arrival_time", None)) if tm is not None else None
-    arrival_us = raw_arrival_us if raw_arrival_us is not None and raw_arrival_us > 0 else None
     raw_sched_us = (
         _timedelta_to_us(getattr(tm, "first_scheduled_time", None)) if tm is not None else None
     )
@@ -618,28 +626,47 @@ def build_request_timing(
     kv_e = raw_kv_e if raw_kv_e is not None and raw_kv_e > 0 else None
 
     positive_engine_ts_ns = [
-        ts_us * 1000
-        for ts_us in (arrival_us, sched_us, ft_us, lt_us, kv_s, kv_e)
-        if ts_us is not None
+        ts_us * 1000 for ts_us in (sched_us, ft_us, lt_us, kv_s, kv_e) if ts_us is not None
     ]
-    engine_clock_aligned = bool(positive_engine_ts_ns) and all(
-        _engine_ts_in_host_window_ns(
-            ts_ns, host_accept_ns=host_accept_ns, terminal_ns=eff_terminal_ns
+    engine_clock_aligned = (
+        host_accept_ns > 0
+        and eff_terminal_ns > 0
+        and bool(positive_engine_ts_ns)
+        and all(
+            _engine_ts_in_host_window_ns(
+                ts_ns, host_accept_ns=host_accept_ns, terminal_ns=eff_terminal_ns
+            )
+            for ts_ns in positive_engine_ts_ns
         )
-        for ts_ns in positive_engine_ts_ns
     )
+
+    clock_offset_ns: int | None = None
+    if engine_clock_aligned:
+        clock_offset_ns = 0
+    elif positive_engine_ts_ns:
+        paired_engine_lt_us = (
+            last_token_engine_ts_us
+            if last_token_engine_ts_us is not None and last_token_engine_ts_us > 0
+            else lt_us
+        )
+        if last_token_ns is not None and last_token_ns > 0 and paired_engine_lt_us is not None:
+            clock_offset_ns = last_token_ns - paired_engine_lt_us * 1000
+        elif first_token_ns is not None and first_token_ns > 0 and ft_us is not None:
+            clock_offset_ns = first_token_ns - ft_us * 1000
 
     first_scheduled_rel_us: int | None = None
     first_token_rel_us: int | None = None
     last_token_rel_us: int | None = None
 
-    if engine_clock_aligned:
+    if clock_offset_ns is not None:
         if sched_us is not None:
-            first_scheduled_rel_us = max(0, (sched_us * 1000 - host_accept_ns) // 1000)
+            first_scheduled_rel_us = max(
+                0, (sched_us * 1000 + clock_offset_ns - host_accept_ns) // 1000
+            )
         if ft_us is not None:
-            first_token_rel_us = max(0, (ft_us * 1000 - host_accept_ns) // 1000)
+            first_token_rel_us = max(0, (ft_us * 1000 + clock_offset_ns - host_accept_ns) // 1000)
         if lt_us is not None:
-            last_token_rel_us = max(0, (lt_us * 1000 - host_accept_ns) // 1000)
+            last_token_rel_us = max(0, (lt_us * 1000 + clock_offset_ns - host_accept_ns) // 1000)
     else:
         if first_token_ns is not None:
             first_token_rel_us = max(0, (first_token_ns - host_accept_ns) // 1000)
@@ -687,11 +714,15 @@ def build_request_timing(
         timing.last_token_us = last_token_rel_us
 
     if tm is not None:
-        if engine_clock_aligned:
+        if clock_offset_ns is not None:
             if kv_s is not None:
-                timing.kv_transfer_start_us = max(0, (kv_s * 1000 - host_accept_ns) // 1000)
+                timing.kv_transfer_start_us = max(
+                    0, (kv_s * 1000 + clock_offset_ns - host_accept_ns) // 1000
+                )
             if kv_e is not None:
-                timing.kv_transfer_end_us = max(0, (kv_e * 1000 - host_accept_ns) // 1000)
+                timing.kv_transfer_end_us = max(
+                    0, (kv_e * 1000 + clock_offset_ns - host_accept_ns) // 1000
+                )
         kv_sz = getattr(tm, "kv_cache_size", None)
         if _is_strict_int(kv_sz) and kv_sz > 0:
             timing.kv_transfer_bytes = kv_sz
@@ -706,13 +737,97 @@ def build_request_timing(
     return timing
 
 
-def _steady_seconds_to_rel_us(value: object, t0_s: float) -> int:
-    """Convert an absolute steady-clock second timestamp to microsecond offset from ``t0_s``."""
+def _steady_seconds_to_rel_us(
+    value: object,
+    t0_s: float,
+    *,
+    offset_ns: int = 0,
+    host_accept_ns: int | None = None,
+) -> int:
+    """Convert an absolute steady-clock second timestamp to microsecond offset from ``t0_s``.
+
+    When ``host_accept_ns`` is provided, uses integer nanosecond arithmetic
+    ``max(0, (int(round(sec * 1e9)) + offset_ns - host_accept_ns) // 1000)`` to avoid floating
+    point cancellation when ``offset_ns`` bridges distant monotonic epochs.
+    """
     sec = _as_float(value)
     if sec is None or not math.isfinite(sec):
         return 0
+    if host_accept_ns is not None:
+        stamp_ns = int(round(sec * 1_000_000_000.0))
+        return max(0, (stamp_ns + offset_ns - host_accept_ns) // 1000)
     delta_us = int(round((sec - t0_s) * 1_000_000.0))
     return max(0, delta_us)
+
+
+def _resolve_time_breakdown_clock_mapping(
+    raw: object,
+    *,
+    host_accept_ns: int,
+    terminal_ns: int | None = None,
+    last_token_ns: int | None = None,
+) -> tuple[bool, int, float]:
+    """Resolve TimeBreakdown clock mapping as ``(mapped, offset_ns, legacy_t0_s)``.
+
+    Alignment is decided solely from the breakdown's own positive CPU timestamps (steps and
+    ctx_chunks), independently of ``RequestTiming`` because attention DP can execute steps on a
+    rank with a different monotonic clock.
+
+    - When ``host_accept_ns <= 0``: returns ``(True, 0, min_positive_or_0)`` (legacy fallback).
+    - When ``host_accept_ns > 0`` and all positive CPU timestamps lie in
+      ``[host_accept_ns - 1 ms, terminal_ns + 1 ms]``: returns ``(True, 0, host_accept_ns / 1e9)``.
+    - When ``host_accept_ns > 0`` and timestamps fall outside that window, if ``last_token_ns > 0``
+      and a positive ``token_time`` exists across ``steps`` and ``ctx_chunks``, returns
+      ``(True, last_token_ns - latest_tb_token_ns, (host_accept_ns - offset_ns) / 1e9)``.
+    - Otherwise returns ``(False, 0, 0.0)`` so callers omit uncalibrated CPU timestamps rather than
+      reporting misleading zeros.
+    """
+    eff_terminal_ns = terminal_ns if terminal_ns is not None else time.monotonic_ns()
+    if last_token_ns is not None and last_token_ns > eff_terminal_ns:
+        eff_terminal_ns = last_token_ns
+    if host_accept_ns > eff_terminal_ns:
+        eff_terminal_ns = host_accept_ns
+
+    positive_candidates: list[float] = []
+    latest_token_time_s: float | None = None
+    for seq_key in ("ctx_chunk_metrics", "step_metrics", "ctx_chunks", "steps"):
+        seq = _get_field(raw, seq_key)
+        if not _is_non_bytes_sequence(seq):
+            continue
+        for item in seq:
+            if isinstance(item, pb.output_pb2.StepTiming):
+                continue
+            for ts_key in _NATIVE_STEP_TIMESTAMP_KEYS:
+                fval = _as_float(_get_field(item, ts_key, None))
+                if fval is not None and math.isfinite(fval) and fval > 0.0:
+                    positive_candidates.append(fval)
+                    if ts_key == "token_time" and (
+                        latest_token_time_s is None or fval > latest_token_time_s
+                    ):
+                        latest_token_time_s = fval
+
+    if host_accept_ns <= 0:
+        return True, 0, (min(positive_candidates) if positive_candidates else 0.0)
+
+    if not positive_candidates:
+        return True, 0, float(host_accept_ns) / 1_000_000_000.0
+
+    if eff_terminal_ns > 0 and all(
+        _engine_ts_in_host_window_ns(
+            int(round(c * 1_000_000_000.0)),
+            host_accept_ns=host_accept_ns,
+            terminal_ns=eff_terminal_ns,
+        )
+        for c in positive_candidates
+    ):
+        return True, 0, float(host_accept_ns) / 1_000_000_000.0
+
+    if last_token_ns is not None and last_token_ns > 0 and latest_token_time_s is not None:
+        latest_tb_token_ns = int(round(latest_token_time_s * 1_000_000_000.0))
+        offset_ns = last_token_ns - latest_tb_token_ns
+        return True, offset_ns, float(host_accept_ns - offset_ns) / 1_000_000_000.0
+
+    return False, 0, 0.0
 
 
 def _infer_time_breakdown_t0_seconds(
@@ -721,51 +836,17 @@ def _infer_time_breakdown_t0_seconds(
     *,
     host_accept_ns: int,
     terminal_ns: int | None = None,
-) -> float:
-    """Resolve the steady-clock baseline (seconds) for PyExecutor ``TimeBreakdownMetrics``.
-
-    Prefers ``host_accept_ns`` whenever the step/chunk timestamps lie in
-    ``[host_accept_ns, terminal_ns]`` (same monotonic clock domain as ``RequestTiming``).
-    When the engine clock is from a different epoch (e.g. rank 0 on another host), falls
-    back to ``arrival_time`` if present and consistent, else the earliest step timestamp.
-    """
-    eff_terminal_ns = terminal_ns if terminal_ns is not None else time.monotonic_ns()
-    if host_accept_ns > eff_terminal_ns:
-        eff_terminal_ns = host_accept_ns
-
-    candidates: list[float] = []
-    for seq_key in ("ctx_chunk_metrics", "step_metrics", "ctx_chunks", "steps"):
-        seq = _get_field(raw, seq_key)
-        if not _is_non_bytes_sequence(seq):
-            continue
-        for item in seq:
-            for ts_key in _NATIVE_STEP_TIMESTAMP_KEYS:
-                fval = _as_float(_get_field(item, ts_key, None))
-                if fval is not None and math.isfinite(fval):
-                    candidates.append(fval)
-
-    if candidates:
-        all_in_host_window = all(
-            _engine_ts_in_host_window_ns(
-                int(round(c * 1_000_000_000.0)),
-                host_accept_ns=host_accept_ns,
-                terminal_ns=eff_terminal_ns,
-            )
-            for c in candidates
-        )
-        if all_in_host_window:
-            return float(host_accept_ns) / 1_000_000_000.0
-
-    rpm = getattr(output, "request_perf_metrics", None)
-    tm = getattr(rpm, "timing_metrics", None) if rpm is not None else None
-    if tm is not None:
-        arrival_us = _timedelta_to_us(getattr(tm, "arrival_time", None))
-        if arrival_us is not None and arrival_us > 0:
-            return arrival_us / 1_000_000.0
-
-    if candidates:
-        return min(candidates)
-    return float(host_accept_ns) / 1_000_000_000.0
+    last_token_ns: int | None = None,
+) -> float | None:
+    """Resolve the steady-clock baseline (seconds) for PyExecutor ``TimeBreakdownMetrics``."""
+    del output
+    mapped, _offset_ns, t0_s = _resolve_time_breakdown_clock_mapping(
+        raw,
+        host_accept_ns=host_accept_ns,
+        terminal_ns=terminal_ns,
+        last_token_ns=last_token_ns,
+    )
+    return t0_s if mapped else None
 
 
 def _has_native_step_timestamps(seq: object) -> bool:
@@ -785,6 +866,7 @@ def build_time_breakdown(
     *,
     host_accept_ns: int,
     terminal_ns: int | None = None,
+    last_token_ns: int | None = None,
 ) -> ProtoMessage | None:
     """Build ``output_pb2.TimeBreakdown`` (FI-06) when engine provides step/ctx breakdown.
 
@@ -792,6 +874,13 @@ def build_time_breakdown(
     single-argument form ``build_time_breakdown(output, host_accept_ns=...)``. Reads PyExecutor's
     native ``result.time_breakdown_metrics`` first, falling back to ``output.time_breakdown`` and
     ``output.request_perf_metrics.time_breakdown`` for test doubles.
+
+    Clock alignment is decided independently of ``RequestTiming`` from the breakdown's own step
+    and chunk CPU stamps. When unaligned with ``host_accept_ns`` and a ``last_token_ns`` /
+    ``token_time`` pairing exists, all CPU stamps are mapped onto ``host_accept_ns`` with a single
+    offset (clamped at 0). When unaligned with no pairing, native step/chunk entries carrying
+    uncalibrated CPU stamps are omitted rather than reporting misleading zeros (context-level GPU
+    totals are still kept if present; returns ``None`` if nothing remains).
     """
     if output is None:
         result = None
@@ -825,26 +914,45 @@ def build_time_breakdown(
         or _has_native_step_timestamps(raw_chunks)
     )
 
-    t0_s = (
-        _infer_time_breakdown_t0_seconds(
+    if uses_native_schema:
+        tb_clock_mapped, tb_offset_ns, t0_s = _resolve_time_breakdown_clock_mapping(
             raw,
-            out,
             host_accept_ns=host_accept_ns,
             terminal_ns=terminal_ns,
+            last_token_ns=last_token_ns,
         )
-        if uses_native_schema
-        else 0.0
-    )
+    else:
+        tb_clock_mapped = True
+        tb_offset_ns = 0
+        t0_s = 0.0
 
-    def _to_step(s: object) -> ProtoMessage:
+    use_int_host_anchor = host_accept_ns > 0
+
+    def _to_step(s: object) -> ProtoMessage | None:
         if isinstance(s, pb.output_pb2.StepTiming):
             return s
 
-        if any(_get_field(s, k, None) is not None for k in _NATIVE_STEP_ALL_KEYS):
+        has_native_fields = any(_get_field(s, k, None) is not None for k in _NATIVE_STEP_ALL_KEYS)
+        if has_native_fields:
+            gf = _get_field(s, "gpu_forward_time", None)
+            gs = _get_field(s, "gpu_sample_time", None)
+            if not tb_clock_mapped:
+                # Unaligned clock with no host/engine pairing: omit CPU stamps rather than
+                # reporting zeros on a StepTiming whose proto fields are non-optional uint64.
+                return None
+            eff_anchor_ns = host_accept_ns if use_int_host_anchor else None
             fwd_start_us = _steady_seconds_to_rel_us(
-                _get_field(s, "forward_start_time", None), t0_s
+                _get_field(s, "forward_start_time", None),
+                t0_s,
+                offset_ns=tb_offset_ns,
+                host_accept_ns=eff_anchor_ns,
             )
-            fwd_end_us = _steady_seconds_to_rel_us(_get_field(s, "forward_end_time", None), t0_s)
+            fwd_end_us = _steady_seconds_to_rel_us(
+                _get_field(s, "forward_end_time", None),
+                t0_s,
+                offset_ns=tb_offset_ns,
+                host_accept_ns=eff_anchor_ns,
+            )
             raw_smp_start = _get_field(s, "sample_start_time", None)
             raw_smp_end = _get_field(s, "sample_end_time", None)
             # Intermediate chunked-prefill ctx chunks skip the sampler (None -> 0, 0).
@@ -852,11 +960,24 @@ def build_time_breakdown(
                 smp_start_us = 0
                 smp_end_us = 0
             else:
-                smp_start_us = _steady_seconds_to_rel_us(raw_smp_start, t0_s)
-                smp_end_us = _steady_seconds_to_rel_us(raw_smp_end, t0_s)
-            tok_us = _steady_seconds_to_rel_us(_get_field(s, "token_time", None), t0_s)
-            gf = _get_field(s, "gpu_forward_time", None)
-            gs = _get_field(s, "gpu_sample_time", None)
+                smp_start_us = _steady_seconds_to_rel_us(
+                    raw_smp_start,
+                    t0_s,
+                    offset_ns=tb_offset_ns,
+                    host_accept_ns=eff_anchor_ns,
+                )
+                smp_end_us = _steady_seconds_to_rel_us(
+                    raw_smp_end,
+                    t0_s,
+                    offset_ns=tb_offset_ns,
+                    host_accept_ns=eff_anchor_ns,
+                )
+            tok_us = _steady_seconds_to_rel_us(
+                _get_field(s, "token_time", None),
+                t0_s,
+                offset_ns=tb_offset_ns,
+                host_accept_ns=eff_anchor_ns,
+            )
         else:
             fwd_start_us = _as_int_or_zero(_get_field(s, "forward_start_us", 0))
             fwd_end_us = _as_int_or_zero(_get_field(s, "forward_end_us", 0))
@@ -886,8 +1007,16 @@ def build_time_breakdown(
                 st.gpu_sample_ms = gs_f
         return st
 
-    steps = [_to_step(x) for x in (raw_steps if _is_non_bytes_sequence(raw_steps) else ())]
-    ctx_chunks = [_to_step(x) for x in (raw_chunks if _is_non_bytes_sequence(raw_chunks) else ())]
+    steps = [
+        st
+        for x in (raw_steps if _is_non_bytes_sequence(raw_steps) else ())
+        if (st := _to_step(x)) is not None
+    ]
+    ctx_chunks = [
+        st
+        for x in (raw_chunks if _is_non_bytes_sequence(raw_chunks) else ())
+        if (st := _to_step(x)) is not None
+    ]
     tb = pb.output_pb2.TimeBreakdown(steps=steps, ctx_chunks=ctx_chunks)
     cgf = native_cgf if native_cgf is not None else _get_field(raw, "ctx_gpu_forward_ms", None)
     if cgf is not None:
@@ -899,6 +1028,15 @@ def build_time_breakdown(
         cgs_f = _as_float(cgs)
         if cgs_f is not None:
             tb.ctx_gpu_sample_ms = cgs_f
+    if (
+        uses_native_schema
+        and not tb_clock_mapped
+        and not steps
+        and not ctx_chunks
+        and not tb.HasField("ctx_gpu_forward_ms")
+        and not tb.HasField("ctx_gpu_sample_ms")
+    ):
+        return None
     return tb
 
 

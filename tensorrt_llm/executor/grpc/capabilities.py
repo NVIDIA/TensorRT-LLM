@@ -24,7 +24,7 @@ import math
 import os
 import sys
 import threading
-import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -586,9 +586,16 @@ class UnservableGenerationDefault:
 
 
 _UNSERVABLE_GEN_DEFAULTS_LOCK = threading.Lock()
-_UNSERVABLE_GEN_DEFAULTS_BY_ID: dict[int, tuple[UnservableGenerationDefault, ...]] = {}
-_UNSERVABLE_GEN_DEFAULTS_BY_SIG: dict[bytes, tuple[UnservableGenerationDefault, ...]] = {}
-_UNSERVABLE_GEN_DEFAULTS_REFS: dict[int, weakref.ReferenceType[object]] = {}
+_UNSERVABLE_GEN_DEFAULTS_BY_ID: dict[
+    int, tuple[ProtoMessage, tuple[UnservableGenerationDefault, ...]]
+] = {}
+_UNSERVABLE_GEN_DEFAULTS_CLONES_LRU: OrderedDict[
+    int, tuple[ProtoMessage, tuple[UnservableGenerationDefault, ...]]
+] = OrderedDict()
+_UNSERVABLE_GEN_DEFAULTS_BY_SIG: OrderedDict[bytes, tuple[UnservableGenerationDefault, ...]] = (
+    OrderedDict()
+)
+_UNSERVABLE_GEN_DEFAULTS_CLONES_MAX = 256
 _UNSERVABLE_GEN_DEFAULTS_SIG_MAX = 256
 
 
@@ -617,37 +624,33 @@ def _capabilities_default_signature(capabilities: ProtoMessage) -> bytes | None:
 def _attach_unservable_generation_defaults(
     capabilities: ProtoMessage,
     defaults: Sequence[UnservableGenerationDefault],
+    *,
+    is_clone: bool = False,
 ) -> None:
     """Associate unservable ``generation_config.json`` defaults with ``capabilities`` without mutating protos."""
     items = tuple(defaults)
     cap_id = id(capabilities)
+    if is_clone:
+        with _UNSERVABLE_GEN_DEFAULTS_LOCK:
+            _UNSERVABLE_GEN_DEFAULTS_CLONES_LRU[cap_id] = (capabilities, items)
+            _UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.move_to_end(cap_id)
+            while len(_UNSERVABLE_GEN_DEFAULTS_CLONES_LRU) > _UNSERVABLE_GEN_DEFAULTS_CLONES_MAX:
+                _UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.popitem(last=False)
+        return
     sig = _capabilities_default_signature(capabilities)
     with _UNSERVABLE_GEN_DEFAULTS_LOCK:
-        if not items:
-            _UNSERVABLE_GEN_DEFAULTS_BY_ID.pop(cap_id, None)
-            _UNSERVABLE_GEN_DEFAULTS_REFS.pop(cap_id, None)
-            if sig is not None:
-                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.pop(sig, None)
-            return
-        _UNSERVABLE_GEN_DEFAULTS_BY_ID[cap_id] = items
-        try:
-            ref = weakref.ref(
-                capabilities,
-                lambda _r, cid=cap_id: _discard_unservable_generation_defaults(cid),
-            )
-            _UNSERVABLE_GEN_DEFAULTS_REFS[cap_id] = ref
-        except TypeError:
-            pass
+        # Pin every snapshot built by CapabilitiesBuilder.build() — including snapshots with
+        # empty defaults () — as (capabilities, items) under id(capabilities) so identity
+        # lookups never collide on reused addresses or clobber siblings with identical signatures.
+        _UNSERVABLE_GEN_DEFAULTS_BY_ID[cap_id] = (capabilities, items)
         if sig is not None:
-            if len(_UNSERVABLE_GEN_DEFAULTS_BY_SIG) >= _UNSERVABLE_GEN_DEFAULTS_SIG_MAX:
-                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.pop(next(iter(_UNSERVABLE_GEN_DEFAULTS_BY_SIG)))
-            _UNSERVABLE_GEN_DEFAULTS_BY_SIG[sig] = items
-
-
-def _discard_unservable_generation_defaults(cap_id: int) -> None:
-    with _UNSERVABLE_GEN_DEFAULTS_LOCK:
-        _UNSERVABLE_GEN_DEFAULTS_BY_ID.pop(cap_id, None)
-        _UNSERVABLE_GEN_DEFAULTS_REFS.pop(cap_id, None)
+            if items:
+                _UNSERVABLE_GEN_DEFAULTS_BY_SIG[sig] = items
+                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.move_to_end(sig)
+                while len(_UNSERVABLE_GEN_DEFAULTS_BY_SIG) > _UNSERVABLE_GEN_DEFAULTS_SIG_MAX:
+                    _UNSERVABLE_GEN_DEFAULTS_BY_SIG.popitem(last=False)
+            else:
+                _UNSERVABLE_GEN_DEFAULTS_BY_SIG.pop(sig, None)
 
 
 def get_unservable_generation_defaults(
@@ -656,9 +659,13 @@ def get_unservable_generation_defaults(
     """Return unservable ``generation_config.json`` defaults registered for ``capabilities``."""
     cap_id = id(capabilities)
     with _UNSERVABLE_GEN_DEFAULTS_LOCK:
-        found = _UNSERVABLE_GEN_DEFAULTS_BY_ID.get(cap_id)
-        if found is not None:
-            return found
+        pinned = _UNSERVABLE_GEN_DEFAULTS_BY_ID.get(cap_id)
+        if pinned is not None and pinned[0] is capabilities:
+            return pinned[1]
+        cloned = _UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.get(cap_id)
+        if cloned is not None and cloned[0] is capabilities:
+            _UNSERVABLE_GEN_DEFAULTS_CLONES_LRU.move_to_end(cap_id)
+            return cloned[1]
     sig = _capabilities_default_signature(capabilities)
     if sig is None:
         return ()
@@ -2522,8 +2529,7 @@ def filter_capabilities_for_minor(capabilities: ProtoMessage, effective_minor: i
         if out.HasField("kv") and out.kv.HasField("events"):
             del out.kv.events.sources[:]
     inherited_defaults = get_unservable_generation_defaults(capabilities)
-    if inherited_defaults:
-        _attach_unservable_generation_defaults(out, inherited_defaults)
+    _attach_unservable_generation_defaults(out, inherited_defaults, is_clone=True)
     return out
 
 
@@ -4003,6 +4009,13 @@ def validate_request(
                     field="output.logprob_rank",
                 )
         if out.HasField("prompt_logprobs"):
+            if phase == EC.PHASE_GENERATION_ONLY:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    "output.prompt_logprobs is not supported on PHASE_GENERATION_ONLY requests; "
+                    "generation legs run no prefill (request prompt_logprobs on the context leg)",
+                    field="output.prompt_logprobs",
+                )
             if cap_lp is None or not cap_lp.prompt.supported:
                 return _err(
                     EC.ERROR_CODE_UNSUPPORTED,
@@ -4106,11 +4119,27 @@ def validate_request(
                     len(negotiated_deliveries) > 0
                     and negotiated_deliveries[0] == EC.TENSOR_DELIVERY_INLINE
                 )
+                first_non_inline = (
+                    next(
+                        (d for d in negotiated_deliveries if d != EC.TENSOR_DELIVERY_INLINE),
+                        None,
+                    )
+                    if negotiated_deliveries
+                    else None
+                )
+                # Each non-empty CUDA IPC export allocates a dedicated 2 MiB-aligned buffer and
+                # charges blob quota in 2 MiB units; round per-tensor non-streaming export
+                # estimates accordingly whenever CUDA IPC is the preferred non-inline delivery.
+                use_cuda_ipc_rounding = first_non_inline == EC.TENSOR_DELIVERY_CUDA_IPC
                 est_bytes = 0
                 if treq.context_logits:
                     ctx_bytes = len(req.prompt_tokens) * vocab_size * 4
                     if not (prefer_inline and ctx_bytes <= inline_lim):
-                        est_bytes += ctx_bytes
+                        est_bytes += (
+                            wire_codec.round_up_cuda_ipc_alloc_bytes(ctx_bytes)
+                            if use_cuda_ipc_rounding
+                            else ctx_bytes
+                        )
                 if treq.generation_logits:
                     if phase == EC.PHASE_CONTEXT_ONLY and (
                         cap_disagg is None or cap_disagg.ctx_forces_single_token
@@ -4170,9 +4199,18 @@ def validate_request(
                             if derived_q > 0:
                                 est_max = min(est_max, derived_q)
                     per_seq_gen_bytes = est_max * vocab_size * 4
-                    gen_bytes = per_seq_gen_bytes * max(beam_width, num_sequences)
-                    if req.streaming or not (prefer_inline and per_seq_gen_bytes <= inline_lim):
-                        est_bytes += gen_bytes
+                    seq_count = max(beam_width, num_sequences)
+                    if req.streaming:
+                        # Streaming generation_logits always uses BLOB_FETCH (host append-only
+                        # segment), never CUDA IPC.
+                        est_bytes += per_seq_gen_bytes * seq_count
+                    elif not (prefer_inline and per_seq_gen_bytes <= inline_lim):
+                        per_seq_charge = (
+                            wire_codec.round_up_cuda_ipc_alloc_bytes(per_seq_gen_bytes)
+                            if use_cuda_ipc_rounding
+                            else per_seq_gen_bytes
+                        )
+                        est_bytes += per_seq_charge * seq_count
                 if (
                     est_bytes > 0
                     and callable(check_quota)
@@ -5064,41 +5102,47 @@ def validate_request(
 
     # 16. OOV multimodal placeholder safety gate: PyExecutor indexes logits / token-ban
     # tables with every prompt token ID, so models that use OOV multimodal placeholder IDs
-    # (>= vocab_size) cannot safely run prompt_logprobs or no_repeat_ngram_size > 0 on
-    # MEDIA, PREPROCESSED, or GENERATION_ONLY requests (in MEDIA mode the input processor
-    # writes OOV placeholders after admission).
-    if allowed_oov_ids and (
-        mm_mode
-        in (
+    # (>= vocab_size) cannot safely run:
+    #   - prompt_logprobs on MEDIA or PREPROCESSED requests (in MEDIA mode the input processor
+    #     writes OOV placeholders after admission; GENERATION_ONLY is already rejected for all
+    #     models in section 10 above);
+    #   - no_repeat_ngram_size > 0 on MEDIA, PREPROCESSED, or GENERATION_ONLY requests carrying
+    #     handoff.multimodal (text-only GENERATION_ONLY legs are restricted to in-vocab IDs).
+    if allowed_oov_ids:
+        is_mm_mode = mm_mode in (
             pb.request_pb2.MULTIMODAL_MODE_MEDIA,
             pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
         )
-        or phase == EC.PHASE_GENERATION_ONLY
-    ):
-        if req.HasField("output") and req.output.HasField("prompt_logprobs"):
+        if is_mm_mode and req.HasField("output") and req.output.HasField("prompt_logprobs"):
             return _err(
                 EC.ERROR_CODE_UNSUPPORTED,
-                "output.prompt_logprobs is not supported on multimodal/generation-only requests "
+                "output.prompt_logprobs is not supported on multimodal requests "
                 "for models using out-of-vocabulary multimodal placeholder token IDs",
                 field="output.prompt_logprobs",
             )
-        req_sampling_oov = req.sampling if req.HasField("sampling") else None
-        if req_sampling_oov is not None and req_sampling_oov.HasField("no_repeat_ngram_size"):
-            eff_no_repeat = int(req_sampling_oov.no_repeat_ngram_size)
-        elif capabilities.HasField(
-            "sampling"
-        ) and capabilities.sampling.no_repeat_ngram_size.HasField("default_value"):
-            eff_no_repeat = int(capabilities.sampling.no_repeat_ngram_size.default_value)
-        else:
-            eff_no_repeat = 0
-        if eff_no_repeat > 0:
-            return _err(
-                EC.ERROR_CODE_UNSUPPORTED,
-                f"sampling.no_repeat_ngram_size={eff_no_repeat} is not supported on "
-                "multimodal/generation-only requests for models using out-of-vocabulary "
-                "multimodal placeholder token IDs; pass sampling.no_repeat_ngram_size=0 to override",
-                field="sampling.no_repeat_ngram_size",
-            )
+        handoff_has_multimodal = False
+        if phase == EC.PHASE_GENERATION_ONLY:
+            oov_ho, _ = _get_parsed_handoff()
+            handoff_has_multimodal = oov_ho is not None and oov_ho.HasField("multimodal")
+        if is_mm_mode or (phase == EC.PHASE_GENERATION_ONLY and handoff_has_multimodal):
+            req_sampling_oov = req.sampling if req.HasField("sampling") else None
+            if req_sampling_oov is not None and req_sampling_oov.HasField("no_repeat_ngram_size"):
+                eff_no_repeat = int(req_sampling_oov.no_repeat_ngram_size)
+            elif capabilities.HasField(
+                "sampling"
+            ) and capabilities.sampling.no_repeat_ngram_size.HasField("default_value"):
+                eff_no_repeat = int(capabilities.sampling.no_repeat_ngram_size.default_value)
+            else:
+                eff_no_repeat = 0
+            if eff_no_repeat > 0:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"sampling.no_repeat_ngram_size={eff_no_repeat} is not supported on "
+                    "multimodal requests (or generation-only handoffs with multimodal data) "
+                    "for models using out-of-vocabulary multimodal placeholder token IDs; "
+                    "pass sampling.no_repeat_ngram_size=0 to override",
+                    field="sampling.no_repeat_ngram_size",
+                )
 
     return None
 
