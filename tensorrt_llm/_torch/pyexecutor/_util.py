@@ -97,9 +97,7 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec)
-from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
-                                           CppMambaHybridCacheManager,
-                                           MambaHybridCacheManager,
+from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
@@ -2139,8 +2137,8 @@ class KvCacheCreator:
             return 1
         unified_layer_specs = self._build_unified_dflash_layer_specs(
             self._kv_cache_config)
-        if unified_layer_specs and not issubclass(self._kv_cache_manager_cls,
-                                                  MambaHybridCacheManagerV2):
+        if (unified_layer_specs
+                and not self._kv_cache_manager_describes_target_layers()):
             # Target and draft layers can differ in page size and life cycle,
             # so the group count comes from the combined layout. In a manager
             # hosting draft layers the dummy workload is the target's: the quota
@@ -2158,7 +2156,7 @@ class KvCacheCreator:
                 self._kv_cache_config,
             )
             if unified_layer_specs:
-                # A hybrid manager's appended draft layers.
+                # Appended draft layers for a manager that describes its own target layers.
                 num_pool_groups += _get_num_storage_pool_groups(
                     unified_layer_specs, self._tokens_per_block)
             if self._unified_draft_cache_kwargs:
@@ -3072,12 +3070,20 @@ class KvCacheCreator:
         return not (self._is_disagg and os.environ.get(
             "TRTLLM_DISAGG_SHARED_DRAFT_KV", default) not in ("1", "auto"))
 
-    def _kv_cache_manager_hosts_draft_layers(self) -> bool:
-        """Whether the target's specialized manager accepts explicit draft layer specs."""
+    def _kv_cache_manager_v2_flag(self, attr: str) -> bool:
+        """Read a boolean class declaration on the selected V2 KV cache manager class."""
         manager_cls = getattr(self, "_kv_cache_manager_cls", None)
         return (isinstance(manager_cls, type)
                 and issubclass(manager_cls, KVCacheManagerV2)
-                and manager_cls.hosts_unified_draft_layers)
+                and getattr(manager_cls, attr))
+
+    def _kv_cache_manager_hosts_draft_layers(self) -> bool:
+        """Whether the target's specialized manager accepts explicit draft layer specs."""
+        return self._kv_cache_manager_v2_flag("hosts_unified_draft_layers")
+
+    def _kv_cache_manager_describes_target_layers(self) -> bool:
+        """Whether the target's manager lays out its target layers itself."""
+        return self._kv_cache_manager_v2_flag("describes_own_target_layers")
 
     def _unified_drafter_reads_page_size(self, tokens_per_block: int) -> bool:
         """Whether the drafter's TRTLLM ops can read the target's pages."""
@@ -3194,12 +3200,13 @@ class KvCacheCreator:
                 "target and draft KV cache; keeping a separate draft KV cache.",
                 key="dflash_per_layer_kv_heads_fallback")
             return "the target or drafter has variable per-layer KV geometry"
-        # Only the hybrid managers' appended draft layers take the target's
-        # kv_factor: the plain manager pages each layer through that layer's
-        # own factor, so a K-only target there also holds a drafter's K and V.
-        # A hybrid target cannot, so the mismatch keeps a separate pool.
-        if target_layout[3] != draft_layout[3] and issubclass(
-                self._kv_cache_manager_cls, MambaHybridCacheManagerV2):
+        # A manager whose appended draft layers inherit the target's kv_factor
+        # cannot mix a K-only target with K-and-V draft layers (or vice versa),
+        # so keep a separate pool; managers that page each layer through its
+        # own factor can share one.
+        if (target_layout[3] != draft_layout[3]
+                and self._kv_cache_manager_v2_flag(
+                    "appended_draft_layers_use_target_kv_factor")):
             reason = ("the target stores a "
                       f"{'K-only' if target_layout[3] else 'K and V'} KV cache "
                       "while the drafter stores a "
@@ -3413,13 +3420,13 @@ class KvCacheCreator:
             kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
         """Build the rank-local target+DFlash storage layout used by cost and allocation.
 
-        A hybrid target manager describes its own layers, so it gets only the
+        A target manager that describes its own target layers gets only the
         drafter's.
         """
         if not self._should_unify_dflash_kv_cache():
             return ()
         draft_specs = self._build_unified_draft_layer_specs(kv_cache_config)
-        if issubclass(self._kv_cache_manager_cls, MambaHybridCacheManagerV2):
+        if self._kv_cache_manager_describes_target_layers():
             return draft_specs
 
         target_model_config = self._model_engine.model.model_config
@@ -4915,7 +4922,8 @@ def _validate_recurrent_manager_cls(
         raise ValueError(
             "A hybrid Mamba / linear-attention model without a recurrent "
             f"layer is not supported (architectures={architectures!r}).")
-    if not issubclass(kv_cache_manager_cls, MambaHybridCacheManager):
+    if not (issubclass(kv_cache_manager_cls, BaseResourceManager)
+            and kv_cache_manager_cls.keeps_recurrent_state):
         raise ValueError(
             f"{kv_cache_manager_cls.__name__} holds no recurrent state, but "
             f"the model declares recurrent layers (architectures={architectures!r})."
@@ -6024,7 +6032,7 @@ def create_py_executor_resources(
 
     # For hybrid models, this has both impl and mamba_impl
     mamba_cache_manager = None
-    if isinstance(kv_cache_manager, BaseMambaCacheManager):
+    if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
         mamba_cache_manager = kv_cache_manager
 
     # Disaggregated serving's KV transfer buffers are allocated in C++ with

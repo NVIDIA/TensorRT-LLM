@@ -3360,6 +3360,12 @@ class PyExecutor:
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        # The guided decoders keep the native fill's threads until the process exits unless released here; captured
+        # host functions would otherwise keep their factories alive.
+        for guided in (getattr(self, "guided_decoder", None),
+                       getattr(self, "capturable_guided_decoder", None)):
+            if guided is not None:
+                guided.close()
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
