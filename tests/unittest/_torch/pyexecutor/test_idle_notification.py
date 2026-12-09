@@ -381,6 +381,17 @@ def test_active_single_round_path_does_not_use_notification() -> None:
     broadcaster.idle_notification.count.assert_not_called()
 
 
+class _QueueItem:
+    """A stand-in queued request for the broadcast tests, with no ``request``.
+
+    Rank 0's payload broadcast reads each item's ``request``: it leaves an
+    ``ExecutorRequest``'s prompt_embeds rows on rank 0 and sends any other item
+    as it is. Items compare by identity, as ``object()`` does.
+    """
+
+    request = None
+
+
 def _ordinary_executor() -> SimpleNamespace:
     return SimpleNamespace(
         dist=SimpleNamespace(world_size=2, tp_size=2, pp_size=1, cp_size=1),
@@ -1411,7 +1422,7 @@ def test_a_two_rank_benchmark_transition_with_different_local_live_counts(attent
         assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
         return [value for _, value in pair]
 
-    item = object()
+    item = _QueueItem()
     local_live = [(0, 1), (0, 0)]
     parked = threading.Event()
     notices = queue.Queue()
@@ -1518,7 +1529,7 @@ def test_a_rank_local_shutdown_votes_with_its_idle_peers(shutdown) -> None:
         assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
         return [value for _, value in pair]
 
-    request = object()  # the shutdown request rank 0's fatal path enqueued
+    request = _QueueItem()  # the shutdown request rank 0's fatal path enqueued
     notices = []
 
     def run(rank):
@@ -2652,7 +2663,7 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
                     if rank:
                         received.append(broadcaster.broadcast([], prefer_cpu=True))
                         continue
-                    requests = [object() for _ in range(size)]
+                    requests = [_QueueItem() for _ in range(size)]
 
                     def fetch(requests=requests, kind=kind):
                         if kind == "notice":
@@ -2912,7 +2923,7 @@ def test_two_rank_idle_transitions_make_the_same_collectives(tier, case) -> None
         assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
         return [value for _, value in pair]
 
-    item, shutdown = object(), object()
+    item, shutdown = _QueueItem(), _QueueItem()
     first = {"shutdown": [shutdown], "empty": [], "busy": [], "retiring": []}.get(case, [item])
     parked = threading.Event()
     notices = queue.Queue()
