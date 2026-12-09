@@ -106,7 +106,60 @@ def _adaln_fp8_kernel(
         )
 
 
-def launch(x, a, w, mod, idx, scale, eps, gate_col, scale_col, shift_col):
+@triton.jit
+def _gated_adaln_fp8_kernel(
+    x_ptr,
+    a_ptr,
+    x1_ptr,
+    m_ptr,
+    factor_ptr,
+    w_ptr,
+    mod_ptr,
+    idx_ptr,
+    x_stride,
+    a_stride,
+    x1_stride,
+    m_stride,
+    mod_stride,
+    gate_off,
+    scale_off,
+    shift_off,
+    eps,
+    SEQ,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_RES: tl.constexpr,
+    IS_BATCH1: tl.constexpr,
+):
+    # Match the family's gated-residual BF16 cache and power-of-two norm tree,
+    # including when the GEMM epilogue has already produced the residual.
+    row = tl.program_id(0)
+    r64 = row.to(tl.int64)
+    pos = row if IS_BATCH1 else row % SEQ
+    mrow = tl.load(idx_ptr + pos).to(tl.int64)
+    mb = mod_ptr + mrow * mod_stride
+    c = tl.arange(0, BLOCK_D)
+    mask = c < D
+    vb = tl.load(x_ptr + r64 * x_stride + c, mask=mask, other=0.0)
+    if HAS_RES:
+        ab = tl.load(a_ptr + r64 * a_stride + c, mask=mask, other=0.0)
+        gb = tl.load(mb + gate_off + c, mask=mask, other=0.0)
+        vb = (vb.to(tl.float32) + gb.to(tl.float32) * ab.to(tl.float32)).to(tl.bfloat16)
+        tl.store(x1_ptr + r64 * x1_stride + c, vb, mask=mask)
+    vf = vb.to(tl.float32)
+    ss = tl.sum(vf * vf, axis=0)
+    r = tl.math.rsqrt(ss / D + eps)
+    wf = tl.load(w_ptr + c, mask=mask, other=0.0).to(tl.float32)
+    nb = (vb.to(tl.float32) * r * wf).to(tl.bfloat16)
+    sf = tl.load(mb + scale_off + c, mask=mask, other=0.0).to(tl.float32)
+    hf = tl.load(mb + shift_off + c, mask=mask, other=0.0).to(tl.float32)
+    rounded = (nb.to(tl.float32) * (1.0 + sf) + hf).to(tl.bfloat16).to(tl.float32)
+    factor = tl.load(factor_ptr).to(tl.float32)
+    code = tl.minimum(tl.maximum(rounded * factor, -448.0), 448.0).to(tl.float8e4nv)
+    tl.store(m_ptr + r64 * m_stride + c, code, mask=mask)
+
+
+def launch(x, a, w, mod, idx, scale, eps, gate_col, scale_col, shift_col, *, gated_norm=False):
     if x.ndim < 2 or x.dtype != torch.bfloat16 or not 0 < x.shape[-1] <= 6144:
         raise ValueError("FP8 AdaLN requires BF16 rank >= 2 and width in [1, 6144]")
     width = x.shape[-1]
@@ -125,6 +178,34 @@ def launch(x, a, w, mod, idx, scale, eps, gate_col, scale_col, shift_col):
         )
     codes = torch.empty(x2.shape, dtype=torch.float8_e4m3fn, device=x.device)
     residual = torch.empty_like(x2) if has_res else x2
+    if has_res or gated_norm:
+        block_d = max(128, triton.next_power_of_2(width))
+        _gated_adaln_fp8_kernel[(x2.shape[0],)](
+            x2,
+            a2,
+            residual,
+            codes,
+            scale,
+            w,
+            mod,
+            idx,
+            x2.stride(0),
+            a2.stride(0),
+            residual.stride(0),
+            codes.stride(0),
+            mod.stride(0),
+            gate_col * width,
+            scale_col * width,
+            shift_col * width,
+            eps,
+            sequence,
+            D=width,
+            BLOCK_D=block_d,
+            HAS_RES=has_res,
+            IS_BATCH1=(x2.shape[0] == sequence),
+            num_warps=8 if block_d >= 2048 else 4,
+        )
+        return residual.view(x.shape), codes.view(x.shape)
     _adaln_fp8_kernel[(x2.shape[0],)](
         x2,
         a2,

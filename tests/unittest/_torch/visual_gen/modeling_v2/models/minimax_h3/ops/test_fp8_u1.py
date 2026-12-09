@@ -20,6 +20,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import
     fp8_u1_projection_residual as projection_residual,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import fused_adaln
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.fp8_u1_adaln import (
+    launch as adaln_launch,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import fp8_u1 as ops
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     fp8_u1_conversion as conversion,
@@ -194,6 +197,33 @@ def test_attention_projection_residual_and_codes(scenario, weights, branch, leng
         assert torch.equal(
             codes.view(torch.uint8), _quantize(expected_norm, up_scale).view(torch.uint8)
         )
+
+
+@pytest.mark.parametrize("length", [300, 4097])
+@pytest.mark.parametrize("precomputed_residual", [False, True])
+def test_gated_adaln_codes_match_family_reduction(scenario, length, precomputed_residual):
+    _, fused_adaln, _, _ = scenario
+    x = _inputs(length, rows=6)
+    projected = x["randn"](1, length, D).to(BF16)
+    scale, reciprocal = _scale(0.027)
+    expected_residual, normed = fused_adaln.h3_gate_res_norm_mod(
+        x["hidden"], projected, x["norm_weight"], x["modulation"], x["indices"], EPS, 2, 4, 3
+    )
+    residual, codes = adaln_launch(
+        expected_residual if precomputed_residual else x["hidden"],
+        None if precomputed_residual else projected,
+        x["norm_weight"],
+        x["modulation"],
+        x["indices"],
+        reciprocal,
+        EPS,
+        2,
+        4,
+        3,
+        gated_norm=precomputed_residual,
+    )
+    assert torch.equal(residual.view(torch.uint8), expected_residual.view(torch.uint8))
+    assert torch.equal(codes.view(torch.uint8), _quantize(normed, scale).view(torch.uint8))
 
 
 @pytest.mark.parametrize("length", LENGTHS)

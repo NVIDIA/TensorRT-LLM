@@ -311,7 +311,17 @@ def attention_projection(
             projection_residual.ATTENTION_OUTPUT_GATE,
         ).reshape_as(hidden)
         codes = adaln_launch(
-            residual, None, norm_weight, modulation, indices, reciprocal_scale, eps, 0, 4, 3
+            residual,
+            None,
+            norm_weight,
+            modulation,
+            indices,
+            reciprocal_scale,
+            eps,
+            0,
+            4,
+            3,
+            gated_norm=True,
         )[1]
         return residual, codes
     _report_unfused("attention output")
