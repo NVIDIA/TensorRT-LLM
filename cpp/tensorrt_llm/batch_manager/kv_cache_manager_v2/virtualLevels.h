@@ -18,14 +18,14 @@
 #pragma once
 
 // Level table: the rules of a cache level list where every level has a hardware group (from its CacheTier) and a
-// precision class (CachePrecision). Pure functions and plain data: nothing here needs a StorageManager, so the
-// config validation, the storage manager and the tests all run the same code.
+// storage format ID (CacheFormat: 0 = native, 1, 2, ... = arbitrary compressed/transformed formats). Pure functions
+// and plain data: nothing here needs a StorageManager, so config validation, storage manager and tests share it.
 //
-//   1. which level lists are valid                      validateLevelPrecisions
+//   1. which level lists are valid                      validateLevelFormats
 //   2. what a migration between two levels does          conversionBetween
 //   3. where the pages evicted from a level fall         defaultEvictionSuccessors (the base default)
 //   4. which levels still have somewhere to evict to     computeHasLiveSuccessor
-//   5. which level is read in place                      readInPlaceLevelOf
+//   5. which levels are read in place                    readInPlaceLevelsOf / firstReadInPlaceLevelOf
 //   6. who may take each ordered pair of levels          LevelTransitionMatrix (kind + conversion per pair)
 
 #include "kv_cache_manager_v2/common.h"
@@ -33,8 +33,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -43,19 +45,17 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 //! What a migration between two cache levels does to the page bytes.
 enum class LevelConversion : int
 {
-    kRawCopy = 0,     //!< same representation on both sides: level 0 to level 0, or two lower levels of one precision
-    kEncodeHigh = 1,  //!< level 0 -> HIGH level below it: the lossless default codec packs the pools into one blob
-    kEncodeLow = 2,   //!< level 0 -> LOW level: the configured cold-page codec encodes
-    kDecodeHigh = 3,  //!< HIGH level below level 0 -> level 0: the lossless default codec unpacks
-    kDecodeLow = 4,   //!< LOW level -> level 0: the configured cold-page codec decodes
-    kUnsupported = 5, //!< between a HIGH and a LOW level below level 0: refused
+    kRawCopy = 0,     //!< same format on both sides: level 0 <-> 0, or two lower levels of the same format
+    kEncode = 1,      //!< level 0 -> format f below it (lossless pack for f=0, compression codec for f>0)
+    kDecode = 2,      //!< format f below level 0 -> level 0 (lossless unpack for f=0, decompression codec for f>0)
+    kUnsupported = 3, //!< between two different formats below level 0: refused
 };
-inline constexpr size_t kNumLevelConversions = 5; // kUnsupported never runs, so it is never counted
+inline constexpr size_t kNumLevelConversions = 3; // kUnsupported never runs, so it is never counted
 
-//! The one conversion rule. "Level 0" is the first cache level, which is always HIGH and holds the hot multi-pool
-//! pages; the precision argument of a level-0 side is ignored.
+//! The one conversion rule. "Level 0" is the first cache level (always kNativeFormat, holding the hot multi-pool
+//! pages); the format argument of a level-0 side is ignored.
 [[nodiscard]] constexpr LevelConversion conversionBetween(
-    bool dstIsLevel0, CachePrecision dstPrecision, bool srcIsLevel0, CachePrecision srcPrecision) noexcept
+    bool dstIsLevel0, CacheFormat dstFormat, bool srcIsLevel0, CacheFormat srcFormat) noexcept
 {
     if (srcIsLevel0 && dstIsLevel0)
     {
@@ -63,13 +63,13 @@ inline constexpr size_t kNumLevelConversions = 5; // kUnsupported never runs, so
     }
     if (srcIsLevel0)
     {
-        return dstPrecision == CachePrecision::HIGH ? LevelConversion::kEncodeHigh : LevelConversion::kEncodeLow;
+        return LevelConversion::kEncode;
     }
     if (dstIsLevel0)
     {
-        return srcPrecision == CachePrecision::HIGH ? LevelConversion::kDecodeHigh : LevelConversion::kDecodeLow;
+        return LevelConversion::kDecode;
     }
-    return srcPrecision == dstPrecision ? LevelConversion::kRawCopy : LevelConversion::kUnsupported;
+    return srcFormat == dstFormat ? LevelConversion::kRawCopy : LevelConversion::kUnsupported;
 }
 
 //! Who may take an ordered pair of levels (source -> destination). One kind per pair, in the LevelTransitionMatrix.
@@ -114,17 +114,17 @@ struct LevelTransitionCell
 //! Per cache level: the level its evicted pages fall into, or nullopt when they are dropped.
 using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
-//! The base default. Every level, level 0 included: the next deeper level of its own precision (level 0 is HIGH).
+//! The base default. Every level, level 0 included: the next deeper level of its own format (level 0 is kNativeFormat).
 //! A level without one ends its chain: a page nobody holds is dropped there and a held page stays.
-[[nodiscard]] inline LevelSuccessors defaultEvictionSuccessors(TypedVec<CacheLevel, CachePrecision> const& precisions)
+[[nodiscard]] inline LevelSuccessors defaultEvictionSuccessors(TypedVec<CacheLevel, CacheFormat> const& formats)
 {
-    LevelSuccessors successors(precisions.size(), std::nullopt);
-    for (CacheLevel level{0}; level < precisions.size(); ++level)
+    LevelSuccessors successors(formats.size(), std::nullopt);
+    for (CacheLevel level{0}; level < formats.size(); ++level)
     {
-        CachePrecision const target = level == kHotLevel ? CachePrecision::HIGH : precisions[level];
-        for (CacheLevel next = level + 1; next < precisions.size(); ++next)
+        CacheFormat const target = level == kHotLevel ? kNativeFormat : formats[level];
+        for (CacheLevel next = level + 1; next < formats.size(); ++next)
         {
-            if (precisions[next] == target)
+            if (formats[next] == target)
             {
                 successors[level] = next;
                 break;
@@ -154,63 +154,72 @@ using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
     return live;
 }
 
-//! Checks a level list given as (tier, precision) per level. Throws std::invalid_argument.
-//! Rules: one precision per tier; level 0 is HIGH; hardware groups in the order GPU, host, disk; a group holds at
-//! most one HIGH level followed by at most one LOW level; no remote tier (first version).
-inline void validateLevelPrecisions(std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions)
+//! Checks a level list given as (tier, format) per level. Throws std::invalid_argument.
+//! Rules: one non-negative format per tier; level 0 is kNativeFormat (0); hardware groups in the order GPU, host,
+//! disk; no duplicate (hardware group, format) pair; no remote tier (first version). Any number of distinct formats
+//! may coexist on the same hardware tier.
+inline void validateLevelFormats(std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats)
 {
-    if (precisions.size() != tiers.size())
+    if (formats.size() != tiers.size())
     {
-        throw std::invalid_argument("level_precisions must have one entry per cache tier");
+        throw std::invalid_argument("level_formats must have one entry per cache tier");
     }
+    std::set<std::pair<LevelMemory, CacheFormat>> seen;
     for (size_t i = 0; i < tiers.size(); ++i)
     {
-        CachePrecision const precision = precisions[i];
+        CacheFormat const format = formats[i];
         std::string const level = "cache level " + std::to_string(i);
-        if (precision != CachePrecision::HIGH && precision != CachePrecision::LOW)
+        if (format < kNativeFormat)
         {
-            throw std::invalid_argument(level + ": invalid cache precision");
+            throw std::invalid_argument(level + ": cache format must be non-negative");
         }
         if (tiers[i] == CacheTier::REMOTE)
         {
-            throw std::invalid_argument(level + ": a remote tier cannot be combined with level_precisions");
+            throw std::invalid_argument(level + ": a remote tier cannot be combined with level_formats");
         }
-        if (i == 0)
+        if (i == 0 && format != kNativeFormat)
         {
-            if (precision != CachePrecision::HIGH)
-            {
-                throw std::invalid_argument("the first cache level must be HIGH precision");
-            }
-            continue;
+            throw std::invalid_argument("the first cache level must use native format (0)");
         }
         LevelMemory const group = levelMemoryOf(tiers[i]);
-        LevelMemory const previousGroup = levelMemoryOf(tiers[i - 1]);
-        if (group < previousGroup)
+        if (i > 0 && group < levelMemoryOf(tiers[i - 1]))
         {
             throw std::invalid_argument(level + ": cache levels must be ordered GPU, host, disk");
         }
-        if (group == previousGroup)
+        if (!seen.emplace(group, format).second)
         {
-            bool const third = i >= 2 && levelMemoryOf(tiers[i - 2]) == group;
-            if (third || precisions[i - 1] != CachePrecision::HIGH || precision != CachePrecision::LOW)
-            {
-                throw std::invalid_argument(
-                    level + ": a hardware group holds at most one HIGH level followed by one LOW level");
-            }
+            throw std::invalid_argument(level + ": duplicate format " + std::to_string(format)
+                + " within the same hardware group");
         }
     }
 }
 
-//! The level whose committed attention pages a request reads where they are: the LOW level of the GPU group of a
-//! valid precision list (at most one). nullopt without a list or without such a level.
-[[nodiscard]] inline std::optional<CacheLevel> readInPlaceLevelOf(
-    std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions)
+//! Which levels have committed attention pages read in place: every non-hot GPU level with a compressed format
+//! (format != kNativeFormat). Multiple compressed formats may coexist on GPU and be read in place simultaneously.
+[[nodiscard]] inline TypedVec<CacheLevel, bool> readInPlaceLevelsOf(
+    std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats)
 {
-    for (size_t i = 1; i < tiers.size() && i < precisions.size(); ++i)
+    TypedVec<CacheLevel, bool> flags(CacheLevel{static_cast<int>(tiers.size())}, false);
+    for (size_t i = 1; i < tiers.size() && i < formats.size(); ++i)
     {
-        if (levelMemoryOf(tiers[i]) == LevelMemory::GPU && precisions[i] == CachePrecision::LOW)
+        if (levelMemoryOf(tiers[i]) == LevelMemory::GPU && formats[i] != kNativeFormat)
         {
-            return CacheLevel{static_cast<int>(i)};
+            flags[CacheLevel{static_cast<int>(i)}] = true;
+        }
+    }
+    return flags;
+}
+
+//! The first read-in-place GPU level of a format list, or nullopt when there is none.
+[[nodiscard]] inline std::optional<CacheLevel> firstReadInPlaceLevelOf(
+    std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats)
+{
+    auto const flags = readInPlaceLevelsOf(tiers, formats);
+    for (CacheLevel level{1}; level < flags.size(); ++level)
+    {
+        if (flags[level])
+        {
+            return level;
         }
     }
     return std::nullopt;
@@ -283,55 +292,48 @@ class LevelTransitionMatrix
 public:
     LevelTransitionMatrix() = default;
 
-    //! `precisions` empty = no precision list: `labels` (one per level; level 0 is taken as HIGH) give the
-    //! representation of every level, every successor is the next level and `cells` must be empty.
-    LevelTransitionMatrix(std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions,
-        std::vector<CachePrecision> const& labels, std::vector<LevelTransitionCell> const& cells = {})
+    //! `formats` empty = no level table: `labels` (one per level; level 0 is taken as kNativeFormat) give the
+    //! format of every level, every successor is the next level and `cells` must be empty.
+    LevelTransitionMatrix(std::vector<CacheTier> const& tiers, std::vector<CacheFormat> const& formats,
+        std::vector<CacheFormat> const& labels, std::vector<LevelTransitionCell> const& cells = {})
     {
         size_t const count = tiers.size();
         if (count == 0)
         {
             throw std::invalid_argument("transition matrix: no cache level");
         }
-        bool const hasList = !precisions.empty();
+        bool const hasList = !formats.empty();
         if (hasList)
         {
-            validateLevelPrecisions(tiers, precisions); // V1
+            validateLevelFormats(tiers, formats); // V1
         }
         else
         {
             if (labels.size() != count)
             {
-                throw std::invalid_argument("transition matrix: one precision label per cache level");
+                throw std::invalid_argument("transition matrix: one format label per cache level");
             }
             if (!cells.empty())
             {
-                throw std::invalid_argument("transition_cells needs level_precisions");
+                throw std::invalid_argument("transition_cells needs level_formats");
             }
         }
         mNumLevels = CacheLevel{static_cast<int>(count)};
-        mPrecisions = TypedVec<CacheLevel, CachePrecision>{hasList ? precisions : labels};
-        mPrecisions[kHotLevel] = CachePrecision::HIGH;
-        mReadInPlace = TypedVec<CacheLevel, bool>(mNumLevels, false);
-        mLowGpuLevels = TypedVec<CacheLevel, bool>(mNumLevels, false);
-        for (CacheLevel level{0}; level < mNumLevels; ++level)
+        mFormats = TypedVec<CacheLevel, CacheFormat>{hasList ? formats : labels};
+        mFormats[kHotLevel] = kNativeFormat;
+        mReadInPlace = hasList ? readInPlaceLevelsOf(tiers, formats) : TypedVec<CacheLevel, bool>(mNumLevels, false);
+        mCompressedGpuLevels = TypedVec<CacheLevel, bool>(mNumLevels, false);
+        for (CacheLevel level{1}; level < mNumLevels; ++level)
         {
-            mLowGpuLevels[level]
-                = levelMemoryOf(tiers[toSizeT(level)]) == LevelMemory::GPU && mPrecisions[level] == CachePrecision::LOW;
-        }
-        if (hasList)
-        {
-            if (auto const inPlace = readInPlaceLevelOf(tiers, precisions); inPlace.has_value())
-            {
-                mReadInPlace[*inPlace] = true;
-            }
+            mCompressedGpuLevels[level]
+                = levelMemoryOf(tiers[toSizeT(level)]) == LevelMemory::GPU && mFormats[level] != kNativeFormat;
         }
 
         // The pressure successor of every level: the base default (B1), or main's "next level" (M1).
         LevelSuccessors successors(mNumLevels, std::nullopt);
         if (hasList)
         {
-            successors = defaultEvictionSuccessors(mPrecisions);
+            successors = defaultEvictionSuccessors(mFormats);
         }
         else
         {
@@ -385,7 +387,7 @@ public:
                     entry = Transition{TransitionKind::kForbidden, LevelConversion::kRawCopy};
                     continue;
                 }
-                entry.op = conversionBetween(dst == kHotLevel, mPrecisions[dst], src == kHotLevel, mPrecisions[src]);
+                entry.op = conversionBetween(dst == kHotLevel, mFormats[dst], src == kHotLevel, mFormats[src]);
                 if (auto const& kind = overridden[index(src, dst)]; kind.has_value())
                 {
                     entry.kind = *kind;
@@ -570,8 +572,8 @@ private:
         }
         if (dst == kHotLevel)
         {
-            // B2: a HIGH page comes back lossless. Decoding a LOW page into level 0 is a method's cell.
-            return op == LevelConversion::kDecodeHigh ? TransitionKind::kReturn : TransitionKind::kForbidden;
+            // B2: a native-format page comes back lossless. Decoding a compressed page into level 0 is a method's cell.
+            return mFormats[src] == kNativeFormat ? TransitionKind::kReturn : TransitionKind::kForbidden;
         }
         if (op != LevelConversion::kRawCopy)
         {
@@ -579,7 +581,7 @@ private:
         }
         if (mReadInPlace[dst])
         {
-            return TransitionKind::kReturn; // B2: a LOW page is read where a plain copy brings it
+            return TransitionKind::kReturn; // B2: a compressed page is read where a plain copy brings it
         }
         // B3: main's prefetch, between two levels below the GPU.
         bool const belowGpu = levelMemoryOf(tiers[toSizeT(src)]) != LevelMemory::GPU
@@ -587,10 +589,10 @@ private:
         return belowGpu ? TransitionKind::kAlgorithm : TransitionKind::kForbidden;
     }
 
-    //! M1, M2: the kind of a pair that has a conversion when there is no precision list: what main's manager does
+    //! M1, M2: the kind of a pair that has a conversion when there is no format list: what main's manager does
     //! with its tier list.
-    [[nodiscard]] static TransitionKind plainTiersKind(
-        CacheLevel src, CacheLevel dst, LevelConversion op, std::optional<CacheLevel> successor) noexcept
+    [[nodiscard]] TransitionKind plainTiersKind(
+        CacheLevel src, CacheLevel dst, LevelConversion op, std::optional<CacheLevel> successor) const noexcept
     {
         if (dst > src)
         {
@@ -598,7 +600,8 @@ private:
             {
                 return TransitionKind::kAlgorithm;
             }
-            return op == LevelConversion::kEncodeLow ? TransitionKind::kBoth : TransitionKind::kPressure;
+            return (op == LevelConversion::kEncode && mFormats[dst] != kNativeFormat) ? TransitionKind::kBoth
+                                                                                      : TransitionKind::kPressure;
         }
         return dst == kHotLevel ? TransitionKind::kReturn : TransitionKind::kAlgorithm;
     }
@@ -642,7 +645,7 @@ private:
                 }
                 if (entry.op == LevelConversion::kUnsupported)
                 {
-                    throw std::invalid_argument(pair + ": the two levels hold different precisions and neither is "
+                    throw std::invalid_argument(pair + ": the two levels hold different formats and neither is "
                         + "level 0; that conversion does not exist yet"); // V2
                 }
                 returnEntries += entry.kind == TransitionKind::kReturn ? 1 : 0;
@@ -680,13 +683,13 @@ private:
                     + "defines how a request gets a page back (transition_cells)"); // V4
             }
         }
-        // V8: where memory pressure can send a page of level 0 into a LOW level, every level it can reach from
+        // V8: where memory pressure can send a page of level 0 into a compressed level, every level it can reach from
         // there returns to level 0 (a page a request still writes is never read in place). Not asked of a chain
         // that starts in a read-in-place level: only pages that are read there, or come back to where they are
         // read by the entries the matrix has, are taken along it (StorageManager::comesBackFrom).
         for (CacheLevel first{1}; first < mNumLevels; ++first)
         {
-            if (mPrecisions[first] != CachePrecision::LOW || !isPressure(mEntries[index(kHotLevel, first)].kind)
+            if (mFormats[first] == kNativeFormat || !isPressure(mEntries[index(kHotLevel, first)].kind)
                 || mReadInPlace[first])
             {
                 continue;
@@ -714,10 +717,10 @@ private:
                 level = next;
             }
         }
-        // V7: a low GPU level that no behaviour fills.
+        // V7: a compressed GPU level that no behaviour fills.
         for (CacheLevel dst{1}; dst < mNumLevels; ++dst)
         {
-            if (!mLowGpuLevels[dst])
+            if (!mCompressedGpuLevels[dst])
             {
                 continue;
             }
@@ -731,16 +734,16 @@ private:
             if (!filled)
             {
                 throw std::invalid_argument("cache level " + std::to_string(dst.value())
-                    + " is a low-precision GPU level that nothing fills: no pressure or algorithm entry leads into "
+                    + " is a compressed GPU level that nothing fills: no pressure or algorithm entry leads into "
                     + "it; configure a behaviour that defines one, or do not build the level");
             }
         }
     }
 
     CacheLevel mNumLevels{0};
-    TypedVec<CacheLevel, CachePrecision> mPrecisions;
+    TypedVec<CacheLevel, CacheFormat> mFormats;
     TypedVec<CacheLevel, bool> mReadInPlace;
-    TypedVec<CacheLevel, bool> mLowGpuLevels;
+    TypedVec<CacheLevel, bool> mCompressedGpuLevels;
     std::vector<Transition> mEntries; // row-major: [src][dst]
     LevelSuccessors mPressureSuccessors;
     TypedVec<CacheLevel, std::vector<CacheLevel>> mReturnTargets;

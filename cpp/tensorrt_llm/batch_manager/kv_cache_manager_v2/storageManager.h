@@ -148,6 +148,15 @@ public:
         std::shared_ptr<EventSink> eventSink = nullptr, float maxUtilForResume = 1.0f,
         Priority coldTierOffloadMinPriority = kDefaultColdTierOffloadMinPriority,
         std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt, bool enableStats = false);
+    // Multi-format overload: coldPageCodecs[f - 1] provides the codec for CacheFormat f >= 1.
+    StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
+        std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs,
+        std::optional<SwaScratchReuseConfig> swaScratchReuse = std::nullopt,
+        std::optional<BatchDesc> const& typicalBatch = std::nullopt, std::vector<BatchDesc> const& constraints = {},
+        std::optional<std::vector<float>> const& initialPoolRatio = std::nullopt,
+        std::shared_ptr<EventSink> eventSink = nullptr, float maxUtilForResume = 1.0f,
+        Priority coldTierOffloadMinPriority = kDefaultColdTierOffloadMinPriority,
+        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt, bool enableStats = false);
     ~StorageManager();
 
     StorageManager(StorageManager const&) = delete;
@@ -297,35 +306,48 @@ public:
         return mNumLocalityDomains;
     }
 
-    //! The GPU cache level whose committed attention pages a request reads where they are: the LOW level of the
-    //! GPU group of the precision list (readInPlaceLevelOf), if there is one. Such pages are locked at this level,
-    //! in the cold-page format, and are never restored to the hot level for reading.
+    //! All GPU cache levels whose committed attention pages are read in place (every non-hot GPU level with a
+    //! compressed format != kNativeFormat).
+    [[nodiscard]] std::vector<CacheLevel> const& readInPlaceLevels() const noexcept
+    {
+        return mReadInPlaceLevelList;
+    }
+
+    [[nodiscard]] bool hasReadInPlaceLevels() const noexcept
+    {
+        return !mReadInPlaceLevelList.empty();
+    }
+
+    [[nodiscard]] bool isReadInPlaceLevel(CacheLevel level) const noexcept
+    {
+        return level >= CacheLevel{0} && level < mReadInPlaceLevels.size() && mReadInPlaceLevels[level];
+    }
+
+    //! The first GPU read-in-place cache level, if any.
     [[nodiscard]] std::optional<CacheLevel> readInPlaceLevel() const noexcept
     {
-        return mReadInPlaceLevel;
+        return mReadInPlaceLevelList.empty() ? std::nullopt : std::optional<CacheLevel>{mReadInPlaceLevelList.front()};
     }
 
-    //! The level `page` is locked at, which is also where it goes when its request resumes: the read-in-place
-    //! level for a committed attention page that is at that level, or at a deeper level of the same precision
-    //! (a plain copy brings it up); the hot level for every other page, in particular for a page of a HIGH
-    //! level below the hot one. Without a read-in-place level this is the hot level and costs one branch.
-    //! When the read-in-place level cannot make room for a page that is not there yet, the lock fails as a
-    //! level-0 shortage does (batchedLockPages()); nothing is decoded into the hot level instead.
+    //! The level `page` is locked at, which is also where it goes when its request resumes: a read-in-place GPU
+    //! level for a committed attention page that is at that level or at a deeper level of the same format (a plain
+    //! copy brings it up); the hot level for every other page. Without any read-in-place level this is kHotLevel.
     [[nodiscard]] CacheLevel lockLevel(Page const& page) const
     {
-        return mReadInPlaceLevel.has_value() ? _inPlaceLockLevel(page) : kHotLevel;
+        return hasReadInPlaceLevels() ? _inPlaceLockLevel(page) : kHotLevel;
     }
 
-    //! Whether committed full pages of this life cycle are read at the read-in-place level: there is such a
-    //! level, the life cycle is of a kind that is read there (isReadInPlaceKind) and it holds pages at that
-    //! level. The page-independent part of lockLevel().
+    //! Whether committed full pages of `lifeCycle` are read in place at `level`.
+    [[nodiscard]] bool isReadInPlaceLifeCycle(CacheLevel level, LifeCycleId lifeCycle) const;
+
+    //! Whether committed full pages of `lifeCycle` are read in place at any read-in-place GPU level.
     [[nodiscard]] bool isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const;
 
     //! The kind part of isReadInPlaceLifeCycle(): every full-attention life cycle (no sliding window, not
     //! recurrent state) without a sparse pool. Pool groups below level 0 never mix the two kinds.
     [[nodiscard]] bool isReadInPlaceKind(LifeCycleId lifeCycle) const
     {
-        return mReadInPlaceLevel.has_value() && mReadInPlaceKind.at(lifeCycle);
+        return hasReadInPlaceLevels() && mReadInPlaceKind.at(lifeCycle);
     }
 
     //! The kinds of isReadInPlaceKind() from a configuration alone (the manager and planVirtualLevels() use it):
@@ -388,7 +410,7 @@ public:
     //! Whether a running request can have a committed full page of this life cycle locked at `level`.
     [[nodiscard]] bool canLockAt(CacheLevel level, LifeCycleId lifeCycle) const
     {
-        return level == kHotLevel || (mReadInPlaceLevel == level && isReadInPlaceLifeCycle(lifeCycle));
+        return level == kHotLevel || isReadInPlaceLifeCycle(level, lifeCycle);
     }
 
     // ---- Counters of what changed level, and why -------------------------------------------------
@@ -467,17 +489,23 @@ public:
 
     // ---- Level table (virtualLevels.h) ----------------------------------------
 
-    //! Whether KVCacheManagerConfig::levelPrecisions was given.
+    //! Whether KVCacheManagerConfig::levelFormats was given.
     [[nodiscard]] bool hasVirtualLevels() const noexcept
     {
         return mHasVirtualLevels;
     }
 
-    //! Precision class of a level. Level 0 is HIGH. With the level table off this is a label only: every level
-    //! below the first reports LOW if a cold-page codec was given to the manager and HIGH if not.
-    [[nodiscard]] CachePrecision cachePrecision(CacheLevel level) const
+    //! Storage format ID of a level. Level 0 is kNativeFormat (0). With the level table off, levels below the first
+    //! report format 1 if a cold-page codec was given to the manager and format 0 otherwise.
+    [[nodiscard]] CacheFormat cacheFormat(CacheLevel level) const
     {
-        return mLevelPrecision.at(level);
+        return mLevelFormat.at(level);
+    }
+
+    //! Number of distinct format slots allocated (0..numFormats()-1).
+    [[nodiscard]] size_t numFormats() const noexcept
+    {
+        return mColdLayouts.size();
     }
 
     [[nodiscard]] LevelMemory levelMemory(CacheLevel level) const
@@ -485,10 +513,10 @@ public:
         return levelMemoryOf(cacheTier(level));
     }
 
-    //! The memory and the precision of `level`.
+    //! The memory and storage format of `level`.
     [[nodiscard]] VirtualLevel virtualLevel(CacheLevel level) const
     {
-        return VirtualLevel{levelMemory(level), cachePrecision(level)};
+        return VirtualLevel{levelMemory(level), cacheFormat(level)};
     }
 
     //! Whether pages at `level` count as being on the GPU: level 0, or with the level table on any level of the
@@ -958,12 +986,12 @@ private:
     //! The layout of a level below the first.
     [[nodiscard]] ColdLayout& coldLayout(CacheLevel level)
     {
-        return *mColdLayouts[static_cast<size_t>(mLevelPrecision[level])];
+        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
     }
 
     [[nodiscard]] ColdLayout const& coldLayout(CacheLevel level) const
     {
-        return *mColdLayouts[static_cast<size_t>(mLevelPrecision[level])];
+        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
     }
 
     //! Constructor steps, one cold layout at a time.
@@ -1003,10 +1031,9 @@ private:
     std::shared_ptr<EventSink> mEventSink;
     Priority mColdTierOffloadMinPriority;
     LifeCyclePoolGroupMapping mHotPoolGroupMapping;
-    // Level table: whether a precision list was given, and the precision class of every level (a label for the
-    // levels below the first when it was not).
+    // Level table: whether a format list was given, and the storage format ID of every level.
     bool mHasVirtualLevels{false};
-    TypedVec<CacheLevel, CachePrecision> mLevelPrecision;
+    TypedVec<CacheLevel, CacheFormat> mLevelFormat;
     std::unordered_map<LayerId, std::vector<LifeCycleId>> mLayerToLifeCycleIds;
 
     // slot-to-page-index scale factors: [lcId][poolIdx]
@@ -1021,7 +1048,7 @@ private:
     // One cold layout per precision class that has a level; each owns its codec (HIGH: the lossless default one,
     // LOW: the configured one) and outlives the storage and staging resources declared below. With the level
     // table off exactly one exists, built from the codec the manager was given, or the default one.
-    std::array<std::optional<ColdLayout>, kNumCachePrecisions> mColdLayouts;
+    std::vector<std::optional<ColdLayout>> mColdLayouts;
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
@@ -1153,7 +1180,8 @@ private:
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
-    std::optional<CacheLevel> mReadInPlaceLevel;          // readInPlaceLevel()
+    TypedVec<CacheLevel, bool> mReadInPlaceLevels;        // isReadInPlaceLevel()
+    std::vector<CacheLevel> mReadInPlaceLevelList;        // readInPlaceLevels()
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.

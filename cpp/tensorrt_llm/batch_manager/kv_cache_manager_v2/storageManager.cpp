@@ -291,12 +291,38 @@ bool StorageManager::submitColdPageCodec(
 // StorageManager
 // ---------------------------------------------------------------------------
 
+namespace
+{
+std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleStorageCodec(
+    std::unique_ptr<IKvCacheColdPageCodec> codec)
+{
+    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
+    if (codec != nullptr)
+    {
+        codecs.push_back(std::move(codec));
+    }
+    return codecs;
+}
+} // namespace
+
 StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec, std::optional<SwaScratchReuseConfig> swaScratchReuse,
     std::optional<BatchDesc> const& typicalBatch, std::vector<BatchDesc> const& constraints,
     std::optional<std::vector<float>> const& initialPoolRatio, std::shared_ptr<EventSink> eventSink,
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
+    : StorageManager(lifeCycles, config, tokensPerBlock, wrapSingleStorageCodec(std::move(coldPageCodec)),
+          std::move(swaScratchReuse), typicalBatch, constraints, initialPoolRatio, std::move(eventSink),
+          maxUtilForResume, coldTierOffloadMinPriority, coldTypicalBatch, enableStats)
+{
+}
+
+StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfig const& config, int tokensPerBlock,
+    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs,
+    std::optional<SwaScratchReuseConfig> swaScratchReuse, std::optional<BatchDesc> const& typicalBatch,
+    std::vector<BatchDesc> const& constraints, std::optional<std::vector<float>> const& initialPoolRatio,
+    std::shared_ptr<EventSink> eventSink, float maxUtilForResume, Priority coldTierOffloadMinPriority,
+    std::optional<BatchDesc> const& coldTypicalBatch, bool enableStats)
     : mEnableStats(enableStats)
     , mTokensPerBlock(tokensPerBlock)
     , mLifeCycles(lifeCycles)
@@ -305,53 +331,79 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     , mHotPoolGroupMapping(config.lifeCycleGrouping())
     , mSwaScratchReuse(std::move(swaScratchReuse))
 {
-    // Precision class of every level, and which cold layouts exist (virtualLevels.h).
-    bool const codecGiven = coldPageCodec != nullptr;
-    auto const layoutIndex = [](CachePrecision precision) { return static_cast<size_t>(precision); };
-    mHasVirtualLevels = !config.levelPrecisions.empty();
-    mLevelPrecision = TypedVec<CacheLevel, CachePrecision>(config.cacheTiers.size(), CachePrecision::HIGH);
-    std::array<bool, kNumCachePrecisions> layoutUsed{};
+    // Storage format of every level, and which cold layouts exist (virtualLevels.h).
+    mHasVirtualLevels = !config.levelFormats.empty();
+    mLevelFormat = TypedVec<CacheLevel, CacheFormat>(config.cacheTiers.size(), kNativeFormat);
+    std::vector<bool> layoutUsed;
     if (mHasVirtualLevels)
     {
-        if (config.levelPrecisions.size() != config.cacheTiers.size()
-            || config.levelPrecisions[kHotLevel] != CachePrecision::HIGH)
+        if (config.levelFormats.size() != config.cacheTiers.size()
+            || config.levelFormats[kHotLevel] != kNativeFormat)
         {
-            throw std::invalid_argument("cache precisions: one entry per cache tier, the first one HIGH");
+            throw std::invalid_argument("level_formats: one entry per cache tier, the first one native (0)");
         }
+        CacheFormat maxFormat = kNativeFormat;
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            mLevelPrecision[level] = config.levelPrecisions[level];
-            layoutUsed[layoutIndex(mLevelPrecision[level])] = true;
+            CacheFormat const fmt = config.levelFormats[level];
+            if (fmt < kNativeFormat)
+            {
+                throw std::invalid_argument("level_formats: cache format must be non-negative");
+            }
+            mLevelFormat[level] = fmt;
+            maxFormat = std::max(maxFormat, fmt);
         }
-        if (layoutUsed[layoutIndex(CachePrecision::LOW)] && !codecGiven)
+        layoutUsed.assign(static_cast<size_t>(maxFormat) + 1, false);
+        for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            throw std::invalid_argument("A LOW precision cache level needs a cold-page codec");
+            layoutUsed[static_cast<size_t>(mLevelFormat[level])] = true;
         }
-        if (!layoutUsed[layoutIndex(CachePrecision::LOW)] && codecGiven)
+        for (size_t f = 1; f < layoutUsed.size(); ++f)
         {
-            // Not a warning: whoever passed the codec would go on believing that pages are stored through it.
-            throw std::invalid_argument("A cold-page codec was given but no cache level is LOW precision");
+            bool const hasCodec = (f - 1) < coldPageCodecs.size() && coldPageCodecs[f - 1] != nullptr;
+            if (layoutUsed[f] && !hasCodec)
+            {
+                throw std::invalid_argument(
+                    "Cache format " + std::to_string(f) + " needs a registered cold-page codec");
+            }
+        }
+        for (size_t idx = 0; idx < coldPageCodecs.size(); ++idx)
+        {
+            size_t const f = idx + 1;
+            if (coldPageCodecs[idx] != nullptr && (f >= layoutUsed.size() || !layoutUsed[f]))
+            {
+                throw std::invalid_argument(
+                    "A cold-page codec was given for format " + std::to_string(f) + " but no cache level uses it");
+            }
+        }
+        mColdLayouts.resize(layoutUsed.size());
+        if (layoutUsed[0])
+        {
+            mColdLayouts[0].emplace(createDefaultKvCacheColdPageCodec());
+        }
+        for (size_t f = 1; f < layoutUsed.size(); ++f)
+        {
+            if (layoutUsed[f])
+            {
+                mColdLayouts[f].emplace(std::move(coldPageCodecs[f - 1]));
+            }
         }
     }
     else
     {
-        // Level table off: one layout for every level below the first, from the codec that was given or else the
-        // default one. It is built even without such a level, as before. The label keeps two invariants in both
-        // modes: the HIGH layout's codec is the default lossless one, the LOW layout's codec is the caller's.
-        CachePrecision const legacyPrecision = codecGiven ? CachePrecision::LOW : CachePrecision::HIGH;
+        if (coldPageCodecs.size() > 1)
+        {
+            throw std::invalid_argument("Multiple cold-page codecs require level_formats");
+        }
+        bool const codecGiven = !coldPageCodecs.empty() && coldPageCodecs[0] != nullptr;
+        CacheFormat const legacyFormat = codecGiven ? 1 : kNativeFormat;
         for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
         {
-            mLevelPrecision[level] = legacyPrecision;
+            mLevelFormat[level] = legacyFormat;
         }
-        layoutUsed[layoutIndex(legacyPrecision)] = true;
-    }
-    if (layoutUsed[layoutIndex(CachePrecision::HIGH)])
-    {
-        mColdLayouts[layoutIndex(CachePrecision::HIGH)].emplace(createDefaultKvCacheColdPageCodec());
-    }
-    if (layoutUsed[layoutIndex(CachePrecision::LOW)])
-    {
-        mColdLayouts[layoutIndex(CachePrecision::LOW)].emplace(std::move(coldPageCodec));
+        mColdLayouts.resize(static_cast<size_t>(legacyFormat) + 1);
+        mColdLayouts[static_cast<size_t>(legacyFormat)].emplace(
+            codecGiven ? std::move(coldPageCodecs[0]) : createDefaultKvCacheColdPageCodec());
     }
     mLayerToLifeCycleIds = config.layerToLifeCycleIds();
     mSlotToPageIndices = computeSlotToPageIndices(config);
@@ -360,19 +412,25 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // their page sizes. Nothing may read a cold level before then.
     TLLM_CHECK(appendLevelSlotDescList(config.slotDescList) == kHotLevel);
 
-    // The read-in-place level (the LOW level of the GPU group of the precision list) and the life cycles that are
-    // read there. Known before the cold layouts are grouped: a pool group below level 0 never mixes life cycles
+    // The read-in-place GPU levels (every non-hot GPU level with format != kNativeFormat) and the life cycles that
+    // are read there. Known before the cold layouts are grouped: a pool group below level 0 never mixes life cycles
     // that are read in place with life cycles that are not.
     std::vector<CacheTier> levelTiers;
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
     {
         levelTiers.push_back(cacheTierOf(config.cacheTiers[level]));
     }
-    if (mHasVirtualLevels)
+    mReadInPlaceLevels = mHasVirtualLevels
+        ? readInPlaceLevelsOf(levelTiers, config.levelFormats.raw())
+        : TypedVec<CacheLevel, bool>(config.cacheTiers.size(), false);
+    for (CacheLevel level{1}; level < mReadInPlaceLevels.size(); ++level)
     {
-        mReadInPlaceLevel = readInPlaceLevelOf(levelTiers, config.levelPrecisions.raw());
+        if (mReadInPlaceLevels[level])
+        {
+            mReadInPlaceLevelList.push_back(level);
+        }
     }
-    if (mReadInPlaceLevel.has_value())
+    if (hasReadInPlaceLevels())
     {
         mReadInPlaceKind = readInPlaceKinds(mLifeCycles, config.slotDescList, config.lifeCycleGrouping());
     }
@@ -568,35 +626,74 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // at least the slots level 0 would give them with the whole budget, as floors, and the configured low-precision
     // share splits only the remaining compressible GPU budget between gpu.hi and gpu.lo so the total stays as
     // configured.
-    std::optional<size_t> readInPlaceQuota;
-    std::optional<CacheLevel> gpuReadLevel;
-    TypedVec<LifeCycleId, bool> readThere = mReadInPlaceKind;
+    TypedVec<CacheLevel, std::optional<size_t>> readInPlaceQuotas(config.cacheTiers.size(), std::nullopt);
+    std::vector<CacheLevel> gpuReadLevels;
+    for (CacheLevel const lv : mReadInPlaceLevelList)
+    {
+        if (std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[lv]))
+        {
+            gpuReadLevels.push_back(lv);
+        }
+    }
+    TypedVec<LifeCycleId, bool> readThere(numLifeCycles(), false);
     TypedVec<PoolGroupIndex, bool> readPoolGroup;
     auto hotTierConfig = config.cacheTiers[kHotLevel];
     auto whole = std::get<GpuCacheTierConfig>(hotTierConfig);
     TypedVec<PoolGroupIndex, SlotCount> hotFloors;
-    if (mReadInPlaceLevel.has_value()
-        && std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[*mReadInPlaceLevel]))
+    auto const distributeReadQuota = [&](size_t totalReadBytes)
     {
-        CacheLevel const readLevel = *mReadInPlaceLevel;
+        size_t origTotal = 0;
+        for (CacheLevel const lv : gpuReadLevels)
+        {
+            origTotal += cacheTierQuota(config.cacheTiers[lv]);
+        }
+        size_t remaining = totalReadBytes;
+        for (size_t idx = 0; idx < gpuReadLevels.size(); ++idx)
+        {
+            CacheLevel const lv = gpuReadLevels[idx];
+            size_t const orig = cacheTierQuota(config.cacheTiers[lv]);
+            size_t share = (idx + 1 == gpuReadLevels.size())
+                ? remaining
+                : (origTotal > 0 ? roundDown(static_cast<size_t>(static_cast<double>(totalReadBytes)
+                                                 * (static_cast<double>(orig) / static_cast<double>(origTotal))),
+                                       gpuGranularity)
+                                 : 0);
+            share = std::min(share, remaining);
+            readInPlaceQuotas[lv] = share;
+            remaining -= share;
+        }
+    };
+    if (!gpuReadLevels.empty())
+    {
         hotFloors = mHotMinSlots;
         readPoolGroup.resize(slotSizeLists.size(), false);
-        gpuReadLevel = readLevel;
         size_t const hotQuota = cacheTierQuota(hotTierConfig);
-        size_t const readQuota = cacheTierQuota(config.cacheTiers[readLevel]);
-        whole.quota = hotQuota + readQuota;
-        auto const wholeSlots = computeSlotCountForLevel(whole, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
-            hotSecondBudget, mFixedSlots, mNumLocalityDomains);
-        if (toSizeT(readLevel) < config.levelSkippedLayerGroups.size())
+        size_t totalReadQuota = 0;
+        for (CacheLevel const lv : gpuReadLevels)
         {
-            for (int layerGroup : config.levelSkippedLayerGroups[toSizeT(readLevel)])
+            totalReadQuota += cacheTierQuota(config.cacheTiers[lv]);
+            TypedVec<LifeCycleId, bool> lvRead = mReadInPlaceKind;
+            if (toSizeT(lv) < config.levelSkippedLayerGroups.size())
             {
-                if (layerGroup >= 0 && layerGroup < numLifeCycles().value())
+                for (int layerGroup : config.levelSkippedLayerGroups[toSizeT(lv)])
                 {
-                    readThere[LifeCycleId{layerGroup}] = false;
+                    if (layerGroup >= 0 && layerGroup < numLifeCycles().value())
+                    {
+                        lvRead[LifeCycleId{layerGroup}] = false;
+                    }
+                }
+            }
+            for (LifeCycleId lc{0}; lc < numLifeCycles(); ++lc)
+            {
+                if (lvRead[lc])
+                {
+                    readThere[lc] = true;
                 }
             }
         }
+        whole.quota = hotQuota + totalReadQuota;
+        auto const wholeSlots = computeSlotCountForLevel(whole, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
+            hotSecondBudget, mFixedSlots, mNumLocalityDomains);
         for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
         {
             if (readThere[lifeCycle])
@@ -618,6 +715,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         size_t const wholeAligned = roundDown(whole.quota, gpuGranularity);
         size_t const needed = minQuotaForLevel(slotSizeLists, gpuGranularity, mHotMinSlots, hotSecondBudget);
         size_t const held = roundUp(hotQuota, gpuGranularity);
+        size_t assignedReadTotal = totalReadQuota;
         if (needed > held)
         {
             size_t const nonReadBytes = hasNonReadPoolGroup
@@ -626,8 +724,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             if (hasNonReadPoolGroup && nonReadBytes > 0 && whole.quota > 0 && wholeAligned > nonReadBytes)
             {
                 size_t const compressibleBudget = wholeAligned - nonReadBytes;
-                double const lowShare = static_cast<double>(readQuota) / static_cast<double>(whole.quota);
-                size_t const minReadQuota = readQuota > 0 ? std::min(compressibleBudget, gpuGranularity) : 0;
+                double const lowShare = static_cast<double>(totalReadQuota) / static_cast<double>(whole.quota);
+                size_t const minReadQuota = totalReadQuota > 0
+                    ? std::min(compressibleBudget, gpuGranularity * gpuReadLevels.size())
+                    : 0;
                 size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
                 if (targetReadQuota < minReadQuota && compressibleBudget >= minReadQuota + gpuGranularity)
                 {
@@ -638,31 +738,32 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 if (newHotQuota > hotQuota)
                 {
                     std::get<GpuCacheTierConfig>(hotTierConfig).quota = newHotQuota;
-                    readInPlaceQuota = newReadQuota;
+                    assignedReadTotal = newReadQuota;
+                    distributeReadQuota(assignedReadTotal);
                     TLLM_LOG_INFO(
-                        "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place at cache "
-                        "level %d; remaining %zu compressible bytes split gpu.hi=%zu / gpu.lo=%zu",
-                        nonReadBytes, readLevel.value(), compressibleBudget, newHotQuota, newReadQuota);
+                        "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place; "
+                        "remaining %zu compressible bytes split hot=%zu / compressed_gpu=%zu",
+                        nonReadBytes, compressibleBudget, newHotQuota, newReadQuota);
                 }
             }
             size_t const curHot = roundUp(cacheTierQuota(hotTierConfig), gpuGranularity);
             if (needed > curHot)
             {
-                size_t const curRead = readInPlaceQuota.value_or(readQuota);
-                size_t const moved = std::min(needed - curHot, curRead);
+                size_t const moved = std::min(needed - curHot, assignedReadTotal);
                 std::get<GpuCacheTierConfig>(hotTierConfig).quota = curHot + moved;
-                readInPlaceQuota = curRead - moved;
+                assignedReadTotal -= moved;
+                distributeReadQuota(assignedReadTotal);
                 TLLM_LOG_INFO(
-                    "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place at cache "
-                    "level %d: %zu bytes of that level's quota of %zu move to level 0",
-                    readLevel.value(), moved, curRead);
+                    "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place: "
+                    "%zu bytes of compressed GPU quota move to level 0",
+                    moved);
             }
         }
     }
     // From the descriptors: the level's storage does not exist yet.
     auto gpuSlotCounts = computeSlotCountForLevel(hotTierConfig, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
         hotSecondBudget, mFixedSlots, mNumLocalityDomains);
-    if (gpuReadLevel.has_value())
+    if (!gpuReadLevels.empty())
     {
         if (auto const* hotGpu = std::get_if<GpuCacheTierConfig>(&hotTierConfig);
             hotGpu != nullptr && hotGpu->hotWindowSlots.has_value() && *hotGpu->hotWindowSlots > 0)
@@ -683,7 +784,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             {
                 gpuSlotCounts = std::move(capped);
                 std::get<GpuCacheTierConfig>(hotTierConfig).quota = cappedCost;
-                readInPlaceQuota = wholeAligned - cappedCost;
+                distributeReadQuota(wholeAligned - cappedCost);
             }
         }
     }
@@ -829,16 +930,18 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // it at level 0 in the low-precision page), main's split of the GPU budget gives the other layer groups a larger
     // share than one of high pages does. Those pool groups grow to that share at level 0 too (main's high window pool
     // left out: not less than main gives them), out of the read-in-place level's quota when it keeps its floors.
-    bool const algorithmFillsReadLevel = gpuReadLevel.has_value()
+    std::optional<CacheLevel> const primaryReadLevel
+        = gpuReadLevels.empty() ? std::nullopt : std::optional<CacheLevel>{gpuReadLevels.front()};
+    bool const algorithmFillsReadLevel = primaryReadLevel.has_value()
         && std::any_of(config.transitionCells.begin(), config.transitionCells.end(),
             [&](LevelTransitionCell const& cell)
             {
-                return cell.src == kHotLevel.value() && cell.dst == gpuReadLevel->value()
+                return cell.src == kHotLevel.value() && cell.dst == primaryReadLevel->value()
                     && (cell.kind == TransitionKind::kAlgorithm || cell.kind == TransitionKind::kBoth);
             });
     if (algorithmFillsReadLevel && ratioSlots.has_value())
     {
-        auto const& readLayout = coldLayout(*gpuReadLevel);
+        auto const& readLayout = coldLayout(*primaryReadLevel);
         auto bytes = slotsToBytes(*ratioSlots, gpuGranularity, sparsePools);
         for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
         {
@@ -867,9 +970,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         }
         size_t const grown = minQuotaForLevel(slotSizeLists, gpuGranularity, after, hotSecondBudget)
             - minQuotaForLevel(slotSizeLists, gpuGranularity, before, hotSecondBudget);
-        size_t const readQuota = readInPlaceQuota.value_or(cacheTierQuota(config.cacheTiers[*gpuReadLevel]));
+        size_t const readQuota
+            = readInPlaceQuotas[*primaryReadLevel].value_or(cacheTierQuota(config.cacheTiers[*primaryReadLevel]));
         size_t const readFloor
-            = minQuotaForLevel(readLayout.slotSizeLists, gpuGranularity, coldMinSlots(*gpuReadLevel));
+            = minQuotaForLevel(readLayout.slotSizeLists, gpuGranularity, coldMinSlots(*primaryReadLevel));
         if (grown > 0 && grown + readFloor <= readQuota)
         {
             for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
@@ -880,11 +984,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     mHotMinSlots[pgIdx] = after[pgIdx];
                 }
             }
-            readInPlaceQuota = readQuota - grown;
+            readInPlaceQuotas[*primaryReadLevel] = readQuota - grown;
             TLLM_LOG_INFO(
                 "KVCacheManagerV2: level 0 gives the layer groups never read in place at cache level %d the share of "
                 "main's mixed split: %zu bytes of that level's quota of %zu move to level 0",
-                gpuReadLevel->value(), grown, readQuota);
+                primaryReadLevel->value(), grown, readQuota);
         }
     }
 
@@ -900,9 +1004,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                                            : projectPoolGroupRatio(kHotLevel, level, lifeCycleRatio);
         // The read-in-place level's quota less what level 0 took of it for the layer groups never read there.
         auto tierConfig = config.cacheTiers[level];
-        if (readInPlaceQuota.has_value() && level == *mReadInPlaceLevel)
+        if (readInPlaceQuotas[level].has_value())
         {
-            std::get<GpuCacheTierConfig>(tierConfig).quota = *readInPlaceQuota;
+            std::get<GpuCacheTierConfig>(tierConfig).quota = *readInPlaceQuotas[level];
         }
         // No second budget: a cold group is a single pool holding whatever the codec packs
         // into it, dense and sparse buffers alike, so its quota pays for all of it.
@@ -946,11 +1050,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
         client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
     }
-    // The transition matrix: who may take each ordered pair of levels. Always built. Without a precision list it
+    // The transition matrix: who may take each ordered pair of levels. Always built. Without a format list it
     // is generated from the labels of the levels: every chain is "the next level" and every return ends at level
     // 0, which is what the manager did before it had a matrix.
     mTransitions = LevelTransitionMatrix(levelTiers,
-        mHasVirtualLevels ? config.levelPrecisions.raw() : std::vector<CachePrecision>{}, mLevelPrecision.raw(),
+        mHasVirtualLevels ? config.levelFormats.raw() : std::vector<CacheFormat>{}, mLevelFormat.raw(),
         mHasVirtualLevels ? config.transitionCells : std::vector<LevelTransitionCell>{});
     // Where the pages evicted from each level fall: the kPressure / kBoth entry of its row.
     mEvictNext = mTransitions.pressureSuccessors();
@@ -1018,8 +1122,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             static constexpr char const* kGroupNames[] = {"gpu", "host", "disk"};
             VirtualLevel const virtualLevelOf = virtualLevel(level);
             chains += (level == kHotLevel ? "" : "; ") + std::to_string(level.value()) + " "
-                + kGroupNames[static_cast<int>(virtualLevelOf.memory)]
-                + (virtualLevelOf.precision == CachePrecision::HIGH ? ".hi -> " : ".lo -> ")
+                + kGroupNames[static_cast<int>(virtualLevelOf.memory)] + ".fmt"
+                + std::to_string(virtualLevelOf.format) + " -> "
                 + (mEvictNext[level].has_value() ? std::to_string(mEvictNext[level]->value()) : std::string("drop"));
             // The pressure entries a page has to name (kPagePressure), after the successor.
             auto const& targets = mTransitions.pressureTargets(level);
@@ -1043,7 +1147,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
     {
-        if (mReadInPlaceLevel == level)
+        if (isReadInPlaceLevel(level))
         {
             TLLM_LOG_INFO("[kvCacheManagerV2] cache tier %d: committed attention pages are read in place",
                 static_cast<int>(level.value()));
@@ -1171,7 +1275,7 @@ void StorageManager::groupColdLayout(ColdLayout& layout)
     // first, a layer group that is not read in place can then be given no slots (levelSkippedLayerGroups) without
     // taking a layer group that is read in place with it, and the other way round. Without a read-in-place level
     // the grouping is as before.
-    bool const splitByReadKind = mReadInPlaceLevel.has_value();
+    bool const splitByReadKind = hasReadInPlaceLevels();
     std::map<std::tuple<ReusePolicy, size_t, bool>, PoolGroupIndex> coldGroupByPageBytes;
     for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
     {
@@ -2519,11 +2623,19 @@ bool StorageManager::comesBackFrom(Page const& page, CacheLevel level) const
     return lock == level || mTransitions.at(level, lock).kind == TransitionKind::kReturn;
 }
 
+bool StorageManager::isReadInPlaceLifeCycle(CacheLevel level, LifeCycleId lifeCycle) const
+{
+    return isReadInPlaceLevel(level) && isReadInPlaceKind(lifeCycle) && holdsLayerGroup(level, lifeCycle);
+}
+
 bool StorageManager::isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const
 {
-    // Of a kind that is read there (decided once at construction), and its layer group has slots at the
-    // read-in-place level (levelSkippedLayerGroups can take them away).
-    return isReadInPlaceKind(lifeCycle) && holdsLayerGroup(*mReadInPlaceLevel, lifeCycle);
+    if (!isReadInPlaceKind(lifeCycle))
+    {
+        return false;
+    }
+    return std::any_of(mReadInPlaceLevelList.begin(), mReadInPlaceLevelList.end(),
+        [&](CacheLevel lv) { return holdsLayerGroup(lv, lifeCycle); });
 }
 
 CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) const
@@ -2532,16 +2644,15 @@ CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) 
     {
         return kHotLevel;
     }
-    if (mReadInPlaceLevel == level && isReadInPlaceLifeCycle(lifeCycle))
+    if (isReadInPlaceLifeCycle(level, lifeCycle))
     {
         return level; // read where it is
     }
-    // The kReturn entries of the row, in order: the read-in-place level (reached by a plain copy, so from a deeper
-    // level of the same representation) for a life cycle that is read there, else level 0. A page of a HIGH level
-    // below level 0 (lossless) has no entry to the read-in-place level and goes back to level 0.
+    // The kReturn entries of the row, in order: a read-in-place GPU level (reached by a plain copy from a deeper
+    // level of the same format) for a life cycle that is read there, else level 0.
     for (CacheLevel const target : mTransitions.returnTargets(level))
     {
-        if (target == kHotLevel || (mReadInPlaceLevel == target && isReadInPlaceLifeCycle(lifeCycle)))
+        if (target == kHotLevel || isReadInPlaceLifeCycle(target, lifeCycle))
         {
             return target;
         }
@@ -2551,12 +2662,8 @@ CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) 
 
 CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 {
-    // Only committed attention pages are read in place: a request writes into its uncommitted pages, and
-    // recurrent state is copied into the request before use, so both need the hot representation.
-    // A page above the read-in-place level stays where it is: only an algorithm's transfer puts it there.
-    // The one uncommitted page that is locked like a committed one is a page reserved for a block that arrives
-    // from a peer (UncommittedPage::incoming, KvCache::resizeWithIncomingLevels): the request does not write into it.
-    if (page.cacheLevel < *mReadInPlaceLevel
+    // Only committed attention pages (and incoming disagg pages) are read in place.
+    if (page.cacheLevel == kHotLevel
         || (!page.isCommitted() && !static_cast<UncommittedPage const&>(page).incoming))
     {
         return kHotLevel;
@@ -2601,7 +2708,7 @@ std::vector<LifeCycleId> StorageManager::transferableLayerGroups(CacheLevel dstL
     for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
     {
         if (!mLifeCycles.isSsm(lifeCycle) && holdsLayerGroup(dstLevel, lifeCycle)
-            && (mReadInPlaceLevel != dstLevel || isReadInPlaceLifeCycle(lifeCycle)))
+            && (!isReadInPlaceLevel(dstLevel) || isReadInPlaceLifeCycle(dstLevel, lifeCycle)))
         {
             layerGroups.push_back(lifeCycle);
         }
@@ -3725,9 +3832,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         std::set<std::pair<std::string, int>> emittedCacheLevelUpdates;
         bool const emitCacheLevelUpdates
             = updateSrc && !defrag && srcLevel != dstLevel && static_cast<bool>(mEventSink);
-        LevelConversion const pairConversion = conversion(dstLevel, srcLevel);
-        bool const changesPrecision
-            = pairConversion == LevelConversion::kEncodeLow || pairConversion == LevelConversion::kDecodeLow;
+        bool const changesFormat = cacheFormat(srcLevel) != cacheFormat(dstLevel);
         // Source slot event merged with a pending write-through, per (source event, pending write).
         std::vector<std::pair<std::pair<CUevent, CUevent>, CachedCudaEvent>> mergedPendingWrites;
         for (std::size_t i = 0; i < srcPages.size(); ++i)
@@ -3737,13 +3842,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 bool wasScheduled = srcPages.at(i)->scheduledForEviction();
                 if (wasScheduled)
                     excludeFromEviction(*srcPages.at(i));
-                // Level table: a retained disk copy holds the page in the precision of its disk level. Once the
-                // page lives in a level of the other precision it can never take that copy back (it would have to
-                // return through level 0 into that chain with the old bytes), so the copy is released here.
+                // Level table: a retained disk copy holds the page in the format of its disk level. Once the
+                // page lives in a level of another format it can never take that copy back, so release it here.
                 if (mHasVirtualLevels && !defrag && dstLevel != kHotLevel && !mRetainedByPage.empty())
                 {
                     if (auto kept = mRetainedByPage.find(srcPages.at(i).get()); kept != mRetainedByPage.end()
-                        && cachePrecision(kept->second->level) != cachePrecision(dstLevel))
+                        && cacheFormat(kept->second->level) != cacheFormat(dstLevel))
                     {
                         eraseRetainedCopy(kept->second);
                         ++mDiskCopyCounters.reclaimed;
@@ -3772,9 +3876,9 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // retained disk copy.
                 Slot srcSlot = srcPages.at(i)->exchangeSlot(std::move(dstSlots.at(i)));
                 srcPages.at(i)->cacheLevel = dstLevel;
-                if (changesPrecision)
+                if (changesFormat)
                 {
-                    // The page's own pressure target names a chain of the precision it had.
+                    // The page's own pressure target names a chain of the format it had.
                     srcPages.at(i)->mPressureTarget = -1;
                 }
                 if (srcSlotReady.has_value())

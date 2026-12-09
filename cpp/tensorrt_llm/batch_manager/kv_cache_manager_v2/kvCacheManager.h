@@ -161,9 +161,12 @@ class KvCacheManager : public std::enable_shared_from_this<KvCacheManager>
 {
 public:
     // coldPageCodec is consumed when construction is invoked, including when construction throws; nullptr selects
-    // the default lossless codec.
+    // the default lossless codec. For multi-format level tables (format 1, 2, ...), pass coldPageCodecs where
+    // entry (f - 1) provides the codec for CacheFormat f.
     explicit KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink = nullptr,
         std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec = nullptr);
+    KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
+        std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs);
     ~KvCacheManager();
 
     KvCacheManager(KvCacheManager const&) = delete;
@@ -802,8 +805,8 @@ private:
 
     // Current per-pool-group utilization ratios for the hot and cold representations.
     TypedVec<PoolGroupIndex, float> _currentHotRatio() const;
-    //! Average ratio list of the levels below the first that have this precision (they share one pool grouping).
-    TypedVec<PoolGroupIndex, float> _currentColdRatios(CachePrecision precision) const;
+    //! Average ratio list of the levels below the first that have this format (they share one pool grouping).
+    TypedVec<PoolGroupIndex, float> _currentColdRatios(CacheFormat format) const;
 
     KVCacheManagerConfig mConfig;
     LifeCycleRegistry mLifeCycles;
@@ -843,9 +846,9 @@ private:
     MovingAverage mAvgPromptLength;
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
-    // One list per precision: HIGH and LOW levels below the first have different pool groupings. Without a level
-    // table every such level has one precision label and only that entry is read.
-    std::array<TypedVec<PoolGroupIndex, float>, kNumCachePrecisions> mTargetRatioListCold;
+    // One list per format ID (0 = native, 1..K = compressed formats). Without a level table every level below
+    // the first shares one format label and only that entry is read.
+    std::vector<TypedVec<PoolGroupIndex, float>> mTargetRatioListCold;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};

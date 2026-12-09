@@ -28,7 +28,7 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     BufferConfig,
-    CachePrecision,
+    NATIVE_FORMAT,
     GpuCacheTierConfig,
     HostCacheTierConfig,
     KVCacheManager,
@@ -45,7 +45,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 TOKENS_PER_BLOCK = 4
 PAGE_BYTES = 1 << 20
 LOW_PAGE_BYTES = 2 * PAGE_BYTES  # the native test codec pads a low page to twice the level-0 page
-HIGH, LOW = CachePrecision.HIGH, CachePrecision.LOW
+HIGH, LOW = NATIVE_FORMAT, 1
 MOVED, ALREADY, NOT_ALLOWED, NO_PAGE = (
     TransferResult.MOVED,
     TransferResult.ALREADY_THERE,
@@ -68,7 +68,7 @@ def _manager(tiers, precisions, cells, layers=None, skipped=None) -> KVCacheMana
     config = KVCacheManagerConfig(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=tiers,
-        level_precisions=precisions,
+        level_formats=precisions,
         transition_cells=cells,
         layers=layers,
         max_util_for_resume=1.0,
@@ -165,7 +165,7 @@ def test_transfer_results_page_info_and_counters() -> None:
         counters = manager.get_level_counters()
         assert sorted(counters["moved"]) == [(0, 1, 0, "ALGORITHM", 2), (0, 3, 0, "ALGORITHM", 2)]
         assert counters["dropped"] == []
-        assert manager.conversion_pages(0)["ENCODE_LOW"] == 4
+        assert manager.conversion_pages(0)["ENCODE"] == 4
         assert manager.device_level_moves() == (2, 0)
         cache.close()
         cache = None
@@ -208,7 +208,7 @@ def test_a_page_that_falls_through_a_full_gpu_lo_is_booked_as_such() -> None:
         }
         assert moved.get((0, 2, "FALL_THROUGH"), 0) == 4, moved
         assert (0, 2, "PRESSURE") not in moved and moved.get((0, 1, "PRESSURE"), 0) == 0, moved
-        assert manager.conversion_pages()["ENCODE_LOW"] == 2 + 4
+        assert manager.conversion_pages()["ENCODE"] == 2 + 4
         assert _tree(manager, prompt)[1]["level"].tolist() == [2] * 4
     finally:
         _close(manager, reader, filler)
@@ -325,7 +325,7 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
     try:
         assert manager.transition(0, host_hi) == (
             TransitionKind.PAGE_PRESSURE,
-            LevelConversion.ENCODE_HIGH,
+            LevelConversion.ENCODE,
         )
         assert manager.eviction_successor(0) == host_lo
         prompt = list(range(4 * TOKENS_PER_BLOCK))
@@ -352,8 +352,7 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
         assert first.resume(stream.cuda_stream)
         assert first.get_page_info(0)["pressure_target"].tolist() == [host_hi, -1, -1, host_hi]
         assert (
-            manager.conversion_pages(0)["DECODE_LOW"] == 2
-            and manager.conversion_pages(0)["DECODE_HIGH"] == 2
+            manager.conversion_pages(0)["DECODE"] == 4
         )
         first.close()
         first = None

@@ -422,9 +422,13 @@ public:
         LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex, bool validOnly = false) const;
 
     // Slot indices, at the read-in-place cache level, of the blocks this request reads there, one entry per
-    // block; kBadPageIndex for every other block. Such a block has no hot page: its entry in the base page
-    // indices is kBadPageIndex. The entries do not change while the request is active, except through
-    // transferBlocks(), resize() and commit().
+    //! Slot index of each block currently locked at a specific read-in-place GPU level `level`; kBadPageIndex for
+    //! every other block. Works for any number of simultaneous read-in-place GPU levels (e.g. format 1, format 2).
+    std::vector<int> getLevelPageIndices(
+        CacheLevel level, LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
+
+    // Convenience alias returning getLevelPageIndices() for the first read-in-place GPU level (or all kBadPageIndex
+    // when the manager has none).
     std::vector<int> getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
 
     //! The general page transfer of an algorithm: move the named blocks of these requests to `dstLevel`.
@@ -479,7 +483,8 @@ public:
     //! LogicError for a manager without a read-in-place level, a request that is not ACTIVE, is in a Batch, has
     //! more than one beam or has SWA scratch reuse on; nothing changes then either.
     bool resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
-        std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks);
+        std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks,
+        std::optional<CacheLevel> dstLevel = std::nullopt);
 
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.

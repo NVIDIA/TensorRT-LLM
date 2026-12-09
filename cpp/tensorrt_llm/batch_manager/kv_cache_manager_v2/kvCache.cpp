@@ -2839,7 +2839,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             auto const& storage = mManager->storage();
             if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
                 && (storage.hasRemoteLevel()
-                    || (existingPage->cacheLevel != storage.readInPlaceLevel()
+                    || (!storage.isReadInPlaceLevel(existingPage->cacheLevel)
                         && storage.lockLevel(*existingPage) != kHotLevel)))
             {
                 // Keep the recomputed page. Restoring the old copy could need a slot in a full read-in-place
@@ -4121,9 +4121,10 @@ std::vector<int> KvCache::getAggregatedPageIndices(LayerGroupId lgId, BeamIndex 
     auto const apiLock = mManager->lockShared();
     std::vector<int> result;
     result.reserve(mBlocks.stdSize());
-    // A page at the read-in-place level has no hot slot, so it is a bad index here like an absent
-    // page; getInPlacePageIndices() reports it. Without such a level nothing is filtered.
-    auto const inPlaceLevel = mManager->storage().readInPlaceLevel();
+    // A page at a read-in-place GPU level has no hot slot, so it is a bad index here like an absent
+    // page; getLevelPageIndices() reports it. Without any read-in-place level nothing is filtered.
+    auto const& storage = mManager->storage();
+    bool const hasInPlace = storage.hasReadInPlaceLevels();
     for (auto const& sb : mBlocks)
     {
         // Borrow under the shared lock. Copying SharedPtr would race on its non-atomic reference count
@@ -4133,7 +4134,7 @@ std::vector<int> KvCache::getAggregatedPageIndices(LayerGroupId lgId, BeamIndex 
         {
             pg = blockPageGetPage(sb.pages[beamIdx][lgId]).get();
         }
-        if (!pg || (inPlaceLevel.has_value() && pg->cacheLevel == *inPlaceLevel))
+        if (!pg || (hasInPlace && storage.isReadInPlaceLevel(pg->cacheLevel)))
         {
             if (!validOnly)
                 result.push_back(kBadPageIndex.value());
@@ -4146,21 +4147,25 @@ std::vector<int> KvCache::getAggregatedPageIndices(LayerGroupId lgId, BeamIndex 
     return result;
 }
 
-std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
+std::vector<int> KvCache::getLevelPageIndices(CacheLevel level, LayerGroupId lgId, BeamIndex beamIdx) const
 {
     // Shared: reads each Page's level and slot id, which a concurrent migration reassigns.
     auto const apiLock = mManager->lockShared();
-    if (lgId < LayerGroupId{0} || lgId >= mManager->storage().numLifeCycles())
+    auto const& storage = mManager->storage();
+    if (level < CacheLevel{0} || level >= storage.numCacheLevels())
     {
-        throw std::out_of_range("getInPlacePageIndices: layer group out of range");
+        throw std::out_of_range("getLevelPageIndices: cache level out of range");
+    }
+    if (lgId < LayerGroupId{0} || lgId >= storage.numLifeCycles())
+    {
+        throw std::out_of_range("getLevelPageIndices: layer group out of range");
     }
     if (beamIdx < BeamIndex{0})
     {
-        throw std::out_of_range("getInPlacePageIndices: beam index must be non-negative");
+        throw std::out_of_range("getLevelPageIndices: beam index must be non-negative");
     }
     std::vector<int> result(mBlocks.stdSize(), kBadPageIndex.value());
-    auto const inPlaceLevel = mManager->storage().readInPlaceLevel();
-    if (!inPlaceLevel.has_value())
+    if (level != kHotLevel && !storage.isReadInPlaceLevel(level))
     {
         return result;
     }
@@ -4171,7 +4176,7 @@ std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex bea
         {
             // Only a locked page stays where it is; a held one may still be moved.
             auto const* lock = std::get_if<SharedPageLock>(&sb.pages[beamIdx][lgId]);
-            if (lock != nullptr && lock->isValid() && lock->page()->cacheLevel == *inPlaceLevel)
+            if (lock != nullptr && lock->isValid() && lock->page()->cacheLevel == level)
             {
                 result[index] = slotIdToPageIndexValue(lock->page()->slotId());
             }
@@ -4179,6 +4184,25 @@ std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex bea
         ++index;
     }
     return result;
+}
+
+std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx) const
+{
+    auto const inPlaceLevel = mManager->storage().readInPlaceLevel();
+    if (!inPlaceLevel.has_value())
+    {
+        auto const apiLock = mManager->lockShared();
+        if (lgId < LayerGroupId{0} || lgId >= mManager->storage().numLifeCycles())
+        {
+            throw std::out_of_range("getInPlacePageIndices: layer group out of range");
+        }
+        if (beamIdx < BeamIndex{0})
+        {
+            throw std::out_of_range("getInPlacePageIndices: beam index must be non-negative");
+        }
+        return std::vector<int>(mBlocks.stdSize(), kBadPageIndex.value());
+    }
+    return getLevelPageIndices(*inPlaceLevel, lgId, beamIdx);
 }
 
 std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvCache*> const& caches,
@@ -4552,7 +4576,7 @@ std::vector<PageInfo> KvCache::pageInfo(LayerGroupId layerGroup, BeamIndex beamI
 // ---------------------------------------------------------------------------
 
 bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
-    std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks)
+    std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks, std::optional<CacheLevel> dstLevel)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
@@ -4562,7 +4586,7 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     }
     if (std::all_of(inPlaceBlocks.begin(), inPlaceBlocks.end(), [](auto const& blocks) { return blocks.empty(); }))
     {
-        return resize(capacity, historyLength); // nothing arrives at the read-in-place level
+        return resize(capacity, historyLength); // nothing arrives at a read-in-place level
     }
 
     auto& storage = mManager->storage();
@@ -4572,10 +4596,10 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     {
         throw std::out_of_range("resizeWithIncomingLevels: no layer group " + std::to_string(numLc.value()));
     }
-    auto const inPlaceLevel = storage.readInPlaceLevel();
-    if (!inPlaceLevel.has_value())
+    auto const inPlaceLevel = dstLevel.has_value() ? dstLevel : storage.readInPlaceLevel();
+    if (!inPlaceLevel.has_value() || !storage.isReadInPlaceLevel(*inPlaceLevel))
     {
-        throw LogicError("resizeWithIncomingLevels: this manager has no read-in-place level for a block to arrive at");
+        throw LogicError("resizeWithIncomingLevels: target level is not a read-in-place GPU level");
     }
     if (mStatus != Status::ACTIVE)
     {

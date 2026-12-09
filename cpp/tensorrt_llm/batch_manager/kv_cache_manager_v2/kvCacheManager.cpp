@@ -138,31 +138,49 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
     {
         tiers.push_back(cacheTierOf(tier));
     }
-    auto const& precisions = config.levelPrecisions;
-    bool const hasList = !precisions.empty();
-    auto const inPlaceLevel = hasList ? readInPlaceLevelOf(tiers, precisions) : std::nullopt;
-    bool const inPlace = inPlaceLevel.has_value();
+    auto const& formats = config.levelFormats;
+    bool const hasList = !formats.empty();
+    auto const inPlaceFlags = hasList ? readInPlaceLevelsOf(tiers, formats)
+                                      : TypedVec<CacheLevel, bool>(CacheLevel{static_cast<int>(tiers.size())}, false);
+    bool const inPlace = std::any_of(inPlaceFlags.begin(), inPlaceFlags.end(), [](bool v) { return v; });
     auto const readKinds = StorageManager::readInPlaceKinds(lifeCycles, storage.slotDescList, grouping);
-    std::vector<bool> skippedAtInPlace(toSizeT(lifeCycles.size()), false);
-    if (inPlaceLevel.has_value() && static_cast<size_t>(inPlaceLevel->value()) < config.levelSkippedLayerGroups.size())
+    std::vector<bool> readAtAnyInPlace(toSizeT(lifeCycles.size()), false);
+    if (inPlace)
     {
-        for (int const lg : config.levelSkippedLayerGroups[static_cast<size_t>(inPlaceLevel->value())])
+        for (CacheLevel lv{1}; lv < inPlaceFlags.size(); ++lv)
         {
-            if (lg >= 0 && static_cast<size_t>(lg) < skippedAtInPlace.size())
+            if (!inPlaceFlags[lv])
             {
-                skippedAtInPlace[static_cast<size_t>(lg)] = true;
+                continue;
+            }
+            std::vector<bool> skipped(toSizeT(lifeCycles.size()), false);
+            if (static_cast<size_t>(lv.value()) < config.levelSkippedLayerGroups.size())
+            {
+                for (int const lg : config.levelSkippedLayerGroups[static_cast<size_t>(lv.value())])
+                {
+                    if (lg >= 0 && static_cast<size_t>(lg) < skipped.size())
+                    {
+                        skipped[static_cast<size_t>(lg)] = true;
+                    }
+                }
+            }
+            for (LifeCycleId lc{0}; lc < lifeCycles.size(); ++lc)
+            {
+                if (readKinds[lc] && !skipped[toSizeT(lc)])
+                {
+                    readAtAnyInPlace[toSizeT(lc)] = true;
+                }
             }
         }
     }
 
     VirtualLevelLayout layout;
-    // The pool groups of a HIGH level below level 0, keyed as StorageManager::groupColdLayout keys them; the default
-    // codec's page is every pool of the life cycle's pool group at level 0.
+    // The pool groups of a native-format level below level 0, keyed as StorageManager::groupColdLayout keys them.
     std::map<std::tuple<ReusePolicy, size_t, bool>, int> highGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
     {
         bool const readKind = inPlace && readKinds[lifeCycle];
-        bool const read = readKind && !skippedAtInPlace[toSizeT(lifeCycle)];
+        bool const read = readAtAnyInPlace[toSizeT(lifeCycle)];
         auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
         auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
         size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
@@ -173,10 +191,9 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
         layout.highPoolGroups.push_back(highGroups.emplace(key, static_cast<int>(highGroups.size())).first->second);
     }
 
-    std::vector<CachePrecision> const labels
-        = hasList ? precisions : std::vector<CachePrecision>(tiers.size(), CachePrecision::HIGH);
+    std::vector<CacheFormat> const labels = hasList ? formats : std::vector<CacheFormat>(tiers.size(), kNativeFormat);
     LevelTransitionMatrix const matrix(
-        tiers, precisions, labels, hasList ? config.transitionCells : std::vector<LevelTransitionCell>{});
+        tiers, formats, labels, hasList ? config.transitionCells : std::vector<LevelTransitionCell>{});
     auto const& successors = matrix.pressureSuccessors();
     for (CacheLevel src{0}; src < CacheLevel{static_cast<int>(tiers.size())}; ++src)
     {
@@ -191,8 +208,27 @@ VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
     return layout;
 }
 
+namespace
+{
+std::vector<std::unique_ptr<IKvCacheColdPageCodec>> wrapSingleCodec(std::unique_ptr<IKvCacheColdPageCodec> codec)
+{
+    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> codecs;
+    if (codec != nullptr)
+    {
+        codecs.push_back(std::move(codec));
+    }
+    return codecs;
+}
+} // namespace
+
 KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec)
+    : KvCacheManager(config, std::move(eventSink), wrapSingleCodec(std::move(coldPageCodec)))
+{
+}
+
+KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
+    std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs)
     : mConfig(config)
     , mLifeCycles(config)
     , mEventSink(std::move(eventSink))
@@ -207,10 +243,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mRadixTree = std::make_shared<BlockRadixTree>(mLifeCycles, mConfig.tokensPerBlock, mEventSink);
 
     StorageConfig storageConfig = createStorageConfig(mConfig);
-    mStorage
-        = std::make_shared<StorageManager>(mLifeCycles, storageConfig, mConfig.tokensPerBlock, std::move(coldPageCodec),
-            mConfig.swaScratchReuse, mConfig.typicalStep, mConfig.constraints, mConfig.initialPoolRatio, mEventSink,
-            mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority, mConfig.coldTypicalStep, mConfig.enableStats);
+    mStorage = std::make_shared<StorageManager>(mLifeCycles, storageConfig, mConfig.tokensPerBlock,
+        std::move(coldPageCodecs), mConfig.swaScratchReuse, mConfig.typicalStep, mConfig.constraints,
+        mConfig.initialPoolRatio, mEventSink, mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority,
+        mConfig.coldTypicalStep, mConfig.enableStats);
     // The context the storage above lives in; teardown pushes it on threads that have none.
     cuCheck(cuCtxGetCurrent(&mCudaContext));
     TLLM_CHECK_WITH_INFO(mCudaContext != nullptr, "KVCacheManagerV2 requires a current CUDA context");
@@ -223,9 +259,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mSmCount = sparseCopyMultiprocessors(device);
 
     mTargetRatioListHot = _currentHotRatio();
-    for (auto const precision : {CachePrecision::HIGH, CachePrecision::LOW})
+    mTargetRatioListCold.resize(mStorage->numFormats());
+    for (CacheFormat fmt = 0; fmt < static_cast<CacheFormat>(mStorage->numFormats()); ++fmt)
     {
-        mTargetRatioListCold[static_cast<size_t>(precision)] = _currentColdRatios(precision);
+        mTargetRatioListCold[static_cast<size_t>(fmt)] = _currentColdRatios(fmt);
     }
     _resetIterationPeakNumBlocks();
 
@@ -2102,14 +2139,13 @@ void KvCacheManager::tryUpdateTargetRatios()
     }
     if (avgReusedLength > 0)
     {
-        // One target per precision, computed at its first level below the hot one (without a level table: level
-        // 1, the only precision label). A precision without a level keeps its initial list, which nothing reads.
-        for (auto const precision : {CachePrecision::HIGH, CachePrecision::LOW})
+        // One target per format, computed at its first level below the hot one.
+        for (CacheFormat fmt = 0; fmt < static_cast<CacheFormat>(mStorage->numFormats()); ++fmt)
         {
             std::optional<CacheLevel> coldLevel;
             for (CacheLevel level{1}; level < mStorage->numCacheLevels() && !coldLevel.has_value(); ++level)
             {
-                if (mStorage->cachePrecision(level) == precision)
+                if (mStorage->cacheFormat(level) == fmt)
                 {
                     coldLevel = level;
                 }
@@ -2123,7 +2159,7 @@ void KvCacheManager::tryUpdateTargetRatios()
             // beam factor no matter how wide the requests that produced them were.
             auto const lifeCycleRatio
                 = mStorage->ratioFromLength(*coldLevel, tokensPerBlock, avgReusedLength, avgReusedLength);
-            mTargetRatioListCold[static_cast<size_t>(precision)]
+            mTargetRatioListCold[static_cast<size_t>(fmt)]
                 = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
         }
     }
@@ -2134,27 +2170,27 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentHotRatio() const
     return mStorage->getRatioList(kHotLevel);
 }
 
-TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CachePrecision precision) const
+TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CacheFormat format) const
 {
     CacheLevel numLevels = mStorage->numCacheLevels();
     TypedVec<PoolGroupIndex, float> result;
-    int numLevelsOfPrecision = 0;
+    int numLevelsOfFormat = 0;
     // A level that skips a pool group has a split of its own. It stays out of the average, so that the other
-    // levels keep their targets (unless every level of this precision skips something).
+    // levels keep their targets (unless every level of this format skips something).
     bool onlySkippingLevels = true;
     for (CacheLevel lvl{1}; lvl < numLevels; ++lvl)
     {
         onlySkippingLevels
-            = onlySkippingLevels && (mStorage->cachePrecision(lvl) != precision || mStorage->skipsAnyPoolGroup(lvl));
+            = onlySkippingLevels && (mStorage->cacheFormat(lvl) != format || mStorage->skipsAnyPoolGroup(lvl));
     }
     for (CacheLevel lvl{1}; lvl < numLevels; ++lvl)
     {
-        if (mStorage->cachePrecision(lvl) != precision || (!onlySkippingLevels && mStorage->skipsAnyPoolGroup(lvl)))
+        if (mStorage->cacheFormat(lvl) != format || (!onlySkippingLevels && mStorage->skipsAnyPoolGroup(lvl)))
         {
             continue;
         }
         auto ratios = mStorage->getRatioList(lvl);
-        if (numLevelsOfPrecision++ == 0)
+        if (numLevelsOfFormat++ == 0)
         {
             result = TypedVec<PoolGroupIndex, float>(mStorage->numPoolGroups(lvl), 0.f);
         }
@@ -2163,11 +2199,11 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CachePrecisio
             result[pgIdx] += ratios[pgIdx];
         }
     }
-    if (numLevelsOfPrecision == 0)
+    if (numLevelsOfFormat == 0)
     {
         return _currentHotRatio();
     }
-    float denom = static_cast<float>(numLevelsOfPrecision);
+    float denom = static_cast<float>(numLevelsOfFormat);
     for (auto& r : result)
     {
         r /= denom;
@@ -2180,13 +2216,13 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CachePrecisio
 TypedVec<PoolGroupIndex, float> const& KvCacheManager::_getTargetRatioList(CacheLevel level) const
 {
     return (level == kHotLevel) ? mTargetRatioListHot
-                                : mTargetRatioListCold[static_cast<size_t>(mStorage->cachePrecision(level))];
+                                : mTargetRatioListCold[static_cast<size_t>(mStorage->cacheFormat(level))];
 }
 
 bool KvCacheManager::_needAdjustment(CacheLevel level) const
 {
     auto const& target = _getTargetRatioList(level);
-    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentColdRatios(mStorage->cachePrecision(level));
+    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentColdRatios(mStorage->cacheFormat(level));
     float const tolerance = mConfig.poolRebalance.ratioTolerance;
     for (PoolGroupIndex pgIdx{0}; pgIdx < target.size() && pgIdx < current.size(); ++pgIdx)
     {

@@ -777,16 +777,16 @@ struct KVCacheManagerConfig
 
     HostMemBackingConfig hostMemBacking;
 
-    // Level table (virtualLevels.h). Precision class of each entry of cacheTiers, same length and order. Empty (the
-    // default) turns the level table off: every level below the first then uses the one cold-page codec given to
-    // the manager, as before. When set: entry 0 is HIGH; HIGH levels below the first store pages losslessly (the
-    // default codec, created by the storage manager); LOW levels store what the cold-page codec given to the
-    // manager produces, so a LOW level needs that codec. The LOW level of the GPU group is read in place
-    // (KvCache::getInPlacePageIndices()). A level that is not wanted is left out of both lists.
-    std::vector<CachePrecision> levelPrecisions;
+    // Level table (virtualLevels.h). Storage format ID of each entry of cacheTiers, same length and order. Empty (the
+    // default) turns the level table off: every level below the first then uses the single cold-page codec given to
+    // the manager, as before. When set: entry 0 is kNativeFormat (0); deeper format-0 levels store pages losslessly
+    // (using the default lossless packer); formats 1, 2, ... store pages encoded by the corresponding registered
+    // cold-page codec. Every non-hot GPU level with format != 0 is read in place (KvCache::getLevelPageIndices()).
+    // Multiple distinct formats may coexist on the same hardware tier.
+    std::vector<CacheFormat> levelFormats;
 
     // The cells of the transition matrix a method defines on top of the base default of the level list (needs
-    // levelPrecisions). Empty: the base default alone, valid only for a list without a LOW level.
+    // levelFormats). Empty: the base default alone, valid only when no compressed format level requires a method cell.
     std::vector<LevelTransitionCell> transitionCells;
 
     // Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots

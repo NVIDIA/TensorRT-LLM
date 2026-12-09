@@ -356,8 +356,8 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
-    // Level table. Nothing here runs when levelPrecisions is empty, so the rules on tier order stay as they were.
-    if (!levelPrecisions.empty())
+    // Level table. Nothing here runs when levelFormats is empty, so the rules on tier order stay as they were.
+    if (!levelFormats.empty())
     {
         std::vector<CacheTier> tiers;
         tiers.reserve(cacheTiers.size());
@@ -365,14 +365,14 @@ void KVCacheManagerConfig::validate() const
         {
             tiers.push_back(cacheTierOf(tier));
         }
-        validateLevelPrecisions(tiers, levelPrecisions);
+        validateLevelFormats(tiers, levelFormats);
         // Built for its checks (the level list, the method's cells, every entry of the transition matrix); the
         // storage manager builds the matrix again from the same inputs.
-        static_cast<void>(LevelTransitionMatrix(tiers, levelPrecisions, {}, transitionCells));
+        static_cast<void>(LevelTransitionMatrix(tiers, levelFormats, {}, transitionCells));
     }
     else if (!transitionCells.empty())
     {
-        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs level_precisions");
+        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs level_formats");
     }
     if (!levelSkippedLayerGroups.empty())
     {

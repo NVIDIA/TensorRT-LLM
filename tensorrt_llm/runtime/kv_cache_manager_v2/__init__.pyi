@@ -87,25 +87,15 @@ class CacheTier(enum.IntEnum):
     REMOTE = 3
 
 # Level table (cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/virtualLevels.h).
-class CachePrecision(enum.Enum):
-    """Precision class of a cache level.
-
-    HIGH holds what level 0 holds (losslessly packed below level 0); LOW holds what the cold-page codec given to the
-    manager produces.
-    """
-
-    HIGH = 0
-    LOW = 1
+NATIVE_FORMAT: int
 
 class LevelConversion(enum.Enum):
     """What moving a page between two cache levels does to its bytes."""
 
-    RAW_COPY = 0  # level 0 to level 0, or two lower levels of one precision
-    ENCODE_HIGH = 1  # level 0 -> HIGH level below it: lossless pack
-    ENCODE_LOW = 2  # level 0 -> LOW level: the cold-page codec encodes
-    DECODE_HIGH = 3  # HIGH level below level 0 -> level 0: unpack
-    DECODE_LOW = 4  # LOW level -> level 0: the cold-page codec decodes
-    UNSUPPORTED = 5  # between a HIGH and a LOW level below level 0: refused
+    RAW_COPY = 0  # same format on both sides
+    ENCODE = 1  # level 0 -> format f below it (lossless pack for f=0, registered codec for f>0)
+    DECODE = 2  # format f below level 0 -> level 0 (lossless unpack for f=0, registered codec for f>0)
+    UNSUPPORTED = 3  # between two different formats below level 0: refused
 
 class TransitionKind(enum.Enum):
     """Who may take an ordered pair of cache levels (one entry of the transition matrix)."""
@@ -691,7 +681,7 @@ class KVCacheManagerConfig:
     # level; HIGH levels below the first store pages losslessly; LOW levels store what the cold-page codec
     # produces (a LOW level needs a codec, and a codec needs a LOW level: ValueError otherwise). The LOW level of
     # the GPU group is read in place (``_KVCache.get_in_place_page_indices``).
-    level_precisions: list[CachePrecision] = ...
+    level_formats: list[int] = ...
     # The cells of the transition matrix a method defines, (src_level, dst_level, kind), applied in order on top
     # of the base default (needs level_precisions). Empty = the base default alone, which is valid only for a
     # list without a LOW level. PRESSURE / BOTH makes dst the level the pages of src fall into (the cell that was
@@ -2124,16 +2114,21 @@ class KVCacheManager:
         ...
 
     @property
-    def has_virtual_levels(self) -> bool:
-        """Whether the config gave level_precisions.
-
-        When False, cache_precision() of a level below the first is only a label (LOW whenever a cold-page codec was
-        given).
-        """
+    def read_in_place_levels(self) -> list[int]:
+        """All GPU cache levels whose committed attention pages requests read in place."""
         ...
 
-    def cache_precision(self, level: CacheLevel) -> CachePrecision:
-        """Precision class of a cache level (level 0 is HIGH)."""
+    def is_read_in_place_level(self, level: CacheLevel) -> bool:
+        """Whether committed attention pages at this level are read in place on GPU."""
+        ...
+
+    @property
+    def has_virtual_levels(self) -> bool:
+        """Whether the config gave level_formats."""
+        ...
+
+    def cache_format(self, level: CacheLevel) -> int:
+        """Storage format ID of a cache level (0 = NATIVE_FORMAT, 1..K = compressed formats)."""
         ...
 
     def migration_op(self, dst_level: CacheLevel, src_level: CacheLevel) -> LevelConversion:
@@ -2141,7 +2136,7 @@ class KVCacheManager:
         ...
 
     def can_convert(self, dst_level: CacheLevel, src_level: CacheLevel) -> bool:
-        """False only between a HIGH and a LOW level below level 0."""
+        """False only between two different formats below level 0."""
         ...
 
     def eviction_successor(self, level: CacheLevel) -> CacheLevel | None:
@@ -2155,7 +2150,7 @@ class KVCacheManager:
     def conversion_pages(self, layer_group_id: LayerGroupId | None = None) -> dict[str, int]:
         """Pages each conversion moved since construction, for one batching layer group or summed.
 
-        Keyed by LevelConversion member name ("RAW_COPY", "ENCODE_HIGH", "ENCODE_LOW", "DECODE_HIGH", "DECODE_LOW").
+        Keyed by LevelConversion member name ("RAW_COPY", "ENCODE", "DECODE").
         """
         ...
 

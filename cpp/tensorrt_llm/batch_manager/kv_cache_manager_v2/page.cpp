@@ -358,8 +358,8 @@ UniqPageLock::UniqPageLock(SharedPtr<PageHolder> h)
     // Without a read-in-place level lockLevel() is the hot level.
     if (holder->page->cacheLevel != holder->page->manager->lockLevel(*holder->page))
     {
-        throw LogicError(holder->page->manager->readInPlaceLevel().has_value()
-                ? "Pages can only be locked at the hot level or, when read in place, at the read-in-place level"
+        throw LogicError(holder->page->manager->hasReadInPlaceLevels()
+                ? "Pages can only be locked at the hot level or, when read in place, at a read-in-place GPU level"
                 : "Pages can only be locked at the hot level");
     }
 }
@@ -596,53 +596,53 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     auto [migrationRecorder, dropRecorder] = kvCache._migrationRecorders();
     if (!pages.empty())
     {
-        // Pages go to the level they are locked at: the hot level, or the read-in-place level for the pages
-        // that are read there. Without such a level every page goes to the hot level, and `pages` is used
-        // as it is.
-        std::vector<SharedPtr<Page>> hotPagesOfSplit;
-        std::vector<SharedPtr<Page>> inPlacePages;
-        if (storeMgr->readInPlaceLevel().has_value())
+        // Pages go to the level they are locked at: the hot level, or one of the read-in-place GPU levels.
+        // Without any read-in-place level every page goes to kHotLevel and `pages` is used as is.
+        if (!storeMgr->hasReadInPlaceLevels())
         {
-            hotPagesOfSplit.reserve(pages.size());
+            TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
             for (auto const& page : pages)
-                (storeMgr->lockLevel(*page) == kHotLevel ? hotPagesOfSplit : inPlacePages).push_back(page);
+                if (page->cacheLevel != kHotLevel)
+                    ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+            storeMgr->prepareFreeSlots(
+                kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+            storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
         }
-        auto const& hotPages = storeMgr->readInPlaceLevel().has_value() ? hotPagesOfSplit : pages;
-
-        TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
-        for (auto const& page : hotPages)
-            if (page->cacheLevel != kHotLevel)
-                ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-        storeMgr->prepareFreeSlots(
-            kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
-        storeMgr->batchedMigrate(kHotLevel, hotPages, migrationRecorder, kvCache.localityDomainId());
-
-        if (!inPlacePages.empty())
+        else
         {
-            CacheLevel const inPlaceLevel = *storeMgr->readInPlaceLevel();
-            // Bring the pages that are not at the read-in-place level yet.
-            auto const moveToInPlaceLevel = [&]()
+            TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> byLevel(storeMgr->numCacheLevels());
+            for (auto const& page : pages)
+                byLevel[storeMgr->lockLevel(*page)].push_back(page);
+
+            auto const& hotPages = byLevel[kHotLevel];
+            TypedVec<PoolGroupIndex, SlotCount> hotReqs(storeMgr->numPoolGroups(kHotLevel), 0);
+            for (auto const& page : hotPages)
+                if (page->cacheLevel != kHotLevel)
+                    ++hotReqs[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+            storeMgr->prepareFreeSlots(
+                kHotLevel, hotReqs, migrationRecorder, dropRecorder, kvCache.localityDomainId());
+            storeMgr->batchedMigrate(kHotLevel, hotPages, migrationRecorder, kvCache.localityDomainId());
+
+            for (CacheLevel const inPlaceLevel : storeMgr->readInPlaceLevels())
             {
-                TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(inPlaceLevel), 0);
+                auto const& levelPages = byLevel[inPlaceLevel];
+                if (levelPages.empty())
+                    continue;
+                TypedVec<PoolGroupIndex, SlotCount> reqs(storeMgr->numPoolGroups(inPlaceLevel), 0);
                 std::vector<SharedPtr<Page>> batch;
-                batch.reserve(inPlacePages.size());
-                for (auto const& page : inPlacePages)
+                batch.reserve(levelPages.size());
+                for (auto const& page : levelPages)
                 {
                     if (page->cacheLevel == inPlaceLevel)
                         continue;
-                    ++requirements[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
+                    ++reqs[storeMgr->getPoolGroupIndex(inPlaceLevel, page->lifeCycle)];
                     batch.push_back(page);
                 }
                 if (batch.empty())
-                    return;
-                storeMgr->prepareFreeSlots(inPlaceLevel, requirements, migrationRecorder, dropRecorder);
+                    continue;
+                storeMgr->prepareFreeSlots(inPlaceLevel, reqs, migrationRecorder, dropRecorder);
                 storeMgr->batchedMigrate(inPlaceLevel, batch, migrationRecorder);
-            };
-            // The read-in-place level makes room the way any level does (its own unused pages fall along its
-            // chain, prepareFreeSlots). If that is not enough, OutOfPagesError leaves this function and the lock
-            // fails exactly as a level-0 shortage does: nothing is decoded into the hot level to make room, the
-            // two GPU levels are managed independently.
-            moveToInPlaceLevel();
+            }
         }
     }
 
