@@ -1764,6 +1764,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 f"request {request.py_request_id} to {history_length} tokens"
             )
 
+    def _context_history_follows_chunk(self) -> bool:
+        """Whether attention storage requires the history watermark after every context chunk."""
+        return self._attention_cache_layout_policy is not None
+
     @override
     def update_context_resources(self, scheduled_batch: ScheduledRequests) -> None:
         if self.is_draft:
@@ -1795,7 +1799,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             # waiter's point arrived, see request_prefix_snapshot), the next
             # commit can only end at history, so history follows the context.
             should_resize = (
-                self._attention_cache_layout_policy is not None
+                self._context_history_follows_chunk()
                 or not should_block_reuse
                 or (
                     not is_all_reusable
@@ -1862,6 +1866,20 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Helix ledger-block granularity that snapshot points are moved down to, if any."""
         return self._ledger_tokens_per_block if self._has_cp_helix else None
 
+    def _branch_like_points(self, request: LlmRequest, current_position: int) -> List[int]:
+        """Branch and requested snapshot points of *request* ahead of the cursor."""
+        points = set((self._requested_snapshot_points or {}).get(request.py_request_id, ()))
+        branch_point = self._branch_snapshot_points.get(request.py_request_id)
+        if branch_point is not None:
+            points.add(branch_point)
+        return sorted(point for point in points if point > current_position)
+
+    def _align_snapshot_points_to_attention_layout(self, request: LlmRequest) -> None:
+        """Let the attention cache layout policy move the request's snapshot points."""
+        layout_policy = self._attention_cache_layout_policy
+        if layout_policy is not None:
+            layout_policy.align_snapshot_points(self, request)
+
     def _align_snapshot_points(self, request: LlmRequest) -> None:
         """Move recurrent-state snapshots down onto the blocks a reused prefix ends on.
 
@@ -1875,9 +1893,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         the points (``align_snapshot_points``).
         """
         if not self._has_cp_helix:
-            layout_policy = self._attention_cache_layout_policy
-            if layout_policy is not None:
-                layout_policy.align_snapshot_points(self, request)
+            self._align_snapshot_points_to_attention_layout(request)
             return
         block = self._ledger_tokens_per_block
         points = request.expect_snapshot_points
