@@ -122,3 +122,18 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
     assert codec == "codec"
     (state,) = created
     assert state.layer_ids == (3, 7) and state.num_planes == 13
+
+
+@pytest.mark.parametrize("ratio, engaged", [(4, True), (2, False)])
+def test_runtime_hooks_forwards_core_compress_ratio_to_cold_codec(monkeypatch, ratio, engaged):
+    """`_runtime_hooks` forwards `core.compress_ratio` into `qsa_cold_pages_provider` so a
+    ratio-2 core declines the ratio-4 cold index codec while a ratio-4 core engages it."""
+    monkeypatch.setenv(M.INDEX_KEY_FP8_ENV, "1")
+    monkeypatch.setenv(M.CTX_COLDIDX_ENV, "1")
+    monkeypatch.setattr(M, "_host_step_forms", lambda core: {})
+    hooks = M._runtime_hooks(
+        SimpleNamespace(max_draft_len=3), core=SimpleNamespace(compress_ratio=ratio)
+    )
+    assert hooks.cold_page_codec is not None
+    provider = hooks.cold_page_codec(_kv_config())
+    assert (provider is not None) is engaged

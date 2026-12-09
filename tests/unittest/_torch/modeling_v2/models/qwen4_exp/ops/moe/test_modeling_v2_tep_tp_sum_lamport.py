@@ -217,9 +217,11 @@ def test_the_shared_launch_needs_both_operands(given):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
-def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder):
-    """If `_compile` fails on one rank after symmetric-memory rendezvous, every rank still enters
-    the readiness `all_reduce` and raises instead of hanging its peers."""
+@pytest.mark.parametrize("fail_site", ["compile", "workspace"])
+def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, fail_site):
+    """If `_compile` or workspace allocation (`empty_fc2`/`counters`) fails on one rank after
+    symmetric-memory rendezvous, every rank still enters the `ReduceOp.MIN` readiness `all_reduce`
+    using the pre-allocated vote tensor and raises instead of hanging its peers."""
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -248,14 +250,24 @@ def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder):
     monkeypatch.setattr(symm_mem, "rendezvous", lambda buf, group=None: _Handle(buf))
 
     def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
         votes.append(int(t.item()))
         # Simulate rank 1 failing: MIN across the group is 0 on every rank.
         t.fill_(0)
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
 
+    orig_zeros = torch.zeros
+
+    def fake_zeros(shape, *a, **kw):
+        if fail_site == "workspace" and cur_rank["value"] == 1 and shape != 4:
+            raise RuntimeError("synthetic rank-1 workspace OOM")
+        return orig_zeros(shape, *a, **kw)
+
+    monkeypatch.setattr(op.torch, "zeros", fake_zeros)
+
     def fake_compile(rank, *a, **kw):
-        if rank == 1:
+        if fail_site == "compile" and rank == 1:
             raise ValueError("synthetic rank-1 compile failure")
         return object()
 

@@ -726,6 +726,9 @@ def build(
     # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
+    # Pre-allocate the 4-byte readiness vote before the guarded block so an OOM during setup
+    # cannot skip the readiness all-reduce and hang peer ranks.
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
     # raised before it would leave its peers waiting there.
@@ -755,8 +758,8 @@ def build(
         )
     except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
         failure = e
+        ok.zero_()
     # Every rank holds its buffers and the launch before any of them exchanges a row.
-    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if failure is not None:
@@ -857,6 +860,9 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
     buffer = symm_mem.empty(shape, dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
     group = dist.group.WORLD
+    # Pre-allocate the 4-byte readiness vote before the guarded block so an OOM during setup
+    # cannot skip the readiness all-reduce and hang peer ranks.
+    ok = torch.ones(1, dtype=torch.int32, device=dev)
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
     # raised before it would leave its peers waiting there.
@@ -885,7 +891,7 @@ def build_tp_sum(rank: int, use_pdl: bool, early: bool = False) -> TepTpSum:
         )
     except Exception as e:  # noqa: BLE001 — reported to every rank below, raised on this one
         failure = e
-    ok = torch.tensor([0 if failure is not None else 1], dtype=torch.int32, device=dev)
+        ok.zero_()
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if failure is not None:
