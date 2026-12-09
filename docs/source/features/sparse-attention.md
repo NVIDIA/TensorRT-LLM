@@ -371,7 +371,7 @@ sparse_attention_config:
 
 | Constraint | CSA2 support |
 |---|---|
-| Hardware | SM100 family: PrimTS on SM103/107 with `dtype: fp8`, native trtllm-gen otherwise (including SM100; see the KV-cache dtypes below). SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers |
+| Hardware | SM100 family: PrimTS on SM100/103/107 with `dtype: fp8`, native trtllm-gen otherwise (see the KV-cache dtypes below). SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers |
 | Attention shape | One KV head, 512-dimensional queries/values, 448 non-RoPE and 64 RoPE channels; checkpoint-defined Q heads |
 | Compression | Ratios `0` (SWA only), `1`, `2`; checkpoint-defined shared KV/index sources |
 | KV-cache block size | `128` or `256` tokens |
@@ -382,9 +382,9 @@ sparse_attention_config:
 
 `kv_cache_config.dtype` selects the persistent SWA record and, unless
 `TRTLLM_CSA2_COMPUTE_BACKEND` names a provider, the attention provider on
-SM103/107 (SM100 keeps native trtllm-gen by default). `fp8` and `fp8_ds_mla` are different formats:
+SM100/103/107. `fp8` and `fp8_ds_mla` are different formats:
 
-| `kv_cache_config.dtype` | Persistent SWA row (512 channels) | Default provider on SM103/107 | Native trtllm-gen generation |
+| `kv_cache_config.dtype` | Persistent SWA row (512 channels) | Default provider on SM100/103/107 | Native trtllm-gen generation |
 |---|---|---|---|
 | `fp8` | 512 E4M3 bytes at one process-wide power-of-two scale: unit by default, saturating at ±448; `TRTLLM_CSA2_SWA_FP8_AMAX` names the largest magnitude to hold | PrimTS | Stages every generation step |
 | `fp8_ds_mla` | 528 bytes: 512 E4M3 bytes and 16 UE8M0 scales, one per 32 channels | Native trtllm-gen | Fused decode (64 query heads) and direct decode read the packed caches |

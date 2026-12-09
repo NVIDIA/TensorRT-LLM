@@ -1287,12 +1287,12 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
 
     monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "auto")
     monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(backend, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _: SimpleNamespace(multi_processor_count=148, major=10, minor=3),
+        lambda _: SimpleNamespace(multi_processor_count=148, major=10, minor=0),
     )
     calls = []
     reserve = prims_ts.workspace_reservation_bytes
@@ -1373,19 +1373,14 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
             == native
         )
     assert len(calls) == len(widths)
-    # Where this process cannot run PrimTS, the fp8 KV cache fails at the reservation on SM103,
-    # before any layer is built; SM100 keeps the native provider and does not reserve or fail.
+    # Where this process cannot run PrimTS, the fp8 KV cache fails at the reservation, before
+    # any layer is built.
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import params
 
     config.extra_attrs["kv_cache_dtype"] = "fp8"
     monkeypatch.setattr(params, "csa2_prims_ts_unsupported_reason", lambda: "unsupported")
     with pytest.raises(RuntimeError, match="unsupported"):
         backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
-    monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
-    assert (
-        backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
-        == native
-    )
     assert len(calls) == len(widths)
 
 

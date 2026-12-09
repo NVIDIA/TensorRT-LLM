@@ -2853,7 +2853,7 @@ def test_compute_capabilities() -> None:
     "sm,fp8_backend,backend",
     [
         (90, "flash_mla", "flash_mla"),
-        (100, "trtllm", "trtllm"),
+        (100, "prims_ts", "trtllm"),
         (103, "prims_ts", "trtllm"),
         (107, "prims_ts", "trtllm"),
         (120, "flashinfer", "flashinfer"),
@@ -2863,7 +2863,7 @@ def test_compute_capabilities() -> None:
 def test_hardware_policy(
     monkeypatch: pytest.MonkeyPatch, sm: int, fp8_backend: str, backend: str
 ) -> None:
-    """PrimTS is the SM103/107 default only for kv_cache_config.dtype="fp8"."""
+    """PrimTS is the SM100/103/107 default only for kv_cache_config.dtype="fp8"."""
     monkeypatch.delenv("TRTLLM_CSA2_COMPUTE_BACKEND", raising=False)
     for kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_ds_mla"):
         swa_cache_format = resolve_swa_cache_format(kv_cache_dtype)
@@ -2921,17 +2921,17 @@ def test_backend_selector_precedence(
     else:
         monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", environment)
     params = CSA2Params(compute_backend=internal)
-    assert select_csa2_backend(103, params, "swa_fp8") == expected
+    assert select_csa2_backend(100, params, "swa_fp8") == expected
     if internal == "auto":
-        assert select_csa2_backend(103, swa_cache_format="swa_fp8") == expected
+        assert select_csa2_backend(100, swa_cache_format="swa_fp8") == expected
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("sm", [103, 107])
+@pytest.mark.parametrize("sm", [100, 103, 107])
 def test_unsupported_prims_ts_default_raises(monkeypatch: pytest.MonkeyPatch, sm: int) -> None:
     """Where the hardware default would be PrimTS but this process cannot run it, selection
     raises with the reason and the ways out; an explicit or environment provider is kept, and
-    SM100 or the other KV dtypes never probe."""
+    the other KV dtypes never probe."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import params
 
     monkeypatch.delenv("TRTLLM_CSA2_COMPUTE_BACKEND", raising=False)
@@ -2941,7 +2941,6 @@ def test_unsupported_prims_ts_default_raises(monkeypatch: pytest.MonkeyPatch, sm
             select_csa2_backend(sm, *args)
         assert "fp8_ds_mla" in str(error.value)
         assert "TRTLLM_CSA2_COMPUTE_BACKEND=trtllm" in str(error.value)
-    assert select_csa2_backend(100, CSA2Params(), "swa_fp8") == "trtllm"
     assert select_csa2_backend(sm, CSA2Params(compute_backend="prims_ts"), "swa_fp8") == "prims_ts"
     assert select_csa2_backend(sm, CSA2Params(compute_backend="trtllm"), "swa_fp8") == "trtllm"
     assert select_csa2_backend(sm, CSA2Params(), "swa") == "trtllm"
@@ -2990,7 +2989,7 @@ def test_prims_ts_support_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("sm", [103, 107])
+@pytest.mark.parametrize("sm", [100, 103, 107])
 @pytest.mark.parametrize(
     "option,value",
     [
@@ -3454,8 +3453,8 @@ def test_hf_factory_auto_backend_and_staging(
         model = DeepseekV41Attention.from_hf_config(
             config, 0, kv_cache_dtype=requested, sparse_params=params
         )
-    # PrimTS is the default only on SM103/107 with the fp8 KV cache and no explicit staging choice.
-    prims_ts = get_sm_version() in (103, 107) and staging is None and requested == "fp8"
+    # PrimTS is the default only on the fp8 KV cache and without an explicit staging choice.
+    prims_ts = get_sm_version() in (100, 103, 107) and staging is None and requested == "fp8"
     fp8 = not prims_ts and staging is not False
     assert model.layout.index_heads == config.index_n_heads
     assert model.layout.index_head_dim == config.index_head_dim
