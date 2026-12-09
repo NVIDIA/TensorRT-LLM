@@ -140,6 +140,12 @@ class TestClusterStorage:
         assert await storage_client.get("test_key") == "test_value"
         time.sleep(2)
         assert await storage_client.get("test_key") is None
+        assert await storage_client.set("test_key",
+                                        "recovered_value",
+                                        overwrite_if_exists=True,
+                                        ttl=2)
+        assert await storage_client.get("test_key") == "recovered_value"
+        await storage_client.delete("test_key")
 
     @timeout(5)
     @pytest.mark.asyncio(loop_scope="module")
@@ -278,6 +284,66 @@ class TestEtcdClusterStorage(TestClusterStorage):
             yield self.etcd, "etcd://localhost:2379"
         self.etcd.kill()
         self.etcd.wait()
+
+    @timeout(15)
+    @pytest.mark.asyncio(loop_scope="module")
+    async def test_rejected_writes_revoke_leases_and_retry_gets_full_ttl(
+            self, storage_server, storage_server_client, storage_client):
+
+        def _list_lease_ids() -> set[int]:
+            out = subprocess.check_output(
+                [
+                    "etcdctl",
+                    "--endpoints=http://localhost:2379",
+                    "lease",
+                    "list",
+                ],
+                text=True,
+            ).strip()
+            return {
+                int(line.strip(), 16)
+                for line in out.splitlines()
+                if line.strip() and not line.startswith("found ")
+            }
+
+        key = gen_key("contested_ttl_key")
+        assert await storage_server_client.set(key,
+                                               "other_owner",
+                                               overwrite_if_exists=True)
+        try:
+            before_leases = _list_lease_ids()
+            # Repeated rejected conditional writes with alternating TTLs must
+            # not renew another owner's key or leave server leases behind.
+            for ttl in (300, 301, 300, 301):
+                assert not await storage_client.set(
+                    key, "mine", overwrite_if_exists=False, ttl=ttl)
+                assert not await storage_client.expire(key, ttl)
+            assert _list_lease_ids() - before_leases == set()
+
+            # End rejections with the same TTL (10s) used by the retry, verify
+            # no extra lease remains, then register and assert etcd attached a
+            # brand-new lease ID (absent right before retry) with grantedTTL=10.
+            assert not await storage_client.set(
+                key, "mine", overwrite_if_exists=False, ttl=10)
+            assert not await storage_client.expire(key, 10)
+            leases_before_retry = _list_lease_ids()
+            assert leases_before_retry - before_leases == set()
+
+            await storage_server_client.delete(key)
+            assert await storage_client.set(key,
+                                            "mine",
+                                            overwrite_if_exists=False,
+                                            ttl=10)
+            data, meta = storage_client.client.get(key)
+            assert data == b"mine"
+            assert meta is not None and meta.lease_id > 0
+            assert meta.lease_id not in leases_before_retry
+            lease_info = storage_client.client.get_lease_info(meta.lease_id)
+            assert lease_info.grantedTTL == 10
+            assert await storage_client.expire(key, 10)
+        finally:
+            await storage_client.delete(key)
+            await storage_server_client.delete(key)
 
 
 @pytest.mark.asyncio

@@ -46,7 +46,7 @@
 import ctypes
 import math
 import os
-from typing import Union
+from typing import Any, Union
 
 import cutlass
 import cutlass._mlir.dialects.cute as _cute_ir
@@ -57,8 +57,34 @@ from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 TRTLLM_ENABLE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
+# Leave room for SM107 direct attention and small-row mHC CTAs to share an SM.
+SM107_DECODE_SMEM_CARVEOUT = 58
 # A memory clobber, as in CUTLASS C++: no memory access moves across the asm.
 _PDL_ASM_CONSTRAINTS = "~{memory}"
+
+
+def set_smem_carveout(compiled: Any, percent: int) -> None:
+    """Set the preferred shared-memory carveout of every kernel of a compiled CuTe DSL function on
+    the current device (the DSL's launch option does not reach the loaded kernels)."""
+    import cuda.bindings.driver as cuda
+
+    err, device = cuda.cuCtxGetDevice()
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuCtxGetDevice failed: {err}")
+    library = cuda.CUlibrary(int(compiled.library))
+    for name in compiled.kernel_info:
+        err, kernel = cuda.cuLibraryGetKernel(library, name.encode())
+        if err == cuda.CUresult.CUDA_SUCCESS:
+            (err, ) = cuda.cuKernelSetAttribute(
+                cuda.CUfunction_attribute.
+                CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                percent,
+                kernel,
+                device,
+            )
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(
+                f"setting the shared-memory carveout of {name} failed: {err}")
 
 
 # WAR for CuTeDSL make_ptr implementation

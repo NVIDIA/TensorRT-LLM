@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
-from tensorrt_llm.llmapi import mpi_session
+from tensorrt_llm.executor import mpi_session
 
 _FLASHINFER_WORKSPACE_ENV = "FLASHINFER_WORKSPACE_BASE"
 _FLASHINFER_CUBIN_ENV = "FLASHINFER_CUBIN_DIR"
@@ -248,6 +248,7 @@ def test_mpi_pool_configures_worker_bootstrap(
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
+        _mpi_info=None,
         mpi_pool=None,
     )
 
@@ -288,6 +289,7 @@ def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
+        _mpi_info=None,
         mpi_pool=None,
     )
 

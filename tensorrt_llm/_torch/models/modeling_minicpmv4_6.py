@@ -69,6 +69,7 @@ from .modeling_utils import (
     QuantConfig,
     _load_weights_impl,
     register_auto_model,
+    resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
 )
 
@@ -182,13 +183,11 @@ class MiniCPMV4_6VisionAttention(Attention):
             config=model_config,
             reduce_output=False,
             head_dim=config.hidden_size // config.num_attention_heads,
+            # Vision attention runs eagerly from the VL wrapper (outside the
+            # compiled LM region); unregistered, `forward_impl` uses the eager
+            # path with the vision-local `attn_metadata` instead of the LM's.
+            register_to_config=False,
         )
-        # Vision attention runs eagerly from the VL wrapper (outside the
-        # compiled LM region); unregister so `forward_impl` uses the eager path
-        # with the vision-local `attn_metadata` instead of the LM's.
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers", {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def forward(
         self,
@@ -522,9 +521,9 @@ class MiniCPMV4_6VisionModel(nn.Module, MultimodalEncoderMixin):
         self.insert_layer_id = self.vision_config.insert_layer_id
 
         # Replicated, unquantized ModelConfig for the vision sub-modules.
-        # dataclasses.replace gives a fresh extra_attrs (init=False), so the
-        # vision attention's transient layer registration can't collide with
-        # the LLM's.
+        # dataclasses.replace gives a fresh extra_attrs (init=False), apart
+        # from the LLM's; vision attention does not register in it anyway
+        # (register_to_config=False).
         # NOTE: mapping=Mapping() (tp=1) is load-bearing for correctness, not
         # just perf. It makes the whole vision tower run REPLICATED on every
         # rank (all vision Linears use tensor_parallel_mode=None and vision
@@ -918,16 +917,21 @@ class MiniCPMV4_6Model(PreTrainedModel):
         """The Mamba metadata class of the language model's recurrent layers."""
         return getattr(self.llm, "mamba_metadata_cls", None)
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
-    ) -> "RecurrentStateSpec | None":
+    ) -> Optional["RecurrentStateSpec"]:
         """Return the declaration of the language model that ``text_config`` selects."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return resolve_recurrent_state_spec(text_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> Optional[type]:
+        """Return the cache manager class of the language model that ``text_config`` selects."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return resolve_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         config = model_config.pretrained_config
