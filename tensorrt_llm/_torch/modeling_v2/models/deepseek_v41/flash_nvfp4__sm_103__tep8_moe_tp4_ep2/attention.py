@@ -61,6 +61,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
 )
@@ -76,7 +79,6 @@ from tensorrt_llm._utils import maybe_pin_memory
 
 from ..swa_tables import swa_table_static
 from .ops.attention.csa2_logits_schedule import csa2_logits_schedule
-from .ops.attention.csa2_q_norm import csa2_q_norm
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
 SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (

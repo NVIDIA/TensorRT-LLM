@@ -413,3 +413,71 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
         )
     refused += _tep8_allreduce_refused(model_config, llm_args)
     return refused
+
+
+def sm120_tp4_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None
+) -> List[str]:
+    """What the sm120 target (RTX PRO 6000: four ranks of one node, tensor-parallel attention, the MXFP4 experts
+    as W4A8 on CUTLASS over moe tp2 x ep2) does not run."""
+    refused = _common_refused(model_config, llm_args)
+    spec_config = getattr(model_config, "spec_config", None)
+    if spec_config is not None:
+        refused.append(
+            f"speculative decoding {spec_config.spec_dec_mode.name} (the sm120 target runs without "
+            "speculative decoding)"
+        )
+    refused += _backend_refused(model_config, llm_args, ("CUTLASS",), "the sm120 target's MoE")
+    refused += _balancer_refused(model_config, llm_args, "the sm120 target's MoE")
+    mapping = model_config.mapping
+    if mapping.world_size > mapping.gpus_per_node:
+        refused.append(
+            f"{mapping.world_size} ranks over nodes of {mapping.gpus_per_node} GPUs (the sm120 target's "
+            "collectives and Engram gathers use peer memory inside one node)"
+        )
+    sparse = _sparse_config(model_config, llm_args)
+    q_split = getattr(sparse, "q_split_threshold", _Q_SPLIT_THRESHOLD)
+    if getattr(sparse, "algorithm", None) == "csa2" and q_split != _Q_SPLIT_THRESHOLD:
+        refused.append(
+            f"sparse_attention_config.q_split_threshold {q_split} (the sm120 target's prefill indexer does "
+            "not split its queries across ranks)"
+        )
+    text = _text_config(model_config)
+    inter = int(getattr(text, "moe_intermediate_size", 0) or 0)
+    # the shared expert's split over the attention TP group, and each routed expert's over moe tp: the CUTLASS W4A8 MoE
+    # reads its MXFP4 slices in 128-column blocks
+    if inter % mapping.tp_size or (inter // max(mapping.moe_tp_size, 1)) % 128:
+        refused.append(
+            f"moe_intermediate_size {inter} (the sm120 target splits the shared expert's intermediate dimension over "
+            f"tp {mapping.tp_size} and each routed expert's over moe tp {mapping.moe_tp_size} into 128-column blocks)"
+        )
+    # the shared expert is built `moe_intermediate_size` wide and loaded as that slice of the checkpoint's matrices
+    shared = getattr(text, "n_shared_experts", None)
+    if shared != 1:
+        refused.append(
+            f"n_shared_experts {shared} (the sm120 target runs one shared expert of moe_intermediate_size)"
+        )
+    # the engine's `gate_forward` routing kernel (sqrtsoftplus, bias picks, one group) at the released configuration
+    top_k = getattr(text, "num_experts_per_tok", None)
+    if top_k != 6:
+        refused.append(
+            f"num_experts_per_tok {top_k} (the sm120 target's routing kernel picks 6 experts)"
+        )
+    if int(getattr(text, "n_hash_layers", 0) or 0):
+        refused.append(
+            f"n_hash_layers {text.n_hash_layers} (the sm120 target routes every layer by score)"
+        )
+    if getattr(text, "swiglu_limit", None) is None:
+        refused.append(
+            "a config without swiglu_limit (the sm120 target's experts clamp their SwiGLU)"
+        )
+    # The W4A8 MXFP4 x MXFP8 grouped GEMMs exist only in the open-source CUTLASS MoE build (the engine's own gate,
+    # `cutlass.eligibility.check_oss_cutlass_build`, reads the same query).
+    from tensorrt_llm._torch.moe.fused_moe.impl_environment import _is_oss_cutlass_moe
+
+    if not _is_oss_cutlass_moe():
+        refused.append(
+            "a TensorRT-LLM build without the open-source CUTLASS MoE kernels (the sm120 target's experts run the "
+            "W4A8 MXFP4 x MXFP8 grouped GEMMs)"
+        )
+    return refused

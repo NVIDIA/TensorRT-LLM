@@ -154,6 +154,14 @@ deepseek-ai/DeepSeek-V4.1-Flash:
     accuracy: 93.3283
     threshold: 91.0
     num_samples: 1319
+  # The same native checkpoint without speculative decoding, served by the modeling_v2 deepseek_v41 sm_120 target
+  # (TP4, MoE tp2 x ep2 on 4x RTX PRO 6000), full 5-shot split, flexible-extract: measured 92.72 +/- 0.72 (SE). The
+  # floor is that anchor minus 2 SE.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: FP8
+    accuracy: 92.72
+    threshold: 91.29
+    num_samples: 1319
   # DeepSeek-V4.1-Flash-1017-NVFP4: NVFP4 routed experts and MXFP4 Engram tables, same floor.
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
