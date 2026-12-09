@@ -614,7 +614,7 @@ class GraphOrchestrator:
                 or verdict is None
                 or not verdict.passed
                 or not verdict.has_scores(answer)
-                or (verdict.inputs and answer.inputs and verdict.inputs != answer.inputs)
+                or not verdict.matches_inputs(answer)
                 or (cur_judge and verdict.judge_digest != cur_judge)
             ):
                 return False
@@ -734,6 +734,10 @@ class GraphOrchestrator:
     def _evaluated(self) -> tuple[str, contract_mod.Evaluation]:
         """The target's marker now, and the contract evaluated on it."""
         marker = self.s.marker()
+        if not marker and self.contract.required():
+            raise RuntimeError(
+                "cannot fingerprint the target checkout; restore access to its Git HEAD and resume"
+            )
         judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             return marker, contract_mod.evaluate(
@@ -885,8 +889,7 @@ class GraphOrchestrator:
           otherwise at once. A benchmark among them waits until no required
           task is open, unless the bring-up still needs it (it has never passed);
         - with no required task open and every other required check passed,
-          the delivery stage: its checks with no pass, and those a task that
-          landed since claims;
+          the delivery stage: each check still missing a pass on this target;
         - then, when no benchmark has scored the target as it is, the one check
           that confirms the final tree (:attr:`~.contract.Contract.confirm`).
 

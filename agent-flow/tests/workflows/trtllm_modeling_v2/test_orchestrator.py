@@ -80,6 +80,7 @@ def _services(plan, *, decisions=None, failing=(), gpus=4):
         work=lambda task: (decisions or {}).get(task.id, "UNIT_READY"),
         check=check,
         free_gpus=lambda: gpus,
+        marker=lambda: "tree",
     )
     services.ran_checks = ran_checks  # type: ignore[attr-defined]
     return services
@@ -88,6 +89,14 @@ def _services(plan, *, decisions=None, failing=(), gpus=4):
 def _orchestrator_orchestrator(tmp_path, services, **kw):
     status = c.ContractStatus.load(tmp_path)
     return GraphOrchestrator(services, _orchestrator_CONTRACT, status, tmp_path, poll_s=0, **kw)
+
+
+def test_an_unreadable_target_stops_before_scheduling_model_loads(tmp_path):
+    services = _services(_plan_once())
+    services.marker = lambda: ""
+    with pytest.raises(RuntimeError, match="cannot fingerprint the target checkout"):
+        _orchestrator_orchestrator(tmp_path, services).run()
+    assert not services.ran_checks
 
 
 def test_a_plan_whose_checks_pass_is_delivered_with_the_delivery_tier_last(tmp_path):
@@ -208,10 +217,8 @@ def test_a_check_that_only_shows_the_engine_answering_does_not_confirm_the_final
     assert services.ran[-2:] == [(serve.key, "m2"), (_CORE[1], "m2")]
 
 
-@pytest.mark.parametrize("claims, served_on", [(True, "m3"), (False, "m2")])
-def test_a_delivery_check_runs_again_only_when_a_task_that_claims_it_lands(
-    tmp_path, claims, served_on
-):
+@pytest.mark.parametrize("unchanged", [False, True], ids=["changed", "same_inputs"])
+def test_a_delivery_check_after_repair_needs_a_current_pass(tmp_path, unchanged):
     serve = c.Check("core", "serve", "tp1", c.STAGE_DELIVERY)
     contract = c.Contract(checks=(_STANDING.checks[1], serve), confirm=_CORE[1])
     repaired = []
@@ -220,7 +227,7 @@ def test_a_delivery_check_runs_again_only_when_a_task_that_claims_it_lands(
         if any("the check of the final tree failed" in e for e in turn.events):
             repaired.append(turn)
             graph = g.Graph.load(tmp_path / g.GRAPH_FILENAME)
-            fix = _task("fix", "assemble", [serve.key] if claims else [], touches=["models/core/"])
+            fix = _task("fix", "assemble", touches=["models/core/"])
             graph.tasks.append(fix)
             return PlannerAnswer("GRAPH_UPDATED", "repair", graph)
         if not repaired:
@@ -233,12 +240,14 @@ def test_a_delivery_check_runs_again_only_when_a_task_that_claims_it_lands(
 
     # The serve passes on what `tidy` left (m2); the benchmark fails there, and a repair lands (m3).
     services = _moving_target(plan, failing=lambda key, marker: (key, marker) == (_CORE[1], "m2"))
+    services.holds = lambda v: unchanged and v.gate == serve.gate and v.marker == "m2"
     status = c.ContractStatus.load(tmp_path)
     assert GraphOrchestrator(services, contract, status, tmp_path, poll_s=0).run() == "delivered"
     assert status.latest()[_CORE[1]].marker == "m3"
-    # A repair that claims the serve has it run on what the repair left. One that does not
-    # leaves the serve's pass standing, as any other check's.
-    assert status.latest()[serve.key].marker == served_on
+    # The repair declares no checks. Only a matching input fingerprint can save the rerun.
+    assert [marker for key, marker in services.ran if key == serve.key] == (
+        ["m2"] if unchanged else ["m2", "m3"]
+    )
 
 
 def _naming(services, named):
@@ -451,6 +460,7 @@ def test_the_checks_of_a_task_whose_work_did_not_finish_are_not_run_for_it(tmp_p
         work=lambda task: "BLOCKED",
         check=lambda chk: ran.append(chk.key),
         free_gpus=lambda: 4,
+        marker=lambda: "tree",
     )
     status = c.ContractStatus.load(tmp_path)
     assert GraphOrchestrator(services, contract, status, tmp_path, poll_s=0).run() == "ceiling"
@@ -947,7 +957,9 @@ def _passed(check):
 
 
 def _concurrent_orchestrator(tmp_path, plan, work, **kw):
-    services = Services(plan=plan, work=work, check=_passed, free_gpus=lambda: 8)
+    services = Services(
+        plan=plan, work=work, check=_passed, free_gpus=lambda: 8, marker=lambda: "tree"
+    )
     status = c.ContractStatus.load(tmp_path)
     return GraphOrchestrator(services, _CONCURRENT_CONTRACT, status, tmp_path, poll_s=0.01, **kw)
 
@@ -1033,7 +1045,9 @@ def test_feature_work_starts_once_the_cores_benchmark_has_scored_though_under_it
         return SimpleNamespace(name=chk.gate, member=chk.member, detail="", tree_state="",
                                passed=not low, measured=41.0 if low else 93.0)  # fmt: skip
 
-    services = Services(plan=plan, work=work, check=check, free_gpus=lambda: 8)
+    services = Services(
+        plan=plan, work=work, check=check, free_gpus=lambda: 8, marker=lambda: "tree"
+    )
     orchestrator = GraphOrchestrator(
         services, contract, c.ContractStatus.load(tmp_path), tmp_path, poll_s=0.01,
         after_core=(["mtp"], [benchmark.key]),

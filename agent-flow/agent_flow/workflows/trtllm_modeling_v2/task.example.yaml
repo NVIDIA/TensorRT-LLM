@@ -114,8 +114,12 @@ features: []
 trtllm_repo_path: /path/to/TensorRT-LLM
 
 # Overrides of the derived Python package names: the family (from `architectures[0]`) and the
-# checkpoint segment (from the directory name).
+# checkpoint segment (from the directory name). A native params.json checkpoint uses
+# checkpoint_format: mistral. Set family explicitly if the metadata names none.
+# arch_segment and parallel_segment name the package when it covers several configurations.
+# The run's arch and members still name the hardware and layouts to measure.
 # target: {family: qwen3_5, checkpoint_segment: qwen3_5_27b}
+# target: {family: mistral_large4, arch_segment: sm_10x, parallel_segment: default}
 
 # `full` (default) | `text_only`: a multimodal checkpoint built and gated as a language model.
 # scope: text_only

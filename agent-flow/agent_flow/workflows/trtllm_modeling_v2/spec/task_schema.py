@@ -195,9 +195,11 @@ def profile_of(task_data: Mapping[str, Any], unit: str | None = None) -> str:
     return str(profile or PROFILE_STANDARD)
 
 
-TARGET_KEYS: tuple[str, ...] = ("family", "checkpoint_segment")
-#: The ``target`` keys that name a Python package directory.
-TARGET_NAME_KEYS: tuple[str, ...] = ("family", "checkpoint_segment")
+TARGET_KEYS: tuple[str, ...] = ("family", "checkpoint_segment", "arch_segment", "parallel_segment")
+#: The ``target`` keys that name a Python package directory, or a part of one.
+TARGET_NAME_KEYS: tuple[str, ...] = TARGET_KEYS
+#: ``target.arch_segment``: one architecture (``sm_103``) or a series of them (``sm_10x``).
+ARCH_SEGMENT_PATTERN = re.compile(r"^sm_(\d+)(x?)$")
 
 ACCURACY_KEYS: tuple[str, ...] = (
     # The `acceptance_length` floor a unit is held to, and the acceptance
@@ -413,6 +415,13 @@ def _validate_target(block: Any, errors: list[str]) -> None:
             errors.append(
                 f"'{TARGET_FIELD}.{name}' is a Python package directory name, so it must "
                 f"be lowercase with underscores; got {value!r}"
+            )
+    arch_segment = block.get("arch_segment")
+    if isinstance(arch_segment, str) and arch_segment.strip():
+        if not ARCH_SEGMENT_PATTERN.match(arch_segment):
+            errors.append(
+                f"'{TARGET_FIELD}.arch_segment' names the architectures the target is written "
+                f"for: 'sm_103', or 'sm_10x' for a series; got {arch_segment!r}"
             )
 
 

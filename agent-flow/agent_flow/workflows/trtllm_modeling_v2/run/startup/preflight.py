@@ -277,17 +277,14 @@ def claim_devices(
 
 
 def check_checkpoint(checkpoint_path: str | Path) -> dict[str, Any]:
-    """Assert the checkpoint parses, and return its ``config.json``."""
-    config_path = Path(checkpoint_path) / "config.json"
-    if not config_path.is_file():
-        raise PreflightError(f"{config_path} does not exist; this is not a HF checkpoint dir.")
+    """Read the same checkpoint metadata as intake."""
+    from ...spec.derive import DeriveError, load_checkpoint_config
+
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise PreflightError(f"{config_path} is not valid JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise PreflightError(f"{config_path} must hold a JSON object, got {type(data).__name__}")
-    return data
+        _, config = load_checkpoint_config(checkpoint_path)
+    except DeriveError as exc:
+        raise PreflightError(str(exc)) from exc
+    return config
 
 
 def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
@@ -540,6 +537,11 @@ def check_tests(
         )
     for test in tests:
         where = f"`{test.feature}.{test.name}`"
+        if test.whole_model and test.config and "checkpoint_format" in test.config:
+            try:
+                check_config.checkpoint_options(task_data, dict(test.config))
+            except ValueError as exc:
+                missing.append(f"{where}: {exc}")
         nodes = dict.fromkeys(
             node
             for member in contract_mod.test_members(task_data, test, world_size)
@@ -1115,8 +1117,11 @@ def resolve_target_identity(
     """Return ``(family, target_rel)`` for this run.
 
     The family and the checkpoint segment are derived and overridable through
-    ``task.yaml``'s ``target`` block. The family comes from the checkpoint's
-    own ``architectures[0]``, which is the same string routing keys on: the
+    ``task.yaml``'s ``target`` block, as are the architecture and parallel segments of the
+    directory name (``arch_segment``, ``parallel_segment``; default ``arch`` and ``parallel``):
+    ``sm_10x`` and ``default`` name one ModelCore over several architectures and every layout
+    routing sends it, while ``arch`` stays the one the receipts are keyed by. The family comes
+    from the checkpoint's own ``architectures[0]``, which is the same string routing keys on: the
     family whose ``routing.py`` registers it with ``@routes``, else a new
     family named after it.
     """
@@ -1125,7 +1130,7 @@ def resolve_target_identity(
     architectures = checkpoint_config.get("architectures") or []
     if not architectures and not override.get("family"):
         raise PreflightError(
-            "the checkpoint's config.json declares no `architectures`, so the "
+            "the checkpoint metadata declares no `architectures`, so the "
             "modeling_v2 family cannot be derived. Set `target.family` in task.yaml."
         )
     family = override.get("family")
@@ -1147,10 +1152,13 @@ def resolve_target_identity(
         task_data["checkpoint_path"]
     )
 
-    target_rel = (
-        f"{MODELING_V2_PACKAGE}/models/{family}/"
-        f"{segment}__{task_data['arch']}__{task_data['parallel']}"
-    )
+    arch = override.get("arch_segment") or task_data["arch"]
+    if not re.fullmatch(re.escape(arch).replace("x", "[0-9]"), task_data["arch"]):
+        raise PreflightError(
+            f"`target.arch_segment: {arch}` does not include the run's `arch: {task_data['arch']}`"
+        )
+    parallel = override.get("parallel_segment") or task_data["parallel"]
+    target_rel = f"{MODELING_V2_PACKAGE}/models/{family}/{segment}__{arch}__{parallel}"
     return family, target_rel
 
 

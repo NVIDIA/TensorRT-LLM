@@ -20,7 +20,7 @@ from agent_flow.prompts import dump_prompt_bundle
 from ...agents.prompts import PROMPTS_DIRNAME, build_trtllm_modeling_v2_prompts
 from ...agents.roles import packaged_skills
 from ...agents.turns import TURNS_DIRNAME
-from ...checks import gate_cli
+from ...checks import check_config, gate_cli, pytest_node, user_tests
 from ...infra.compute.environment import MAX_TMPDIR_LEN, shares_allocation_with_spool
 from ...infra.compute.executor import select_command_executor, shell_runner_for
 from ...infra.files import read_json, write_json_atomic
@@ -32,7 +32,8 @@ from ...operators.inventory import (
     surface_names,
     write_surface_file,
 )
-from ...spec.task_schema import TaskSchemaError, assembly_units
+from ...spec import variants
+from ...spec.task_schema import TaskSchemaError, assembly_units, parse_parallel_segment
 from ..records.state import WorkflowState
 from ..validation import contract as contract_mod
 from ..validation import requirements as requirements_mod
@@ -139,7 +140,10 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
         python=getattr(result.environment, "python", None),
         note=lambda said: workflow.journal.event("datasets", said),
     )
-    print_message(f"[bold green]✔ preflight[/bold green]\n{format_preflight_report(result)}", log)
+    print_message(
+        f"[bold green]✔ preflight[/bold green]\n{escape_markup(format_preflight_report(result))}",
+        log,
+    )
 
     # Where this run's commands land, decided once, from the resolved
     # environment. An explicitly injected runner still wins.
@@ -164,6 +168,8 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
         return False
     if not _check_processor(workflow, result, log):
         return False
+    if workflow.dry_run:
+        _preview_pytest(workflow, result, log)
     _note_coverage(workflow, log)
     try:
         e2e_tests.write(workflow, log)
@@ -211,6 +217,51 @@ def _cpu_probe_runner(workflow, result: PreflightResult):
             gpus="0",
         )
     )
+
+
+def _preview_pytest(workflow, result: PreflightResult, log) -> None:
+    """Expand declared pytest selectors in the run's interpreter before spending a model run."""
+    runner = _cpu_probe_runner(workflow, result)
+    task = workflow.task_data
+    workdir = workflow.workspace / "preflight"
+    for test in contract_mod.run_tests(task, result.world_size):
+        if not test.nodes:
+            continue
+        spec = (
+            check_config.variant_spec(task, test.feature, world_size=result.world_size)
+            if variants.is_variant(task, test.feature)
+            else task
+        )
+        for member in contract_mod.test_members(task, test, result.world_size):
+            nodes = [node for node in test.node_ids(member) if not node.endswith("]")]
+            if not nodes:
+                continue
+            environment = result.environment.at_width(
+                parse_parallel_segment(member)[1] or result.world_size
+            )
+            try:
+                env = user_tests.pytest_environment(
+                    environment,
+                    spec,
+                    test,
+                    member=member,
+                    features=gate_cli.features_for(task, test.feature),
+                    workdir=workdir,
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                note = f"{test.feature}.{test.name}@{member}: collection unavailable, {exc}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
+                continue
+            for node in nodes:
+                selected = pytest_node.collect_node(
+                    environment, task["trtllm_repo_path"], node, env, runner, min(test.timeout, 120)
+                )
+                note = f"{test.feature}.{test.name}@{member}: {node} selects {selected}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
 
 
 def _check_processor(workflow, result: PreflightResult, log) -> bool:

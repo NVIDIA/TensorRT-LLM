@@ -68,9 +68,9 @@ goal words cannot say.
 | any other feature (MTP, speculative, offload ...) | name it in `--goal`; `derive.report.md` and `task.example.yaml` say what its unit owes | the same one-variant-per-axis rule applies |
 | workload isl / osl / concurrency | `max_seq_len = isl + osl`; `max_batch_size` >= the concurrency; both are **global totals**: under attention DP each rank serves its share (`max_batch_size / ranks`, rounded up); `max_num_tokens` = isl (or 8192) | |
 
-**The smallest contract that covers the request.** Every check loads the model (minutes on a
-large checkpoint). A check that passed stands, so each is paid once, and again only after it
-failed or when a landing's worker names it. Prove each requested feature **once**, at the member
+**The smallest contract that covers the request.** Whole-model checks spend minutes loading a
+large checkpoint. Landing results can be reused across repairs. A delivery result can be reused
+on a changed tree when its measured inputs still match. Prove each requested feature **once**, at the member
 the request validates fully. One check of any kind covers a feature; the delivery report lists
 the checks behind each (`coverage.yaml`):
 
@@ -84,6 +84,13 @@ the checks behind each (`coverage.yaml`):
   its boot), and each axis a variant; a variant on a feature unit (a KV dtype under MTP) is a
   combination, added only when the request names it. A variant of disagg owes nothing.
 - Leave the profile at `standard` unless the request asks.
+
+`--dry-run` also collects declared pytest selectors that omit an explicit parameter ID. It prints the
+selected IDs under the test's environment (including `PYTEST_ADDOPTS`) before any test body runs.
+An autouse fixture may add parameters. Use an explicit node ID or a test-specific
+`PYTEST_ADDOPTS` filter for the intended cases. A fixture may still skip at runtime, which fails the gate.
+For a pytest-based `e2e`, delivery checks the reference row when the spec supplies both
+`accuracy.reference_yaml` and `accuracy.model_key`. Otherwise the pytest owns its reference.
 
 `--dry-run` journals the contract's checks per unit and variant, and who declared each (the
 flow, the flow changed by the spec, or the spec); past ~30 deserves a second look.
@@ -207,12 +214,12 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `pytest` | repo-relative pytest node id(s) to run from their pytest root |
   | `deployment` | disaggregated serving files `{config, context, generation}` served by the flow |
   | `serve` | `true` to send `generate` prompts through `trtllm-serve` instead of in-process `LLM` |
-  | `prompt` | custom prompt for a `serve` test (overrides `accuracy.boot`) |
-  | `max_tokens` | max generated tokens for a `serve` test |
+  | `prompt` | replaces the boot text prompts for a `serve` test. Image requests are retained. The default uses the boot workload and its `max_tokens`. Pre-rendered image prompts use the standard image question with the original images because the chat endpoint applies its own template. |
+  | `max_tokens` | overrides the boot token limit for all HTTP requests in this test |
   | `members` | member name, list of members, or `all` (runs once per member) |
   | `devices` | per-node GPU count for a single-process module / disagg `pytest` test |
   | `nodes` | node count for per-node gang `pytest` mode (one pytest process per node) |
-  | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (runs after work finishes) |
+  | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (passes on the final code, with reuse when measured inputs match) |
   | `timeout` | per-member / per-node timeout in seconds (defaults: `14400` for flow `e2e`/`boot`, `1800` for `serve`, `7200` for `deployment`, `3600` for custom tests) |
   | `env` | extra environment variables for this test |
   | `enabled` | `false` to drop a flow-derived test; `true` to enable `serve` / `serve_one_rank` |

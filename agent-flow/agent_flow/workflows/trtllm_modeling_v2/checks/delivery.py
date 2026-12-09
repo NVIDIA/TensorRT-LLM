@@ -371,6 +371,31 @@ def check_model_op_tests(
     ]
 
 
+def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
+    """Recognize a family runtime cache manager by its location and imported base class."""
+    if parts[:2] != ("ops", "cache") or not parts[-1].endswith("cache_manager.py"):
+        return False
+    managers = {
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and (node.module or "").startswith("tensorrt_llm._torch.")
+        and "cache_manager" in (node.module or "").split(".")[-1]
+        for alias in node.names
+        if alias.name.endswith(("CacheManager", "CacheManagerV2"))
+    }
+    found = False
+    for cls in (node for node in tree.body if isinstance(node, ast.ClassDef)):
+        if any(_is_opwrapper_base(base) for base in cls.bases):
+            return False
+        if any(isinstance(base, ast.Name) and base.id in managers for base in cls.bases):
+            managers.add(cls.name)
+            found = True
+        elif not cls.name.startswith("_"):
+            return False
+    return found
+
+
 def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
     """Audit static imports within the target, its family and catalog reexports.
 
@@ -474,7 +499,11 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 else ()
             )
         )
-        is_entry = len(op_parts) == 2 and not source.name.startswith("_")
+        is_entry = (
+            len(op_parts) == 2
+            and not source.name.startswith("_")
+            and (home == catalog or not _family_cache_manager(parts, tree))
+        )
         if is_entry:
             entries.add(source)
             if home == catalog:
@@ -671,6 +700,17 @@ def check_accuracy_reference(
                 checked.append(
                     f"{test.feature}:{dataset} ({row.model_key} in {row.path.name} = {score:g})"
                 )
+        if not checked and not problems:
+            return [
+                Check(
+                    name="accuracy:reference",
+                    passed=True,
+                    detail="no flow-managed benchmark reference",
+                    waived="pytest owns any reference used by its tests"
+                    if any(t.nodes for t in contract_mod.run_tests(task_data, world_size))
+                    else "no benchmark requested",
+                )
+            ]
         return [
             Check(
                 name="accuracy:reference",

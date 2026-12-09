@@ -153,9 +153,9 @@ its structure and fast kernel paths while leaving sibling files untouched
    with it: the run never changes a shared entry, so other models are not disturbed mid-run.
 3. **Prove and deliver:** checks measure fixed-commit snapshots against framework-owned references.
    Four rules decide when a check runs:
-   - *A pass is kept.* Every required check passes once. A pass does not run again because
-     other code changed; a check that has not passed (it failed, or no landing ran it) runs
-     again on what the work left.
+   - *A landing pass is kept.* Every required check passes once. An unclaimed landing check
+     with an earlier pass can stand after other code changes. A missing check runs on what
+     the work left.
    - *Whoever lands code names its checks.* A task's `satisfies` is the planner's guess; its
      worker answers with the checks of `contract.yaml` its change can affect, and they run on
      what it landed, passed before or not. A run that gives no result leaves them owed.
@@ -168,9 +168,12 @@ its structure and fast kernel paths while leaving sibling files untouched
      reach, runs once the work is done unless what it reads is unchanged since it passed.
 
    Each check runs at one of two stages: `landing`, when a landing names it, or `delivery`,
-   once the work is done and every other required check has passed (a landing that names it
-   then only owes it). The report names the commit each check measured. Delivery requires the
-   contract, tests and files to agree.
+   once the work is done and every required landing check has passed (a landing that names it
+   then only owes it). Each required delivery check must pass on the final code or have
+   matching fingerprints for its measured inputs. The report names each check's measured
+   commit. The flow also checks the class of the primary model loaded on each rank for
+   dataset, whole-model pytest, and HTTP serve checks. The class must come from the
+   target package named by the run. Delivery requires the contract, tests and files to agree.
 4. **Resume:** checkpoints, decision identities and task receipts recover completed work without
    adopting another attempt's answer. Compute sessions own resource allocation and safe cancellation;
    you or the launching agent handle cluster allocations and session renewal.

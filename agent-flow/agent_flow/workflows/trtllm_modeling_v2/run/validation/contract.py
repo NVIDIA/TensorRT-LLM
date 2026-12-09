@@ -9,19 +9,14 @@ The contract is the run's definition of "done". Its checks are the run's tests
 spec's own. Each test at each of its members is one check, keyed
 ``<feature>:<test>@<member>``, run at the test's stage:
 
-- ``landing``: when a landing claims it;
-- ``delivery``: once every other required check has passed. Its pass stands
-  like any other, and it runs again when a task that claims it lands.
+- A ``landing`` check runs when a landing claims it. Its pass can stand on a later tree.
+- A ``delivery`` check runs once the landing stage holds. It needs a pass on the final
+  target or proof that the inputs it measured are unchanged.
 
-A check runs when the task that claims it lands, a delivery check with its stage. Verdicts are appended to
-``contract_status.jsonl`` as gates return, keyed by unit. Delivery evaluates
-the contract (:func:`evaluate`): every required check's latest verdict must
-have passed. A check that passed stands, whatever landed after it. A verdict
-that failed counts on the state of the target it measured (its ``marker``):
-once the target has changed the check is missing, and runs again. A verdict
-recorded with other ``inputs`` (:func:`check_inputs`) is dropped. A check
-passes by its own verdict only. Before delivery one check has passed on the
-final tree (:func:`confirmed`).
+Gates append verdicts to ``contract_status.jsonl``. Delivery evaluates the latest verdict for
+each required check (:func:`evaluate`). The spec inputs (:func:`check_inputs`) and any extra
+check that judged the result must still match. A failure becomes outstanding when the target
+it measured changes. Before delivery a check must also confirm the final tree (:func:`confirmed`).
 
 The first state of the target on which the first unit's bring-up checks hold
 (:func:`bringup_checks`) is where the bring-up was delivered. The first on
@@ -432,6 +427,9 @@ def check_inputs(
         "env": environment.get("env") if isinstance(environment, Mapping) else None,
         "variant": variants_mod.variants(task_data).get(unit),
     }
+    if test.whole_model:
+        # A pass predating the worker's ModelCore observation cannot attest to this target.
+        payload["model_core"] = [task_data.get("target"), task_data.get("arch"), "worker-class-v1"]
     text = json.dumps(_with_contents(payload, checkout), sort_keys=True, default=str)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -786,7 +784,9 @@ def benchmark_rows(
     specs: dict[str, Mapping[str, Any]] = {}
     seen: set[tuple[str, str, str]] = set()
     for test in tests:
-        if not test.benchmarks:
+        datasets = test.benchmarks
+        pytest_e2e = standalone and test.name == "e2e" and test.nodes and test.whole_model
+        if not datasets and not pytest_e2e:
             continue
         if test.feature not in specs:
             specs[test.feature] = (
@@ -794,8 +794,14 @@ def benchmark_rows(
                 if variants_mod.is_variant(task_data, test.feature)
                 else task_data
             )
+        if pytest_e2e:
+            accuracy = specs[test.feature].get("accuracy") or {}
+            path = resolve_per_unit(accuracy, "reference_yaml", test.feature)
+            if path and resolve_per_unit(accuracy, "model_key", test.feature):
+                # A pytest owns its score. Delivery can still check a row the spec explicitly names.
+                datasets = (Path(path).stem,)
         relative = "" if standalone else relative_benchmark(task_data, test, tests)
-        for dataset in test.benchmarks:
+        for dataset in datasets:
             key = (test.feature, dataset, (test.deployment or {}).get("generation", ""))
             if dataset != relative and key not in seen:
                 seen.add(key)
@@ -947,6 +953,10 @@ class Verdict:
     #: Content digest of the extra-check files that judged this verdict; empty when none.
     judge_digest: str = ""
     benchmark_scores: dict[str, float] = field(default_factory=dict)
+
+    def matches_inputs(self, check: Check) -> bool:
+        """A compiled check needs evidence for its current configuration."""
+        return not check.inputs or self.inputs == check.inputs
 
     def has_scores(self, check: Check) -> bool:
         """Legacy single-benchmark verdicts carry the primary score in measured."""
@@ -1104,32 +1114,29 @@ def evaluate(
 ) -> Evaluation:
     """Each required check against its latest verdict.
 
-    A check that passed stands, whatever the target has become since, unless its
-    extra-check judging files changed (``judge_digest``). With ``marker``, the
-    target's state now, a verdict that failed or is void counts on the state it
-    measured only (or where ``holds`` says what it read of the tree is unchanged:
-    :attr:`Verdict.reads`): once the target has changed, the check is missing and
-    runs again. A verdict whose :attr:`Verdict.inputs` are not the check's is
-    dropped too (one without inputs counts as the check's).
+    A passed landing check stands after a later landing. A delivery check, or
+    a failed or void check, counts only on the measured target or where
+    ``holds`` confirms its measured inputs are unchanged. Compiled checks also require
+    the spec inputs and the extra-check implementation that judged them.
     """
     latest = (
         verdicts.latest()
         if isinstance(verdicts, ContractStatus)
         else {f"{v.unit}:{v.gate}@{v.member}": v for v in verdicts}
     )
-    if marker is not None:
-        latest = {k: v for k, v in latest.items() if v.passed or _here(v, marker, holds)}
-    checks = {c.key: c for c in contract.checks}
-    latest = {
-        k: v
-        for k, v in latest.items()
-        if (not v.inputs or k not in checks or not checks[k].inputs or v.inputs == checks[k].inputs)
-        and (k not in checks or _judge_matches(checks[k], v, judge_digest))
-    }
     passed, failed, missing = [], [], []
     for check in contract.required():
         verdict = latest.get(check.key)
-        if verdict is None or (verdict.passed and not verdict.has_scores(check)):
+        needs_current = check.stage == STAGE_DELIVERY or (
+            verdict is not None and not verdict.passed
+        )
+        if (
+            verdict is None
+            or not verdict.matches_inputs(check)
+            or not _judge_matches(check, verdict, judge_digest)
+            or (marker is not None and needs_current and not _here(verdict, marker, holds))
+            or (verdict.passed and not verdict.has_scores(check))
+        ):
             missing.append(check)
         elif verdict.passed:
             passed.append(check)
@@ -1140,7 +1147,7 @@ def evaluate(
 
 def _here(verdict: Verdict, marker: str, holds: Callable[[Verdict], bool] | None) -> bool:
     """Whether ``verdict`` is about the target at ``marker``."""
-    return verdict.marker == marker or bool(marker and holds is not None and holds(verdict))
+    return bool(marker) and (verdict.marker == marker or (holds is not None and holds(verdict)))
 
 
 def passed_here(
@@ -1155,9 +1162,8 @@ def passed_here(
     verdict = status.latest().get(check.key)
     if verdict is None or not _here(verdict, marker, holds):
         return False
-    same_inputs = not verdict.inputs or not check.inputs or verdict.inputs == check.inputs
     return (
-        same_inputs
+        verdict.matches_inputs(check)
         and _judge_matches(check, verdict, judge_digest)
         and verdict.passed
         and verdict.has_scores(check)
@@ -1173,8 +1179,8 @@ def confirmed(
 ) -> bool:
     """Whether the target at ``marker`` was measured: a check that can see what a late change breaks passed here.
 
-    The checks that passed earlier stand (:func:`evaluate`); this is the one
-    measurement the final tree owes before delivery. Where the confirmation
+    Each required check must satisfy its own stage (:func:`evaluate`). Confirmation also
+    requires a measurement of the final tree. Where the confirmation
     check (:attr:`Contract.confirm`) is a benchmark, any check that scores the
     engine's answers counts, the last landing's own included; one that only
     shows the engine answering (a boot, a serve, the acceptance of drafts)
@@ -1200,7 +1206,7 @@ def measured_where(
 ) -> str:
     """A table of where each passed check was measured, for the delivery report.
 
-    A pass stands whatever landed after it (:func:`evaluate`), so the report
+    A landing pass can stand after a later change (:func:`evaluate`), so the report
     says which commit each check measured (:attr:`Verdict.tree_state`) and,
     through ``since``, how many commits the target has taken on top of it.
     """

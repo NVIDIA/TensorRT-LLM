@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -71,6 +73,36 @@ def with_mode(environment: RunEnvironment, mode: str) -> RunEnvironment:
             "PYTHONPATH": os.pathsep.join(python_path),
         },
     )
+
+
+# One file per worker on the shared filesystem, including when pytest captures its output.
+MODEL_CORES_ENV = "MV2FLOW_MODEL_CORES"
+
+
+def observe_model_cores(directory: Path) -> Path:
+    """Allocate a fresh report directory for one model launch."""
+    return Path(tempfile.mkdtemp(dir=directory, prefix="model-cores."))
+
+
+def check_model_cores(directory: Path, target_rel: str, ranks: int) -> tuple[bool, str]:
+    """Check the primary model each rank actually built against the target package."""
+    package = target_rel.strip("/").replace("/", ".")
+    seen: set[int] = set()
+    classes: set[str] = set()
+    try:
+        for path in directory.glob("*.jsonl"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                record = json.loads(line)
+                seen.add(int(record["rank"]))
+                classes.add(str(record["class"]))
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return False, f"cannot read ModelCore evidence in {directory}: {exc}"
+    if seen != set(range(ranks)) or not all(cls.startswith(package + ".") for cls in classes):
+        return False, (
+            f"expected {package} on ranks 0..{ranks - 1}; "
+            f"observed {', '.join(sorted(classes)) or 'no ModelCore'} on ranks {sorted(seen)}"
+        )
+    return True, f"loaded {', '.join(sorted(classes))} on all {ranks} rank(s)"
 
 
 def gate_workdir(workdir: str | Path) -> Path:

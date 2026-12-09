@@ -103,7 +103,7 @@ def run_deliver_phase(
     workflow.journal.section(
         "coverage: the checks behind each feature", requirements_mod.render(coverage)
     )
-    print_message(report.render(), log)
+    print_message(escape_markup(report.render()), log)
     result = assessment([f"{c.name}: {c.detail}" for c in report.failures])
     marker = workflow._target_marker()
     workflow.journal.section(

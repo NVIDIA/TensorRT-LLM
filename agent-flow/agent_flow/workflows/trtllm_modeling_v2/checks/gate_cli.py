@@ -206,15 +206,16 @@ def _test(task_data: Mapping[str, Any], unit: str, name: str, world: int) -> ver
 
 def target_identity(task_data: Mapping[str, Any]) -> tuple[str, str]:
     """The run's ``(family, target_rel)``, as preflight resolves them."""
-    from ..run.startup.preflight import PreflightError, resolve_target_identity
+    from ..run.startup.preflight import PreflightError, check_checkpoint, resolve_target_identity
 
-    config_path = Path(str(task_data["checkpoint_path"])) / "config.json"
     try:
-        checkpoint_config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        checkpoint_config = {}
-    try:
-        return resolve_target_identity(task_data, checkpoint_config)
+        # A declared family resolves without mounting the checkpoint on the CLI host.
+        config = (
+            {}
+            if (task_data.get("target") or {}).get("family")
+            else check_checkpoint(task_data["checkpoint_path"])
+        )
+        return resolve_target_identity(task_data, config)
     except PreflightError as exc:
         raise TaskSchemaError(str(exc)) from exc
 
@@ -418,6 +419,7 @@ def dispatch_test(
             references=refs,
             env=root_env,
             datasets=datasets,
+            target_rel=target_rel,
         )
         if on_e2e_lines is not None:
             result = on_e2e_lines(result, lines)
@@ -450,6 +452,7 @@ def dispatch_test(
             workdir=serve_dir,
             boot=boot_checks.resolve_boot_spec(spec, unit, features),
             spec=serve_spec,
+            target_rel=target_rel,
         )
     else:
         result = user_tests.run_user_test(
@@ -460,6 +463,7 @@ def dispatch_test(
             runner=runner,
             member=member,
             features=list(features),
+            target_rel=target_rel,
         )
     return result if result.name == test.name else replace(result, name=test.name)
 

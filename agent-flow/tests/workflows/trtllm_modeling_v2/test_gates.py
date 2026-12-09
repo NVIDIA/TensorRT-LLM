@@ -106,6 +106,31 @@ def test_a_cancelled_gate_has_no_verdict_and_is_not_queued_again_at_once(tmp_pat
     assert runs == [1]
 
 
+def test_serve_sends_each_boot_prompt_and_honors_explicit_overrides(tmp_path):
+    boot = sg.BootSpec.from_mapping(
+        {
+            "max_tokens": 64,
+            "prompts": [
+                "plain",
+                {"prompt": "mapped"},
+                {"prompt": "compare", "images": ["a", "b"]},
+            ],
+        },
+        "accuracy.boot",
+    )
+    task = {"checkpoint_path": "model", "trtllm_repo_path": str(tmp_path)}
+    requests = sg.serve_requests(task, sg.ServeSpec(), boot)
+    assert [r["body"].get("prompt") for r in requests] == ["plain", "mapped", None]
+    assert [r["body"]["max_tokens"] for r in requests] == [64, 64, 64]
+    assert requests[-1]["body"]["messages"][0]["content"] == [
+        {"type": "text", "text": "compare"},
+        *({"type": "image_url", "image_url": {"url": str(tmp_path / name)}} for name in ("a", "b")),
+    ]
+    custom = sg.serve_requests(task, sg.ServeSpec(prompt="override", max_tokens=7), boot)
+    assert [r["body"].get("prompt") for r in custom] == ["override", None]
+    assert all(r["body"]["max_tokens"] == 7 for r in custom)
+
+
 def test_the_gate_reads_the_driver_and_names_the_member(tmp_path):
     options = tmp_path / "core.llm_api.yaml"
     options.write_text("kv_cache_config: {free_gpu_memory_fraction: 0.6}\n", encoding="utf-8")
@@ -125,6 +150,7 @@ def test_the_gate_reads_the_driver_and_names_the_member(tmp_path):
     answer = {"index": 0, "status": 200, "text": " Paris."}
     stdout = (
         f"{workload_io.RECORD_MARKER} {json.dumps(answer)}\n"
+        f"{workload_io.RECORD_MARKER} {json.dumps({**answer, 'index': 1})}\n"
         f"{serve_driver.SERVER_MARKER} {json.dumps({'healthy': True, 'boot_s': 3.0})}\n"
     )
     block = {"kind": "local", "python": "/venv/bin/python", "env": {"HF_HUB_OFFLINE": "1"}}
@@ -501,6 +527,27 @@ def test_delivery_accuracy_reference_handles_omitted_yaml_and_per_unit_keys(tmp_
     )
     assert len(res) == 1 and res[0].passed
     assert "core:gsm8k" in res[0].detail and "mtp:gsm8k" in res[0].detail
+
+    pytest_only = {
+        **task_data,
+        "features": [],
+        "verification": {
+            "core": {"e2e": {"pytest": "test_model.py::test_score", "members": ["tp1"]}}
+        },
+    }
+    (report,) = delivery.check_accuracy_reference(tmp_path, None, "org/base", task_data=pytest_only)
+    assert report.render().startswith("[waived] accuracy:reference")
+    assert "pytest" in report.waived
+    pytest_only["accuracy"] = {"model_key": "org/base", "reference_yaml": str(refs / "gsm8k.yaml")}
+    (declared,) = delivery.check_accuracy_reference(
+        tmp_path, None, "org/base", task_data=pytest_only
+    )
+    assert declared.passed and "core:gsm8k" in declared.detail and not declared.waived
+    pytest_only["accuracy"]["model_key"] = "org/missing"
+    (missing_row,) = delivery.check_accuracy_reference(
+        tmp_path, None, "org/base", task_data=pytest_only
+    )
+    assert not missing_row.passed and "org/missing" in missing_row.detail
 
     # Missing MTP row fails delivery accuracy:reference check.
     (refs / "gsm8k.yaml").write_text(yaml.safe_dump({"org/base": [{"accuracy": 85.0}]}))
@@ -1001,6 +1048,28 @@ def test_model_op_test_layout_preserves_owner_and_category(
     checks = delivery._dependency_checks(tmp_path, _LAYOUT_TARGET)
     assert checks and all(c.passed for c in checks), checks
     assert any(c.detail == str(tmp_path / test) for c in checks)
+
+
+def test_family_cache_manager_and_operator_contracts_are_checked_independently(tmp_path):
+    family = (tmp_path / _LAYOUT_TARGET).parent
+    cache = family / "ops/cache/cache_manager.py"
+    cache.parent.mkdir(parents=True)
+    model = tmp_path / _LAYOUT_TARGET / "modeling.py"
+    model.parent.mkdir(parents=True)
+    model.write_text("from ..ops.cache.cache_manager import Cache\n")
+    manager = (
+        "from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager "
+        "import DSACacheManagerV2 as Base\nclass Cache(Base): pass\n"
+    )
+    cache.write_text(manager)
+    assert all(c.passed for c in delivery._dependency_checks(tmp_path, _LAYOUT_TARGET))
+    for source in (
+        "class Helper: pass\ndef cache(x): return x\n",
+        manager + "class Kernel(OpWrapper): pass\n",
+    ):
+        cache.write_text(source)
+        failed = [c for c in delivery._dependency_checks(tmp_path, _LAYOUT_TARGET) if not c.passed]
+        assert any(c.name.startswith("entry:") and "cache_manager" in c.name for c in failed)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["target", "shared"])

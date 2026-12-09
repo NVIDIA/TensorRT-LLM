@@ -455,7 +455,9 @@ def build_case(
         use_accuracy_limits=True,
     )
     # The generated engine and its probes share the same per-member configuration.
-    llm = config["llm"] = check_config.merge_options(config["llm"], test.config or {})
+    llm = config["llm"] = check_config.checkpoint_options(
+        spec, check_config.merge_options(config["llm"], test.config or {})
+    )
     llm.pop("model", None)
     llm["modeling_v2"] = MODE_REQUIRE
     sampling = {k: v for k, v in config["sampling"].items() if k != "max_tokens"}
@@ -637,6 +639,7 @@ def run_e2e(
     references: Mapping[str, float] | None = None,
     env: Mapping[str, str] | None = None,
     datasets: Sequence[str] = (),
+    target_rel: str = "",
 ) -> tuple[GateResult, list[dict[str, Any]]]:
     """Run ``test``'s case at ``member`` (``node``) and judge it; the verdict and the runner's lines.
 
@@ -679,6 +682,7 @@ def run_e2e(
         capture=False,
         token=token,
         launch_world=True,
+        target_rel=target_rel,
     )
     lines = read_results(results)
     measured_datasets = scores(lines)
@@ -696,7 +700,10 @@ def run_e2e(
         {},
     )
     reference, threshold = first.get("reference"), first.get("threshold")
-    detail = "; ".join(describe(line) for line in lines) if lines else result.detail
+    details = [describe(line) for line in lines]
+    if target_rel or not details or not result.passed:
+        details.insert(0, result.detail)
+    detail = "; ".join(details)
     required = datasets or (*test.datasets, *test.extra_checks)
     reported = {line.get("dataset") for line in lines}
     missing = [

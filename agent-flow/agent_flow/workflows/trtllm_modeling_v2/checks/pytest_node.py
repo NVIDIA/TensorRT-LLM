@@ -29,6 +29,7 @@ as does a node id that selects nothing.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import time
@@ -40,6 +41,7 @@ from typing import Any, Mapping
 
 from ..infra.compute.commands import ended_early
 from ..infra.compute.environment import RunEnvironment
+from . import check_runtime
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
 from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
 
@@ -85,6 +87,50 @@ def pytest_root(repo: str | Path, test_file: str) -> Path:
     return root
 
 
+def _selection(repo: str | Path, node: str) -> tuple[Path, str]:
+    file, _, rest = node.partition("::")
+    root = pytest_root(repo, file)
+    selected = (Path(repo) / file).relative_to(root).as_posix() + (f"::{rest}" if rest else "")
+    return root, selected
+
+
+# Read the items after parametrization and deselection, even if the tree changes pytest's output.
+_COLLECTION = """import json, pytest, sys
+items = []
+class Selection:
+    def pytest_collection_finish(self, session):
+        items.extend(item.nodeid for item in session.items)
+code = pytest.main([sys.argv[1], "--collect-only", "-q", "-p", "no:cacheprovider"], plugins=[Selection()])
+print("MV2FLOW_SELECTED " + json.dumps(items))
+sys.exit(code)
+"""
+
+
+def collect_node(
+    environment: RunEnvironment,
+    repo: str | Path,
+    node: str,
+    env: Mapping[str, str],
+    runner: ShellRunner,
+    timeout: int,
+) -> str:
+    """Describe the concrete items this selector selects, without running fixtures or tests."""
+    root, selected = _selection(repo, node)
+    environment = with_mode(replace(environment, env={**environment.env, **env}), MODE_REQUIRE)
+    command = environment.python_command(["-c", _COLLECTION, selected], single_process=True)
+    result = runner(f"cd {shlex.quote(str(root))} && {command}", None, timeout)
+    if result.timed_out or result.infrastructure or result.returncode not in (0, 5):
+        summary = failure_summary(result.stdout + result.stderr)
+        reason = summary or (result.stderr or result.stdout).strip()[-400:]
+        return f"collection unavailable (exit {result.returncode}): {reason}"
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith("MV2FLOW_SELECTED "):
+            items = json.loads(line.removeprefix("MV2FLOW_SELECTED "))
+            prefix = root.relative_to(repo)
+            return ", ".join(str(prefix / item) for item in items) or "no tests selected"
+    return "collection unavailable (no selection report)"
+
+
 def node_command(
     environment: RunEnvironment,
     repo: str | Path,
@@ -110,9 +156,7 @@ def node_command(
             "launch_world launches one pytest across a world and cannot be combined with "
             "per-node gang pytest (nodes > 1)"
         )
-    file, _, rest = node.partition("::")
-    root = pytest_root(repo, file)
-    selected = (Path(repo) / file).relative_to(root).as_posix() + (f"::{rest}" if rest else "")
+    root, selected = _selection(repo, node)
     # What the test keeps goes beside the report, outside the snapshot it runs in (pruned after).
     kept = {ARTIFACTS_ENV: str(report.parent / f"{report.stem}.artifacts")}
     environment = with_mode(
@@ -179,6 +223,7 @@ def run_node(
     capture: bool = True,
     token: str | None = None,
     launch_world: bool = False,
+    target_rel: str = "",
 ) -> GateResult:
     """Run ``node`` as gate ``name`` and judge its report.
 
@@ -198,6 +243,9 @@ def run_node(
     )
     for item in reports:
         item.unlink(missing_ok=True)
+    models = check_runtime.observe_model_cores(directory) if target_rel else None
+    if models is not None:
+        env = {**(env or {}), check_runtime.MODEL_CORES_ENV: str(models)}
     command = node_command(
         environment,
         task_data["trtllm_repo_path"],
@@ -234,6 +282,9 @@ def run_node(
     detail = "; ".join(
         f"node{rank}: {said}" if nodes > 1 else said for rank, (_, said) in enumerate(outcomes)
     )
+    if passed and models is not None:
+        passed, observed = check_runtime.check_model_cores(models, target_rel, environment.ntasks)
+        detail = f"{detail}; {observed}"
     return _verdict(passed=passed, detail=f"{node}: {detail}", **ran)
 
 

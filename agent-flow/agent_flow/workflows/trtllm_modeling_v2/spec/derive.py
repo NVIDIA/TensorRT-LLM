@@ -268,18 +268,67 @@ def _key_value(goal: Goal, word: str, errors: list[str]) -> None:
         errors.append(f"goal: {word!r} needs a number")
 
 
-def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
-    """The checkpoint's ``config.json``, its ``text_config`` lifted to the top; None if unreadable."""
+def checkpoint_config_path(checkpoint: str | Path) -> Path:
+    """The metadata the loader reads. Hugging Face takes precedence when both files exist."""
+    path = Path(checkpoint) / "config.json"
+    native = path.with_name("params.json")
+    return native if not path.exists() and native.is_file() else path
+
+
+def load_checkpoint_config(checkpoint: str | Path) -> tuple[Path, dict[str, Any]]:
+    """Read checkpoint metadata for intake without importing the engine on the controller."""
+    path = checkpoint_config_path(checkpoint)
     try:
-        data = json.loads((Path(str(checkpoint)) / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise DeriveError(f"{path.parent}: no config.json or params.json") from exc
+    except (OSError, ValueError) as exc:
+        raise DeriveError(f"cannot read {path} as valid JSON: {exc}") from exc
     if not isinstance(data, dict):
-        return None
-    # A multimodal checkpoint keeps the language model's shape under text_config.
+        raise DeriveError(f"{path} must hold a JSON object")
+    if path.name == "params.json":
+        for key in ("dim", "n_layers"):
+            if type(data.get(key)) is not int or data[key] <= 0:
+                raise DeriveError(f"{path}: Mistral-native {key} must be a positive integer")
+        for key, native in (
+            ("num_attention_heads", "n_heads"),
+            ("num_key_value_heads", "n_kv_heads"),
+            ("vision_config", "vision_encoder"),
+        ):
+            if native in data:
+                data.setdefault(key, data[native])
+        if isinstance(data.get("moe"), dict):
+            data.setdefault("num_experts", data["moe"].get("num_experts"))
+        if isinstance(data.get("mtp"), dict):
+            data.setdefault("num_nextn_predict_layers", data["mtp"].get("n_layers"))
+        # These are the distinguishing fields used by the tree's Mistral Large 4 loader.
+        if (
+            isinstance(data.get("dsa"), dict)
+            and data["dsa"]
+            and data.get("kv_lora_rank")
+            and data.get("lerope")
+        ):
+            data.setdefault("architectures", ["MistralLarge4ForCausalLM"])
+            if data["dsa"].get("fp8_kv_cache") and isinstance(
+                data.get("quantization_config"), dict
+            ):
+                data["quantization_config"].setdefault("kv_cache_quant_algo", "FP8")
+    return path, data
+
+
+def _text_config(data: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data.get("text_config"), dict):
-        data = {**data["text_config"], **{k: v for k, v in data.items() if k != "text_config"}}
+        return {**data["text_config"], **{k: v for k, v in data.items() if k != "text_config"}}
     return data
+
+
+def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
+    """The checkpoint's language-model metadata, or None when unreadable."""
+    try:
+        _, data = load_checkpoint_config(checkpoint)
+    except DeriveError:
+        return None
+    return _text_config(data)
 
 
 def draft_layers(config: Mapping[str, Any]) -> int:
@@ -297,6 +346,7 @@ class CheckpointFacts:
 
     config: dict[str, Any]
     architecture: str
+    native_mistral: bool
     #: The weight format and the KV-cache format the checkpoint was quantized to.
     quant_algo: str | None
     kv_cache_quant_algo: str | None
@@ -313,10 +363,9 @@ class CheckpointFacts:
 
 
 def inspect_checkpoint(path: Path) -> CheckpointFacts:
-    """Read ``path``'s config files. Raises :class:`DeriveError` without a ``config.json``."""
-    config = read_config(path)
-    if config is None:
-        raise DeriveError(f"{path}: no readable config.json; this is not a HuggingFace checkpoint")
+    """Read the checkpoint shape, capabilities and reference discriminators for intake."""
+    metadata, config = load_checkpoint_config(path)
+    config = _text_config(config)
     quant = config.get("quantization_config")
     quant = dict(quant) if isinstance(quant, Mapping) else {}
     try:
@@ -336,6 +385,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
     name = config.get("_name_or_path")
     return CheckpointFacts(
         config=config,
+        native_mistral=metadata.name == "params.json",
         architecture=str((config.get("architectures") or ["?"])[0]),
         quant_algo=str(quant_algo) if quant_algo else None,
         kv_cache_quant_algo=str(quant.get("kv_cache_quant_algo") or "") or None,
@@ -641,6 +691,12 @@ def derive_spec(
     # The chunk size is the chunked variant's, not core's.
     params = {k: v for k, v in goal.params.items() if not (chunked and k == "chunk_tokens")}
     options = _llm_api_options(runtime, built, kv_dtype, params, snapshot, max_batch_size)
+    if facts.native_mistral:
+        for settings in options.values():
+            settings["checkpoint_format"] = "mistral"
+        note("llm_api_options.checkpoint_format", "mistral", "params.json")
+        if facts.architecture == "?":
+            questions.append("target.family: name the package family for this native checkpoint")
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     derived = {
         "checkpoint": str(checkpoint),

@@ -278,6 +278,17 @@ def _path_in(pattern: re.Pattern, command: str) -> Path | None:
     return Path(match.group(1).strip("'")) if match else None
 
 
+def model_core_records(command: str, target: str, ranks: int) -> None:
+    """The primary model records left by the fixture's worker ranks."""
+    directory = _path_in(re.compile(r"MV2FLOW_MODEL_CORES=('[^']*'|[^\s']+)"), command)
+    if directory is not None:
+        records = [
+            {"class": target.replace("/", ".") + ".modeling.ModelCore", "rank": rank}
+            for rank in range(ranks)
+        ]
+        (directory / "workers.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+
 def e2e_answer(
     command: str,
     *,
@@ -289,6 +300,12 @@ def e2e_answer(
     """What one case of the generated e2e test leaves: a line per dataset, and its JUnit report."""
     case = _CASE.search(command)
     name = case.group(1) if case else "case"
+    target = re.search(r"accuracy/modeling_v2/([\w]+/[\w]+)/test_e2e.py", command)
+    width = re.search(r"(?:tp|tep|dep)(\d+)$", name)
+    if target and width:
+        model_core_records(
+            command, f"tensorrt_llm/_torch/modeling_v2/models/{target[1]}", int(width[1])
+        )
     lines = [
         {"case": name, "dataset": "generate", "kind": "generate", "passed": True, "score": None},
         {

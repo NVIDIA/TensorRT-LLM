@@ -5,8 +5,7 @@
 
 The gate starts ``trtllm-serve <checkpoint>`` on the tree under test with the
 LLM-API options the e2e test builds its engine from, at the member's topology, waits for
-``/health`` and sends one ``/v1/completions`` request, then the image prompts
-of the unit's boot workload as chats. It passes when the server became
+``/health`` and sends the unit's boot workload as completions and image chats. It passes when the server became
 healthy and every answer is HTTP 200 with non-empty text. The job is
 ``serve_driver.py``, run under the
 tree's interpreter. Owed only when ``verification.<feature>.serve`` or ``profile`` says so.
@@ -35,6 +34,7 @@ from ..spec.task_schema import (
     parse_parallel_segment,
     profile_of,
 )
+from . import check_runtime
 from .boot import DEFAULT_BOOT_IMAGE_PROMPT, BootSpec, resolve_boot_spec
 from .check_config import check_configuration, order_members_by_cost
 from .check_runtime import (
@@ -57,8 +57,6 @@ SERVE_DRIVER = Path(__file__).resolve().parent / "harness" / "serve_driver.py"
 COMPLETIONS = "/v1/completions"
 CHAT_COMPLETIONS = "/v1/chat/completions"
 
-DEFAULT_PROMPT = "The capital of France is"
-DEFAULT_MAX_TOKENS = 32
 #: Seconds one request may take once the server is healthy.
 REQUEST_TIMEOUT_S = 600
 #: Seconds the job may spend stopping the server and reaping its ranks: the
@@ -72,8 +70,8 @@ class ServeSpec:
     """``verification.<feature>.serve``: whether the contract owes the serve gate, and what it sends."""
 
     enabled: bool = False
-    prompt: str = DEFAULT_PROMPT
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    prompt: str | None = None
+    max_tokens: int | None = None
     #: Seconds the server may take to answer ``/health``.
     timeout: int = BOOT_TIMEOUT_S
     #: Environment variables the server runs under.
@@ -97,8 +95,8 @@ class ServeSpec:
         default = cls()
         return cls(
             enabled=True,
-            prompt=str(test.prompt or default.prompt),
-            max_tokens=int(test.max_tokens or default.max_tokens),
+            prompt=test.prompt,
+            max_tokens=test.max_tokens,
             timeout=int(test.timeout or default.timeout),
             env={str(k): str(v) for k, v in (test.env or {}).items()} if test.env else None,
         )
@@ -177,47 +175,41 @@ def serve_args(
 def serve_requests(
     task_data: Mapping[str, Any], spec: ServeSpec, boot: BootSpec
 ) -> list[dict[str, Any]]:
-    """What the gate asks: one completion, then each image prompt of the boot workload as a chat.
+    """Serve the boot workload. An explicit serve prompt replaces its text completions.
 
-    The boot workload's text prompts are not asked again: the completion shows
-    that the server answers text. A pre-rendered (``render: raw``) image prompt
-    is sent as :data:`~.boot.DEFAULT_BOOT_IMAGE_PROMPT`: the server applies the
-    chat template and places the image itself.
+    The chat endpoint renders its own image placeholders. For a pre-rendered image
+    prompt it uses the standard image question with the original images.
     """
-    model = str(task_data["checkpoint_path"])
-    requests: list[dict[str, Any]] = [
-        {
-            "id": "text",
-            "endpoint": COMPLETIONS,
-            "body": {
-                "model": model,
-                "prompt": spec.prompt,
-                "max_tokens": spec.max_tokens,
-                "temperature": 0.0,
-            },
-        }
-    ]
     workload = boot.requests(task_data.get("trtllm_repo_path"))
-    plain = len(boot.prompts)
-    for n, item in enumerate(boot.items):
-        request = workload[plain + n]
-        if not request.get("images"):
-            continue
-        text = item.prompt if item.render == "loader" else DEFAULT_BOOT_IMAGE_PROMPT
+    texts = [item["prompt"] for item in workload if not item.get("images")]
+    if spec.prompt is not None:
+        texts = [spec.prompt]
+    common = {
+        "model": str(task_data["checkpoint_path"]),
+        "max_tokens": spec.max_tokens if spec.max_tokens is not None else boot.max_tokens,
+        "temperature": 0.0,
+    }
+    requests = [
+        {
+            "id": f"text{index}" if index else "text",
+            "endpoint": COMPLETIONS,
+            "body": {**common, "prompt": prompt},
+        }
+        for index, prompt in enumerate(texts)
+    ]
+    images = (item for item in workload if item.get("images"))
+    for index, item in enumerate(images):
+        # The chat endpoint applies its own template and image placeholders.
+        prompt = DEFAULT_BOOT_IMAGE_PROMPT if item.get("render") == "raw" else item["prompt"]
         content = [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": request["images"][0]}},
+            {"type": "text", "text": prompt},
+            *({"type": "image_url", "image_url": {"url": path}} for path in item["images"]),
         ]
         requests.append(
             {
-                "id": "image" if not any(r["id"] == "image" for r in requests) else f"image{n}",
+                "id": f"image{index}" if index else "image",
                 "endpoint": CHAT_COMPLETIONS,
-                "body": {
-                    "model": model,
-                    "messages": [{"role": "user", "content": content}],
-                    "max_tokens": spec.max_tokens,
-                    "temperature": 0.0,
-                },
+                "body": {**common, "messages": [{"role": "user", "content": content}]},
             }
         )
     return requests
@@ -319,6 +311,7 @@ def run_serve_gate(
     member: str | None = None,
     spec: ServeSpec | None = None,
     boot: BootSpec | None = None,
+    target_rel: str = "",
 ) -> GateResult:
     """Serve the unit's target with ``trtllm-serve``, ask it, and stop it.
 
@@ -334,6 +327,9 @@ def run_serve_gate(
             task_data, unit, task_data.get("features") if features is None else features
         )
     directory = gate_workdir(workdir)
+    models = check_runtime.observe_model_cores(directory) if target_rel else None
+    if models is not None:
+        env = replace(env, env={**env.env, check_runtime.MODEL_CORES_ENV: str(models)})
     tag = f"{unit or 'unit'}.{member or 'member'}"
     options = write_serve_options(
         directory / f"serve.{tag}.llm_api.yaml", task_data, env, unit=unit, member=member
@@ -375,6 +371,9 @@ def run_serve_gate(
     if result.timed_out:
         return _verdict(passed=False, detail=ended_early(result, timeout), **ran)
     passed, detail, warnings = judge(combined, requests, result.returncode)
+    if passed and models is not None:
+        passed, observed = check_runtime.check_model_cores(models, target_rel, env.ntasks)
+        detail = f"{observed}; {detail}"
     return _verdict(passed=passed, detail=detail, warnings=warnings, **ran)
 
 

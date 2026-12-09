@@ -1000,10 +1000,14 @@ class TrtllmModelingV2Workflow:
                 record["cells"][name] = {"sha": sha, "at": now}
             best = record["best"] or {}
             moved = len(holding) >= int(best.get("cells") or 0) and best.get("sha") != sha
-            if moved:
-                ref = self._point_branch(
-                    "best", sha, f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells passed"
-                )
+            if moved or (sha == best.get("sha") and len(holding) > int(best.get("cells") or 0)):
+                ref = best.get("ref")
+                if moved:
+                    ref = self._point_branch(
+                        "best",
+                        sha,
+                        f"trtllm-modeling-v2: {len(holding)} of {len(owed)} cells passed",
+                    )
                 record["best"] = {"sha": sha, "cells": len(holding), "ref": ref, "at": now}
             contract_mod.save_cells(self.workspace, record)
         if anew:

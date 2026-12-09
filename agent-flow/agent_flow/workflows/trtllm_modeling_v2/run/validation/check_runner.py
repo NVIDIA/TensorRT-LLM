@@ -430,7 +430,7 @@ class CheckRunner:
                 score = valid_scores.get(dataset)
                 if (
                     score is not None
-                    and not result.infrastructure
+                    and result.passed
                     and not (self.pin and self.pin.void())
                     and anchors_mod.record(
                         self.workspace,

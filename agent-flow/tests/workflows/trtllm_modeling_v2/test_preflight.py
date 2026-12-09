@@ -95,6 +95,20 @@ def test_run_preflight_resolves_identity(tmp_path):
     assert result.checkpoint_config["architectures"] == ["Qwen3MoeForCausalLM"]
 
 
+def test_target_directory_can_cover_multiple_chips_and_layouts(tmp_path):
+    task = _task(
+        tmp_path, parallel="dep4", target={"arch_segment": "sm_10x", "parallel_segment": "default"}
+    )
+    config = preflight.check_checkpoint(task["checkpoint_path"])
+    _, target = preflight.resolve_target_identity(task, config)
+    assert target.endswith("/ckpt__sm_10x__default") and task["arch"] == "sm_103"
+    for arch in ("sm_90", "sm_1030"):
+        with pytest.raises(preflight.PreflightError, match="does not include"):
+            preflight.resolve_target_identity({**task, "arch": arch}, config)
+    with pytest.raises(preflight.PreflightError, match="does not include"):
+        preflight.resolve_target_identity({**task, "target": {"arch_segment": "sm_100"}}, config)
+
+
 def test_a_routed_architecture_takes_the_directory_of_the_family_that_routes_it(tmp_path):
     family = tmp_path / MODELING_V2_PACKAGE / "models" / "kimi_k3_vl"
     family.mkdir(parents=True)

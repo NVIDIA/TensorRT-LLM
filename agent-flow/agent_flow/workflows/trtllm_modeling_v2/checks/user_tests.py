@@ -65,7 +65,9 @@ def handover(
         max_tokens=HANDOVER_MAX_TOKENS,
         member=member,
     )
-    options = check_config.merge_options(config["llm"], test.config or {})
+    options = check_config.checkpoint_options(
+        task_data, check_config.merge_options(config["llm"], test.config or {})
+    )
     model = str(options.pop("model", task_data.get("checkpoint_path") or ""))
     options["modeling_v2"] = MODE_REQUIRE
     path = gate_workdir(workdir) / f"test.{test.name}.{test.feature}.{member}.llm_api.yaml"
@@ -78,6 +80,28 @@ def handover(
     }
 
 
+def pytest_environment(
+    environment: RunEnvironment,
+    task_data: Mapping[str, Any],
+    test: Test,
+    *,
+    member: str | None,
+    features: Sequence[str] | None,
+    workdir: str | Path,
+) -> dict[str, str]:
+    """The per-test environment shared by pytest collection and execution."""
+    env = dict(test.env or {})
+    if test.whole_model:
+        env.update(
+            handover(
+                environment, task_data, test, member=str(member), features=features, workdir=workdir
+            )
+        )
+    else:
+        env[FEATURE_ENV] = test.feature
+    return env
+
+
 def run_user_test(
     environment: RunEnvironment,
     *,
@@ -87,34 +111,24 @@ def run_user_test(
     runner: ShellRunner = default_shell_runner,
     member: str | None = None,
     features: Sequence[str] | None = None,
+    target_rel: str = "",
 ) -> GateResult:
     """Run ``test`` at ``member`` (a whole-model test's) and judge its reports.
 
     ``task_data`` is the spec its feature's checks run under (a variant's with
     its overlay), and ``features`` the features its target implements.
     """
-    env = dict(test.env or {})
-    if test.whole_model:
-        try:
-            env.update(
-                handover(
-                    environment,
-                    task_data,
-                    test,
-                    member=str(member),
-                    features=features,
-                    workdir=workdir,
-                )
-            )
-        except (TaskSchemaError, ValueError, KeyError) as exc:
-            return verdict_factory(inspect_tree(task_data))(
-                name=test.gate,
-                member=member,
-                passed=False,
-                detail=f"the configuration of {test.feature} at {member} could not be built: {exc}",
-            )
-    else:
-        env[FEATURE_ENV] = test.feature
+    try:
+        env = pytest_environment(
+            environment, task_data, test, member=member, features=features, workdir=workdir
+        )
+    except (TaskSchemaError, ValueError, KeyError) as exc:
+        return verdict_factory(inspect_tree(task_data))(
+            name=test.gate,
+            member=member,
+            passed=False,
+            detail=f"the configuration of {test.feature} at {member} could not be built: {exc}",
+        )
     run_env = replace(environment, nodes=1) if test.gang_nodes > 1 else environment
     nodes = test.node_ids(member if test.whole_model else None)
     parts: list[GateResult] = []
@@ -133,6 +147,7 @@ def run_user_test(
             member=member,
             what="the test's pytest",
             launch_world=test.whole_model,
+            target_rel=target_rel if test.whole_model else "",
         )
         if part.infrastructure:
             # A run that lost its session says nothing of the target: the check is owed still.

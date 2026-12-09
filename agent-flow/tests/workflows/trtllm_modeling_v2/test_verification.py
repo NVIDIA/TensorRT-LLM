@@ -32,7 +32,7 @@ from agent_flow.workflows.trtllm_modeling_v2.run.validation.check_runner import 
 from agent_flow.workflows.trtllm_modeling_v2.spec import task_schema
 from agent_flow.workflows.trtllm_modeling_v2.spec import verification as verification_mod
 
-from ._helpers import e2e_answer
+from ._helpers import e2e_answer, model_core_records
 
 LONG = "tests/x/test_a.py::TestA::test_long[{member}]"
 SPARSE = "sparse_topk_exceeded"
@@ -1583,7 +1583,54 @@ def test_every_node_of_a_test_runs_and_each_must_pass(tmp_path):
     assert len(ran) == 2 and not result.passed and "2/2 pytest jobs" in result.detail
 
 
-def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path):
+def test_rank_hook_records_the_constructed_model_and_rejects_siblings_and_missing_ranks(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from agent_flow.workflows.trtllm_modeling_v2.checks import check_runtime
+
+    package = tmp_path / "tensorrt_llm/executor"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package.parent / "__init__.py").touch()
+    (package / "base_worker.py").write_text(
+        "class BaseWorker:\n    def setup_engine(self): return 42\n"
+    )
+    models = check_runtime.observe_model_cores(tmp_path)
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join((str(check_runtime.RANK_HOOK_DIR), str(tmp_path))),
+        check_runtime.MODEL_CORES_ENV: str(models),
+    }
+    script = """
+from types import SimpleNamespace
+from tensorrt_llm.executor.base_worker import BaseWorker
+import sys
+worker = BaseWorker()
+cls = type('ModelCore', (), {'__module__':sys.argv[2] + '.modeling'})
+engine = SimpleNamespace(model=SimpleNamespace(_orig_mod=cls()), mapping=SimpleNamespace(rank=int(sys.argv[1])))
+worker.engine = SimpleNamespace(model_engine=engine)
+assert worker.setup_engine() == 42
+"""
+    package_name = TARGET.replace("/", ".")
+
+    def load_model(rank, name):
+        subprocess.run(
+            [sys.executable, "-c", script, str(rank), name], env=env, cwd=tmp_path, check=True
+        )
+
+    load_model(0, package_name)
+    assert not check_runtime.check_model_cores(models, TARGET, 2)[0]
+    load_model(1, package_name)
+    assert check_runtime.check_model_cores(models, TARGET, 2)[0]
+    load_model(0, package_name + "_sibling")
+    passed, detail = check_runtime.check_model_cores(models, TARGET, 2)
+    assert not passed and "_sibling.modeling.ModelCore" in detail
+
+
+@pytest.mark.parametrize("suffix", ["", "_sibling"])
+def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
     data = _load(tmp_path, _spec(tmp_path, _tests()))
     workflow = _workflow(tmp_path, data)
     check = _contract(data)["core:long_ctx@tep4"]
@@ -1591,11 +1638,65 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path):
 
     def shell(command, env, timeout):
         assert "test_long[tep4]" in command and "MV2FLOW_MEMBER" in command
+        model_core_records(command, TARGET + suffix, 4)
         _report(gates, "long_ctx", "core", "tep4").write_text(PASS)
         return CommandResult(returncode=0)
 
     result = CheckRunner(workflow)._gate_call(check)(shell)
-    assert result.passed and result.name == "long_ctx", result.detail
+    assert result.name == "long_ctx" and result.passed == (not suffix), result.detail
+    if suffix:
+        assert TARGET.replace("/", ".") + suffix in result.detail
+
+
+def test_a_second_cell_on_the_same_commit_updates_the_best_count(tmp_path, monkeypatch):
+    workflow = _workflow(tmp_path, _load(tmp_path, _spec(tmp_path)))
+    first, second = (
+        contract_mod.Check("core", "e2e", member, "delivery") for member in ("tep4", "dep4")
+    )
+    workflow._contract = contract_mod.Contract((first, second))
+    monkeypatch.setattr(workflow, "_milestone_commit", lambda *args: "abc")
+    pointed = []
+    monkeypatch.setattr(workflow, "_point_branch", lambda *args: pointed.append(args) or "best")
+    for count in (1, 2):
+        holding = (first, second)[:count]
+        workflow._mark_cells("tree", contract_mod.Evaluation(holding, (), ()))
+        assert contract_mod.load_cells(workflow.workspace)["best"]["cells"] == count
+    assert len(pointed) == 1
+
+
+def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks.check_runtime import default_shell_runner
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import bootstrap
+
+    node = "tests/x/test_b.py::test_routing"
+    checks = {
+        "core": {
+            "routing": {
+                "purpose": "select the requested architecture",
+                "pytest": node,
+                "devices": 1,
+                "env": {"PYTEST_ADDOPTS": "-k 'not sm100'"},
+            }
+        }
+    }
+    data = _load(tmp_path, _spec(tmp_path, checks))
+    repo = Path(data["trtllm_repo_path"])
+    directory = repo / "tests/x"
+    directory.mkdir(parents=True)
+    (directory / "pytest.ini").write_text("[pytest]\n")
+    (directory / "test_b.py").write_text(
+        'import pytest\n@pytest.mark.parametrize("arch", ["sm100", "sm103"])\n'
+        'def test_routing(arch):\n    raise AssertionError("test body executed")\n'
+    )
+    workflow = _workflow(tmp_path, data)
+    workflow._shell_runner_override = default_shell_runner
+    state = SimpleNamespace(
+        environment=RunEnvironment(kind="local", python=sys.executable), world_size=4, notes=[]
+    )
+    from rich.console import Console
+
+    bootstrap._preview_pytest(workflow, state, Console())
+    assert state.notes == [f"core.routing@tp1: {node} selects {node}[sm103]"]
 
 
 def test_what_a_test_reads_counts_as_a_check_input(tmp_path):
@@ -1635,6 +1736,7 @@ def test_the_gate_command_runs_one_check_by_hand(tmp_path, monkeypatch, capsys):
             seen.append(command)
             if "test_e2e" in command:
                 return e2e_answer(command)
+            model_core_records(command, TARGET, 4)
             report = re.search(r"--junitxml=([^\s']+)", command)
             Path(report.group(1)).write_text(PASS, encoding="utf-8")
             return CommandResult(returncode=0)
@@ -2070,7 +2172,7 @@ def test_contract_rejects_incomplete_persisted_benchmark_scores(tmp_path: Path) 
             measured=measured,
             benchmark_scores=scores,
         )
-        status.record(check.unit, result, marker="tree")
+        status.record(check.unit, result, marker="tree", inputs=check.inputs)
         persisted = contract_mod.ContractStatus.load(tmp_path)
         assert (check in contract_mod.evaluate(contract, persisted).passed) == complete
         assert contract_mod.confirmed(contract, persisted, "tree") == complete
@@ -2078,7 +2180,7 @@ def test_contract_rejects_incomplete_persisted_benchmark_scores(tmp_path: Path) 
     single = contract_mod.compile_contract(_load(tmp_path, _spec(tmp_path, members=["tp1"])), 1)
     for named, complete in (({}, True), ({"mmlu": 90.0}, False), ({"gsm8k": 90.0}, True)):
         result.benchmark_scores = named
-        status.record(check.unit, result, marker="tree")
+        status.record(check.unit, result, marker="tree", inputs=single.required()[0].inputs)
         assert contract_mod.evaluate(single, status).holds == complete
         assert contract_mod.confirmed(single, status, "tree") == complete
 
@@ -2323,10 +2425,16 @@ def test_only_required_serve_confirms_this_tree(tmp_path: Path) -> None:
     assert contract.confirm == "core:serve@tp1"
     status = contract_mod.ContractStatus.load(tmp_path)
     result = SimpleNamespace(name="serve", member="tp1", passed=True, detail="ok")
-    status.record("core", result, marker="old")
+    check = contract.required()[0]
+    status.record("core", result, marker="old", inputs=check.inputs)
     assert not contract_mod.confirmed(contract, status, "new")
+    # A legacy pass without the spec fingerprint cannot confirm which model the server used.
     status.record("core", result, marker="new")
+    assert not contract_mod.confirmed(contract, status, "new")
+    status.record("core", result, marker="new", inputs=check.inputs)
     assert contract_mod.confirmed(contract, status, "new")
+    status.record("core", result, inputs=check.inputs)
+    assert not contract_mod.confirmed(contract, status, "")
 
 
 def test_compiled_module_scope_rejects_member_and_keeps_expanded_pytest_paths(
@@ -2467,12 +2575,13 @@ def test_named_serve_tests_use_unique_workdirs_and_apply_test_env(tmp_path: Path
 
     def runner(command: str, _env, _timeout: int) -> CommandResult:
         commands.append(command)
+        model_core_records(command, TARGET, 1)
         return CommandResult(returncode=0, stdout=stdout)
 
     workdir = tmp_path / "gates" / "core"
     for name in ("serve_a", "serve_b"):
         res = gate_cli.dispatch_test(
-            _environment(),
+            _environment(1),
             test=_test(data, "core", name),
             spec=data,
             member="tp1",

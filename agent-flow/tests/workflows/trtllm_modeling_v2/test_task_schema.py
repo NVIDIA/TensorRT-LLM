@@ -105,6 +105,18 @@ def test_source_restriction_is_not_a_supported_production_task_option(tmp_path):
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
 
 
+def test_the_target_segments_are_package_names_and_the_architecture_one_names_sm(tmp_path):
+    spec = _valid_spec(tmp_path)
+    spec["target"] = {"arch_segment": "sm_10x", "parallel_segment": "default"}
+    assert load_and_validate_task_yaml(_write(tmp_path, spec))["target"]["arch_segment"] == "sm_10x"
+    spec["target"] = {"arch_segment": "gb300", "parallel_segment": "Default"}
+    with pytest.raises(task_schema.TaskSchemaError) as excinfo:
+        load_and_validate_task_yaml(_write(tmp_path, spec))
+    message = str(excinfo.value)
+    assert "'target.arch_segment' names the architectures" in message
+    assert "'target.parallel_segment' is a Python package directory name" in message
+
+
 DISAGG_LAUNCHER = tree_anchors.ANCHORS["disagg_launcher"].hint
 
 
@@ -150,6 +162,60 @@ def _derive(root: Path, goal: str | None = None, *, clean: bool = False, **site)
     return cli._derive_spec(
         _checkpoint(root), _site(root, **site), root / "ws", goal=goal, clean=clean
     )
+
+
+def test_native_mistral_metadata_drives_intake_and_model_loading(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import check_config
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    checkpoint = tmp_path / "Mistral-Large"
+    checkpoint.mkdir()
+    native = {
+        "dim": 6144,
+        "n_layers": 72,
+        "n_heads": 64,
+        "n_kv_heads": 8,
+        "kv_lora_rank": 512,
+        "lerope": True,
+        "dsa": {"fp8_kv_cache": True},
+        "moe": {"num_experts": 128},
+        "mtp": {"n_layers": 3},
+        "vision_encoder": {},
+        "quantization_config": {"quant_algo": "MIXED_PRECISION"},
+    }
+    path = checkpoint / "params.json"
+    path.write_text(json.dumps(native))
+    facts = derive.inspect_checkpoint(checkpoint)
+    assert (facts.architecture, facts.draft_len, facts.towers, facts.kv_cache_quant_algo) == (
+        "MistralLarge4ForCausalLM",
+        3,
+        ("vision_config",),
+        "FP8",
+    )
+    assert preflight.check_checkpoint(checkpoint)["num_experts"] == 128
+    result = derive.derive_spec(
+        checkpoint, yaml.safe_load(_site(tmp_path).read_text()), derive.parse_goal("tp1")
+    )
+    assert result.llm_api_options and all(
+        v["checkpoint_format"] == "mistral" for v in result.llm_api_options.values()
+    )
+    assert (
+        check_config._unit_options({"checkpoint_path": str(checkpoint)}, "core")[
+            "checkpoint_format"
+        ]
+        == "mistral"
+    )
+    with pytest.raises(ValueError, match="requires checkpoint_format: mistral"):
+        check_config.checkpoint_options(
+            {"checkpoint_path": str(checkpoint)}, {"checkpoint_format": "hf"}
+        )
+    native["dim"] = 0
+    path.write_text(json.dumps(native))
+    with pytest.raises(preflight.PreflightError, match="positive integer"):
+        preflight.check_checkpoint(checkpoint)
+    (checkpoint / "config.json").write_text("{}")
+    assert preflight.check_checkpoint(checkpoint) == {}
+    assert not derive.inspect_checkpoint(checkpoint).native_mistral
 
 
 def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):

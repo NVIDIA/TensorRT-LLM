@@ -19,7 +19,7 @@ import yaml
 
 from ..infra.compute.environment import RunEnvironment
 from ..infra.files import write_text_atomic
-from ..spec.derive import SPEC_DEC_ALGO
+from ..spec.derive import SPEC_DEC_ALGO, checkpoint_config_path
 from ..spec.task_schema import (
     TaskSchemaError,
     assembly_units,
@@ -284,6 +284,15 @@ def _unit_options(task_data: Mapping[str, Any], unit: str | None) -> dict[str, A
         options = merge_options(
             options, variants(task_data)[str(unit)].get("llm_api_options") or {}
         )
+    return checkpoint_options(task_data, options)
+
+
+def checkpoint_options(task_data: Mapping[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """Set the loader a native checkpoint requires, including after test-specific overrides."""
+    checkpoint = task_data.get("checkpoint_path")
+    if checkpoint and checkpoint_config_path(checkpoint).name == "params.json":
+        if options.setdefault("checkpoint_format", "mistral") != "mistral":
+            raise ValueError(f"{checkpoint}/params.json requires checkpoint_format: mistral")
     return options
 
 
