@@ -22,8 +22,6 @@ The VisualGen configuration is checked by
 runs on VisualGen-only pull requests.
 """
 
-from pathlib import Path
-
 import pytest
 from test_common.serve.routes import (
     CONFIGS,
@@ -61,7 +59,7 @@ def test_reference_configuration_names(reference):
 
 
 @pytest.mark.parametrize("name", [config.name for config in CONFIGS])
-def test_routes_match_reference(name, reference, live_snapshots, tmp_path, request):
+def test_routes_match_reference(name, reference, live_snapshots, tmp_path):
     recorded = reference["configs"].get(name)
     if recorded is None:
         candidate = write_reference(
@@ -81,11 +79,6 @@ def test_routes_match_reference(name, reference, live_snapshots, tmp_path, reque
         "from @NVIDIA/trt-llm-noncommitted-api-review-committee."
     )
     differences = compare(recorded.get("routes", []), live.get("routes", []))
-    xml_path = request.config.getoption("--periodic-junit-xmlpath", default=None)
-    if differences and name == "llm_checkpoint" and xml_path:
-        # Keep the original assertion even if snapshot generation fails during teardown.
-        output_path = Path(xml_path).parent / "trtllm_serve_routes.generated.yaml"
-        request.addfinalizer(lambda: write_reference(build_reference_data(tmp_path), output_path))
     assert not differences, format_failure(name, differences)
 
 
