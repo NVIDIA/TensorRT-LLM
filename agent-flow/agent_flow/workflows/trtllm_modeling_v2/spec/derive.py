@@ -332,13 +332,34 @@ def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
     return _text_config(data)
 
 
+def _positive(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def draft_layers(config: Mapping[str, Any]) -> int:
     """How many draft (MTP) layers the checkpoint carries; 0 for none."""
     for key in DRAFT_LAYER_KEYS:
-        value = config.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
+        if _positive(config.get(key)):
+            return config[key]
     return 0
+
+
+def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The drafter the checkpoint carries: ``("dspark" | "mtp", draft length)``, else ``(None, None)``.
+
+    A DSpark drafter is named by ``dspark_*`` keys, or ships beside the weights in an
+    ``mtp_config`` block with a Markov head (``markov_head_type``, as Inkling-2's
+    ``mtp.safetensors``). Such a block verifies ``block_size`` tokens: the last accepted
+    token and ``block_size - 1`` drafts.
+    """
+    if any(str(k).startswith("dspark") for k in config):
+        return "dspark", _positive(config.get("dspark_block_size")) or None
+    block = config.get("mtp_config")
+    if isinstance(block, Mapping) and block.get("markov_head_type"):
+        size = _positive(block.get("block_size"))
+        return "dspark", size - 1 if size > 1 else None
+    layers = draft_layers(config)
+    return ("mtp", layers) if layers else (None, None)
 
 
 @dataclass(frozen=True)
@@ -378,11 +399,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
     method = str(quant.get("quant_method") or "").lower()
     if not quant_algo and method == "fp8":
         quant_algo = "FP8_BLOCK_SCALES" if quant.get("weight_block_size") else "FP8"
-    speculator, draft_len = None, None
-    if any(str(k).startswith("dspark") for k in config):
-        speculator, draft_len = "dspark", config.get("dspark_block_size")
-    elif draft_layers(config):
-        speculator, draft_len = "mtp", draft_layers(config)
+    speculator, draft_len = checkpoint_drafter(config)
     name = config.get("_name_or_path")
     return CheckpointFacts(
         config=config,
@@ -394,7 +411,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
         if quant and not quant_algo
         else None,
         speculator=speculator,
-        draft_len=int(draft_len) if isinstance(draft_len, int) and draft_len > 0 else None,
+        draft_len=draft_len,
         towers=tuple(k for k in ("vision_config", "audio_config") if k in config),
         hybrid=hybrid_marker(config),
         name=str(name) if isinstance(name, str) and _REPO_NAME.match(name) else None,
@@ -993,6 +1010,7 @@ __all__ = [
     "Derivation",
     "Goal",
     "derive_spec",
+    "checkpoint_drafter",
     "draft_layers",
     "inspect_checkpoint",
     "parse_goal",

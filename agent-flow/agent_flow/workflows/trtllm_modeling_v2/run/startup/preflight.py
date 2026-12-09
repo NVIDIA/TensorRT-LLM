@@ -295,7 +295,7 @@ def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
     layers it needs, spelled as the checkpoint ships them; a multimodal unit
     has a tower.
     """
-    from ...spec.derive import draft_layers, read_config
+    from ...spec.derive import checkpoint_drafter, read_config
 
     config = read_config(task_data["checkpoint_path"]) or {}
     heads = config.get("num_attention_heads")
@@ -325,12 +325,10 @@ def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
     if arch and "fp4" in algo and int(arch.group(1)) < 100:
         problems.append(f"the checkpoint's {algo} weights need sm_100 or later")
     features = [str(f) for f in task_data.get("features") or ()]
-    dspark = any(str(key).startswith("dspark") for key in config)
-    if "mtp" in features and dspark:
-        problems.append(
-            "the checkpoint's draft stages are a DSpark drafter (dspark_* keys): build dspark, not mtp"
-        )
-    if {"mtp", "dspark"} & set(features) and not draft_layers(config):
+    drafter = checkpoint_drafter(config)[0]
+    if "mtp" in features and drafter == "dspark":
+        problems.append("the checkpoint's draft stages are a DSpark drafter: build dspark, not mtp")
+    if {"mtp", "dspark"} & set(features) and drafter is None:
         problems.append("a speculative unit asks for draft layers, and config.json states none")
     if "multimodal" in features and not {"vision_config", "audio_config"} & set(config):
         problems.append("multimodal is built, and the checkpoint has no vision or audio tower")

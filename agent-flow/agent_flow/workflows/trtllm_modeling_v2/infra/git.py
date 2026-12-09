@@ -40,6 +40,12 @@ from typing import Any, Mapping, Sequence
 # gate's answer is `unknown` rather than a stall in front of a multi-hour run.
 _GIT_TIMEOUT_S = 15
 
+#: Compare only size and modification time with what the index recorded. In a container that
+#: maps the checkout's owner to another uid (root under pyxis), git otherwise finds every file's
+#: owner changed and reads and hashes all of them: on a TensorRT-LLM checkout on Lustre, minutes
+#: instead of a second.
+_STAT_ARGS = ("-c", "core.checkStat=minimal")
+
 
 def _git(
     repo: str | Path,
@@ -50,7 +56,7 @@ def _git(
     """Run ``git -C repo args``; ``None`` when git cannot be started or does not answer in time."""
     try:
         return subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(repo), *args],
+            ["git", "--no-optional-locks", *_STAT_ARGS, "-C", str(repo), *args],
             capture_output=True,
             text=True,
             timeout=timeout,

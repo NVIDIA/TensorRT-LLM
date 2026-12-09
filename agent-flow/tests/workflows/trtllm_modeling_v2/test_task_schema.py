@@ -218,6 +218,39 @@ def test_native_mistral_metadata_drives_intake_and_model_loading(tmp_path):
     assert not derive.inspect_checkpoint(checkpoint).native_mistral
 
 
+def test_a_drafter_shipped_in_mtp_config_is_a_dspark_drafter(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    checkpoint = _checkpoint(tmp_path)
+    config = json.loads((checkpoint / "config.json").read_text())
+    del config["num_nextn_predict_layers"]
+    # As Inkling-2-Mini declares the drafter it ships in mtp.safetensors.
+    config["mtp_config"] = {
+        "num_hidden_layers": 3,
+        "block_size": 8,
+        "markov_head_type": "rnn_hidden",
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    facts = derive.inspect_checkpoint(checkpoint)
+    assert (facts.speculator, facts.draft_len) == ("dspark", 7)
+    result = derive.derive_spec(
+        checkpoint, yaml.safe_load(_site(tmp_path).read_text()), derive.parse_goal("tp1")
+    )
+    assert result.spec["features"] == ["dspark", "multimodal"]
+    assert result.llm_api_options["dspark"]["speculative_config"] == {
+        "decoding_type": "DSpark",
+        "max_draft_len": 7,
+    }
+    task = {"checkpoint_path": str(checkpoint), "parallel": "tp1"}
+    preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dspark, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 1)
+    del config["mtp_config"]
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    with pytest.raises(preflight.SpecInconsistencyError, match="config.json states none"):
+        preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+
+
 def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     goal = (
         "-mtp multimodal:smoke tp1 dep4 isl=1024 osl=256 arch=sm_103 disagg@dep4 kv=bf16/fp8 "

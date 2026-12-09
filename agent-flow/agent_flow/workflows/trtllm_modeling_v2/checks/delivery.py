@@ -1070,7 +1070,7 @@ def check_tree_committed(repo_root: Path, paths: Sequence[str]) -> list[Check]:
         return []
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--", *paths],
+            ["git", "-c", "core.checkStat=minimal", "status", "--porcelain", "--", *paths],
             cwd=repo_root,
             capture_output=True,
             text=True,

@@ -35,6 +35,12 @@ from .validation.check_runner import CheckRunner
 from .workflow import TrtllmModelingV2Workflow
 from .workspace import ownership
 
+#: Why ``accept`` refuses the checkout; git also answers nothing when it does not answer in time.
+UNCLEAN = (
+    "cannot identify a clean, integrated HEAD: git status reports changes or untracked files, "
+    "or did not answer in time"
+)
+
 
 def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState) -> bool:
     repo = Path(workflow.task_data["trtllm_repo_path"]).resolve()
@@ -54,7 +60,7 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState) -> bool:
         )
 
     if not clean():
-        raise ValueError("cannot identify a clean, integrated HEAD")
+        raise ValueError(UNCLEAN)
     base = (workflow.task_data.get("commit_policy") or {}).get("base_ref")
     if not resolve_base(repo, [base] if base else DEFAULT_BASE_REFS):
         raise ValueError("commit audit has no base; specify commit_policy.base_ref")
@@ -82,7 +88,7 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState) -> bool:
         return bool(marker) and clean() and marker == workflow._target_marker()
 
     if not unchanged():
-        raise ValueError("cannot identify a clean, integrated HEAD")
+        raise ValueError(UNCLEAN)
     bootstrap._write_contract(workflow, None)
     spec = workflow._contract
     if spec is None or not spec.required():
