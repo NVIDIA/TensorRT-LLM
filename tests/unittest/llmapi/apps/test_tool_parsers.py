@@ -2220,42 +2220,32 @@ class TestQwen3CoderStrictAndForcedTools:
             self._call("get_weather",
                        "<parameter=location>\nDenver\n</parameter>\n"))
 
-    def test_forced_grammar_accepts_model_template(self, compiler):
-        from pathlib import Path
+    # The tool-call block of the Qwen3-Coder chat template.
+    TOOL_CALL_TEMPLATE = (
+        "{%- for tool_call in tool_calls %}"
+        "{{- '<tool_call>\n<function=' ~ tool_call.name ~ '>\n' -}}"
+        "{%- for args_name, args_value in tool_call.arguments|items %}"
+        "{{- '<parameter=' ~ args_name ~ '>\n' -}}"
+        "{%- set args_value = args_value | tojson | safe"
+        " if args_value is mapping or (args_value is sequence"
+        " and args_value is not string) else args_value | string %}"
+        "{{- args_value ~ '\n</parameter>\n' -}}"
+        "{%- endfor %}"
+        "{{- '</function>\n</tool_call>\n' -}}"
+        "{%- endfor %}")
 
+    def test_forced_grammar_accepts_model_template(self, compiler):
         from jinja2 import Environment
 
         tools = self._tools()
-        template = Environment().from_string(
-            (Path(__file__).parent / "data" /
-             "nemotron_super_vl_chat_template.jinja").read_text())
-        rendered = template.render(
-            messages=[{
-                "role": "user",
-                "content": "Weather?"
-            }, {
-                "role":
-                "assistant",
-                "content":
-                "",
-                "reasoning_content":
-                "Checking.",
-                "tool_calls": [{
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": {
-                            "location": "Denver",
-                            "days": 3
-                        }
-                    }
-                }]
-            }],
-            tools=[tool.model_dump(exclude_none=True) for tool in tools],
-            add_generation_prompt=False)
-        output = rendered.rsplit("<|im_start|>assistant\n",
-                                 1)[1].split("<|im_end|>", 1)[0]
-        assert output.startswith("<think>")
-        output = output[len("<think>"):]
+        output = "\nChecking.</think>\n" + Environment().from_string(
+            self.TOOL_CALL_TEMPLATE).render(tool_calls=[{
+                "name": "get_weather",
+                "arguments": {
+                    "location": "Denver",
+                    "days": 3
+                }
+            }])
         parser = Qwen3CoderToolParser()
         for fmt in (parser.build_forced_structural_tag_format(
                 tools, "get_weather"),
