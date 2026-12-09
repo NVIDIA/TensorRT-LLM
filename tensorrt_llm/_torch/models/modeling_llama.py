@@ -26,7 +26,8 @@ from transformers.utils import (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME,
                                 WEIGHTS_INDEX_NAME, WEIGHTS_NAME)
 
 from tensorrt_llm._torch.distributed import (AllReduce, AllReduceFusionOp,
-                                             AllReduceParams, MoEAllReduce)
+                                             AllReduceParams, AllReduceStrategy,
+                                             MoEAllReduce)
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
@@ -740,8 +741,18 @@ class LlamaDecoderLayer(DecoderLayer):
             dtype=config.torch_dtype,
             quantize_type="nvfp4" if not self.disable_nvfp4_layernorm_fusion
             and self.is_nvfp4 else None)
-        self.all_reduce = AllReduce(mapping=model_config.mapping,
-                                    strategy=model_config.allreduce_strategy)
+        # This layer owns the fused TP reduction; the MNNVL workspace needs
+        # the activation dtype before CUDA graph capture.
+        ordered_mnnvl = (
+            os.getenv("FORCE_DETERMINISTIC") == "1" and not mpi_disabled()
+            and model_config.allreduce_strategy == AllReduceStrategy.MNNVL
+            and config.torch_dtype == torch.bfloat16
+            and model_config.mapping.tp_size in (4, 8) and not self.is_quanted
+            and get_sm_version() in (100, 103))
+        self.all_reduce = AllReduce(
+            mapping=model_config.mapping,
+            strategy=model_config.allreduce_strategy,
+            dtype=config.torch_dtype if ordered_mnnvl else None)
 
         self.next_layer_layernorm: RMSNorm = None
         self.next_attn: LlamaAttention = None

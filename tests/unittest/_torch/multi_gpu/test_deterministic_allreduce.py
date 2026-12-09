@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check NCCL determinism across decode/prefill shapes and graph replays."""
 
-import os
 import pickle
 import sys
 from types import SimpleNamespace
@@ -35,12 +34,15 @@ pytestmark = [
 
 
 @torch.inference_mode()
-def run_deterministic_allreduce_rank(world, dtype, fusion_op, with_bias):
+def run_deterministic_allreduce_rank(
+    world, dtype, fusion_op, with_bias, strategy=AllReduceStrategy.NCCL
+):
     rank = mpi_rank()
     torch.cuda.set_device(rank)
-    previous = os.environ.get("FORCE_DETERMINISTIC")
-    os.environ["FORCE_DETERMINISTIC"] = "1"
-    try:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("FORCE_DETERMINISTIC", "1")
+        if strategy == AllReduceStrategy.MNNVL:
+            patch.setenv("TRTLLM_FORCE_MNNVL_AR", "1")
         generator = torch.Generator().manual_seed(732)
         hidden = 4096
         # Independent rank contributions with cancellation and unequal magnitudes.
@@ -54,10 +56,23 @@ def run_deterministic_allreduce_rank(world, dtype, fusion_op, with_bias):
         bias = (
             torch.randn(hidden, generator=generator).to(dtype).cuda() * 0.01 if with_bias else None
         )
-        op = AllReduce(
-            Mapping(world_size=world, rank=rank, tp_size=world),
-            strategy=AllReduceStrategy.NCCL,
-        )
+        mapping = Mapping(world_size=world, rank=rank, tp_size=world)
+        op = AllReduce(mapping, strategy=strategy, dtype=dtype)
+        nccl_reference = None
+        if strategy == AllReduceStrategy.MNNVL:
+            assert op.mnnvl_allreduce is not None, "explicit MNNVL workspace was not created"
+            op.mnnvl_allreduce.prescale_workspace(1025, hidden)
+            nccl_reference = AllReduce(mapping, strategy=AllReduceStrategy.NCCL, dtype=dtype)
+            if fusion_op == AllReduceFusionOp.NONE:
+                compiled = torch.compile(op, backend="eager", fullgraph=True)
+                for offset in (0, rank % 2):
+                    x = torch.empty(hidden + offset, dtype=dtype, device="cuda")[offset:].view(
+                        1, hidden
+                    )
+                    x.fill_(rank + 1)
+                    assert torch.equal(
+                        compiled(x).view(torch.int16), nccl_reference(x).view(torch.int16)
+                    )
 
         def params(residual):
             return AllReduceParams(
@@ -78,6 +93,11 @@ def run_deterministic_allreduce_rank(world, dtype, fusion_op, with_bias):
             x.copy_(local_row)
             residual = residual_row.repeat(tokens, 1)
             actual = as_tuple(op(x, all_reduce_params=params(residual)))
+            if nccl_reference is not None:
+                # Plain and normalized outputs, including each BF16 rounding boundary.
+                control = as_tuple(nccl_reference(x, all_reduce_params=params(residual)))
+                for value, ref in zip(actual, control, strict=True):
+                    assert torch.equal(value.view(torch.int16), ref.view(torch.int16))
             if expected is None:
                 expected = tuple(t[0].clone() for t in actual)
             for value, first in zip(actual, expected, strict=True):
@@ -107,7 +127,7 @@ def run_deterministic_allreduce_rank(world, dtype, fusion_op, with_bias):
             for value, ref in zip(actual, reference, strict=True):
                 torch.testing.assert_close(value[-1], ref, rtol=tolerance, atol=tolerance)
 
-        # Chunking the gather bounds the transient buffer; it must not change
+        # Chunking the collective bounds the transient buffer; it must not change
         # a single bit, including when the last chunk is a partial one.
         x = local_row.repeat(129, 1)
         whole = as_tuple(op(x, all_reduce_params=params(residual_row.repeat(129, 1))))
@@ -174,11 +194,6 @@ def run_deterministic_allreduce_rank(world, dtype, fusion_op, with_bias):
         for value, ref in zip(captured, updated, strict=True):
             torch.testing.assert_close(value, ref, rtol=0, atol=0)
         return True
-    finally:
-        if previous is None:
-            os.environ.pop("FORCE_DETERMINISTIC", None)
-        else:
-            os.environ["FORCE_DETERMINISTIC"] = previous
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires four GPUs")
@@ -200,6 +215,80 @@ def test_nccl_deterministic_phase_and_graph(mpi_pool_executor, dtype, fusion_op,
         *zip(*[(world, dtype, fusion_op, with_bias)] * world),
     )
     assert all(results)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires four GPUs")
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+@pytest.mark.parametrize("fusion", [AllReduceFusionOp.NONE, AllReduceFusionOp.RESIDUAL_RMS_NORM])
+def test_explicit_mnnvl_deterministic_phase_and_graph(mpi_pool_executor, fusion):
+    world = mpi_pool_executor.num_workers
+    mapping = Mapping(world_size=world, rank=0, tp_size=world)
+    if not distributed_ops.MNNVLAllReduce.is_mnnvl(
+        mapping, torch.bfloat16, explicitly_requested=True
+    ):
+        pytest.skip("requires a local MNNVL-capable TP group")
+    args = (
+        world,
+        torch.bfloat16,
+        fusion,
+        fusion != AllReduceFusionOp.NONE,
+        AllReduceStrategy.MNNVL,
+    )
+    assert all(mpi_pool_executor.map(run_deterministic_allreduce_rank, *zip(*[args] * world)))
+
+
+@torch.inference_mode()
+def run_dynamic_allreduce_rank(world: int) -> bool:
+    from torch._dynamo.testing import CompileCounter
+
+    rank = mpi_rank()
+    torch.cuda.set_device(rank)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("FORCE_DETERMINISTIC", "1")
+        # Limit each all-gather to eight FP32 elements per rank.
+        patch.setattr(deterministic_ops, "DETERMINISTIC_ALLREDUCE_CHUNK_BYTES", 8 * 4 * world)
+        op = AllReduce(
+            Mapping(world_size=world, rank=rank, tp_size=world), strategy=AllReduceStrategy.NCCL
+        )
+        counter = CompileCounter()
+        compiled = torch.compile(op, backend=counter, fullgraph=True)
+        # Cross chunk boundaries with zero-, one- and multi-element tails.
+        for tokens in (1, *range(23, 43)):
+            rows = torch.arange(tokens, dtype=torch.float32, device="cuda").view(-1, 1)
+            x = rows + rank
+            x[::3] = (2.0**25, 1.0, -(2.0**25), 1.0)[rank]
+            expected = rows * world + sum(range(world))
+            expected[::3] = 1
+            if tokens == 1:
+                reduced = op(x)
+            else:
+                torch._dynamo.mark_dynamic(x, 0)
+                reduced = compiled(x)
+            torch.testing.assert_close(reduced, expected, rtol=0, atol=0)
+        assert counter.frame_count == 1
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = op(x)
+        x.mul_(0.5)
+        graph.replay()
+        torch.testing.assert_close(captured, expected * 0.5, rtol=0, atol=0)
+
+        # TP groups [0, 2] and [1, 3] have group-local and global rank IDs
+        # that differ. At TP2 the final chunk holds three of the 67 elements.
+        subgroup = Mapping(world_size=world, rank=rank, tp_size=2, cp_size=2)
+        subgroup_input = torch.arange(67, device="cuda", dtype=torch.float32) + rank
+        reduced = deterministic_ops.allreduce_rank_ordered(subgroup_input, subgroup)
+        reference = torch.arange(67, device="cuda") * 2 + sum(subgroup.tp_group)
+        torch.testing.assert_close(reduced, reference.float(), rtol=0, atol=0)
+    return True
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires four GPUs")
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+def test_deterministic_allreduce_dynamic_lengths_and_one_element_tail(mpi_pool_executor) -> None:
+    world = mpi_pool_executor.num_workers
+    assert all(mpi_pool_executor.map(run_dynamic_allreduce_rank, [world] * world))
 
 
 def _dispatch_op(monkeypatch, calls, strategy=AllReduceStrategy.NCCL, **attributes):
@@ -228,6 +317,7 @@ def _dispatch_op(monkeypatch, calls, strategy=AllReduceStrategy.NCCL, **attribut
     "switch, strategy, fusion_op, dtype, expected",
     [
         ("1", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "rank_ordered"),
+        ("1", AllReduceStrategy.MNNVL, AllReduceFusionOp.NONE, torch.bfloat16, "rank_ordered"),
         (None, AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
         ("0", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
         (
@@ -240,7 +330,15 @@ def _dispatch_op(monkeypatch, calls, strategy=AllReduceStrategy.NCCL, **attribut
         ("1", AllReduceStrategy.UB, AllReduceFusionOp.NONE, torch.bfloat16, "native"),
         ("1", AllReduceStrategy.NCCL, AllReduceFusionOp.NONE, torch.float64, "native"),
     ],
-    ids=["eligible", "switch_unset", "switch_off", "quantized_fusion", "other_strategy", "fp64"],
+    ids=[
+        "eligible",
+        "mnnvl_unavailable",
+        "switch_unset",
+        "switch_off",
+        "quantized_fusion",
+        "other_strategy",
+        "fp64",
+    ],
 )
 def test_only_eligible_calls_take_the_rank_ordered_sum(
     monkeypatch, switch, strategy, fusion_op, dtype, expected
@@ -256,6 +354,26 @@ def test_only_eligible_calls_take_the_rank_ordered_sum(
     output = op(x, all_reduce_params=AllReduceParams(fusion_op=fusion_op, residual=residual))
     assert calls == [expected]
     assert torch.equal(output, x)
+
+
+@pytest.mark.parametrize("tp_size", [4, 8, 16])
+def test_mnnvl_qualifies_the_tp_group_size(monkeypatch, tp_size):
+    # The second pipeline stage has nonzero global ranks and belongs to a larger WORLD.
+    mapping = Mapping(world_size=2 * tp_size, rank=tp_size, tp_size=tp_size, pp_size=2)
+    calls = []
+
+    def mnnvl(x, all_reduce_params):
+        calls.append(all_reduce_params.fusion_op)
+        return x
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    op = _dispatch_op(
+        monkeypatch, calls, strategy=AllReduceStrategy.MNNVL, mapping=mapping, mnnvl_allreduce=mnnvl
+    )
+    x = torch.ones(3, 64, dtype=torch.bfloat16, device="cuda")
+    params = AllReduceParams(fusion_op=AllReduceFusionOp.RMS_NORM, norm_weight=x[0], eps=1e-6)
+    op(x, all_reduce_params=params)
+    assert calls == [AllReduceFusionOp.NONE if tp_size in (4, 8) else AllReduceFusionOp.RMS_NORM]
 
 
 def test_a_tp_group_without_mpi_keeps_torch_distributed_and_warns(monkeypatch):
@@ -285,3 +403,98 @@ def test_empty_input_skips_the_collective():
         x = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
         output = deterministic_ops.allreduce_rank_ordered(x, mapping)
         assert output.shape == x.shape and output.dtype == x.dtype
+
+
+@pytest.mark.parametrize("shape", [(0, 64), (3, 0)])
+@pytest.mark.parametrize(
+    "fusion", [AllReduceFusionOp.RMS_NORM, AllReduceFusionOp.RESIDUAL_RMS_NORM]
+)
+def test_deterministic_norm_empty_fused_output(monkeypatch, shape, fusion):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    op = _dispatch_op(monkeypatch, [], strategy=AllReduceStrategy.MNNVL)
+    x = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+    params = AllReduceParams(
+        fusion_op=fusion,
+        norm_weight=x.new_empty(shape[-1]),
+        residual=x if fusion == AllReduceFusionOp.RESIDUAL_RMS_NORM else None,
+    )
+    result = op(x, all_reduce_params=params)
+    outputs = (result,) if fusion == AllReduceFusionOp.RMS_NORM else result
+    assert len(outputs) == (1 if fusion == AllReduceFusionOp.RMS_NORM else 2)
+    assert all(y.shape == x.shape and y.dtype == x.dtype and y.device == x.device for y in outputs)
+
+
+def test_deterministic_norm_strided_operands_match_contiguous():
+    x = torch.randn(2, 2, 7, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn(7, 4, device="cuda", dtype=x.dtype).t()
+    weight = torch.randn(1, 14, device="cuda")[:, ::2]
+    bias = torch.randn(14, device="cuda", dtype=x.dtype)[::2]
+    actual = deterministic_ops.rms_norm_after_allreduce(x, residual, weight, bias, 1e-6)
+    expected = deterministic_ops.rms_norm_after_allreduce(
+        x, residual.contiguous(), weight.contiguous(), bias.contiguous(), 1e-6
+    )
+    for value, control in zip(actual, expected, strict=True):
+        assert torch.equal(value.view(torch.int16), control.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "name,device", [("residual", "cuda"), ("weight", "cuda"), ("bias", "cuda"), ("weight", "cpu")]
+)
+def test_deterministic_norm_rejects_invalid_operand(name, device):
+    x = torch.empty(3, 7, device="cuda", dtype=torch.bfloat16)
+    operands = dict(residual=None, weight=None, bias=None)
+    operands[name] = torch.empty(7 if device == "cpu" else 6, device=device, dtype=x.dtype)
+    with pytest.raises(ValueError, match=name):
+        deterministic_ops.rms_norm_after_allreduce(x, **operands, eps=1e-6)
+
+
+@pytest.mark.parametrize("disable_mpi", [False, True])
+def test_llama_deterministic_mnnvl_dtype_requires_mpi(monkeypatch, disable_mpi):
+    from tensorrt_llm._torch.models import modeling_llama as llama
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", str(int(disable_mpi)))
+    for name in ("LlamaAttention", "GatedMLP", "RMSNorm"):
+        monkeypatch.setattr(llama, name, torch.nn.Identity)
+    dtypes = []
+
+    def make_reduction(*, mapping, strategy, dtype):
+        dtypes.append(dtype)
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(llama, "AllReduce", make_reduction)
+    config = SimpleNamespace(
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        hidden_size=64,
+        intermediate_size=128,
+        torch_dtype=torch.bfloat16,
+        mlp_bias=False,
+        rms_norm_eps=1e-6,
+    )
+    model = SimpleNamespace(
+        pretrained_config=config,
+        quant_config=None,
+        is_generation=True,
+        mapping=Mapping(world_size=4, tp_size=4, rank=0),
+        allreduce_strategy=AllReduceStrategy.MNNVL,
+    )
+    llama.LlamaDecoderLayer(model, layer_idx=0)
+    assert dtypes == [None if disable_mpi else torch.bfloat16]
+
+
+def test_deterministic_mnnvl_aligns_external_storage(monkeypatch):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    owner = torch.arange(193, device="cuda", dtype=torch.bfloat16)[1:].view(3, 64)
+    x = torch.from_dlpack(owner)
+    assert x.storage_offset() == 0 and x.data_ptr() % 16 == 2
+    offsets = []
+
+    def native(value, all_reduce_params):
+        offsets.append(value.data_ptr() % 16)
+        return value
+
+    op = _dispatch_op(monkeypatch, [], strategy=AllReduceStrategy.MNNVL, mnnvl_allreduce=native)
+    output = op(x)
+    assert offsets == [0]
+    assert torch.equal(output.view(torch.int16), x.view(torch.int16))

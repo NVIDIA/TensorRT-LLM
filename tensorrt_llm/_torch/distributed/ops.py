@@ -1665,8 +1665,16 @@ class AllReduce(nn.Module):
             torch.distributed.all_reduce(output, group=self.mapping.tp_group_pg)
             return output
 
-        if (os.getenv("FORCE_DETERMINISTIC") == "1"
-                and allreduce_strategy == AllReduceStrategy.NCCL
+        # Both MNNVL algorithms fold one group of four or eight BF16 partials
+        # from +0 in ascending TP-rank order and round once. Larger TP groups
+        # can use different rank chunks for one-shot and two-shot reductions.
+        ordered_mnnvl = (allreduce_strategy == AllReduceStrategy.MNNVL
+                         and not self._disable_mpi
+                         and self.mapping.tp_size in (4, 8)
+                         and input.dtype == torch.bfloat16 and
+                         not isinstance(all_reduce_params, MoEAllReduceParams))
+        if (os.getenv("FORCE_DETERMINISTIC") == "1" and
+            (allreduce_strategy == AllReduceStrategy.NCCL or ordered_mnnvl)
                 and all_reduce_params.fusion_op
                 in (AllReduceFusionOp.NONE, AllReduceFusionOp.RMS_NORM,
                     AllReduceFusionOp.RESIDUAL_RMS_NORM) and input.is_cuda and
@@ -1678,7 +1686,20 @@ class AllReduce(nn.Module):
             from .deterministic import (allreduce_rank_ordered,
                                         rms_norm_after_allreduce)
 
-            output = allreduce_rank_ordered(input, self.mapping)
+            output = None
+            if (ordered_mnnvl and self.mnnvl_allreduce is not None
+                    and input.dim() >= 2 and input.numel() > 0
+                    and input.shape[-1] <= 65536 and input.shape[-1] % 8 == 0):
+                # A contiguous view or external storage may start off a float4
+                # boundary. Dynamo cannot trace pointers, so copy compiled inputs.
+                if torch.compiler.is_compiling() or input.data_ptr() % 16:
+                    input = input.clone()
+                # Keep the same bias/residual rounding and RMS reduction for
+                # eager and graph calls by sending only the sum through MNNVL.
+                output = self.mnnvl_allreduce(
+                    input, all_reduce_params=AllReduceParams())
+            if output is None:
+                output = allreduce_rank_ordered(input, self.mapping)
             if all_reduce_params.fusion_op == AllReduceFusionOp.NONE:
                 return output
             residual = (all_reduce_params.residual

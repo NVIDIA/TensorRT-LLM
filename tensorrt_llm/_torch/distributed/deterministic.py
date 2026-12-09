@@ -2,28 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fixed-order summation of rank-major collective buffers."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._utils import mpi_disabled
+
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
-# Upper bound on the gathered [tp_size, chunk] buffer per collective call.
-# 16 MiB keeps the transient allocation small for long prefills (a 16k-token,
-# hidden 8192 BF16 activation at TP8 would otherwise gather 2 GiB at once)
-# while leaving decode-sized messages in a single call.
-DETERMINISTIC_ALLREDUCE_CHUNK_BYTES = 16 << 20
+# Bound each rank-major AllGather buffer while amortizing collective launches for long prefills.
+DETERMINISTIC_ALLREDUCE_CHUNK_BYTES = 128 << 20
 
 
 @triton.jit
 def _sum_rank_ordered_kernel(X, Y, N, RANKS: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     accumulator = tl.full((BLOCK,), 0, tl.float32)
+    rank_stride = tl.cast(N, tl.int64)
     for rank in range(RANKS):
-        value = tl.load(X + rank * N.to(tl.int64) + offsets, offsets < N, other=0).to(tl.float32)
+        value = tl.load(X + rank * rank_stride + offsets, offsets < N, other=0).to(tl.float32)
         accumulator = accumulator + value
     tl.store(Y + offsets, accumulator, offsets < N)
 
@@ -42,39 +42,40 @@ def allreduce_rank_ordered(
     shape and dtype of `input`. `AllReduce.forward` calls this for MPI TP
     groups only; a TP group without MPI keeps `torch.distributed.all_reduce`.
     """
-    from .ops import allgather
-
-    flat = input.reshape(-1)
-    if flat.numel() == 0:
-        # Every rank sees the same shape, so all of them skip the collective.
-        return torch.empty_like(input)
+    group_name = mapping.tp_group_name if mpi_disabled() else None
     if chunk_bytes is None:
         chunk_bytes = DETERMINISTIC_ALLREDUCE_CHUNK_BYTES
-    chunk = max(1, chunk_bytes // (flat.element_size() * mapping.tp_size))
-    if flat.numel() <= chunk:
-        gathered = allgather(flat.reshape(1, -1), mapping, dim=0)
-        return sum_rank_ordered(gathered).view(input.shape)
+    return torch.ops.trtllm.allreduce_rank_ordered(
+        input, mapping.tp_group, mapping.tp_rank, group_name, chunk_bytes
+    )
+
+
+@torch.library.custom_op("trtllm::allreduce_rank_ordered", mutates_args=())
+def _allreduce_rank_ordered(
+    input: torch.Tensor, group: list[int], rank: int, group_name: str | None, chunk_bytes: int
+) -> torch.Tensor:
+    """Keep the number of collective calls inside the op for dynamic-shape compilation."""
+    from .ops import _allgather
+
+    flat = input.reshape(-1)
+    chunk = max(1, chunk_bytes // (flat.element_size() * len(group)))
     output = torch.empty_like(flat)
     for start in range(0, flat.numel(), chunk):
         piece = flat[start : start + chunk]
-        gathered = allgather(piece.reshape(1, -1), mapping, dim=0)
-        output[start : start + piece.numel()] = sum_rank_ordered(gathered)
+        gathered = cast(torch.Tensor, _allgather(piece.view(1, -1), group, rank, group_name, dim=0))
+        elements = piece.numel()
+        _sum_rank_ordered_kernel[(triton.cdiv(elements, 256),)](
+            gathered, output[start : start + elements], elements, len(group), 256, num_warps=4
+        )
+        del gathered
     return output.view(input.shape)
 
 
-def sum_rank_ordered(gathered: torch.Tensor) -> torch.Tensor:
-    """Sum a contiguous [ranks, elements] buffer in rank order using FP32.
-
-    Inputs and output may be BF16, FP16 or FP32. Each output element uses the
-    same sequence of additions regardless of the collective message size.
-    """
-    ranks, elements = gathered.shape
-    output = torch.empty((elements,), dtype=gathered.dtype, device=gathered.device)
-    if elements:
-        _sum_rank_ordered_kernel[(triton.cdiv(elements, 256),)](
-            gathered, output, elements, ranks, 256, num_warps=4
-        )
-    return output
+@_allreduce_rank_ordered.register_fake
+def _(
+    input: torch.Tensor, group: list[int], rank: int, group_name: str | None, chunk_bytes: int
+) -> torch.Tensor:
+    return torch.empty_like(input, memory_format=torch.contiguous_format)
 
 
 @triton.jit
@@ -111,6 +112,18 @@ def _rms_norm_kernel(
     tl.store(Y + row * H + cols, normalized, mask)
 
 
+def _contiguous_norm_operand(
+    value: torch.Tensor | None, elements: int, device: torch.device, name: str
+) -> torch.Tensor | None:
+    if value is None:
+        return None
+    if value.device != device or value.numel() != elements:
+        raise ValueError(
+            f"{name} must have {elements} elements on {device}, got {value.numel()} on {value.device}"
+        )
+    return value.contiguous()
+
+
 def rms_norm_after_allreduce(
     x: torch.Tensor,
     residual: torch.Tensor | None,
@@ -121,13 +134,17 @@ def rms_norm_after_allreduce(
     """Apply the unquantized AllReduce epilogue without changing its rounding.
 
     Bias and residual additions each round to the input dtype before the
-    FP32 RMS reduction. Inputs are contiguous; weights and bias have H elements.
+    FP32 RMS reduction. Residuals have one value per input element; weights
+    and bias have one value per hidden dimension.
     """
     hidden = x.shape[-1]
+    residual = _contiguous_norm_operand(residual, x.numel(), x.device, "residual")
+    weight = _contiguous_norm_operand(weight, hidden, x.device, "weight")
+    bias = _contiguous_norm_operand(bias, hidden, x.device, "bias")
     output = torch.empty_like(x)
     residual_out = torch.empty_like(x) if residual is not None else x
-    rows = x.numel() // hidden
-    if rows:
+    if x.numel():
+        rows = x.numel() // hidden
         _rms_norm_kernel[(rows,)](
             x,
             residual,
