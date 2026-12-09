@@ -355,7 +355,11 @@ class TestCaptureReplayStaticTensors:
             }
 
         def model_call(
-            *, input_ids: torch.Tensor, position_ids: torch.Tensor, attn_metadata: object
+            *,
+            input_ids: torch.Tensor,
+            position_ids: torch.Tensor,
+            attn_metadata: object,
+            moe_graph_padding: torch.Tensor | None,
         ) -> torch.Tensor:
             return input_ids.clone() + position_ids.clone()
 
@@ -363,6 +367,7 @@ class TestCaptureReplayStaticTensors:
         decoder._model_caller = model_call
         decoder._eager_workspace_reclaimer = None
         decoder._moe_workspace_reclaimer = None
+        decoder._inputs = SimpleNamespace(moe_graph_padding=None)
 
         def forward_fn(inputs: dict) -> torch.Tensor:
             if kind == "decoder":
