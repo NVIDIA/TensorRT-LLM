@@ -51,6 +51,7 @@ OUT_OF_SCOPE_EXACT_PATHS: tuple[str, ...] = (
     ".coderabbit.yaml",
     ".nspect-allowlist.toml",
     "scripts/bandit.yaml",
+    "jenkins/L0_Test.groovy",  # Temporary validation for #23625.
     "jenkins/license_cpp.json",
     "legacy-files.txt",
     "ruff-legacy.toml",
