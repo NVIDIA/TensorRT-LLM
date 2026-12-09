@@ -699,8 +699,13 @@ class FP4PrefillMQALogitsKernel:
             lane=cute.arch.lane_idx()
             warp_global=cute.arch.block_idx()[2]*(self.threads_per_cta//32)+tid//32
             warp_stride=cute.arch.grid_dim()[2]*(self.threads_per_cta//32)
-            offset=(num_q_tokens+31)//32*32
-            if cutlass.const_expr(self.num_heads==32):offset+=((num_q_tokens+3)//4*4)*32
+            alloc_m = counts.shape[0]
+            w_off = ((alloc_m + 31) // 32) * 32
+            offset = (
+                w_off + (((alloc_m + 3) // 4) * 4) * 32
+                if cutlass.const_expr(self.num_heads == 32)
+                else w_off
+            )
             prepared=cute.make_tensor(cute.recast_ptr(thresholds.iterator,dtype=cutlass.Int32),cute.make_layout(thresholds.shape[0]))
             copy_atom=cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(),cutlass.Int32,num_bits_per_copy=128)
             for tile in cutlass.range(warp_global,num_kv_tokens//128,warp_stride):
@@ -779,14 +784,66 @@ class FP4PrefillMQALogitsKernel:
             return (ks_min // _split) * _nwg + _part * _nwg
 
         current_kv_lo = _kv_lo_for_block(start_q_block_clamped)
-        if cutlass.const_expr(self.mode == "sample"):
-            current_num_kv = (cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else runtime_samples((num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else mCuSeqLenKEnd[q_last_token_clamped]),self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4))//128
-            current_kv_lo = cutlass.Int32(0)
+
+        def _h32_block_bounds(
+            qb,
+            _ks=mCuSeqLenKStart,
+            _ke=mCuSeqLenKEnd,
+            _nqt=num_q_tokens,
+            _bq=block_q_val,
+        ):
+            _first = qb * _bq
+            _i0 = min(_first, _nqt - 1)
+            _lo = _ks[_i0]
+            _hi = _ke[_i0]
+            for _ti in cutlass.range(1, _bq, unroll=1):
+                _ii = min(_first + _ti, _nqt - 1)
+                _lo = min(_lo, _ks[_ii])
+                _hi = max(_hi, _ke[_ii])
+            return _lo, _hi
+
+        def _block_num_kv(
+            qb,
+            _self=self,
+            _bounds=_h32_block_bounds,
+            _ke=mCuSeqLenKEnd,
+            _nqt=num_q_tokens,
+            _nkv=num_kv_tokens,
+            _bq=block_q_val,
+            _bkv=block_kv_val,
+        ):
+            _ql = min(qb * _bq + _bq - 1, _nqt - 1)
+            if cutlass.const_expr(_self.mode == "sample"):
+                if cutlass.const_expr(_self.pro_common_domain):
+                    _span = _nkv
+                elif cutlass.const_expr(_self.num_heads == 32):
+                    _lo, _hi = _bounds(qb)
+                    _span = max(cutlass.Int32(1), _hi - _lo)
+                else:
+                    _span = _ke[_ql]
+                _samples = (
+                    cutlass.Int32(_self.fixed_samples)
+                    if cutlass.const_expr(_self.fixed_samples > 0)
+                    else runtime_samples(
+                        _span,
+                        _self.top_k,
+                        heads=_self.num_heads,
+                        coverage=4 if _self.qsa_weights == 2 or _self.num_heads == 32 else 8,
+                        dsv4=_self.dsv4,
+                    )
+                )
+                return _samples // 128
+            return (_ke[_ql] + _bkv - 1) // _bkv
 
         sample_lower = cutlass.Int32(0)
         sample_upper = cutlass.Int32(0)
-        if cutlass.const_expr(self.num_heads in (4,32) or self.dsv4_positions):
-            sample_first = sm_idx*self.block_q
+        if cutlass.const_expr(self.num_heads == 32):
+            sample_lower, sample_upper = _h32_block_bounds(start_q_block_clamped)
+            if cutlass.const_expr(self.pro_common_domain):
+                sample_lower = cutlass.Int32(0)
+                sample_upper = num_kv_tokens
+        elif cutlass.const_expr(self.num_heads == 4 or self.dsv4_positions):
+            sample_first = start_q_block_clamped*self.block_q
             sample_lower = mCuSeqLenKStart[min(sample_first,num_q_tokens-1)]
             for token in cutlass.range_constexpr(1,self.block_q):
                 sample_lower = min(sample_lower,mCuSeqLenKStart[min(sample_first+token,num_q_tokens-1)])
@@ -794,6 +851,10 @@ class FP4PrefillMQALogitsKernel:
             if cutlass.const_expr(self.pro_common_domain):
                 sample_lower=cutlass.Int32(0)
                 sample_upper=num_kv_tokens
+
+        if cutlass.const_expr(self.mode == "sample"):
+            current_num_kv = _block_num_kv(start_q_block_clamped)
+            current_kv_lo = cutlass.Int32(0)
 
         if is_tma_warp:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -1192,11 +1253,14 @@ class FP4PrefillMQALogitsKernel:
                     if q_block_idx != q_block_idx_old:
                         if q_block_idx_old < num_q_blocks:
                             sample_q_stage=(sample_q_stage+1)%self.num_q_stages
-                        sample_first=q_block_idx*self.block_q
-                        sample_lower=mCuSeqLenKStart[min(sample_first,num_q_tokens-1)]
-                        for token in cutlass.range_constexpr(1,self.block_q):
-                            sample_lower=min(sample_lower,mCuSeqLenKStart[min(sample_first+token,num_q_tokens-1)])
-                        sample_upper=mCuSeqLenKEnd[min(sample_first+self.block_q-1,num_q_tokens-1)]
+                        if cutlass.const_expr(self.num_heads == 32):
+                            sample_lower, sample_upper = _h32_block_bounds(q_block_idx)
+                        else:
+                            sample_first=q_block_idx*self.block_q
+                            sample_lower=mCuSeqLenKStart[min(sample_first,num_q_tokens-1)]
+                            for token in cutlass.range_constexpr(1,self.block_q):
+                                sample_lower=min(sample_lower,mCuSeqLenKStart[min(sample_first+token,num_q_tokens-1)])
+                            sample_upper=mCuSeqLenKEnd[min(sample_first+self.block_q-1,num_q_tokens-1)]
                         if cutlass.const_expr(self.pro_common_domain):
                             sample_lower=cutlass.Int32(0)
                             sample_upper=num_kv_tokens
@@ -1249,8 +1313,22 @@ class FP4PrefillMQALogitsKernel:
                     cute.arch.sync_warp()
                 for chunk in cutlass.range(8):
                     local_row=chunk*8+lane//4+(warp_idx-self.tma_warp_base)*64
-                    if cutlass.const_expr(self.num_heads in (4,32)):
-                        physical = shape_sample_key(self.sample_count_override,kv_idx*128+local_row,q_block_idx,sample_lower,sample_upper,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,common=(self.num_heads==32 and self.top_k==2048))
+                    if cutlass.const_expr(self.num_heads == 32):
+                        physical = _h32_sample_key(
+                            self.sample_count_override,
+                            kv_idx * 128 + local_row,
+                            q_block_idx,
+                            sample_lower,
+                            sample_upper,
+                            self.top_k,
+                            coverage=4,
+                            common=(self.top_k == 2048),
+                        )
+                        position_index=kv_idx*128+local_row
+                        if cutlass.const_expr(self.glm_persistent or self.dsv4_positions):position_index+=sample_q_stage*1024
+                        if lane%4==0:sample_positions[position_index]=physical
+                    elif cutlass.const_expr(self.num_heads == 4):
+                        physical = shape_sample_key(self.sample_count_override,kv_idx*128+local_row,q_block_idx,sample_lower,sample_upper,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 else 8,common=False)
                         position_index=kv_idx*128+local_row
                         if cutlass.const_expr(self.glm_persistent or self.dsv4_positions):position_index+=sample_q_stage*1024
                         if lane%4==0:sample_positions[position_index]=physical
@@ -1291,11 +1369,7 @@ class FP4PrefillMQALogitsKernel:
                     next_q_block_idx = q_block_idx + cute.arch.grid_dim()[2] // self.splits  # grid-stride
                     next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                     if next_q_block_idx < num_q_blocks:
-                        q_last_next = min(
-                            next_q_block_idx * block_q_val + block_q_val - 1,
-                            num_q_tokens - 1,
-                        )
-                        next_num_kv = ((cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else runtime_samples((num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else mCuSeqLenKEnd[q_last_next]),self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4))//128 if cutlass.const_expr(self.mode=="sample") else ((mCuSeqLenKEnd[q_last_next] + block_kv_val - 1) // block_kv_val))
+                        next_num_kv = _block_num_kv(next_q_block_idx)
                 has_work = next_q_block_idx < num_q_blocks
 
         elif is_umma_warp_0:
@@ -1337,7 +1411,8 @@ class FP4PrefillMQALogitsKernel:
                     kv_idx = next_kv_idx
                     num_kv = next_num_kv
                     if cutlass.const_expr(self.mode == "sample"):
-                        num_kv = (cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else block_samples(q_block_idx,mCuSeqLenKEnd,num_q_tokens,block_q_val,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4,anchor_upper=(num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else 0)))//128
+                        if cutlass.const_expr(not (self.num_heads == 32 and not self.pro_common_domain)):
+                            num_kv = (cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else block_samples(q_block_idx,mCuSeqLenKEnd,num_q_tokens,block_q_val,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4,anchor_upper=(num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else 0)))//128
 
                     # Wait for Q pipeline when the Q block changes
                     if q_block_idx != q_block_idx_old:
@@ -1465,11 +1540,7 @@ class FP4PrefillMQALogitsKernel:
                         next_q_block_idx = q_block_idx + cute.arch.grid_dim()[2] // self.splits
                         next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                         if next_q_block_idx < num_q_blocks:
-                            q_last_next = min(
-                                next_q_block_idx * block_q_val + block_q_val - 1,
-                                num_q_tokens - 1,
-                            )
-                            next_num_kv = ((cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else runtime_samples((num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else mCuSeqLenKEnd[q_last_next]),self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4))//128 if cutlass.const_expr(self.mode=="sample") else ((mCuSeqLenKEnd[q_last_next] + block_kv_val - 1) // block_kv_val))
+                            next_num_kv = _block_num_kv(next_q_block_idx)
                     has_work = next_q_block_idx < num_q_blocks
 
         elif is_math_warp:
@@ -1626,7 +1697,7 @@ class FP4PrefillMQALogitsKernel:
                             if local_tidx == 0:counts[outrow] = 0
                             if cutlass.const_expr(self.use_relu_trick):
                                 if local_tidx<self.num_heads:
-                                    offset=(num_q_tokens+31)//32*32+outrow*self.num_heads+local_tidx
+                                    offset=((counts.shape[0]+31)//32*32)+outrow*self.num_heads+local_tidx
                                     raw=cute.make_tensor(mW_raw.iterator,cute.make_layout(cute.size(mW_raw)))
                                     thresholds[offset]=raw[outrow*self.num_heads+local_tidx]*0.5
                     kv_idx = _kv_lo_for_block(q_block_idx)
@@ -1688,7 +1759,10 @@ class FP4PrefillMQALogitsKernel:
                         kv_start = mCuSeqLenKStart[outrow]
                         kv_end = mCuSeqLenKEnd[outrow]
                         hist = cute.make_tensor(sample_hist.iterator+slot*256,cute.make_layout(256))
-                        samples = (cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else block_samples(q_block_idx,mCuSeqLenKEnd,num_q_tokens,self.block_q,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4,anchor_upper=(num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else 0)))
+                        if cutlass.const_expr(self.num_heads == 32 and not self.pro_common_domain):
+                            samples = num_kv * cutlass.Int32(128)
+                        else:
+                            samples = (cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else block_samples(q_block_idx,mCuSeqLenKEnd,num_q_tokens,self.block_q,self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4,anchor_upper=(num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else 0)))
                         rank = model_proposal_rank((max(1,num_kv_tokens) if cutlass.const_expr(self.pro_common_domain) else max(1,kv_end-kv_start)),samples,self.top_k,self.sample_sigma,self.num_heads,dsv4=self.dsv4)
                         if cutlass.const_expr(self.sample_rank_sigma>0):
                             rank=shape_margin_rank(max(1,kv_end-kv_start),samples,self.top_k,self.sample_rank_sigma)
@@ -1714,8 +1788,7 @@ class FP4PrefillMQALogitsKernel:
                     q_cons_state.advance()
                     next_q_block_idx=q_block_idx+cute.arch.grid_dim()[2]
                     if next_q_block_idx<num_q_blocks:
-                        q_last_next=min(next_q_block_idx*self.block_q+self.block_q-1,num_q_tokens-1)
-                        next_num_kv=(cutlass.Int32(self.fixed_samples) if cutlass.const_expr(self.fixed_samples>0) else runtime_samples((num_kv_tokens if cutlass.const_expr(self.pro_common_domain) else mCuSeqLenKEnd[q_last_next]),self.top_k,heads=self.num_heads,coverage=4 if self.qsa_weights==2 or self.num_heads==32 else 8,dsv4=self.dsv4))//128
+                        next_num_kv=_block_num_kv(next_q_block_idx)
                     has_work=next_q_block_idx<num_q_blocks
             tmem.relinquish_alloc_permit()
             # Every math warp has issued and waited for its last tcgen05.ld before math warp 0 frees the
@@ -1751,7 +1824,7 @@ from .subset_barrier import subset_barrier
 
 from .proposal_parallel import propose as propose_parallel
 
-from .policy_qwen import qwen_cached_sample_key
+from .policy_qwen import qwen_cached_sample_key, sample_hash_u32
 
 from .proposal_warp import propose_warp
 from .proposal_warp_128 import propose_warp_128
@@ -1769,3 +1842,31 @@ from .native_lowp_math import native_pack, native_pack_relu, native_fma, native_
 from .native_heads import head_zero, head_sum, native_head_fma4
 
 from .native_heads import native_weight_pair
+
+
+@cute.jit
+def _h32_sample_key(
+    sample_count: cutlass.Constexpr,
+    pos,
+    qb,
+    lower,
+    upper,
+    k: cutlass.Constexpr = 512,
+    coverage: cutlass.Constexpr = 4,
+    common: cutlass.Constexpr = False,
+):
+    """Stratified sample key over [lower, upper) sized by span width."""
+    width = max(cutlass.Int32(1), upper - lower)
+    h = sample_hash_u32(pos, cutlass.Int32(0) if cutlass.const_expr(common and k == 2048) else qb)
+    if cutlass.const_expr(sample_count == 0):
+        samples = runtime_samples(width, k, heads=32, coverage=coverage)
+        shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
+        begin = cutlass.Int32((cutlass.Int64(pos) * cutlass.Int64(width)) >> shift)
+        finish = cutlass.Int32((cutlass.Int64(pos + 1) * cutlass.Int64(width)) >> shift)
+    else:
+        begin = cutlass.Int32(cutlass.Int64(pos) * cutlass.Int64(width) // sample_count)
+        finish = cutlass.Int32(cutlass.Int64(pos + 1) * cutlass.Int64(width) // sample_count)
+    offset = begin + cutlass.Int32(
+        (cutlass.Uint64(h) * cutlass.Uint64(max(cutlass.Int32(1), finish - begin))) >> 32
+    )
+    return max(cutlass.Int32(0), min(upper - 1, lower + offset))

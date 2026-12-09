@@ -14,6 +14,7 @@ from tensorrt_llm.logger import logger
 
 from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha, deterministic_attention_requested
 from .interface import FmhaPhase
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     )
 
 
+@fmha_lib("deterministic")
 class DeterministicFmha(FlashInferTrtllmGenFmha):
     """Reuse paged-KV preprocessing with a fixed per-query reduction."""
 

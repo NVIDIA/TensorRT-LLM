@@ -35,6 +35,7 @@ from tensorrt_llm._torch.configs import (
     Inkling2Config,
     Inkling2TextConfig,
     Inkling2VisionConfig,
+    MistralLarge4Config,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -787,3 +788,9 @@ assert worker.decode([3, 4, 5]) == "latest user turn"
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_mistral_large4_index_sharing_rejects_unknown_role():
+    cfg = MistralLarge4Config(index_sharing=["full", "partial"])
+    with pytest.raises(ValueError, match="'full' or 'shared'"):
+        _ = cfg.index_topk_pattern

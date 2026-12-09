@@ -31,6 +31,6 @@ class PerHeadRMSNorm(nn.Module):
 
 class RMSNorm(PerHeadRMSNorm):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if IS_FLASHINFER_AVAILABLE and x.dtype in (torch.float16, torch.bfloat16):
+        if IS_FLASHINFER_AVAILABLE and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16):
             return flashinfer_rmsnorm(x, self.weight, self.variance_epsilon)
         return super().forward(x)

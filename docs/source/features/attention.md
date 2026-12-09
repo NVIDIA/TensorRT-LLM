@@ -52,10 +52,11 @@ arithmetic guarantee. With either switch set, the FlashInfer TRTLLM-Gen
 library defers to the enabled native FMHA libraries when they cover the
 requested phases, including MLA generation. FlashInfer TRTLLM-Gen can still
 serve requests outside that coverage, such as paged prefill with a
-model-specific KV page size. An explicit `TLLM_FMHA_LIBS` override must include `deterministic` to
-select this library. It must also keep a library that serves the batches this
-one declines (`fallback`, for example): with no such library enabled, an
-unsupported batch raises `RuntimeError` instead of falling back.
+model-specific KV page size. An exact list such as
+`TLLM_FMHA_LIBS=deterministic,fallback` tries the deterministic library first,
+then the native fallback group. A delta such as `TLLM_FMHA_LIBS=-deterministic`
+removes it from the default candidates. A batch that none of the selected
+libraries supports raises `RuntimeError`.
 
 The kernel uses Tensor Cores and rounds the attention probabilities to BF16
 before the value product, so its accuracy against an exact reference is that of

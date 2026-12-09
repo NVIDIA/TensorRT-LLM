@@ -111,10 +111,10 @@ if [ "${ARTIFACTORY_NETRC_REMOVE_AFTER_READ:-}" = 1 ] && [ -n "${ARTIFACTORY_NET
 fi
 unset ARTIFACTORY_NETRC ARTIFACTORY_CREDENTIAL_ID
 
-# 3) Put llvm-bolt on PATH. No-op when the caller already staged it (the Jenkins
-#    build pods do), which keeps this free for them and lets callers that cannot
-#    stage it themselves -- notably the image build, where this runs inside a
-#    docker layer -- just call apply_latest.sh and get a working toolchain.
+# 3) Put llvm-bolt on PATH, downloading the pinned LLVM release unless llvm-bolt
+#    is already there. The Jenkins callers leave the staging to this step, so the
+#    download happens only for a bundle that will be applied, and after the
+#    credential is gone.
 if ! . "$HERE/stage_llvm_bolt.sh"; then
     echo "[apply_latest] FATAL: could not stage llvm-bolt" >&2
     exit 2
