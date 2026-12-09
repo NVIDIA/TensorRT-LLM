@@ -100,6 +100,21 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "CUTLASS"}}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": True}},
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": False}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": "yes"}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend_typo": "CUTLASS"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "not-a-backend"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"load_balancer": "eplb.yaml"}}, True),

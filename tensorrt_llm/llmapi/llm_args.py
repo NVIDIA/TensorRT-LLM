@@ -2810,6 +2810,19 @@ class AttentionDpConfig(StrictBaseModel):
         "kv_cache_routing_conversation_affinity, or with "
         "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
         status="prototype")
+    enable_cuda_graph_bucket_routing: bool = Field(
+        default=False,
+        description=
+        "Place a new request without an attention_dp_rank first on the "
+        "attention-DP ranks whose next captured decode CUDA graph batch size "
+        "is smallest, then by token load. Requires "
+        "cuda_graph_config.enable_padding. Has no effect on requests placed "
+        "by enable_kv_balanced_admission, on rounds with context-only or "
+        "multi-return (child) requests, with "
+        "kv_cache_routing_conversation_affinity, or when "
+        "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
+        "cache block reuse on, no helix context parallelism).",
+        status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
         description="Enable internal KV cache-aware routing for attention DP. "

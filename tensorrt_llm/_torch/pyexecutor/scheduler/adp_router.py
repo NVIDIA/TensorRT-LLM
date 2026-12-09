@@ -59,8 +59,9 @@ if TYPE_CHECKING:
 
 # Primary key ``graph_bucket`` orders eligible attention-DP ranks by the
 # smallest captured decode CUDA graph batch size that holds one more request
-# (0 when disabled, past the largest captured size, or on context-only rounds);
-# ties break by token load, request count, and rank.
+# (0 when disabled, past the largest captured size, or on rounds with
+# context-only or multi-return child requests); ties break by token load,
+# request count, and rank.
 HeapVal = namedtuple(
     "HeapVal", ["graph_bucket", "num_tokens", "num_requests", "rank", "request_list"]
 )
@@ -127,6 +128,11 @@ def _is_context_only_request(req_item) -> bool:
     """A context-only (disaggregated prefill) request: it never joins a decode batch here."""
     request = req_item.request
     return request is not None and request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+
+
+def _has_child_requests(req_item) -> bool:
+    """A multi-return request whose parent and children expand onto the selected rank."""
+    return bool(getattr(req_item, "child_req_ids", None))
 
 
 def plan_kv_balanced_admission(
@@ -310,11 +316,14 @@ class ADPRouter(ABC):
             kv_balanced_admission_planner: Optional model-provided planner for
                 KV-balanced admission.
             cuda_graph_batch_sizes: Active padded decoder CUDA graph batch sizes,
-                passed through to DefaultADPRouter so eligible ranks are ordered by
-                their smallest next captured batch size before token load (while the
-                round stays within the largest captured size and has no context-only
-                requests).  None when padded CUDA graphs are disabled; ignored by
-                ConversationAwareADPRouter and KVCacheAwareADPRouter.
+                passed through to DefaultADPRouter when
+                ``attention_dp_config.enable_cuda_graph_bucket_routing`` is True so
+                eligible ranks are ordered by their smallest next captured batch
+                size before token load (while the round stays within the largest
+                captured size and has no context-only or multi-return child
+                requests).  None when padded CUDA graphs or the opt-in flag are
+                disabled; ignored by ConversationAwareADPRouter and
+                KVCacheAwareADPRouter.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -322,6 +331,8 @@ class ADPRouter(ABC):
             is set, the kv_cache_manager has block reuse enabled and helix CP is
             off; otherwise a DefaultADPRouter.
         """
+        if attention_dp_config is None or not attention_dp_config.enable_cuda_graph_bucket_routing:
+            cuda_graph_batch_sizes = None
         if (
             attention_dp_config is not None
             and attention_dp_config.kv_cache_routing_conversation_affinity
@@ -688,10 +699,11 @@ class DefaultADPRouter(ADPRouter):
            keyed on (graph_bucket, num_active_tokens, num_active_requests, rank),
            where ``graph_bucket`` is the smallest captured padded decode CUDA
            graph batch size that holds one more request on that rank (0 when
-           padded CUDA graphs are disabled, the round's busiest rank exceeds
-           the largest captured size, or the round contains context-only
-           requests), so equal keys break by fewest tokens. Requests are sorted
-           by token count (descending) for better load balancing.
+           padded CUDA graphs or ``enable_cuda_graph_bucket_routing`` are
+           disabled, the round's busiest rank exceeds the largest captured size,
+           or the round contains context-only or multi-return child requests),
+           so equal keys break by fewest tokens. Requests are sorted by token
+           count (descending) for better load balancing.
 
     With ``kv_balanced_admission`` (``AttentionDpConfig.enable_kv_balanced_admission``),
     generation-only requests are admitted by KV load: while the first
@@ -893,10 +905,10 @@ class DefaultADPRouter(ADPRouter):
 
         Uses a min-heap to distribute requests across eligible ranks. When
         padded decode CUDA graph batch sizes are active and the round stays
-        within the largest captured size with no context-only requests, ranks
-        are ordered by their smallest next captured batch size first, then by
-        fewer tokens, fewer requests, and rank; otherwise the bucket key is 0
-        (token-first).
+        within the largest captured size with no context-only or multi-return
+        child requests, ranks are ordered by their smallest next captured batch
+        size first, then by fewer tokens, fewer requests, and rank; otherwise
+        the bucket key is 0 (token-first).
 
         Args:
             new_requests: List of new requests to distribute.
@@ -915,17 +927,21 @@ class DefaultADPRouter(ADPRouter):
         sizes = self._cuda_graph_batch_sizes
         # Without child requests the round ends with its busiest rank at
         # max(expected, busiest rank) whatever the placement; past the largest
-        # captured size decode runs eagerly, and rounds with context-only
-        # requests never join decode CUDA graphs.
-        has_context_only = any(_is_context_only_request(item) for item in new_requests) or any(
-            _is_context_only_request(item)
+        # captured size decode runs eagerly, rounds with context-only requests
+        # never join decode CUDA graphs, and multi-return child requests expand
+        # 1 + len(child_req_ids) rows onto the selected rank so counting one
+        # queue item per placement can push the shared decode bucket larger.
+        round_has_context_only_or_children = any(
+            _is_context_only_request(item) or _has_child_requests(item) for item in new_requests
+        ) or any(
+            _is_context_only_request(item) or _has_child_requests(item)
             for reqs in all_ranks_new_requests.values()
             for item in reqs
         )
         use_graph_bucket = (
             bool(sizes)
             and max(expected_num_active_requests, max(all_ranks_num_active_requests)) <= sizes[-1]
-            and not has_context_only
+            and not round_has_context_only_or_children
         )
 
         def bucket(num_requests: int) -> int:

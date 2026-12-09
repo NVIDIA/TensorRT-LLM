@@ -2825,14 +2825,136 @@ class TestDefaultADPRouterGraphBucket:
         assert [it.id for it in assignment[1]] == [5]
         assert [it.id for it in assignment[2]] == []
 
-    def test_factory_forwards_cuda_graph_batch_sizes_to_default_router(self):
+    def test_multi_return_child_requests_fall_back_to_token_order(self):
+        """Multi-return requests expand 1 + len(child_req_ids) rows on one rank; keep token order."""
+        dist = _mock_dist(tp_size=4)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=5, num_active_tokens=600),
+            RankState(rank=1, num_active_requests=8, num_active_tokens=1200),
+            RankState(rank=2, num_active_requests=9, num_active_tokens=1500),
+            RankState(rank=3, num_active_requests=9, num_active_tokens=1500),
+        ]
+
+        def _multi_return_item(req_id: int, prompt_len: int, num_children: int = 3):
+            req = _MockRequest(
+                input_token_ids=[1] * prompt_len,
+                py_scheduling_params=None,
+                request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+            )
+            return RequestQueueItem(
+                id=req_id,
+                request=req,
+                child_req_ids=[req_id * 100 + i for i in range(num_children)],
+            )
+
+        reqs = [
+            _multi_return_item(1, 800),
+            _multi_return_item(2, 400),
+            _multi_return_item(3, 200),
+        ]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        # Expanding each assigned item by 1 + len(child_req_ids) (= 4 rows) keeps the busiest rank
+        # at 13 rows (shared bucket 16) rather than placing all 3 parents on rank 0 (17 -> bucket 24).
+        decode_rows = [
+            states[r].num_active_requests
+            + sum(1 + len(item.child_req_ids or ()) for item in assignment[r])
+            for r in range(4)
+        ]
+        assert decode_rows == [13, 12, 9, 9]
+        assert router._graph_bucket(max(decode_rows)) == 16
+
+    def test_explicit_rank_child_request_triggers_token_order_for_remaining_requests(self):
+        """An explicit-rank multi-return request also disables bucket ordering for the round."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=14, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        pinned_req = _MockRequest(
+            input_token_ids=[1] * 2000,
+            py_scheduling_params=SimpleNamespace(attention_dp_rank=1, attention_dp_relax=False),
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+        )
+        pinned_multi = RequestQueueItem(id=5, request=pinned_req, child_req_ids=[501, 502])
+        unpinned_gen = _gen_item(6, 2000)
+        assignment, _ = router.route_requests(
+            states, [pinned_multi, unpinned_gen], max_num_active_requests=32
+        )
+        assert [it.id for it in assignment[0]] == [6]
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
+
+    @pytest.mark.parametrize(
+        ("config", "expected_sizes"),
+        [
+            (None, ()),
+            (AttentionDpConfig(), ()),
+            (AttentionDpConfig(enable_cuda_graph_bucket_routing=True), (8, 16, 32)),
+        ],
+        ids=["config_none", "default_off", "opt_in_enabled"],
+    )
+    def test_factory_gates_cuda_graph_batch_sizes_on_opt_in_flag(self, config, expected_sizes):
         router = ADPRouter.create(
             dist=_mock_dist(tp_size=2),
             has_seq_slot_headroom=False,
+            attention_dp_config=config,
             cuda_graph_batch_sizes=[32, 8, 16, 8],
         )
         assert isinstance(router, DefaultADPRouter)
-        assert router._cuda_graph_batch_sizes == (8, 16, 32)
+        assert router._cuda_graph_batch_sizes == expected_sizes
+
+    @pytest.mark.parametrize("enabled", [False, True], ids=["default_off", "opt_in_enabled"])
+    def test_factory_helix_fallback_respects_cuda_graph_bucket_routing_flag(self, enabled):
+        dist = _mock_dist(tp_size=2)
+        dist.has_cp_helix = True
+        kv_mgr = SimpleNamespace(enable_block_reuse=True)
+        config = AttentionDpConfig(
+            enable_kv_cache_aware_routing=True,
+            enable_cuda_graph_bucket_routing=enabled,
+        )
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            kv_cache_manager=kv_mgr,
+            attention_dp_config=config,
+            cuda_graph_batch_sizes=[32, 8, 16],
+        )
+        assert isinstance(router, DefaultADPRouter)
+        assert router._cuda_graph_batch_sizes == ((8, 16, 32) if enabled else ())
+
+    def test_default_factory_preserves_token_first_on_two_rank_gen_round(self):
+        """With default AttentionDpConfig, padded GEN routing keeps token-first ownership."""
+        dist = _mock_dist(tp_size=2)
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            attention_dp_config=AttentionDpConfig(),
+            cuda_graph_batch_sizes=[8, 16, 24, 32],
+        )
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+        ]
+        reqs = [_gen_item(10, 32000), _gen_item(11, 1000)]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [10]
+        assert [item.id for item in assignment[1]] == [11]
+        token_loads = [
+            states[r].num_active_tokens + sum(it.request.num_input_tokens for it in assignment[r])
+            for r in range(2)
+        ]
+        assert max(token_loads) == 51000
+        per_rank_counts = [states[r].num_active_requests + len(assignment[r]) for r in range(2)]
+        assert per_rank_counts == [17, 16]
+        assert (
+            DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])._graph_bucket(
+                max(per_rank_counts)
+            )
+            == 24
+        )
 
     def test_resolve_adp_cuda_graph_batch_sizes_gates_on_config_and_padding(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import _resolve_adp_cuda_graph_batch_sizes
