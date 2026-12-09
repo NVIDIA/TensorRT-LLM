@@ -2491,6 +2491,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
+    # Set by the executor; see `set_first_token_close_out`.
+    _first_token_closes_out: bool = False
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
@@ -8035,8 +8037,65 @@ class KVCacheManagerV2(BaseResourceManager):
             del self._disagg_completion_limits[req.py_request_id]
 
     def _disagg_generation_limit(self, req: LlmRequest, prompt_len: int) -> int:
-        """Completion bound of a disaggregated decode request, in ledger blocks."""
-        return self._disagg_completion_limit(self._generation_completion_end(req, prompt_len))
+        """Completion bound of a disaggregated decode request, in ledger blocks.
+
+        Never below what its first decode needs (`_completion_blocks_required`):
+        a short output can end inside the headroom bound while the first step,
+        grown by the drafts and extra KV tokens, needs another block, and two
+        such requests could otherwise share the block neither can then grow into.
+        """
+        if self._ends_on_transferred_token(req):
+            return self._disagg_completion_limit(self._generation_init_end(req, prompt_len))
+        return max(
+            self._disagg_completion_limit(self._generation_completion_end(req, prompt_len)),
+            ceil_div(self._generation_required_end(req, prompt_len), self._ledger_tokens_per_block),
+        )
+
+    def set_first_token_close_out(self, enabled: bool) -> None:
+        """Say whether the executor finishes a request its transferred first token ends.
+
+        `PyExecutor._finish_gen_requests_ended_by_first_token` runs only with a
+        cache transceiver and no connector that moves KV. Where it runs, a
+        beam-one generation-only request limited to one new token is finished
+        on the context server's token and never reaches a decode step.
+
+        Args:
+            enabled: Whether that close-out runs on this executor.
+        """
+        self._first_token_closes_out = enabled
+
+    def _ends_on_transferred_token(self, req: LlmRequest) -> bool:
+        """Whether `req` finishes on its transferred first token, before any decode.
+
+        Its first token reaches `max_new_tokens`, so the close-out finishes it
+        with LENGTH. Helix is excluded: there the close-out leaves part of the
+        stop check to the decode steps.
+        """
+        return (
+            self._first_token_closes_out
+            and not self._has_cp_helix
+            and req.is_generation_only_request
+            and req.max_new_tokens == 1
+            and getattr(req, "py_beam_width", 1) == 1
+        )
+
+    def _generation_init_end(self, req: LlmRequest, prompt_len: int) -> int:
+        """Tokens generation init resizes to: the prompt, carried drafts and extra KV tokens."""
+        return (
+            prompt_len
+            + len(getattr(req, "py_draft_tokens", None) or ())
+            + self._kv_alloc_extra_tokens
+        )
+
+    def _generation_required_end(self, req: LlmRequest, prompt_len: int) -> int:
+        """Tokens a generation request must be able to reach; see `_completion_blocks_required`."""
+        init_end = self._generation_init_end(req, prompt_len)
+        if self._ends_on_transferred_token(req):
+            return init_end
+        return max(
+            self._generation_completion_end(req, prompt_len),
+            init_end + BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req),
+        )
 
     def _generation_completion_end(self, req: LlmRequest, prompt_len: int) -> int:
         """Tokens a decode request reaches: capped at `max_seq_len`, but never below its prompt.
@@ -8089,21 +8148,15 @@ class KVCacheManagerV2(BaseResourceManager):
         that capacity by one token plus its draft slots (`_required_gen_capacity`).
         Checking less would admit a request whose first decode can never be
         allocated, so it would retry instead of being rejected. See
-        `_completion_draft_tokens` for the draft slots charged.
+        `_completion_draft_tokens` for the draft slots charged. A request the
+        executor finishes on its transferred first token runs no decode, so
+        only its generation init counts (`_ends_on_transferred_token`).
         """
         prompt_len = self._completion_prompt_len(req)
         if req.is_context_only_request:
             end = self._context_only_completion_end(prompt_len)
         else:
-            init_end = (
-                prompt_len
-                + len(getattr(req, "py_draft_tokens", None) or ())
-                + self._kv_alloc_extra_tokens
-            )
-            end = max(
-                self._generation_completion_end(req, prompt_len),
-                init_end + BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req),
-            )
+            end = self._generation_required_end(req, prompt_len)
         return ceil_div(end, self._ledger_tokens_per_block)
 
     def _completion_draft_tokens(self, req: LlmRequest) -> int:

@@ -145,10 +145,12 @@ def test_generation_limit_counts_pool_variants_and_speculative_padding(
     manager.max_seq_len = 32
     manager._generation_kv_capacity_headroom = 7  # 1 extra KV + 5 draft + 1 base token
     manager.enable_block_reuse = enable_block_reuse
-    request = Mock(max_new_tokens=20)
+    manager.num_extra_kv_tokens = 0
+    manager.is_draft = False
+    request = SimpleNamespace(max_new_tokens=20, py_draft_tokens=[])
 
     # Clamp to the model sequence length, then add the maximum generation lead:
-    # 32 + 7 = 39 tokens.
+    # 32 + 7 = 39 tokens. The first decode, at 24 + 1 tokens, needs fewer.
     limit = manager._disagg_generation_limit(request, 24)
     assert limit == expected_blocks + int(enable_block_reuse)
 
@@ -372,6 +374,82 @@ def test_gen_init_completion_covers_the_first_decode(
     assert fits is admitted
     if admitted:
         manager.validate_completion_capacity(request)
+    else:
+        with pytest.raises(ValueError, match="after retained padding allocations"):
+            manager.validate_completion_capacity(request)
+
+
+def _first_decode_manager(available: int, capacity: int) -> KVCacheManagerV2:
+    """32-slot blocks, four draft slots and three extra KV slots per request."""
+    manager = _context_reservation_manager(available=available)
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = capacity
+    manager._completion_dummy_ids = set()
+    manager.max_total_draft_tokens = 4
+    manager.num_extra_kv_tokens = 3
+    return manager
+
+
+def _carried_draft_gen_init(request_id: int, max_new_tokens: int) -> SimpleNamespace:
+    """A 53-token prompt with four carried drafts: init holds 60 slots, a first decode 65."""
+    return _first_chunk(
+        py_request_id=request_id,
+        is_context_only_request=False,
+        is_generation_only_request=True,
+        prompt_len=53,
+        max_new_tokens=max_new_tokens,
+        py_draft_tokens=[1, 2, 3, 4],
+        py_beam_width=1,
+    )
+
+
+@pytest.mark.cpu_only
+def test_gen_init_bound_reserves_the_first_decode() -> None:
+    """The recorded bound, not only the capacity check, covers the first decode.
+
+    With two output tokens and an 8-slot headroom the output end reaches 63
+    slots, two blocks, while the first decode needs 65, three. Two such bounds
+    of two blocks would both fit in four blocks and leave neither its third.
+    """
+    manager = _first_decode_manager(available=4, capacity=4)
+    manager._generation_kv_capacity_headroom = 8
+    manager.kv_cache_map = {7: Mock(num_blocks=0), 8: Mock(num_blocks=0)}
+    first, second = _carried_draft_gen_init(7, 2), _carried_draft_gen_init(8, 2)
+    assert manager._disagg_completion_limit(manager._generation_completion_end(first, 53)) == 2
+
+    limit = manager._disagg_generation_limit(first, 53)
+    assert limit == 3
+    assert manager._can_reserve_disagg_completion(7, limit)
+    manager._disagg_completion_limits[7] = limit
+    # The second waits until the first's third block is free again.
+    assert not manager._can_reserve_disagg_completion(
+        8, manager._disagg_generation_limit(second, 53)
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "max_new_tokens, closes_out, admitted",
+    [(1, True, True), (2, True, False), (1, False, False)],
+    ids=["ends_on_first_token", "decodes", "no_close_out"],
+)
+def test_request_ended_by_its_transferred_token_is_not_charged_a_decode(
+    max_new_tokens: int, closes_out: bool, admitted: bool
+) -> None:
+    """Only a request the executor finishes on its first token skips the decode charge.
+
+    Two 32-slot blocks hold its 60-slot generation init but not a 65-slot first
+    decode. One output token ends the request at the close-out, before any decode;
+    a second needs the decode, and so does any request where the close-out does
+    not run (no transceiver, or a connector that moves KV).
+    """
+    manager = _first_decode_manager(available=100, capacity=2)
+    manager.set_first_token_close_out(closes_out)
+    request = _carried_draft_gen_init(7, max_new_tokens)
+    if admitted:
+        manager.validate_completion_capacity(request)
+        assert manager._completion_blocks_required(request) == 2
+        assert manager._disagg_generation_limit(request, 53) == 2
     else:
         with pytest.raises(ValueError, match="after retained padding allocations"):
             manager.validate_completion_capacity(request)
@@ -1255,6 +1333,9 @@ def test_completion_capacity_excludes_retained_dummy_pages(context_only: bool) -
         executor.kv_cache_manager = manager
         executor.kv_connector_manager = None
         executor._is_kv_manager_v2 = True
+        # Read before the capacity check; without it the request would fail
+        # with an AttributeError the assertions below could not tell apart.
+        executor.model_engine = SimpleNamespace()
         executor.waiting_queue = Mock()
         executor.active_requests = []
         executor._fetch_new_requests = Mock(return_value=[impossible])
@@ -1265,6 +1346,7 @@ def test_completion_capacity_excludes_retained_dummy_pages(context_only: bool) -
             "requests": [impossible],
             "charge_budget": False,
         }
+        assert "after retained padding allocations" in executor._handle_errors.call_args.args[0]
         assert manager._completion_waiter is None
         small = _gen_init_request(903, 4, 1)
         manager.validate_completion_capacity(small)

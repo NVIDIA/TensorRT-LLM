@@ -1407,6 +1407,14 @@ class PyExecutor:
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
+        # A request its transferred first token ends never decodes, so its
+        # completion bound need not cover a decode step; see
+        # `_finish_gen_requests_ended_by_first_token`.
+        first_token_close_out = (self.kv_cache_transceiver is not None
+                                 and not self._kv_connector_moves_kv)
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if isinstance(manager, KVCacheManagerV2):
+                manager.set_first_token_close_out(first_token_close_out)
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
