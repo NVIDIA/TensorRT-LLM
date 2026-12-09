@@ -1256,10 +1256,13 @@ class SessionClient:
 
         if rejected_by_handle:
             extra_handles = sorted(rejected_by_handle)
+            preview = extra_handles[:16]
             logger.warning(
-                "SubmitAck(batch_seq=%d) rejected handle(s) outside matched batch: %s",
+                "SubmitAck(batch_seq=%d) rejected %d handle(s) outside matched batch: %s%s",
                 int(ack_msg.batch_seq),
-                extra_handles,
+                len(extra_handles),
+                preview,
+                "..." if len(extra_handles) > len(preview) else "",
             )
             for handle, err_info in rejected_by_handle.items():
                 stream = self._inflight.pop(handle, None)

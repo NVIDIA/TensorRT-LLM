@@ -3772,6 +3772,33 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         == "peers <engine> failed"
     )
     assert (
+        redact_addresses("peers ipv6:%5bfd00::1%5d:50051,%5bfd00::2%5d:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert redact_addresses("peers ipv6:fd00::1,2001:db8:: failed") == "peers <engine> failed"
+    assert redact_addresses("peers ipv6:2001:db8::,fd00::1 failed") == "peers <engine> failed"
+    assert redact_addresses("peers ipv6:fd00::1,fe80::%eth0 failed") == "peers <engine> failed"
+    assert (
+        redact_addresses("peers ipv6:fd00::1,fd00::2%eth0:50052 failed") == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("peer ipv6:fe80::1:2,fe80::1:3 failed", "ipv6:fe80::1")
+        == "peer <engine> failed"
+    )
+    assert (
+        redact_addresses("peer fd00::1%eth0:50051 refused", "[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer 2001:db8::1:8000:1 failed", "[2001:db8::1]:8000")
+        == "peer 2001:db8::1:8000:1 failed"
+    )
+    assert redact_addresses("dial %5bfd00::1%5d:50051 refused") == "dial <engine> refused"
+    assert (
+        redact_addresses("dial fd00::1 refused", "ipv6:%5Bfd00::1%5D:50051")
+        == "dial <engine> refused"
+    )
+    assert (
         redact_addresses("ipv6:[fd00::1]:50051,%5Bfd00::2%5D:50052: Failed", "ipv6:[fd00::1]:50051")
         == "<engine>: Failed"
     )
@@ -3825,6 +3852,20 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
             "unix:/run/(private)/engine.sock",
         )
         == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/engine.sock.bak failed",
+            "unix:///run/engine.sock",
+        )
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/engine.sock.bak failed",
+            "unix:/run/engine.sock",
+        )
+        == "dial <engine> failed"
     )
     # Non-IPv6 bracketed numbers must not be falsely redacted.
     assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
