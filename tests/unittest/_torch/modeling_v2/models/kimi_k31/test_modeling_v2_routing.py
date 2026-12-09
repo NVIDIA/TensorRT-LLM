@@ -854,6 +854,32 @@ def test_k31_dspark_bounds_the_context_ring(monkeypatch):
     assert _qualified(modeling_v2_resolve(config, _llm_args("require", **args))) == _TARGET
 
 
+def test_k31_dspark_builds_no_separate_draft_kv_cache():
+    """The model loader turns the separate draft KV cache off for a standalone DSpark drafter when the routed
+    target class declares that it keeps the drafter's context itself, as the Kimi K3.1 hooks do. It reads the
+    class, so no target and a target whose hooks are a property of its instances keep the flag, without an error."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    class DeclaresHooks:
+        runtime_hooks = K31_RUNTIME_HOOKS
+
+    class InstanceHooks:
+        @property
+        def runtime_hooks(self):
+            return K31_RUNTIME_HOOKS
+
+    def separate_cache_allowed(target) -> bool:
+        spec_config = _dspark()
+        config = _model_config(_k31_config(), spec_config=spec_config, **_TEP8)
+        disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+        return spec_config._allow_separate_draft_kv_cache
+
+    assert not separate_cache_allowed(DeclaresHooks)
+    assert separate_cache_allowed(None)
+    assert separate_cache_allowed(InstanceHooks)
+
+
 # (``_deployment`` changes, what the NoTarget names).
 _DSPARK_REFUSED = {
     "non-causal-window": (

@@ -203,7 +203,11 @@ def helix_gqa_window_plan(
     _, block_owned = shard.local_slots(future)
     # Every past row is below the block, so only the window's lower edge cuts it.
     visible_past = stored[:, None] & (past[:, None] > future[:, :, None] - window)
-    visible_block = block_owned[:, None] & (future[:, None] <= future[:, :, None])
+    visible_block = (
+        block_owned[:, None]
+        & (future[:, None] <= future[:, :, None])
+        & (future[:, None] > future[:, :, None] - window)
+    )
     return pages, offsets, stored, torch.cat((visible_past, visible_block), dim=-1)
 
 

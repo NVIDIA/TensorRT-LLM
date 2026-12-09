@@ -94,13 +94,17 @@ def test_a_ring_too_small_for_the_window_is_refused():
         dspark_window_rows(torch.tensor([3]), table, _BLOCK, _PAGE, _WINDOW, ring_rows=16)
 
 
-@pytest.mark.parametrize("cp_size", [2, 4])
-def test_helix_rank_partials_merge_to_dense_attention(cp_size):
+@pytest.mark.parametrize(
+    "cp_size, window",
+    [(2, _WINDOW), (4, _WINDOW), (2, 3)],
+    ids=["cp2", "cp4", "cp2-window-below-block"],
+)
+def test_helix_rank_partials_merge_to_dense_attention(cp_size, window):
     """Global page g of a request lives on CP rank g % cp_size as local page g // cp_size. Each rank attends the
     window rows on its pages and the block rows it owns; the merged partials equal the dense decode, also where a
     rank owns no row of a query's window. A rank gathers only its own run of the window, padded to a fixed
     width: the pool is NaN wherever it holds no committed row, so a padding slot that reached the result would
-    show."""
+    show. With a window narrower than the block, the window's lower edge also cuts the block's own rows."""
     ctx_len, keys, values, query = _inputs(seed=3)
     rows = _rows(keys, values)
     batch, positions = rows.shape[:2]
@@ -118,14 +122,14 @@ def test_helix_rank_partials_merge_to_dense_attention(cp_size):
             for page in range(cp_rank, global_pages, cp_size):
                 held = rows[b, page * _PAGE : min((page + 1) * _PAGE, int(ctx_len[b]))]
                 pool[table[b, page // cp_size], : held.shape[0]] = held
-        plan = helix_gqa_window_plan(table, ctx_len, _BLOCK, _WINDOW, _PAGE, cp_size, cp_rank)
+        plan = helix_gqa_window_plan(table, ctx_len, _BLOCK, window, _PAGE, cp_size, cp_rank)
         # The most window rows one rank owns, in whole pages.
-        assert plan[0].shape == (batch, -(-(_WINDOW - 1) // (_PAGE * cp_size)) * _PAGE)
+        assert plan[0].shape == (batch, -(-(window - 1) // (_PAGE * cp_size)) * _PAGE)
         partial, lse = helix_gqa_window_partial(
             flat_query, pool, plan, block_rows, _KV_HEADS, _HEAD_DIM
         )
         partials.append(partial)
         lses.append(lse)
     got = combine_helix_partials(torch.stack(partials), torch.stack(lses))
-    want = gqa_window_attention_reference(query, keys, values, ctx_len, _WINDOW)
+    want = gqa_window_attention_reference(query, keys, values, ctx_len, window)
     torch.testing.assert_close(got, want.reshape(got.shape), atol=1e-5, rtol=1e-5)

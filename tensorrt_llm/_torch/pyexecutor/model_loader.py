@@ -68,7 +68,7 @@ from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
                            is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
-from .runtime_hooks import runtime_hooks_of
+from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -387,9 +387,12 @@ def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
     if (not isinstance(spec_config, DSparkDecodingConfig)
             or spec_config.draft_is_embedded_in_target):
         return
-    dflash_policy = runtime_hooks_of(
-        model_config.modeling_v2_target).dflash_policy
-    if dflash_policy.standalone_dspark_owns_context:
+    # The routed target is a class here. Hooks a target declares as a property
+    # of its instances read as the property object, so only a RuntimeHooks the
+    # class itself holds counts.
+    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
+    if (isinstance(hooks, RuntimeHooks)
+            and hooks.dflash_policy.standalone_dspark_owns_context):
         # Set before the model and the KV cache creator consult the shared predicate.
         spec_config._allow_separate_draft_kv_cache = False
 

@@ -163,7 +163,9 @@ class DFlashRuntimePolicy:
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
     # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
-    # manager's draft layers, so the engine builds no separate draft KV cache manager for it.
+    # manager's draft layers, so the engine builds no separate draft KV cache manager for it. The model loader
+    # reads this off the routed target class before the model is built, so it takes effect only where
+    # ``runtime_hooks`` is a class attribute.
     standalone_dspark_owns_context: bool = False
 
 
