@@ -17,11 +17,11 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.fixture(scope="module")
-def sample_texts() -> list[str]:
+def sample_texts() -> dict[str, list[str]]:
     cnn = datasets.load_dataset(cnn_dailymail_path, name="3.0.0", split="train[:50]")
     alpaca = datasets.load_dataset(alpaca_chinese_path, split="train[:50]", trust_remote_code=True)
     assert len(cnn) == len(alpaca) == 50
-    return [*cnn["article"], *alpaca["output_zh"]]
+    return {"cnn_dailymail": list(cnn["article"]), "alpaca_chinese": list(alpaca["output_zh"])}
 
 
 @pytest.mark.parametrize("backend", ["HF", "TRTLLM"])
@@ -42,7 +42,7 @@ def test_tokenizer_decode_incrementally(
     clean_up_tokenization_spaces: bool,
     threshold: float,
     backend: str,
-    sample_texts: list[str],
+    sample_texts: dict[str, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(tokenizer_module, "TLLM_INCREMENTAL_DETOKENIZATION_BACKEND", backend)
@@ -58,27 +58,30 @@ def test_tokenizer_decode_incrementally(
     )
 
     num_perfect = 0
-    preflush_samples = 0
-    for text in sample_texts:
-        token_ids = tokenizer.encode(text, add_special_tokens=False)
-        seq_len = len(token_ids)
-        prompt_len = rng.randint(1, seq_len // 2)
-        decoded_text, states = tokenizer.decode_incrementally(token_ids[:prompt_len])
-        prompt_text = decoded_text
-        for i in range(prompt_len, len(token_ids)):
-            if i == seq_len - 1 and len(decoded_text) > len(prompt_text):
-                preflush_samples += 1
-            decoded_text, states = tokenizer.decode_incrementally(
-                [token_ids[i]], decoded_text, states, flush=i == seq_len - 1
+    for source, texts in sample_texts.items():
+        saw_preflush_progress = False
+        for text in texts:
+            token_ids = tokenizer.encode(text, add_special_tokens=False)
+            prompt_len = rng.randint(1, len(token_ids) // 2)
+            decoded_text, states = tokenizer.decode_incrementally(token_ids[:prompt_len])
+            prompt_text = decoded_text
+            for token_id in token_ids[prompt_len:-1]:
+                decoded_text, states = tokenizer.decode_incrementally(
+                    [token_id], decoded_text, states
+                )
+            if len(decoded_text) > len(prompt_text):
+                saw_preflush_progress = True
+            decoded_text, _ = tokenizer.decode_incrementally(
+                token_ids[-1:], decoded_text, states, flush=True
             )
 
-        if clean_up_tokenization_spaces and tokenizer.clean_up_tokenization_spaces:
-            decoded_text = tokenizer.clean_up_tokenization(decoded_text)
-        reference = tokenizer.decode(token_ids)
-        if decoded_text == reference:
-            num_perfect += 1
-        else:
-            # For non-perfect matching cases, decoded_text should also be very similar to the reference
-            assert similar(decoded_text, reference, 0.99)
-    assert preflush_samples > 0, "No sample emitted continuation text before the final flush"
-    assert num_perfect / len(sample_texts) >= threshold
+            if clean_up_tokenization_spaces and tokenizer.clean_up_tokenization_spaces:
+                decoded_text = tokenizer.clean_up_tokenization(decoded_text)
+            reference = tokenizer.decode(token_ids)
+            if decoded_text == reference:
+                num_perfect += 1
+            else:
+                assert similar(decoded_text, reference, 0.99)
+        assert saw_preflush_progress, f"{source}: no continuation text before the final flush"
+
+    assert num_perfect / sum(len(texts) for texts in sample_texts.values()) >= threshold

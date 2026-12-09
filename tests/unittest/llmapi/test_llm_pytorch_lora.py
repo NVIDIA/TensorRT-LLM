@@ -17,7 +17,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.executor.request import LoRARequest
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .llm_test_utils import global_kvcache_config
@@ -26,7 +26,9 @@ from .model_paths import get_model_path
 
 
 @test_lora_with_and_without_cuda_graph
-def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
+def test_gemma3_1b_instruct_multi_lora(
+    cuda_graph_config: CudaGraphConfig | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model_dir = f"{llm_models_root()}/gemma/gemma-3-1b-it"
 
     target_modules = ["attn_q", "attn_k", "attn_v"]
@@ -67,9 +69,8 @@ def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
         )
         prompt = "What is the capital of France?"
         requests = [LoRARequest(f"lora-{i}", i, path) for i, path in enumerate(lora_paths)]
-        sampling = SamplingParams(
-            max_tokens=2, temperature=0, ignore_eos=True, return_generation_logits=True
-        )
+        # Gathering generation logits can run the TP1 worker in the pytest process.
+        monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
         with LLM(
             model_dir,
             lora_config=trtllm_lora_config,
@@ -77,19 +78,38 @@ def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
             cuda_graph_config=cuda_graph_config,
             gather_generation_logits=True,
         ) as llm:
-            references = []
-            for req in requests:
-                ref = llm.generate(prompt, sampling, lora_request=req)
-                references.append(ref.outputs[0].generation_logits[0].float().softmax(dim=-1))
+            # Both adapters must decode from the same first token in every invocation.
+            forced_token = llm.tokenizer.encode("Paris", add_special_tokens=False)[-1]
+            sampling = SamplingParams(
+                max_tokens=2,
+                temperature=0,
+                ignore_eos=True,
+                return_generation_logits=True,
+                embedding_bias=((forced_token, 1000.0),),
+            )
+
+            def step_probabilities(result: RequestOutput) -> torch.Tensor:
+                output = result.outputs[0]
+                assert output.token_ids == [forced_token] * sampling.max_tokens
+                assert output.generation_logits is not None
+                assert output.generation_logits.shape[0] == sampling.max_tokens
+                logits = output.generation_logits.to(dtype=torch.float32, copy=True)
+                # Compare adapter predictions over the vocabulary outside the forced token.
+                logits[:, forced_token] = -torch.inf
+                return logits.softmax(dim=-1)
+
+            references = [
+                step_probabilities(llm.generate(prompt, sampling, lora_request=req))
+                for req in requests
+            ]
             outputs = llm.generate([prompt, prompt], sampling, lora_request=requests)
 
         assert len(outputs) == 2
         for i, result in enumerate(outputs):
-            output = result.outputs[0]
-            assert len(output.token_ids) == sampling.max_tokens
-            # Batch kernels can round differently. Each row must be closer to its own adapter.
-            probs = output.generation_logits[0].float().softmax(dim=-1)
-            assert torch.dist(probs, references[i]) < torch.dist(probs, references[1 - i])
+            probs = step_probabilities(result)
+            own = torch.linalg.vector_norm(probs - references[i], dim=-1)
+            other = torch.linalg.vector_norm(probs - references[1 - i], dim=-1)
+            assert (own < other).all(), f"adapter {i}, distances by step: {own=} {other=}"
 
 
 @skip_gpu_memory_less_than_40gb
