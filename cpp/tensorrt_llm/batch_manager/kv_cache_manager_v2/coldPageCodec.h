@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -47,13 +48,34 @@ struct PoolDesc
     std::vector<HalfOpenRange<size_t>> mappedRanges;
 };
 
-//! Describes one hot pool group and the lifecycles that share its physical layout.
+//! Describes where one hot sub-pool lands inside a single concatenated cold slot.
+struct ColdSubPoolOffset
+{
+    PoolIndex hotPoolIndex{0};
+    size_t coldPageOffset = 0;
+    size_t hotPageBytes = 0;
+};
+
+//! Describes the cold-slot byte stride and interleaved sub-pool layout for a lifecycle group.
+struct ColdPageLayout
+{
+    size_t coldPageBytes = 0;
+    std::vector<ColdSubPoolOffset> subPoolOffsets;
+};
+
+//! Describes one pool group and the lifecycles that share its physical layout.
 struct PoolGroupDesc
 {
     PoolGroupIndex poolGroupIndex{0};
     SlotCount numSlots = 0;
     SlotDesc slotDesc;
     TypedVec<PoolIndex, PoolDesc> pools;
+    //! Cache level that owns this pool group (kHotLevel for GPU, CacheLevel{1} for HOST_MEM, ...).
+    CacheLevel cacheLevel{kHotLevel};
+    //! Cold slot stride in bytes for cold pool groups (0 for hot pool groups).
+    size_t coldPageBytes = 0;
+    //! Interleaved hot sub-pool byte offsets inside each cold slot (empty for hot pool groups or opaque codecs).
+    std::vector<ColdSubPoolOffset> coldSubPoolOffsets;
 };
 
 //! Location of the page-index array passed to encode() and decode().
@@ -103,6 +125,13 @@ public:
     //! Returns the fixed cold-page size for a layer group. Zero indicates failure or an unknown layer group.
     [[nodiscard]] virtual size_t queryColdPageBytes(LayerGroupId layerGroupId) const noexcept = 0;
 
+    //! Returns the cold slot stride and hot sub-pool byte offsets when the codec uses an addressable layout.
+    [[nodiscard]] virtual std::optional<ColdPageLayout> queryColdPageLayout(LayerGroupId layerGroupId) const noexcept
+    {
+        (void) layerGroupId;
+        return std::nullopt;
+    }
+
     //! Returns the representative layer-group ID used for cross-lifecycle batching.
     //!
     //! KVCM may concatenate page-index arrays for lifecycles that return the same ID and issue one encode or decode
@@ -120,6 +149,18 @@ public:
     //! Lifecycles for which getBatchingLayerGroupId() returns the same ID must return the same location. Returns
     //! PageIndexLocation::kBadLocation on failure or for an unknown layer group.
     [[nodiscard]] virtual PageIndexLocation queryPageIndexLocation(LayerGroupId layerGroupId) const noexcept = 0;
+
+    //! Direction-aware index-array location for encode (hot -> cold / D2H). Defaults to queryPageIndexLocation().
+    [[nodiscard]] virtual PageIndexLocation queryEncodePageIndexLocation(LayerGroupId layerGroupId) const noexcept
+    {
+        return queryPageIndexLocation(layerGroupId);
+    }
+
+    //! Direction-aware index-array location for decode (cold -> hot / H2D). Defaults to queryPageIndexLocation().
+    [[nodiscard]] virtual PageIndexLocation queryDecodePageIndexLocation(LayerGroupId layerGroupId) const noexcept
+    {
+        return queryPageIndexLocation(layerGroupId);
+    }
 
     //! Encodes hot pages into cold pages.
     //!

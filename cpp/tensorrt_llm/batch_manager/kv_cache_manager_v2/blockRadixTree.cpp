@@ -266,6 +266,10 @@ SharedPtr<Block> NodeBase::detachNext(BlockKey const& blockKey)
 
     auto block = it->second;
     TLLM_CHECK_DEBUG(block->next.empty()); // Subtrees are detached leaf-first by removeSubtree().
+    if (block->root != nullptr && block->root->tree != nullptr)
+    {
+        block->root->tree->unindexBlock(*block);
+    }
     block->prev = nullptr;
     block->root = nullptr;
     next.erase(it);
@@ -600,6 +604,10 @@ void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
     // Keep the parent attached while covered children are replaced. Adding the replacement
     // first prevents detachNext() from pruning an emptied RootBlock out of the tree.
     prevNext[block->key] = block;
+    if (block->root->tree != nullptr)
+    {
+        block->root->tree->indexBlock(*block);
+    }
 
     for (auto const& k : toRemove)
     {
@@ -721,6 +729,26 @@ BlockRadixTree::~BlockRadixTree()
 LifeCycleId BlockRadixTree::numLifeCycles() const noexcept
 {
     return mLifeCycles.size();
+}
+
+Block* BlockRadixTree::findBlock(BlockKey const& key) const noexcept
+{
+    auto const it = mBlockIndex.find(key);
+    return it != mBlockIndex.end() ? it->second : nullptr;
+}
+
+void BlockRadixTree::indexBlock(Block& block)
+{
+    mBlockIndex[block.key] = &block;
+}
+
+void BlockRadixTree::unindexBlock(Block const& block) noexcept
+{
+    auto const it = mBlockIndex.find(block.key);
+    if (it != mBlockIndex.end() && it->second == &block)
+    {
+        mBlockIndex.erase(it);
+    }
 }
 
 void BlockRadixTree::drainPendingRootErases() const
@@ -1153,7 +1181,9 @@ void BlockRadixTree::clear()
         }
     }
     TLLM_CHECK_DEBUG(mRoots.size() == mPendingRootErases.size());
+    TLLM_CHECK_DEBUG(mBlockIndex.empty());
     mRoots.clear();
+    mBlockIndex.clear();
     mPendingRootErases.clear();
     if (mEventSink)
     {

@@ -699,8 +699,14 @@ private:
     //! @see flushFromUnits
     [[nodiscard]] int32_t const* flushToUnits(LifeCycleId lifeCycle) const;
 
+    [[nodiscard]] KvCache* kvCacheAt(BatchRow row) const noexcept
+    {
+        return mRows.at(row).get();
+    }
+
     friend class KvCache;
     friend class KvCacheManager;
+    friend class PageLeases;
 
     //! Manager-only sleep transitions. Rows and leases stay owned by this Batch while
     //! suspended; public per-cache lifecycle calls remain forbidden for members.

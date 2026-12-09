@@ -107,6 +107,9 @@ public:
     SlotCount size() const noexcept;
     // Pages whose slot lives in the given locality domain; the total when nullopt.
     SlotCount size(std::optional<LocalityDomainId> localityDomainId) const noexcept;
+    //! Number of DROPPABLE pages at kPriorityMin (P=0) that can be reclaimed with 0B cold offload.
+    [[nodiscard]] SlotCount numTransientPages(
+        std::optional<LocalityDomainId> localityDomainId = std::nullopt) const noexcept;
 
     bool empty() const noexcept
     {
@@ -182,6 +185,9 @@ public:
     void remove(NodeRef node);
 
     [[nodiscard]] SlotCount numEvictablePages(
+        PoolGroupIndex pgIdx, std::optional<LocalityDomainId> localityDomainId = std::nullopt) const;
+
+    [[nodiscard]] SlotCount numTransientPages(
         PoolGroupIndex pgIdx, std::optional<LocalityDomainId> localityDomainId = std::nullopt) const;
 
     [[nodiscard]] PoolGroupIndex numPoolGroups() const noexcept

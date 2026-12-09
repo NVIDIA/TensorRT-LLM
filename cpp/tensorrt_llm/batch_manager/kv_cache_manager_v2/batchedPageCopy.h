@@ -124,20 +124,36 @@ public:
         return mTopology;
     }
 
-    //! True when the copy kernel is used; false when the copy engine is used instead.
+    //! True when the copy kernel is used for `direction`; false when the copy engine is used instead.
+    [[nodiscard]] bool kernelEnabled(CopyDirection direction) const noexcept
+    {
+        return config(direction).useKernel;
+    }
+
+    //! True when the copy kernel is used in either direction; prefer the directional overload.
     [[nodiscard]] bool kernelEnabled() const noexcept
     {
         return mOffload.useKernel || mOnboard.useKernel;
     }
 
-    //! Where PoolCopyArgs::pairs must live. The kernel reads the pairs on the device; the
-    //! copy-engine path expands them into descriptors on the CPU, so it needs them in host
-    //! memory. Callers must query this once and allocate their index array accordingly --
-    //! passing an array in the wrong space is not detectable here.
+    //! Where PoolCopyArgs::pairs must live for `direction`. The kernel reads the pairs on the device;
+    //! the copy-engine path expands them into descriptors on the CPU, so it needs them in host memory.
+    //! Query per direction so asymmetric D2H/H2D selections never pass a device pointer to the CPU path.
+    [[nodiscard]] PageIndexLocation pageIndexLocation(CopyDirection direction) const noexcept
+    {
+        return kernelEnabled(direction) ? PageIndexLocation::kDevice : PageIndexLocation::kHost;
+    }
+
+    //! Backward-compatible overload when both directions share the same path.
     [[nodiscard]] PageIndexLocation pageIndexLocation() const noexcept
     {
+        TLLM_CHECK_DEBUG_WITH_INFO(mOffload.useKernel == mOnboard.useKernel,
+            "Asymmetric copy paths require BatchedPageCopier::pageIndexLocation(CopyDirection)");
         return kernelEnabled() ? PageIndexLocation::kDevice : PageIndexLocation::kHost;
     }
+
+    //! Test hook to exercise asymmetric D2H/H2D kernel vs copy-engine dispatch on any hardware.
+    void setUseKernelForTest(CopyDirection direction, bool useKernel);
 
     //! Callers never need to split a copy at a HostMem registration-chunk boundary.
     //!

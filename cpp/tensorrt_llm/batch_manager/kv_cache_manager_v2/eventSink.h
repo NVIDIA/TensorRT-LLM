@@ -37,6 +37,12 @@ public:
         return false;
     }
 
+    //! Whether this sink receives lifecycle store notifications when SSM checkpoints are snapshotted.
+    virtual bool emitsSsmSnapshotEvents() const
+    {
+        return false;
+    }
+
     virtual void addStoredBlock(Block const& block) = 0;
     virtual void addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle) = 0;
     virtual void addRemovedBlock(Digest const& blockKey) = 0;

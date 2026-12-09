@@ -206,7 +206,8 @@ UncommittedPage::~UncommittedPage()
     //  - the slot at this position is null, CommittedPage, or this page itself (self-destruction).
     // The "p == this" condition is C++-specific: std::variant destroys the old value before
     // switching to monostate, so during destruction the slot still references this page.
-    if (TLLM_UNLIKELY(gDebug))
+    // A page that outlived its place in its cache under a page lease has no slot left to check.
+    if (TLLM_UNLIKELY(gDebug) && kvCache != nullptr)
     {
         bool const isSsm = manager->lifeCycles().isSsm(lifeCycle);
         if (!isSsm)
@@ -536,7 +537,10 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     for (auto const& target : targets)
     {
         auto const& page = target.page;
-        if (page->status() == PageStatus::LOCKED && page->cacheLevel != kHotLevel)
+        // A cold page pinned only by remote ColdPagePin readers may still be promoted to kHotLevel:
+        // _batchedMigrate() preserves the source cold slot as a refcounted PinnedColdSlot until
+        // the last ColdPagePin returns, keeping the single CommittedPage invariant intact.
+        if (page->status() == PageStatus::LOCKED && page->cacheLevel != kHotLevel && page->coldPinCount() == 0)
             throw LogicError("Cannot migrate a page locked by another owner");
         if (page->visitStamp != visit)
         {

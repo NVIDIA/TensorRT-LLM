@@ -79,6 +79,12 @@ public:
         return mPriority;
     }
 
+    //! Number of active ColdPagePin leases currently referencing this page at its cold level.
+    [[nodiscard]] uint32_t coldPinCount() const noexcept
+    {
+        return mColdPinCount;
+    }
+
     //! Apply a request claim, preserving priority when unspecified and replacing its duration.
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
     void inheritRetention(Page const& source);
@@ -106,6 +112,7 @@ public:
 private:
     friend class StorageManager;
     Priority mPriority;
+    uint32_t mColdPinCount = 0;
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
     std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;

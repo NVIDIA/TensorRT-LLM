@@ -71,7 +71,9 @@ set(KV_CACHE_MANAGER_V2_SRCS
     kv_cache_manager_v2/eventData.cpp
     kv_cache_manager_v2/eventManager.cpp
     kv_cache_manager_v2/streamingEventSink.cpp
+    kv_cache_manager_v2/compactEventSink.cpp
     kv_cache_manager_v2/page.cpp
+    kv_cache_manager_v2/pageLease.cpp
     kv_cache_manager_v2/storageManager.cpp
     kv_cache_manager_v2/introspection.cpp
     kv_cache_manager_v2/batch.cpp

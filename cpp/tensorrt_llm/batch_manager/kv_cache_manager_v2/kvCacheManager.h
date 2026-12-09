@@ -25,6 +25,7 @@
 #include "kv_cache_manager_v2/kvCache.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/movingAverage.h"
+#include "kv_cache_manager_v2/pageLease.h"
 #include "kv_cache_manager_v2/sparseCache.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storageManager.h"
@@ -272,7 +273,77 @@ public:
     // Mirrors Python's KVCacheManager.get_aggregated_pages().
     std::vector<AggregatedPageDesc> getAggregatedPages(std::vector<BufferId> const& buffers) const;
 
-    TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+    //! E1: Describe every pool group at `level` (kHotLevel for GPU, or a HOST_MEM cold level).
+    TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs(CacheLevel level = kHotLevel) const;
+
+    //! E1: Query cold-slot byte stride and hot sub-pool byte offsets for `lifeCycle`.
+    [[nodiscard]] std::optional<ColdPageLayout> coldPageLayout(LifeCycleId lifeCycle) const noexcept;
+
+    //! Process-unique non-zero boot identifier for this KvCacheManager instance (E2/E6).
+    [[nodiscard]] uint64_t bootId() const noexcept
+    {
+        return mBootId;
+    }
+
+    //! E2/E7: Pages lent to readers and writers outside the manager.
+    [[nodiscard]] PageLeases& pageLeases() noexcept
+    {
+        return mPageLeases;
+    }
+
+    [[nodiscard]] PageLeases const& pageLeases() const noexcept
+    {
+        return mPageLeases;
+    }
+
+    //! E3: Batch-update retention priority by 256-bit BlockKey across cache groups (GPU/HOST/LOCKED safe).
+    //! If `groups` is empty, applies to all lifecycle groups. Returns number of updated pages.
+    size_t updateBlockPriorities(std::vector<BlockKey> const& keys, std::vector<CacheGroupId> const& groups,
+        Priority newPriority, std::optional<Priority> expectedMinPriority = std::nullopt);
+
+    //! E5: Allocate exclusive cold HOST_MEM slots for remote one-sided overflow write (0 GPU usage).
+    [[nodiscard]] std::optional<ColdOverflowLeaseDesc> allocateColdOverflowLease(
+        PoolGroupIndex pgIdx, SlotCount count, ColdOverflowQuota const& quota = {});
+
+    //! E5: Commit quiesced cold overflow slots directly into BlockRadixTree at HOST_MEM (idempotent on duplicate key).
+    ColdOverflowCommitResult commitColdOverflowLease(
+        ColdOverflowLeaseId leaseId, std::vector<ColdOverflowCommitSpec> const& specs, bool quiesced = true);
+
+    //! E5: Abort a cold overflow lease. If `quiesced` is false, quarantines slots until a later quiesced abort.
+    bool abortColdOverflowLease(ColdOverflowLeaseId leaseId, bool quiesced = true);
+
+    //! E6: Per-block descriptor returned by describePrefix().
+    struct PrefixBlockDescriptor
+    {
+        BlockOrdinal ordinal{0};
+        BlockKey blockKey{};
+        BlockKey parentKey{};
+        int tokenBegin = 0;
+        int tokenEnd = 0;
+        bool isFull = false;
+        std::vector<std::pair<CacheGroupId, int>> groupCoverage;
+        std::vector<std::pair<CacheGroupId, CacheLevel>> groupLevels;
+    };
+
+    //! E6: Full 256-bit BlockKey chain, per-group coverage/residency, and legal recovery points of a KvCache.
+    struct PrefixDescriptor
+    {
+        uint64_t bootId = 0;
+        BlockKey rootKey{};
+        int tokensPerBlock = 0;
+        int describedTokens = 0;
+        std::vector<PrefixBlockDescriptor> blocks;
+        std::vector<int> legalRecoveryPoints;
+    };
+
+    //! E6: Describe committed prefix blocks of `kvCache` up to `uptoTokens` (-1 = all committed tokens).
+    [[nodiscard]] PrefixDescriptor describePrefix(KvCache const& kvCache, int uptoTokens = -1) const;
+
+    //! E8: Set scheduler queued demand slots for watermark reporting.
+    void setQueuedDemandSlots(CacheLevel level, PoolGroupIndex pgIdx, SlotCount count);
+
+    //! E8: Proactively offload up to `maxPages` evictable hot pages to HOST_MEM on the low-priority D2H stream.
+    size_t offloadToColdAsync(PoolGroupIndex hotPgIdx, SlotCount maxPages, size_t chunkSize = 64);
 
     // ---- Query / info ------------------------------------------------------
 
@@ -613,6 +684,12 @@ public:
     friend class KvCacheIntrospection;
     //! Reaches _sparseLayerSpan to resolve a layer's buffers for its own step.
     friend class Batch;
+    friend class PageLeases;
+
+    [[nodiscard]] std::set<Batch*> const& livingBatches() const noexcept
+    {
+        return mLivingBatches;
+    }
 
 private:
     //! Unlink the committed pages of newly failed remote levels from the radix tree, so that no new match reads them;
@@ -758,6 +835,8 @@ private:
     // Throw unless every KvCache has been closed. `api` names the caller so the message
     // points at the mistake rather than at whatever breaks later.
     void _checkNoLivingKvCaches(char const* api) const;
+    void _checkNoPageLeases(char const* api) const;
+    void _leaveStorageToProcess() noexcept;
 
     void _adjustLevel(CacheLevel level, size_t quota);
     bool _needAdjustment(CacheLevel level) const;
@@ -833,6 +912,8 @@ private:
     int64_t mIterDiskPrefetchBlocks{0};
     CountsByLevel mIterCachedTokensByLevel;
     int64_t mIterConnectorCachedTokens{0};
+    uint64_t mBootId = 0;
+    PageLeases mPageLeases{*this};
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

@@ -828,6 +828,33 @@ void BatchedPageCopier::computeConfigs()
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(mOnboard.sharedBytes)));
 }
 
+void BatchedPageCopier::setUseKernelForTest(CopyDirection direction, bool useKernel)
+{
+    KernelConfig& cfg = direction == CopyDirection::kD2H ? mOffload : mOnboard;
+    if (useKernel && !cfg.useKernel)
+    {
+        if (direction == CopyDirection::kD2H)
+        {
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(largePageCopyKernel<kThreads, kOffloadStages, kIlp, false>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(largePageCopyKernel<kThreads, kOffloadStages, kIlp, true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(smallPageCopyKernel<kThreads, kOffloadStages, kIlp>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+        }
+        else
+        {
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(largePageCopyKernel<kThreads, kOnboardStages, kIlp, false>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(largePageCopyKernel<kThreads, kOnboardStages, kIlp, true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+            TLLM_CUDA_CHECK(cudaFuncSetAttribute(smallPageCopyKernel<kThreads, kOnboardStages, kIlp>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(cfg.sharedBytes)));
+        }
+    }
+    cfg.useKernel = useKernel;
+}
+
 void BatchedPageCopier::launch(PoolCopyArgs const& args, CopyDirection direction, CUstream stream) const
 {
     if (args.numPairs == 0 || args.bytesPerPage == 0)

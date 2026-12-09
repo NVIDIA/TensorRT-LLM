@@ -93,9 +93,13 @@ struct StorageStatistics
     SlotCount total;     // total slots
     SlotCount free;      // free (unallocated) slots
     SlotCount evictable; // scheduled for eviction
-    // Retained disk copies: duplicates of pages that live in a hotter level, released when the level needs the room.
+    // Retained copies (Host or Disk): duplicates of pages that live in a hotter level, released when needed.
     SlotCount retainedCopies{0};
     StorageMovementStatistics movement{}; // cumulative storage-slot movement, never reset
+    //! Scheduler-reported queued demand slots awaiting allocation for this (level, pool group).
+    SlotCount queuedDemandSlots{0};
+    //! Evictable droppable slots at kPriorityMin (P=0) that can be dropped with 0B offload.
+    SlotCount transientSlots{0};
 
     SlotCount available() const noexcept
     {
@@ -106,6 +110,75 @@ struct StorageStatistics
     {
         return total - available();
     }
+};
+
+// ---------------------------------------------------------------------------
+// ColdSlotPin — E2 shared pin on a cold HOST_MEM slot (with PinnedColdSlot
+// preservation if a local request simultaneously promotes the page to GPU).
+// ---------------------------------------------------------------------------
+struct ColdSlotPin
+{
+    //! Non-null while `page` still owns the cold slot at `level`; cleared once promoted to kHotLevel.
+    Page* page = nullptr;
+    //! Observer so unpinning a PinnedColdSlot can restore a Host RetainedCopy when enabled.
+    WeakPtr<Page> weakPage;
+    //! Keeps `page` alive (HELD) while still resident at `level`; cleared once promoted.
+    SharedPtr<PageHolder> pageHolder;
+    CacheLevel level{1};
+    PoolGroupIndex pgIdx{0};
+    SlotId slotId{0};
+    //! Owns the physical cold slot once `page` migrates away (PinnedColdSlot) or when pinning a RetainedCopy shadow.
+    std::optional<Slot> pinnedSlot;
+    uint32_t pinCount = 0;
+    bool fromRetainedCopy = false;
+};
+
+// ---------------------------------------------------------------------------
+// ColdOverflowLease — E5 exclusive cold HOST_MEM write lease for one-sided
+// remote overflow into this worker's native HostSlotPool (0 GPU allocation).
+// ---------------------------------------------------------------------------
+using ColdOverflowLeaseId = std::uint64_t;
+
+struct ColdOverflowQuota
+{
+    //! Maximum total slots currently borrowed across active leases for this pool group (0 = unlimited).
+    SlotCount maxBorrowedSlots = 0;
+    //! Backpressure guard: refuse borrowing when host pool-group utilization exceeds this threshold.
+    float maxHostUtilization = 0.90F;
+    //! Backpressure guard: refuse borrowing when overall GPU utilization exceeds this threshold.
+    float maxGpuUtilization = 0.90F;
+    //! Maximum concurrent active overflow leases across the manager (0 = unlimited).
+    size_t maxConcurrentLeases = 0;
+};
+
+struct ColdOverflowLeaseDesc
+{
+    ColdOverflowLeaseId leaseId = 0;
+    CacheLevel cacheLevel{1};
+    PoolGroupIndex poolGroupIndex{0};
+    MemAddress baseAddress = 0;
+    size_t coldPageBytes = 0;
+    std::vector<SlotId> slotIds;
+    std::vector<MemAddress> slotAddresses;
+};
+
+struct ColdOverflowCommitSpec
+{
+    ReuseScope reuseScope;
+    BlockKey parentKey{};
+    BlockKey blockKey{};
+    std::vector<TokenIdExt> tokens;
+    CacheGroupId cacheGroup{0};
+    int numTokensInBlock = 0;
+    Priority priority = kPriorityDefault;
+    bool knownNoDigest = false;
+};
+
+struct ColdOverflowCommitResult
+{
+    size_t committed = 0;
+    size_t deduplicated = 0;
+    size_t failed = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -331,9 +404,16 @@ public:
     PoolIndex numPools(CacheLevel level, PoolGroupIndex pgIdx) const;
     PoolIndex numPools(PoolGroupIndex pgIdx) const;
 
-    // Describe every hot-tier pool group: slot count, slot descriptor and per-pool base
-    // addresses. Used to configure the cold-page codec and exposed through KvCacheManager.
-    TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+    // Describe every pool group at `level` (kHotLevel for GPU, or a HOST_MEM cold level):
+    // slot count, slot descriptor, per-pool base addresses, and (for cold HOST_MEM) coldPageBytes
+    // and ConcatKvCacheColdPageCodec sub-pool offsets.
+    TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs(CacheLevel level = kHotLevel) const;
+
+    //! Cold-slot stride and hot sub-pool byte offsets for `lifeCycle`, if exported by the codec.
+    [[nodiscard]] std::optional<ColdPageLayout> coldPageLayout(LifeCycleId lifeCycle) const noexcept;
+
+    //! First HOST_MEM cache level below kHotLevel, or nullopt if no host tier is configured.
+    [[nodiscard]] std::optional<CacheLevel> findHostCacheLevel() const noexcept;
 
     // Return the byte size of each pool in a pool group.
     // Precomputed at construction and returned by reference: slot sizes derive from the
@@ -467,7 +547,53 @@ public:
                                          //!< write budget, or the tier's protected copy share is full.
     };
 
+    using RetainedCopyCounters = DiskCopyCounters;
+
     [[nodiscard]] DiskCopyCounters diskCopyCounters() const noexcept;
+    [[nodiscard]] RetainedCopyCounters retainedCopyCounters(CacheLevel level) const;
+
+    // ---- E2: ColdPagePin & PinnedColdSlot ----------------------------------
+    [[nodiscard]] SharedPtr<ColdSlotPin> pinColdSlot(Page& page);
+    [[nodiscard]] SharedPtr<ColdSlotPin> pinRetainedColdShadow(Page& page, CacheLevel coldLevel);
+    void unpinColdSlot(SharedPtr<ColdSlotPin> const& pin);
+    [[nodiscard]] bool hasActiveColdPin(Page const& page) const noexcept;
+
+    [[nodiscard]] size_t numActiveColdPins() const noexcept
+    {
+        return mNumActiveColdPins;
+    }
+
+    // ---- E5: Cold overflow write leases ------------------------------------
+    struct ColdOverflowLease
+    {
+        ColdOverflowLeaseId leaseId = 0;
+        CacheLevel cacheLevel{1};
+        PoolGroupIndex pgIdx{0};
+        std::vector<Slot> slots;
+        bool quarantined = false;
+    };
+
+    [[nodiscard]] std::optional<ColdOverflowLeaseDesc> allocateColdOverflowLease(
+        PoolGroupIndex pgIdx, SlotCount count, ColdOverflowQuota const& quota = {});
+    [[nodiscard]] std::optional<ColdOverflowLease> takeColdOverflowLease(ColdOverflowLeaseId leaseId);
+    bool abortColdOverflowLease(ColdOverflowLeaseId leaseId, bool quiesced = true);
+
+    [[nodiscard]] bool hasActiveColdOverflowLeases() const noexcept
+    {
+        return !mColdOverflowLeases.empty();
+    }
+
+    [[nodiscard]] size_t numActiveColdOverflowLeases() const noexcept
+    {
+        return mColdOverflowLeases.size();
+    }
+
+    [[nodiscard]] size_t numQuarantinedColdOverflowLeases() const noexcept;
+    void leakColdOverflowLeases() noexcept;
+
+    // ---- E8: Proactive async offload & watermark demand --------------------
+    void setQueuedDemandSlots(CacheLevel level, PoolGroupIndex pgIdx, SlotCount count);
+    [[nodiscard]] size_t offloadEvictableAsync(PoolGroupIndex hotPgIdx, SlotCount maxPages, size_t chunkSize = 64);
 
     friend class KvCacheManager;
     // White-box test introspection reaches computePoolGroupSlotsForBatch() via friendship
@@ -597,7 +723,8 @@ private:
 
     std::optional<std::vector<Slot>> _batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
         std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder = {},
-        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
+        CUstream overrideStream = nullptr);
 
     // The domain whose allocator serves `level`: 0 unless the level is a localized GPU tier, which
     // then requires an explicit domain. Also the eviction filter for that level, if any.
@@ -673,8 +800,9 @@ private:
     LifeCyclePoolGroupMapping mColdPoolGroupMapping;
     // Codec batching representative for each lifecycle.
     TypedVec<LifeCycleId, LayerGroupId> mBatchingLayerGroupIds;
-    // Codec-selected PageIndexPair memory location for each lifecycle.
-    TypedVec<LifeCycleId, PageIndexLocation> mPageIndexLocations;
+    // Direction-aware codec-selected PageIndexPair memory locations for each lifecycle (E8).
+    TypedVec<LifeCycleId, PageIndexLocation> mEncodePageIndexLocations;
+    TypedVec<LifeCycleId, PageIndexLocation> mDecodePageIndexLocations;
     std::unordered_map<LayerId, std::vector<LifeCycleId>> mLayerToLifeCycleIds;
 
     // slot-to-page-index scale factors: [lcId][poolIdx]
@@ -770,8 +898,9 @@ private:
 
     using RetainedCopyList = std::list<RetainedCopy>;
 
+    std::optional<RetainedCopyList::iterator> findRetainedCopy(Page const* page, CacheLevel level) const noexcept;
     void addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
-        std::shared_ptr<BackgroundDiskWrites const> write = nullptr);
+        std::shared_ptr<BackgroundDiskWrites const> write = nullptr, bool countCreated = true);
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
@@ -784,15 +913,29 @@ private:
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
     void eraseRetainedCopy(RetainedCopyList::iterator iter);
 
-    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
-    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
+    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore (HOST_MEM / DISK)
+    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction (HOST_MEM / DISK)
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.
     RetainedCopyList mRetainedCopies;
-    std::unordered_map<Page const*, RetainedCopyList::iterator> mRetainedByPage;
+    std::unordered_map<Page const*, std::vector<RetainedCopyList::iterator>> mRetainedByPage;
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> mNumRetainedCopies;
-    DiskCopyCounters mDiskCopyCounters; // `retained` is filled in by diskCopyCounters()
+    TypedVec<CacheLevel, RetainedCopyCounters> mRetainedCopyCounters;
+
+    // E2: Active ColdPagePin handles while attached to a cold page, plus detached PinnedColdSlot shadows.
+    std::unordered_map<Page const*, SharedPtr<ColdSlotPin>> mColdPinsByPage;
+    std::map<std::pair<Page const*, CacheLevel>, SharedPtr<ColdSlotPin>> mShadowPinsByPage;
+    size_t mNumActiveColdPins = 0;
+
+    // E5: Active and quarantined cold overflow write leases.
+    std::map<ColdOverflowLeaseId, ColdOverflowLease> mColdOverflowLeases;
+    TypedVec<PoolGroupIndex, SlotCount> mActiveBorrowedColdSlots;
+    ColdOverflowLeaseId mNextColdOverflowLeaseId = 0;
+
+    // E8: Persistent lowest-priority non-blocking D2H offload stream & scheduler queued demand watermarks.
+    CUstream mOffloadD2HStream = nullptr;
+    TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> mQueuedDemandSlots;
 
     // Write-through: pages evicted GPU -> host are also copied to free disk slots as retained copies, as background
     // writes. It never evicts or reclaims anything to make room.

@@ -271,8 +271,8 @@ private:
     SlotCount mCapacity;
     SlotCount mTargetCapacity;
     SlotCount mNumActiveSlots;
-    SlotCount mNumReadyRecycledSlots;
-    std::deque<Slot, PoolAllocator<Slot>> mRecycledSlots;
+    std::deque<Slot, PoolAllocator<Slot>> mReadySlots;
+    std::deque<Slot, PoolAllocator<Slot>> mPendingSlots;
     std::vector<Slot> mOverflowSlots;
     DynamicBitset mOccupiedMask; // indexed by local index
     SlotIdMap const* mSlotMap;
@@ -434,6 +434,23 @@ public:
     void destroy() override;
     void resize(SlotCount newNumSlots) override;
     Address slotAddress(SlotId slot) const override;
+
+    //! Fixed virtual base address of this host pool (invariant across resize()).
+    [[nodiscard]] MemAddress baseAddress() const noexcept
+    {
+        return mHostMem.address();
+    }
+
+    //! Mapped byte range [0, numBytes()) relative to baseAddress().
+    [[nodiscard]] std::vector<HalfOpenRange<size_t>> mappedRanges() const
+    {
+        size_t const bytes = numBytes();
+        if (bytes == 0)
+        {
+            return {};
+        }
+        return {HalfOpenRange<size_t>{size_t{0}, bytes}};
+    }
 
     size_t alignedSize(SlotCount numSlots) const noexcept;
 
@@ -826,6 +843,16 @@ public:
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
         return CacheTier::HOST_MEM;
+    }
+
+    [[nodiscard]] MemAddress poolBaseAddress(PoolIndex poolIdx) const
+    {
+        return static_cast<HostSlotPool const&>(*mPools.at(poolIdx)).baseAddress();
+    }
+
+    [[nodiscard]] std::vector<HalfOpenRange<size_t>> mappedRanges(PoolIndex poolIdx) const
+    {
+        return static_cast<HostSlotPool const&>(*mPools.at(poolIdx)).mappedRanges();
     }
 };
 
@@ -1220,6 +1247,16 @@ public:
     [[nodiscard]] std::optional<size_t> maxQuota() const noexcept override
     {
         return mMaxQuota;
+    }
+
+    [[nodiscard]] MemAddress poolBaseAddress(PoolGroupIndex pgIdx, PoolIndex poolIdx) const
+    {
+        return static_cast<HostPoolGroup const&>(*mPoolGroups.at(pgIdx)).poolBaseAddress(poolIdx);
+    }
+
+    [[nodiscard]] std::vector<HalfOpenRange<size_t>> mappedRanges(PoolGroupIndex pgIdx, PoolIndex poolIdx) const
+    {
+        return static_cast<HostPoolGroup const&>(*mPoolGroups.at(pgIdx)).mappedRanges(poolIdx);
     }
 
 private:

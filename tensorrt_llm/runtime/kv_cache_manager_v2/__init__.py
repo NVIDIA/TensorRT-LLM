@@ -107,6 +107,28 @@ StreamingBlockRemovedData = _cpp.StreamingBlockRemovedData
 StreamingBlockStoredData = _cpp.StreamingBlockStoredData
 StreamingEventSink = _cpp.StreamingEventSink
 StreamingEventStats = _cpp.StreamingEventStats
+CompactEventOp = _cpp.CompactEventOp
+CompactKvEvent = _cpp.CompactKvEvent
+CompactEventWatermark = _cpp.CompactEventWatermark
+CompactEventBatchHeader = _cpp.CompactEventBatchHeader
+CompactEventBatch = _cpp.CompactEventBatch
+CompactEventSinkConfig = _cpp.CompactEventSinkConfig
+CompactEventSinkStats = _cpp.CompactEventSinkStats
+CompactEventSink = _cpp.CompactEventSink
+ColdSubPoolOffset = _cpp.ColdSubPoolOffset
+ColdPageLayout = _cpp.ColdPageLayout
+PageRun = _cpp.PageRun
+TokenRange = _cpp.TokenRange
+ResidentPageLeaseEntry = _cpp.ResidentPageLeaseEntry
+ContiguousSlotSpan = _cpp.ContiguousSlotSpan
+ResidentLeaseResult = _cpp.ResidentLeaseResult
+PageLeases = _cpp.PageLeases
+ColdOverflowQuota = _cpp.ColdOverflowQuota
+ColdOverflowLeaseDesc = _cpp.ColdOverflowLeaseDesc
+ColdOverflowCommitSpec = _cpp.ColdOverflowCommitSpec
+ColdOverflowCommitResult = _cpp.ColdOverflowCommitResult
+PrefixBlockDescriptor = _cpp.PrefixBlockDescriptor
+PrefixDescriptor = _cpp.PrefixDescriptor
 IKvCacheColdPageCodec = _cpp.IKvCacheColdPageCodec
 create_default_kv_cache_cold_page_codec = _cpp.create_default_kv_cache_cold_page_codec
 # The C++ KVCacheManagerConfig binding replaces the Python @dataclass, but
@@ -319,6 +341,28 @@ __all__ = [
     "StreamingAllBlocksClearedData",
     "StreamingEventSink",
     "StreamingEventStats",
+    "CompactEventOp",
+    "CompactKvEvent",
+    "CompactEventWatermark",
+    "CompactEventBatchHeader",
+    "CompactEventBatch",
+    "CompactEventSinkConfig",
+    "CompactEventSinkStats",
+    "CompactEventSink",
+    "ColdSubPoolOffset",
+    "ColdPageLayout",
+    "PageRun",
+    "TokenRange",
+    "ResidentPageLeaseEntry",
+    "ContiguousSlotSpan",
+    "ResidentLeaseResult",
+    "PageLeases",
+    "ColdOverflowQuota",
+    "ColdOverflowLeaseDesc",
+    "ColdOverflowCommitSpec",
+    "ColdOverflowCommitResult",
+    "PrefixBlockDescriptor",
+    "PrefixDescriptor",
     "SwaScratchReuseConfig",
     "TokenId",
     "TokenIdExt",

@@ -21,6 +21,7 @@
 #include "kv_cache_manager_v2/blockRadixTree.h"
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/compactEventSink.h"
 #include "kv_cache_manager_v2/config.h"
 #include "kv_cache_manager_v2/cudaVirtMem.h"
 #include "kv_cache_manager_v2/eventManager.h"
@@ -30,6 +31,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/pageLease.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -1263,6 +1265,106 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("stats", &kv::StreamingEventSink::getStats, nb::call_guard<nb::gil_scoped_release>());
 
+    // ---- CompactEventSink (E6: 40B zero-GIL binary event stream) ----------
+    nb::enum_<kv::CompactEventOp>(m, "CompactEventOp")
+        .value("BLOCK_STORED", kv::CompactEventOp::kBlockStored)
+        .value("BLOCK_REMOVED", kv::CompactEventOp::kBlockRemoved)
+        .value("CACHE_LEVEL_UPDATED", kv::CompactEventOp::kCacheLevelUpdated)
+        .value("PRIORITY_UPDATED", kv::CompactEventOp::kPriorityUpdated)
+        .value("ALL_BLOCKS_CLEARED", kv::CompactEventOp::kAllBlocksCleared);
+
+    nb::class_<kv::CompactKvEvent>(m, "CompactKvEvent")
+        .def_prop_ro("block_key", [](kv::CompactKvEvent const& self) { return digestBytes(self.blockKey()); })
+        .def_prop_ro("op", [](kv::CompactKvEvent const& self) { return static_cast<kv::CompactEventOp>(self.op); })
+        .def_ro("tier", &kv::CompactKvEvent::tier)
+        .def_ro("priority", &kv::CompactKvEvent::priority)
+        .def_ro("group", &kv::CompactKvEvent::group)
+        .def_ro("exact_end", &kv::CompactKvEvent::exactEnd);
+
+    nb::class_<kv::CompactEventWatermark>(m, "CompactEventWatermark")
+        .def(nb::init<uint64_t, uint64_t, uint64_t, uint64_t>(), nb::arg("free_hot_slots") = 0,
+            nb::arg("free_cold_slots") = 0, nb::arg("queued_demand_slots") = 0, nb::arg("transient_slots") = 0)
+        .def_rw("free_hot_slots", &kv::CompactEventWatermark::freeHotSlots)
+        .def_rw("free_cold_slots", &kv::CompactEventWatermark::freeColdSlots)
+        .def_rw("queued_demand_slots", &kv::CompactEventWatermark::queuedDemandSlots)
+        .def_rw("transient_slots", &kv::CompactEventWatermark::transientSlots);
+
+    nb::class_<kv::CompactEventBatchHeader>(m, "CompactEventBatchHeader")
+        .def_ro("worker_id", &kv::CompactEventBatchHeader::workerId)
+        .def_ro("boot_id", &kv::CompactEventBatchHeader::bootId)
+        .def_ro("seq_no", &kv::CompactEventBatchHeader::seqNo)
+        .def_ro("dp_rank", &kv::CompactEventBatchHeader::dpRank)
+        .def_ro("role", &kv::CompactEventBatchHeader::role)
+        .def_ro("event_count", &kv::CompactEventBatchHeader::eventCount)
+        .def_ro("timestamp_ns", &kv::CompactEventBatchHeader::timestampNs)
+        .def_ro("free_hot_slots", &kv::CompactEventBatchHeader::freeHotSlots)
+        .def_ro("free_cold_slots", &kv::CompactEventBatchHeader::freeColdSlots)
+        .def_ro("queued_demand_slots", &kv::CompactEventBatchHeader::queuedDemandSlots)
+        .def_ro("transient_slots", &kv::CompactEventBatchHeader::transientSlots);
+
+    nb::class_<kv::CompactEventBatch>(m, "CompactEventBatch")
+        .def_ro("header", &kv::CompactEventBatch::header)
+        .def_ro("events", &kv::CompactEventBatch::events)
+        .def("serialize",
+            [](kv::CompactEventBatch const& self)
+            {
+                std::vector<uint8_t> raw;
+                {
+                    nb::gil_scoped_release release;
+                    raw = self.serialize();
+                }
+                return nb::bytes(reinterpret_cast<char const*>(raw.data()), raw.size());
+            });
+
+    nb::class_<kv::CompactEventSinkConfig>(m, "CompactEventSinkConfig")
+        .def(nb::init<uint64_t, uint64_t, uint32_t, uint16_t, size_t, size_t, uint32_t, uint32_t, uint16_t>(),
+            nb::arg("worker_id") = 0, nb::arg("boot_id") = 0, nb::arg("dp_rank") = 0, nb::arg("role") = 0,
+            nb::arg("ring_capacity") = 65536, nb::arg("max_replay_bytes") = 64ULL << 20,
+            nb::arg("flush_interval_us") = 200, nb::arg("heartbeat_interval_ms") = 1000,
+            nb::arg("max_batch_events") = 4096)
+        .def_rw("worker_id", &kv::CompactEventSinkConfig::workerId)
+        .def_rw("boot_id", &kv::CompactEventSinkConfig::bootId)
+        .def_rw("dp_rank", &kv::CompactEventSinkConfig::dpRank)
+        .def_rw("role", &kv::CompactEventSinkConfig::role)
+        .def_rw("ring_capacity", &kv::CompactEventSinkConfig::ringCapacity)
+        .def_rw("max_replay_bytes", &kv::CompactEventSinkConfig::maxReplayBytes)
+        .def_rw("flush_interval_us", &kv::CompactEventSinkConfig::flushIntervalUs)
+        .def_rw("heartbeat_interval_ms", &kv::CompactEventSinkConfig::heartbeatIntervalMs)
+        .def_rw("max_batch_events", &kv::CompactEventSinkConfig::maxBatchEvents);
+
+    nb::class_<kv::CompactEventSinkStats>(m, "CompactEventSinkStats")
+        .def_ro("emitted_events", &kv::CompactEventSinkStats::emittedEvents)
+        .def_ro("dropped_events", &kv::CompactEventSinkStats::droppedEvents)
+        .def_ro("batches_published", &kv::CompactEventSinkStats::batchesPublished)
+        .def_ro("heartbeats_published", &kv::CompactEventSinkStats::heartbeatsPublished)
+        .def_ro("replay_bytes", &kv::CompactEventSinkStats::replayBytes)
+        .def_ro("last_seq_no", &kv::CompactEventSinkStats::lastSeqNo)
+        .def_ro("ring_capacity", &kv::CompactEventSinkStats::ringCapacity)
+        .def_ro("pending_events", &kv::CompactEventSinkStats::pendingEvents);
+
+    nb::class_<kv::CompactEventSink, kv::EventSink>(m, "CompactEventSink")
+        .def(nb::init<kv::CompactEventSinkConfig>(), nb::arg("config") = kv::CompactEventSinkConfig{})
+        .def("drain_events", &kv::CompactEventSink::drainEvents, nb::arg("max_events") = 0,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "drain_raw_bytes",
+            [](kv::CompactEventSink& self, size_t maxEvents)
+            {
+                std::vector<uint8_t> raw;
+                {
+                    nb::gil_scoped_release release;
+                    raw = self.drainRawBytes(maxEvents);
+                }
+                return nb::bytes(reinterpret_cast<char const*>(raw.data()), raw.size());
+            },
+            nb::arg("max_events") = 0)
+        .def("drain_batch", &kv::CompactEventSink::drainBatch, nb::arg("emit_empty_heartbeat") = false,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("replay_from", &kv::CompactEventSink::replayFrom, nb::arg("from_seq_no"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("stats", &kv::CompactEventSink::getStats, nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("config", &kv::CompactEventSink::config);
+
     nb::class_<kv::EventManager, kv::EventSink>(m, "KVCacheEventManager")
         .def(
             "__init__",
@@ -1523,6 +1625,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("priority_dropped_blocks",
             [](kv::StorageStatistics const& self) { return self.movement.priorityDroppedBlocks; })
         .def_ro("retained_copies", &kv::StorageStatistics::retainedCopies)
+        .def_ro("queued_demand_slots", &kv::StorageStatistics::queuedDemandSlots)
+        .def_ro("transient_slots", &kv::StorageStatistics::transientSlots)
         .def_prop_ro("available", &kv::StorageStatistics::available)
         .def_prop_ro("unavailable", &kv::StorageStatistics::unavailable);
 
@@ -1740,11 +1844,23 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 return ranges;
             });
 
+    nb::class_<kv::ColdSubPoolOffset>(m, "ColdSubPoolOffset")
+        .def_prop_ro("hot_pool_index", [](kv::ColdSubPoolOffset const& self) { return self.hotPoolIndex.value(); })
+        .def_ro("cold_page_offset", &kv::ColdSubPoolOffset::coldPageOffset)
+        .def_ro("hot_page_bytes", &kv::ColdSubPoolOffset::hotPageBytes);
+
+    nb::class_<kv::ColdPageLayout>(m, "ColdPageLayout")
+        .def_ro("cold_page_bytes", &kv::ColdPageLayout::coldPageBytes)
+        .def_ro("sub_pool_offsets", &kv::ColdPageLayout::subPoolOffsets);
+
     nb::class_<kv::PoolGroupDesc>(m, "PoolGroupDesc")
         .def_prop_ro("pool_group_index", [](kv::PoolGroupDesc const& self) { return self.poolGroupIndex.value(); })
         .def_ro("num_slots", &kv::PoolGroupDesc::numSlots)
         .def_ro("slot_desc", &kv::PoolGroupDesc::slotDesc)
-        .def_prop_ro("pools", [](kv::PoolGroupDesc const& self) { return self.pools.raw(); });
+        .def_prop_ro("pools", [](kv::PoolGroupDesc const& self) { return self.pools.raw(); })
+        .def_prop_ro("cache_level", [](kv::PoolGroupDesc const& self) { return self.cacheLevel.value(); })
+        .def_ro("cold_page_bytes", &kv::PoolGroupDesc::coldPageBytes)
+        .def_ro("cold_sub_pool_offsets", &kv::PoolGroupDesc::coldSubPoolOffsets);
 
     nb::class_<kv::ExpandedBuffer>(m, "ExpandedBuffer")
         .def_ro("id", &kv::ExpandedBuffer::id)
@@ -1781,11 +1897,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
     nb::class_<kv::HostCacheTierConfig>(m, "HostCacheTierConfig")
-        .def(nb::init<size_t, std::optional<size_t>, bool>(), nb::arg("quota"), nb::arg("max_quota") = nb::none(),
-            nb::arg("allow_remote_numa_fallback") = true)
+        .def(nb::init<size_t, std::optional<size_t>, bool, bool, float>(), nb::arg("quota"),
+            nb::arg("max_quota") = nb::none(), nb::arg("allow_remote_numa_fallback") = true,
+            nb::arg("keep_copy_after_restore") = false, nb::arg("protected_copy_fraction") = 1.0F)
         .def_rw("quota", &kv::HostCacheTierConfig::quota)
         .def_rw("max_quota", &kv::HostCacheTierConfig::maxQuota)
         .def_rw("allow_remote_numa_fallback", &kv::HostCacheTierConfig::allowRemoteNumaFallback)
+        .def_rw("keep_copy_after_restore", &kv::HostCacheTierConfig::keepCopyAfterRestore)
+        .def_rw("protected_copy_fraction", &kv::HostCacheTierConfig::protectedCopyFraction)
         .def_prop_ro("tier", &kv::HostCacheTierConfig::tier)
         .def("validate", &kv::HostCacheTierConfig::validate) DEF_COPY(kv::HostCacheTierConfig);
 
@@ -2422,6 +2541,239 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     // Make Status accessible as _KVCache.Status.
     m.attr("_KVCache").attr("Status") = kvCacheStatus;
 
+    // ---- Page leases (E2 / E7) ---------------------------------------------
+    nb::class_<kv::PageRun>(m, "PageRun")
+        .def(
+            "__init__",
+            [](kv::PageRun* self, int cacheGroup, int firstBlock, std::vector<int> pageIndices)
+            {
+                new (self) kv::PageRun{.cacheGroup = kv::CacheGroupId{cacheGroup},
+                    .firstBlock = kv::BlockOrdinal{firstBlock},
+                    .pageIndices = std::move(pageIndices)};
+            },
+            nb::arg("cache_group"), nb::arg("first_block"), nb::arg("page_indices"))
+        .def_prop_ro("cache_group", [](kv::PageRun const& self) { return self.cacheGroup.value(); })
+        .def_prop_ro("first_block", [](kv::PageRun const& self) { return self.firstBlock.value(); })
+        .def_ro("page_indices", &kv::PageRun::pageIndices);
+
+    nb::class_<kv::TokenRange>(m, "TokenRange")
+        .def(
+            "__init__",
+            [](kv::TokenRange* self, int cacheGroup, int begin, int end)
+            { new (self) kv::TokenRange{.cacheGroup = kv::CacheGroupId{cacheGroup}, .begin = begin, .end = end}; },
+            nb::arg("cache_group"), nb::arg("begin"), nb::arg("end"))
+        .def_prop_ro("cache_group", [](kv::TokenRange const& self) { return self.cacheGroup.value(); })
+        .def_ro("begin", &kv::TokenRange::begin)
+        .def_ro("end", &kv::TokenRange::end);
+
+    nb::class_<kv::ResidentPageLeaseEntry>(m, "ResidentPageLeaseEntry")
+        .def_prop_ro("block_key", [](kv::ResidentPageLeaseEntry const& self) { return digestBytes(self.blockKey); })
+        .def_prop_ro("cache_group", [](kv::ResidentPageLeaseEntry const& self) { return self.cacheGroup.value(); })
+        .def_prop_ro("cache_level", [](kv::ResidentPageLeaseEntry const& self) { return self.cacheLevel.value(); })
+        .def_prop_ro(
+            "pool_group_index", [](kv::ResidentPageLeaseEntry const& self) { return self.poolGroupIndex.value(); })
+        .def_prop_ro("slot_id", [](kv::ResidentPageLeaseEntry const& self) { return self.slotId.value(); })
+        .def_ro("is_cold", &kv::ResidentPageLeaseEntry::isCold)
+        .def_ro("is_cold_shadow", &kv::ResidentPageLeaseEntry::isColdShadow);
+
+    nb::class_<kv::ContiguousSlotSpan>(m, "ContiguousSlotSpan")
+        .def_prop_ro("cache_level", [](kv::ContiguousSlotSpan const& self) { return self.cacheLevel.value(); })
+        .def_prop_ro("pool_group_index", [](kv::ContiguousSlotSpan const& self) { return self.poolGroupIndex.value(); })
+        .def_prop_ro("start_slot", [](kv::ContiguousSlotSpan const& self) { return self.startSlot.value(); })
+        .def_ro("count", &kv::ContiguousSlotSpan::count);
+
+    nb::class_<kv::ResidentLeaseResult>(m, "ResidentLeaseResult")
+        .def_ro("lease_id", &kv::ResidentLeaseResult::leaseId)
+        .def_ro("boot_id", &kv::ResidentLeaseResult::bootId)
+        .def_ro("boot_id_mismatch", &kv::ResidentLeaseResult::bootIdMismatch)
+        .def_ro("entries", &kv::ResidentLeaseResult::entries)
+        .def_prop_ro("missed",
+            [](kv::ResidentLeaseResult const& self)
+            {
+                std::vector<std::pair<size_t, int>> out;
+                out.reserve(self.missed.size());
+                for (auto const& [idx, group] : self.missed)
+                {
+                    out.emplace_back(idx, group.value());
+                }
+                return out;
+            })
+        .def_ro("contiguous_spans", &kv::ResidentLeaseResult::contiguousSpans);
+
+    auto const boolList = [](std::vector<bool> const& values)
+    {
+        nb::list result;
+        for (bool const value : values)
+        {
+            result.append(value);
+        }
+        return result;
+    };
+
+    nb::class_<kv::PageLeases>(m, "PageLeases")
+        .def("name_of", &kv::PageLeases::nameOf, nb::arg("kv_cache"), nb::call_guard<nb::gil_scoped_release>())
+        .def("retire", &kv::PageLeases::retire, nb::arg("cache"), nb::call_guard<nb::gil_scoped_release>())
+        .def("lease", &kv::PageLeases::lease, nb::arg("cache"), nb::arg("runs"), nb::arg("exclusive"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "try_lease_by_resident",
+            [](kv::PageLeases& self, uint64_t expectedBootId, nb::iterable blockKeyObjs, std::vector<int> const& groups,
+                bool allowColdLevel, bool preferColdShadow)
+            {
+                std::vector<kv::BlockKey> keys;
+                for (auto item : blockKeyObjs)
+                {
+                    keys.push_back(castDigest(item));
+                }
+                std::vector<kv::CacheGroupId> typedGroups;
+                typedGroups.reserve(groups.size());
+                for (int const g : groups)
+                {
+                    typedGroups.emplace_back(g);
+                }
+                nb::gil_scoped_release release;
+                return self.tryLeaseByResident(expectedBootId, keys, typedGroups, allowColdLevel, preferColdShadow);
+            },
+            nb::arg("expected_boot_id"), nb::arg("block_keys"), nb::arg("groups") = std::vector<int>{},
+            nb::arg("allow_cold_level") = true, nb::arg("prefer_cold_shadow") = false)
+        .def(
+            "give_back",
+            [boolList](kv::PageLeases& self, std::vector<kv::PageLeaseId> const& leases)
+            {
+                std::vector<bool> wasOut;
+                {
+                    nb::gil_scoped_release release;
+                    wasOut = self.giveBack(leases);
+                }
+                return boolList(wasOut);
+            },
+            nb::arg("leases"))
+        .def(
+            "are_out",
+            [boolList](kv::PageLeases const& self, std::vector<kv::PageLeaseId> const& leases)
+            {
+                std::vector<bool> out;
+                {
+                    nb::gil_scoped_release release;
+                    out = self.areOut(leases);
+                }
+                return boolList(out);
+            },
+            nb::arg("leases"))
+        .def("__len__", &kv::PageLeases::count, nb::call_guard<nb::gil_scoped_release>())
+        .def("lent_from", &kv::PageLeases::lentFrom, nb::arg("kv_cache"), nb::call_guard<nb::gil_scoped_release>())
+        .def("written", &kv::PageLeases::written, nb::arg("cache"), nb::arg("runs"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("take_content", &kv::PageLeases::takeContent, nb::arg("lease"), nb::arg("position"), nb::arg("arrived"),
+            nb::arg("reusable"), nb::call_guard<nb::gil_scoped_release>());
+
+    // ---- Cold overflow write leases (E5) -----------------------------------
+    nb::class_<kv::ColdOverflowQuota>(m, "ColdOverflowQuota")
+        .def(nb::init<kv::SlotCount, float, float, size_t>(), nb::arg("max_borrowed_slots") = 0,
+            nb::arg("max_host_utilization") = 0.90F, nb::arg("max_gpu_utilization") = 0.90F,
+            nb::arg("max_concurrent_leases") = 0)
+        .def_rw("max_borrowed_slots", &kv::ColdOverflowQuota::maxBorrowedSlots)
+        .def_rw("max_host_utilization", &kv::ColdOverflowQuota::maxHostUtilization)
+        .def_rw("max_gpu_utilization", &kv::ColdOverflowQuota::maxGpuUtilization)
+        .def_rw("max_concurrent_leases", &kv::ColdOverflowQuota::maxConcurrentLeases);
+
+    nb::class_<kv::ColdOverflowLeaseDesc>(m, "ColdOverflowLeaseDesc")
+        .def_ro("lease_id", &kv::ColdOverflowLeaseDesc::leaseId)
+        .def_prop_ro("cache_level", [](kv::ColdOverflowLeaseDesc const& self) { return self.cacheLevel.value(); })
+        .def_prop_ro(
+            "pool_group_index", [](kv::ColdOverflowLeaseDesc const& self) { return self.poolGroupIndex.value(); })
+        .def_ro("base_address", &kv::ColdOverflowLeaseDesc::baseAddress)
+        .def_ro("cold_page_bytes", &kv::ColdOverflowLeaseDesc::coldPageBytes)
+        .def_prop_ro("slot_ids",
+            [](kv::ColdOverflowLeaseDesc const& self)
+            {
+                std::vector<kv::SlotCount> ids;
+                ids.reserve(self.slotIds.size());
+                for (auto const id : self.slotIds)
+                {
+                    ids.push_back(id.value());
+                }
+                return ids;
+            })
+        .def_ro("slot_addresses", &kv::ColdOverflowLeaseDesc::slotAddresses);
+
+    nb::class_<kv::ColdOverflowCommitSpec>(m, "ColdOverflowCommitSpec")
+        .def(
+            "__init__",
+            [](kv::ColdOverflowCommitSpec* self, nb::object reuseScopeObj, nb::object parentKeyObj,
+                nb::object blockKeyObj, nb::object tokensObj, int cacheGroup, int numTokensInBlock, int priority)
+            {
+                kv::ColdOverflowCommitSpec spec{};
+                spec.reuseScope = castReuseScope(std::move(reuseScopeObj));
+                if (!parentKeyObj.is_none())
+                {
+                    spec.parentKey = castDigest(parentKeyObj);
+                }
+                if (!blockKeyObj.is_none())
+                {
+                    spec.blockKey = castDigest(blockKeyObj);
+                }
+                if (!tokensObj.is_none())
+                {
+                    auto [vec, knownNoDigest] = castTokenIterable(tokensObj);
+                    spec.tokens = std::move(vec);
+                    spec.knownNoDigest = knownNoDigest;
+                }
+                spec.cacheGroup = kv::CacheGroupId{cacheGroup};
+                spec.numTokensInBlock = numTokensInBlock;
+                spec.priority = priority;
+                new (self) kv::ColdOverflowCommitSpec(std::move(spec));
+            },
+            nb::arg("reuse_scope") = nb::none(), nb::arg("parent_key") = nb::none(), nb::arg("block_key") = nb::none(),
+            nb::arg("tokens") = nb::none(), nb::arg("cache_group") = 0, nb::arg("num_tokens_in_block") = 0,
+            nb::arg("priority") = kv::kPriorityDefault);
+
+    nb::class_<kv::ColdOverflowCommitResult>(m, "ColdOverflowCommitResult")
+        .def_ro("committed", &kv::ColdOverflowCommitResult::committed)
+        .def_ro("deduplicated", &kv::ColdOverflowCommitResult::deduplicated)
+        .def_ro("failed", &kv::ColdOverflowCommitResult::failed);
+
+    // ---- PrefixDescriptor (E6) ---------------------------------------------
+    nb::class_<kv::KvCacheManager::PrefixBlockDescriptor>(m, "PrefixBlockDescriptor")
+        .def_prop_ro(
+            "ordinal", [](kv::KvCacheManager::PrefixBlockDescriptor const& self) { return self.ordinal.value(); })
+        .def_prop_ro("block_key",
+            [](kv::KvCacheManager::PrefixBlockDescriptor const& self) { return digestBytes(self.blockKey); })
+        .def_prop_ro("parent_key",
+            [](kv::KvCacheManager::PrefixBlockDescriptor const& self) { return digestBytes(self.parentKey); })
+        .def_ro("token_begin", &kv::KvCacheManager::PrefixBlockDescriptor::tokenBegin)
+        .def_ro("token_end", &kv::KvCacheManager::PrefixBlockDescriptor::tokenEnd)
+        .def_ro("is_full", &kv::KvCacheManager::PrefixBlockDescriptor::isFull)
+        .def_prop_ro("group_coverage",
+            [](kv::KvCacheManager::PrefixBlockDescriptor const& self)
+            {
+                std::map<int, int> out;
+                for (auto const& [g, cov] : self.groupCoverage)
+                {
+                    out[g.value()] = cov;
+                }
+                return out;
+            })
+        .def_prop_ro("group_levels",
+            [](kv::KvCacheManager::PrefixBlockDescriptor const& self)
+            {
+                std::map<int, int> out;
+                for (auto const& [g, lvl] : self.groupLevels)
+                {
+                    out[g.value()] = lvl.value();
+                }
+                return out;
+            });
+
+    nb::class_<kv::KvCacheManager::PrefixDescriptor>(m, "PrefixDescriptor")
+        .def_ro("boot_id", &kv::KvCacheManager::PrefixDescriptor::bootId)
+        .def_prop_ro(
+            "root_key", [](kv::KvCacheManager::PrefixDescriptor const& self) { return digestBytes(self.rootKey); })
+        .def_ro("tokens_per_block", &kv::KvCacheManager::PrefixDescriptor::tokensPerBlock)
+        .def_ro("described_tokens", &kv::KvCacheManager::PrefixDescriptor::describedTokens)
+        .def_ro("blocks", &kv::KvCacheManager::PrefixDescriptor::blocks)
+        .def_ro("legal_recovery_points", &kv::KvCacheManager::PrefixDescriptor::legalRecoveryPoints);
+
     // Reports the first invariant violation KVCM2 recorded, if any. Once set, every manager in
     // this process refuses further work and raises CorruptedError. Never clears, so a server can
     // poll it to decide to drain and restart.
@@ -2972,23 +3324,28 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             return groups;
         },
         nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>());
+    auto const countersToDict = [](kv::StorageManager::RetainedCopyCounters const& c)
+    {
+        nb::dict counters;
+        counters["retained"] = c.retained;
+        counters["created"] = c.created;
+        counters["reused"] = c.reused;
+        counters["reused_pending"] = c.reusedPending;
+        counters["reclaimed"] = c.reclaimed;
+        counters["dropped"] = c.dropped;
+        counters["write_through_pages"] = c.writeThroughPages;
+        counters["write_through_skipped"] = c.writeThroughSkipped;
+        return counters;
+    };
     mIntrospection.def(
         "disk_copy_counters",
-        [](kv::KvCacheManager& manager)
-        {
-            auto const c = manager.storage().diskCopyCounters();
-            nb::dict counters;
-            counters["retained"] = c.retained;
-            counters["created"] = c.created;
-            counters["reused"] = c.reused;
-            counters["reused_pending"] = c.reusedPending;
-            counters["reclaimed"] = c.reclaimed;
-            counters["dropped"] = c.dropped;
-            counters["write_through_pages"] = c.writeThroughPages;
-            counters["write_through_skipped"] = c.writeThroughSkipped;
-            return counters;
-        },
+        [countersToDict](kv::KvCacheManager& manager) { return countersToDict(manager.storage().diskCopyCounters()); },
         nb::arg("manager"));
+    mIntrospection.def(
+        "retained_copy_counters",
+        [countersToDict](kv::KvCacheManager& manager, int cacheLevel)
+        { return countersToDict(manager.storage().retainedCopyCounters(kv::CacheLevel{cacheLevel})); },
+        nb::arg("manager"), nb::arg("cache_level"));
     mIntrospection.def(
         "locality_domain_free_slots",
         [](kv::KvCacheManager& manager)
@@ -4085,7 +4442,75 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             {
                 nb::gil_scoped_release release;
                 return self.needAdjustment();
-            });
+            })
+        .def_prop_ro("boot_id", &kv::KvCacheManager::bootId)
+        .def_prop_ro(
+            "page_leases", [](kv::KvCacheManager& self) -> kv::PageLeases& { return self.pageLeases(); },
+            nb::rv_policy::reference_internal)
+        .def(
+            "get_pool_group_descs",
+            [](kv::KvCacheManager const& self, int cacheLevel)
+            {
+                nb::gil_scoped_release release;
+                return self.poolGroupDescs(kv::CacheLevel{cacheLevel}).raw();
+            },
+            nb::arg("cache_level") = 0)
+        .def(
+            "get_cold_page_layout",
+            [](kv::KvCacheManager const& self, int lifeCycleId)
+            { return self.coldPageLayout(kv::LifeCycleId{lifeCycleId}); },
+            nb::arg("life_cycle_id"))
+        .def(
+            "update_block_priorities",
+            [](kv::KvCacheManager& self, nb::iterable keyObjs, std::vector<int> const& groups, int newPriority,
+                std::optional<int> expectedMinPriority)
+            {
+                std::vector<kv::BlockKey> keys;
+                for (auto item : keyObjs)
+                {
+                    keys.push_back(castDigest(item));
+                }
+                std::vector<kv::CacheGroupId> typedGroups;
+                typedGroups.reserve(groups.size());
+                for (int const g : groups)
+                {
+                    typedGroups.emplace_back(g);
+                }
+                nb::gil_scoped_release release;
+                return self.updateBlockPriorities(keys, typedGroups, newPriority, expectedMinPriority);
+            },
+            nb::arg("keys"), nb::arg("groups") = std::vector<int>{}, nb::arg("new_priority") = kv::kPriorityDefault,
+            nb::arg("expected_min_priority") = std::nullopt)
+        .def(
+            "allocate_cold_overflow_lease",
+            [](kv::KvCacheManager& self, int poolGroupIndex, kv::SlotCount count, kv::ColdOverflowQuota const& quota)
+            {
+                nb::gil_scoped_release release;
+                return self.allocateColdOverflowLease(kv::PoolGroupIndex{poolGroupIndex}, count, quota);
+            },
+            nb::arg("pool_group_index"), nb::arg("count"), nb::arg("quota") = kv::ColdOverflowQuota{})
+        .def("commit_cold_overflow_lease", &kv::KvCacheManager::commitColdOverflowLease, nb::arg("lease_id"),
+            nb::arg("specs"), nb::arg("quiesced") = true, nb::call_guard<nb::gil_scoped_release>())
+        .def("abort_cold_overflow_lease", &kv::KvCacheManager::abortColdOverflowLease, nb::arg("lease_id"),
+            nb::arg("quiesced") = true, nb::call_guard<nb::gil_scoped_release>())
+        .def("describe_prefix", &kv::KvCacheManager::describePrefix, nb::arg("kv_cache"), nb::arg("upto_tokens") = -1,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "set_queued_demand_slots",
+            [](kv::KvCacheManager& self, int cacheLevel, int poolGroupIndex, kv::SlotCount count)
+            {
+                nb::gil_scoped_release release;
+                self.setQueuedDemandSlots(kv::CacheLevel{cacheLevel}, kv::PoolGroupIndex{poolGroupIndex}, count);
+            },
+            nb::arg("cache_level"), nb::arg("pool_group_index"), nb::arg("count"))
+        .def(
+            "offload_to_cold_async",
+            [](kv::KvCacheManager& self, int hotPoolGroupIndex, kv::SlotCount maxPages, size_t chunkSize)
+            {
+                nb::gil_scoped_release release;
+                return self.offloadToColdAsync(kv::PoolGroupIndex{hotPoolGroupIndex}, maxPages, chunkSize);
+            },
+            nb::arg("hot_pool_group_index"), nb::arg("max_pages"), nb::arg("chunk_size") = 64);
 
     // ---- PageIndexConverter ------------------------------------------------
     nb::class_<kv::PageIndexConverter>(m, "PageIndexConverter")

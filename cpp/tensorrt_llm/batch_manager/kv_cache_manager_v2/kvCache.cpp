@@ -1729,6 +1729,10 @@ void KvCache::_snapshotSsmToTreeBlock(
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
         mManager->storage().scheduleForEviction(*committed);
+        if (treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
+        {
+            treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
+        }
         return;
     }
 
@@ -1745,10 +1749,18 @@ void KvCache::_snapshotSsmToTreeBlock(
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
         mManager->storage().scheduleForEviction(*committed);
+        if (treeBlock->eventSink && treeBlock->eventSink->emitsSsmSnapshotEvents())
+        {
+            treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
+        }
         return;
     }
 
-    _copyPageToTreeBlock(treeBlock, ssmLcId, srcPage, numTokensInBlock);
+    if (_copyPageToTreeBlock(treeBlock, ssmLcId, srcPage, numTokensInBlock) != nullptr && treeBlock->eventSink
+        && treeBlock->eventSink->emitsSsmSnapshotEvents())
+    {
+        treeBlock->eventSink->addStoredLifeCycle(*treeBlock, ssmLcId);
+    }
 }
 
 void KvCache::_reattachOrphanTreeBlocks(BlockOrdinal lastOrdinal, RootBlock& root)

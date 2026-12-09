@@ -436,6 +436,19 @@ public:
         return mRoots;
     }
 
+    //! O(1) lookup of an attached block by its full 256-bit BlockKey; nullptr if absent.
+    [[nodiscard]] Block* findBlock(BlockKey const& key) const noexcept;
+
+    //! Number of attached blocks currently indexed by key.
+    [[nodiscard]] size_t numIndexedBlocks() const noexcept
+    {
+        return mBlockIndex.size();
+    }
+
+    //! Internal hooks maintained by attachBlock() and NodeBase::detachNext().
+    void indexBlock(Block& block);
+    void unindexBlock(Block const& block) noexcept;
+
     // Propose removal of an empty root block. Deferred to avoid destroying
     // objects during destructor chains. Drained by addOrGetExisting() and clear() only.
     void proposeToEraseEmptyRoot(BlockKey const& key)
@@ -462,6 +475,7 @@ private:
     std::shared_ptr<EventSink> mEventSink;
 
     std::unordered_map<BlockKey, SharedPtr<RootBlock>> mRoots;
+    std::unordered_map<BlockKey, Block*> mBlockIndex;
     mutable std::vector<BlockKey> mPendingRootErases;
 };
 
