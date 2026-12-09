@@ -10045,3 +10045,150 @@ def test_decode_and_reconstruct_or_error_sanitizes_oserror_shm_path(
     assert "/dev/shm" not in str(err.error_msg)
     assert "trtllm_se_sensitive_segment" not in str(err.error_msg)
     assert "shared memory or I/O error" in str(err.error_msg)
+
+
+def test_ignore_eos_with_stop_sequences_strict_roundtrip_and_base_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_original_end_id round-trips through strict ZMQ wire and reaches BaseWorker original_end_id."""
+    import tensorrt_llm.executor.base_worker as base_worker_mod
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # 1) Positive strict round-trip: ignore_eos + stop sequences (including falsy end_id=0).
+    for orig_eos in (2, 0):
+        sp = SamplingParams(
+            max_tokens=16,
+            min_tokens=4,
+            end_id=-1,
+            pad_id=orig_eos,
+            ignore_eos=False,
+            stop_token_ids=[9],
+        )
+        sp._explicit_stop_word_ids = [[10, 11]]
+        sp._original_end_id = orig_eos
+        req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(2200 + orig_eos)
+
+        # Verify wire StopParams carries end_id=orig_eos, ignore_eos=True, and sequences intact.
+        cmsg = encode_generation_requests([req], strict=True)
+        wire_stop = cmsg.submit_batch.requests[0].stop
+        assert wire_stop.end_id == orig_eos
+        assert wire_stop.ignore_eos is True
+        assert sorted(list(s.tokens) for s in wire_stop.sequences) == [[9], [10, 11]]
+
+        rebuilt = _send_real_request(req, mode="strict")
+        assert isinstance(rebuilt, GenerationRequest)
+        rsp = rebuilt.sampling_params
+        assert rsp.end_id == -1
+        assert rsp.ignore_eos is False
+        assert rsp._original_end_id == orig_eos
+        assert rsp.pad_id == orig_eos
+        assert rsp.min_tokens == 4
+        assert sorted(rsp._get_stop_words()) == sorted(sp._get_stop_words())
+
+    # 2) Negative strict round-trip: plain SamplingParams(ignore_eos=True, stop_token_ids=[9])
+    #    must drop stop sequences and decode with ignore_eos=True and _original_end_id=None.
+    sp_plain = SamplingParams(
+        max_tokens=16,
+        min_tokens=4,
+        end_id=2,
+        ignore_eos=True,
+        stop_token_ids=[9],
+    )
+    req_plain = GenerationRequest([1, 2, 3], sampling_params=sp_plain).set_id(2210)
+    rebuilt_plain = _send_real_request(req_plain, mode="strict")
+    assert isinstance(rebuilt_plain, GenerationRequest)
+    rsp_plain = rebuilt_plain.sampling_params
+    assert rsp_plain.ignore_eos is True
+    assert rsp_plain.end_id == 2
+    assert rsp_plain._original_end_id is None
+    assert rsp_plain._get_stop_words() == []
+
+    # 3) BaseWorker._enqueue_request feeds _original_end_id into PythonRequestInputs.original_end_id.
+    captured_req_kw: list[dict[str, object]] = []
+    captured_py_inputs: list[object] = []
+
+    class _FakeEngine:
+        is_generation_model = True
+
+        def enqueue_request(self, req: object, **_kw: object) -> int:
+            return 1
+
+    def _capture_tllm_request(**kw: object) -> dict[str, object]:
+        captured_req_kw.append(kw)
+        return kw
+
+    def _capture_executor_request(req: object, py_inputs: object) -> tuple[object, object]:
+        captured_py_inputs.append(py_inputs)
+        return req, py_inputs
+
+    monkeypatch.setattr(base_worker_mod.tllm, "Request", _capture_tllm_request)
+    monkeypatch.setattr(base_worker_mod, "ExecutorRequest", _capture_executor_request)
+
+    worker = BaseWorker.__new__(BaseWorker)
+    worker._collective_shutdown_failed = True
+    worker._lora_manager = None
+    worker.max_seq_len = 64
+    worker.mapping = types.SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
+    worker.engine = _FakeEngine()
+
+    sp_worker = SamplingParams(
+        max_tokens=16,
+        min_tokens=4,
+        end_id=-1,
+        pad_id=0,
+        ignore_eos=False,
+        stop_token_ids=[9],
+    )
+    sp_worker._explicit_stop_word_ids = [[10, 11]]
+    sp_worker._original_end_id = 0
+    worker._enqueue_request(GenerationRequest([1, 2, 3], sampling_params=sp_worker).set_id(2220))
+    assert captured_req_kw[-1]["end_id"] == -1
+    enqueued_stops = captured_req_kw[-1]["stop_words"]
+    assert isinstance(enqueued_stops, list)
+    assert sorted(enqueued_stops) == [[9], [10, 11]]
+    assert getattr(captured_py_inputs[-1], "original_end_id") == 0
+
+    worker._enqueue_request(req_plain)
+    assert captured_req_kw[-1]["end_id"] == -1
+    assert captured_req_kw[-1]["stop_words"] == []
+    assert getattr(captured_py_inputs[-1], "original_end_id") == 2
+
+
+def test_base_worker_get_engine_config_reports_max_seq_len_and_whole_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BaseWorker.get_engine_config populates max_seq_len and whole-sequence flag without model_config."""
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    # 1) Bare BaseWorker (no max_seq_len, no engine) does not fail and returns both keys.
+    bare_worker = BaseWorker.__new__(BaseWorker)
+    bare_worker._collective_shutdown_failed = True
+    bare_cfg = bare_worker.get_engine_config()
+    assert bare_cfg["max_seq_len"] is None
+    assert bare_cfg["max_seq_len_counts_whole_sequence"] is False
+
+    # 2) Worker without model_config still returns resolved max_seq_len and whole-sequence flag.
+    worker = BaseWorker.__new__(BaseWorker)
+    worker._collective_shutdown_failed = True
+    worker.max_seq_len = 16384
+    worker.engine = types.SimpleNamespace(model_engine=None)
+    monkeypatch.setattr(worker, "_max_seq_len_counts_whole_sequence", lambda: True)
+    cfg_no_mc = worker.get_engine_config()
+    assert cfg_no_mc["max_seq_len"] == 16384
+    assert cfg_no_mc["max_seq_len_counts_whole_sequence"] is True
+
+    # 3) Unmapped torch_dtype in model_config does not abort returning max_seq_len metadata.
+    bad_mc = types.SimpleNamespace(
+        torch_dtype="unmapped_custom_dtype",
+        pretrained_config=None,
+        quant_config=None,
+    )
+    worker.engine = types.SimpleNamespace(
+        model_engine=types.SimpleNamespace(model=types.SimpleNamespace(model_config=bad_mc))
+    )
+    cfg_bad_dtype = worker.get_engine_config()
+    assert cfg_bad_dtype["max_seq_len"] == 16384
+    assert cfg_bad_dtype["max_seq_len_counts_whole_sequence"] is True
+    assert cfg_bad_dtype["dtype"] is None

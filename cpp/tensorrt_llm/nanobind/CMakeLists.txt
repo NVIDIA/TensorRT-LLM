@@ -17,7 +17,8 @@ set(TRTLLM_NB_MODULE
     ${TRTLLM_NB_MODULE}
     PARENT_SCOPE)
 
-# Native codec of the trtllm.engine.v1 wire, built from its own directory
+# Native codec of the trtllm.engine.v1 wire and rank-0 Engine gRPC service,
+# built from their own directory
 add_subdirectory(${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native engine_wire)
 
 set(SRCS
@@ -75,7 +76,15 @@ target_include_directories(${TRTLLM_NB_MODULE}
 add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
 # protobuf's own target: PyTorch's CMake package can define
 # protobuf::libprotobuf
-target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf)
+target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf grpc++_unsecure)
+if(NOT WIN32)
+  # Statically linked archives (gRPC, protobuf, abseil, c-ares, re2, upb, zlib,
+  # utf8_range) can export symbols via explicit visibility("default") attributes
+  # or assembly; keep all archive symbols hidden inside the extension module so
+  # they never interpose with grpcio, google.protobuf, or torch in the same
+  # Python process.
+  target_link_options(${TRTLLM_NB_MODULE} PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
 set_property(TARGET ${TRTLLM_NB_MODULE} PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_link_directories(${TRTLLM_NB_MODULE} PUBLIC

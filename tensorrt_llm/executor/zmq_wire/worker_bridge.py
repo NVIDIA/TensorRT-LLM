@@ -563,15 +563,33 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp_kwargs["max_tokens"] = None
     if st.get("min_tokens") is not None:
         sp_kwargs["min_tokens"] = st["min_tokens"]
-    if st.get("end_id") is not None:
-        sp_kwargs["end_id"] = st["end_id"]
-    if st.get("pad_id") is not None:
-        sp_kwargs["pad_id"] = st["pad_id"]
-    if st.get("ignore_eos"):
-        sp_kwargs["ignore_eos"] = True
-    if st.get("sequences"):
+    raw_end_id = st.get("end_id")
+    raw_ignore_eos = bool(st.get("ignore_eos"))
+    raw_sequences = st.get("sequences")
+    original_end_id: Optional[int] = None
+
+    if raw_ignore_eos and raw_sequences:
+        # StopParams(ignore_eos=True, sequences=[...]) suppresses end_id only while
+        # preserving stop sequences and the original end_id for the min_tokens ban.
+        sp_kwargs["end_id"] = -1
+        sp_kwargs["ignore_eos"] = False
+        if isinstance(raw_end_id, int) and not isinstance(raw_end_id, bool):
+            original_end_id = raw_end_id
+        if st.get("pad_id") is not None:
+            sp_kwargs["pad_id"] = st["pad_id"]
+        elif original_end_id is not None:
+            sp_kwargs["pad_id"] = original_end_id
+    else:
+        if raw_end_id is not None:
+            sp_kwargs["end_id"] = raw_end_id
+        if st.get("pad_id") is not None:
+            sp_kwargs["pad_id"] = st["pad_id"]
+        if raw_ignore_eos:
+            sp_kwargs["ignore_eos"] = True
+
+    if isinstance(raw_sequences, Sequence) and raw_sequences:
         seqs: list[list[int]] = []
-        for seq in st["sequences"]:
+        for seq in raw_sequences:
             if not seq:
                 raise ValueError("Stop sequence must not be empty")
             seqs.append(list(seq))
@@ -703,6 +721,8 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
     # assigned after validation. Stop-reason strings are resolved by the client's own
     # SamplingParams, never by these placeholders.
+    if original_end_id is not None:
+        sp._original_end_id = original_end_id
     if stop_word_ids:
         sp.stop = [_WIRE_WORD_PLACEHOLDER] * len(stop_word_ids)
         sp._stop_word_ids = stop_word_ids

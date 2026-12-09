@@ -316,15 +316,18 @@ class SamplingParams:
     # (2) the expected_fields defined in _get_xxx_config methods.
 
     end_id: Optional[int] = None
+    _original_end_id: Optional[int] = field(default=None, init=False, repr=False)
     pad_id: Optional[int] = None
     max_tokens: int = 32
     bad: Optional[Union[str, List[str]]] = None
     bad_token_ids: Optional[List[int]] = None
     _bad_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
+    _explicit_bad_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
     stop: Optional[Union[str, List[str]]] = None
     stop_token_ids: Optional[List[int]] = None
     include_stop_str_in_output: bool = False
     _stop_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
+    _explicit_stop_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
 
     embedding_bias: Optional[Union[EmbeddingBias, torch.Tensor, List[float]]] = None
     logits_processor: Optional[Union[LogitsProcessor, List[LogitsProcessor]]] = None
@@ -704,43 +707,55 @@ class SamplingParams:
         if self.bad is not None:
             strs = [self.bad] if isinstance(self.bad, str) else self.bad
             self._bad_word_ids = [_encode(s) for s in strs]
+        else:
+            self._bad_word_ids = None
 
         if self.stop is not None:
             strs = [self.stop] if isinstance(self.stop, str) else self.stop
             self._stop_word_ids = [_encode(s) for s in strs]
+        else:
+            self._stop_word_ids = None
 
     def _get_bad_words(self) -> List[List[int]]:
-        words = []
+        words: List[List[int]] = []
         if self.bad_token_ids:
             words = [[i] for i in self.bad_token_ids]
 
-        if self.bad is None:
-            return words
-        else:
+        if self.bad is not None:
             if self._bad_word_ids is None:
                 raise RuntimeError(
                     f"{self.__class__.__name__}.bad ({self.bad}) is not processed by tokenizer, "
                     "please call the setup method."
                 )
-            return words + self._bad_word_ids
+            words = words + self._bad_word_ids
+
+        if self._explicit_bad_word_ids:
+            words = words + [list(seq) for seq in self._explicit_bad_word_ids]
+
+        return words
 
     def _get_stop_words(self) -> List[List[int]]:
-        words = []
+        words: List[List[int]] = []
         if self.stop_token_ids:
             words = [[i] for i in self.stop_token_ids]
 
-        if self.stop is None:
-            return words
-        else:
+        if self.stop is not None:
             if self._stop_word_ids is None:
                 raise RuntimeError(
                     f"{self.__class__.__name__}.stop ({self.stop}) is not processed by tokenizer, "
                     "please call the setup method."
                 )
-            return words + self._stop_word_ids
+            words = words + self._stop_word_ids
 
-    def _get_stop_reasons_and_words(self) -> List[Tuple[Union[str, int], List[List[int]]]]:
-        stop_reasons = []
+        if self._explicit_stop_word_ids:
+            words = words + [list(seq) for seq in self._explicit_stop_word_ids]
+
+        return words
+
+    def _get_stop_reasons_and_words(
+        self,
+    ) -> List[Tuple[Optional[Union[str, int]], List[int]]]:
+        stop_reasons: List[Optional[Union[str, int]]] = []
         if self.stop_token_ids is not None:
             stop_reasons.extend(self.stop_token_ids)
         if self.stop is not None:
@@ -748,6 +763,11 @@ class SamplingParams:
                 stop_reasons.append(self.stop)
             else:
                 stop_reasons.extend(self.stop)
+        if self._explicit_stop_word_ids:
+            # Explicit multi-token stop sequences have no source string or single
+            # token id, so pair them with None to keep 1:1 alignment with
+            # _get_stop_words() for stop-token trimming in result.py.
+            stop_reasons.extend([None] * len(self._explicit_stop_word_ids))
         stop_words = self._get_stop_words()
         return list(zip(stop_reasons, stop_words))
 

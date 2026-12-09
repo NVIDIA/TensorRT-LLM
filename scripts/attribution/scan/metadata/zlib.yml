@@ -1,0 +1,5 @@
+name: zlib
+description: zlib compression library bundled with gRPC
+source: fetched
+directory_matches:
+- _deps/grpc-src/third_party/zlib
