@@ -210,6 +210,7 @@ class WorkerExtension:
             else:
                 logger.info("Finalize update weights")
                 self.finalize_weight_update()
+                self.engine.sampler.fail_nonfinite_logits = True
                 moe_load_balancer = getattr(self.engine.model_engine, "moe_load_balancer", None)
                 if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
                     moe_load_balancer.register_weight_slots_after_to_cuda()

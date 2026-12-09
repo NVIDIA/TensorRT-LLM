@@ -264,6 +264,11 @@ class _SamplingGroup:
 
 
 class Sampler(ABC, Generic[GenericSampleState]):
+    # Whether requests whose logits hold NaN or +inf are failed. Off while the
+    # model runs on load_format="dummy" weights, whose logits say nothing about
+    # a request's inputs.
+    fail_nonfinite_logits: bool = True
+
     def setup_sampler_step(self, scheduled_requests: ScheduledRequests) -> None:
         pass
 
@@ -1675,8 +1680,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         self._penalty_handler.update_token_counts(finalized_token_updates)
 
-    @staticmethod
     def _hold_nonfinite_requests(
+        self,
         state: SampleStateTorch,
     ) -> list[tuple[LlmRequest, LlmRequestState]]:
         """List the requests whose logits held NaN or +inf in ``state.nonfinite_requests``.
@@ -1686,7 +1691,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         """
         assert state.host is not None
         nonfinite_rows = state.host.nonfinite_rows
-        if nonfinite_rows is None:
+        if nonfinite_rows is None or not self.fail_nonfinite_logits:
             return []
         held_states = []
         for req_idx in nonfinite_rows.request_indices():

@@ -36,7 +36,7 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 # isort: off
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig, CapacitySchedulerPolicy, ContextSchedulingPolicy,
-    KVEventsConfig, KvCacheCompressionConfig, KvCacheConfig,
+    KVEventsConfig, KvCacheCompressionConfig, KvCacheConfig, LoadFormat,
     MultimodalEncoderSchedulingPolicy, PeftCacheConfig, SchedulerConfig,
     SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs, WaitingQueuePolicy)
 # isort: on
@@ -6184,7 +6184,9 @@ def instantiate_sampler(
                 sampler.stores_on_side_stream = True
         return sampler
 
-    return TorchSampler(sampler_args)
+    sampler = TorchSampler(sampler_args)
+    sampler.fail_nonfinite_logits = llm_args.load_format != LoadFormat.DUMMY
+    return sampler
 
 
 _ATTN_MODULES = frozenset({

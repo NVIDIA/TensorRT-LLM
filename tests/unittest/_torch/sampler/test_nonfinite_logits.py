@@ -138,6 +138,17 @@ def test_only_the_request_with_nonfinite_logits_stops(
     _assert_only_bad_request_stopped(state, requests, bad_prior_state)
 
 
+def test_dummy_weights_fail_no_request() -> None:
+    requests = _requests(SamplingParams())
+    sampler = _sampler()
+    sampler.fail_nonfinite_logits = False
+
+    state = _sample(sampler, requests, _logits(float("nan")), in_graph=False)
+
+    assert state.nonfinite_requests == []
+    assert all(request.get_num_tokens(0) == 4 for request in requests)
+
+
 def test_negative_infinity_is_a_legal_mask_value() -> None:
     requests = _requests(SamplingParams(temperature=0.8))
 
