@@ -1769,6 +1769,39 @@ def test_fused_qsa_sparse_gqa_matches_reference(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(("width", "splits"), [(128, 1), (129, 2)])
+def test_qsa_fp8_splitk_splits_only_past_one_tile(width: int, splits: int) -> None:
+    # Past 512 programs an e4m3 cache splits its 128-token tiles in two. A single tile stays in
+    # one split, which has no merge to fuse an output gate into.
+    torch.manual_seed(43)
+    rows, num_kv_heads, head_dim, tokens_per_block = 300, 2, 64, 8
+    q = torch.randn(rows, 6, head_dim, dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.randn(
+        7, num_kv_heads, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    selected = torch.randint(-1, 32, (rows, width), dtype=torch.int32, device="cuda")
+    assert _qsa_splitk_launch_config(rows, num_kv_heads, width, k_cache.dtype) == (128, splits, 4)
+    gate = torch.randn_like(q)
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, gate) == (splits > 1)
+    args = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=torch.randn_like(k_cache, dtype=torch.bfloat16).to(torch.float8_e4m3fn),
+        selected_tokens=selected,
+        request_indices=torch.arange(rows, dtype=torch.int32, device="cuda") % 2,
+        metadata=SimpleNamespace(
+            qsa_block_table=torch.tensor(
+                [[5, 0, 3, 1], [2, 6, 4, 0]], dtype=torch.int32, device="cuda"
+            ),
+            kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
+        ),
+        softmax_scale=head_dim**-0.5,
+    )
+    actual, expected = qsa_sparse_gqa(**args), qsa_sparse_gqa_reference(**args)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
     ("rows", "head_dim", "cache_dtype"), [(1, 256, torch.bfloat16), (300, 64, torch.float8_e4m3fn)]
 )
