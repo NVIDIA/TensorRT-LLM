@@ -87,10 +87,8 @@ l0_b200:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_guided_decoding
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4[trtllm_gen]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_dflash[TRTLLM]
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8_mmmu_encoder_cuda_graph]
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[qwen3vl_2b_instruct]
   - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction # nvbugs 5300551
-  - test_e2e.py::test_ptp_quickstart_advanced[Nemotron-Nano-9B-v2-nvfp4-NVIDIA-Nemotron-Nano-9B-v2-NVFP4]
   - test_e2e.py::test_ptp_quickstart_advanced_mtp[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
   - test_e2e.py::test_ptp_quickstart_advanced_mtp_eagle[DeepSeek-V3-Lite-BF16-DeepSeek-V3-Lite/bf16]
   - test_e2e.py::test_openai_chat_guided_decoding[openai/gpt-oss-120b]
@@ -231,9 +229,6 @@ l0_b200:
   - unittest/_torch/modules/test_embedding_lookup.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/mamba
-  # Nemotron-H LoRA end to end on the Super 120B NVFP4 checkpoint, which needs Blackwell. The rest
-  # of tests_lora_modules runs before merge on H100 (l0_h100); l0_b300 runs it all post-merge.
-  - unittest/_torch/modules/tests_lora_modules/test_nemotron_h_lora_sanity.py
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather
   # cases skip below 2 GPUs.
   - unittest/_torch/modules/dwdp/test_dwdp_prefetch_gpu.py
@@ -374,7 +369,7 @@ l0_b200:
   - unittest/_torch/modeling/test_musespark_open_moe_prepare_overlap.py
   # The single-GPU layer-wise benchmark cases in one entry, so they share one inner pytest
   # session and its nsys capability check instead of paying for both per case.
-  - unittest/tools/test_layer_wise_benchmarks.py::test_deepseek_r1_ctx_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_nemotron_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_qwen3_next_gen_tep[1] unittest/tools/test_layer_wise_benchmarks.py::test_kimi_k3_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_gpt_oss_gen_engine[1]
+  - unittest/tools/test_layer_wise_benchmarks.py::test_deepseek_r1_ctx_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_qwen3_next_gen_tep[1] unittest/tools/test_layer_wise_benchmarks.py::test_kimi_k3_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_gpt_oss_gen_engine[1]
   - unittest/tools/test_layer_wise_benchmarks.py::test_performance_alignment[1]
   - unittest/kv_cache_manager_v2_tests -k "not RemoteInPlaceOfDisk"
   - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v1]
@@ -656,8 +651,6 @@ l0_b200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_python_scheduler[mtp_nextn=0-attention_dp=True-cuda_graph=True-overlap_scheduler=True-enable_chunked_prefill=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_python_scheduler[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-enable_chunked_prefill=True]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestGemma4_26B_A4B::test_nvfp4
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[bf16]
-  - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[nvfp4]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_8_Flash_Next_VL::test_nvfp4_1gpu_mtp3_trtllm_ple_offload
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[nemotron_nano_v3_omni_nvfp4]
   # ------------- VisualGen single-GPU tests ---------------

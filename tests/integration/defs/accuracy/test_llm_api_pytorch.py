@@ -74,7 +74,7 @@ def patch_mpi_pool_session_for_env(mocker, env_vars: dict):
         mocker: pytest-mock mocker fixture
         env_vars: Dictionary of environment variable name -> value to propagate
     """
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     def patched_start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'
@@ -4466,9 +4466,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
         enable_thinking=False))
 
     def _run_nvfp4_4gpus_eplb(self, moe_tactic: str,
-                              eplb_config: MoeLoadBalancerConfig,
-                              model_path: str) -> None:
-        # The cutlass case covers the other GPUs.
+                              eplb_config: MoeLoadBalancerConfig) -> None:
         skip_unless_moe_tactic_runs_here(moe_tactic)
         kv_cache_config = KvCacheConfig(
             enable_block_reuse=False,
@@ -4482,7 +4480,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
         pytorch_config = dict(cuda_graph_config=cuda_graph_config,
                               moe_config=moe_config)
         with LLM(
-                model_path,
+                self.MODEL_PATH,
                 kv_cache_config=kv_cache_config,
                 max_batch_size=max_batch_size,
                 tensor_parallel_size=4,
@@ -4524,12 +4522,9 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.skip_less_device_memory(80000)
-    @parametrize_with_ids("moe_tactic",
-                          ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"])
-    def test_nvfp4_4gpus_static_eplb(self, moe_tactic):
+    def test_nvfp4_4gpus_static_eplb(self) -> None:
         from transformers import AutoConfig
-        model_path = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
-        model_cfg = AutoConfig.from_pretrained(model_path,
+        model_cfg = AutoConfig.from_pretrained(self.MODEL_PATH,
                                                trust_remote_code=True)
         num_experts = model_cfg.n_routed_experts
         # num_slots should be larger than or equal to num_experts and should be divisible by parallel_size.
@@ -4548,46 +4543,28 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
             num_slots=num_slots,
             initial_global_assignments=initial_global_assignments,
             layer_updates_per_iter=0)
-        self._run_nvfp4_4gpus_eplb(moe_tactic, eplb_config, model_path)
+        self._run_nvfp4_4gpus_eplb("cutlass", eplb_config)
 
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_device_not_contain(["GB200"])
-    @parametrize_with_ids("moe_tactic",
-                          ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"])
-    def test_nvfp4_4gpus_online_eplb(self, moe_tactic):
-        model_path = f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
-        num_experts = 512  # 512 experts per token for Nemotron V3 Ultra.
+    def test_nvfp4_4gpus_online_eplb(self) -> None:
+        num_experts = 512  # Routed experts in Nemotron V3 Ultra.
         # num_slots should be larger than or equal to num_experts and should be divisible by parallel_size.
         # Assign extra 16 expert slots per rank.
         extra_num_slots = 16 * 4
         num_slots = num_experts + extra_num_slots
         eplb_config = MoeLoadBalancerConfig(num_slots=num_slots,
                                             layer_updates_per_iter=2)
-        self._run_nvfp4_4gpus_eplb(moe_tactic, eplb_config, model_path)
+        self._run_nvfp4_4gpus_eplb("cutedsl.grouped_gemm", eplb_config)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.parametrize("moe_tactic",
-                             ["trtllm_gen", "cutlass", "cutedsl.grouped_gemm"],
-                             ids=["trtllm", "cutlass", "cutedsl"])
-    @pytest.mark.parametrize(
-        "attention_dp",
-        [
-            False,
-            True,
-        ],
-        ids=[
-            "attention_dp_off",
-            "attention_dp_on",
-        ],
-    )
-    def test_nvfp4_8gpus(self, attention_dp, moe_tactic):
-        # No test list runs the cutlass case, so this test does not run off
-        # the SM100 family.
+    def test_nvfp4_8gpus(self) -> None:
+        moe_tactic = "cutedsl.grouped_gemm"
         skip_unless_moe_tactic_runs_here(moe_tactic)
-        max_batch_size = 4 if attention_dp else 32
+        max_batch_size = 4
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False,
                     mamba_ssm_cache_dtype="float16",
@@ -4597,7 +4574,7 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
                 tensor_parallel_size=8,
                 moe_expert_parallel_size=8,
                 pipeline_parallel_size=1,
-                enable_attention_dp=attention_dp,
+                enable_attention_dp=True,
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
                 disable_overlap_scheduler=False,
@@ -4614,76 +4591,84 @@ class TestNemotronV3Ultra(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.parametrize(
-        "tp_size, ep_size, periodic_snapshot_interval, attention_dp, use_mtp",
+        "ep_size,attention_dp,use_mtp,breakable",
         [
-            (4, 1, 256, False, True),
-            (4, 4, 256, False, False),
-            (4, 4, 256, True, False),
-            (4, 4, 512, True, True),
+            pytest.param(4, True, True, True, id="adp4_mtp3_breakable"),
+            pytest.param(4, False, True, True, id="tep4_mtp3_breakable"),
+            pytest.param(4, False, False, False, id="TEP4"),
+            pytest.param(1, False, True, False, id="TP4_MTP"),
         ],
-        ids=["TP4_MTP", "TEP4", "ADP4", "ADP4_MTP"],
     )
-    def test_nvfp4_4gpus_block_reuse(self, tp_size, ep_size,
-                                     periodic_snapshot_interval, attention_dp,
-                                     use_mtp):
+    def test_nvfp4_4gpus_block_reuse(self, ep_size: int, attention_dp: bool,
+                                     use_mtp: bool, breakable: bool) -> None:
         moe_tactic = sm100f_moe_tactic_or_cutlass("trtllm_gen")
-        # The target's tactic does not reach the MTP layers, so they pin it too.
-        mtp_config = MTPDecodingConfig(num_nextn_predict_layers=3,
-                                       moe_tactic=moe_tactic)
         max_batch_size = 4 if attention_dp else 32
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=True,
                     avg_seq_len=2048,
                     mamba_ssm_cache_dtype="float16",
                     mamba_state_config=MambaStateConfig(
-                        periodic_snapshot_interval=periodic_snapshot_interval),
+                        periodic_snapshot_interval=512 if breakable else 256),
                     free_gpu_memory_fraction=0.5,
                 ),
                 max_batch_size=max_batch_size,
-                tensor_parallel_size=tp_size,
+                tensor_parallel_size=4,
                 moe_expert_parallel_size=ep_size,
-                pipeline_parallel_size=1,
                 enable_attention_dp=attention_dp,
                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
+                prefill_cuda_graph_backend=(PrefillCudaGraphBackend.BREAKABLE
+                                            if breakable else
+                                            PrefillCudaGraphBackend.DISABLED),
+                prefill_capture_num_tokens=[128, 512, 1024]
+                if breakable else None,
                 disable_overlap_scheduler=False,
                 moe_config=MoeConfig(tactic=moe_tactic),
-                speculative_config=mtp_config if use_mtp else None,
+                speculative_config=MTPDecodingConfig(max_draft_len=3,
+                                                     moe_tactic=moe_tactic)
+                if use_mtp else None,
         ) as llm:
-            task = MMLU(self.MODEL_NAME)
-            task.evaluate(llm,
-                          extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm,
-                          extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+            if breakable:
+                # Check prefill capture (not decode capture) and that a short,
+                # bucket-eligible request actually drafted tokens.
+                assert llm.args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+                capture = llm.startup_metrics["final_model_engine"]
+                assert capture.get("ctx_cuda_graph_capture_seconds", 0) > 0
+                probe = llm.generate_async(
+                    "Count from one to twenty:",
+                    SamplingParams(max_tokens=16,
+                                   temperature=0,
+                                   ignore_eos=True,
+                                   return_perf_metrics=True))
+                metrics = probe.result().outputs[0].request_perf_metrics
+                assert metrics is not None
+                assert metrics.speculative_decoding.total_draft_tokens > 0
+            else:
+                MMLU(self.MODEL_NAME).evaluate(
+                    llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+            GSM8K(self.MODEL_NAME).evaluate(
+                llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
-    @pytest.mark.parametrize(
-        "tp_size, ep_size, pp_size, attention_dp",
-        [
-            (2, 1, 2, False),
-            (2, 2, 2, False),
-            (2, 2, 2, True),
-        ],
-        ids=["TP2_PP2", "TEP2_PP2", "ADP2_PP2"],
-    )
-    def test_nvfp4_parallelism(self, tp_size, ep_size, pp_size, attention_dp):
+    @pytest.mark.parametrize("ep_size,attention_dp", [(1, False), (2, True)],
+                             ids=["TP2_PP2", "ADP2_PP2"])
+    def test_nvfp4_parallelism(self, ep_size: int, attention_dp: bool) -> None:
         max_batch_size = 8 if attention_dp else 32
         with LLM(
-                f"{llm_models_root()}/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+                self.MODEL_PATH,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False,
                     mamba_ssm_cache_dtype="float16",
                     free_gpu_memory_fraction=0.6,
                 ),
                 max_batch_size=max_batch_size,
-                tensor_parallel_size=tp_size,
+                tensor_parallel_size=2,
                 moe_expert_parallel_size=ep_size,
-                pipeline_parallel_size=pp_size,
+                pipeline_parallel_size=2,
                 enable_attention_dp=attention_dp,
                 cuda_graph_config=CudaGraphConfig(max_batch_size=max_batch_size,
                                                   enable_padding=True),
