@@ -14,6 +14,7 @@ from .deepseekv41_parser import DeepSeekV41Parser
 from .gemma4_parser import Gemma4ToolParser
 from .glm4_parser import Glm4ToolParser
 from .glm47_parser import Glm47ToolParser
+from .inkling_tool_parser import InklingToolParser
 from .kimi_k2_tool_parser import KimiK2ToolParser
 from .kimi_k3_tool_parser import KimiK3ToolParser
 from .minimax_m2_parser import MiniMaxM2ToolParser
@@ -21,7 +22,7 @@ from .minimax_m3_parser import MiniMaxM3ToolParser
 from .mistral_large_4_parser import MistralLarge4ToolParser
 from .musespark_parser import MuseSparkToolParser
 from .poolside_v1_parser import PoolsideV1ToolParser
-from .qwen3_coder_parser import Qwen3CoderToolParser
+from .qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
 from .qwen3_tool_parser import Qwen3ToolParser
 
 MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
@@ -46,6 +47,7 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     "glm_moe_dsa": "glm47",
     "gemma4": "gemma4",
     "gemma4_text": "gemma4",
+    "inkling2": "inkling",
     "laguna": "poolside_v1",
     "minimax_m3_vl": "minimax_m3",
     "mistral_large_4": "mistral_large_4",
@@ -54,6 +56,7 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # the Qwen3-Coder <tool_call><function=...><parameter=...> XML shape,
     # not JSON, so it shares that parser.
     "nemotron_h_omni": "qwen3_coder",
+    "qwen4_moe": "qwen4",
 }
 
 
@@ -74,6 +77,7 @@ class ToolParserFactory:
     parsers: dict[str, Type[BaseToolParser]] = {
         "qwen3": Qwen3ToolParser,
         "qwen3_coder": Qwen3CoderToolParser,
+        "qwen4": Qwen4ToolParser,
         "kimi_k2": KimiK2ToolParser,
         "kimi_k3": KimiK3ToolParser,
         "deepseek_v3": DeepSeekV3Parser,
@@ -82,6 +86,7 @@ class ToolParserFactory:
         "deepseek_v4": DeepSeekV4Parser,
         "deepseek_v41": DeepSeekV41Parser,
         "gemma4": Gemma4ToolParser,
+        "inkling": InklingToolParser,
         "glm4": Glm4ToolParser,
         "glm47": Glm47ToolParser,
         "minimax_m2": MiniMaxM2ToolParser,

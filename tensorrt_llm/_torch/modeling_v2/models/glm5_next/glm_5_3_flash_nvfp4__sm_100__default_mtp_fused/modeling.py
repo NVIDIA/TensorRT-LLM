@@ -200,14 +200,17 @@ def resolve_glm5_next_schedule(config: PretrainedConfig) -> Glm5NextSchedule:
 
     schedule = Glm5NextSchedule(attention=attention, mlp=mlp)
 
-    # Optional redundant schedule fields must agree with the explicit lists.
+    # Optional redundant schedule fields must agree with the explicit lists. They index the
+    # checkpoint's layers, so only the built ones (below num_hidden_layers) are compared.
     linear_attn_config = getattr(text, "linear_attn_config", None) or {}
     kda_layers = linear_attn_config.get("kda_layers")
     full_attn_layers = linear_attn_config.get("full_attn_layers")
     if kda_layers is not None:
+        kda_layers = [i for i in kda_layers if i < num_layers]
         if tuple(kda_layers) != schedule.attention_indices(LINEAR_ATTENTION):
             raise ValueError("glm5_next linear_attn_config.kda_layers disagrees with layer_types")
     if full_attn_layers is not None:
+        full_attn_layers = [i for i in full_attn_layers if i < num_layers]
         if tuple(full_attn_layers) != schedule.attention_indices(SPARSE_ATTENTION):
             raise ValueError(
                 "glm5_next linear_attn_config.full_attn_layers disagrees with layer_types"

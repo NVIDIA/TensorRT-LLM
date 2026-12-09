@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +11,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm.logger import logger
 
 from ._key_padding import KeyPadding
+
+if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 # Self-attention over fewer rows runs unquantized.
 DECO_MIN_SEQ_LEN = 8192
@@ -22,10 +26,15 @@ def _kernels() -> ModuleType:
     return deco_attention
 
 
-def deco_unavailable_reason(qk_dtype: str | None, v_dtype: str | None) -> str | None:
-    """Why the current GPU has no DeCo-Attention kernel for the recipe; None when it has one."""
+def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
+    """Why the current GPU has no DeCo-Attention kernel for the recipe; None when it has one.
+
+    An unset channel count is the GPU's default.
+    """
+    qk_dtype, v_dtype = recipe.qk_dtype, recipe.v_dtype
     try:
-        formats = tuple(_kernels().pv_formats())
+        kernels = _kernels()
+        formats = tuple(kernels.pv_formats())
     except (ImportError, OSError) as error:
         return f"The DeCo-Attention kernels do not import: {error}"
     except NotImplementedError:
@@ -35,6 +44,10 @@ def deco_unavailable_reason(qk_dtype: str | None, v_dtype: str | None) -> str | 
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
             f"GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {formats}."
         )
+    try:
+        kernels.rank_pair((recipe.q_channels, recipe.k_channels))
+    except ValueError as error:
+        return f"DeCo-Attention {error}"
     return None
 
 
@@ -83,11 +96,12 @@ def _launch(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    v_dtype: str,
+    recipe: "DeCoQuantAttentionConfig",
     key_padding_mask: torch.Tensor | None,
     token_tags: torch.Tensor | None,
 ) -> torch.Tensor:
     kernels = _kernels()
+    kernels.capture_graph(q.device)
     # The kernels read contiguous tensors and slices of a fused projection in place.
     q, k, v = (
         x
@@ -97,20 +111,34 @@ def _launch(
         for x in (q, k, v)
     )
     batch_size, seq_len, num_heads, _ = q.shape
-    token_counts, rows = None, None
+    token_counts = None
     if key_padding_mask is not None:
-        token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
-    if token_tags is not None:
-        rows = kernels.sample_rows(seq_len, q.device, token_tags, tokens=key_padding_mask)
-    num_bytes = kernels.workspace_size(batch_size, seq_len, num_heads, q.device, v_dtype)
+        token_counts = key_padding_mask.to(q.device).sum(dim=1, dtype=torch.int32)
+    rank = kernels.rank_pair((recipe.q_channels, recipe.k_channels))
+    rows, grams = kernels.basis_inputs(
+        q,
+        k,
+        rank,
+        key_padding_mask,
+        token_counts,
+        token_tags,
+        q_rate=recipe.q_sample_rate,
+        k_rate=recipe.k_sample_rate,
+        min_rows=recipe.min_sample_rows,
+    )
     with torch.cuda.device(q.device):
+        num_bytes = kernels.workspace_size(
+            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank
+        )
         operands = kernels.prepare(
             q,
             k,
             v,
             torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
-            v_dtype,
+            recipe.v_dtype,
+            rank,
             rows=rows,
+            grams=grams,
             valid_seq_lens=token_counts,
         )
         return kernels.attention(operands, torch.empty_like(q))
@@ -118,11 +146,13 @@ def _launch(
 
 class DeCoAttention(OpWrapper):
     """Self-attention on NVFP4 Q/K that corrects the first-order score quantization error, with V
-    smoothed over key blocks and quantized to ``v_dtype``.
+    smoothed over key blocks and quantized to ``recipe.v_dtype``.
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
-    get no attention weight and return zero. ``token_tags`` ``[S]`` (0 video, positive text or
-    audio, negative padding) draws half of the compensation-basis tokens from text and audio.
+    get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
+    or audio, negative padding), the two compensation terms share a basis computed from the Grams
+    of sampled video rows and all valid text and audio rows. Video gets weight 0.7 when both
+    groups are present. ``recipe`` sets the channels and sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -153,22 +183,28 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str,
+        recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not q.shape == k.shape == v.shape:
             raise ValueError("DeCo-Attention takes self-attention: q, k and v of one shape.")
-        # A traced no-op copy would add a graph in a compiled caller.
-        if key_padding_mask is not None and key_padding_mask.device != q.device:
-            key_padding_mask = key_padding_mask.to(q.device)
         reason = deco_attention_ineligible_reason(q, k, v)
         if reason is None:
-            return _launch(q, k, v, v_dtype, key_padding_mask, token_tags)
+            return _launch(q, k, v, recipe, key_padding_mask, token_tags)
+        if (
+            q.is_cuda
+            and not torch.compiler.is_compiling()
+            and torch.cuda.current_stream(q.device).is_capturing()
+        ):
+            _kernels().capture_graph(q.device)
         logger.warning_once(
             f"DeCo-Attention runs unquantized because of {reason}.",
             key=("deco_unquantized", reason),
         )
+        # A traced no-op copy would add a graph in a compiled caller.
+        if key_padding_mask is not None and key_padding_mask.device != q.device:
+            key_padding_mask = key_padding_mask.to(q.device)
         return _unquantized(q, k, v, key_padding_mask)
 
     def reference(
@@ -177,7 +213,7 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str,
+        recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -204,13 +240,13 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str,
+        recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         if deco_attention_ineligible_reason(q, k, v) is None:
-            assert deco_unavailable_reason("nvfp4", v_dtype) is None
+            assert deco_unavailable_reason(recipe) is None
         if key_padding_mask is not None:
             assert key_padding_mask.dtype == torch.bool
             assert key_padding_mask.shape == q.shape[:2]
