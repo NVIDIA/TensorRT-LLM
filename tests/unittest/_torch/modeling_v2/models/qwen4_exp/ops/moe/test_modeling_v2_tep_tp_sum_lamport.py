@@ -213,3 +213,71 @@ def test_the_shared_launch_needs_both_operands(given):
     one = dict(shared=shared) if given == "shared" else dict(gate=gate)
     with pytest.raises(RuntimeError, match="shared and gate must be given together"):
         finar(fc2, wts, perm, rows, 0, **one)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("builder", ["build", "build_tp_sum"])
+@pytest.mark.parametrize("fail_site", ["compile", "workspace"])
+def test_rank_local_compile_failure_raises_on_every_rank(monkeypatch, builder, fail_site):
+    """If `_compile` or workspace allocation fails on one rank after symmetric-memory setup,
+    every rank still enters the `ReduceOp.MIN` readiness `all_reduce` using the pre-allocated
+    vote tensor and raises instead of hanging its peers."""
+    import torch.distributed as dist
+
+    votes = []
+    cur_rank = {"value": 0}
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: op.WORLD)
+    monkeypatch.setattr(dist, "get_rank", lambda: cur_rank["value"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    cpu_dev = torch.device("cpu")
+    monkeypatch.setattr(op.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(op, "_sm_count", lambda *a, **kw: 148)
+    monkeypatch.setattr(op, "_check_rank_config_agreement", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        op,
+        "_alloc_symmetric",
+        lambda shape, world, rank, dev, mapping=None: (
+            torch.empty(1, dtype=torch.bfloat16),
+            [torch.empty(1, dtype=torch.bfloat16) for _ in range(world)],
+            [0] * world,
+            None,
+        ),
+    )
+
+    def fake_all_reduce(t, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        votes.append(int(t.item()))
+        # Simulate rank 1 failing: MIN across the group is 0 on every rank.
+        t.fill_(0)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+
+    orig_zeros = torch.zeros
+
+    def fake_zeros(shape, *a, **kw):
+        if fail_site == "workspace" and cur_rank["value"] == 1 and shape != 4:
+            raise RuntimeError("synthetic rank-1 workspace OOM")
+        return orig_zeros(shape, *a, **kw)
+
+    monkeypatch.setattr(op.torch, "zeros", fake_zeros)
+
+    def fake_compile(rank, *a, **kw):
+        if fail_site == "compile" and rank == 1:
+            raise ValueError("synthetic rank-1 compile failure")
+        return object()
+
+    monkeypatch.setattr(op, "_compile", fake_compile)
+
+    for rank in range(op.WORLD):
+        cur_rank["value"] = rank
+        exc_type = ValueError if (rank == 1 and fail_site == "compile") else RuntimeError
+        match = "synthetic rank-1" if rank == 1 else "failed on a peer rank"
+        with pytest.raises(exc_type, match=match):
+            if builder == "build":
+                op.build(rank, False)
+            else:
+                op.build_tp_sum(rank, False)
+    assert votes == [1, 0, 1, 1]

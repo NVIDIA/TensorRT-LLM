@@ -575,3 +575,45 @@ def test_at_max_seq_len_262144_a_call_takes_32752_rows(monkeypatch) -> None:
         (0, 32752, True),
         (32752, 7248, True),
     ]
+
+
+@pytest.mark.cpu_only
+def test_score_and_select_forwards_context_flag_through_selection(monkeypatch) -> None:
+    """`_score_and_select` forwards each part's `context` flag through the real `_selection`
+    to `qsa_topk_expand_decode` (`True` for context slices, `False` for generation slices)."""
+    columns = 32
+    seen = []
+
+    def scores_op(*, q, **_):
+        return torch.zeros(q.shape[0], columns)
+
+    def fake_topk_expand(scores, *args, out, context=False, **kwargs):
+        seen.append((scores.shape[0], context))
+        out.zero_()
+
+    monkeypatch.setattr(M, "qsa_paged_index_scores", scores_op)
+    monkeypatch.setattr(M, "_topk_expand_supports", lambda scores: True)
+    monkeypatch.setattr(M, "qsa_topk_expand_decode", fake_topk_expand)
+
+    rows = 10
+    logical = torch.arange(rows, dtype=torch.int32)
+    selected = torch.full((rows, 7), -1, dtype=torch.int32)
+    table = torch.zeros(2, 4, dtype=torch.int32)
+    rows_q = torch.zeros(rows, 1, 1)
+    M._score_and_select(
+        SimpleNamespace(compress_ratio=4, token_topk=4),
+        None,
+        rows_q,
+        table,
+        logical,
+        logical,
+        32,
+        [(0, 7, True), (7, 10, False)],
+        logical,
+        logical,
+        torch.zeros(rows, 1, dtype=torch.int32),
+        logical,
+        selected,
+        columns,
+    )
+    assert seen == [(7, True), (3, False)]

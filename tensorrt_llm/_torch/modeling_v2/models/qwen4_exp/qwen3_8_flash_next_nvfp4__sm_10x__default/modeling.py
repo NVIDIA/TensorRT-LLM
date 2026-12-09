@@ -274,6 +274,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     supports as _sparse_decode_supports,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
+    MAX_ROWS as _E4M3_GQA_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
     qsa_paged_sparse_gqa_e4m3_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_e4m3_decode import (  # noqa: E501
@@ -445,6 +448,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (
     MAX_ROWS as _HC_DECODE_ROWS_MAX,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (
+    MAX_ROWS_GROUPED as _HC_DECODE_ROWS_GROUPED_MAX,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (
     qwen4_exp_hc_decode_rows_first,
@@ -1385,6 +1391,43 @@ def _tep_index_split(core) -> int:
     return 0
 
 
+#: On by default (opt-out with `=0`). At a tep4 rank with its fast forms, a generation step's
+#: trunk index scores of 17 up to `_TEP_INDEX_ROWS32_MAX_ROWS` rows (5-8 requests of four verify
+#: rows) stay on the visible-split kernel, one row tile a request (with `TEP_INDEX_SPLIT_ENV` its
+#: launch shape), instead of the request-group kernel that `_INDEX_GROUP_MIN_ROWS` gives them:
+#: the scores the request-group kernel gives, bitwise. Read once, when the target is built; set
+#: where it cannot apply it warns and does nothing.
+TEP_INDEX_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_INDEX_ROWS32"
+#: Rows up to which `TEP_INDEX_ROWS32_ENV` keeps the visible split (1-8 requests of four rows).
+_TEP_INDEX_ROWS32_MAX_ROWS = 32  # capacity: fixed: a dispatch threshold
+
+
+def _tep_index_rows32(core) -> bool:
+    """`TEP_INDEX_ROWS32_ENV` at this core: True at a tep4 rank with its fast forms; set
+    elsewhere, one warning."""
+    if not _switch(TEP_INDEX_ROWS32_ENV, default=True):
+        return False
+    if core.tep_fast:
+        return True
+    if os.environ.get(TEP_INDEX_ROWS32_ENV, "").strip():
+        logger.warning(
+            f"{TEP_INDEX_ROWS32_ENV} is set but ignored: it serves a tep4 rank with "
+            f"{TEP_FAST_DECODE_ENV} on"
+        )
+    return False
+
+
+def _tep_index_rows32_serves(core, rows: int, p: int) -> bool:
+    """Whether a tep4 rank under `TEP_INDEX_ROWS32_ENV` keeps these rows (`p` a request) on the
+    visible split past `_INDEX_GROUP_MIN_ROWS`."""
+    return (
+        getattr(core, "tep_index_rows32", False)
+        and p > 1
+        and rows % p == 0
+        and rows <= _TEP_INDEX_ROWS32_MAX_ROWS
+    )
+
+
 #: - Request groups from which grouped scoring takes the CuTe kernel
 #:   (`qsa_index_scores_groups_cute__decode`, 2 or 3 rows a request). It sums in another order
 #:   (~7e-8 relative), so a row's top-k can differ only at a near-tie.
@@ -1481,6 +1524,14 @@ DP_TOPK_NARROW_ENV = "TRTLLM_QWEN4_EXP_DP_TOPK_NARROW"
 TEP_TOPK_NARROW_ENV = "TRTLLM_QWEN4_EXP_TEP_TOPK_NARROW"
 #: Spellings of the coalesced top-k write's switches that turn it on.
 _TOPK_NARROW_ON = ("1", "w", "16w", "true", "on", "yes")
+#: On by default (opt-out with `=0`; bitwise: the same selection, another form of the same
+#: kernel). Where the coalesced top-k write is on (`DP_TOPK_NARROW_ENV` / `TEP_TOPK_NARROW_ENV`),
+#: a generation step's cluster top-k runs `qsa_topk_expand_cluster(..., lean=True)`: a thread holds
+#: consecutive key groups, so the block order is one CTA scan instead of one a register slot, the
+#: selected keys are kept as bit masks and only their bits are walked into the position map, and
+#: the window bound is one compare a key. Read once, when the target is built; a rank whose build
+#: check fails keeps the base form (the selection is the same bits either way).
+TOPK_LEAN_ENV = "TRTLLM_QWEN4_EXP_TOPK_LEAN"
 #: Off by default (opt-in: a cold-page codec over the KV cache manager's migration bridge, whose
 #: callbacks run on the manager's copy thread). Context servers only, with `INDEX_KEY_FP8_ENV`,
 #: block reuse, a host tier, MTP-3 and the `L - 2` in-forward snapshot: every anchor writer also
@@ -1573,6 +1624,9 @@ def _ctx_form(name: str, rows: int) -> None:
 # over a bf16 scratch of their requests' pages (`_sparse_gqa_nvfp4_context`): at one rank 16384
 # context rows 1.36 ms a layer there against 77-948 ms for the NVFP4 per-row kernel.
 _NVFP4_ROWTILE_MIN_ROWS = 256  # capacity: fixed: a dispatch threshold, not a buffer size
+_CTX_RNG_V4_MAX_ROWS = (
+    2048 if os.environ.get("TRTLLM_QWEN4_EXP_CTX_RNG_V4_2K", "1").strip() != "0" else 512
+)
 # The bf16 K/V scratch those context rows read holds every page of each context request's KV
 # history. Consecutive context requests are dequantized and attended in groups whose pages fit
 # this many bytes; a request with more pages forms a group of its own.
@@ -2030,6 +2084,48 @@ def _tep_splitk_cap(core, heads_q: int, heads_kv: int, dtype, p: int = 4) -> int
 #: Its tactic is `DECODE_TACTICS`' pin for the row count's bucket where valid, else the window's
 #: route-front table fallback; the build check compares every built row count bitwise.
 _TEP_ROUTE_FRONT_MAX_ROWS = 128  # capacity: fixed: a dispatch threshold
+#: On by default (opt-out with `=0`). At a tep4 rank with its fast forms, extends the tep4 MoE
+#: forms up to `_TEP_MOE_ROWS32_MAX_ROWS` rows (with the decode front capped at
+#: `_TEP_DECODE_FRONT_ROWS32_MAX_ROWS` rows where the route front pulls ahead). Read once, when
+#: the target is built; set where it cannot apply it warns and does nothing.
+TEP_MOE_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_MOE_ROWS32"
+#: Rows up to which `TEP_MOE_ROWS32_ENV` extends the tep4 MoE forms (1-8 requests of four rows).
+_TEP_MOE_ROWS32_MAX_ROWS = (
+    32  # capacity: fixed: a dispatch threshold, the decode front's kernel rows
+)
+
+
+def _tep_moe_rows32(core) -> bool:
+    """`TEP_MOE_ROWS32_ENV` at this core: True at a tep4 rank with its fast forms; set elsewhere,
+    one warning."""
+    if not _switch(TEP_MOE_ROWS32_ENV, default=True):
+        return False
+    if core.tep_fast and not core.one_rank:
+        return True
+    if os.environ.get(TEP_MOE_ROWS32_ENV, "").strip():
+        logger.warning(
+            f"{TEP_MOE_ROWS32_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+        )
+    return False
+
+
+def _tep_moe_max_rows(core, base: int) -> int:
+    """The rows up to which a tep4 MoE form whose certified top is `base` serves at this core."""
+    return max(base, _TEP_MOE_ROWS32_MAX_ROWS) if getattr(core, "tep_moe_rows32", False) else base
+
+
+#: Rows up to which the decode front (`TEP_MOE_FRONT_ENV`) serves under `TEP_MOE_ROWS32_ENV`;
+#: 21..32 rows keep the route front over the step's decode router.
+_TEP_DECODE_FRONT_ROWS32_MAX_ROWS = 20  # capacity: fixed: a dispatch threshold
+
+
+def _tep_decode_front_max_rows(core) -> int:
+    """The rows up to which the decode front serves at this core: its certified rows, or under
+    `TEP_MOE_ROWS32_ENV` `_TEP_DECODE_FRONT_ROWS32_MAX_ROWS`."""
+    return min(
+        _tep_moe_max_rows(core, _decode_front.MAX_ROWS),
+        max(_decode_front.MAX_ROWS, _TEP_DECODE_FRONT_ROWS32_MAX_ROWS),
+    )
 
 
 def _dp_gqa_min_requests(core) -> int:
@@ -2211,7 +2307,37 @@ def _topk_cowrite_build(core, device) -> bool:
 _TOPK_COWRITE_CHECK_WIDTH = 65568  # capacity: fixed: a check shape
 
 
-def _topk_cowrite_check(core, device) -> str:
+def _topk_lean_build(core, device) -> bool:
+    """`TOPK_LEAN_ENV`, read once at build, where the coalesced write is on (`core.topk_cowrite`):
+    True when the lean kernel's build check passes on this rank; set where it cannot apply, or a
+    failing check: one warning, False."""
+    if not _switch(TOPK_LEAN_ENV, default=True):
+        return False
+    if not getattr(core, "topk_cowrite", False):
+        if os.environ.get(TOPK_LEAN_ENV, "").strip():
+            logger.warning(
+                f"{TOPK_LEAN_ENV} is set but ignored: it serves the coalesced cluster top-k "
+                f"({DP_TOPK_NARROW_ENV} / {TEP_TOPK_NARROW_ENV}), which is off on this rank"
+            )
+        return False
+    try:
+        bad = _topk_cowrite_check(core, device, lean=True)
+    except Exception as e:  # noqa: BLE001 -- this rank alone declines; no collective follows
+        bad = f"the check raised {type(e).__name__}: {e}"
+    if bad:
+        if os.environ.get(TOPK_LEAN_ENV, "").strip():
+            logger.warning(
+                f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}"
+            )
+        return False
+    logger.info(
+        f"cluster top-k in its lean form ({TOPK_LEAN_ENV}=1): rank {core.mapping.tp_rank} of "
+        f"{core.mapping.tp_size}"
+    )
+    return True
+
+
+def _topk_cowrite_check(core, device, lean: bool = False) -> str:
     """The cluster top-k with and without `cowrite` over the same random rows (windows from a few
     blocks to the whole table, ties at the threshold), at every generation row count of this rank
     the cluster serves (the trunk's `max_verify_rows` x a graph batch size, a draft step's batch
@@ -2219,7 +2345,8 @@ def _topk_cowrite_check(core, device) -> str:
     every launch plan (cluster size, `solo_blocks`, row map) the rank runs, on the operand dtypes
     `_selection` passes (int64 positions, int32 sequence lengths); the row count is a runtime
     argument, so the compiles are one per plan. "" when `topk_indices` and the token selection are
-    bitwise equal, else what differs. Rank-local (no collective)."""
+    bitwise equal, else what differs. Rank-local (no collective). `lean`: the coalesced launch
+    against its lean form instead of the scattered write against the coalesced one."""
     limit = getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     draft = {int(b) for b in sizes if 1 <= int(b) <= limit}
@@ -2242,10 +2369,15 @@ def _topk_cowrite_check(core, device) -> str:
                 places.append(_topk_placement(scores, True))
         for place in places:
             outs = []
-            for cowrite in (False, True):
+            forms = (
+                (dict(cowrite=True), dict(cowrite=True, lean=True))
+                if lean
+                else (dict(cowrite=False), dict(cowrite=True))
+            )
+            for form in forms:
                 topk = torch.full([rows, k], -7, dtype=torch.int32, device=device)
                 sel = qsa_topk_expand_cluster(
-                    scores, ends, pos, lens, topk, cr, core.token_topk, cowrite=cowrite, **place
+                    scores, ends, pos, lens, topk, cr, core.token_topk, **form, **place
                 )
                 outs.append((topk, sel))
             torch.cuda.synchronize(device)
@@ -2335,6 +2467,56 @@ def _tep4_layout(core) -> bool:
         and core.attn_tp_size == w
         and core.local_experts * w == core.num_experts
     )
+
+
+#: Off by default (opt-in, class S like the rows pair itself). At a tep4 rank whose decode sites
+#: run the rows pairs (`TEP_FAST_DECODE_ENV`), a trunk or draft hyper-connection site past
+#: `_HC_DECODE_ROWS_MAX` rows (5-8 requests of four verify rows) runs a rows pair instead of
+#: `qwen4_exp_hc_inject_norm` + the three-launch mixer:
+#: - `1` / `grid`: 18..32 even rows as two equal row groups side by side in one first launch
+#:   (`groups=2`; each row bitwise the one-group pair's), the mix on a 32-row tile;
+#: - `tile`: 17..`_HC_ROWS32_TILE_MAX_ROWS` rows on one first launch of two m16 tiles a CTA and
+#:   the 32-row mix.
+#: Read once, when the target is built; set at another layout, or with the fast forms off, it
+#: warns and does nothing.
+TEP_HC_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_HC_ROWS32"
+#: Rows up to which the `tile` form serves a site.
+_HC_ROWS32_TILE_MAX_ROWS = 24  # capacity: fixed: a dispatch threshold
+
+
+def _tep_hc_rows32(core):
+    """`TEP_HC_ROWS32_ENV` at this core: None (off), "grid" or "tile" at a tep4 rank on the rows
+    pairs."""
+    raw = os.environ.get(TEP_HC_ROWS32_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return None
+    mode = {"1": "grid", "true": "grid", "yes": "grid", "on": "grid"}.get(raw, raw)
+    if mode not in ("grid", "tile"):
+        raise ValueError(f"{TEP_HC_ROWS32_ENV}={raw!r}: expected 0 / 1 / grid / tile")
+    if not (core.tep_fast and not core.one_rank):
+        if os.environ.get(TEP_HC_ROWS32_ENV, "").strip():
+            logger.warning(
+                f"{TEP_HC_ROWS32_ENV} is set but ignored: it serves a tep4 rank with the fast decode "
+                f"forms ({TEP_FAST_DECODE_ENV}); this rank has tep fast {core.tep_fast}, one rank "
+                f"{core.one_rank}"
+            )
+        return None
+    return mode
+
+
+def _hc_rows_groups(core, rows: int) -> int:
+    """The rows pair's group count for a decode site of `rows` rows at this core: 1 up to
+    `_HC_DECODE_ROWS_MAX` (the pair as it is) and, under `TEP_HC_ROWS32_ENV` `tile`, up to
+    `_HC_ROWS32_TILE_MAX_ROWS` (one launch of two m16 tiles); 2 for an even count up to
+    `_HC_DECODE_ROWS_GROUPED_MAX` under `grid`; 0 (not the pair) otherwise."""
+    if _HC_DECODE_GEMV_MAX_ROWS < rows <= _HC_DECODE_ROWS_MAX:
+        return 1
+    mode = getattr(core, "tep_hc_rows32", None)
+    if mode == "tile" and rows <= _HC_ROWS32_TILE_MAX_ROWS:
+        return 1
+    if mode == "grid" and rows <= _HC_DECODE_ROWS_GROUPED_MAX and rows % 2 == 0:
+        return 2
+    return 0
 
 
 def _tep_fast_decode(core) -> bool:
@@ -2654,6 +2836,37 @@ def _tep_gqa_e4m3(core, device) -> bool:
     return False
 
 
+#: On by default (opt-out with `=0`). At a tep4/tep8 rank whose decode GQA takes the e4m3 entry
+#: (`TEP_GQA_E4M3_ENV`), a gated sparse decode or verify GQA of 17 up to `_E4M3_GQA_MAX_ROWS`
+#: rows (5-8 requests of four verify rows) over the e4m3 pool runs
+#: `qsa_paged_sparse_gqa_e4m3_decode` even when split-K's row cap is lowered to 16.
+TEP_GQA_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_GQA_ROWS32"
+_TEP_GQA_ROWS32_MIN_ROWS = 16  # capacity: fixed: a dispatch threshold
+
+
+def _tep_gqa_rows32(core) -> bool:
+    """`TEP_GQA_ROWS32_ENV` at this core: True at a tep4/tep8 rank whose decode GQA takes the
+    e4m3 entry. Set where it cannot apply, one warning."""
+    if not _switch(TEP_GQA_ROWS32_ENV, default=True):
+        return False
+    if getattr(core, "tep_gqa_e4m3", False):
+        return True
+    if os.environ.get(TEP_GQA_ROWS32_ENV, "").strip():
+        logger.warning(
+            f"{TEP_GQA_ROWS32_ENV} is set but ignored: it serves a tep4 rank with {TEP_GQA_E4M3_ENV} on"
+        )
+    return False
+
+
+def _tep_gqa_rows32_serves(core, q, k_cache) -> bool:
+    """Whether a tep4/tep8 rank under `TEP_GQA_ROWS32_ENV` sends this call past 16 rows to the
+    e4m3 entry: a shard geometry in `_TEP_SPLITK_MAX_ROWS`, 17..`_E4M3_GQA_MAX_ROWS` rows."""
+    if not getattr(core, "tep_gqa_rows32", False) or q.dim() != 3 or k_cache.dim() != 4:
+        return False
+    cap = _TEP_SPLITK_MAX_ROWS.get((q.shape[1], k_cache.shape[1], k_cache.dtype), 0)
+    return cap > 0 and _TEP_GQA_ROWS32_MIN_ROWS < q.shape[0] <= _E4M3_GQA_MAX_ROWS
+
+
 def _tep_attn_inplace_build(core, device) -> bool:
     """`TEP_ATTN_INPLACE_ENV`, read once at build: True at a tep4 rank with its fast forms on SM103
     whose self-check passes (`_tep_attn_inplace_check`); False elsewhere, silently, and where the
@@ -2769,6 +2982,27 @@ def _tep_index_prefetch(core) -> bool:
         logger.warning(
             f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
             f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
+        )
+    return False
+
+
+#: On by default (opt-out with `=0`). At a tep4 rank under `TEP_PROJ_ENV`, a generation-only
+#: step's bf16 projections at 17..32 rows (five to eight requests of four verify rows) take
+#: FlashInfer's split-K low-M kernel with PDL (`low_m_bf16_mm`'s `_WIDE32` rows, `wide` 3). Read
+#: once, when the target is built; set where it cannot apply it warns and does nothing.
+TEP_PROJ_ROWS32_ENV = "TRTLLM_QWEN4_EXP_TEP_PROJ_ROWS32"
+
+
+def _tep_proj_rows32(core) -> bool:
+    """`TEP_PROJ_ROWS32_ENV` at this core: True at a tep4 rank under `TEP_PROJ_ENV`; set elsewhere,
+    one warning."""
+    if not _switch(TEP_PROJ_ROWS32_ENV, default=True):
+        return False
+    if getattr(core, "tep_proj", False):
+        return True
+    if os.environ.get(TEP_PROJ_ROWS32_ENV, "").strip():
+        logger.warning(
+            f"{TEP_PROJ_ROWS32_ENV} is set but ignored: it needs {TEP_PROJ_ENV} at a tep4 rank"
         )
     return False
 
@@ -5510,6 +5744,7 @@ def _decode_forms(core) -> str:
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "replay gap": getattr(core, "host_step_forms", {}).get("qsa_replay_gap", False),
             "topk cowrite": getattr(core, "topk_cowrite", False),
+            "topk lean": getattr(core, "topk_lean", False),
         }
     else:
         forms = {
@@ -5523,12 +5758,18 @@ def _decode_forms(core) -> str:
             "finar shared": getattr(core._tep_finar, "shared", None) is not None,
             "index prefetch": getattr(core, "tep_index_prefetch", False),
             "gqa e4m3": getattr(core, "tep_gqa_e4m3", False),
+            "gqa rows32": getattr(core, "tep_gqa_rows32", False),
+            "moe rows32": getattr(core, "tep_moe_rows32", False),
+            "proj rows32": getattr(core, "tep_proj_rows32", False),
             "attn inplace": getattr(core, "tep_attn_inplace", False),
             "index key fp8": getattr(core, "index_key_fp8", False),
             "qsa steady": getattr(core, "host_step_forms", {}).get("qsa_steady", False),
             "topk cowrite": getattr(core, "topk_cowrite", False),
+            "topk lean": getattr(core, "topk_lean", False),
             "tp sum lamport": getattr(core, "_tep_tpsum", None) is not None,
             "index split": getattr(core, "tep_index_split", 0),
+            "index rows32": getattr(core, "tep_index_rows32", False),
+            "hc rows32": getattr(core, "tep_hc_rows32", False),
             "draft prologue": getattr(core, "tep_draft_prologue", False),
         }
     return f"{head}: " + ", ".join(f"{k} {v}" for k, v in forms.items())
@@ -6275,6 +6516,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The generation cluster top-k's coalesced write (`DP_TOPK_NARROW_ENV` /
         # `TEP_TOPK_NARROW_ENV`, opt-in), settled after load.
         self.topk_cowrite = False
+        # Its lean form (`TOPK_LEAN_ENV`, default on), settled after load.
+        self.topk_lean = False
 
         # Every weight but the n-gram table; meta-init intercepts torch.empty.
         self.w = _weights.MODEL_WEIGHTS.declare(d)
@@ -6571,16 +6814,26 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_index_prefetch = _tep_index_prefetch(self)
         # A tep4 rank's visible-split index launch shape (`TEP_INDEX_SPLIT_ENV`).
         self.tep_index_split = _tep_index_split(self)
+        # ... and that keeps 17-32 trunk rows on the visible split (`TEP_INDEX_ROWS32_ENV`).
+        self.tep_index_rows32 = _tep_index_rows32(self)
         # A tep4 rank's decode GQA on the e4m3 entry (`TEP_GQA_E4M3_ENV`).
         self.tep_gqa_e4m3 = _tep_gqa_e4m3(self, device)
+        # ... and past 16 rows (`TEP_GQA_ROWS32_ENV`).
+        self.tep_gqa_rows32 = _tep_gqa_rows32(self)
         # A tep4 rank's in-place attention prologue (`TEP_ATTN_INPLACE_ENV`), built below.
         self.tep_attn_inplace = False
         # A tep4 rank's one-launch draft prologue (`TEP_DRAFT_PROLOGUE_ENV`), built below.
         self.tep_draft_prologue = False
+        # ... and projections past 16 rows (`TEP_PROJ_ROWS32_ENV`).
+        self.tep_proj_rows32 = _tep_proj_rows32(self)
         self.decode_mm = (
             _one_rank_projection
             if one_rank
-            else (_tep_wide_projection if self.tep_proj else _decode_projection)
+            else (
+                (_tep_wide32_projection if self.tep_proj_rows32 else _tep_wide_projection)
+                if self.tep_proj
+                else _decode_projection
+            )
         )
         # At one rank a trtllm-gen decode MoE leaves its finalize to the next site
         # (`DecodeTarget._moe`).
@@ -6591,7 +6844,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The decode sites' rows pairs alone: at one rank, and at a tep4 rank under
         # `TEP_FAST_DECODE_ENV` (replicated sites over the all-reduced rows).
         self.hc_decode_pairs = one_rank or self.tep_fast
-        in_wide = 1 if self.tep_proj else 0
+        # A tep4 rank's rows pairs past 16 rows in the two-group/tile form (`TEP_HC_ROWS32_ENV`).
+        self.tep_hc_rows32 = _tep_hc_rows32(self)
+        in_wide = (3 if self.tep_proj_rows32 else 1) if self.tep_proj else 0
         self.decode_in_mm = (
             _one_rank_projection
             if one_rank
@@ -6610,6 +6865,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self.moe_site_release = _moe_site_release_build(self, device)
             self.dp_scores_early = _dp_scores_early(self, device)
             self.topk_cowrite = _topk_cowrite_build(self, device)
+            self.topk_lean = _topk_lean_build(self, device)
             self._draft_moe_tactics = _draft_moe_tactics_build(self, device)
             self.tep_attn_inplace = _tep_attn_inplace_build(self, device)
             self.tep_draft_prologue = _tep_draft_prologue_build(self, device)
@@ -6617,6 +6873,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 _dp_decode_rank(self, device)
             )
             _warn_dp_row_floors_ignored(self)
+        # A tep4 rank's MoE forms past 16 rows (`TEP_MOE_ROWS32_ENV`), read before they build.
+        self.tep_moe_rows32 = _tep_moe_rows32(self)
         # Built after the decode target, whose layer views it checks; a collective-free build.
         self._route_front = (
             _route_front_build(self, self._decode._layers, device)
@@ -8566,6 +8824,11 @@ def _tep_wide_projection(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tens
     return _decode_projection(mat_a, mat_b, 1)
 
 
+def _tep_wide32_projection(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
+    """`_tep_wide_projection` plus `low_m_bf16_mm`'s split-K rows past 16 (`TEP_PROJ_ROWS32_ENV`)."""
+    return _decode_projection(mat_a, mat_b, 3)
+
+
 def _tep_wide_mm(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
     """A tep4 decode projection that runs on cuBLAS by default (the PLE key and value, the trunk
     shared expert), under `TEP_PROJ_ENV`: `low_m_bf16_mm` with split-K's default tactic where it
@@ -9322,7 +9585,7 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     lo, hi = (
         (_ROUTE_FRONT_MIN_ROWS, _dp_hicap_route_rows(core))
         if dp
-        else (1, _TEP_ROUTE_FRONT_MAX_ROWS)
+        else (1, _tep_moe_max_rows(core, _TEP_ROUTE_FRONT_MAX_ROWS))
     )
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     rows_list = sorted({per_batch * int(b) for b in sizes if lo <= per_batch * int(b) <= hi})
@@ -9828,7 +10091,7 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
                 f"{TEP_FAST_DECODE_ENV} on (its route front)"
             )
         return
-    cap = _decode_front.MAX_ROWS
+    cap = _tep_decode_front_max_rows(core)
     found, mine = {}, []
     if st is not None and layers:
         gen = torch.Generator(device=device).manual_seed(20261125)
@@ -9836,8 +10099,15 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
             built = []
             for rows in sorted(r for r in st.tactics if r <= cap):
                 try:
+                    # Past the op's certified rows the build check below vouches for them.
+                    wide = {"max_rows": cap} if cap > _decode_front.MAX_ROWS else {}
                     ok = _decode_front.compile_front(
-                        rows, core.hidden, core.hidden, core.local_experts, int(st.tactics[rows][0])
+                        rows,
+                        core.hidden,
+                        core.hidden,
+                        core.local_experts,
+                        int(st.tactics[rows][0]),
+                        **wide,
                     )
                 except Exception as e:  # noqa: BLE001 - declined here, agreed over the group below
                     found[rows] = f"compile raised {type(e).__name__}: {e}"
@@ -14092,7 +14362,9 @@ def _decode_index_scores(
             prefetch=True,
             rows_per_request=p,
         )
-    grouped = rows >= _INDEX_GROUP_MIN_ROWS or (core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS)
+    grouped = (rows >= _INDEX_GROUP_MIN_ROWS and not _tep_index_rows32_serves(core, rows, p)) or (
+        core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS
+    )
     rpr = p if p > 1 and grouped else 1
     if getattr(core, "index_key_fp8", False):
         # `DP_SCORES_EARLY_ENV`: behind the prologue the anchor convert released its dependents
@@ -14180,7 +14452,7 @@ def _sparse_gqa_decode(
         )  # fmt: skip
     if (
         getattr(core, "tep_gqa_e4m3", False)
-        and _splitk_serves(core, q, kv.k, selected, p=p)
+        and (_splitk_serves(core, q, kv.k, selected, p=p) or _tep_gqa_rows32_serves(core, q, kv.k))
         and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb, output_gate=gate)
     ):
         return qsa_paged_sparse_gqa_e4m3_decode(
@@ -15141,9 +15413,7 @@ class PrefillTarget:
             eps=core.eps,
             fp8_scale=None,
             gate_activation="sigmoid",
-            max_v4_rows=2048
-            if os.environ.get("TRTLLM_QWEN4_EXP_CTX_RNG_V4_2K", "1") != "0"
-            else 512,
+            max_v4_rows=_CTX_RNG_V4_MAX_ROWS,
         )
         o = torch.reshape(o, [num_tokens, core.value_dim])
         return core.tp_sum(_dense_mm(o, L.out, L.out8, cublas_mm, "out"))
@@ -16874,7 +17144,8 @@ class DecodeTarget:
         assert not (release and fast and hc.shape[0] <= _HC_DECODE_ROWS_MAX), (
             "the early release serves the inject-norm route only"
         )
-        if fast and _HC_DECODE_GEMV_MAX_ROWS < hc.shape[0] <= _HC_DECODE_ROWS_MAX:
+        groups = _hc_rows_groups(core, hc.shape[0]) if fast else 0
+        if groups and (groups == 1 or topk_rows is None):
             hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
                 hc,
                 block_out,
@@ -16888,6 +17159,7 @@ class DecodeTarget:
                 gate_logits,
                 topk_w,
                 topk_rows,
+                groups=groups,
             )
             mixed, _, _ = qwen4_exp_hc_decode_rows_mix(low, rstd, up, hc, norm, core.hc_count)
             return hc, mixed, inject
@@ -17512,9 +17784,18 @@ class DecodeTarget:
             return hc, mixed, inject, None
         n_cols = core.hc_lowrank + core.hc_count
         fast = core.hc_decode_pairs
-        if fast and _HC_DECODE_GEMV_MAX_ROWS < hc.shape[0] <= _HC_DECODE_ROWS_MAX:
+        groups = _hc_rows_groups(core, hc.shape[0]) if fast else 0
+        if groups:
             hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
-                hc, block_out, inject, L.mhc_norm, L.mhc_first, core.hc_count, n_cols, core.eps
+                hc,
+                block_out,
+                inject,
+                L.mhc_norm,
+                L.mhc_first,
+                core.hc_count,
+                n_cols,
+                core.eps,
+                groups=groups,
             )
             mixed, xq, xsf = qwen4_exp_hc_decode_rows_mix(
                 low, rstd, L.mhc_up, hc, L.mhc_norm, core.hc_count, L.moe_gscale

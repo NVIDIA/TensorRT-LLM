@@ -208,3 +208,79 @@ def test_the_row_tile_entry_refuses_an_out_over_an_input() -> None:
     # The target's own output buffer is still taken.
     own = torch.empty(rows, core.heads_q, D, dtype=torch.bfloat16, device=DEV)
     assert op(**args, out=own).data_ptr() == own.data_ptr()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_ctx,expect_view", [(6, True), (4, False)], ids=["ctx_only", "mixed"])
+def test_attention_core_passes_proj_view_only_for_context_only_steps(
+    monkeypatch, num_ctx, expect_view
+) -> None:
+    """Context-only sparse prefill passes a strided projection view to `_sparse_gqa`; a mixed
+    context+generation step takes the compact `proj_qkv` copy."""
+    rows = 6
+    qkv_width = (QH + 2 * HKV) * D
+    attn_in_width = qkv_width + EXTRA
+    proj = torch.zeros(rows, attn_in_width, dtype=torch.bfloat16)
+    proj_qkv = torch.zeros(rows, qkv_width, dtype=torch.bfloat16)
+    attn_out = torch.zeros(rows, QH * D, dtype=torch.bfloat16)
+    index_scratch = torch.zeros(rows, 1, dtype=torch.bfloat16)
+    kv = SimpleNamespace(k=None, v=None, k_scale=None, v_scale=None)
+    core = SimpleNamespace(
+        heads_q=QH,
+        heads_kv=HKV,
+        head_dim=D,
+        q_width=QH * D,
+        kv_width=HKV * D,
+        qkv_width=qkv_width,
+        attn_in_width=attn_in_width,
+        attn_in_tail_heads=attn_in_width // D - QH - HKV,
+        compress_ratio=RATIO,
+        token_topk=16,
+        one_rank=False,
+        _bound=SimpleNamespace(pools=SimpleNamespace(kv=[kv], index_cache=[None])),
+    )
+    step = SimpleNamespace(
+        num_tokens=rows,
+        stage=False,
+        attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": 1},
+        qsa=(
+            torch.zeros(rows, dtype=torch.int32),
+            torch.arange(rows, dtype=torch.int32),
+            torch.ones(rows, dtype=torch.int32),
+            torch.ones(rows, dtype=torch.int32),
+            torch.zeros(rows, 4, dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+            torch.zeros(2, 1, dtype=torch.int32),
+            TPB,
+            None,
+            True,
+        ),
+        live_cols=1,
+        nvfp4_context=None,
+        fp8_groups=None,
+        fp8_pages=None,
+    )
+    target = object.__new__(M.PrefillTarget)
+    target.core = core
+    target._layers = [SimpleNamespace()]
+    target._step = step
+    target._kv_probe = None
+
+    seen_q = []
+    monkeypatch.setattr(M, "_index_plane", lambda *a, **kw: None)
+    monkeypatch.setattr(M, "_store_kv", lambda *a, **kw: None)
+    monkeypatch.setattr(M, "_index_query", lambda *a, **kw: index_scratch)
+    monkeypatch.setattr(M, "_score_and_select", lambda *a, **kw: None)
+
+    def fake_sparse_gqa(c, kv_, q, *a, **kw):
+        seen_q.append((q.data_ptr(), q.stride(0)))
+        return torch.zeros(q.shape[0], c.heads_q, c.head_dim, dtype=q.dtype)
+
+    monkeypatch.setattr(M, "_sparse_gqa", fake_sparse_gqa)
+    target._attention_core(proj, proj_qkv, index_scratch, attn_out, 0)
+    assert seen_q
+    ptr0, stride0 = seen_q[0]
+    if expect_view:
+        assert ptr0 == proj.data_ptr() and stride0 == proj.stride(0)
+    else:
+        assert ptr0 == proj_qkv.data_ptr() and stride0 == proj_qkv.stride(0)

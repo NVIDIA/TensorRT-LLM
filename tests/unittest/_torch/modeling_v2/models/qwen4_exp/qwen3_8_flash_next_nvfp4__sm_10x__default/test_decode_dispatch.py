@@ -546,31 +546,42 @@ def _bitmap_operands(rows, dtype=torch.float8_e4m3fn, gate_cols=24 * 256):
     return kv, q, bt, sel, req, gate
 
 
+@pytest.mark.parametrize("split_plan", ["0", None], ids=["split_plan_off", "split_plan_default"])
 @pytest.mark.parametrize(
-    "rows, floor, trunk, takes, expected",
+    "rows, floor, trunk, takes, expected_off, expected_on",
     [
-        (32, 8, True, True, ("bitmap", True, 4, 8)),  # 8 requests of 4 at the front's floor
-        (8, 2, True, True, ("bitmap", True, 4, 2)),  # 2 requests at a floor of 2 (caps 3-7)
-        (28, 8, True, True, ("splitk", True, None)),  # 7 requests: below the floor
-        (128, 32, True, True, ("bitmap", True, 4, 8)),  # a floor past the op's asks it for 8
-        (160, 8, True, True, ("bitmap", True, 4, 8)),  # 40 requests: the ceiling
-        (164, 8, True, True, ("grouped", True, 4)),  # 41 requests: the row table's grouped kernel
-        (32, 8, False, True, ("splitk", True, None)),  # the draft layer keeps the row table
-        (32, 8, True, False, ("splitk", True, None)),  # the kernel declines (plan, arch)
-        (32, 0, True, True, ("splitk", True, None)),  # the switch off
+        (32, 8, True, True, ("bitmap", True, 4, 8), ("bitmap", True, 4, 8)),
+        (8, 2, True, True, ("bitmap", True, 4, 2), ("bitmap", True, 4, 2)),
+        (28, 8, True, True, ("splitk", True, None), ("splitk", True, None)),
+        (128, 32, True, True, ("bitmap", True, 4, 8), ("bitmap", True, 4, 8)),
+        (160, 8, True, True, ("bitmap", True, 4, 8), ("bitmap", True, 4, 8)),
+        (164, 8, True, True, ("grouped", True, 4), ("bitmap", True, 4, 8)),
+        (304, 8, True, True, ("grouped", True, 4), ("bitmap", True, 4, 8)),
+        (308, 8, True, True, ("grouped", True, 4), ("grouped", True, 4)),
+        (32, 8, False, True, ("splitk", True, None), ("splitk", True, None)),
+        (32, 8, True, False, ("splitk", True, None), ("splitk", True, None)),
+        (32, 0, True, True, ("splitk", True, None), ("splitk", True, None)),
     ],
 )
-def test_sparse_gqa_bitmap_dispatch(monkeypatch, rows, floor, trunk, takes, expected):
+def test_sparse_gqa_bitmap_dispatch(
+    monkeypatch, split_plan, rows, floor, trunk, takes, expected_off, expected_on
+):
     """`DP_GQA_BITMAP_ENV`: the trunk's verify step takes the bitmap-union kernel from its floor
-    of requests to `_BITMAP_MAX_REQUESTS` where the kernel's plan takes the call; below and above
-    it, off the trunk and where it declines, the row table decides as before (split-K, or the
-    grouped kernel from the core's 32 requests)."""
+    of requests to `_BITMAP_MAX_REQUESTS` (40 without split-plan, 76 with default-on split-plan)
+    where the kernel's plan takes the call; below and above it, off the trunk and where it
+    declines, the row table decides as before (split-K, or the grouped kernel from 32 requests)."""
+    if split_plan is None:
+        monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", raising=False)
+        expected, cap = expected_on, 304
+    else:
+        monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", split_plan)
+        expected, cap = expected_off, 160
     calls, asked = _bitmap_case(monkeypatch, takes)
     core = SimpleNamespace(**{**vars(CORE), "dp_gqa_bitmap": floor, "dp_gqa_min_requests": 32})
     kv, q, bt, sel, req, gate = _bitmap_operands(rows)
     out = M._sparse_gqa_decode(core, kv, q, bt, sel, req, 32, gate, 4, trunk=trunk)
     assert out == expected[0] and calls == [expected]
-    if expected[0] == "bitmap" or (floor and trunk and floor * 4 <= rows <= 160):
+    if expected[0] == "bitmap" or (floor and trunk and floor * 4 <= rows <= cap):
         assert asked == [min(floor, 8)]
 
 
@@ -959,3 +970,42 @@ def test_index_key_fp8_every_score_call_is_routed():
         name for name, calls in _calls_by_function() if any(c in _BF16_SCORE_KERNELS for c in calls)
     }
     assert callers == {"_index_scores", "_decode_index_scores"}
+
+
+@pytest.mark.cpu_only
+def test_unset_default_on_switches_log_no_warning_when_inapplicable(monkeypatch):
+    warned = []
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    for env in (
+        M.TEP_INDEX_PREFETCH_ENV,
+        M.TEP_GQA_E4M3_ENV,
+        M.DP_GQA_BITMAP_ENV,
+        M.DP_DRAFT_GQA_GROUPED1_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(M.torch.cuda, "get_device_capability", lambda *a: (10, 0))
+    core = SimpleNamespace(
+        tep_fast=False,
+        one_rank=True,
+        dp_size=1,
+        index_key_fp8=False,
+        compress_ratio=4,
+        heads_q=24,
+        heads_kv=2,
+        head_dim=256,
+        mapping=SimpleNamespace(world_size=1, tp_size=1),
+    )
+    assert M._tep_index_prefetch(core) is False
+    assert M._tep_gqa_e4m3(core, torch.device("cpu")) is False
+    assert M._dp_gqa_bitmap(core) == 0
+    assert M._dp_draft_gqa_g1(core) is False
+    assert warned == []
+
+
+@pytest.mark.cpu_only
+def test_dp_hicap_preserves_wide384_verify_head_ceiling(monkeypatch):
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 96)})
+    lo, hi = M._DP_HEAD_SHARD_REQUESTS["verify"]
+    lo = min(lo, M._DP_HICAP_HEAD_VERIFY[0])
+    hi = max(hi, M._DP_HICAP_HEAD_VERIFY[1])
+    assert (lo, hi) == (1, 96)

@@ -75,3 +75,37 @@ def test_shared_expert(monkeypatch, tep_proj, decode, rows, expected):
     L = SimpleNamespace(sh_gu_g=None, sh_gug=None, sh_dn=None)
     shared, gate = M._shared_expert(core, torch.zeros(rows, 8), L, object() if decode else None)
     assert calls == expected and gate.shape == (rows, 1)
+
+
+# ---- `TEP_PROJ_ROWS32_ENV`: the same projections at 17-32 rows ----
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, tep_proj, expected, warns",
+    [
+        (None, True, True, False),
+        ("0", True, False, False),
+        ("1", True, True, False),
+        ("1", False, False, True),
+    ],
+)
+def test_rows32_switch(monkeypatch, value, tep_proj, expected, warns):
+    warned = []
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    if value is None:
+        monkeypatch.delenv(M.TEP_PROJ_ROWS32_ENV, raising=False)
+    else:
+        monkeypatch.setenv(M.TEP_PROJ_ROWS32_ENV, value)
+    assert M._tep_proj_rows32(SimpleNamespace(tep_proj=tep_proj)) is expected
+    assert bool(warned) is warns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rows, k, expected", [(4, 1536, "gemv"), (20, 1536, 3), (32, 2560, 3)])
+def test_wide32_projection(monkeypatch, rows, k, expected):
+    calls = []
+    monkeypatch.setattr(M, "bf16_gemv_pdl", lambda a, b, pdl: calls.append("gemv"))
+    monkeypatch.setattr(M, "low_m_bf16_mm", lambda a, b, pdl, wide=0: calls.append(wide))
+    M._tep_wide32_projection(torch.zeros(rows, k), torch.zeros(k, 2560))
+    assert calls == [expected]

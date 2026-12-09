@@ -192,6 +192,74 @@ def test_graph_replay_after_warmup() -> None:
             _compare(out, op.reference(a, b))
 
 
+#: `(M, N, K, wide, branch)`: the rows `wide` 3 / 4 add at 17..32 (`_WIDE32`) and those
+#: they leave alone.
+_WIDE32_PINS = (
+    (17, 4352, 2560, 3, "splitk"),
+    (20, 4120, 2560, 3, "splitk"),
+    (32, 2560, 1536, 3, "splitk"),
+    (24, 1288, 2560, 4, "cublas"),  # the shared expert's gate|up keeps cuBLAS
+    (20, 2560, 640, 4, "cublas"),  # the shared expert's down projection keeps cuBLAS
+    (20, 2560, 2560, 4, "cublas"),  # the PLE projections keep cuBLAS
+    (33, 4352, 2560, 3, "cublas"),  # past WIDE32_MAX_ROWS
+    (20, 4352, 2560, 1, "splitk"),  # wide 1 serves up to WIDE_MAX_ROWS=32 for tep4/tep8
+    (24, 1296, 2560, 2, "cublas"),  # wide 2 default-tactic branch stops at 16 rows
+)
+
+
+def test_plan_pins_the_wide32_rows() -> None:
+    picked = [(m, n, k, w, want, plan(m, n, k, w).kind) for m, n, k, w, want in _WIDE32_PINS]
+    wrong = [p for p in picked if p[4] != p[5]]
+    assert not wrong, f"(M, N, K, wide, pinned, picked): {wrong}"
+    # wide 3 pins the no-split 9-stage tactic at 17..32 rows, distinct from wide 1's split-2 tactic.
+    assert plan(20, 4352, 2560, 3).tactic != plan(20, 4352, 2560, 1).tactic
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 9, 12, 16])
+@pytest.mark.parametrize(
+    "nk", [(4352, 2560), (4120, 2560), (2560, 1536), (1288, 2560), (1296, 2560), (2560, 640)]
+)
+def test_plan_wide32_keeps_the_rows_up_to_16(m, nk) -> None:
+    """`wide` 3 / 4 change nothing at up to 16 rows: they are `wide` 1 / 2 there."""
+    assert plan(m, *nk, 3) == plan(m, *nk, 1)
+    assert plan(m, *nk, 4) == plan(m, *nk, 2)
+
+
+@pytest.mark.parametrize("m", [17, 20, 24, 28, 32])
+def test_wide32_rows_eager_and_replayed(m) -> None:
+    """The `_WIDE32` rows of a tep4 step (attention and GDN input, o / GDN out) in one chain:
+    eagerly within the band of the fp32 reference, then captured with PDL and replayed over
+    fresh activations; the replay is bitwise the eager call on the same activations (same
+    kernel, same tactic, one fixed summation order)."""
+    pdl = True
+    shapes = [((4352, 2560), 3), ((4120, 2560), 3), ((2560, 1536), 3)]
+    assert all(plan(m, n, k, w).kind == "splitk" for (n, k), w in shapes)
+    ins = [_build(m, n, k, seed=1000 + 10 * m + i) for i, ((n, k), _) in enumerate(shapes)]
+    eager = [op(a, b, pdl, w) for (a, b), (_, w) in zip(ins, shapes)]
+    torch.cuda.synchronize()
+    for (a, b), out in zip(ins, eager):
+        _compare(out, op.reference(a, b))
+    static = [a.clone() for a, _ in ins]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            [op(a, b, pdl, w) for a, (_, b), (_, w) in zip(static, ins, shapes)]
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = [op(a, b, pdl, w) for a, (_, b), (_, w) in zip(static, ins, shapes)]
+    for trial in range(3):
+        g = torch.Generator(device="cuda").manual_seed(200 + trial)
+        for a in static:
+            a.copy_(torch.randn(a.shape, generator=g, device="cuda").to(a.dtype))
+        graph.replay()
+        torch.cuda.synchronize()
+        for a, (_, b), (_, w), out in zip(static, ins, shapes, outs):
+            _compare(out, op.reference(a, b))
+            assert torch.equal(out, op(a, b, pdl, w))
+
+
 def _padded(m, n, k):
     """A row-padded mat_a and a column-padded mat_b: dense along K, leading
     dimension 2K. Both are views a caller gets by slicing a wider tensor."""

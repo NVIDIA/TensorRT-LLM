@@ -175,6 +175,7 @@ l0_gb300:
   # qwen4_exp family, pre-merge: the tep4 fused MoE finalize all-reduce against its reference,
   # 4 ranks, one rank held back before each graph replay.
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_finalize_allreduce.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_tp_sum_lamport.py
   # Qwen3.5 TP decode: KV-replica FP8 decode (TP2 / TP4), the MNNVL all-reduce + RMSNorm kernels and the LL TP
   # exchanges (sampling, RoPE gather, group merge) at group sizes 2 and 4.
   - unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py

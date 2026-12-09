@@ -56,7 +56,10 @@ def _arm(monkeypatch, value="1", rank=True, pdl=True, comm="lamport_step", fail=
 
 
 @pytest.mark.cpu_only
-def test_off_by_default(monkeypatch):
+def test_default_on_and_opt_out(monkeypatch):
+    compiled, warned = _arm(monkeypatch, None)
+    assert M._moe_site_release_build(_core(), torch.device("cpu")) is True
+    assert compiled and not warned
     compiled, warned = _arm(monkeypatch, "0")
     assert M._moe_site_release_build(_core(), torch.device("cpu")) is False
     compiled, warned = _arm(monkeypatch, "0")
