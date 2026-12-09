@@ -80,7 +80,7 @@ def prepare_chat_request(request: "ChatCompletionRequest", res: RenderResources)
 
     ensure_request_chat_template_allowed(request, res.allow_request_chat_template)
     extension = res.extension
-    extension.apply_chat_extensions(request)
+    extension.apply_chat_extensions_with_resources(request, res)
     if request.tool_choice == "required" and extension.required_tool_choice_mode() is None:
         # Schema-accepting "required" everywhere but enforcing it only for models
         # whose extension allows it would silently degrade to "auto" elsewhere;

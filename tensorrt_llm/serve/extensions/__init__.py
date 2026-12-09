@@ -35,6 +35,7 @@ from . import (
     mistral_native,
     musespark,
     nemotron,
+    qwen4,
 )
 
 __all__ = [
@@ -47,4 +48,5 @@ __all__ = [
     "mistral_native",
     "musespark",
     "nemotron",
+    "qwen4",
 ]

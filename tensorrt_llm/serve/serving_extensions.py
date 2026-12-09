@@ -232,6 +232,10 @@ class ServingExtension:
         """
         return messages
 
+    def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
+        """Like :meth:`apply_chat_extensions`, with render resources ``res`` when needed."""
+        self.apply_chat_extensions(request)
+
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None

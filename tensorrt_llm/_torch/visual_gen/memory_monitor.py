@@ -69,10 +69,15 @@ class WorkerMemoryMonitor:
         self._token = providers.begin_executor()
         try:
             # Loading and warmup may run allocations out of memory and catch
-            # the error, as LLM startup does, so nothing is reported meanwhile.
+            # the error, as LLM startup does, so serving reports stay suspended
+            # while startup_snapshot_window retains fault-time OOM snapshots for
+            # escaping load/warmup failures.
             with (
                 providers.building_executor(self._token),
                 triggers.suspend_reporting(),
+                triggers.startup_snapshot_window(self._rank)
+                if self.monitored
+                else contextlib.nullcontext(),
                 tagging.startup_window(self._rank),
                 tagging.tag(_LOAD_STEP),
             ):

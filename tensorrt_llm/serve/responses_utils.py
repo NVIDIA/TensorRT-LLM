@@ -1751,6 +1751,7 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    thinking_budget_processor: bool = True,
 ) -> tuple[PromptInputs, SamplingParams]:
     # Strip any client-supplied extra field so only server hooks can exempt keys.
     _strip_client_injected_chat_template_kwargs(request)
@@ -1818,11 +1819,12 @@ async def request_preprocess(
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
-    add_thinking_budget_logits_processor(
-        sampling_params,
-        reasoning_parser=reasoning_parser,
-        tokenizer=tokenizer,
-    )
+    if thinking_budget_processor:
+        add_thinking_budget_logits_processor(
+            sampling_params,
+            reasoning_parser=reasoning_parser,
+            tokenizer=tokenizer,
+        )
     return input_tokens, sampling_params
 
 
