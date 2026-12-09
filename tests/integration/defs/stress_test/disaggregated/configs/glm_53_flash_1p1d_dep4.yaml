@@ -17,6 +17,8 @@ timeouts:
 
 # Overrides of the tested GLM-5.3-Flash FP8 attention-DP recipe.
 worker_config:
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
   tensor_parallel_size: 4
   moe_expert_parallel_size: 4
   enable_attention_dp: true
