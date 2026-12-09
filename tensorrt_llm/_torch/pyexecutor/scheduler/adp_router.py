@@ -931,17 +931,19 @@ class DefaultADPRouter(ADPRouter):
         # never join decode CUDA graphs, and multi-return child requests expand
         # 1 + len(child_req_ids) rows onto the selected rank so counting one
         # queue item per placement can push the shared decode bucket larger.
-        round_has_context_only_or_children = any(
-            _is_context_only_request(item) or _has_child_requests(item) for item in new_requests
-        ) or any(
-            _is_context_only_request(item) or _has_child_requests(item)
-            for reqs in all_ranks_new_requests.values()
-            for item in reqs
-        )
+        # Short-circuit on ``sizes`` and the captured-size bound first so the
+        # disabled default path avoids scanning the batch.
         use_graph_bucket = (
             bool(sizes)
             and max(expected_num_active_requests, max(all_ranks_num_active_requests)) <= sizes[-1]
-            and not round_has_context_only_or_children
+            and not any(
+                _is_context_only_request(item) or _has_child_requests(item) for item in new_requests
+            )
+            and not any(
+                _is_context_only_request(item) or _has_child_requests(item)
+                for reqs in all_ranks_new_requests.values()
+                for item in reqs
+            )
         )
 
         def bucket(num_requests: int) -> int:
