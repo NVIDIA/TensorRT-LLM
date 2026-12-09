@@ -171,10 +171,8 @@ def _video_decode_limit(
 class _DecodedVideoReservation:
     """One decode's charge against a `_DecodedVideoBudget`."""
 
-    def __init__(self, budget: "_DecodedVideoBudget", nbytes: int) -> None:
+    def __init__(self, budget: "_DecodedVideoBudget") -> None:
         self._budget = budget
-        self._nbytes = nbytes
-        self._active = True
 
     def check_cancelled(self) -> None:
         self._budget.check_cancelled()
@@ -183,20 +181,20 @@ class _DecodedVideoReservation:
         pass
 
     def commit(self, retained_bytes: int) -> None:
-        self._active = False
+        pass
 
     def release(self) -> None:
-        if self._active:
-            self._active = False
-            self._budget._refund(self._nbytes)
+        pass
 
 
 class _DecodedVideoBudget:
     """Caps the decoded video data of all videos in one request.
 
-    A reservation is charged its peak bytes and stays charged unless its decode
-    fails, so whether a request fits does not depend on decode order. After
-    `cancel`, new reservations and the checks of running decodes raise.
+    A reservation stays charged its peak bytes for the rest of the request, so
+    whether a request fits does not depend on decode order. This includes a
+    failed decode, whose error can keep its buffers alive until the request
+    fails. After `cancel`, new reservations and the checks of running decodes
+    raise.
     """
 
     def __init__(self, limit_bytes: int) -> None:
@@ -215,7 +213,7 @@ class _DecodedVideoBudget:
                     f"{self._limit_bytes} bytes. The server sets this limit "
                     "with `--media_io_kwargs` `video.max_decoded_frame_bytes`.")
             self._charged_bytes += peak_bytes
-        return _DecodedVideoReservation(self, peak_bytes)
+        return _DecodedVideoReservation(self)
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -223,10 +221,6 @@ class _DecodedVideoBudget:
     def check_cancelled(self) -> None:
         if self._cancelled:
             raise ValueError("The request's media loading was cancelled.")
-
-    def _refund(self, nbytes: int) -> None:
-        with self._lock:
-            self._charged_bytes -= nbytes
 
 
 def mm_embeds_max_bytes() -> int:

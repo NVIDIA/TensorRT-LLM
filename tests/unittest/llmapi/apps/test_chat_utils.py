@@ -822,13 +822,11 @@ class TestRequestVideoDecodeBudget:
     # The budget's error, which names the server setting.
     LIMIT_ERROR = r"for this request would exceed \d+ bytes\..*`video\.max_decoded_frame_bytes`"
 
-    def test_only_failed_decodes_are_refunded(self) -> None:
+    def test_charges_last_for_the_request(self) -> None:
         budget = _chat_utils._DecodedVideoBudget(100)
-        committed = budget.reserve(60, 30)
-        committed.commit(30)
-        committed.release()
-        budget.reserve(40, 40).release()
-        budget.reserve(40, 40)
+        budget.reserve(60, 30).commit(30)
+        budget.reserve(30, 30).release()
+        budget.reserve(10, 10)
         with pytest.raises(ValueError, match="would exceed 100 bytes"):
             budget.reserve(1, 1)
 
