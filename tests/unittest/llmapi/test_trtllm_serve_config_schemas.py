@@ -295,7 +295,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
         # model_dump() writes the float field as 4.0.
         (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
-        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=3.75), False),
         (
             generator.DISAGG_SCHEMA,
             _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
@@ -430,6 +431,10 @@ _COLD_PAGE_FORMAT_CASES = [
                     "quant_attention_config": {
                         "algorithm": "deco_attention",
                         "v_dtype": "nvfp4",
+                        "q_channels": 48,
+                        "k_channels": 16,
+                        "q_sample_rate": 0.01,
+                        "min_sample_rows": 128,
                     },
                 }
             },
@@ -738,6 +743,95 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+_DECO_FIELD_CASES = [
+    ({"basis": "shared"}, False),
+    ({"basis": "separate"}, False),
+    ({"visual_weight": 0.7}, False),
+    ({"min_sample_rows": None}, False),
+    ({"v_dtype": None}, False),
+    ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
+    ({"v_dtype": "auto"}, False),
+    ({"min_sample_rows": 0}, False),
+    ({"min_sample_rows": True}, False),
+    ({"q_sample_rate": True}, False),
+    ({"k_channels": "16"}, False),
+    ({"q_channels": 16, "k_channels": 112}, True),
+    ({"q_channels": 40}, False),
+    ({"q_channels": None, "k_channels": 64}, True),
+]
+
+
+@pytest.mark.parametrize(
+    ("attention_config", "valid", "yaml_text"),
+    [
+        (
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"algorithm": "deco_attention", **fields},
+            },
+            valid,
+            None,
+        )
+        for fields, valid in _DECO_FIELD_CASES
+    ]
+    + [
+        pytest.param(
+            {"quant_attention_config": {"q_channels": 32}},
+            False,
+            None,
+            id="channels_without_algorithm",
+        ),
+        pytest.param(
+            {"quant_attention_config": {"deco_attention": True}},
+            False,
+            None,
+            id="deco_flag_without_algorithm",
+        ),
+        # PyYAML reads an exponent without a dot as a string. safe_dump never writes such a literal.
+        pytest.param(
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {
+                    "algorithm": "deco_attention",
+                    "q_sample_rate": 5e-3,
+                    "k_sample_rate": 1e-2,
+                },
+            },
+            True,
+            "attention_config:\n"
+            "  backend: CUTEDSL\n"
+            "  quant_attention_config:\n"
+            "    algorithm: deco_attention\n"
+            "    q_sample_rate: 5e-3\n"
+            "    k_sample_rate: 1e-2\n",
+            id="exponent_literals",
+        ),
+    ],
+)
+def test_visual_gen_deco_schema_matches_runtime(
+    schemas: dict[str, dict],
+    attention_config: dict,
+    valid: bool,
+    yaml_text: str | None,
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"attention_config": attention_config}
+    yaml_file = tmp_path / "config.yml"
+    yaml_file.write_text(yaml_text or yaml.safe_dump(config))
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs.from_yaml(yaml_file)
+        with pytest.raises(ValidationError):
+            VisualGenArgs.model_validate(config)
 
 
 @pytest.mark.parametrize(
@@ -1193,6 +1287,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
     [
         ({"num_slots": 288}, True),
         ({"mode": "standard", "num_slots": 288, "layer_updates_per_iter": 1}, True),
+        # A negative count is neither static nor online EPLB.
+        ({"num_slots": 288, "layer_updates_per_iter": -1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 4}, True),
         (
             {"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "shared_banks"},

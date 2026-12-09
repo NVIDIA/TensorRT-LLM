@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Key-sharded decode Top-K of the helix8 target: the pack and merge entries, and the workspace builder.
+"""Key-sharded decode Top-K under Helix CP: the pack and merge entries, the workspace builder and
+the group wait. The helix8 target and the general targets' Helix path (``helix.py``) call them.
 
 Under helix CP each rank scores only its own pages of every sequence (the paged logits entry writes
 them into ``ws.local_logits``), takes its local Top-``local_k`` (``rubin_topk_decode_cute`` into
@@ -11,8 +12,9 @@ them into ``ws.local_logits``), takes its local Top-``local_k`` (``rubin_topk_de
   as local token indices, their counts and, with per-token bounds, the combine mask.
 
 The workspace is symmetric memory over the CP group, so ``rubin_dsa_key_shard_ws`` (a builder, not
-an entry) allocates it once, collectively, in ``post_load_weights`` and outside any CUDA graph
-capture. Every launch takes it as an argument.
+an entry) allocates it once, collectively, at the group's first decode step and outside any CUDA
+graph capture. Every launch takes it as an argument. ``rubin_dsa_key_shard_sync`` (not an entry
+either) is the group's host-side wait.
 """
 
 from __future__ import annotations
@@ -22,8 +24,7 @@ from typing import Any, List, Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-
-from ...kernels.attention.rubin_dsa_key_shard import (
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
     KEY_SHARD_TOKENS_PER_BLOCK,
     KeyShardWorkspace,
     key_shard_bytes_needed,
@@ -292,3 +293,19 @@ def rubin_dsa_key_shard_ws(
         owner=(handle, comm),
         mapping=mapping,
     )
+
+
+def rubin_dsa_key_shard_sync(ws: KeyShardWorkspace) -> None:
+    """Return once every rank of ``ws``'s group has made this call. Collective, on the host and
+    outside CUDA graph capture.
+
+    The merge kernel waits for its peers' pushes inside a bounded spin. A caller whose ranks may
+    reach a merge at very different times (a kernel compiled on first use) makes this call before
+    it, so that wait happens here. A workspace over plain local buffers (one process emulating the
+    group) has no peers to wait for.
+    """
+    if ws.owner is None:
+        return
+    from tensorrt_llm._torch.distributed.ops import _mnnvl_workspace_all_succeeded
+
+    _mnnvl_workspace_all_succeeded(ws.owner[1], True)

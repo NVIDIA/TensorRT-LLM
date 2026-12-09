@@ -5398,7 +5398,7 @@ def test_recurrent_state_managers_allow_only_a_full_reprefill_tail(
         pytest.skip("requires CUDA")
     torch.cuda.init()
 
-    with patch.object(KVCacheManagerV2, "_has_recurrent_state", has_recurrent_state):
+    with patch.object(KVCacheManagerV2, "keeps_recurrent_state", has_recurrent_state):
         manager = _make_spec_recompute_manager("all_reusable", context_recompute_tail=6)
         try:
             assert manager._spec_recompute_tail == expected_tail

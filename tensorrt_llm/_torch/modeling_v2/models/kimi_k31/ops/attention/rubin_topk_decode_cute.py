@@ -22,7 +22,7 @@ class RubinTopkDecodeCute(OpWrapper):
     the kernel picks any. ``logits`` FP32 ``[R, >= n_r]`` with unit column stride; ``row_lens``
     int32; ``indices`` int32 ``[R, k]``, written in place and returned."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="helix8 key shard b16 k5: 96 rows of about 1/8 of 24k keys, local Top-512",
@@ -39,7 +39,8 @@ class RubinTopkDecodeCute(OpWrapper):
     )
     note = """
     ``trtllm::cute_dsl_indexer_topk_decode`` (engine). The test compares each row's selected
-    values (a multiset), since the kernel may resolve boundary ties either way.
+    values (a multiset), since the kernel may resolve boundary ties either way. ARCHS lists what
+    was driven: sm_103 (GB300) and sm_107 (VR200).
     """
 
     def __call__(

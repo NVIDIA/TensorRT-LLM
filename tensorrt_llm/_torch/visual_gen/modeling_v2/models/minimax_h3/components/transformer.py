@@ -17,7 +17,7 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Optional
 
@@ -34,6 +34,8 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 from ....catalog.attention import KeyPadding
 from ..kernels.fused_adaln import h3_adaln_supported
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
+from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
+from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
 from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
@@ -64,18 +66,152 @@ class MiniMaxH3TransformerOutput:
     audio_sample: torch.Tensor
 
 
+def _tensor_version(t: torch.Tensor) -> int | None:
+    if t.is_inference():
+        return None
+    try:
+        return t._version
+    except RuntimeError:
+        return None
+
+
+@dataclass
+class MiniMaxH3LayoutInfo:
+    """Pre-validated request-static packed-sequence layout metadata.
+
+    Hoists per-step ``token_tags``/``timestep_indices`` range checks and padding scans
+    out of the denoising loop and detects contiguous T2VA/FL2VA segments so packing
+    and output slicing avoid ``new_zeros`` + ``index_copy`` + full-sequence casts.
+    """
+
+    sequence_length: int
+    token_tags: torch.Tensor
+    token_tags_version: int | None
+    token_tags_nonneg: torch.Tensor
+    video_indices: torch.Tensor
+    video_indices_version: int | None
+    audio_indices: torch.Tensor
+    audio_indices_version: int | None
+    text_indices: torch.Tensor
+    text_indices_version: int | None
+    has_existing_padding: bool
+    valid_seq_len_if_padded: Optional[int]
+    has_interior_padding: bool
+    pack_kind: Optional[str]
+    n_text: int
+    n_audio: int
+    n_video: int
+    n_cond_video: int
+    validated_timesteps: dict[
+        tuple[int, int], tuple[torch.Tensor, torch.Tensor, int | None, int | None]
+    ]
+    adaln_indices_i32: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
+
+    def matches_layout(
+        self,
+        sequence_length: int,
+        token_tags: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        text_indices: torch.Tensor,
+    ) -> bool:
+        return (
+            self.sequence_length == sequence_length
+            and token_tags is self.token_tags
+            and _tensor_version(token_tags) == self.token_tags_version
+            and video_indices is self.video_indices
+            and _tensor_version(video_indices) == self.video_indices_version
+            and audio_indices is self.audio_indices
+            and _tensor_version(audio_indices) == self.audio_indices_version
+            and text_indices is self.text_indices
+            and _tensor_version(text_indices) == self.text_indices_version
+        )
+
+    def has_validated_timesteps(
+        self, timestep_indices: torch.Tensor, conditioning_timesteps: torch.Tensor
+    ) -> bool:
+        entry = self.validated_timesteps.get((id(timestep_indices), id(conditioning_timesteps)))
+        if entry is None:
+            return False
+        ts_idx, cond_ts, idx_ver, cond_ver = entry
+        return (
+            timestep_indices is ts_idx
+            and conditioning_timesteps is cond_ts
+            and _tensor_version(timestep_indices) == idx_ver
+            and _tensor_version(conditioning_timesteps) == cond_ver
+        )
+
+    def get_adaln_indices_i32(
+        self, timestep_indices: torch.Tensor, conditioning_timesteps: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        if not self.has_validated_timesteps(timestep_indices, conditioning_timesteps):
+            return None
+        return self.adaln_indices_i32.get((id(timestep_indices), id(conditioning_timesteps)))
+
+
+def _is_contiguous_arange(indices_cpu: torch.Tensor, start: int, length: int) -> bool:
+    if indices_cpu.ndim != 1 or indices_cpu.numel() != length:
+        return False
+    if length == 0:
+        return True
+    return bool(
+        torch.equal(indices_cpu, torch.arange(start, start + length, dtype=indices_cpu.dtype))
+    )
+
+
+def _detect_contiguous_pack_layout(
+    sequence_length: int,
+    has_existing_padding: bool,
+    cpu_video_indices: torch.Tensor,
+    cpu_audio_indices: torch.Tensor,
+    cpu_text_indices: torch.Tensor,
+    num_condition_video_rows: int = 0,
+) -> tuple[Optional[str], int, int, int, int]:
+    n_text = int(cpu_text_indices.numel())
+    n_audio = int(cpu_audio_indices.numel())
+    n_video = int(cpu_video_indices.numel())
+    if has_existing_padding or n_text + n_audio + n_video != sequence_length:
+        return None, n_text, n_audio, n_video, 0
+    if (
+        _is_contiguous_arange(cpu_text_indices, 0, n_text)
+        and _is_contiguous_arange(cpu_audio_indices, n_text, n_audio)
+        and _is_contiguous_arange(cpu_video_indices, n_text + n_audio, n_video)
+    ):
+        return "t2va", n_text, n_audio, n_video, 0
+    if 0 < num_condition_video_rows <= n_video:
+        c = num_condition_video_rows
+        if (
+            _is_contiguous_arange(cpu_text_indices, 0, n_text)
+            and _is_contiguous_arange(cpu_video_indices[:c], n_text, c)
+            and _is_contiguous_arange(cpu_audio_indices, n_text + c, n_audio)
+            and _is_contiguous_arange(cpu_video_indices[c:], n_text + c + n_audio, n_video - c)
+        ):
+            return "fl2va", n_text, n_audio, n_video, c
+    return None, n_text, n_audio, n_video, 0
+
+
 @dataclass
 class MiniMaxH3StaticContext:
     """Lossless request-static transformer inputs reusable across denoise steps."""
 
     text_embeds: torch.Tensor
     rotary_emb: tuple[torch.Tensor, torch.Tensor]
+    layout_info: Optional[MiniMaxH3LayoutInfo] = None
 
     @property
     def sequence_length(self) -> int:
         """Return the packed sequence length represented by the cached RoPE."""
 
         return self.rotary_emb[0].shape[0]
+
+
+@dataclass
+class MiniMaxH3StepAdaLN:
+    """Precomputed AdaLN modulation tables for one denoising step."""
+
+    temb: torch.Tensor
+    block_mods: tuple[torch.Tensor, ...]
+    norm_out_mod: torch.Tensor
 
 
 def _norm_2d(norm: RMSNorm, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -147,14 +283,82 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
             tensor_parallel_mode=None,
             reduce_output=False,
         )
+        self._fused_adaln = model_config.extra_attrs.get(
+            "workflow", "fl2va"
+        ) != "ref2va" and h3_adaln_supported(hidden_size, model_config.torch_dtype)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         temb: torch.Tensor,
         timestep_indices: torch.Tensor,
+        precomputed_mod: Optional[torch.Tensor] = None,
+        *,
+        prev_residual_add: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
-        shift, scale = self.linear(F.silu(temb).to(self.linear.dtype)).chunk(2, dim=-1)
+        mod_out = (
+            precomputed_mod
+            if precomputed_mod is not None
+            else self.linear(F.silu(temb).to(self.linear.dtype))
+        )
+        if prev_residual_add is not None:
+            prev_ff, prev_gate, adaln_indices = prev_residual_add
+            if (
+                self._fused_adaln
+                and hidden_states.numel() > 0
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_cuda
+                and self.norm.weight is not None
+                and self.norm.weight.dtype == torch.bfloat16
+                and mod_out.dtype == torch.bfloat16
+                and mod_out.ndim == 2
+                and mod_out.shape[1] == 2 * hidden_states.shape[-1]
+            ):
+                idx = (
+                    timestep_indices
+                    if timestep_indices.is_contiguous()
+                    else timestep_indices.contiguous()
+                )
+                gate_idx = (
+                    adaln_indices if adaln_indices.is_contiguous() else adaln_indices.contiguous()
+                )
+                return h3_gate_res_norm_mod_final(
+                    hidden_states,
+                    prev_ff,
+                    prev_gate,
+                    self.norm.weight,
+                    mod_out,
+                    gate_idx,
+                    idx,
+                    self.norm.variance_epsilon,
+                    1,
+                    0,
+                )
+            hidden_states = hidden_states + prev_gate.index_select(0, adaln_indices) * prev_ff
+        elif (
+            self._fused_adaln
+            and hidden_states.numel() > 0
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and self.norm.weight is not None
+            and self.norm.weight.dtype == torch.bfloat16
+            and mod_out.dtype == torch.bfloat16
+        ):
+            idx = (
+                timestep_indices
+                if timestep_indices.is_contiguous()
+                else timestep_indices.contiguous()
+            )
+            return h3_norm_mod(
+                hidden_states,
+                self.norm.weight,
+                mod_out,
+                idx,
+                self.norm.variance_epsilon,
+                1,
+                0,
+            )
+        shift, scale = mod_out.chunk(2, dim=-1)
         hidden_states = _norm_2d(self.norm, hidden_states)
         return hidden_states * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
             0, timestep_indices
@@ -352,7 +556,11 @@ class MiniMaxH3TransformerBlock(nn.Module):
         valid_seq_len: Optional[int] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        precomputed_mod: Optional[torch.Tensor] = None,
+        prev_ff_output: Optional[torch.Tensor] = None,
+        prev_gate_mlp: Optional[torch.Tensor] = None,
+        defer_mlp_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._fused_adaln and hidden_states.dtype == torch.bfloat16:
             return self._forward_fused_adaln(
                 hidden_states,
@@ -364,8 +572,22 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 valid_seq_len,
                 vsa_metadata,
                 token_tags,
+                precomputed_mod=precomputed_mod,
+                prev_ff_output=prev_ff_output,
+                prev_gate_mlp=prev_gate_mlp,
+                defer_mlp_residual=defer_mlp_residual,
             )
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(temb)
+        if prev_ff_output is not None:
+            if prev_gate_mlp is None:
+                raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
+            hidden_states = (
+                hidden_states + prev_gate_mlp.index_select(0, adaln_indices) * prev_ff_output
+            )
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            precomputed_mod.chunk(6, dim=-1)
+            if precomputed_mod is not None
+            else self.adaln_proj(temb)
+        )
 
         residual = hidden_states
         norm_hidden_states = _norm_2d(self.norm1, hidden_states)
@@ -390,6 +612,8 @@ class MiniMaxH3TransformerBlock(nn.Module):
         ff_output = self.ff(
             norm_hidden_states.reshape(-1, norm_hidden_states.shape[-1])
         ).reshape_as(norm_hidden_states)
+        if defer_mlp_residual:
+            return residual, ff_output, gate_mlp
         return residual + gate_mlp.index_select(0, adaln_indices) * ff_output
 
     def _forward_fused_adaln(
@@ -403,12 +627,38 @@ class MiniMaxH3TransformerBlock(nn.Module):
         valid_seq_len: Optional[int],
         vsa_metadata: H3VSAMetadata | None,
         token_tags: Optional[torch.Tensor],
-    ) -> torch.Tensor:
+        *,
+        precomputed_mod: Optional[torch.Tensor] = None,
+        prev_ff_output: Optional[torch.Tensor] = None,
+        prev_gate_mlp: Optional[torch.Tensor] = None,
+        defer_mlp_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_size = hidden_states.shape[-1]
-        mod = self.adaln_proj.table(temb)
-        norm_hidden_states = h3_norm_mod(
-            hidden_states, self.norm1.weight, mod, adaln_indices, self.norm1.variance_epsilon, 1, 0
-        )
+        mod = precomputed_mod if precomputed_mod is not None else self.adaln_proj.table(temb)
+        if prev_ff_output is not None:
+            if prev_gate_mlp is None:
+                raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
+            hidden_states, norm_hidden_states = h3_gate_res_norm_mod_ext(
+                hidden_states,
+                prev_ff_output,
+                prev_gate_mlp,
+                self.norm1.weight,
+                mod,
+                adaln_indices,
+                self.norm1.variance_epsilon,
+                1,
+                0,
+            )
+        else:
+            norm_hidden_states = h3_norm_mod(
+                hidden_states,
+                self.norm1.weight,
+                mod,
+                adaln_indices,
+                self.norm1.variance_epsilon,
+                1,
+                0,
+            )
         attn_output = self.attn(
             norm_hidden_states,
             rotary_emb,
@@ -433,7 +683,15 @@ class MiniMaxH3TransformerBlock(nn.Module):
             norm_hidden_states.reshape(-1, norm_hidden_states.shape[-1])
         ).reshape_as(norm_hidden_states)
         gate_mlp = mod[:, 5 * hidden_size : 6 * hidden_size]
+        if defer_mlp_residual:
+            return hidden_states, ff_output, gate_mlp
         return hidden_states + gate_mlp.index_select(0, adaln_indices) * ff_output
+
+
+def _supports_xblk_adaln(block: nn.Module) -> bool:
+    """True when ``block`` (eager or torch.compile-wrapped) supports cross-block AdaLN carry."""
+    orig = getattr(block, "_orig_mod", block)
+    return isinstance(orig, MiniMaxH3TransformerBlock) and bool(orig._fused_adaln)
 
 
 class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
@@ -648,24 +906,224 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             rotary_emb=self.rope(position_ids),
         )
 
+    def attach_layout_info(
+        self,
+        static_context: MiniMaxH3StaticContext,
+        *,
+        token_tags: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        text_indices: torch.Tensor,
+        cpu_token_tags: Optional[torch.Tensor] = None,
+        cpu_video_indices: Optional[torch.Tensor] = None,
+        cpu_audio_indices: Optional[torch.Tensor] = None,
+        cpu_text_indices: Optional[torch.Tensor] = None,
+        num_condition_video_rows: int = 0,
+        timestep_plan: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        cpu_timestep_plan: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+    ) -> MiniMaxH3LayoutInfo:
+        """Validate request-static layout tensors once on CPU and cache layout metadata."""
+        sequence_length = static_context.sequence_length
+        tags_cpu = token_tags.detach().cpu() if cpu_token_tags is None else cpu_token_tags
+        if tags_cpu.shape != (sequence_length,):
+            raise ValueError(
+                "token_tags and timestep_indices must match the packed sequence length."
+            )
+        has_existing_padding = False
+        valid_seq_len_if_padded = None
+        has_interior_padding = False
+        if tags_cpu.numel():
+            tag_min = int(tags_cpu.min().item())
+            tag_max = int(tags_cpu.max().item())
+            if tag_min < -1 or tag_max >= MINIMAX_H3_MODALITY_NUM:
+                raise ValueError("token_tags values must be one of -1, 0, 1, or 2.")
+            has_existing_padding = tag_min < 0
+            if has_existing_padding:
+                valid_seq_len_if_padded = int((tags_cpu >= 0).sum().item())
+                if sequence_length > 1:
+                    has_interior_padding = bool(((tags_cpu[:-1] < 0) & (tags_cpu[1:] >= 0)).any())
+
+        vid_cpu = video_indices.detach().cpu() if cpu_video_indices is None else cpu_video_indices
+        aud_cpu = audio_indices.detach().cpu() if cpu_audio_indices is None else cpu_audio_indices
+        txt_cpu = text_indices.detach().cpu() if cpu_text_indices is None else cpu_text_indices
+        pack_kind, n_text, n_audio, n_video, n_cond_video = _detect_contiguous_pack_layout(
+            sequence_length,
+            has_existing_padding,
+            vid_cpu,
+            aud_cpu,
+            txt_cpu,
+            num_condition_video_rows=num_condition_video_rows,
+        )
+
+        token_tags_nonneg = token_tags if not has_existing_padding else token_tags.clamp(min=0)
+        validated_timesteps: dict[
+            tuple[int, int], tuple[torch.Tensor, torch.Tensor, int | None, int | None]
+        ] = {}
+        adaln_indices_i32: dict[tuple[int, int], torch.Tensor] = {}
+        if timestep_plan is not None:
+            cpu_pairs = cpu_timestep_plan if cpu_timestep_plan is not None else timestep_plan
+            for (unique_ts, ts_idx), (cpu_unique_ts, cpu_ts_idx) in zip(
+                timestep_plan, cpu_pairs, strict=True
+            ):
+                if ts_idx.shape != (sequence_length,):
+                    raise ValueError(
+                        "token_tags and timestep_indices must match the packed sequence length."
+                    )
+                if cpu_ts_idx.numel():
+                    idx_min = int(cpu_ts_idx.min().item())
+                    idx_max = int(cpu_ts_idx.max().item())
+                    if idx_min < 0 or idx_max >= cpu_unique_ts.shape[0]:
+                        raise ValueError(
+                            "timestep_indices contains an index outside the timestep table."
+                        )
+                key = (id(ts_idx), id(unique_ts))
+                validated_timesteps[key] = (
+                    ts_idx,
+                    unique_ts,
+                    _tensor_version(ts_idx),
+                    _tensor_version(unique_ts),
+                )
+                if ts_idx.device == token_tags_nonneg.device:
+                    adaln_indices_i32[key] = (
+                        (ts_idx * MINIMAX_H3_MODALITY_NUM + token_tags_nonneg)
+                        .to(torch.int32)
+                        .contiguous()
+                    )
+
+        layout_info = MiniMaxH3LayoutInfo(
+            sequence_length=sequence_length,
+            token_tags=token_tags,
+            token_tags_version=_tensor_version(token_tags),
+            token_tags_nonneg=token_tags_nonneg,
+            video_indices=video_indices,
+            video_indices_version=_tensor_version(video_indices),
+            audio_indices=audio_indices,
+            audio_indices_version=_tensor_version(audio_indices),
+            text_indices=text_indices,
+            text_indices_version=_tensor_version(text_indices),
+            has_existing_padding=has_existing_padding,
+            valid_seq_len_if_padded=valid_seq_len_if_padded,
+            has_interior_padding=has_interior_padding,
+            pack_kind=pack_kind,
+            n_text=n_text,
+            n_audio=n_audio,
+            n_video=n_video,
+            n_cond_video=n_cond_video,
+            validated_timesteps=validated_timesteps,
+            adaln_indices_i32=adaln_indices_i32,
+        )
+        static_context.layout_info = layout_info
+        return layout_info
+
+    def prepare_adaln_plan(
+        self,
+        unique_timesteps_per_step: list[torch.Tensor],
+    ) -> Optional[list[MiniMaxH3StepAdaLN]]:
+        """Batch cross-step ``adaln_proj`` and ``norm_out`` projections once per request.
+
+        Because each step's modulation depends only on the deterministic schedule in
+        ``row_timestep_plan``, running one batched GEMM per block over all unique
+        step timesteps reads the ~26 GB of AdaLN weights once instead of once per
+        denoising step. Quantized linear layers fall back to per-step projection so
+        per-step dynamic quantization scales are unchanged.
+        """
+        if not unique_timesteps_per_step or not self.transformer_blocks:
+            return None
+        raw_blocks = [getattr(block, "_orig_mod", block) for block in self.transformer_blocks]
+        raw_norm_out = getattr(self.norm_out, "_orig_mod", self.norm_out)
+        if not all(
+            hasattr(block, "adaln_proj") and hasattr(block.adaln_proj, "linear")
+            for block in raw_blocks
+        ):
+            return None
+        if (
+            any(block.adaln_proj.linear.has_any_quant for block in raw_blocks)
+            or raw_norm_out.linear.has_any_quant
+        ):
+            return None
+        counts = [int(ts.shape[0]) for ts in unique_timesteps_per_step]
+        total_t = sum(counts)
+        if total_t == 0:
+            return None
+
+        mod_cols = 6 * self.config.hidden_size
+        # Bound cross-step modulation plan memory (50 blocks * 97 rows * 3 * 6 * 5376 BF16 ~= 895 MiB).
+        estimated_bytes = len(raw_blocks) * total_t * MINIMAX_H3_MODALITY_NUM * mod_cols * 2
+        if estimated_bytes > 1024 * 1024 * 1024:
+            return None
+
+        try:
+            per_step_temb = [
+                self.time_embedder(self.time_proj(ts).to(self.time_embedder.linear_1.weight.dtype))
+                for ts in unique_timesteps_per_step
+            ]
+            all_temb = torch.cat(per_step_temb, dim=0)
+            all_silu_fp32 = F.silu(all_temb)
+            silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+
+            def _silu_for(dtype: torch.dtype) -> torch.Tensor:
+                cached = silu_by_dtype.get(dtype)
+                if cached is None:
+                    cached = all_silu_fp32.to(dtype)
+                    silu_by_dtype[dtype] = cached
+                return cached
+
+            num_steps = len(counts)
+            step_block_mods: list[list[torch.Tensor]] = [[] for _ in range(num_steps)]
+            for raw_block in raw_blocks:
+                all_mod = raw_block.adaln_proj.linear(_silu_for(raw_block.adaln_proj.linear.dtype))
+                offset = 0
+                for step_idx, n_t in enumerate(counts):
+                    step_block_mods[step_idx].append(
+                        all_mod[offset : offset + n_t].view(n_t * MINIMAX_H3_MODALITY_NUM, mod_cols)
+                    )
+                    offset += n_t
+
+            norm_out_silu = _silu_for(raw_norm_out.linear.dtype)
+            plan: list[MiniMaxH3StepAdaLN] = []
+            offset = 0
+            for step_idx, (temb, n_t) in enumerate(zip(per_step_temb, counts, strict=True)):
+                nmod = raw_norm_out.linear(norm_out_silu[offset : offset + n_t])
+                offset += n_t
+                plan.append(
+                    MiniMaxH3StepAdaLN(
+                        temb=temb,
+                        block_mods=tuple(step_block_mods[step_idx]),
+                        norm_out_mod=nmod,
+                    )
+                )
+            return plan
+        except torch.cuda.OutOfMemoryError:
+            return None
+
     def _validate_layout(
         self,
         sequence_length: int,
         token_tags: torch.Tensor,
         timestep_indices: torch.Tensor,
         timestep: torch.Tensor,
+        *,
+        skip_token_tags: bool = False,
+        skip_timestep_indices: bool = False,
     ) -> None:
         """Range-check the packed layout; the fused AdaLN kernels gather ``mod[idx]`` without bounds checks."""
         if token_tags.shape != (sequence_length,) or timestep_indices.shape != (sequence_length,):
             raise ValueError(
                 "token_tags and timestep_indices must match the packed sequence length."
             )
-        if token_tags.numel() and (
-            token_tags.min().item() < -1 or token_tags.max().item() >= MINIMAX_H3_MODALITY_NUM
+        if (
+            not skip_token_tags
+            and token_tags.numel()
+            and (token_tags.min().item() < -1 or token_tags.max().item() >= MINIMAX_H3_MODALITY_NUM)
         ):
             raise ValueError("token_tags values must be one of -1, 0, 1, or 2.")
-        if timestep_indices.numel() and (
-            timestep_indices.min().item() < 0 or timestep_indices.max().item() >= timestep.shape[0]
+        if (
+            not skip_timestep_indices
+            and timestep_indices.numel()
+            and (
+                timestep_indices.min().item() < 0
+                or timestep_indices.max().item() >= timestep.shape[0]
+            )
         ):
             raise ValueError("timestep_indices contains an index outside the timestep table.")
 
@@ -686,6 +1144,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         return_dict: bool = True,
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
+        precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
@@ -703,7 +1162,26 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     f"position_ids must have shape [sequence_length, 3], got {list(position_ids.shape)}."
                 )
             sequence_length = position_ids.shape[0]
-        self._validate_layout(sequence_length, token_tags, timestep_indices, conditioning_timesteps)
+        layout_info: Optional[MiniMaxH3LayoutInfo] = None
+        if static_context is not None and static_context.layout_info is not None:
+            candidate_info = static_context.layout_info
+            if candidate_info.matches_layout(
+                sequence_length, token_tags, video_indices, audio_indices, text_indices
+            ):
+                layout_info = candidate_info
+
+        skip_tags = layout_info is not None
+        skip_ts = layout_info is not None and layout_info.has_validated_timesteps(
+            timestep_indices, conditioning_timesteps
+        )
+        self._validate_layout(
+            sequence_length,
+            token_tags,
+            timestep_indices,
+            conditioning_timesteps,
+            skip_token_tags=skip_tags,
+            skip_timestep_indices=skip_ts,
+        )
 
         if static_context is None:
             if encoder_hidden_states is None or position_ids is None:
@@ -724,20 +1202,84 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         video_embeds = self.proj_in(hidden_states.to(self._projection_act_dtype))
         audio_embeds = self.audio_proj_in(audio_hidden_states.to(self._projection_act_dtype))
         text_embeds = static_context.text_embeds
-        packed_hidden_states = text_embeds.new_zeros(
-            (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
-        )
-        packed_hidden_states = packed_hidden_states.index_copy(1, text_indices, text_embeds)
-        packed_hidden_states = packed_hidden_states.index_copy(
-            1, video_indices, video_embeds.to(text_embeds.dtype)
-        )
-        packed_hidden_states = packed_hidden_states.index_copy(
-            1, audio_indices, audio_embeds.to(text_embeds.dtype)
-        )
+        if (
+            layout_info is not None
+            and layout_info.pack_kind == "t2va"
+            and video_embeds.shape[1] == layout_info.n_video
+            and audio_embeds.shape[1] == layout_info.n_audio
+        ):
+            packed_hidden_states = torch.cat(
+                (
+                    text_embeds,
+                    audio_embeds.to(text_embeds.dtype),
+                    video_embeds.to(text_embeds.dtype),
+                ),
+                dim=1,
+            )
+        elif (
+            layout_info is not None
+            and layout_info.pack_kind == "fl2va"
+            and video_embeds.shape[1] == layout_info.n_video
+            and audio_embeds.shape[1] == layout_info.n_audio
+        ):
+            video_bf16 = video_embeds.to(text_embeds.dtype)
+            c = layout_info.n_cond_video
+            packed_hidden_states = torch.cat(
+                (
+                    text_embeds,
+                    video_bf16[:, :c],
+                    audio_embeds.to(text_embeds.dtype),
+                    video_bf16[:, c:],
+                ),
+                dim=1,
+            )
+        else:
+            packed_hidden_states = text_embeds.new_zeros(
+                (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
+            )
+            if not (
+                packed_hidden_states.requires_grad
+                or text_embeds.requires_grad
+                or video_embeds.requires_grad
+                or audio_embeds.requires_grad
+            ):
+                packed_hidden_states.index_copy_(1, text_indices, text_embeds)
+                packed_hidden_states.index_copy_(
+                    1, video_indices, video_embeds.to(text_embeds.dtype)
+                )
+                packed_hidden_states.index_copy_(
+                    1, audio_indices, audio_embeds.to(text_embeds.dtype)
+                )
+            else:
+                packed_hidden_states = packed_hidden_states.index_copy(1, text_indices, text_embeds)
+                packed_hidden_states = packed_hidden_states.index_copy(
+                    1, video_indices, video_embeds.to(text_embeds.dtype)
+                )
+                packed_hidden_states = packed_hidden_states.index_copy(
+                    1, audio_indices, audio_embeds.to(text_embeds.dtype)
+                )
 
-        temb = self.time_proj(conditioning_timesteps)
-        temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
-        adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags.clamp(min=0)
+        if precomputed_adaln is not None:
+            temb = precomputed_adaln.temb
+        else:
+            temb = self.time_proj(conditioning_timesteps)
+            temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+        cached_adaln_i32 = (
+            layout_info.get_adaln_indices_i32(timestep_indices, conditioning_timesteps)
+            if layout_info is not None
+            else None
+        )
+        if cached_adaln_i32 is not None:
+            adaln_indices = cached_adaln_i32
+        else:
+            token_tags_nonneg = (
+                layout_info.token_tags_nonneg
+                if layout_info is not None
+                else token_tags.clamp(min=0)
+            )
+            adaln_indices = (timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags_nonneg).to(
+                torch.int32
+            )
         rotary_emb = static_context.rotary_emb
         (
             packed_hidden_states,
@@ -757,39 +1299,108 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             self._attn_backend,
             self._supports_key_padding_mask,
             self._requires_trailing_padding,
+            has_existing_padding=(
+                layout_info.has_existing_padding if layout_info is not None else None
+            ),
+            valid_seq_len_if_padded=(
+                layout_info.valid_seq_len_if_padded if layout_info is not None else None
+            ),
+            has_interior_padding=(
+                layout_info.has_interior_padding if layout_info is not None else None
+            ),
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
         if self._uses_deco:
             attention_inputs["token_tags"] = padded_token_tags
-        for block in self.transformer_blocks:
-            packed_hidden_states = block(
+        can_defer = (
+            packed_hidden_states.dtype == torch.bfloat16
+            and len(self.transformer_blocks) >= 2
+            and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
+        )
+        pending_ff: Optional[torch.Tensor] = None
+        pending_gate: Optional[torch.Tensor] = None
+        block_mods: tuple[Optional[torch.Tensor], ...] = (
+            precomputed_adaln.block_mods
+            if precomputed_adaln is not None
+            else (None,) * len(self.transformer_blocks)
+        )
+        for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
+            block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
+            if block_mod is not None:
+                block_kwargs["precomputed_mod"] = block_mod
+            if can_defer:
+                packed_hidden_states, pending_ff, pending_gate = block(
+                    packed_hidden_states,
+                    temb,
+                    adaln_indices,
+                    rotary_emb,
+                    key_padding_mask,
+                    timestep,
+                    prev_ff_output=pending_ff,
+                    prev_gate_mlp=pending_gate,
+                    defer_mlp_residual=True,
+                    **block_kwargs,
+                )
+            else:
+                packed_hidden_states = block(
+                    packed_hidden_states,
+                    temb,
+                    adaln_indices,
+                    rotary_emb,
+                    key_padding_mask,
+                    timestep,
+                    **block_kwargs,
+                )
+
+        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
+        if pending_ff is not None:
+            packed_hidden_states = self.norm_out(
                 packed_hidden_states,
                 temb,
-                adaln_indices,
-                rotary_emb,
-                key_padding_mask,
-                timestep,
-                valid_seq_len=valid_seq_len,
-                **attention_inputs,
+                timestep_indices_for_norm,
+                precomputed_mod=norm_out_mod,
+                prev_residual_add=(pending_ff, pending_gate, adaln_indices),
             )
-
-        packed_hidden_states = self.norm_out(
-            packed_hidden_states,
-            temb,
-            timestep_indices_for_norm,
-        )
+        else:
+            packed_hidden_states = self.norm_out(
+                packed_hidden_states,
+                temb,
+                timestep_indices_for_norm,
+                precomputed_mod=norm_out_mod,
+            )
         packed_hidden_states = self.sharder.gather(
             packed_hidden_states,
             dim=1,
             unpad_to=sequence_length,
         )
-        video_output = self.proj_out(
-            packed_hidden_states.to(self._projection_act_dtype)
-        ).index_select(1, video_indices)
-        audio_output = self.audio_proj_out(
-            packed_hidden_states.to(self._projection_act_dtype)
-        ).index_select(1, audio_indices)
+        if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
+            if layout_info is not None and layout_info.pack_kind == "t2va":
+                a_start = layout_info.n_text
+                v_start = a_start + layout_info.n_audio
+                video_hidden = packed_hidden_states[:, v_start:]
+                audio_hidden = packed_hidden_states[:, a_start:v_start]
+            elif layout_info is not None and layout_info.pack_kind == "fl2va":
+                t_end = layout_info.n_text
+                a_start = t_end + layout_info.n_cond_video
+                a_end = a_start + layout_info.n_audio
+                video_hidden = torch.cat(
+                    (packed_hidden_states[:, t_end:a_start], packed_hidden_states[:, a_end:]),
+                    dim=1,
+                )
+                audio_hidden = packed_hidden_states[:, a_start:a_end]
+            else:
+                video_hidden = packed_hidden_states.index_select(1, video_indices)
+                audio_hidden = packed_hidden_states.index_select(1, audio_indices)
+            video_output = self.proj_out(video_hidden.to(self._projection_act_dtype))
+            audio_output = self.audio_proj_out(audio_hidden.to(self._projection_act_dtype))
+        else:
+            video_output = self.proj_out(
+                packed_hidden_states.to(self._projection_act_dtype)
+            ).index_select(1, video_indices)
+            audio_output = self.audio_proj_out(
+                packed_hidden_states.to(self._projection_act_dtype)
+            ).index_select(1, audio_indices)
 
         if not return_dict:
             return video_output, audio_output
