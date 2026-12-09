@@ -38,7 +38,8 @@ try:
     deployment = importlib.import_module("deployment")
     coordinator = importlib.import_module("coordinator")
     adapter = importlib.import_module("docker_adapter")
-    verify_listener = importlib.import_module("docker_control_probe").verify_listener
+    control_probe = importlib.import_module("docker_control_probe")
+    verify_listener = control_probe.verify_listener
 finally:
     sys.path.remove(str(HERE))
 
@@ -704,6 +705,11 @@ def test_private_lifecycle_and_publication(host: ExternalHost, exit_code: int) -
     with pytest.raises(RuntimeError, match="stale checkpoint"):
         host.call("publish", target=TARGET, status_headers=status_headers())
     host.live[TARGET] = status(True)
+    host.live[TARGET]["operation"]["rank_results"][0]["state_digest"] = "a" * 64
+    with pytest.raises(ValueError, match="Activated state differs"):
+        host.call("publish", target=TARGET, status_headers=status_headers())
+    assert not (host.cfg.root / "warp-state" / ATTEMPT / "published.json").exists()
+    host.live[TARGET] = status(True)
     host.calls.clear()
     assert host.call("publish", target=TARGET, status_headers=status_headers())["published"]
     assert_restored_listener()
@@ -995,6 +1001,109 @@ def test_unconfirmed_broker_transaction_survives_workload_exit(
     with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
         host.call("bind_source", template="c" * 32, source=SOURCE)
     assert not (state / ("c" * 32)).exists()
+
+
+@pytest.mark.parametrize("outcome", ["running", "exited", "missing", "too-late"])
+def test_preflight_checks_exact_inert_command(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    calls = []
+
+    def run(argv: list[str], **kwargs):
+        calls.append(argv)
+        assert argv == ["/bin/sleep", "infinity"] and kwargs["timeout"] == 0.25
+        if outcome == "running":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if outcome == "missing":
+            raise FileNotFoundError(argv[0])
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(control_probe.subprocess, "run", run)
+    if outcome == "running":
+        control_probe.verify_restore_entrypoint(5)
+    else:
+        error = {"missing": FileNotFoundError, "exited": ValueError, "too-late": TimeoutError}
+        with pytest.raises(error[outcome]):
+            control_probe.verify_restore_entrypoint(0.1 if outcome == "too-late" else 5)
+    assert len(calls) == int(outcome != "too-late")
+
+
+def test_incompatible_restore_entrypoint_leaves_source_unbound(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(argv: list[str], deadline: float, data: bytes = b"") -> bytes:
+        if argv[2] == "exec" and argv[-3] == "" and argv[-2]:
+            assert argv[5] == SOURCE and argv[-4] == adapter._CONTROL
+            raise subprocess.CalledProcessError(1, argv)
+        return host.run(argv, deadline, data)
+
+    monkeypatch.setattr(adapter, "_run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        host.call("bind_source", source=SOURCE)
+    assert not (host.cfg.root / "warp-state" / TEMPLATE / "binding.json").exists()
+    assert host.objects[SOURCE]["state"]["Running"]
+
+
+@pytest.mark.parametrize("stage", ["helper-create", "helper-start", "target-create"])
+def test_config_allocation_failure_is_proven_unsent(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    captured = None if stage == "helper-create" else host.capture()
+    owner = TEMPLATE if captured is None else ATTEMPT
+    state = host.cfg.root / "warp-state"
+    host.calls.clear()
+
+    def no_space(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "no space for Docker config")
+
+    def run(argv: list[str], deadline: float, data: bytes = b"") -> bytes:
+        commands = {
+            "helper-create": argv[2] == "create" and argv[-1] == DRIVER,
+            "helper-start": argv[2:4] == ["start", "--attach"],
+            "target-create": argv[2] == "create" and "/bin/sleep" in argv,
+        }
+        with monkeypatch.context() as scoped:
+            if commands[stage]:
+                scoped.setattr(adapter.tempfile, "TemporaryDirectory", no_space)
+            return RUN_DOCKER(argv, deadline, data)
+
+    with monkeypatch.context() as patch:
+        use_docker_cli(host, patch)
+        patch.setattr(adapter, "_run", run)
+        with pytest.raises(adapter._NotDispatched, match="configuration") as exc:
+            if captured is None:
+                host.call("bind_source", source=SOURCE)
+            else:
+                host.restore(captured)
+    assert exc.value.__cause__.errno == errno.ENOSPC
+    assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
+    if stage != "helper-start":
+        assert not any(cmd[0] == "create" for cmd in host.calls)
+    action = "retire_preflight" if captured is None else "discard"
+    assert host.call(action, owner) == (
+        {"preflight_retired": True} if captured is None else {"contained": True}
+    )
+    assert HELPER not in host.objects and not (state / "broker-pending.json").exists()
+
+
+def test_lost_attached_reply_is_not_unsent(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = host.capture()
+
+    def lose_reply(argv: list[str], req: dict) -> subprocess.CompletedProcess:
+        host.run(argv, req["deadline_monotonic"], json.dumps(req).encode())
+        raise OSError(errno.EIO, "lost attached reply")
+
+    with monkeypatch.context() as patch:
+        use_docker_cli(host, patch, lose_reply)
+        with pytest.raises(OSError, match="lost attached reply"):
+            host.restore(captured)
+    state = host.cfg.root / "warp-state"
+    assert not list((state / ATTEMPT).glob("helper-start-unsent-*"))
+    with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
+        host.call("discard")
+    assert (state / "broker-pending.json").is_file()
 
 
 @pytest.mark.parametrize("stage", ["helper-create", "helper-start", "target-create"])

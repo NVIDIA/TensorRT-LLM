@@ -252,6 +252,7 @@ def test_bundled_backend_does_not_need_an_external_executable(
     "gate",
     [
         "no-journal",
+        "no-intent",
         "no-published",
         "no-ack",
         "wrong-attempt",
@@ -260,7 +261,7 @@ def test_bundled_backend_does_not_need_an_external_executable(
         "ok",
     ],
 )
-def test_fresh_request_requires_both_publication_records(
+def test_fresh_request_requires_all_publication_records(
     coordinator: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate: str
 ) -> None:
     attempt, target = "1" * 32, TARGETS[0]
@@ -268,7 +269,8 @@ def test_fresh_request_requires_both_publication_records(
     (tmp_path / TEMPLATE).mkdir(mode=0o700)
     journal.mkdir(mode=0o700)
     if gate != "no-journal":
-        coordinator._save(journal / "publishing.json", {"target": target})
+        if gate != "no-intent":
+            coordinator._save(journal / "publishing.json", {"target": target})
         if gate != "no-published":
             coordinator._save(journal / "published.json", {"target": target})
         if gate != "no-ack":
@@ -293,7 +295,7 @@ def test_fresh_request_requires_both_publication_records(
         with pytest.raises((ValueError, RuntimeError)):
             coordinator.generate(*args)
         request.assert_not_called()
-    if gate in ("no-journal", "no-published", "no-ack", "wrong-attempt"):
+    if gate in ("no-journal", "no-intent", "no-published", "no-ack", "wrong-attempt"):
         host.call.assert_not_called()
     else:
         host.call.assert_called_once_with("resolve", attempt, TEMPLATE, ANY, target=target)

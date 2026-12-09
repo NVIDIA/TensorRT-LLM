@@ -5,6 +5,7 @@
 import importlib
 import json
 import shlex
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -83,6 +84,7 @@ def cfg(mod: ModuleType, trusted_parent: Path):
             "gpu": GPU,
             "host_image": HOST,
             "build_inputs": mod._inputs(),
+            "broker_image": mod.BROKER_IMAGE,
             "assets": {name: mod._hash(root / name) for name in mod._ASSETS},
         },
     )
@@ -154,20 +156,73 @@ def test_setup_checks_broker_socket_before_host_access(
     assert not any(root.iterdir())
 
 
-def test_export_receipt_failure_removes_only_stopped_export(
-    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch
+def _export_container(mod: ModuleType, root: Path, cid: str) -> dict:
+    intent = json.loads((root / "build/export-intent.json").read_bytes())
+    return {
+        "Id": cid,
+        "Name": "/" + intent["name"],
+        "Image": HOST,
+        "Config": {"Labels": {mod._EXPORT_LABEL: intent["token"]}},
+        "State": {"Status": "created", "Running": False, "Pid": 0},
+    }
+
+
+@pytest.mark.parametrize("fault", ["receipt", "lost-create", "late-create", "running", "foreign"])
+def test_export_failure_removes_only_verified_stopped_export(
+    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    """A receipt write failure must remove the known export container before any copy."""
     root = trusted_parent / "deployment"
     root.mkdir(mode=0o700)
-    monkeypatch.setattr(mod, "_build", Mock(return_value=HOST))
-    docker = Mock(side_effect=["", CID, CID])
+
+    def build(root: Path, deadline: float) -> tuple[str, dict]:
+        (root / "build").mkdir()
+        return HOST, mod._inputs()
+
+    def command(*args: str, deadline: float) -> str:
+        if args[0] == "pull":
+            return ""
+        intent = json.loads((root / "build/export-intent.json").read_bytes())
+        if args[0] == "create":
+            assert args[args.index("--name") + 1] == intent["name"]
+            assert args[args.index("--label") + 1] == f"{mod._EXPORT_LABEL}={intent['token']}"
+            assert args[-1] == intent["image"] == HOST
+            if fault == "receipt":
+                return CID
+            raise TimeoutError("lost create reply")
+        if args[:2] == ("container", "ls"):
+            assert f"name=^/{intent['name']}$" in args and "--no-trunc" in args
+            return "" if fault == "late-create" else CID
+        assert args == ("rm", CID)
+        return CID
+
+    def inspect(kind: str, cid: str, deadline: float) -> dict:
+        assert (kind, cid) == ("container", CID)
+        obj = _export_container(mod, root, cid)
+        if fault == "running":
+            obj["State"].update(Status="running", Running=True, Pid=1)
+        if fault == "foreign":
+            obj["Config"]["Labels"].clear()
+        return obj
+
+    write = mod._write
+
+    def fail_receipt(path: Path, value: dict) -> None:
+        if path.name == "export.json":
+            raise OSError("receipt unavailable")
+        write(path, value)
+
+    monkeypatch.setattr(mod, "_build", build)
+    monkeypatch.setattr(mod, "_inspect", inspect)
+    docker = Mock(side_effect=command)
     monkeypatch.setattr(mod, "_docker", docker)
-    monkeypatch.setattr(mod, "_write", Mock(side_effect=OSError("receipt unavailable")))
-    with pytest.raises(OSError, match="receipt unavailable"):
+    monkeypatch.setattr(mod, "_write", fail_receipt)
+    error = ValueError if fault in ("running", "foreign") else OSError
+    with pytest.raises(error, match="ownership|lost create|receipt unavailable"):
         mod._install(root, GPU, trusted_parent / "storage", time.monotonic() + 20)
-    assert [c.args[0] for c in docker.call_args_list] == ["pull", "create", "rm"]
-    assert docker.call_args.args == ("rm", CID)
+    calls = [c.args[0] for c in docker.call_args_list]
+    assert ("rm" in calls) == (fault in ("receipt", "lost-create"))
+    assert "cp" not in calls and not (root / "deployment.json").exists()
+    assert (root / "build/export-intent.json").is_file()
 
 
 def test_reject_unsupported_hosts_and_tp(mod: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,6 +274,7 @@ def test_subprocess_environment_and_deadline(
     [
         ("allow_privileged_host_driver", False),
         ("build_inputs", {}),
+        ("broker_image", "latest"),
         ("root", "/tmp/other"),
         ("tp", 2),
         ("host_image", "host:latest"),
@@ -265,10 +321,21 @@ def test_helper_is_scoped_to_managed_socket_and_tp1(mod: ModuleType, cfg) -> Non
 def test_build_failure_keeps_pinned_inputs_and_logs(
     mod: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    source = tmp_path / "source"
+    shutil.copytree(mod.DRIVER, source)
+    monkeypatch.setattr(mod, "DRIVER", source)
+    original = (source / "main.go").read_bytes()
+
     def fail(argv: list[str], deadline: float, *, log) -> str:
         assert argv[:4] == [*mod.DOCKER, "buildx", "build"]
         assert f"snapshot=https://github.com/ai-dynamo/snapshot.git#{mod.SNAPSHOT_REVISION}" in argv
-        assert argv[-1] == str(mod.DRIVER) and "--load" in argv and "--push" not in argv
+        context = Path(argv[-1])
+        assert context == tmp_path / "build/context" and "--load" in argv and "--push" not in argv
+        (source / "main.go").write_bytes(b"live checkout changed")
+        assert (context / "main.go").read_bytes() == original
+        receipt = json.loads((tmp_path / "build/inputs.json").read_bytes())
+        assert receipt == mod._inputs(context) and receipt != mod._inputs()
+        assert argv[argv.index("--label") + 1] == f"{mod._INPUT_LABEL}={mod._input_digest(receipt)}"
         log.write("test build failure\n")
         raise subprocess.CalledProcessError(1, argv)
 
@@ -276,15 +343,17 @@ def test_build_failure_keeps_pinned_inputs_and_logs(
     with pytest.raises(subprocess.CalledProcessError):
         mod._build(tmp_path, time.monotonic() + 10)
     inputs = json.loads((tmp_path / "build/inputs.json").read_bytes())
-    assert inputs["s2"] == "12582e3977c5019c7c361a4d88ff89e58742ca6d"
+    assert set(inputs) == {"files", "agent", "snapshot"}
     go_files = {"main.go", "main_test.go", "deadline.go", "deadline_test.go"}
     dockerfile = (mod.DRIVER / "Dockerfile").read_text().splitlines()
     host_copy = next(line for line in dockerfile if line.endswith("/src/agent/cmd/trtllm-host/"))
     assert set(host_copy.split()[1:-1]) == go_files
     includes = (mod.DRIVER / ".dockerignore").read_text().splitlines()
     for name in go_files:
-        assert f"!{name}" in includes and inputs["files"][name] == mod._hash(mod.DRIVER / name)
-    assert inputs["broker"] == mod.BROKER_IMAGE and inputs["agent"] == mod.AGENT_DIGEST
+        assert f"!{name}" in includes and inputs["files"][name] == mod._hash(
+            tmp_path / "build/context" / name
+        )
+    assert inputs["agent"] == mod.AGENT_DIGEST
     assert (tmp_path / "build/build.log").read_text() == "test build failure\n"
     assert not (tmp_path / "deployment.json").exists()
 
@@ -382,7 +451,7 @@ def test_health_probes_capabilities_without_mutation(
             "Labels": {
                 "com.nvidia.trtllm.snapshot.revision": mod.SNAPSHOT_REVISION,
                 "com.nvidia.trtllm.snapshot.agent.digest": mod.AGENT_DIGEST,
-                mod._INPUT_LABEL: mod._input_digest(),
+                mod._INPUT_LABEL: mod._input_digest(mod._inputs()),
             },
         },
     }
@@ -435,12 +504,23 @@ def test_setup_builds_once_and_rechecks_on_reuse(
     root.mkdir(mode=0o700)
     storage = trusted_parent / "docker-storage"
     monkeypatch.setattr(mod, "_host", Mock(return_value=storage))
-    inspect = Mock(return_value={"Id": HOST})
+    inspect = Mock(
+        side_effect=lambda kind, ref, deadline: {"Id": HOST}
+        if kind == "image"
+        else _export_container(mod, root, ref)
+    )
     monkeypatch.setattr(mod, "_inspect", inspect)
     verify = Mock()
     monkeypatch.setattr(mod, "_verify_driver", verify)
     cmds = []
     running = False
+    copies = {}
+    expected = {
+        "broker-health": "/usr/local/bin/trtllm-broker-health",
+        "interpose/cuinterpose-launch": "/usr/local/bin/cuinterpose-launch",
+        "interpose/libcuinterpose.so": "/usr/local/lib/snapshot/libcuinterpose.so",
+        "interpose/libcuinterpose_core.so": "/usr/local/lib/snapshot/libcuinterpose_core.so",
+    }
 
     def run(argv: list[str], deadline: float, *, log: TextIO | None = None) -> str:
         nonlocal running
@@ -457,16 +537,22 @@ def test_setup_builds_once_and_rechecks_on_reuse(
             assert "--privileged" not in cmd
             return "e" * 64
         elif cmd[0] == "cp":
-            assert cmd[2].startswith("e" * 64 + ":/usr/local/")
-            Path(cmd[3]).write_bytes(b"mock image payload")
+            cid, src = cmd[2].split(":", 1)
+            dest = Path(cmd[3])
+            assert cid == "e" * 64 and dest.relative_to(root).as_posix() not in copies
+            copies[dest.relative_to(root).as_posix()] = src
+            dest.write_bytes(src.encode())
         elif cmd[0] == "rm":
             assert cmd == ["rm", "e" * 64]
+            return cmd[1]
         elif cmd[:2] == ["container", "ls"]:
             return ""
         elif cmd[0] == "create":
             assert "--privileged" in cmd and mod.BROKER_IMAGE in cmd
             return CID
         elif cmd == ["start", CID]:
+            with pytest.raises(ValueError, match="Deployment is busy"):
+                mod.setup(root, GPU, allow_privileged_host_driver=True)
             running = True
         else:
             pytest.fail(f"Unexpected command: {cmd}")
@@ -501,6 +587,11 @@ def test_setup_builds_once_and_rechecks_on_reuse(
     assert first["broker_container"] == CID and first["process_restore"] == "NOT_RUN"
     assert probe.call_count == 4
     assert len(list(root.glob("setup-*.json"))) == 2
+    assert copies == expected
+    receipt = json.loads((root / "deployment.json").read_bytes())
+    assert receipt["provenance"] == {"s2": mod.S2_REVISION}
+    monkeypatch.setattr(mod, "S2_REVISION", "informational-only")
+    assert cfg == mod.load_deployment(root / "deployment.json")
 
 
 def test_failed_setup_retains_diagnostics_without_repair(

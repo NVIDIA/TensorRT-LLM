@@ -18,7 +18,9 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -67,13 +69,40 @@ def verify_listener(proc: Path, port: int, restored_pid: int | None) -> None:
             owner = parents[owner]
 
 
+def verify_restore_entrypoint(budget: float) -> None:
+    """Check that the actual workload accepts the inert restore command; reap the probe."""
+    observation = 0.25
+    if budget <= observation:
+        raise TimeoutError("Insufficient time to probe the restore entrypoint")
+    try:
+        subprocess.run(
+            ["/bin/sleep", "infinity"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=observation,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        # subprocess.run has killed and waited for the child.
+        return
+    raise ValueError("The workload must support /bin/sleep infinity for restore")
+
+
 def main() -> None:
     """Print only observed bind identity and GPU selector, never workload credentials."""
     pid, budget, port = sys.argv[1:]
     info = os.stat("/snapshot-control")
     if budget:
-        signal.setitimer(signal.ITIMER_REAL, float(budget))
-        with socket.create_connection(("127.0.0.1", int(port)), float(budget)):
+        remaining = float(budget)
+        if not pid:
+            deadline = time.monotonic() + remaining
+            verify_restore_entrypoint(remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Restore entrypoint probe exhausted the listener budget")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        with socket.create_connection(("127.0.0.1", int(port)), remaining):
             pass
         verify_listener(Path("/proc"), int(port), int(pid) if pid else None)
     print(
