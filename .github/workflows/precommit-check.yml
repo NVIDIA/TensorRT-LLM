@@ -79,15 +79,35 @@ jobs:
               out.write(f"use_files_from={str(use_files_from).lower()}\n")
           '
 
+      - name: Resolve diff base
+        id: diff-base
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          base_sha=$(gh api --jq '.merge_base_commit.sha' \
+            "repos/${REPO}/compare/${BASE_REF}...${HEAD_SHA}")
+          # The checkout is the PR merge commit; fetch the fork point and PR head
+          # so pre-commit can diff them.
+          git fetch --no-tags --depth=1 origin "${base_sha}" "${HEAD_SHA}"
+          echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
+
       - name: Run pre-commit checks
         env:
           EVENT_NAME: ${{ github.event_name }}
           USE_FILES_FROM: ${{ steps.changed-files.outputs.use_files_from }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed_files.txt
+          # PR fork point and head. release_check.py passes them only to validate-l0-test-db.
+          DIFF_BASE: ${{ steps.diff-base.outputs.base_sha }}
+          DIFF_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "pull_request" ] && [ "${USE_FILES_FROM}" = "true" ]; then
-            python3 -u scripts/release_check.py --files-from "${CHANGED_FILES_PATH}"
+            python3 -u scripts/release_check.py --files-from "${CHANGED_FILES_PATH}" --diff-base "${DIFF_BASE}" --diff-head "${DIFF_HEAD}"
           else
-            python3 -u scripts/release_check.py
+            python3 -u scripts/release_check.py --diff-base "${DIFF_BASE}" --diff-head "${DIFF_HEAD}"
           fi
