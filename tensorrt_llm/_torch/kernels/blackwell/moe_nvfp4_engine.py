@@ -2132,18 +2132,29 @@ def moe_nvfp4_engine(
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
     assert ctas_per_sm >= 1, f"ctas_per_sm must be >= 1, got {ctas_per_sm}"
+    per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
+    ownk_smem = (
+        4 * (64 if e <= 64 else 128) * ((int(ownk_lg.shape[0]) + 31) // 32) + 512
+        if ownk_lg is not None
+        else 0
+    )
+    fixed_smem = 14336 + ownk_smem
     max_ctas_per_sm = 512 // _tmem_alloc_cols(n_max, tile_k)
     ctas_per_sm = min(ctas_per_sm, max_ctas_per_sm)
-    per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
+    if ctas_per_sm > 1:
+        from ...cute_dsl_utils import smem_optin_bytes
+
+        smem_cap = smem_optin_bytes(xq.device)
+        min_stages = num_stages_override if num_stages_override > 0 else 2
+        smem_max_ctas = max(1, smem_cap // (fixed_smem + min_stages * per_stage))
+        ctas_per_sm = min(ctas_per_sm, smem_max_ctas)
     if num_stages_override > 0:
         num_stages = num_stages_override
     elif ctas_per_sm > 1:
-        from ...cute_dsl_utils import smem_optin_bytes
-
-        ring_budget = (smem_optin_bytes(xq.device) // ctas_per_sm) - 14336
+        ring_budget = (smem_cap // ctas_per_sm) - fixed_smem
         num_stages = max(2, min(10, ring_budget // per_stage))
     else:
-        num_stages = min(10, ring_smem_bytes(xq.device) // per_stage)
+        num_stages = min(10, max(2, (ring_smem_bytes(xq.device) - ownk_smem) // per_stage))
     args = (
         gmem_ptr(w31, cutlass.Float4E2M1FN, 32),
         gmem_ptr(w31_sf, cutlass.Float8E4M3FN, 16),
