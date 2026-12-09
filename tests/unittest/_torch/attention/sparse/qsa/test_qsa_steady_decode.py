@@ -304,3 +304,30 @@ def test_on_update_kv_lens_rewrites_the_mapping(monkeypatch):
     )
     md.on_update_kv_lens()
     assert calls == ["parent", "mapping"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "has_prologue, disable_overlap, expected_gap",
+    [
+        (False, True, False),
+        (True, True, True),
+        (False, False, True),
+    ],
+)
+def test_arm_qsa_policy_gates_steady_replay_gap(has_prologue, disable_overlap, expected_gap):
+    """`steady_replay_gap` is disabled unless either a decode_prologue or the overlap scheduler is
+    active to rewrite QSA's token mapping before any reader."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    dm = object.__new__(DecoderMetadata)
+    dm._config = SimpleNamespace(disable_overlap_scheduler=disable_overlap)
+    dm.runtime_hooks = RuntimeHooks(
+        decode_prologue=object() if has_prologue else None,
+        qsa=QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True),
+    )
+    dm.attn_metadata = _metadata(QsaRuntimePolicy(), draft=False)
+    dm._arm_qsa_policy()
+    assert dm.attn_metadata.qsa_policy.steady_decode is True
+    assert dm.attn_metadata.qsa_policy.steady_replay_gap is expected_gap

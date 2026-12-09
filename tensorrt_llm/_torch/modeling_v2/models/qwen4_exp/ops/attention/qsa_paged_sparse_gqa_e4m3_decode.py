@@ -789,12 +789,28 @@ def supports(
     request_indices,
     tokens_per_block,
     max_rows: int = MAX_ROWS,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> bool:
     """Whether these operands are ones this entry serves (see `is_valid`); a caller keeps its
     other kernel where it says no."""
     if q.dim() != 3 or k_cache.dim() != 4 or selected_tokens.dim() != 2 or block_table.dim() != 2:
         return False
+    if not q.is_cuda or torch.cuda.get_device_capability(q.device) != (10, 3):
+        return False
     rows, heads, dim = q.shape
+    if output_gate is not None:
+        if output_gate.dtype != q.dtype or output_gate.dim() not in (2, 3):
+            return False
+        if output_gate.stride(-1) != 1:
+            return False
+        if output_gate.dim() == 2:
+            if tuple(output_gate.shape) != (rows, heads * dim):
+                return False
+        else:
+            if tuple(output_gate.shape) != (rows, heads, dim) or output_gate.stride(1) != dim:
+                return False
+        if rows > 1 and output_gate.stride(0) < heads * dim:
+            return False
     width = selected_tokens.shape[1]
     n_tiles = -(-width // CAP)
     tpb = int(tokens_per_block)
@@ -899,8 +915,8 @@ class QsaPagedSparseGqaE4m3Decode(OpWrapper):
 
     Cells: the tep4 shard (6 query heads on one KV head) on GB300 (SM103) at 1, 2, 4 and 8
     requests of four verify rows and one decode row, against the composition's reference. The
-    kernel was measured as an engine overlay on that shape (outputs equal to the full-height
-    kernel's at 4-32 rows); this file has not run on a GPU yet.
+    kernel is verified on GB300 (SM103) at 1-32 rows against the fp32 reference and full-height
+    kernel.
     """
 
     def __call__(
@@ -974,10 +990,8 @@ class QsaPagedSparseGqaE4m3Decode(OpWrapper):
             selected_tokens,
             request_indices,
             tokens_per_block,
+            output_gate=output_gate,
         ), "operands outside this entry's envelope (see `supports` and the note)"
-        if output_gate is not None:
-            assert output_gate.dtype == q.dtype and output_gate.stride(-1) == 1, "gate in q's dtype"
-            assert output_gate.numel() == q.numel(), "gate covers q"
 
 
 qsa_paged_sparse_gqa_e4m3_decode = QsaPagedSparseGqaE4m3Decode()

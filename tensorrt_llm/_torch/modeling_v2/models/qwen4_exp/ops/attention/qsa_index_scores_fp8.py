@@ -204,7 +204,7 @@ def _qsa_index_scores_fp8_kernel(
         + (columns % NUM_INDEX_HEADS)[None, :] * q_stride_head,
         mask=column_ok[None, :],
         other=0.0,
-    )
+    ).to(tl.float8e4nv)
     block_offsets = tl.arange(0, BLOCK_N)
     for tile in tl.range(first_tile, last_tile):
         block_columns = tile * BLOCK_N + block_offsets
@@ -295,7 +295,7 @@ def _qsa_index_scores_fp8(
         )
     if rows == 0:
         return output
-    q8 = q.to(torch.float8_e4m3fn).contiguous()
+    q_in = q if q.stride(2) == 1 else q.contiguous()
     cache8 = _fp8_view(index_cache)
     # A context call's consecutive rows are one request's: 4 share a key gather (16 rows of
     # per-row fallback dots exceed the tensor memory a program has).
@@ -306,7 +306,7 @@ def _qsa_index_scores_fp8(
     tiles = 1 if groups <= 1 else 2 if groups <= 4 else 4
     grid = (groups, triton.cdiv(max_compressed_blocks, _GROUP_BLOCK_N * tiles))
     _qsa_index_scores_fp8_kernel[grid](
-        q8,
+        q_in,
         cache8,
         block_table,
         query_positions,
@@ -314,8 +314,8 @@ def _qsa_index_scores_fp8(
         output,
         index_head_dim**-0.5,
         rows,
-        q8.stride(0),
-        q8.stride(1),
+        q_in.stride(0),
+        q_in.stride(1),
         cache8.stride(0),
         cache8.stride(1),
         block_table.stride(0),
@@ -391,7 +391,7 @@ def _qsa_index_scores_fp8_ctx_tile_kernel(
         + (columns % NUM_INDEX_HEADS)[None, :] * q_stride_head,
         mask=(column_slot < count)[None, :],
         other=0.0,
-    )
+    ).to(tl.float8e4nv)
     # A row leads a group when it is the tile's first or names another request than the row
     # before it; a list tile has one group.
     previous = tl.load(request_indices + tile_rows - 1, mask=row_ok & (tile_rows > 0), other=-1).to(
@@ -458,14 +458,14 @@ def _qsa_index_scores_fp8_ctx_tile(
     rows, num_index_heads, index_head_dim = q.shape
     max_compressed_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
     output = torch.empty((rows, max_compressed_blocks), dtype=torch.float32, device=q.device)
-    q8 = q.to(torch.float8_e4m3fn).contiguous()
+    q_in = q if q.stride(2) == 1 else q.contiguous()
     cache8 = _fp8_view(index_cache)
     grid = (
         triton.cdiv(rows, _CTX_TILE_ROWS),
         triton.cdiv(max_compressed_blocks, _CTX_TILE_BLOCK_N * _CTX_TILE_TILES),
     )
     _qsa_index_scores_fp8_ctx_tile_kernel[grid](
-        q8,
+        q_in,
         cache8,
         block_table,
         query_positions,
@@ -473,8 +473,8 @@ def _qsa_index_scores_fp8_ctx_tile(
         output,
         index_head_dim**-0.5,
         rows,
-        q8.stride(0),
-        q8.stride(1),
+        q_in.stride(0),
+        q_in.stride(1),
         cache8.stride(0),
         cache8.stride(1),
         block_table.stride(0),

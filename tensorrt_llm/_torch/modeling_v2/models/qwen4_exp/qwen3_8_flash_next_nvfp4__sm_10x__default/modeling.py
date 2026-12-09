@@ -81,7 +81,7 @@ the rank's quarter of the shared expert at `_TEP_FINAR_SHARED_ROWS` rows; with
 `TEP_MOE_FRONT_ENV` (opt-in) its router GEMM runs in the front's launch
 (`ops/moe/moe_decode_front__decode`). With `TEP_INDEX_PREFETCH_ENV` (opt-in) a captured verify
 step's trunk index scores at 1-2 requests read their keys before the PDL wait on the attention
-decode prologue. With `TEP_GQA_E4M3_ENV` (opt-in) the decode GQA of the trunk and the draft layer
+decode prologue. With `TEP_GQA_E4M3_ENV` (on by default) the decode GQA of the trunk and the draft layer
 runs on the half-height e4m3 entry (`qsa_paged_sparse_gqa_e4m3_decode`) instead of the split-K
 one, at the rows split-K serves, eager or captured. With `TEP_DRAFT_LAYER_ENV` (opt-in) a
 generation-only draft step, eager or captured, runs the draft layer on the one-rank decode form at
@@ -6288,7 +6288,7 @@ def _index_query(core, index_scratch):
     )[0]
 
 
-def _index_plane(core, proj, i, L: _LayerWeights, qsa) -> None:
+def _index_plane(core, proj, i, L: _LayerWeights, qsa, *, clear_pos0: bool = False) -> None:
     """The QSA index branch of attention layer `i`: store the raw index key and the
     positions of `proj`'s rows into the paged index plane, then compress every group this
     step completes. The raw key is stored before anything normalizes or rotates it, because
@@ -6335,6 +6335,7 @@ def _index_plane(core, proj, i, L: _LayerWeights, qsa) -> None:
         req_idx,
         logical,
         tokens_per_block,
+        clear_pos0=clear_pos0,
     )
 
 
@@ -6849,7 +6850,9 @@ def _index_scores(core, **kw):
     )
 
 
-def _index_anchors_fp8(core, index_cache, block_table, req_idx, logical, tpb) -> None:
+def _index_anchors_fp8(
+    core, index_cache, block_table, req_idx, logical, tpb, *, clear_pos0: bool = False
+) -> None:
     """Under `INDEX_KEY_FP8_ENV`, the anchors a writer just compressed (as bf16) at `logical`'s
     group ends, converted to e4m3 in place; on the writer's stream, right behind it."""
     if getattr(core, "index_key_fp8", False):
@@ -6857,7 +6860,13 @@ def _index_anchors_fp8(core, index_cache, block_table, req_idx, logical, tpb) ->
         if getattr(core, "cold_index_marks", False):
             # The groups this writer pooled, for the cold-page codec (`CTX_COLDIDX_ENV`).
             qsa_cold_index_mark(
-                index_cache, block_table, req_idx, logical, tpb, core.compress_ratio
+                index_cache,
+                block_table,
+                req_idx,
+                logical,
+                tpb,
+                core.compress_ratio,
+                clear_pos0=clear_pos0,
             )
 
 
@@ -6954,7 +6963,7 @@ def _sparse_gqa_decode(core, kv, q, block_table, selected, req_idx, tpb, gate, p
     if (
         getattr(core, "tep_gqa_e4m3", False)
         and (_splitk_serves(core, q, kv.k, selected) or _tep_gqa_rows32_serves(core, q, kv.k))
-        and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb)
+        and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb, output_gate=gate)
     ):
         return qsa_paged_sparse_gqa_e4m3_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
@@ -7360,7 +7369,14 @@ class PrefillTarget:
             qkv.copy_(proj[:, : core.qkv_width])
         if step.stage:
             core.spec_rollback.stage_index(core._bound.pools.position_cache)
-        _index_plane(core, proj, i, L, (req_idx, logical, block_table, tokens_per_block, coords))
+        _index_plane(
+            core,
+            proj,
+            i,
+            L,
+            (req_idx, logical, block_table, tokens_per_block, coords),
+            clear_pos0=True,
+        )
 
         if sparse:
             kv = core._bound.pools.kv[i]

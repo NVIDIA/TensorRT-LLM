@@ -29,11 +29,15 @@ import msgspec
 import pytest
 import zmq
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _augment_tokens_with_prompt_embeds,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
     KVEventBatch,
     StreamingKVCacheEventManager,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.runtime.kv_cache_hash import (
     KV_CACHE_HASH_ALGO_V1,
@@ -905,6 +909,77 @@ def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factor
             [uuid_a] * 2,
             [uuid_a, uuid_b],
         ]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("vlm", [False, True], ids=["text", "vlm"])
+def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
+    real_block_factory, vlm: bool
+) -> None:
+    """Prompt-embedding row keys hash like digests but are text in KV cache events."""
+    manager = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=8,
+        mm_token_id_offset=1000,
+    )
+    event_sink = manager.event_sink
+    manager.start()
+    try:
+        manager.set_layer_group_window_sizes({0: 128})
+        published = []
+        manager._publisher.publish = lambda batch: published.append(batch) or True
+        make_block = real_block_factory(event_sink, tokens_per_block=4)
+        video = bytes(range(32))
+        # vlm: a video item whose frame runs (ids above 1000) are split by rows on timestamp text.
+        ids = [1, 50, 1001, 60, 1002, 1003, 61, 1004] if vlm else [1, 60, 2, 3, 4, 61, 5, 6]
+        mask = [token in (60, 61) for token in ids]
+        _, prompt_embeds = build_prompt_embeds(ids, torch.rand(sum(mask), 8), mask)
+        tokens = list(ids)
+        if vlm:
+            tokens[1] = MmItemContext(video)
+        tokens = _augment_tokens_with_prompt_embeds(
+            tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
+        )
+        rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
+        assert all(row.prompt_embed and row.uuid is None for row in rows)
+        assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
+
+        first = make_block(tokens[:4], [4])
+        second = make_block(tokens[4:], [4], parent=first)
+        for block in (first, second):
+            _add_streaming_stored_block(event_sink, block)
+        manager.flush_iteration_events()
+
+        stored = published[0].events[0]
+        assert stored.token_ids == [
+            token.digest.hex() if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        # The flag does not reach the block key: hashing the bare digests gives the same chain.
+        raw_tokens = [
+            token.digest if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        assert stored.block_hashes == [
+            int.from_bytes(key[:8], byteorder="big", signed=True)
+            for key in _blockchain_keys(4, raw_tokens)
+        ]
+        # Token lists handed back to Python keep the flag.
+        returned = [block for block, _ in sequence_to_blockchain_keys(4, ReuseScope(), tokens)]
+        assert [t for block in returned for t in block if getattr(t, "prompt_embed", False)] == rows
+        mm_keys = [[(key.hash, key.start_offset) for key in keys] for keys in stored.mm_keys]
+        if vlm:
+            # Each frame run after a row still belongs to the video, across the block boundary too.
+            assert mm_keys == [
+                [(video.hex(), 0)],
+                [(video.hex(), 2), (video.hex(), 4)],
+            ]
+            assert stored.trtllm_image_routing.token_id_offset == 1000
+        else:
+            assert mm_keys == [[], []]
+            assert stored.trtllm_image_routing is None
     finally:
         manager.shutdown()
 
