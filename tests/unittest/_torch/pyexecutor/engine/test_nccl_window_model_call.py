@@ -99,6 +99,8 @@ def _compile_engine(peer_mode: str, num_layers: int) -> ModelEngine:
     engine = object.__new__(ModelEngine)
     engine._cleanup_done = True
     engine.model = _Model(num_layers)
+    engine.max_num_tokens = 2
+    engine._prefill_cuda_graph_num_tokens = []
     world_size = 2 if peer_mode in ("no-communicator", "peers") else 1
     engine.mapping = Mapping(
         world_size=world_size, tp_size=world_size, dwdp_size=2 if peer_mode == "dwdp" else 0
