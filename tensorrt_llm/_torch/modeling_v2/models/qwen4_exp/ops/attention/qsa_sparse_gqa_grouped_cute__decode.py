@@ -125,6 +125,10 @@ MAX_PLAN_SPLITS = 32
 MAX_TAIL_SPLITS = 4
 #: Fewer request groups than this take the per-row kernel.
 MIN_GROUPS = 8
+#: The fewest groups a caller may ask `takes_grouped` to serve (`min_groups`): two groups of a
+#: rank's verify rows over many splits each. A caller that asks below `MIN_GROUPS` plans those
+#: launches on its first such call (`reachable_plans` from its own count up).
+SMALL_MIN_GROUPS = 2
 #: Scan scratch words: (row, column round) x warp counts.
 SCAN_WORDS = 256
 # --- inline PTX beyond the per-row kernel's ---
@@ -583,7 +587,9 @@ class _GroupedKernel:
         pdl,
         bal=False,
         bal_ctas=0,
+        packed_quads=False,
     ):
+        self.packed_quads = bool(packed_quads)
         self.RS, self.KS, self.VS = RAW_SLOTS, K_SLOTS, V_SLOTS
         lay = _layout(
             rpr, group, width, 1 if (tail or bal) else splits, (self.RS, self.KS, self.VS)
@@ -873,14 +879,19 @@ class _GroupedKernel:
             if idx < HASH // 4:
                 _sts4(s_hk + idx * 16, -1, -1, -1, -1)
                 _sts4(s_hm + idx * 16, 0, 0, 0, 0)
-        # thread: columns 4q .. 4q + 3 of each row, every load first
+        # thread: columns 4q .. 4q + 3 (or 1 packed descriptor when `packed_quads=True`), every load first!
         toks = []
         for t in cutlass.range_constexpr(rpr):
             row_sel = sel_base + cutlass.Int64(cutlass.min(r0 + t, rows - 1)) * sel_stride * 4
-            for i in cutlass.range_constexpr(n_i):
-                for u in cutlass.range_constexpr(4):
-                    colc = cutlass.min(4 * (tidx + i * THREADS) + u, width - 1)
-                    toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
+            if const_expr(self.packed_quads):
+                for i in cutlass.range_constexpr(n_i):
+                    col = cutlass.min(tidx + i * THREADS, n_q - 1)
+                    toks.append(_ldg1(row_sel + cutlass.Int64(col * 4)))
+            else:
+                for i in cutlass.range_constexpr(n_i):
+                    for u in cutlass.range_constexpr(4):
+                        colc = cutlass.min(4 * (tidx + i * THREADS) + u, width - 1)
+                        toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
         cute.arch.sync_threads()
         gids = []
         slots = []
@@ -888,15 +899,22 @@ class _GroupedKernel:
             live_t = ((act >> t) & 1) != 0
             for i in cutlass.range_constexpr(n_i):
                 q4 = tidx + i * THREADS
-                gid = cutlass.Int32(-1)
-                bits = cutlass.Int32(0)
-                for u in cutlass.range_constexpr(4):
-                    tok = toks[(t * n_i + i) * 4 + u]
-                    ok = live_t & (4 * q4 + u < width) & (tok >= 0)
-                    gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
-                    bits = bits | cutlass.Int32(
-                        cutlass.select_(ok, cutlass.Int32(1) << (tok & 3), cutlass.Int32(0))
-                    )
+                if const_expr(self.packed_quads):
+                    desc = toks[t * n_i + i]
+                    m4 = desc & 15
+                    ok = live_t & (q4 < n_q) & (m4 != 0)
+                    gid = cutlass.Int32(cutlass.select_(ok, desc >> 4, cutlass.Int32(-1)))
+                    bits = cutlass.Int32(cutlass.select_(ok, m4, cutlass.Int32(0)))
+                else:
+                    gid = cutlass.Int32(-1)
+                    bits = cutlass.Int32(0)
+                    for u in cutlass.range_constexpr(4):
+                        tok = toks[(t * n_i + i) * 4 + u]
+                        ok = live_t & (4 * q4 + u < width) & (tok >= 0)
+                        gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
+                        bits = bits | cutlass.Int32(
+                            cutlass.select_(ok, cutlass.Int32(1) << (tok & 3), cutlass.Int32(0))
+                        )
                 slot = cutlass.Int32(-1)
                 if gid >= 0:
                     slot = self._hash_insert(s_hk, s_hm, gid, bits << (4 * t))
@@ -2176,9 +2194,10 @@ class _BalPlanKernel:
     four-token groups its valid rows select, / `GPT`, at least 1) to `est`, for
     `_GroupedKernel._bal_schedule`."""
 
-    def __init__(self, *, rpr, width, words, num_requests, pdl):
+    def __init__(self, *, rpr, width, words, num_requests, pdl, packed_quads=False):
         self.T, self.width, self.words = rpr, width, words
         self.num_requests, self.pdl = num_requests, pdl
+        self.packed_quads = packed_quads
 
     @cute.jit
     def __call__(
@@ -2221,6 +2240,7 @@ class _BalPlanKernel:
         rpr: cutlass.Constexpr = self.T
         width: cutlass.Constexpr = self.width
         words: cutlass.Constexpr = self.words
+        pq: cutlass.Constexpr = self.packed_quads
         n_q: cutlass.Constexpr = -(-width // 4)
         n_i: cutlass.Constexpr = -(-n_q // PLAN_THREADS)
         nwarps: cutlass.Constexpr = PLAN_THREADS // 32
@@ -2236,30 +2256,52 @@ class _BalPlanKernel:
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
-        # the first valid token of a quad names its four-token group
-        nu: cutlass.Constexpr = PLAN_QUAD
-        toks = []
-        oks = []
-        for t in cutlass.range_constexpr(rpr):
-            row = r0 + t
-            xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
-            row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
-            for i in cutlass.range_constexpr(n_i):
-                for u in cutlass.range_constexpr(nu):
-                    colc = cutlass.min(4 * (tidx + i * PLAN_THREADS) + u, width - 1)
+        if const_expr(pq):
+            toks = []
+            oks = []
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
+                row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
+                for i in cutlass.range_constexpr(n_i):
+                    colc = cutlass.min(tidx + i * PLAN_THREADS, n_q - 1)
                     toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
-        cute.arch.sync_threads()
-        for t in cutlass.range_constexpr(rpr):
-            for i in cutlass.range_constexpr(n_i):
-                q4 = tidx + i * PLAN_THREADS
-                gid = cutlass.Int32(-1)
-                for u in cutlass.range_constexpr(nu):
-                    tok = toks[(t * n_i + i) * nu + u]
-                    ok = oks[t] & (4 * q4 + u < width) & (tok >= 0)
-                    gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
-                if (gid >= 0) & (gid < words * 32):
-                    _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
+            cute.arch.sync_threads()
+            for t in cutlass.range_constexpr(rpr):
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * PLAN_THREADS
+                    desc = toks[t * n_i + i]
+                    m4 = desc & 15
+                    ok = oks[t] & (q4 < n_q) & (m4 != 0)
+                    gid = cutlass.Int32(cutlass.select_(ok, desc >> 4, cutlass.Int32(-1)))
+                    if (gid >= 0) & (gid < words * 32):
+                        _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
+        else:
+            # the first valid token of a quad names its four-token group
+            nu: cutlass.Constexpr = PLAN_QUAD
+            toks = []
+            oks = []
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
+                row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
+                for i in cutlass.range_constexpr(n_i):
+                    for u in cutlass.range_constexpr(nu):
+                        colc = cutlass.min(4 * (tidx + i * PLAN_THREADS) + u, width - 1)
+                        toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
+            cute.arch.sync_threads()
+            for t in cutlass.range_constexpr(rpr):
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * PLAN_THREADS
+                    gid = cutlass.Int32(-1)
+                    for u in cutlass.range_constexpr(nu):
+                        tok = toks[(t * n_i + i) * nu + u]
+                        ok = oks[t] & (4 * q4 + u < width) & (tok >= 0)
+                        gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
+                    if (gid >= 0) & (gid < words * 32):
+                        _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
         cute.arch.sync_threads()
         cnt = cutlass.Int32(0)
         for i in cutlass.range_constexpr(-(-words // PLAN_THREADS)):
@@ -2320,10 +2362,12 @@ def plan_launch(n_groups: int, kv_heads: int, width: int, num_sms: int):
     return tail_splits, units - tail
 
 
-def reachable_plans(max_groups: int, kv_heads: int, width: int, num_sms: int) -> list:
-    """Every `(splits, tail)` pair `plan_launch` returns for `MIN_GROUPS..max_groups` groups."""
+def reachable_plans(
+    max_groups: int, kv_heads: int, width: int, num_sms: int, min_groups: int = MIN_GROUPS
+) -> list:
+    """Every `(splits, tail)` pair `plan_launch` returns for `min_groups..max_groups` groups."""
     plans = set()
-    for n_groups in range(MIN_GROUPS, max(MIN_GROUPS, max_groups) + 1):
+    for n_groups in range(min_groups, max(min_groups, max_groups) + 1):
         splits, n_whole = plan_launch(n_groups, kv_heads, width, num_sms)
         plans.add((max(1, min(MAX_SPLITS, int(splits))), n_whole is not None))
     return sorted(plans)
@@ -2373,14 +2417,19 @@ def _compile_plan(pkey: tuple, plan_kw: dict, plan_args: tuple):
     return fn
 
 
-def takes_grouped(q, k_cache, selected_tokens, rows_per_request) -> bool:
+def takes_grouped(
+    q, k_cache, selected_tokens, rows_per_request, min_groups: int = MIN_GROUPS
+) -> bool:
     """Whether `sparse_gqa_grouped` serves this call (on shapes only, so a per-capture constant):
-    an e4m3 pool on SM103/SM107, 2..4 rows a request, `MIN_GROUPS` groups, a shared-memory plan."""
+    an e4m3 pool on SM103/SM107, 2..4 rows a request, at least `min_groups` groups (`MIN_GROUPS`
+    unless the caller asks for as few as `SMALL_MIN_GROUPS`), a shared-memory plan."""
+    if not SMALL_MIN_GROUPS <= int(min_groups):
+        raise ValueError(f"min_groups={min_groups}: at least {SMALL_MIN_GROUPS}")
     if q.dim() != 3 or k_cache.dim() != 4 or k_cache.dtype != torch.float8_e4m3fn:
         return False
     rows, num_q_heads, head_dim = q.shape
     rpr = int(rows_per_request)
-    if rpr < 2 or rpr > MAX_RPR or -(-rows // rpr) < MIN_GROUPS or head_dim != HEAD_DIM:
+    if rpr < 2 or rpr > MAX_RPR or -(-rows // rpr) < int(min_groups) or head_dim != HEAD_DIM:
         return False
     if k_cache.shape[3] != HEAD_DIM or num_q_heads % k_cache.shape[1]:
         return False
@@ -2429,9 +2478,12 @@ def sparse_gqa_grouped(
     softmax_scale: float,
     rows_per_request: int,
     output_gate: Optional[torch.Tensor] = None,
+    min_groups: Optional[int] = None,
+    packed_quads: bool = False,
 ) -> torch.Tensor:
     """The grouped kernel (and the row merge with more than one split) over an e4m3 pool; see
-    `QsaSparseGqaGroupedCute` for the contract."""
+    `QsaSparseGqaGroupedCute` for the contract. `min_groups`: the fewest groups the caller routes
+    here (what it passes `takes_grouped`), from which the first call of a geometry plans."""
     rows, num_q_heads, head_dim = q.shape
     num_pages, num_kv_heads, tpb, dim = k_cache.shape
     rpr = int(rows_per_request)
@@ -2449,7 +2501,8 @@ def sparse_gqa_grouped(
     assert selected_tokens.dtype == torch.int32 and selected_tokens.stride(1) == 1
     assert request_indices.is_contiguous() and request_indices.dtype in (torch.int32, torch.int64)
     group = num_q_heads // num_kv_heads
-    width = selected_tokens.shape[1]
+    pq = bool(packed_quads)
+    width = (4 * (selected_tokens.shape[1] - 1) + 3) if pq else selected_tokens.shape[1]
     out = torch.empty((rows, num_q_heads, head_dim), dtype=torch.bfloat16, device=q.device)
     if rows == 0:
         return out
@@ -2511,6 +2564,7 @@ def sparse_gqa_grouped(
         req64,
         gated,
         use_pdl,
+        pq,
     )
     if bal:
         # a partial slot a CTA: its unit's T rows
@@ -2555,9 +2609,14 @@ def sparse_gqa_grouped(
     cnt_addr = tab_addr + 4 * (4 * n_sms)
     est_addr = tab_addr + 4 * (5 * n_sms + 4)
     plan_kw = dict(
-        rpr=rpr, width=width, words=words, num_requests=block_table.shape[0], pdl=use_pdl
+        rpr=rpr,
+        width=width,
+        words=words,
+        num_requests=block_table.shape[0],
+        pdl=use_pdl,
+        packed_quads=pq,
     )
-    pkey = ("balplan", rpr, width, words, block_table.shape[0], req64, use_pdl)
+    pkey = ("balplan", rpr, width, words, block_table.shape[0], req64, use_pdl, pq)
     plan_args = (
         from_dlpack(selected_tokens, assumed_align=4).mark_layout_dynamic(leading_dim=1),
         _ptr(request_indices, cutlass.Int64 if req64 else cutlass.Int32, 8 if req64 else 4),
@@ -2593,14 +2652,18 @@ def sparse_gqa_grouped(
         gated=gated,
         pdl=use_pdl,
         bal_ctas=n_sms,
+        packed_quads=pq,
     )
     # A launch plan depends on the call's row count: the first call of a geometry compiles every
-    # plan its row counts can reach, so no serving step compiles one.
-    if key[:5] + key[7:] not in _PLANNED:
-        _PLANNED.add(key[:5] + key[7:])
+    # plan its row counts can reach, so no serving step compiles one. Below `MIN_GROUPS` groups
+    # the reach starts at the caller's `min_groups` (else at the call's own count), so a later
+    # call at fewer groups than the first, but not fewer than the caller routes, compiles none.
+    floor = min(MIN_GROUPS, n_groups if min_groups is None else int(min_groups))
+    if key[:5] + key[7:] + (floor,) not in _PLANNED:
+        _PLANNED.add(key[:5] + key[7:] + (floor,))
         max_groups = block_table.shape[0]
         for plan_splits_, plan_tail in reachable_plans(
-            max_groups, num_kv_heads, width, _num_sms(q.device.index or 0)
+            max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
         ):
             if _layout(rpr, group, width, 1 if plan_tail else plan_splits_) is None:
                 continue
@@ -2716,6 +2779,16 @@ class QsaSparseGqaGroupedCute(OpWrapper):
             spec=_grouped(_DEP4, 8, rows=4, capture=True, **_DEP4_ROW),
         ),
         Cell(
+            why="dep8 MTP-3 verify at 2 requests a rank (min_groups 2): 2 x 4 rows, 32 splits a "
+            "(group, KV head) and their merge, gated, captured",
+            spec=_grouped(_DEP4, 2, rows=4, capture=True, min_groups=2, **_DEP4_ROW),
+        ),
+        Cell(
+            why="dep8 MTP-3 verify at 5 requests a rank (min_groups 2): 5 x 4 rows deep in long "
+            "sequences, gated",
+            spec=_grouped(_DEP4, 5, rows=4, last=196607, step=4099, min_groups=2, **_DEP4_ROW),
+        ),
+        Cell(
             why="draft layer: 16 x 3 rows, the gate half of the interleaved q projection (head "
             "stride 512)",
             spec=_grouped(_TEP2, 16, gate="interleaved"),
@@ -2738,11 +2811,12 @@ class QsaSparseGqaGroupedCute(OpWrapper):
     )
 
     note = """
-    Source: this target's CuTe DSL kernels (`_GroupedKernel`, `_RowMergeKernel`, `_BalPlanKernel`),
+    Source: this module's CuTe DSL kernels (`_GroupedKernel`, `_RowMergeKernel`, `_BalPlanKernel`),
     `cute.compile`d per (T, splits, launch mode); every reachable plan of a geometry is compiled on
     its first call. Called by `modeling._sparse_gqa` for verify / draft-extend rows over an e4m3
     pool with `rows_per_request` > 1 where `serves` (an e4m3 pool on SM103/SM107, 2..4 rows a request,
-    at least `MIN_GROUPS` groups, T x q heads a KV head <= 128); the per-row
+    at least `MIN_GROUPS` groups, or `SMALL_MIN_GROUPS` when the caller passes `min_groups`, T x q
+    heads a KV head <= 128); the per-row
     `qsa_sparse_gqa_splitk_cute` otherwise. Graph-capturable (the row count is a runtime value).
 
     Numerics: K/V widened exactly to f16, q rounded to f16, f16 MMAs with fp32 accumulation, P
@@ -2772,7 +2846,10 @@ class QsaSparseGqaGroupedCute(OpWrapper):
         softmax_scale: float,
         rows_per_request: int,
         output_gate: Optional[torch.Tensor] = None,
+        min_groups: Optional[int] = None,
+        packed_quads: bool = False,
     ) -> torch.Tensor:
+        """`min_groups`: the floor the caller passes `serves` (planning reach only)."""
         return sparse_gqa_grouped(
             q,
             k_cache,
@@ -2784,6 +2861,8 @@ class QsaSparseGqaGroupedCute(OpWrapper):
             softmax_scale,
             rows_per_request,
             output_gate=output_gate,
+            min_groups=min_groups,
+            packed_quads=packed_quads,
         )
 
     def reference(
@@ -2798,10 +2877,12 @@ class QsaSparseGqaGroupedCute(OpWrapper):
         softmax_scale: float,
         rows_per_request: int,
         output_gate: Optional[torch.Tensor] = None,
+        min_groups: Optional[int] = None,
     ) -> torch.Tensor:
         """The per-row entry's reference (fp32 sparse GQA over every resident selected token,
         rounded once; gated in fp32 over that rounding and rounded again). `rows_per_request`
-        is ignored: the grouping changes which loads serve a row, not what it attends."""
+        and `min_groups` are ignored: they change which loads serve a row and what is compiled
+        when, not what a row attends."""
         return qsa_sparse_gqa_splitk_cute.reference(
             q,
             k_cache,

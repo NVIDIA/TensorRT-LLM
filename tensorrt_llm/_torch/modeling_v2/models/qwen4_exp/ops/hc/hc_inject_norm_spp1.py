@@ -1,0 +1,201 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Bitwise-exact CuTe `SPP=1` (`grid=(HC, rows)`) `hc_inject_norm` (`1026593`: 6.668 -> 5.988 us/site, bm=0!)
+with early `griddepcontrol_launch_dependents()` at TOP so `HC1` prefetches weights concurrently!"""
+
+from __future__ import annotations
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm as _lv
+from cutlass.cutlass_dsl import T as _TT
+from cutlass.cutlass_dsl import dsl_user_op as _du
+
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_a2a_combine_fold as _cf
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_rs_inject as _rs
+
+_hn = _cf._hn
+_SPLIT_T = _cf._SPLIT_T
+_RED_W = _cf._RED_W
+_VEC = _cf._VEC
+
+
+@_du
+def _ld_bf16_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _lv.inline_asm(
+            _TT.f32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; ld.global.nc.u16 h, [$1]; cvt.f32.bf16 $0, h; }",
+            "=f,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_lv.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.kernel
+def _hc_inj_spp1_k(
+    hc_b: Int64,
+    blk_b: Int64,
+    inj_b: Int64,
+    w_b: Int64,
+    hco_b: Int64,
+    nrm_b: Int64,
+    s_hc: Int32,
+    s_blk: Int32,
+    s_inj: Int32,
+    eps: Float32,
+    N: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+):
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+    tidx, _, _ = cute.arch.thread_idx()
+    s_idx, row, _ = cute.arch.block_idx()
+    one = Int32(1)
+    row64 = Int64(row)
+    col = Int64(tidx * _VEC)
+    width = Int64(HC * N)
+    n_b: cutlass.Constexpr = N // _VEC - _SPLIT_T
+    pb = cutlass.Array(Float32, 2 * n_b, space=cutlass.AddressSpace.smem, alignment=16)
+    red = cutlass.Array(Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
+
+    # Load hc, norm weight & inject BEFORE PDL wait (all ready before producer GEMM!)
+    xw = _hn._ldg_v4(hc_b + (row64 * Int64(s_hc) + Int64(s_idx) * Int64(N) + col) * 2, one)
+    ww = _hn._ldg_v4(w_b + (Int64(s_idx) * Int64(N) + col) * 2, one)
+    g = _ld_bf16_f32(inj_b + (row64 * Int64(s_inj) + Int64(s_idx)) * 2)
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
+
+    bv = _hn._vals(_hn._ldg_v4(blk_b + (row64 * Int64(s_blk) + col) * 2, one))
+    xv = _hn._vals(xw)
+    ra = [_hn._round_bf16(_hn._fma(g, bv[e], xv[e])) for e in range(_VEC)]
+    _hn._stg_v4(
+        hco_b + (row64 * width + Int64(s_idx) * Int64(N) + col) * 2,
+        one,
+        *[_hn._bf16x2(ra[2 * i], ra[2 * i + 1]) for i in range(4)],
+    )
+    p0 = _hn._add(
+        _hn._fma(ra[0], ra[0], _hn._mul(ra[2], ra[2])),
+        _hn._fma(ra[4], ra[4], _hn._mul(ra[6], ra[6])),
+    )
+    p1 = _hn._add(
+        _hn._fma(ra[1], ra[1], _hn._mul(ra[3], ra[3])),
+        _hn._fma(ra[5], ra[5], _hn._mul(ra[7], ra[7])),
+    )
+    if tidx >= _SPLIT_T:
+        bi = tidx - _SPLIT_T
+        pb[bi] = p0
+        pb[n_b + bi] = p1
+    cute.arch.sync_threads()
+    if tidx < _SPLIT_T:
+        warp = tidx // 32
+        q0 = Float32(0.0)
+        q1 = Float32(0.0)
+        if tidx < n_b:
+            q0 = pb[tidx]
+            q1 = pb[n_b + tidx]
+        v = _hn._add(_hn._add(p0, q0), _hn._add(p1, q1))
+        for off in cutlass.range_constexpr(5):
+            v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=16 >> off))
+        if tidx % 32 == 0:
+            red[warp] = v
+    cute.arch.sync_threads()
+    v = red[tidx % (_SPLIT_T // 32)]
+    for off in cutlass.range_constexpr(3):
+        v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=4 >> off))
+    rstd = _hn._rstd(v, eps, _rs._hidden_hex(N))
+    wv = _hn._vals(ww)
+    ya = [_hn._mul(_hn._mul(rstd, ra[e]), _hn._add(wv[e], Float32(1.0))) for e in range(_VEC)]
+    _hn._stg_v4(
+        nrm_b + (row64 * width + Int64(s_idx) * Int64(N) + col) * 2,
+        one,
+        *[_hn._bf16x2(ya[2 * i], ya[2 * i + 1]) for i in range(4)],
+    )
+
+
+@cute.jit
+def _hc_inj_spp1_e(
+    hcb: Int64,
+    blkb: Int64,
+    injb: Int64,
+    wb: Int64,
+    hcob: Int64,
+    nrmb: Int64,
+    shc: Int32,
+    sblk: Int32,
+    sinj: Int32,
+    eps: Float32,
+    rows: Int32,
+    st: cuda.CUstream,
+    N: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+):
+    _hc_inj_spp1_k(hcb, blkb, injb, wb, hcob, nrmb, shc, sblk, sinj, eps, N, HC, PDL).launch(
+        grid=(HC, rows, 1), block=(N // _VEC, 1, 1), stream=st, use_pdl=PDL
+    )
+
+
+_CACHE: dict = {}
+
+
+def hc_inject_norm_spp1(
+    hc: torch.Tensor,
+    blk: torch.Tensor,
+    inj: torch.Tensor,
+    w: torch.Tensor,
+    eps: float,
+    hc_count: int,
+):
+    rows = int(hc.shape[0])
+    n = int(hc.shape[1]) // int(hc_count)
+    hc_out = torch.empty_like(hc)
+    normed = torch.empty_like(hc)
+    dev_idx = hc.device.index
+    pdl = bool(get_env_enable_pdl())
+    key = (dev_idx, n, int(hc_count), pdl)
+    fn = _CACHE.get(key)
+    if fn is None:
+        cutlass.cuda.initialize_cuda_context(dev_idx)
+        st0 = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
+        fn = cute.compile(
+            _hc_inj_spp1_e,
+            *([Int64(1 << 20)] * 6),
+            Int32(hc_count * n),
+            Int32(n),
+            Int32(hc_count),
+            Float32(1e-6),
+            Int32(rows),
+            st0,
+            n,
+            int(hc_count),
+            pdl,
+            options="--enable-tvm-ffi",
+        )
+        _CACHE[key] = fn
+    st = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
+    fn(
+        hc.data_ptr(),
+        blk.data_ptr(),
+        inj.data_ptr(),
+        w.data_ptr(),
+        hc_out.data_ptr(),
+        normed.data_ptr(),
+        int(hc.stride(0)),
+        int(blk.stride(0)),
+        int(inj.stride(0)),
+        float(eps),
+        rows,
+        st,
+    )
+    return hc_out, normed

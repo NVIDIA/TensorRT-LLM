@@ -156,7 +156,17 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/ops TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/activation TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/attention TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/embedding TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/gemm TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/hc TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/norm TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/ple TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/quantization TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/ssm TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/vision TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100 / sm_103): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b300.
@@ -352,11 +362,15 @@ l0_b300:
   # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
   # NVFP4 KV and a bf16 state (the verify step's eight rows per request); and the breakable
   # prefill CUDA graph replayed against eager greedy continuations at the bucket edges and
-  # with context and generation rows in one batch. Its disaggregated engines run in
+  # with context and generation rows in one batch; and a second turn restored from an
+  # in-forward Mamba snapshot against a cold prefill, and snapshot offsets past the in-forward
+  # split's tail on the two-iteration path. Its disaggregated engines run in
   # l0_gb300_multi_gpus.
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp7_long_context_passkey
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_breakable_prefill_matches_eager
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_inforward_snapshot_turn2_restore
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_long_snapshot_tail_keeps_two_iterations[end_and_128]
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).

@@ -10,6 +10,12 @@ row (the same GEMM also forms the per-token gate logit) and are read in place.
 
 from __future__ import annotations
 
+import os as _os_sm
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cutlass import Int32, Int64
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -33,6 +39,223 @@ def _silu_and_mul_rows_kernel(x_ptr, out_ptr, stride_x, INTER: tl.constexpr, BLO
     u = tl.load(x_ptr + row * stride_x + INTER + cols, mask=mask, other=0.0).to(tl.float32)
     y = g / (1.0 + tl.exp(-g)) * u
     tl.store(out_ptr + row * INTER + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+_SILU_V4_CACHE: dict = {}
+_SILU_V4_BUILT = False
+_SILU_V4_ENTRY = None
+
+
+def _build_silu_v4():
+    global _SILU_V4_BUILT, _SILU_V4_ENTRY
+    if _SILU_V4_BUILT:
+        return _SILU_V4_ENTRY
+    _SILU_V4_BUILT = True
+    import cuda.bindings.driver as _cuda_sm
+    import cutlass as _cut_sm
+    import cutlass.cute as _cute_sm
+
+    cuda = _cuda_sm
+    cutlass = _cut_sm
+    cute = _cute_sm
+    from cutlass._mlir.dialects import llvm as _llvm_sm
+    from cutlass.cutlass_dsl import T as _T_sm
+    from cutlass.cutlass_dsl import dsl_user_op as _uop_sm
+
+    # Expose types in module globals so CuTe DSL's annotation resolver finds them
+    # under `from __future__ import annotations`.
+    g = globals()
+    g["Int64"] = _cut_sm.Int64
+    g["Int32"] = _cut_sm.Int32
+    g["Float32"] = _cut_sm.Float32
+    g["cuda"] = _cuda_sm
+    g["cutlass"] = _cut_sm
+    g["cute"] = _cute_sm
+
+    @_uop_sm
+    def _ldg_v4(addr: _cut_sm.Int64, *, loc=None, ip=None):
+        st = _llvm_sm.inline_asm(
+            _llvm_sm.StructType.get_literal([_T_sm.i32()] * 4),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.v4.b32 {$0,$1,$2,$3}, [$4];",
+            "=r,=r,=r,=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            _cut_sm.Int32(_llvm_sm.extractvalue(_T_sm.i32(), st, [i], loc=loc, ip=ip))
+            for i in range(4)
+        )
+
+    @_uop_sm
+    def _stg_v4(
+        addr: _cut_sm.Int64,
+        w0: _cut_sm.Int32,
+        w1: _cut_sm.Int32,
+        w2: _cut_sm.Int32,
+        w3: _cut_sm.Int32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        _llvm_sm.inline_asm(
+            None,
+            [
+                addr.ir_value(loc=loc, ip=ip),
+                w0.ir_value(loc=loc, ip=ip),
+                w1.ir_value(loc=loc, ip=ip),
+                w2.ir_value(loc=loc, ip=ip),
+                w3.ir_value(loc=loc, ip=ip),
+            ],
+            "st.global.v4.b32 [$0], {$1,$2,$3,$4};",
+            "l,r,r,r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_uop_sm
+    def _bf2_f32(w: _cut_sm.Int32, *, loc=None, ip=None):
+        st = _llvm_sm.inline_asm(
+            _llvm_sm.StructType.get_literal([_T_sm.f32(), _T_sm.f32()]),
+            [w.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h0, h1; mov.b32 {h0, h1}, $2; cvt.f32.bf16 $0, h0; cvt.f32.bf16 $1, h1; }",
+            "=f,=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return _cut_sm.Float32(
+            _llvm_sm.extractvalue(_T_sm.f32(), st, [0], loc=loc, ip=ip)
+        ), _cut_sm.Float32(_llvm_sm.extractvalue(_T_sm.f32(), st, [1], loc=loc, ip=ip))
+
+    @_uop_sm
+    def _f32_bf2(a: _cut_sm.Float32, b: _cut_sm.Float32, *, loc=None, ip=None) -> _cut_sm.Int32:
+        return _cut_sm.Int32(
+            _llvm_sm.inline_asm(
+                _T_sm.i32(),
+                [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+                "cvt.rn.bf16x2.f32 $0, $2, $1;",
+                "=r,f,f",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @_uop_sm
+    def _silu_mul_f32(
+        a: _cut_sm.Float32, u: _cut_sm.Float32, *, loc=None, ip=None
+    ) -> _cut_sm.Float32:
+        return _cut_sm.Float32(
+            _llvm_sm.inline_asm(
+                _T_sm.f32(),
+                [a.ir_value(loc=loc, ip=ip), u.ir_value(loc=loc, ip=ip)],
+                "{ .reg .f32 ng, e, d, s; neg.f32 ng, $1; mul.f32 ng, ng, 0f3FB8AA3B; ex2.approx.ftz.f32 e, ng; add.f32 d, 0f3F800000, e; div.approx.f32 s, $1, d; mul.f32 $0, s, $2; }",  # noqa: E501
+                "=f,f,f",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=_llvm_sm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @_cute_sm.kernel
+    def _k(
+        x_b: Int64,
+        o_b: Int64,
+        x_st: Int64,
+        rows: Int32,
+        INTER: cutlass.Constexpr[int],
+        PDL: cutlass.Constexpr[bool],
+    ):
+        if cutlass.const_expr(PDL):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        if bidx < rows:
+            c0 = Int64(tidx * 8)
+            row64 = Int64(bidx)
+            gw = _ldg_v4(x_b + (row64 * x_st + c0) * 2)
+            uw = _ldg_v4(x_b + (row64 * x_st + Int64(INTER) + c0) * 2)
+            ow = []
+            for i in cutlass.range_constexpr(4):
+                g0, g1 = _bf2_f32(gw[i])
+                u0, u1 = _bf2_f32(uw[i])
+                ow.append(_f32_bf2(_silu_mul_f32(g0, u0), _silu_mul_f32(g1, u1)))
+            _stg_v4(o_b + (row64 * Int64(INTER) + c0) * 2, ow[0], ow[1], ow[2], ow[3])
+
+    @_cute_sm.jit
+    def _e(
+        xb: Int64,
+        ob: Int64,
+        xst: Int64,
+        rows: Int32,
+        st: cuda.CUstream,
+        INTER: cutlass.Constexpr[int],
+        PDL: cutlass.Constexpr[bool],
+    ):
+        _k(xb, ob, xst, rows, INTER, PDL).launch(
+            grid=(rows, 1, 1), block=(INTER // 8, 1, 1), stream=st, use_pdl=PDL
+        )
+
+    _SILU_V4_ENTRY = _e
+    return _e
+
+
+def _try_silu_mul_v4(x: torch.Tensor, inter: int):
+    if (
+        _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "1") == "0"
+        or x.dtype is not torch.bfloat16
+        or inter != 640
+        or x.stride(1) != 1
+        or (x.stride(0) % 8) != 0
+        or (x.data_ptr() % 16) != 0
+        or x.shape[0] <= 0
+    ):
+        return None
+    import cuda.bindings.driver as _cuda_sm
+    import cutlass as _cut_sm
+    import cutlass.cute as _cute_sm
+
+    dev_idx = x.device.index or 0
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl as _g_pdl
+
+    pdl = bool(_g_pdl())
+    key = (dev_idx, inter, pdl)
+    fn = _SILU_V4_CACHE.get(key)
+    if fn is None:
+        entry = _build_silu_v4()
+        _cut_sm.cuda.initialize_cuda_context(dev_idx)
+        st0 = _cuda_sm.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+        fn = _cute_sm.compile(
+            entry,
+            _cut_sm.Int64(1 << 20),
+            _cut_sm.Int64(1 << 20),
+            _cut_sm.Int64(1800),
+            _cut_sm.Int32(384),
+            st0,
+            inter,
+            pdl,
+            options="--enable-tvm-ffi",
+        )
+        _SILU_V4_CACHE[key] = fn
+
+    out = torch.empty((x.shape[0], inter), dtype=x.dtype, device=x.device)
+    st = _cuda_sm.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+    fn(x.data_ptr(), out.data_ptr(), int(x.stride(0)), int(x.shape[0]), st)
+    return out
 
 
 class SiluAndMulRows(OpWrapper):
@@ -86,6 +309,9 @@ class SiluAndMulRows(OpWrapper):
 
     def __call__(self, x: torch.Tensor, inter: int) -> torch.Tensor:
         rows = x.shape[0]
+        _v4 = _try_silu_mul_v4(x, inter)
+        if _v4 is not None:
+            return _v4
         out = torch.empty((rows, inter), dtype=x.dtype, device=x.device)
         if rows > 0:
             _silu_and_mul_rows_kernel[(rows, triton.cdiv(inter, _BLOCK))](

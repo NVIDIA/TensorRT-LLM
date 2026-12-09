@@ -12,6 +12,7 @@ does not run, so `auto` falls back to the built-in implementation instead of fai
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
@@ -39,6 +40,32 @@ _LAYOUTS = {
 }
 
 
+#: Off by default (experiment). Set to 1, attention DP with the routed experts split by expert over
+#: sixteen ranks across nodes (dep16: four GB300 trays of one NVLink domain, 32 experts a rank) is
+#: served as well, with the dep8 transport and decode forms; a form keyed on dep8's expert window
+#: declines there as it does at any other size. Read at routing.
+DEP16_ENV = "TRTLLM_QWEN4_EXP_DEP16"
+DEP32_ENV = "TRTLLM_QWEN4_EXP_DEP32"
+
+
+def _flag_enabled(env: str) -> bool:
+    """`env`: True for 1 / true / on (case-insensitive), False unset or empty."""
+    raw = os.environ.get(env, "").strip().lower()
+    if raw in ("", "0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    raise ValueError(f"{env}={raw!r}: expected 0 or 1")
+
+
+def _dep16_enabled() -> bool:
+    return _flag_enabled(DEP16_ENV)
+
+
+def _dep32_enabled() -> bool:
+    return _flag_enabled(DEP32_ENV)
+
+
 def layout(mapping: Mapping) -> Optional[str]:
     """The layout ``mapping`` describes, or None.
 
@@ -59,8 +86,14 @@ def layout(mapping: Mapping) -> Optional[str]:
         return None
     if mapping.is_multi_node():
         expert_split = mapping.moe_tp_size == 1 and mapping.moe_ep_size == mapping.world_size
-        dep8 = mapping.world_size == 8 and mapping.enable_attention_dp and expert_split
-        return "dep8" if dep8 else None
+        dep = mapping.enable_attention_dp and expert_split
+        if dep and mapping.world_size == 8:
+            return "dep8"
+        if dep and mapping.world_size == 16 and _dep16_enabled():
+            return "dep16"
+        if dep and mapping.world_size == 32 and _dep32_enabled():
+            return "dep32"
+        return None
     return _LAYOUTS.get(
         (mapping.world_size, mapping.enable_attention_dp, mapping.moe_tp_size, mapping.moe_ep_size)
     )
