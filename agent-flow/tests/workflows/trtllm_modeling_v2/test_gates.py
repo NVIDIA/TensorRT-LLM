@@ -1363,3 +1363,39 @@ def test_small_e2e_registrations_validate_every_selector_component(
         db.write_text(f"- {selector}\n")
         result = registration()
         assert not result.passed and selector in result.detail
+
+
+def test_the_serve_driver_names_the_tree_its_server_imported(tmp_path, monkeypatch, capsys):
+    """A passing serve gate names the tree the server imported.
+
+    The server writes its own log and the gate reads the driver's output. Without the driver
+    repeating the import hooks' lines, the gate named no tree and accept refused it ("it
+    imported no commit it named").
+    """
+    tree = tmp_path / "snapshot"
+    resolve = f"[mv2flow-resolve] module=tensorrt_llm origin={tree}/tensorrt_llm/__init__.py\n"
+    log = tmp_path / "server.log"
+
+    class Server:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+    def start(argv, path, env):
+        path.write_text(f"boot\n{resolve}ready\n", encoding="utf-8")
+        return Server()
+
+    monkeypatch.setattr(serve_driver.runtime, "start_server", start)
+    monkeypatch.setattr(serve_driver.runtime, "free_port", lambda: 8000)
+    monkeypatch.setattr(serve_driver.runtime, "wait_healthy", lambda *a: 2.0)
+    monkeypatch.setattr(serve_driver, "_holders", lambda world: set())
+    monkeypatch.setattr(serve_driver, "stop", lambda *a: {"returncode": 0})
+    monkeypatch.setattr(serve_driver, "ask", lambda *a: {"index": 0, "status": 200, "text": "ok"})
+    serve_driver.run({"model": "/ckpt", "server_log": str(log), "requests": [{"id": "a"}]})
+    out = capsys.readouterr().out
+    assert resolve in out and out.index(resolve) < out.index(serve_driver.SERVER_MARKER)
+    from agent_flow.workflows.trtllm_modeling_v2.run.workspace.snapshots import CheckTree
+
+    pin = CheckTree("1" * 40, tree)
+    assert pin.observe(out) and pin.imported() == ("1" * 40,)
