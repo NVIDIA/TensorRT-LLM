@@ -25,6 +25,8 @@ from PIL import ImageOps
 from torch import Tensor, nn
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.visual_gen import prims_ts
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.predictor import (
     BLOCK_SIZE as SOL_BLOCK_SIZE,
 )
@@ -33,6 +35,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, R
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
 from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
 from .packed import pack
 from .transformer_flux3 import (
@@ -413,11 +416,11 @@ class Flux3Pipeline(BasePipeline):
                 "sparse_attention_config."
             )
         quant = config.attention.quant_attention_config
-        if seq_size > 1 and quant is not None and quant.vc_attention and not quant.vc_repair_budget:
+        if seq_size > 1 and isinstance(quant, VCQuantAttentionConfig) and not quant.repair_budget:
             raise ValueError(
                 "FLUX 3 VC-Attention tile means group the image tokens that lead each sample's "
                 "token order, which Ulysses changes; set parallel_config.ulysses_size to 1 or "
-                "quant_attention_config.vc_repair_budget above 0."
+                "quant_attention_config.repair_budget above 0."
             )
         num_heads = config.primary_pretrained_config.num_attention_heads
         # Ulysses splits attention heads, and every padded prompt window, across its ranks.
@@ -591,6 +594,9 @@ class Flux3Pipeline(BasePipeline):
         self._warmup_reference_keys = set()
         super().warmup()
         self._warmed_up_shapes |= self._warmup_reference_keys
+        # Runs without a capture pass have not read rank 0's Prims-TS tactics yet.
+        with prims_ts.autotune_context(self.device, load=True):
+            pass
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Warm text-to-image and a same-size single-reference edit at each warmup text window.
@@ -609,16 +615,28 @@ class Flux3Pipeline(BasePipeline):
             self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
             images.append(references)
         prompts = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
-        for image in images:
-            for prompt in prompts:
-                self.forward(
-                    prompt,
-                    height=height,
-                    width=width,
-                    num_inference_steps=steps,
-                    seed=42,
-                    image=image,
-                )
+
+        def run() -> None:
+            for image in images:
+                for prompt in prompts:
+                    self.forward(
+                        prompt,
+                        height=height,
+                        width=width,
+                        num_inference_steps=steps,
+                        seed=42,
+                        image=image,
+                    )
+
+        if prims_ts.autotune_enabled() and AutoTuner.get().is_tuning_mode:
+            # The base warmup's tuning pass: rank 0 tunes the Prims-TS GEMMs in the eager runs
+            # before any capture and saves them; the other ranks keep the defaults until then.
+            context = prims_ts.autotune_context(self.device, tune=self.rank == 0)
+        else:
+            # Later passes (and capture) read rank 0's tactics, so every rank uses the same ones.
+            context = prims_ts.autotune_context(self.device, load=True)
+        with context:
+            run()
 
     def _warmup_prompt(self, window: int) -> str:
         """The shortest prompt of repeated "warmup" words whose text window is ``window``."""
@@ -775,7 +793,10 @@ class Flux3Pipeline(BasePipeline):
         timer.mark_denoise_start()
         # Reference count and sizes set the sequence length, so edits run outside CUDA graphs
         # instead of retaining one graph per reference shape; torch.compile stays active.
-        with self._temporarily_disable_cuda_graphs(disable=references is not None):
+        with (
+            self._temporarily_disable_cuda_graphs(disable=references is not None),
+            prims_ts.autotune_context(self.device),
+        ):
             latents = self._denoise(
                 latents,
                 latent_ids,
@@ -785,6 +806,9 @@ class Flux3Pipeline(BasePipeline):
                 guidance_scale,
                 cfg_parallel,
             )
+        if not self._is_warmup:
+            # Warmup tunes or loads the tactics; checked after the GEMMs ran.
+            prims_ts.warn_if_untuned(self.device)
         timer.mark_post_start()
         crop = references.crop if references is not None else None
         output = self.decode_latents(latents, lambda x: self._decode(x, height, width, crop))
