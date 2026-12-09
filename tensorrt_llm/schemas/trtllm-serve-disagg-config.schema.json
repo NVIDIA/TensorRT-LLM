@@ -3204,6 +3204,13 @@
           "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
           "title": "Guided Decoding Backend"
         },
+        "guided_decoding_rank_split": {
+          "default": false,
+          "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+          "status": "prototype",
+          "title": "Guided Decoding Rank Split",
+          "type": "boolean"
+        },
         "hf_revision": {
           "anyOf": [
             {
@@ -7764,6 +7771,7 @@
         "layer_updates_per_iter": {
           "default": 0,
           "description": "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB.",
+          "minimum": 0,
           "title": "Layer Updates Per Iter",
           "type": "integer"
         },
@@ -12132,6 +12140,13 @@
       "default": null,
       "description": "Guided decoding backend. llguidance is supported in PyTorch backend only.",
       "title": "Guided Decoding Backend"
+    },
+    "guided_decoding_rank_split": {
+      "default": false,
+      "description": "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills its share of the rows and the ranks exchange them through shared host memory, instead of every rank building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data parallelism, no pipeline or context parallelism, and DSpark speculative decoding. Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) and many guided requests run together, so that building the mask takes longer than the target forward step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no benefit.",
+      "status": "prototype",
+      "title": "Guided Decoding Rank Split",
+      "type": "boolean"
     },
     "hf_revision": {
       "anyOf": [

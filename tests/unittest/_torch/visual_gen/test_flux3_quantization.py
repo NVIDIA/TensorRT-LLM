@@ -6,15 +6,19 @@
 CPU cases are cpu_only, the rest need a GPU.
 """
 
+import contextlib
 import json
+import math
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from flux3_test_utils import (
     KLEIN_BASE_CONFIG,
     KLEIN_CONFIG,
+    assert_cuda_graph_replays,
     assert_parity,
     bfl_hf_quant_config,
     bfl_variant_excludes,
@@ -42,20 +46,36 @@ from tensorrt_llm._torch.modules.linear import (
     NVFP4LinearMethod,
     UnquantizedLinearMethod,
 )
+from tensorrt_llm._torch.utils import Fp8PerTokenQuantizedTensor, unswizzle_sf
 
 # Importing the models package registers every pipeline.
-from tensorrt_llm._torch.visual_gen import models  # noqa: F401
+from tensorrt_llm._torch.visual_gen import (
+    models,  # noqa: F401
+    prims_ts,
+)
 from tensorrt_llm._torch.visual_gen import pipeline_loader as pipeline_loader_module
-from tensorrt_llm._torch.visual_gen.attention.attention import QKVMode
+from tensorrt_llm._torch.visual_gen.attention.attention import QKVMode, apply_rotary_emb
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.models.flux3 import (
+    fused_gemm_common,
+    prims_ts_fp8,
+    prims_ts_qkv,
+    sm120_nvfp4,
+)
 from tensorrt_llm._torch.visual_gen.models.flux3.packed import pack
 from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import (
     Flux3DistilledPipeline,
     Flux3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.models.flux3.sm120_nvfp4 import (
+    Sm120NVFP4LinearMethod,
+    repack_swiglu_rows,
+)
 from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import (
+    Flux3Attention,
     Flux3Transformer2DModel,
     _checkpoint_module_names,
+    _Flux3Block,
     bfl_to_diffusers_key,
     bfl_to_diffusers_state_dict,
     diffusers_to_bfl_module,
@@ -729,3 +749,720 @@ def test_load_time_quant_pipeline_runs_and_keeps_its_bf16_linears(
 
     output = pipeline.forward("a red fox", height=64, width=64, num_inference_steps=2, seed=0)
     assert output.image.shape == (1, 64, 64, 3) and output.image.dtype == torch.uint8
+
+
+# =============================================================================
+# Fused block GEMMs: Prims-TS on SM100/SM103/SM107, CuTe DSL on SM120/SM121
+# =============================================================================
+
+PRIMS_TS_ARCHES = ((10, 0), (10, 3), (10, 7))
+SM120_ARCHES = ((12, 0), (12, 1))
+
+
+def _gpu_in(arches) -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in arches
+
+
+requires_prims_ts = pytest.mark.skipif(
+    not _gpu_in(PRIMS_TS_ARCHES), reason="Prims-TS GEMMs need SM100, SM103 or SM107"
+)
+requires_sm120 = pytest.mark.skipif(
+    not _gpu_in(SM120_ARCHES), reason="the FLUX 3 NVFP4 CuTe DSL kernels need SM120 or SM121"
+)
+# The fused QK-norm + RoPE epilogue needs head_dim 128; the FP8 kernels need N % 512 == 0.
+PRIMS_TS_OVERRIDES = dict(
+    attention_head_dim=128,
+    num_attention_heads=4,
+    axes_dims_rope=[32, 32, 32, 32],
+    num_single_layers=3,
+)
+
+
+def _assert_prims_ts_installed():
+    assert prims_ts.fp8_gemm_available() and prims_ts.nvfp4_qkv_available(), (
+        "flashinfer.prims_ts.gemm is missing; requirements.txt pins flashinfer-python 0.7.3"
+    )
+
+
+def _write_variant_checkpoint(tmp_path, variant):
+    """A calibrated klein ``variant`` checkpoint; returns its BF16 reference and inputs."""
+    weights = write_gpu_checkpoint(tmp_path, True, num_layers=2, **PRIMS_TS_OVERRIDES)
+    config = gpu_transformer_config(True, num_layers=2, **PRIMS_TS_OVERRIDES)
+    reference = bf16_transformer(config, weights)
+    kwargs = gpu_inputs(reference)
+    amax = {
+        name: INPUT_AMAX_MARGIN * value for name, value in input_amax(reference, kwargs).items()
+    }
+    write_variant(tmp_path, config, variant, quantize_variant(config, weights, variant, amax))
+    drop_transformer_weights(tmp_path)
+    return reference, kwargs
+
+
+def _variant_pipeline(tmp_path, monkeypatch, variant):
+    reference, kwargs = _write_variant_checkpoint(tmp_path, variant)
+    pipeline = load_gpu_pipeline(tmp_path, monkeypatch, pipeline_config={"variant": variant})
+    return pipeline, reference, kwargs
+
+
+def _trtllm_transformer(tmp_path, monkeypatch, variant):
+    """The same checkpoint loaded with every block GEMM on TRT-LLM."""
+    with monkeypatch.context() as patch:
+        patch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", "1")
+        return load_gpu_pipeline(
+            tmp_path, monkeypatch, pipeline_config={"variant": variant}
+        ).transformer
+
+
+def _blocks(transformer, method):
+    return [
+        module
+        for module in transformer.modules()
+        if isinstance(module, _Flux3Block)
+        and isinstance(module.ff.gate_up_proj.quant_method, method)
+    ]
+
+
+def _block_inputs(attn, tokens=96, batch=1):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    hidden = torch.randn(
+        batch, tokens, attn.hidden_size, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    angles = torch.rand(tokens, attn.head_dim // 2, device="cuda", generator=generator) * math.tau
+    cos = angles.cos().repeat_interleave(2, dim=-1).view(1, tokens, 1, attn.head_dim)
+    sin = angles.sin().repeat_interleave(2, dim=-1).view(1, tokens, 1, attn.head_dim)
+    return hidden, (cos, sin)
+
+
+@requires_prims_ts
+def test_nvfp4_qkv_runs_fused_on_prims_ts_and_tracks_trtllm(tmp_path, monkeypatch):
+    _assert_prims_ts_installed()
+    pipeline, reference, kwargs = _variant_pipeline(tmp_path, monkeypatch, "nvfp4")
+    transformer = pipeline.transformer
+    separate = [
+        module
+        for module in transformer.modules()
+        if isinstance(module, Flux3Attention) and module.qkv_mode == QKVMode.SEPARATE_QKV
+    ]
+    assert separate and all(attn.prims_ts_qkv is not None for attn in separate)
+    # The TRT-LLM projections read the packed buffer rather than keeping their own copies.
+    packed = separate[0].prims_ts_qkv.weight.untyped_storage().data_ptr()
+    assert separate[0].to_k.weight.untyped_storage().data_ptr() == packed
+    # Q/K/V and gate/up see the same input with the same scale, so it is quantized once.
+    fused_blocks = _blocks(transformer, NVFP4LinearMethod)
+    assert all(
+        block.share_nvfp4_quant for block in fused_blocks if block.attn.prims_ts_qkv is not None
+    )
+
+    # One fused GEMM + QK-norm + RoPE matches the three TRT-LLM GEMMs and eager norm/RoPE.
+    # Its projections read the packed buffer, so the TRT-LLM reference loads separately.
+    attn, tokens = separate[0], 96
+    name = next(name for name, module in transformer.named_modules() if module is attn)
+    trtllm_attn = _trtllm_transformer(tmp_path, monkeypatch, "nvfp4").get_submodule(name)
+    assert trtllm_attn.prims_ts_qkv is None
+    hidden, (cos, sin) = _block_inputs(attn, tokens)
+    heads = attn.local_num_attention_heads
+    with torch.inference_mode():
+        fused = attn.prims_ts_qkv(hidden, cos, sin)
+        q, k, v = (t.view(1, tokens, heads, attn.head_dim) for t in trtllm_attn.get_qkv(hidden))
+        q, k = trtllm_attn.apply_qk_norm(q, k)
+        expected = (apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin), v)
+        # One sequence's RoPE table broadcasts over a batch.
+        batched = attn.prims_ts_qkv(hidden.expand(2, -1, -1).contiguous(), cos, sin)
+        assert_cuda_graph_replays(lambda: attn.prims_ts_qkv(hidden, cos, sin))
+    for name, actual, reference_plane, batch in zip("qkv", fused, expected, batched):
+        assert actual.shape == (1, tokens, heads * attn.head_dim), name
+        assert_parity(
+            actual, reference_plane.flatten(2).to(actual.dtype), relative_l2=0.02, cosine=0.9995
+        )
+        assert_parity(batch[1:], actual, relative_l2=1e-3, cosine=0.99999)
+
+    # Quant ignore_steps runs post_load_weights again, and the attention falls back to TRT-LLM's
+    # GEMMs without a word when the fused Q/K/V can't run, so check that each one still runs.
+    transformer.post_load_weights()
+    assert all(attn.prims_ts_qkv is not None for attn in separate)
+    calls, forward = [], prims_ts_qkv.PrimsTsQKV.forward
+
+    def counted_forward(self, *args, **kwargs):
+        calls.append(self)
+        return forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(prims_ts_qkv.PrimsTsQKV, "forward", counted_forward)
+    with torch.inference_mode():
+        actual = transformer(**kwargs)["x_image"]
+        expected_image = reference(**kwargs)["x_image"]
+    assert len(calls) == len(separate)
+    assert_parity(actual, expected_image, **PARITY["nvfp4"])
+
+
+@requires_prims_ts
+def test_fused_gemms_can_be_disabled(tmp_path, monkeypatch):
+    _assert_prims_ts_installed()
+    _write_variant_checkpoint(tmp_path, "nvfp4")
+    modules = list(_trtllm_transformer(tmp_path, monkeypatch, "nvfp4").modules())
+    for name in ("prims_ts_qkv", "prims_ts_fp8", "sm120_nvfp4"):
+        assert not any(getattr(m, name, None) is not None for m in modules), name
+    assert not any(getattr(m, "share_nvfp4_quant", False) for m in modules)
+    assert not any(getattr(m, "fused_adaln", False) for m in modules)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("value, fused", [(None, True), ("0", True), ("1", False)])
+def test_fused_kernels_env_switch(monkeypatch, value, fused):
+    if value is None:
+        monkeypatch.delenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", value)
+    assert fused_gemm_common.fused_kernels_enabled() is fused
+
+
+@requires_prims_ts
+def test_fp8r_blocks_run_on_prims_ts_and_track_trtllm(tmp_path, monkeypatch):
+    _assert_prims_ts_installed()
+    pipeline, reference, kwargs = _variant_pipeline(tmp_path, monkeypatch, "fp8r")
+    transformer = pipeline.transformer
+    blocks = _blocks(transformer, FP8RowwiseLinearMethod)
+    assert blocks and all(block.prims_ts_fp8 is not None for block in blocks)
+    # The plain projections keep TRT-LLM's FP8-rowwise GEMM.
+    for block in blocks:
+        for layer in (block.attn.to_out[0], block.ff.down_proj):
+            assert type(layer.quant_method) is FP8RowwiseLinearMethod
+    # Prims-TS repacks gate/up in place, so the TRT-LLM reference loads separately.
+    trtllm = _trtllm_transformer(tmp_path, monkeypatch, "fp8r")
+    trtllm_blocks = _blocks(trtllm, FP8RowwiseLinearMethod)
+    assert trtllm_blocks and all(block.prims_ts_fp8 is None for block in trtllm_blocks)
+
+    # Fused QKV + QK-norm + RoPE and gate/up + SwiGLU (TRT-LLM out/down) match the TRT-LLM block.
+    block, trtllm_block = blocks[0], trtllm_blocks[0]
+    hidden, rope = _block_inputs(block.attn)
+    with torch.inference_mode():
+        actual = block.prims_ts_fp8(hidden, rope, None, None)
+        attended = trtllm_block.attn.attend(hidden, rope)
+        mlp = trtllm_block.ff(hidden.reshape(-1, hidden.shape[-1])).reshape_as(hidden)
+        expected = trtllm_block.attn.to_out[0](attended) + mlp
+        # One sequence's RoPE table broadcasts over a batch.
+        batched = block.prims_ts_fp8(hidden.expand(2, -1, -1).contiguous(), rope, None, None)
+        assert_cuda_graph_replays(lambda: block.prims_ts_fp8(hidden, rope, None, None))
+    assert_parity(actual, expected, relative_l2=0.03, cosine=0.999)
+    assert_parity(batched[1:], actual, relative_l2=1e-3, cosine=0.99999)
+
+    # Quant ignore_steps runs post_load_weights again on the repacked blocks.
+    transformer.post_load_weights()
+    assert all(block.prims_ts_fp8 is not None for block in blocks)
+    with torch.inference_mode():
+        image = transformer(**kwargs)["x_image"]
+        expected_image = reference(**kwargs)["x_image"]
+        trtllm_image = trtllm(**kwargs)["x_image"]
+    assert_parity(image, expected_image, **PARITY["fp8r"])
+    assert_parity(image, trtllm_image, relative_l2=0.05, cosine=0.998)
+
+
+@requires_prims_ts
+def test_fused_block_groups_each_packed_sample_image_tokens(tmp_path, monkeypatch):
+    """A fused block hands attention each packed sample's image-side token count."""
+    _assert_prims_ts_installed()
+    pipeline, _, _ = _variant_pipeline(tmp_path, monkeypatch, "fp8r")
+    block = _blocks(pipeline.transformer, FP8RowwiseLinearMethod)[0]
+    assert block.prims_ts_fp8 is not None
+    grouped, attn_impl = [], Flux3Attention._attn_impl
+
+    def recorded_attn_impl(*args, **kwargs):
+        grouped.append(kwargs.get("grouped_tokens"))
+        return attn_impl(*args, **kwargs)
+
+    monkeypatch.setattr(Flux3Attention, "_attn_impl", recorded_attn_impl)
+    # Two packed samples of 96 tokens, led by 64 and 48 image tokens.
+    hidden, rope = _block_inputs(block.attn, tokens=192)
+    mod = (torch.zeros_like(hidden), torch.zeros_like(hidden), torch.ones_like(hidden))
+    with torch.inference_mode():
+        block._update(hidden, rope, mod, ((0, 96), (96, 192)), None, (64, 48))
+    assert grouped == [(0, 64), (0, 48)]
+
+
+@requires_cuda
+@pytest.mark.parametrize("fuse_qk_norm_rope", [True, False], ids=["fused_rope", "eager_rope"])
+def test_fp8r_trtllm_blocks_quantize_once_for_qkv_and_gate_up(
+    tmp_path, monkeypatch, fuse_qk_norm_rope
+):
+    """On TRT-LLM's GEMMs, Q/K/V and gate/up share one per-token FP8 quantize, bit for bit."""
+    _, kwargs = _write_variant_checkpoint(tmp_path, "fp8r")
+    transformer = _trtllm_transformer(tmp_path, monkeypatch, "fp8r")
+    blocks = _blocks(transformer, FP8RowwiseLinearMethod)
+    assert blocks and all(block.share_fp8_quant for block in blocks)
+    assert not any(block.share_fp8_quant for block in transformer.txt_mode_blocks)
+    inputs = []
+    for block in blocks:
+        block.attn.fuse_qk_norm_rope = fuse_qk_norm_rope
+        for layer in (block.attn.qkv_proj, block.ff.gate_up_proj):
+            layer.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+
+    hidden, rope = _block_inputs(blocks[0].attn)
+    mod = tuple(torch.randn_like(hidden) * 0.1 for _ in range(3))
+
+    def run():
+        return blocks[0](hidden, rope, mod), transformer(**kwargs)["x_image"]
+
+    with torch.inference_mode():
+        shared = run()
+        shared_inputs = inputs.copy()
+        inputs.clear()
+        for block in blocks:
+            block.share_fp8_quant = False
+        unshared = run()
+    # Each block call hands Q/K/V and then gate/up one quantization; unshared, the BF16 input.
+    assert len(shared_inputs) == 2 * (1 + len(blocks))
+    for qkv_input, gate_up_input in zip(shared_inputs[::2], shared_inputs[1::2]):
+        assert isinstance(qkv_input, Fp8PerTokenQuantizedTensor) and gate_up_input is qkv_input
+    assert all(isinstance(x, torch.Tensor) for x in inputs)
+    for actual, expected in zip(shared, unshared):
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_fp8r_blocks_share_one_quantize_under_tensor_parallelism(no_cuda, tp_size):
+    """Column-parallel Q/K/V and gate/up both read the replicated block input."""
+    mapping = Mapping(world_size=tp_size, tp_size=tp_size, rank=tp_size - 1)
+    transformer = load_time_transformer(KLEIN_CONFIG, "FP8_PER_CHANNEL_PER_TOKEN", mapping=mapping)
+    transformer._prepare_fused_gemms()
+    blocks = [module for module in transformer.modules() if isinstance(module, _Flux3Block)]
+    fp8_blocks = _blocks(transformer, FP8RowwiseLinearMethod)
+    assert fp8_blocks and len(fp8_blocks) < len(blocks)
+    for block in blocks:
+        assert block.share_fp8_quant == (block in fp8_blocks)
+
+
+# Whether klein blocks fuse at each tp_size: (Prims-TS FP8 blocks, Prims-TS NVFP4 Q/K/V, SM120
+# NVFP4 blocks, which fuse at tp 1 only). Per rank at tp 2/4/8, FP8 Q/K/V N is 4608/2304/1152
+# and gate/up N 9216/4608/2304, against Prims-TS's N % 512.
+FUSED_AT_TP_SIZE = {
+    1: (True, True, True),
+    2: (True, True, False),
+    4: (False, True, False),
+    8: (False, True, False),
+}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pdl", [True, False], ids=["pdl", "no_pdl"])
+@pytest.mark.parametrize("tp_size", list(FUSED_AT_TP_SIZE))
+@pytest.mark.parametrize(
+    "variant, sm100",
+    [
+        pytest.param("fp8r", True, id="fp8r"),
+        pytest.param("nvfp4", True, id="nvfp4"),
+        pytest.param("nvfp4", False, id="nvfp4-sm120"),
+    ],
+)
+def test_fused_gemms_follow_local_shards_under_tensor_parallelism(
+    no_cuda, monkeypatch, variant, sm100, tp_size, pdl
+):
+    """Each rank fuses a block whose column shards fit the kernels; the rest keep TRT-LLM's GEMMs.
+
+    So does a block whose Q/K/V forward gathers its output. The Prims-TS GEMMs launch with PDL,
+    so ``TRTLLM_ENABLE_PDL=0`` keeps TRT-LLM's; the SM120 kernels don't use PDL.
+    """
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1" if pdl else "0")
+    # An SM100 or an SM120 GPU with the kernels installed; the adapters only mark their blocks.
+    monkeypatch.setattr(prims_ts, "device_supported", lambda device: sm100)
+    monkeypatch.setattr(prims_ts.fp8, "device_supported", lambda device: sm100)
+    monkeypatch.setattr(sm120_nvfp4, "sm120_device", lambda device: not sm100)
+    for module, name in (
+        (prims_ts, "fp8_gemm_available"),
+        (prims_ts, "nvfp4_qkv_available"),
+        (sm120_nvfp4, "sm120_kernels_available"),
+    ):
+        monkeypatch.setattr(module, name, lambda: True)
+    monkeypatch.setattr(prims_ts_fp8, "PrimsTsFP8Block", lambda block: object())
+    monkeypatch.setattr(sm120_nvfp4, "Sm120NVFP4Block", lambda block: object())
+    monkeypatch.setattr(
+        prims_ts_qkv,
+        "PrimsTsQKV",
+        lambda attn, projections: SimpleNamespace(input_scale=projections[0].input_scale),
+    )
+    quant_config, _, _, dynamic_activations = DiffusionPipelineConfig.load_diffusion_quant_config(
+        variant_quantization_config(
+            variant,
+            bfl_hf_quant_config(KLEIN_CONFIG, variant),
+            bfl_variant_tensor_names(KLEIN_CONFIG, variant),
+        )
+    )
+    mapping = Mapping(world_size=tp_size, tp_size=tp_size, rank=tp_size - 1)
+    with MetaInitMode():
+        transformer = Flux3Transformer2DModel(
+            model_config(
+                KLEIN_CONFIG,
+                quant_config=quant_config,
+                force_dynamic_quantization=dynamic_activations,
+                skip_create_weights_in_init=True,
+                mapping=mapping,
+            )
+        )
+    blocks = [module for module in transformer.modules() if isinstance(module, _Flux3Block)]
+    gathered, *quantized = _blocks(transformer, QUANTIZED_METHODS[variant])
+    if variant == "nvfp4":
+        # Calibrated static input scales, one for the whole block input.
+        for block in (gathered, *quantized):
+            for layer in (block.attn.to_q, block.attn.to_k, block.attn.to_v, block.ff.gate_up_proj):
+                layer.input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+    (gathered.attn.qkv_proj if variant == "fp8r" else gathered.attn.to_k).gather_output = True
+    messages = []
+    for level in ("info", "warning_once"):
+        monkeypatch.setattr(
+            prims_ts.common.logger,
+            level,
+            lambda message, *args, level=level, **kwargs: messages.append((level, message)),
+        )
+    transformer._prepare_fused_gemms()
+
+    fp8, qkv, sm120 = FUSED_AT_TP_SIZE[tp_size]
+    expected = (
+        variant == "fp8r" and sm100 and fp8 and pdl,
+        variant == "nvfp4" and sm100 and qkv and pdl,
+        variant == "nvfp4" and not sm100 and sm120,
+    )
+    for block in blocks:
+        fused = (
+            block.prims_ts_fp8 is not None,
+            block.attn.prims_ts_qkv is not None,
+            block.sm120_nvfp4 is not None,
+        )
+        assert fused == (expected if block in quantized else (False, False, False))
+    # Blocks on TRT-LLM's FP8 GEMMs quantize once; the fused NVFP4 Q/K/V shares with gate/up.
+    for block in quantized:
+        assert block.share_fp8_quant == (variant == "fp8r" and not expected[0])
+        assert block.share_nvfp4_quant == expected[1]
+    # The summary counts only quantized blocks, so the BF16 ones don't read as fallbacks; the
+    # gathered block is quantized but stays on TRT-LLM's GEMMs.
+    reports = [(level, message) for level, message in messages if message.startswith("FLUX 3")]
+    n = len(quantized)
+    if any(expected):
+        kinds = (
+            "Prims-TS FP8 blocks",
+            f"Prims-TS NVFP4 QKV ({n} sharing one quantize with gate/up)",
+            "SM120 NVFP4 blocks",
+        )
+        what = kinds[expected.index(True)]
+        assert reports == [("info", f"FLUX 3 fused GEMMs: {n}/{n + 1} {what}.")]
+    else:
+        found = f"device meta, tp_size {tp_size}, " + (
+            "flashinfer.prims_ts.gemm FP8 GEMMs present, NVFP4 QKV GEMM present, "
+            f"TRTLLM_ENABLE_PDL={int(pdl)}"
+            if sm100
+            else "SM120 CuTe DSL kernels present"
+        )
+        [(level, warning)] = reports
+        assert level == "warning_once" and warning.endswith(f"Found: {found}.")
+
+
+@pytest.mark.cpu_only
+def test_fused_input_report_names_what_the_check_saw():
+    x = torch.zeros(2, 3, 64)
+    cos = torch.zeros(5, 128)
+    report = fused_gemm_common.fused_input_report(x, cos, 3072, torch.device("cuda", 0))
+    assert report == (
+        "autograd on, x torch.float32 (2, 3, 64) on cpu (needs torch.bfloat16 [..., 3072] on "
+        "cuda:0), cos (5, 128) (needs one 128-wide row per token)"
+    )
+    with torch.no_grad():
+        assert fused_gemm_common.fused_input_report(x, cos, 64, x.device).startswith("autograd off")
+
+
+@requires_prims_ts
+@pytest.mark.parametrize("variant", ["nvfp4", "fp8r"])
+def test_fused_blocks_compile_once(tmp_path, monkeypatch, variant):
+    """Per-layer checkpoint scales stay out of the traced graph: blocks share one compile."""
+    _assert_prims_ts_installed()
+    pipeline, _, _ = _variant_pipeline(tmp_path, monkeypatch, variant)
+    blocks = [
+        block
+        for block in pipeline.transformer.single_transformer_blocks
+        if (block.attn.prims_ts_qkv if variant == "nvfp4" else block.prims_ts_fp8) is not None
+    ]
+    assert len(blocks) >= 2
+    if variant == "nvfp4":
+        assert len({float(b.attn.to_q.weight_scale_2) for b in blocks}) > 1
+    hidden, rope = _block_inputs(blocks[0].attn)
+    mod = tuple(torch.randn_like(hidden) * 0.1 for _ in range(3))
+    from torch._dynamo.testing import CompileCounter
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    with torch.inference_mode():
+        for index, block in enumerate(blocks):
+            torch.compile(block, backend=counter)(hidden, rope, mod)
+            if index == 0:
+                first = counter.frame_count
+    assert first > 0, "the first block did not compile"
+    assert counter.frame_count == first
+
+
+@pytest.mark.cpu_only
+def test_prims_ts_autotune_is_opt_in(monkeypatch):
+    """Pinned tiles by default; TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1 leaves the FP8 tiles to FlashInfer
+    once this process has tuned or loaded tactics, and keeps the pinned ones until then."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.delenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", raising=False)
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", False)
+    device = torch.device("cuda")
+
+    def configs():
+        return (
+            prims_ts.config_for(device, "fp8_e4m3", "swiglu", 4096, 3072, 18432),
+            prims_ts.config_for(device, "fp8_e4m3", "qkv_qknorm_rope", 4096, 3072, 9216, 128),
+            prims_ts.config_for(
+                device, "nvfp4_e2m1", "qkv_qknorm_rope", 4096, 3072, 9216, 128, qkv_scale=True
+            ),
+        )
+
+    # The klein tables' 8192-token rows.
+    swiglu, qkv, planes = configs()
+    assert (swiglu.cluster_shape, swiglu.ab_stages, swiglu.use_tma_store) == ((4, 4, 1), 6, False)
+    assert qkv.cluster_shape == (2, 2, 1) and qkv.use_tma_store and not qkv.separate_qkv_output
+    assert planes.separate_qkv_output and planes.tmem_overlap and not planes.use_tma_store
+    assert isinstance(prims_ts.autotune_context(device, tune=True), contextlib.nullcontext)
+
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
+    assert not prims_ts.common._kept_pinned
+    # Nothing tuned or loaded yet: FlashInfer would only have its generic tile.
+    assert configs() == (swiglu, qkv, planes)
+    assert prims_ts.common._kept_pinned
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", True)
+    # FlashInfer's tuned configs write packed Q|K|V, so the NVFP4 planes keep their tile.
+    assert configs() == (None, None, planes)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "initial, tune, load, saved, accepted, ready",
+    [
+        pytest.param(False, True, False, False, None, True, id="tune"),
+        pytest.param(False, False, False, True, None, False, id="lookup_only"),
+        pytest.param(False, False, True, False, None, False, id="load_missing_file"),
+        pytest.param(False, False, True, True, False, False, id="load_stale_file"),
+        pytest.param(False, False, True, True, True, True, id="load_current_file"),
+        # Rank 0 keeps the tactics it tuned in memory when FlashInfer rejects the file.
+        pytest.param(True, False, True, True, False, True, id="tuned_then_stale_file"),
+    ],
+)
+def test_prims_ts_tactics_ready_only_after_tune_or_accepted_load(
+    monkeypatch, tmp_path, initial, tune, load, saved, accepted, ready
+):
+    """Only tuning, or a saved file FlashInfer accepts, hands the FP8 tiles to FlashInfer."""
+    import sys
+    import types
+
+    cache = tmp_path / "gemm.json"
+    if saved:
+        cache.write_text("{}")
+    loaded = []
+    tuner = SimpleNamespace(load_configs=lambda path: loaded.append(path) or accepted)
+    # Stand-ins for FlashInfer's autotune() and AutoTuner, so this runs without a GPU.
+    flashinfer = types.ModuleType("flashinfer")
+    flashinfer.autotune = lambda *args, **kwargs: contextlib.nullcontext()
+    autotuner = types.ModuleType("flashinfer.autotuner")
+    autotuner.AutoTuner = SimpleNamespace(get=lambda: tuner)
+    monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", autotuner)
+    monkeypatch.setattr(prims_ts.common, "_autotune_cache", lambda device: cache)
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", initial)
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", False)
+    warnings = []
+    monkeypatch.setattr(
+        prims_ts.common.logger, "warning_once", lambda *args, **kwargs: warnings.append(args)
+    )
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
+    device = torch.device("cuda")
+    with prims_ts.autotune_context(device, tune=tune, load=load):
+        pass
+    assert prims_ts.common._tactics_ready == ready
+    assert loaded == ([str(cache)] if load and saved else [])
+    # A real request warns only when fused FP8 GEMMs ran on the pinned tiles.
+    prims_ts.warn_if_untuned(device)
+    assert warnings == []
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", True)
+    prims_ts.warn_if_untuned(device)
+    assert len(warnings) == (not ready)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "enabled, tuning, rank, expected",
+    [
+        pytest.param(False, False, 0, {"load": True}, id="off"),
+        pytest.param(True, True, 0, {"tune": True}, id="tuning_pass_rank0"),
+        pytest.param(True, True, 1, {"tune": False}, id="tuning_pass_rank1"),
+        pytest.param(True, False, 1, {"load": True}, id="later_pass"),
+    ],
+)
+def test_run_warmup_tunes_prims_ts_on_rank_0_and_loads_afterwards(
+    monkeypatch, enabled, tuning, rank, expected
+):
+    """The tuning pass tunes on rank 0 only; later passes load rank 0's tactics on every rank."""
+    from unittest.mock import MagicMock
+
+    # Sibling test module; pytest prepends its directory.
+    from test_flux3_pipeline import cpu_pipeline
+
+    from tensorrt_llm._torch.visual_gen.models.flux3 import pipeline_flux3
+
+    pipeline = cpu_pipeline()
+    monkeypatch.setattr(type(pipeline), "rank", property(lambda self: rank))
+    get_tuner = MagicMock(return_value=SimpleNamespace(is_tuning_mode=tuning))
+    monkeypatch.setattr(pipeline_flux3, "AutoTuner", SimpleNamespace(get=get_tuner))
+    monkeypatch.setattr(prims_ts, "autotune_enabled", lambda: enabled)
+    contexts, inside = [], []
+    active = False
+
+    @contextlib.contextmanager
+    def autotune_context(device, **kwargs):
+        nonlocal active
+        contexts.append(kwargs)
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    monkeypatch.setattr(prims_ts, "autotune_context", autotune_context)
+    # Each warmup forward records whether it ran inside the context.
+    pipeline.forward = MagicMock(side_effect=lambda *args, **kwargs: inside.append(active))
+    pipeline._run_warmup(64, 80, 1, 2)
+    assert contexts == [expected]
+    assert inside and all(inside) and not active
+    # With autotuning off the AutoTuner is never built; it needs a GPU.
+    assert get_tuner.called == enabled
+
+
+@requires_prims_ts
+def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeypatch):
+    """FP8R blocks tune, then load the saved tactics and replay them eagerly and in a graph.
+
+    The NVFP4 Q/K/V planes keep their pinned tile under the same contexts.
+    """
+    _assert_prims_ts_installed()
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.prims_ts.gemm.runner import PrimsTsGemmRunner
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR", str(cache))
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
+    # One bucket above the 96 test tokens and two candidates per GEMM keep compiles few.
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_TUNING_BUCKETS", "128")
+    candidates = PrimsTsGemmRunner.get_valid_tactics
+    monkeypatch.setattr(PrimsTsGemmRunner, "get_valid_tactics", lambda *args: candidates(*args)[:2])
+    fp8r, _, _ = _variant_pipeline(tmp_path / "fp8r", monkeypatch, "fp8r")
+    trtllm = _trtllm_transformer(tmp_path / "fp8r", monkeypatch, "fp8r")
+    nvfp4, _, _ = _variant_pipeline(tmp_path / "nvfp4", monkeypatch, "nvfp4")
+    block = _blocks(fp8r.transformer, FP8RowwiseLinearMethod)[0]
+    trtllm_block = _blocks(trtllm, FP8RowwiseLinearMethod)[0]
+    attn = next(m for m in nvfp4.transformer.modules() if getattr(m, "prims_ts_qkv", None))
+    hidden, rope = _block_inputs(block.attn)
+    nvfp4_hidden, (cos, sin) = _block_inputs(attn)
+
+    def fused():
+        planes = attn.prims_ts_qkv(nvfp4_hidden, cos, sin)
+        return block.prims_ts_fp8(hidden, rope, None, None), *planes
+
+    tuner = AutoTuner.get()
+    choose_one, choices = tuner.choose_one, []
+
+    def record(op, *args, **kwargs):
+        runner, tactic = choose_one(op, *args, **kwargs)
+        choices.append((op, tactic))
+        return runner, tactic
+
+    monkeypatch.setattr(tuner, "choose_one", record)
+    with torch.inference_mode():
+        with prims_ts.autotune_context(hidden.device, tune=True):
+            fused()
+        choices.clear()
+        # FlashInfer looks up in-memory winners before the file; drop them and the tuning
+        # pass's flag so the tactics, and the handoff to FlashInfer, can only come from the file.
+        tuner.clear_cache()
+        monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
+        with prims_ts.autotune_context(hidden.device, load=True):
+            assert prims_ts.common._tactics_ready
+            actual = assert_cuda_graph_replays(fused)
+        attended = trtllm_block.attn.attend(hidden, rope)
+        mlp = trtllm_block.ff(hidden.reshape(-1, hidden.shape[-1])).reshape_as(hidden)
+        expected = trtllm_block.attn.to_out[0](attended) + mlp
+        shape = (*nvfp4_hidden.shape[:2], attn.local_num_attention_heads, attn.head_dim)
+        q, k, v = (t.view(shape) for t in attn.get_qkv(nvfp4_hidden))
+        q, k = attn.apply_qk_norm(q, k)
+        expected_planes = (apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin), v)
+    # Every lookup hits a tuned tactic; the NVFP4 planes never reach the tuner.
+    assert {op for op, _ in choices} == {"prims_ts_fp8_swiglu", "prims_ts_fp8_qkv"}
+    assert all(tactic != -1 for _, tactic in choices)
+    (saved,) = cache.rglob("*.json")
+    assert "prims_ts_fp8_swiglu" in saved.read_text()
+    assert_parity(actual[0], expected, relative_l2=0.03, cosine=0.999)
+    for plane, reference in zip(actual[1:], expected_planes):
+        assert_parity(plane, reference.flatten(2).to(plane.dtype), relative_l2=0.02, cosine=0.9995)
+
+
+@pytest.mark.cpu_only
+def test_swiglu_repack_pairs_rows_and_block_scales() -> None:
+    """[gate; up] NVFP4 rows and their 128x4 scales become [up, gate] pairs, once."""
+    rows, reduction = 512, 256
+    torch.manual_seed(0)
+    layer = torch.nn.Module()
+    weight = torch.randint(0, 256, (rows, reduction // 2), dtype=torch.uint8)
+    scales = torch.randint(0, 127, (rows, reduction // 16), dtype=torch.uint8)
+    layer.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(
+        torch.ops.trtllm.block_scale_interleave(scales).reshape(-1), requires_grad=False
+    )
+    repack_swiglu_rows(layer)
+    half = rows // 2
+    expected_rows = torch.stack((weight[half:], weight[:half]), dim=1).reshape_as(weight)
+    expected_scales = torch.stack((scales[half:], scales[:half]), dim=1).reshape_as(scales)
+    assert torch.equal(layer.weight, expected_rows)
+    assert torch.equal(unswizzle_sf(layer.weight_scale, rows, reduction)[:rows], expected_scales)
+    repack_swiglu_rows(layer)  # idempotent
+    assert torch.equal(layer.weight, expected_rows)
+    assert torch.equal(unswizzle_sf(layer.weight_scale, rows, reduction)[:rows], expected_scales)
+
+
+@requires_sm120
+def test_nvfp4_blocks_run_on_sm120_and_track_trtllm(tmp_path, monkeypatch):
+    pipeline, reference, kwargs = _variant_pipeline(tmp_path, monkeypatch, "nvfp4")
+    transformer = pipeline.transformer
+    blocks = _blocks(transformer, NVFP4LinearMethod)
+    assert blocks and all(block.sm120_nvfp4 is not None for block in blocks)
+    # The TRT-LLM projections read the packed Q/K/V buffer rather than own copies.
+    packed = blocks[0].sm120_nvfp4.qkv_weight.untyped_storage().data_ptr()
+    assert blocks[0].attn.to_k.weight.untyped_storage().data_ptr() == packed
+    # gate/up is repacked in place, so the TRT-LLM reference loads separately.
+    trtllm = _trtllm_transformer(tmp_path, monkeypatch, "nvfp4")
+    trtllm_blocks = _blocks(trtllm, NVFP4LinearMethod)
+    assert trtllm_blocks and all(block.sm120_nvfp4 is None for block in trtllm_blocks)
+    # Attention-out and down stay on Linear.forward, with the SM120 GEMM as their method.
+    assert all(
+        type(layer.quant_method) is Sm120NVFP4LinearMethod
+        for block in blocks
+        for layer in (block.attn.to_out[0], block.ff.down_proj)
+    )
+    assert all(
+        type(layer.quant_method) is NVFP4LinearMethod
+        for block in trtllm_blocks
+        for layer in (block.attn.to_out[0], block.ff.down_proj)
+    )
+
+    block, trtllm_block = blocks[0], trtllm_blocks[0]
+    hidden, rope = _block_inputs(block.attn)
+    with torch.inference_mode():
+        actual = block.sm120_nvfp4(hidden, rope, None, None)
+        attended = trtllm_block.attn.attend(hidden, rope)
+        mlp = trtllm_block.ff(hidden.reshape(-1, hidden.shape[-1])).reshape_as(hidden)
+        expected = trtllm_block.attn.to_out[0](attended) + mlp
+        batched = block.sm120_nvfp4(hidden.expand(2, -1, -1).contiguous(), rope, None, None)
+        assert_cuda_graph_replays(lambda: block.sm120_nvfp4(hidden, rope, None, None))
+    assert_parity(actual, expected, relative_l2=0.05, cosine=0.998)
+    assert_parity(batched[1:], actual, relative_l2=1e-3, cosine=0.99999)
+
+    with torch.inference_mode():
+        image = transformer(**kwargs)["x_image"]
+        expected_image = reference(**kwargs)["x_image"]
+    assert_parity(image, expected_image, **PARITY["nvfp4"])
