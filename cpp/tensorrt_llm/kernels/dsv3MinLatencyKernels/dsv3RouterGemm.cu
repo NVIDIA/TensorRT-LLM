@@ -238,7 +238,7 @@ __device__ __forceinline__ void routerGemmMma(float* out, __nv_bfloat16 const* m
     int const n_base = blockIdx.x * kExpertsPerCta;
     int const k_warp = warpId * (kChunksPerWarp * kChunk);
 
-    __shared__ float sm_red[kNumWarps][kTilesN][32][4];
+    alignas(16) __shared__ float sm_red[kNumWarps][kTilesN][32][4];
 
     float acc[kTilesN][4] = {};
 
@@ -300,11 +300,8 @@ __device__ __forceinline__ void routerGemmMma(float* out, __nv_bfloat16 const* m
 #pragma unroll
     for (int t = 0; t < kTilesN; t++)
     {
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-        {
-            sm_red[warpId][t][lane][i] = acc[t][i];
-        }
+        *reinterpret_cast<float4*>(sm_red[warpId][t][lane])
+            = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
     }
     __syncthreads();
 
