@@ -1,0 +1,498 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..d4e2ef3e2b3e14b74e9f00633d82f93110b705cd 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -357,6 +357,7 @@ from .ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
+ from .ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
+ from .ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
+ from .ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
++from .ops.ssm.gdn_in_proj_conv__verify import QWEN4_TP4 as _Q4_GDN_IN_PROJ_GEOMETRY
+ from .ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
+ from .ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
+ from .ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
+@@ -1165,6 +1166,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         self.in_proj_split = d.in_proj_split
+         # Its weight's rows: their sum zero-padded to `weights.IN_PROJ_ROW_ALIGN`.
+         self.in_proj_rows = d.in_proj_rows
++        self.q4_gdn_in_proj_conv = (
++            os.environ.get("TRTLLM_MODELING_V2_Q4_GDN_IN_PROJ_CONV") == "1"
++            and not self.bf16_experts
++            and self.attn_tp_size == mapping.moe_tp_size == 4
++            and (self.hidden, self.in_proj_rows, self.conv_dim) == _Q4_GDN_IN_PROJ_GEOMETRY
++            and torch.cuda.get_device_capability() == archs.SM_103
++        )
+         # This rank's routed experts (trunk and draft): `[expert_offset, expert_offset +
+         # local_experts)`, each at the full `moe_inter`.
+         self.local_experts = d.local_experts
+@@ -2078,24 +2086,43 @@ def _verify_state(core, mm, num_decodes: int, num_prefills: int = 0) -> tuple:
+     return int_idx, work_items, n_writes, all_layer, replay_indices
+ 
+ 
+-def _gdn_in_proj_conv_tactic(core, x, L, si_d, verify):
++def _gdn_in_proj_conv_tactic(core, x, L, si_d, verify, i, gen_p):
+     """Return the fused GDN in-proj + conv tactic for a verify step, or None if unsupported.
+ 
+     The fused kernel is bitwise `low_m_bf16_mm` + `causal_conv1d_token_major`, one launch fewer."""
+     rows = x.shape[0]
+     w = L.in_proj_dec
++    q4 = core.conv_dim != _GDN_IN_PROJ_CONV_DIM
++    n_out = _GDN_IN_PROJ_N_OUT
++    if q4:
++        if not getattr(core, "q4_gdn_in_proj_conv", False) or not (rows == gen_p == 4):
++            return None
++        k, n_out, dim = _Q4_GDN_IN_PROJ_GEOMETRY
++        state = core._bound.pools.conv[i]
++        window = core._bound.int_conv[i]
++        if (
++            x.shape[1] != k
++            or core.conv_dim != dim
++            or w.stride() != (1, k)
++            or x.dtype != torch.bfloat16
++            or not (w.dtype == L.conv_w.dtype == state.dtype == window.dtype == x.dtype)
++            or si_d.stride() != (1,)
++            or verify[0].stride() != (1,)
++        ):
++            return None
+     if (
+-        core.conv_dim != _GDN_IN_PROJ_CONV_DIM
+-        or tuple(w.shape) != (x.shape[1], _GDN_IN_PROJ_N_OUT)
++        tuple(w.shape) != (x.shape[1], n_out)
+         or w.stride(0) != 1
+         or not x.is_contiguous()
+         or si_d.dtype != torch.int32
+         or verify[0].dtype != torch.int32
+         or not L.conv_w.is_contiguous()
+-        or tuple(L.conv_w.shape) != (_GDN_IN_PROJ_CONV_DIM, 4)
++        or tuple(L.conv_w.shape) != (core.conv_dim, 4)
+     ):
+         return None
+-    return _gdn_in_proj_conv_fused_tactic(rows)
++    if not q4:
++        return _gdn_in_proj_conv_fused_tactic(rows)
++    return _gdn_in_proj_conv_fused_tactic(rows, n_out, x.shape[1])
+ 
+ 
+ def _gdn_verify(core, mq, a, b, i, L, si_d, n, p, verify, mq_out=None, z=None) -> torch.Tensor:
+@@ -6141,7 +6168,7 @@ class DecodeTarget:
+         mm = _step_projection(core)
+         # The fused launch is FlashInfer's warp split-K kernel: graphed steps only, as `mm`.
+         tactic = (
+-            _gdn_in_proj_conv_tactic(core, x, L, si_all, verify)
++            _gdn_in_proj_conv_tactic(core, x, L, si_all, verify, i, gen_p)
+             if verify is not None and mm is _decode_projection
+             else None
+         )
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_in_proj_conv__verify.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_in_proj_conv__verify.py
+index ed4660ea900b50393296d60c5a773bb4e9a17bb4..3dfc5bc7d238579d0aa7ad17e6bdd6978faa817e 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_in_proj_conv__verify.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_in_proj_conv__verify.py
+@@ -37,6 +37,8 @@ CONV_WIDTH = 4
+ CONV_DIM = 2560
+ #: The projection a tp4/tep4 rank runs: `[q k v | z | a | b | pad]` = 4128 over hidden 2560.
+ N_OUT, K_IN = 4128, 2560
++#: (K, N, q|k|v channels) for four key heads and eight value heads of width 128.
++QWEN4_TP4 = (2048, 3088, 2048)
+ 
+ 
+ def _ir(x, cls, loc, ip):
+@@ -125,9 +127,10 @@ def _silu(x, *, loc=None, ip=None):
+ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
+     """FlashInfer's warp split-K kernel with the conv epilogue (see the module docstring)."""
+ 
+-    def __init__(self, tactic, use_pdl: bool, rows_per_request: int) -> None:
++    def __init__(self, tactic, use_pdl: bool, rows_per_request: int, conv_dim: int) -> None:
+         super().__init__(tactic, use_pdl, False)
+         self.P = rows_per_request
++        self.conv_dim = conv_dim
+ 
+     @cute.experimental.jit
+     def __call__(
+@@ -275,7 +278,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
+         conv_lane = cutlass.Int32(0)
+         if warp_idx == self.compute_warp_base:
+             if lane_idx < self.output_tile:
+-                if output_tile_idx * self.output_tile < CONV_DIM:
++                if output_tile_idx * self.output_tile < self.conv_dim:
+                     conv_lane = cutlass.Int32(1)
+         c64 = cutlass.Int64(output_tile_idx * self.output_tile + lane_idx % self.output_tile)
+         wbase = conv_w + c64 * (CONV_WIDTH * 2)
+@@ -500,7 +503,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
+                         output.element_type
+                     )
+             # ---- the conv epilogue -----------------------------------------------------------
+-            if output_base < CONV_DIM:
++            if output_base < self.conv_dim:
+                 for value in cutlass.range_constexpr(values_per_lane):
+                     linear = value * cute.arch.WARP_SIZE + lane_idx
+                     feature = linear % self.output_tile
+@@ -526,7 +529,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
+                             _stg_bf16(wt + win_s_win * 2, col1)
+                             _stg_bf16(wt + win_s_win * 4, col2)
+                             _stg_bf16(
+-                                conv_out + (cutlass.Int64(s * P + t) * CONV_DIM + c64) * 2,
++                                conv_out + (cutlass.Int64(s * P + t) * self.conv_dim + c64) * 2,
+                                 _silu(a),
+                             )
+                         # The pool advanced to the last 3 inputs of [window | rows].
+@@ -535,10 +538,17 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
+                         _stg_bf16(prow + pool_s_tok * 4, col2)
+ 
+ 
+-def fused_tactic(rows: int):
+-    """The FlashInfer warp split-K tactic `low_m_bf16_mm` runs this projection with at `rows`
+-    rows, when it is that kernel in one token tile (the fused launch's domain), else None."""
+-    p = _lowm.plan(rows, N_OUT, K_IN)
++def fused_tactic(rows: int, n: int = N_OUT, k: int = K_IN):
++    """The actual low-M plan, if supported by this one-token-tile epilogue."""
++    if (k, n) not in ((K_IN, N_OUT), QWEN4_TP4[:2]):
++        return None
++    p = _lowm.plan(rows, n, k)
++    if (k, n) == QWEN4_TP4[:2]:
++        if rows != 4:
++            return None
++        # Pin the dispatch decision, not the GEMM: a new plan needs a new bitwise comparison.
++        if (p.kind, p.tactic) != ("warp", (16, 8, 256, 8, 2)):
++            raise RuntimeError(f"Qwen4 GDN fusion refused: low-M plan({rows}, {n}, {k}) = {p!r}")
+     if p.kind != "warp":
+         return None
+     tactic = _fw.WarpSplitKTactic(*p.tactic)
+@@ -550,20 +560,22 @@ def _from_dlpack(tensor: torch.Tensor, *, dynamic_m: bool = False):
+ 
+ 
+ @functools.cache
+-def _compile(device_index: int, tactic, use_pdl: bool, rows_per_request: int):
++def _compile(
++    device_index: int, tactic, use_pdl: bool, rows_per_request: int, k: int, n: int, conv_dim: int
++):
+     with torch.cuda.device(device_index):
+         i64 = cutlass.Int64(0)
+         return cute_ext.compile(
+-            _InProjConvKernel(tactic, use_pdl, rows_per_request),
++            _InProjConvKernel(tactic, use_pdl, rows_per_request, conv_dim),
+             *(
+                 _from_dlpack(
+                     torch.empty(shape, device="cuda", dtype=torch.bfloat16), dynamic_m=dynamic_m
+                 )
+                 for shape, dynamic_m in (
+-                    ((N_OUT, K_IN), False),
+-                    ((_fw._MAX_M, K_IN), True),
+-                    ((N_OUT,), False),
+-                    ((_fw._MAX_M, N_OUT), True),
++                    ((n, k), False),
++                    ((_fw._MAX_M, k), True),
++                    ((n,), False),
++                    ((_fw._MAX_M, n), True),
+                 )
+             ),  # fmt: skip
+             *([i64] * 13),
+@@ -587,7 +599,14 @@ def _launch(
+     tactic,
+     pdl: bool,
+ ):
+-    compiled = _compile(mat_a.device.index, tactic, pdl, rows_per_request)
++    k, n, dim = mat_a.shape[1], mat_b.shape[1], conv_weight.shape[0]
++    if (k, n, dim) == QWEN4_TP4:
++        expected = fused_tactic(mat_a.shape[0], n, k)
++        if expected is None or tactic != expected:
++            raise ValueError(f"Qwen4 GDN tactic {tactic!r} does not match low-M {expected!r}")
++    elif (k, n, dim) != (K_IN, N_OUT, CONV_DIM):
++        raise ValueError(f"Unsupported GDN fusion geometry: {(k, n, dim)}")
++    compiled = _compile(mat_a.device.index, tactic, pdl, rows_per_request, k, n, dim)
+     compiled(
+         _from_dlpack(mat_b.T),
+         _from_dlpack(mat_a, dynamic_m=True),
+@@ -619,6 +638,11 @@ def _cells():
+         )
+         # One per warp split-K tactic `fused_tactic` picks (3, 6 and 16 rows), the first captured.
+         for n, p, capture in ((1, 3, True), (2, 3, False), (4, 4, False))
++    ) + (
++        Cell(
++            why="Qwen4 TP4 MTP3 verify, one request, same warp split-K reduction as decode",
++            spec=dict(requests=1, p=4, capture=True, geometry=QWEN4_TP4),
++        ),
+     )
+ 
+ 
+@@ -626,13 +650,12 @@ class GdnInProjConv(OpWrapper):
+     """`(proj, conv) = gdn_in_proj_conv(x, in_proj, conv_weight, conv_state, slots, window,
+     window_rows, pad_slot_id, rows_per_request, tactic, pdl)` for a verify step's rows.
+ 
+-    `x` `[T, 2560]` bf16 contiguous, `T = n * rows_per_request`; `in_proj` the `[2560, 4128]`
+-    column-major operand; `conv_weight` `[2560, 4]`; `conv_state` the `[slots, 2560, 3]` pool;
+-    `slots` `[n]` int32 (`pad_slot_id` skipped); `window` the `[rows, p, 2560, 3]` snapshot
+-    buffer and `window_rows` `[n]` int32; `tactic` the warp split-K tactic `low_m_bf16_mm` picks
+-    at `T` rows (`fused_tactic`). Returns `proj` `[T, 4128]`, bitwise `low_m_bf16_mm`'s, and
+-    `conv` `[T, 2560]` token-major with `conv_state` and `window` written, bitwise
+-    `causal_conv1d_token_major` over `proj`'s q|k|v columns.
++    `x` `[T, K]` bf16 contiguous, `in_proj` `[K, N]` column-major, `conv_weight` `[C, 4]`;
++    `(K, N, C)` is `(2560, 4128, 2560)` or `QWEN4_TP4`. `T = n * rows_per_request`.
++    `conv_state` `[slots, C, 3]`, `window` `[rows, p, C, 3]`, `slots` and `window_rows`
++    contiguous int32 `[n]`. `tactic` is the decode projection's `fused_tactic(T, N, K)`.
++    Returns the full bf16 projection and token-major `[T, C]` conv. As in the separate conv,
++    a pad slot has no conv output store, snapshot write or pool advance.
+     """
+ 
+     ARCHS = SERVED_ARCHS
+@@ -640,7 +663,7 @@ class GdnInProjConv(OpWrapper):
+ 
+     note = """
+     Source: FlashInfer's `CpAsyncWarpSplitKKernel` (CuTe DSL) plus the conv epilogue, compiled
+-    per (tactic, PDL, rows per request) with M dynamic: the warmup forward must compile it
++    per (K, N, C, tactic, PDL, rows per request) with M dynamic: the warmup forward must compile it
+     before capture. Preconditions, refused by `is_valid`: the shapes above, `T` a multiple of
+     `rows_per_request`, `T <= tactic.token_tile`.
+     """
+@@ -660,8 +683,8 @@ class GdnInProjConv(OpWrapper):
+         pdl: bool,
+     ):
+         rows = x.shape[0]
+-        out = torch.empty([rows, N_OUT], dtype=torch.bfloat16, device=x.device)
+-        conv = torch.empty([rows, CONV_DIM], dtype=torch.bfloat16, device=x.device)
++        out = torch.empty([rows, in_proj.shape[1]], dtype=torch.bfloat16, device=x.device)
++        conv = torch.empty([rows, conv_weight.shape[0]], dtype=torch.bfloat16, device=x.device)
+         _launch(
+             x, in_proj, out, conv, conv_weight, conv_state, slots, window, window_rows,
+             pad_slot_id, rows_per_request, tactic, pdl,
+@@ -688,7 +711,8 @@ class GdnInProjConv(OpWrapper):
+             out = (x.float() @ in_proj.float()).to(torch.bfloat16)
+         rows = x.shape[0]
+         p = rows_per_request
+-        conv = torch.zeros([rows, CONV_DIM], dtype=torch.bfloat16, device=x.device)
++        dim = conv_weight.shape[0]
++        conv = torch.zeros([rows, dim], dtype=torch.bfloat16, device=x.device)
+         w = conv_weight.float()
+         for s in range(rows // p):
+             slot = int(slots[s])
+@@ -696,8 +720,8 @@ class GdnInProjConv(OpWrapper):
+                 continue
+             cols = [conv_state[slot, :, j].float() for j in range(CONV_WIDTH - 1)]
+             for t in range(p):
+-                xv = out[s * p + t, :CONV_DIM].float()
+-                acc = torch.zeros(CONV_DIM, dtype=torch.float32, device=x.device)
++                xv = out[s * p + t, :dim].float()
++                acc = torch.zeros(dim, dtype=torch.float32, device=x.device)
+                 for j, v in enumerate(cols + [xv]):
+                     acc = acc + (v * w[:, j]).to(torch.bfloat16).float()
+                 cols = cols[1:] + [xv]
+@@ -722,17 +746,20 @@ class GdnInProjConv(OpWrapper):
+         tactic,
+         pdl: bool,
+     ) -> None:
+-        rows = x.shape[0]
++        rows, k = x.shape
++        n_out, dim = in_proj.shape[1], conv_weight.shape[0]
++        assert (k, n_out, dim) in ((K_IN, N_OUT, CONV_DIM), QWEN4_TP4)
+         assert x.dtype == in_proj.dtype == torch.bfloat16 and x.is_contiguous()
+-        assert tuple(x.shape) == (rows, K_IN) and tuple(in_proj.shape) == (K_IN, N_OUT)
+-        assert in_proj.stride() == (1, K_IN), "in_proj is the column-major [2560, 4128] operand"
++        assert tuple(in_proj.shape) == (k, n_out) and in_proj.stride() == (1, k)
++        assert tactic is not None and tactic == fused_tactic(rows, n_out, k)
+         assert rows % rows_per_request == 0 and 1 <= rows <= tactic.token_tile, (rows, tactic)
+         assert conv_weight.dtype == conv_state.dtype == window.dtype == torch.bfloat16, (
+             "the epilogue reads and writes the conv taps, pool and window as bf16"
+         )
+-        assert tuple(conv_weight.shape) == (CONV_DIM, CONV_WIDTH) and conv_weight.is_contiguous()
+-        assert conv_state.dim() == 3 and tuple(conv_state.shape[1:]) == (CONV_DIM, CONV_WIDTH - 1)
+-        assert window.dim() == 4 and tuple(window.shape[2:]) == (CONV_DIM, CONV_WIDTH - 1)
++        assert tuple(conv_weight.shape) == (dim, CONV_WIDTH) and conv_weight.is_contiguous()
++        assert conv_state.dim() == 3 and tuple(conv_state.shape[1:]) == (dim, CONV_WIDTH - 1)
++        assert window.dim() == 4 and tuple(window.shape[2:]) == (dim, CONV_WIDTH - 1)
++        assert slots.stride() == window_rows.stride() == (1,)
+         assert window.shape[1] >= rows_per_request
+         assert slots.dtype == window_rows.dtype == torch.int32
+         n = rows // rows_per_request
+diff --git a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_ssm_ops.py b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_ssm_ops.py
+index 23164efcee877a1e472ae6b38329d50c3b0cc33b..439f26c4370af2f00d2aca5eea88d0f37b95a6e4 100644
+--- a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_ssm_ops.py
++++ b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_ssm_ops.py
+@@ -42,6 +42,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
+     INPLACE_MAX_TOKENS,
+     flashinfer_chunk_gated_delta_rule,
+ )
++from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_in_proj_conv__verify import (  # noqa: E501
++    _launch as _launch_in_proj_conv,
++)
+ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_in_proj_conv__verify import (  # noqa: E501
+     fused_tactic,
+     gdn_in_proj_conv,
+@@ -58,6 +61,7 @@ from tensorrt_llm._torch.modules.fla.cached_replay import (
+ from tensorrt_llm._torch.modules.fla.cached_replay import (
+     fused_recurrent_gated_delta_rule_cached_replay_update as stock_replay,
+ )
++from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
+ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
+     REPLAY_WORK_ITEM_WIDTH,
+     _build_replay_work_items_triton,
+@@ -1663,16 +1667,17 @@ def _variant_conv_seqs(rows, p, monkeypatch) -> None:
+ # ------------------------------------------------- gdn_in_proj_conv__verify / norm_out_proj ---
+ 
+ 
+-def _ipc_operands(n: int, p: int, seed: int):
+-    """A tep4 verify step's rows, input projection, conv taps, strided conv pool and snapshots."""
++def _ipc_operands(n: int, p: int, seed: int, geom: tuple[int, int, int]):
++    """A verify step's rows, input projection, conv taps, strided conv pool and snapshots."""
++    k, projected, dim = geom
+     g = torch.Generator(device=DEV).manual_seed(seed)
+     rows = n * p
+-    x = (0.5 * torch.randn(rows, 2560, device=DEV, generator=g)).to(torch.bfloat16)
+-    w = (0.03 * torch.randn(4128, 2560, device=DEV, generator=g)).to(torch.bfloat16)
+-    cw = (0.4 * torch.randn(2560, 4, device=DEV, generator=g)).to(torch.bfloat16)
+-    page = torch.randn(9, 3, 2560, 3, device=DEV, generator=g).to(torch.bfloat16)
++    x = (0.5 * torch.randn(rows, k, device=DEV, generator=g)).to(torch.bfloat16)
++    w = (0.03 * torch.randn(projected, k, device=DEV, generator=g)).to(torch.bfloat16)
++    cw = (0.4 * torch.randn(dim, 4, device=DEV, generator=g)).to(torch.bfloat16)
++    page = torch.randn(9, 3, dim, 3, device=DEV, generator=g).to(torch.bfloat16)
+     slots = torch.tensor([7 - 2 * i for i in range(n)], dtype=torch.int32, device=DEV)
+-    win = torch.randn(8, p, 2560, 3, device=DEV, generator=g).to(torch.bfloat16)
++    win = torch.randn(8, p, dim, 3, device=DEV, generator=g).to(torch.bfloat16)
+     wrows = torch.tensor([i + 1 for i in range(n)], dtype=torch.int32, device=DEV)
+     return x, w, cw, page, slots, win, wrows
+ 
+@@ -1681,14 +1686,17 @@ def _check_gdn_in_proj_conv(cell) -> None:
+     """Projection, conv, snapshots and pool bitwise the two-launch chain and within the entry's
+     fp32 reference; a captured launch replays on new rows."""
+     n, p = cell.spec["requests"], cell.spec["p"]
+-    x, w, cw, page, slots, win, wrows = _ipc_operands(n, p, zlib.crc32(cell.why.encode()))
+-    tac = fused_tactic(n * p)
++    k, projected, dim = cell.spec.get("geometry", (2560, 4128, 2560))
++    x, w, cw, page, slots, win, wrows = _ipc_operands(
++        n, p, zlib.crc32(cell.why.encode()), (k, projected, dim)
++    )
++    tac = fused_tactic(n * p, projected, k)
+     assert tac is not None
+ 
+     def two_launch(x, page, win):
+         proj = low_m_bf16_mm(x, w.t(), True)
+         conv = causal_conv1d_token_major(
+-            proj[:, :2560], n, page[:, 1], cw, slots, win, wrows, -1, True, True
++            proj[:, :dim], n, page[:, 1], cw, slots, win, wrows, -1, True, True
+         )
+         return proj, conv
+ 
+@@ -1706,7 +1714,7 @@ def _check_gdn_in_proj_conv(cell) -> None:
+         (page_new, page_ref, "pool page"),
+     ):
+         assert torch.equal(got.view(torch.int16), want.view(torch.int16)), what
+-    # The entry's own fp32 reference: the projection within bf16 rounding of a 2560-term
++    # The entry's own fp32 reference: the projection within bf16 rounding of a K-term
+     # sum, the conv within a bf16 ulp of the activations it reads.
+     rp, rc = gdn_in_proj_conv.reference(
+         x, w.t(), cw, page.clone()[:, 1], slots, win.clone(), wrows, -1, p, tac, True
+@@ -1730,7 +1738,116 @@ def _check_gdn_in_proj_conv(cell) -> None:
+     torch.cuda.synchronize()
+     page_r, win_r = page.clone(), win.clone()
+     rp, rc = two_launch(x2, page_r, win_r)
+-    assert torch.equal(gp, rp) and torch.equal(gc, rc) and torch.equal(page_g, page_r)
++    for got, want in ((gp, rp), (gc, rc), (page_g, page_r), (win_g, win_r)):
++        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
++
++
++def _ipc_assert_bits(actual: torch.Tensor, expected: torch.Tensor, label: str) -> None:
++    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), label
++
++
++def test_in_proj_conv_dispatch_gate(monkeypatch) -> None:
++    """No silent alternate GEMM when opt-in is on; all other decode routes remain available."""
++    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.gemm import (  # noqa: E501
++        low_m_bf16_mm__decode as lowm,
++    )
++
++    x, w, cw, page, slots, win, wrows = _ipc_operands(1, 4, 11, (2048, 3088, 2048))
++    bound = types.SimpleNamespace(pools=types.SimpleNamespace(conv=[page[:, 1]]), int_conv=[win])
++    core = types.SimpleNamespace(conv_dim=2048, _bound=bound, q4_gdn_in_proj_conv=False)
++    layer = types.SimpleNamespace(in_proj_dec=w.t(), conv_w=cw)
++
++    def gate(p):
++        return _m._gdn_in_proj_conv_tactic(core, x, layer, slots, (wrows,), 0, p)
++
++    assert gate(4) is None
++    core.q4_gdn_in_proj_conv = True
++    assert gate(2) is None  # two requests x two rows is not the c1 serving specialization
++    assert lowm.plan(4, 3088, 2048) == ("warp", (16, 8, 256, 8, 2))
++    assert gate(4) is not None and gate(4) == fused_tactic(4, 3088, 2048)
++    with pytest.raises(ValueError, match="does not match low-M"):
++        gdn_in_proj_conv(x, w.t(), cw, page[:, 1], slots, win, wrows, -1, 4, fused_tactic(6), True)
++    for alternate in (
++        lowm._Plan("cublas"),
++        lowm._Plan("direct", (64, 2, 1)),
++        lowm._Plan("warp", (16, 8, 128, 11, 2)),
++    ):
++        monkeypatch.setattr(lowm, "plan", lambda *args, choice=alternate: choice)
++        with pytest.raises(RuntimeError, match="Qwen4 GDN fusion refused"):
++            gate(4)
++
++
++@pytest.mark.parametrize(
++    "geom,n,p",
++    [((2560, 4128, 2560), 2, 2), ((2048, 3088, 2048), 2, 2), ((2048, 3088, 2048), 1, 4)],
++    ids=["q38-mixed", "q4-mixed", "q4-c1"],
++)
++def test_in_proj_conv_pad_and_rollback(geom, n, p) -> None:
++    """Promote a partial prefix, then verify from that window; pad requests must not store."""
++    k, projected, dim = geom
++    x, w, cw, page, slots, win, wrows = _ipc_operands(n, p, 9127, geom)
++    live = n - 1
++    if live:
++        slots[0] = -1
++    slot = int(slots[live])
++    tac = fused_tactic(n * p, projected, k)
++    assert tac is not None
++    page_f, win_f = page.clone(), win.clone()
++    page_b, win_b = page.clone(), win.clone()
++    proj_f = torch.empty(n * p, projected, device=DEV, dtype=x.dtype)
++    # Both public wrappers allocate empty outputs. Test the underlying launches with identical
++    # prefilled buffers, so padding tests no-store rather than reading allocator residue.
++    sentinel = 113.5
++    conv_f = torch.full((n * p, dim), sentinel, device=DEV, dtype=x.dtype)
++    for step in range(2):
++        proj_b = low_m_bf16_mm(x, w.t(), True)
++        conv_b = torch.full_like(conv_f, sentinel)
++        conv_f.fill_(sentinel)
++        ctm._launch(
++            proj_b[:, :dim].view(n, p, dim).transpose(1, 2),
++            page_b[:, 1],
++            cw,
++            slots,
++            win_b,
++            wrows,
++            -1,
++            conv_b.view(n, p, dim).transpose(1, 2),
++            True,
++            True,
++        )
++        _launch_in_proj_conv(
++            x, w.t(), proj_f, conv_f, cw, page_f[:, 1], slots, win_f, wrows, -1, p, tac, True
++        )
++        _ipc_assert_bits(proj_f, proj_b, "all projection columns on both live and pad rows")
++        _ipc_assert_bits(conv_f, conv_b, "token-major conv including pad sentinels")
++        _ipc_assert_bits(page_f, page_b, "whole strided pool page")
++        _ipc_assert_bits(win_f, win_b, "every snapshot row")
++        if live:
++            assert torch.all(conv_f[:p] == sentinel)
++            _ipc_assert_bits(win_f[wrows[0]], win[wrows[0]], "pad snapshot remains untouched")
++        if step == 0:
++            # Accept the first token only. The next step starts from [old1, old2, proj0], not
++            # the fully advanced window. Only live rows go into the manager's promotion call.
++            accepted = torch.ones((1,), dtype=torch.int32, device=DEV)
++            expected = page.clone()
++            expected[slot, 1] = torch.cat((page[slot, 1, :, 1:], proj_b[live * p, :dim, None]), 1)
++            for backing, snapshots in ((page_b, win_b), (page_f, win_f)):
++                promote_conv_and_advance_replay_triton(
++                    backing[:, 1].unsqueeze(0),
++                    snapshots.unsqueeze(0),
++                    wrows[live:],
++                    accepted,
++                    slots[live:],
++                    num_accepted_tokens=accepted,
++                    replay_pnat=torch.zeros(page.shape[0], dtype=torch.int32, device=DEV),
++                    replay_cache_buf_idx=torch.zeros(page.shape[0], dtype=torch.int32, device=DEV),
++                    dummy_request_mask=torch.zeros_like(accepted, dtype=torch.bool),
++                    replay_step_width=p,
++                    replay_history_size=MIN_REPLAY_HISTORY_SIZE,
++                    position_source_is_token_count=True,
++                )
++                _ipc_assert_bits(backing, expected, "accepted-prefix rollback, all slots/layers")
++            x = x.flip(0).contiguous()
+ 
+ 
+ # ------------------------------------------------------------------------------ the tests ---

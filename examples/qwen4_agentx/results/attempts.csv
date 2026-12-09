@@ -1,0 +1,156 @@
+attempt,experiment,variant,lifecycle,formal_point,interpretation
+A001,Aggregated high-concurrency serving,Initial high-concurrency aggregate,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A002,Aggregated low-concurrency serving,Initial low-concurrency aggregate,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A003,Aggregated high-concurrency serving,Throughput regime probe,completed,,No formal performance point.
+A004,Aggregated low-concurrency serving,Low-latency regime probe,completed,,No formal performance point.
+A005,Aggregated high-concurrency serving,Throughput paired control,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A006,Natural quality evaluations,Historical natural reference evaluation,failed,,No formal performance point.
+A007,Natural quality evaluations,Historical natural throughput-configuration evaluation,completed,,No formal performance point.
+A008,Gated DeltaNet and hyper-connection projections,GDN operator comparison,failed,,No formal performance point.
+A009,Aggregated high-concurrency serving,Upper concurrency sweep,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A010,Gated DeltaNet and hyper-connection projections,Hyper-connection operator comparison,completed,,No formal performance point.
+A011,Gated DeltaNet and hyper-connection projections,GDN operator comparison,completed,,No formal performance point.
+A012,Aggregated high-concurrency serving,Middle concurrency sweep,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A013,Gated DeltaNet and hyper-connection projections,AgentX GDN input projection and convolution,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A014,KV capacity and retained turns,c192 host cache comparison,submission-rejected,,No formal performance point.
+A015,KV capacity and retained turns,c192 host cache comparison,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A016,Natural quality evaluations,TP4 natural GSM8K,completed,,No formal performance point.
+A017,"Sparse attention, split-loop and small matrix kernels",Mixed prefill/decode profiling,failed,,No formal performance point.
+A018,Gated DeltaNet and hyper-connection projections,Balanced GDN model control,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A019,Collective and model reduction,Reduction join: operator comparison,failed,,No formal performance point.
+A020,"Compile specialization, chunk boundaries and prefill budget",c192 JIT coverage and preparation,failed,,No formal performance point.
+A021,Natural quality evaluations,Natural quality on the 160 GiB TP1 configuration,completed,,No formal performance point.
+A022,Aggregated high-concurrency serving,High-concurrency aggregate control hour,completed,,Withdrawn: service telemetry requests; not a formal score.
+A023,Speculative depth and draft expert rows,Long-prefix draft expert rows,failed,,No formal performance point.
+A024,Collective and model reduction,Reduction join: operator comparison,completed,,No formal performance point.
+A025,"Sparse attention, split-loop and small matrix kernels",Mixed prefill/decode profiling,completed,,No formal performance point.
+A026,Aggregated low-concurrency serving,Low-concurrency aggregate control hour,completed,,Withdrawn: service telemetry requests; not a formal score.
+A027,"Compile specialization, chunk boundaries and prefill budget",c192 JIT coverage and preparation,failed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A028,Speculative depth and draft expert rows,Long-prefix draft expert rows,failed,,No formal performance point.
+A029,Collective and model reduction,Reduction join: natural-generation comparison,failed,,No formal performance point.
+A030,Collective and model reduction,Reduction join: natural-generation comparison,cancelled,,No formal performance point.
+A031,Natural quality evaluations,TP4 natural GPQA-Diamond draws,completed,,No formal performance point.
+A032,Natural quality evaluations,TP4 natural GPQA-Diamond draws,completed,,No formal performance point.
+A033,Natural quality evaluations,TP4 natural MMMU draw,completed,,No formal performance point.
+A034,Natural quality evaluations,TP4 natural MMMU draw,failed,,One non-truncated stop had no final answer; the strict suite gate did not pass.
+A035,Aggregated low-concurrency serving,Lower concurrency sweep,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A036,Speculative depth and draft expert rows,Natural speculative depth sweep,completed,,No formal performance point.
+A037,"Sparse attention, split-loop and small matrix kernels",Grouped mixed-shape operator,completed,,No formal performance point.
+A038,"Compile specialization, chunk boundaries and prefill budget",Compilation-key witness,failed,,No formal performance point.
+A039,Collective and model reduction,Reduction join: model entry with original path,failed,,No formal performance point.
+A040,"Compile specialization, chunk boundaries and prefill budget",Compilation-key witness,failed,,No formal performance point.
+A041,KV capacity and retained turns,c160 host cache comparison,failed,,No formal performance point.
+A042,KV capacity and retained turns,c160 host cache comparison,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A043,Aggregated low-concurrency serving,Prefix-length controls,completed,,No formal performance point.
+A044,"Sparse attention, split-loop and small matrix kernels",Grouped mixed-shape model entry,failed,,No formal performance point.
+A045,Concurrency and warm-up coverage,Fixed concurrency c128,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A046,Concurrency and warm-up coverage,Fixed concurrency c176,completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A047,KV capacity and retained turns,"c160 with 320 GiB host cache, earlier device policy",completed,,Old aggregate window(s) withdrawn after service telemetry access. No score.
+A048,Natural quality evaluations,Natural quality on the earlier uncapped 320 GiB TP1 configuration,completed,,No formal performance point.
+A049,"Sparse attention, split-loop and small matrix kernels",One-slot sparse-attention operator,failed,,No formal performance point.
+A050,"Compile specialization, chunk boundaries and prefill budget",c176 live Split-K shape witness,failed,,No formal performance point.
+A051,KV capacity and retained turns,c160 multi-turn prefix retention,completed,,No formal performance point.
+A052,KV capacity and retained turns,TP4 FP8 KV cache comparison,failed,,No formal performance point.
+A053,"Compile specialization, chunk boundaries and prefill budget",Larger prefill token budget in a live serving path,failed,,No formal performance point.
+A054,"Sparse attention, split-loop and small matrix kernels",BF16 split-loop operator comparison,failed,,No formal performance point.
+A055,"Sparse attention, split-loop and small matrix kernels",BF16 split-loop operator comparison,failed,,No formal performance point.
+A056,"Aggregate control, disaggregated serving and transfer",P/D build preparation,completed,,No formal performance point.
+A057,"Aggregate control, disaggregated serving and transfer",Stateful P/D semantic smoke,failed,,No formal performance point.
+A058,"Aggregate control, disaggregated serving and transfer",Matched aggregate semantic control,failed,,No formal performance point.
+A059,"Aggregate control, disaggregated serving and transfer",Stateful P/D semantic smoke,completed,,No formal performance point.
+A060,"Aggregate control, disaggregated serving and transfer",Matched aggregate semantic control,completed,,No formal performance point.
+A061,"Aggregate control, disaggregated serving and transfer",State handoff with speculative prefill layout,completed,,14 of 14 targeted requests passed state-transfer checks. No formal score.
+A062,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c1,failed,,No formal performance point.
+A063,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c160,failed,,No formal performance point.
+A064,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c1,failed,,No formal performance point.
+A065,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c160,failed,,No formal performance point.
+A066,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c1,failed,,No formal performance point.
+A067,"Aggregate control, disaggregated serving and transfer",P/D trace replay at c160,failed,,No formal performance point.
+A068,Aggregated low-concurrency serving,Low-concurrency aggregate control hour,completed,1,Accepted 3600-second performance point.
+A069,Aggregated high-concurrency serving,High-concurrency aggregate control hour,completed,,No formal performance point.
+A070,Concurrency and warm-up coverage,c160 with verified compilation coverage,completed,2,Accepted 3600-second performance point.
+A071,Concurrency and warm-up coverage,Fixed concurrency c128,failed,,No formal performance point.
+A072,Concurrency and warm-up coverage,Fixed concurrency c176,failed,,No formal performance point.
+A073,"Compile specialization, chunk boundaries and prefill budget",26-row context witness,completed,,No formal performance point.
+A074,Concurrency and warm-up coverage,c176 request-class primer,failed,,No formal performance point.
+A075,"Compile specialization, chunk boundaries and prefill budget",Small context-chunk probe,completed,,No formal performance point.
+A076,Concurrency and warm-up coverage,c176 with paired preparation,completed,3,Accepted 3600-second performance point.
+A077,"Aggregate control, disaggregated serving and transfer",c1 P/D transport with registered warm-up,completed,,No formal performance point.
+A078,Concurrency and warm-up coverage,c128 with paired preparation,completed,,No formal performance point.
+A079,Concurrency and warm-up coverage,c192 with paired preparation,completed,,No formal performance point.
+A080,"Same-GPU MPS, cache capacity and handoff",Same-GPU P/D with natural speculation,failed,,No formal performance point.
+A081,"Sparse attention, split-loop and small matrix kernels",Four-row CuTe model comparison,failed,,No formal performance point.
+A082,"Same-GPU MPS, cache capacity and handoff",Same-GPU P/D with natural speculation,failed,,No formal performance point.
+A083,"Sparse attention, split-loop and small matrix kernels",Four-row CuTe numerical comparison,failed,,No formal performance point.
+A084,"Same-GPU MPS, cache capacity and handoff",Same-GPU MPS allocation comparison,failed,,No formal performance point.
+A085,"Sparse attention, split-loop and small matrix kernels",Empty first tile numerical control,completed,,No formal performance point.
+A086,"Sparse attention, split-loop and small matrix kernels",Four-row CuTe model comparison,failed,,No formal performance point.
+A087,"Same-GPU MPS, cache capacity and handoff",Same-GPU MPS allocation comparison,completed,,No formal performance point.
+A088,"Same-GPU MPS, cache capacity and handoff",c1 long-context aggregate vs warmed same-GPU P/D,completed,,No formal performance point.
+A089,"Same-GPU MPS, cache capacity and handoff",Same-GPU P/D with NVFP4 KV,failed,,No formal performance point.
+A090,"Whole-model delivery, scheduler overlap and frontend controls",c1 aggregate response delivery and frontend stages,failed,,No complete client export.
+A091,"Same-GPU MPS, cache capacity and handoff",Same-GPU P/D with NVFP4 KV,failed,,No formal performance point.
+A092,"Whole-model delivery, scheduler overlap and frontend controls",c1 aggregate response delivery and frontend stages,failed,,No complete client export.
+A093,"Same-GPU MPS, cache capacity and handoff",Same-GPU P/D with NVFP4 KV,completed,,No formal performance point.
+A094,"Whole-model delivery, scheduler overlap and frontend controls",HTTP frontend count 8/1/8,failed,,No formal performance point.
+A095,"Compile specialization, chunk boundaries and prefill budget",Split-K specialization calibration,failed,,No formal performance point.
+A096,"Whole-model delivery, scheduler overlap and frontend controls",HTTP frontend count 8/1/8,failed,,No formal performance point.
+A097,"Same-GPU MPS, cache capacity and handoff",MPS off/on/off matched offered load,completed,,No formal performance point.
+A098,Gated DeltaNet and hyper-connection projections,GDN replay with convolution and gated normalization,completed,,Rank-local operator timing passed. No end-to-end result.
+A099,Gated DeltaNet and hyper-connection projections,GDN replay with convolution and gated normalization,failed,,Candidate was not promoted by the model gate.
+A100,"Compile specialization, chunk boundaries and prefill budget",Read-only cache and mapped-library calibration,completed,,No formal performance point.
+A101,"Compile specialization, chunk boundaries and prefill budget",Cold-service neighboring shapes at c128 and c192,completed,,No formal performance point.
+A102,Routed experts and shared-weight prefetch,Ordered expert work table,completed,,Rank-local operator timing passed. No end-to-end result.
+A103,Concurrency and warm-up coverage,c192 one-hour attempt after thirteen-key preparation,completed,,Window excluded: new specialization during measurement.
+A104,Concurrency and warm-up coverage,c128 one-hour attempt after thirteen-key preparation,completed,4,Accepted 3600-second performance point.
+A105,"Same-GPU MPS, cache capacity and handoff",Decode receiver: snapshot commits across conversation turns,completed,,Six receiver records were reconciled; transfer evidence only.
+A106,"Same-GPU MPS, cache capacity and handoff",Decode-side final prefix snapshot; MPS 100:100,completed,,"Fewer bytes were transferred, but work or capacity also differed."
+A107,Concurrency and warm-up coverage,c192 with role- and shape-specific preparation,completed,5,Accepted 3600-second performance point.
+A108,"Same-GPU MPS, cache capacity and handoff",c16 decode-end snapshots: compare offsets across controls,failed,,No formal performance point.
+A109,Routed experts and shared-weight prefetch,Omit zero expert partials without reordering the sum,completed,,The rank-local timing gate did not pass.
+A110,"Same-GPU MPS, cache capacity and handoff",c16 fixed P/D allocation: compilation and cache inspection,completed,,No formal performance point.
+A111,"Same-GPU MPS, cache capacity and handoff",c16 decode-end snapshots: compare offsets across controls,completed,,No formal performance point.
+A112,"Whole-model delivery, scheduler overlap and frontend controls",Overlap scheduler on/off/on,failed,,Capacity mismatch; not a comparable timing.
+A113,Concurrency and warm-up coverage,c184 with role- and shape-specific preparation,completed,6,Accepted 3600-second performance point.
+A114,"Same-GPU MPS, cache capacity and handoff","Same GPU, prefill at 100/50/100 and decode at 100",failed,,No formal performance point.
+A115,Gated DeltaNet and hyper-connection projections,First or mix projections with tensor memory access,completed,,The operator timing was rejected.
+A116,"Same-GPU MPS, cache capacity and handoff","Same GPU, prefill at 100/50/100 and decode at 100",completed,,No formal performance point.
+A117,"Same-GPU MPS, cache capacity and handoff",Same-GPU MPS split with fixed cache pools,failed,,No formal performance point.
+A118,Routed experts and shared-weight prefetch,Top-eight expert selection with original normalization,completed,,The rank-local timing gate did not pass.
+A119,Routed experts and shared-weight prefetch,Preload selected static weights before the expert dependency,completed,,Rank-local operator timing passed. No end-to-end result.
+A120,Routed experts and shared-weight prefetch,Ordinary vs programmatic dependency before expert compute,completed,,The rank-local timing gate did not pass.
+A121,Gated DeltaNet and hyper-connection projections,Four-row GDN normalized output projection: operator test,failed,,Incomplete or rejected operator controls.
+A122,TP4 programmatic launch and model integration,Whole-model TP4 expert prefetch A/B/A-prime,failed,,Incomplete model or integration comparison.
+A123,TP4 programmatic launch and model integration,Native ABI and build-identity probe,failed,,The native build could not be reproduced; no timing result.
+A124,Gated DeltaNet and hyper-connection projections,Four-row GDN normalized output projection: device-context control,completed,,No operator win under the declared test.
+A125,Routed experts and shared-weight prefetch,"One or two routed experts per block, rotating layer weights",completed,,The rank-local timing gate did not pass.
+A126,TP4 programmatic launch and model integration,Native ABI and build-identity probe,failed,,No formal performance point.
+A127,TP4 programmatic launch and model integration,Whole-model TP4 expert prefetch A/B/A-prime,failed,,Incomplete model or integration comparison.
+A128,TP4 programmatic launch and model integration,Whole-model TP4 expert prefetch A/B/A-prime,failed,,Incomplete model or integration comparison.
+A129,"Whole-model delivery, scheduler overlap and frontend controls",Host-side sparse-attention submission tracing,failed,,No formal performance point.
+A130,KV capacity and retained turns,"c176 with 320 GiB host cache, preceding configuration",failed,,No complete formal measurement.
+A131,"Sparse attention, split-loop and small matrix kernels",TP4 QSA: live page tables and four-row map,failed,,Incomplete model or integration comparison.
+A132,KV capacity and retained turns,c176 with 320 GiB host cache and explicit device limit,completed,7,Accepted 3600-second performance point.
+A133,KV capacity and retained turns,c180 with 320 GiB host cache and explicit device limit,completed,8,Accepted 3600-second performance point.
+A134,Natural quality evaluations,Natural quality on the capped 320 GiB TP1 configuration,failed,,Stopped before model loading; no quality samples.
+A135,Natural quality evaluations,Natural quality on the capped 320 GiB TP1 configuration,failed,,Stopped before model loading; no quality samples.
+A136,"Sparse attention, split-loop and small matrix kernels",Steady-decode QSA preparation with natural generation,failed,,Incomplete model or integration comparison.
+A137,Collective and model reduction,Four-rank expert-output reduction and visibility,failed,,No complete evidence index; no accepted comparison.
+A138,"Sparse attention, split-loop and small matrix kernels",Steady-decode QSA preparation with natural generation,completed,,Caller interval improved across three constructed prefix lengths; not an AgentX hour.
+A139,"Whole-model delivery, scheduler overlap and frontend controls",TP4/c1 QSA screen with independent warm-up,failed,,No complete 900-second screening comparison.
+A140,"Whole-model delivery, scheduler overlap and frontend controls",TP4/c1 QSA screen with independent warm-up,failed,,No complete 900-second screening comparison.
+A141,Gated DeltaNet and hyper-connection projections,Four-row GDN input projection between production operators,failed,,The full operator gate did not complete.
+A142,Gated DeltaNet and hyper-connection projections,Four-row GDN input projection between production operators,completed,,"Passed the device operator gate, not a serving measurement."
+A143,"Sparse attention, split-loop and small matrix kernels",Combined QSA and GDN natural control,completed,,Joint change passed two of three constructed length regimes; no formal score.
+A144,"Whole-model delivery, scheduler overlap and frontend controls",TP4/c1 QSA screen with independent warm-up,failed,,No complete 900-second screening comparison.
+A145,Single-rank whole-model integration and toolchain controls,Single-GPU stock worker and cold cache construction,failed,,No formal performance point.
+A146,Single-rank whole-model integration and toolchain controls,Single-GPU stock worker and cold cache construction,failed,,No formal performance point.
+A147,Single-rank whole-model integration and toolchain controls,Single-rank worker slot and identity control,completed,,No matched worker-identity pair. This is not evidence of a serving gain.
+A148,"Routed expert fusion, rounding and production runner",Resident expert numerical parity,completed,,BF16 mismatch against the production runner. No timing.
+A149,"Routed expert fusion, rounding and production runner",Localize numerical error to individual expert or reduction,completed,,Routing order and final slot sum did not explain the word differences.
+A150,"Routed expert fusion, rounding and production runner",Resident expert activation and rounding variants,completed,,Best of four arithmetic variants still differed in 8549 of 81920 output words; no timing.
+A151,"Routed expert fusion, rounding and production runner","Top-k, input quantization and prefetch with production expert runner",completed,,Bitwise parity on the tested cases; GPU operator timing only.
+A152,Single-rank whole-model integration and toolchain controls,Single-GPU frontend model control with natural speculation,failed,,Control failed during model construction; no candidate timing.
+A153,Single-rank whole-model integration and toolchain controls,Isolate the baseline constructor failure,completed,,Instrumented construction isolated a missing CUDA development header; no model timing.
+A154,Single-rank whole-model integration and toolchain controls,Shared CUDA header setting for all three model-control arms,completed,,Header step passed; construction stopped at assembler lookup.
+A155,Single-rank whole-model integration and toolchain controls,Single-GPU frontend model control after cold toolchain validation,completed,,"Graphs executed the candidate, but the repeated workload and KV byte budgets were not matched. No caller speedup."

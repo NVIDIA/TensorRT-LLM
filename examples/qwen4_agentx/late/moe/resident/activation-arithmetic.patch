@@ -1,0 +1,36 @@
+--- a/resident.cu
++++ b/resident.cu
+@@ -1,3 +1,9 @@
++// Standalone, numerical-only 2x2. Bit 0: last FP8 code uses division. Bit 1: SiLU uses the stock source expression.
++#ifndef RESIDENT_ACT_ARITH
++#define RESIDENT_ACT_ARITH 0
++#endif
++static_assert(RESIDENT_ACT_ARITH>=0 && RESIDENT_ACT_ARITH<4);
++extern "C" int isolated_arithmetic_mode(){return RESIDENT_ACT_ARITH;}
+ /*
+  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  * SPDX-License-Identifier: Apache-2.0
+@@ -340,7 +346,11 @@
+ 
+ __device__ __forceinline__ float siluFast(float x)
+ {
++#if RESIDENT_ACT_ARITH & 2
++    return x / (1.0f + expf(-x));
++#else
+     return __fdividef(x, 1.0f + __expf(-x));
++#endif
+ }
+ 
+ // Row t's top-K logits (ties to the lower id) and their softmax rounded to bf16; lane l holds experts kPer l .. +kPer.
+@@ -982,7 +992,11 @@
+ #pragma unroll
+                 for (int i = 0; i < 4; ++i)
+                 {
++#if RESIDENT_ACT_ARITH & 1
++                    packed |= e4m3Code(__fdiv_rn(a[i], sA)) << (8 * i);
++#else
+                     packed |= e4m3Code(a[i] * rA) << (8 * i);
++#endif
+                 }
+                 *reinterpret_cast<uint32_t*>(&s.actC[pb][t][lane * 4]) = packed;
+                 if (lane == 0)

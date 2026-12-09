@@ -1,0 +1,93 @@
+diff --git a/integer_proxy.cpp b/integer_proxy.cpp
+new file mode 100644
+--- /dev/null
++++ b/integer_proxy.cpp
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: Apache-2.0
++// CPU feasibility of a bounded shortlist for a GREEDY BF16 head only. Never write scores, token ids, weights or hidden vectors.
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cfenv>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <unistd.h>
++
++namespace {
++constexpr int V=248320, H=2048, G=128, N=H/G, Q=6;
++using Hidden=std::array<int8_t,H>;
++struct Row { std::array<int8_t,H> code; std::array<int8_t,N> exp; };
++static_assert(sizeof(Row)==H+N);
++struct Score {float lo,hi;};
++struct Best {float value=-std::numeric_limits<float>::infinity();int row=-1;void add(float v,int i){if(v>value||(v==value&&(row<0||i<row))){value=v;row=i;}}};
++void need(bool b){if(!b)throw std::runtime_error("bounded head contract");}
++void read_words(int fd,uint64_t at,uint16_t* w,size_t n){
++ char* p=reinterpret_cast<char*>(w);size_t bytes=n*2;
++ while(bytes){ssize_t sz=pread(fd,p,bytes,static_cast<off_t>(at));if(sz<0 && errno==EINTR)continue;need(sz>0);p+=sz;bytes-=sz;at+=sz;}
++}
++float value(uint16_t w){uint32_t bits=uint32_t(w)<<16;float f;std::memcpy(&f,&bits,4);return f;}
++float rounded(float f){need(std::isfinite(f));uint32_t bits;std::memcpy(&bits,&f,4);return value(uint16_t((bits+0x7fffu+((bits>>16)&1u))>>16));}
++Row pack(const uint16_t* w){
++ Row q{};
++ for(int b=0;b<N;++b){
++  float hi=0;for(int j=0;j<G;++j){float f=value(w[b*G+j]);need(std::isfinite(f));hi=std::max(hi,std::abs(f));}
++  int e=0;if(hi){e=std::ilogb(hi)-6;if(hi>std::ldexp(127.f,e))++e;}need(e>=-125 && e<=125);
++  q.exp[b]=int8_t(e);
++  for(int j=0;j<G;++j){float f=value(w[b*G+j]);int v=int(std::nearbyint(std::ldexp(f,-e)));need(v>=-127&&v<=127);
++   q.code[b*G+j]=int8_t(v);need(std::abs(double(f)-std::ldexp(double(v),e))<=std::ldexp(0.5,e));}
++ }
++ return q;
++}
++uint32_t rng(uint32_t& s){s^=s<<13;s^=s>>17;s^=s<<5;return s;}
++std::array<Hidden,Q> inputs(){
++ std::array<Hidden,Q> x{};uint32_t state=87439;
++ for(int j=0;j<H;++j){x[0][j]=int(rng(state)%127)-63;x[1][j]=(rng(state)&1u)?1:-1;x[2][j]=1;
++  x[3][j]=j%61==0 ? int(rng(state)%127)-63 : 0;x[4][j]=j%8==0 ? int(rng(state)%127)-63 : int(rng(state)%7)-3;}
++ return x; // x[5] is identically zero: every BF16 logit ties.
++}
++Score interval(const Row& row,const Hidden& x,const std::array<int,N>& l1){
++ double s=0,twice_error=0;
++ for(int b=0;b<N;++b){int acc=0;for(int j=0;j<G;++j)acc+=int(row.code[b*G+j])*int(x[b*G+j]);
++  s+=std::ldexp(double(acc),row.exp[b]);twice_error+=std::ldexp(double(l1[b]),row.exp[b]);}
++ // Real dot error <= 0.5*sum_g scale_g * ||x_g||_1. Upper bound on sum |w_i*x_i| is 127.5*that sum (before the half).
++ // 2^-12 > gamma_2048 for binary32 (u=2^-24). Slack covers binary64 evaluation and FP32 ordinary order, including product rounding.
++ // This does NOT certify BF16 accumulator truncation, TF32/reduced-precision partials, or approximate kernel-specific arithmetic.
++ double radius=(0.5+127.5/4096.0)*twice_error+std::ldexp(1.,-100);
++ float lo=rounded(std::nextafter(float(s-radius),-std::numeric_limits<float>::infinity()));
++ float hi=rounded(std::nextafter(float(s+radius), std::numeric_limits<float>::infinity()));need(lo<=hi);return {lo,hi};
++}
++float original(const uint16_t* w,const Hidden& x){float s=0;for(int j=0;j<H;++j)s=std::fma(value(w[j]),float(x[j]),s);return rounded(s);}
++struct Counts{int survivors=0,oracle_ties=0;Best oracle,rerank;};
++void scan(int fd,uint64_t offset){
++ const auto x=inputs();std::array<std::array<int,N>,Q> l1{};
++ for(int k=0;k<Q;++k)for(int j=0;j<H;++j)l1[k][j/G]+=std::abs(int(x[k][j]));
++ // Store the low-precision representation in this process only. The FD remains the original dense matrix.
++ std::vector<Row> q(V);constexpr int batch=128;std::vector<uint16_t> buf(batch*H);
++ for(int i=0;i<V;i+=batch){int n=std::min(batch,V-i);read_words(fd,offset+uint64_t(i)*2*H,buf.data(),n*H);
++  for(int j=0;j<n;++j)q[i+j]=pack(buf.data()+j*H);}
++ std::array<std::vector<Score>,Q> scores;std::array<float,Q> thresholds{};
++ for(int k=0;k<Q;++k){scores[k].resize(V);float maxlo=-std::numeric_limits<float>::infinity();
++  for(int i=0;i<V;++i){auto z=interval(q[i],x[k],l1[k]);scores[k][i]=z;maxlo=std::max(maxlo,z.lo);}thresholds[k]=maxlo;}
++ std::array<Counts,Q> cs{};
++ for(int k=0;k<Q;++k)for(int i=0;i<V;++i)if(scores[k][i].hi>=thresholds[k]){
++  ++cs[k].survivors;read_words(fd,offset+uint64_t(i)*2*H,buf.data(),H);cs[k].rerank.add(original(buf.data(),x[k]),i);}
++ // Independent full reference, using the original bytes for every row. Not charged to the proposed two-pass operator.
++ for(int i=0;i<V;i+=batch){int n=std::min(batch,V-i);read_words(fd,offset+uint64_t(i)*2*H,buf.data(),n*H);
++  for(int j=0;j<n;++j)for(int k=0;k<Q;++k){auto& c=cs[k];float y=original(buf.data()+j*H,x[k]);const auto& z=scores[k][i+j];
++   need(y>=z.lo&&y<=z.hi);if(y>c.oracle.value)c.oracle_ties=0;if(y>=c.oracle.value)++c.oracle_ties;c.oracle.add(y,i+j);}}
++ need(cs.back().survivors==V && cs.back().oracle_ties==V && cs.back().rerank.row==0);
++ std::printf("{\"full_reference_rows_per_case\":%d,\"full_words\":%llu,\"coarse_weight_and_scale_bytes\":%llu,\"cases\":[",V,(unsigned long long)V*H,(unsigned long long)V*sizeof(Row));
++ const char* names[Q]={"uniform","sign","constant","sparse","two_scales","all_tied"};
++ for(int k=0;k<Q;++k){auto& c=cs[k];need(c.rerank.value==c.oracle.value&&c.rerank.row==c.oracle.row&&c.survivors>=c.oracle_ties);
++  std::printf("%s{\"case\":\"%s\",\"surviving_rows\":%d,\"tied_at_dense_max\":%d,\"refinement_weight_bytes\":%llu,\"dense_reference_winner_preserved\":true}",k?",":"",names[k],c.survivors,c.oracle_ties,(unsigned long long)c.survivors*H*2);}
++ std::printf("],\"all_reference_scores_inside_intervals\":true}\n");
++}
++}
++int main(int argc,char**argv){try{need(argc==3&&std::fegetround()==FE_TONEAREST);scan(std::stoi(argv[1]),std::stoull(argv[2]));return 0;}catch(const std::exception&){std::fputs("bounded head test failed\n",stderr);return 2;}}

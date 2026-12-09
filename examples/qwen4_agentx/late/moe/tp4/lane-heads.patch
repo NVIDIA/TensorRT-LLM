@@ -1,0 +1,59 @@
+--- a/fp8BlockMoeTpb.cu
++++ b/fp8BlockMoeTpb.cu
+@@ -369,6 +369,48 @@
+         key[i] = (ord << 16) | static_cast<uint32_t>(kE - 1 - (lane * kPer + i));
+     }
+     uint32_t mine = 0;
++    bool usedHeads = false;
++    if constexpr (G::kH == 2048 && kE == 256 && kK == 8 && kPer == 8)
++    {
++        if (p.numRows == 4 && p.shBlocks == 4)
++        {
++            usedHeads = true;
++            // Sort the eight integer keys in each lane once. Only the winning lane advances.
++            { uint32_t const hi = max(key[0], key[2]); key[2] = min(key[0], key[2]); key[0] = hi; }
++            { uint32_t const hi = max(key[1], key[3]); key[3] = min(key[1], key[3]); key[1] = hi; }
++            { uint32_t const hi = max(key[4], key[6]); key[6] = min(key[4], key[6]); key[4] = hi; }
++            { uint32_t const hi = max(key[5], key[7]); key[7] = min(key[5], key[7]); key[5] = hi; }
++            { uint32_t const hi = max(key[0], key[4]); key[4] = min(key[0], key[4]); key[0] = hi; }
++            { uint32_t const hi = max(key[1], key[5]); key[5] = min(key[1], key[5]); key[1] = hi; }
++            { uint32_t const hi = max(key[2], key[6]); key[6] = min(key[2], key[6]); key[2] = hi; }
++            { uint32_t const hi = max(key[3], key[7]); key[7] = min(key[3], key[7]); key[3] = hi; }
++            { uint32_t const hi = max(key[0], key[1]); key[1] = min(key[0], key[1]); key[0] = hi; }
++            { uint32_t const hi = max(key[2], key[3]); key[3] = min(key[2], key[3]); key[2] = hi; }
++            { uint32_t const hi = max(key[4], key[5]); key[5] = min(key[4], key[5]); key[4] = hi; }
++            { uint32_t const hi = max(key[6], key[7]); key[7] = min(key[6], key[7]); key[6] = hi; }
++            { uint32_t const hi = max(key[2], key[4]); key[4] = min(key[2], key[4]); key[2] = hi; }
++            { uint32_t const hi = max(key[3], key[5]); key[5] = min(key[3], key[5]); key[3] = hi; }
++            { uint32_t const hi = max(key[1], key[4]); key[4] = min(key[1], key[4]); key[1] = hi; }
++            { uint32_t const hi = max(key[3], key[6]); key[6] = min(key[3], key[6]); key[3] = hi; }
++            { uint32_t const hi = max(key[1], key[2]); key[2] = min(key[1], key[2]); key[1] = hi; }
++            { uint32_t const hi = max(key[3], key[4]); key[4] = min(key[3], key[4]); key[3] = hi; }
++            { uint32_t const hi = max(key[5], key[6]); key[6] = min(key[5], key[6]); key[5] = hi; }
++#pragma unroll 1
++            for (int k = 0; k < kK; ++k)
++            {
++                uint32_t const top = __reduce_max_sync(0xffffffffu, key[0]);
++                mine = lane == k ? top : mine;
++                if (key[0] == top)
++                {
++#pragma unroll
++                    for (int j = 0; j < kPer - 1; ++j) { key[j] = key[j + 1]; }
++                    key[kPer - 1] = 0u;
++                }
++            }
++        }
++    }
++    if (!usedHeads)
++    {
+ #pragma unroll 1
+     for (int k = 0; k < kK; ++k)
+     {
+@@ -395,6 +437,7 @@
+             key[i] = key[i] == top ? 0u : key[i];
+         }
+         mine = lane == k ? top : mine;
++    }
+     }
+     float v = -INFINITY;
+     if (lane < kK)

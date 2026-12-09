@@ -1,0 +1,103 @@
+diff --git a/bf16_proxy.cpp b/bf16_proxy.cpp
+new file mode 100644
+--- /dev/null
++++ b/bf16_proxy.cpp
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: Apache-2.0
++// Feasibility only: full BF16 head, fixed BF16 input proxies; no winning IDs or tensor values in the receipt.
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cfenv>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <unistd.h>
++
++namespace {
++constexpr int V=248320,H=2048,G=128,N=H/G,E=8,Q=E+1;
++using BF=std::array<uint16_t,H>;
++using FP=std::array<float,H>;
++void check(bool ok){if(!ok)throw std::runtime_error("invalid probe input, arithmetic or comparison");}
++void read_all(int fd,uint64_t pos,void* data,size_t size){
++    auto* p=static_cast<unsigned char*>(data);while(size){ssize_t n=pread(fd,p,size,pos);if(n<0&&errno==EINTR)continue;check(n>0);p+=n;pos+=n;size-=n;}
++}
++float bf(uint16_t word){uint32_t u=uint32_t(word)<<16;float x;std::memcpy(&x,&u,4);return x;}
++uint32_t bits(float x){uint32_t u;std::memcpy(&u,&x,4);return u;}
++float rne(float x){check(std::isfinite(x));uint32_t u=bits(x);return bf(uint16_t((u+0x7fffu+((u>>16)&1u))>>16));}
++uint16_t upper_bf(double x){
++    // Small positive norms; retain the smallest BF16 which covers the computed value.
++    check(x>=0 && std::isfinite(x));uint32_t u=bits(float(x))>>16;
++    if(double(bf(uint16_t(u)))<x)++u;
++    check(u<=0x7f7f&&double(bf(uint16_t(u)))>=x);return uint16_t(u);
++}
++struct Row { std::array<int8_t,H> val;std::array<int8_t,N> e;std::array<uint16_t,N> residual_norm,code_norm; };
++static_assert(sizeof(Row)==H+5*N);
++struct Input {Row q;FP f;std::array<double,N> sum,err_sum,norm,err_norm;};
++void pack(const BF& b,Row& q,FP& f,Input* stats){
++    for(int g=0;g<N;g++){
++        const int i0=g*G;float maxabs=0;
++        for(int i=i0;i<i0+G;i++){f[i]=bf(b[i]);check(std::isfinite(f[i]));maxabs=std::max(maxabs,std::abs(f[i]));}
++        int e=0;if(maxabs>0){e=std::ilogb(maxabs)-6;if(maxabs>std::ldexp(127.f,e))++e;}
++        check(e>=-125&&e<=125);q.e[g]=int8_t(e);double ss=0,er=0,l1=0,d1=0,x2=0,d2=0;
++        for(int i=i0;i<i0+G;i++){
++            double z=std::ldexp(double(f[i]),-e);int code=int(std::nearbyint(z));check(std::abs(code)<=127 && std::abs(z-code)<=.5);
++            q.val[i]=int8_t(code);ss+=double(code)*code;er+=(z-code)*(z-code);
++            if(stats){double err=double(f[i])-std::ldexp(double(code),e);l1+=std::abs(double(f[i]));d1+=std::abs(err);x2+=double(f[i])*f[i];d2+=err*err;}
++        }
++        constexpr double pad=1.+0x1p-38; // > double accumulation/reduction error at G=128.
++        q.code_norm[g]=upper_bf(std::sqrt(ss)*pad);q.residual_norm[g]=upper_bf(std::sqrt(er)*pad);
++        if(stats){stats->sum[g]=l1*pad;stats->err_sum[g]=d1*pad;stats->norm[g]=std::sqrt(x2)*pad;stats->err_norm[g]=std::sqrt(d2)*pad;}
++    }
++}
++struct Interval{float lo,hi;};using Pair=std::array<Interval,2>;
++Pair bounds(const Row& w,const Input& x){
++    double center=0,cheap=0,tight=0,absolute=0;
++    for(int g=0;g<N;g++){
++        int s=0;for(int j=g*G;j<(g+1)*G;j++)s+=int(w.val[j])*int(x.q.val[j]);
++        center+=std::ldexp(double(s),int(w.e[g])+int(x.q.e[g]));
++        // w*x - qw*qx = (w-qw)*x + qw*(x-qx). Both hidden and weights were quantized.
++        double a=.5*x.sum[g], b=127.*x.err_sum[g];
++        cheap+=std::ldexp(a+b,w.e[g]);
++        tight+=std::ldexp(std::min(a,double(bf(w.residual_norm[g]))*x.norm[g])+std::min(b,double(bf(w.code_norm[g]))*x.err_norm[g]),w.e[g]);
++        absolute+=std::ldexp(127.5*x.sum[g],w.e[g]);
++    }
++    // Protect the FP32 reference accumulation and interval arithmetic, then round endpoints outward through BF16.
++    // Does not certify reduced-precision accumulation in an untested production kernel.
++    check(tight<=cheap*(1.+0x1p-38));Pair out{};
++    for(int m=0;m<2;m++){
++        double rad=(m?tight:cheap)*(1.+0x1p-38)+absolute/4096.+0x1p-100;
++        out[m]={rne(std::nextafter(float(center-rad),-INFINITY)),rne(std::nextafter(float(center+rad),INFINITY))};check(out[m].lo<=out[m].hi);
++    }
++    return out;
++}
++float dense(const FP& w,const FP& x){float acc=0;for(int j=0;j<H;j++)acc=std::fma(w[j],x[j],acc);return rne(acc);}
++struct Best{float val=-INFINITY;int index=-1,ties=0;void add(float x,int i){if(x>val){val=x;index=i;ties=1;}else if(x==val){++ties;if(index>i)index=i;}}};
++struct Query{std::vector<Pair> s;Best oracle;std::array<Best,2> rerank{};std::array<int,2> kept{};std::array<float,2> lo={-INFINITY,-INFINITY};};
++std::array<Input,Q> inputs(int fd,uint64_t offset){
++    std::array<Input,Q> v{};for(int k=0;k<Q;k++){BF x{};if(k<E){int row=(2*k+1)*V/(2*E);read_all(fd,offset+uint64_t(row)*H*2,x.data(),H*2);}
++        pack(x,v[k].q,v[k].f,&v[k]);if(k<E)check(std::any_of(v[k].sum.begin(),v[k].sum.end(),[](double z){return z>0;}));}
++    return v;
++}
++void scan(int fd,uint64_t offset,uint64_t emb){
++    auto x=inputs(fd,emb);std::array<Query,Q> qs;for(auto& q:qs)q.s.resize(V);
++    constexpr int batch=64;std::vector<BF> buf(batch);FP w;Row packed;
++    for(int start=0;start<V;start+=batch){int n=std::min(batch,V-start);read_all(fd,offset+uint64_t(start)*H*2,buf.data(),n*H*2);
++        for(int j=0;j<n;j++){pack(buf[j],packed,w,nullptr);for(int k=0;k<Q;k++){int i=start+j;auto& q=qs[k];auto v=bounds(packed,x[k]);q.s[i]=v;float y=dense(w,x[k].f);q.oracle.add(y,i);
++            for(int m=0;m<2;m++){check(v[m].lo<=y && y<=v[m].hi);q.lo[m]=std::max(q.lo[m],v[m].lo);}}}}
++    // Actual second pass over source BF16, separate from dense oracle. The zero input deliberately forces all rows here.
++    for(int start=0;start<V;start+=batch){int n=std::min(batch,V-start);read_all(fd,offset+uint64_t(start)*H*2,buf.data(),n*H*2);
++        for(int j=0;j<n;j++){for(int h=0;h<H;h++)w[h]=bf(buf[j][h]);for(int k=0;k<Q;k++){auto& q=qs[k];int i=start+j;bool a=q.s[i][0].hi>=q.lo[0],b=q.s[i][1].hi>=q.lo[1];check(!b||a);if(!a)continue;
++            float y=dense(w,x[k].f);for(int m=0;m<2;m++)if(!m||b){++q.kept[m];q.rerank[m].add(y,i);}}}}
++    std::printf("{\"cases\":[");for(int k=0;k<Q;k++){auto& q=qs[k];for(int m=0;m<2;m++){check(q.oracle.val==q.rerank[m].val&&q.oracle.index==q.rerank[m].index&&q.oracle.ties==q.rerank[m].ties);}
++        if(k==E)check(q.oracle.index==0&&q.oracle.ties==V&&q.kept[0]==V&&q.kept[1]==V);
++        std::printf("%s{\"kind\":\"%s\",\"index_in_cohort\":%d,\"ties\":%d,\"survivors\":[%d,%d]}",k?",":"",k<E?"embedding_proxy":"zero_tie",k,q.oracle.ties,q.kept[0],q.kept[1]);}
++    std::printf("],\"total_reference_logits\":%d,\"bounds_tested\":%d,\"all_intervals_cover\":true,\"all_argmax_and_ties_equal\":true}\n",Q*V,2*Q*V);
++}
++}
++int main(int argc,char** argv){try{check(argc==4&&std::fegetround()==FE_TONEAREST);scan(std::stoi(argv[1]),std::stoull(argv[2]),std::stoull(argv[3]));return 0;}catch(const std::exception&){std::fputs("BF16 proxy probe failed\n",stderr);return 2;}}

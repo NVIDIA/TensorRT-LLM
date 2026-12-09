@@ -1,0 +1,40 @@
+{
+  "base": "b6155672f2fe81d47a8e239121daf13e201f6465",
+  "patch_sha256": "99d7ac8639361790c95b64e2bab0787309e98d7249cd746d5dd754f0bede6ae7",
+  "protocol_and_build_sources": {
+    "cpp/tensorrt_llm/common/cudaTypeUtils.cuh": "7b280cb08cf6b0756132265de0b891bd6b705ff0a1a241ccefa066b378a1a2ed",
+    "cpp/tensorrt_llm/common/lamportUtils.cuh": "685968d35cfca0e23b1e26628ae2ca650e000ee507a4daa007be393734efba55",
+    "cpp/tensorrt_llm/kernels/communicationKernels/mnnvlAllreduceKernels.cu": "49a8d9c01a73ee71b133c589e2a200900891a55068e015a584b7706ced1cce62",
+    "cpp/tensorrt_llm/thop/allreduceOp.cpp": "dcd3af95ddbf80795f1514eef2e5400605863b53697f2369b5e360df98c48f64",
+    "tensorrt_llm/_torch/distributed/ops.py": "ce7d89b155854f149a5b56e5cded76c75a95551e36c2ad9364bf8ff216be6d4b",
+    "tensorrt_llm/_torch/modeling_v2/catalog/comm/mnnvl_allreduce.py": "4e32f04a3217d32e124073ab5e749996f6497b10537e7c948a079d39d0c044ac",
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/csrc/CMakeLists.txt": "653d7ef8b789f5d216c2cd48acdf0d1536c41accf791a7b98f1877f2396883e5"
+  },
+  "patch_files": {
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.cu": {
+      "base_sha256": null,
+      "candidate_sha256": "708bd951e18f453b8ce74d9f2739209b2d47b51bbd24650a903f15f99b541294"
+    },
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInject.h": {
+      "base_sha256": null,
+      "candidate_sha256": "7e8af6fe61564d20b6d247cf1b58399954d1938680b21063995b2f5bd4bfe88d"
+    },
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/hcMnnvlInjectOp.cpp": {
+      "base_sha256": null,
+      "candidate_sha256": "369dbff1e3dc3c953b2ac4d4677e2d6bad887dbc50eed1a704e6ce7d7a9a8fab"
+    },
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/fake_ops.py": {
+      "base_sha256": "56acc78cd18a8131297e0e7f81abe367a14d25c3cb6b3b2a36c6d74f6aea9c5f",
+      "candidate_sha256": "60dc887eccff7a805cd311a262c08c8e19078672358c09d37a035dfb8855d9b5"
+    },
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py": {
+      "base_sha256": "2155a697b7a85f50791cdd1ebae94ae2856013799cf0856ddd8e856041849e60",
+      "candidate_sha256": "678596fa522f3a03451f9607d1afeced8cac5223c06bdb43e5ba85704c29c9a2"
+    }
+  },
+  "stock_consumer_files": {
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/ops/hc/qwen4_exp_hc_inject_norm.py": "1b0b17eebbbd574a6ff6d3edc1ede3a1664a2ebb57e604421aae4e6511b24079",
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/comm/mnnvl_allreduce__tp_sum.py": "21d90a8d52817f21d9b008d9fa8dce392eed06696371655f5700b35cb846512b",
+    "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/qwen4_exp_hc_decode_rows_tc__decode.py": "33418ec170662412497cc49b2d14dfb364d58ee9790e106855384413ac7613a2"
+  }
+}

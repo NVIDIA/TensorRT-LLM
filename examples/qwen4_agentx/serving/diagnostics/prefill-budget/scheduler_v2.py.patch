@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
++++ b/tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+@@ -16,6 +16,7 @@
+ import enum
+ import os
+ from collections import Counter
++from tensorrt_llm._torch.pyexecutor import budget_observer as _p12
+ from typing import Callable, Optional
+ 
+ from tensorrt_llm.llmapi.llm_args import (
+@@ -614,6 +615,7 @@
+     ) -> SchedulerOutput:
+         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
+         self._sched_iter += 1
++        self._p12_step = [] if _p12.armed() else None
+         self._reuse_probes.clear()
+         # A level that failed since the last pass (e.g. in an eviction WRITE during prepare_resources) has already
+         # dropped pages from this rank's reuse tree only.
+@@ -639,7 +641,7 @@
+         scheduled_encoder.sort(key=_get_lora_task_id)
+         self._sort_requests(scheduled_ctx, scheduled_gen, has_chunking)
+ 
+-        return SchedulerOutput(
++        _p12_output = SchedulerOutput(
+             encoder_requests=scheduled_encoder,
+             context_requests=scheduled_ctx,
+             generation_requests=scheduled_gen,
+@@ -649,6 +651,11 @@
+             fitting_disagg_gen_init_requests=disagg_candidates,
+             num_fitting_requests=(len(scheduled_encoder) + len(scheduled_ctx) + len(scheduled_gen)),
+         )
++
++        if self._p12_step is not None:
++            _p12.finish_schedule(self._p12_step, self._sched_iter, scheduled_ctx, scheduled_gen, self.max_num_tokens)
++            self._p12_step = None
++        return _p12_output
+ 
+     def set_remote_tail_phase(
+         self,
+@@ -1959,9 +1966,11 @@
+                 else budget_context_remaining
+             )
+ 
++        _p12_wanted = chunk_size
+         if self.max_context_length is not None:
+             chunk_size = min(chunk_size, self.max_context_length - replay_tokens)
+ 
++        _p12_before = chunk_size
+         chunk_size = min(
+             chunk_size, remaining_budget if remaining_budget is not None else chunk_size
+         )
+@@ -1975,6 +1984,7 @@
+ 
+         # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
+         # a longer chunk would grow the capacity again before the history catches up.
++        _p12_rounded = chunk_size
+         pregrown = self._pregrown_context_tokens(req)
+         if pregrown > 0:
+             if chunk_size < pregrown:
+@@ -2039,6 +2049,11 @@
+             req.py_mamba_inforward_snapshot_point = inforward_point
+             self._inforward_snapshot_rows_left -= 1
+ 
++        if getattr(self, "_p12_step", None) is not None:
++            _p12.admit(self._p12_step, req, context_remaining, _p12_wanted, _p12_before,
++                       remaining_budget, _p12_rounded, req.context_chunk_size,
++                       force_chunk and not has_recovery and token_cap is None and not pregrown
++                       and inforward_point is None and not getattr(req, "py_multimodal_data", None))
+         return ScheduleAction.SCHEDULED, chunk_tokens, chunking_flag
+ 
+     def _inforward_snapshot_point(

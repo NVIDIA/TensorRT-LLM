@@ -1,0 +1,13 @@
+--- a/resident.cu
++++ b/resident.cu
+@@ -1080,7 +1080,9 @@
+     for(int k=0;k<K;k++){
+         float const* pp=partial+((t*K+k)*B)*H+h;
+         float e=__fadd_rn(__fadd_rn(__fadd_rn(pp[0],pp[H]),pp[2*H]),pp[3*H]);
+-        v=__fmaf_rn(e,weights[t*K+k],v);
++        // Match the FP8 runner: GEMM2 writes BF16 for the complete expert, before routing.
++        float const expertBf16 = __bfloat162float(__float2bfloat16_rn(e));
++        v=__fmaf_rn(expertBf16,weights[t*K+k],v);
+     }
+     out[t*H+h]=__float2bfloat16_rn(v);
+ }

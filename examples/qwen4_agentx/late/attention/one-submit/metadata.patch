@@ -1,0 +1,35 @@
+--- a/metadata.py
++++ b/metadata.py
+@@ -15,6 +15,7 @@
+     triton_qsa_generation_token_mapping,
+     triton_qsa_unscale_block_table,
+ )
++from .q4_one_submit import launch as _q4_refresh_one
+ from .params import QSASparseMetadataParams
+ 
+ 
+@@ -53,6 +54,7 @@
+         super().__post_init__()
+         # Draft-loop state; set by the speculative driver, read by the indexer.
+         self.qsa_in_mtp_draft_loop = False
++        self.qsa_verify_width_is_four = False
+         self.qsa_indexer_skip_topk = False
+         self.qsa_mtp_num_accepted: Optional[torch.Tensor] = None
+         self.qsa_shared_topk_indices: Optional[torch.Tensor] = None
+@@ -344,11 +346,15 @@
+         device reduction and synchronization in every QSA layer.
+         """
+         generation_lens = self.seq_lens[self.num_contexts : self.num_seqs]
+-        self.qsa_needs_speculative_snapshot = any(length > 1 for length in generation_lens.tolist())
++        lengths = generation_lens.tolist()
++        self.qsa_needs_speculative_snapshot = any(length > 1 for length in lengths)
++        self.qsa_verify_width_is_four = lengths == [4]
+ 
+     def _refresh_qsa_device_state(self) -> None:
+         """Rebuild the device-side block table and token mapping for this step."""
+         if not self.qsa_has_local_layers:
++            return
++        if _q4_refresh_one(self, torch, QSA_KEY_ROLE_INDEX):
+             return
+         self._refresh_qsa_block_table()
+         self._refresh_qsa_draft_block_table()

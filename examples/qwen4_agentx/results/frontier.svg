@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 452" role="img" aria-labelledby="title desc">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<title id="title">Qwen4 FP8 AgentX on GB300: eight measured hours</title>
+<desc id="desc">Both axes are maximized. Points 1, 2, 4 and 8 are non-dominated. There are no measurements between points.</desc>
+<style>svg{color:#172b3a;background:#fff;font-family:Arial,sans-serif}
+.bg,.panel{fill:#fff}.panel{stroke:#bdcbd5}.grid{stroke:#d8e1e9;stroke-width:1}
+.axis{stroke:#42596c;fill:none}.frontier{stroke:#42596c;stroke-width:1.8;stroke-dasharray:4 4;fill:none}
+text{fill:currentColor;font-size:13px}.label,.heading,.title{font-weight:bold}.heading{font-size:16px}.title{font-size:22px}
+.ll{fill:#257de0}.old{fill:#f47230}.new{fill:#00b894}.ring{fill:none;stroke:currentColor;stroke-width:1.4}
+.mark{stroke:#172b3a;stroke-width:.8}.label{paint-order:stroke;stroke:#fff;stroke-width:3;stroke-linejoin:round}
+@media(prefers-color-scheme:dark){svg{color:#edf3f8;background:#17232d}.bg,.panel{fill:#17232d}
+.panel,.grid{stroke:#405363}.axis,.frontier{stroke:#b8cbd9}.mark{stroke:#111a20}.label{stroke:#17232d}
+.ll{fill:#338ced}.old{fill:#e76624}.new{fill:#00a888}}</style>
+<rect class="bg" width="1040" height="452"/>
+<text class="title" x="20" y="31">Qwen4 FP8 on GB300: eight AgentX hours</text>
+<circle class="ll mark" cx="27.00" cy="59.00" r="5"/>
+<text x="40" y="64">TP4 / 64 GiB</text>
+<rect class="old mark" x="166.50" y="54.50" width="9" height="9"/>
+<text x="184" y="64">TP1 / 160 GiB</text>
+<path class="new mark" d="M340.00 53.00l6 6 -6 6 -6 -6Z"/>
+<text x="353" y="64">TP1 / 320 GiB, capped</text>
+<text x="584" y="64">Ring: final frontier. Dashed segments do not imply interpolation.</text>
+<rect class="panel" x="20" y="77" width="488" height="319" rx="6"/>
+<text class="heading" x="34" y="102">All measured hours</text>
+<text x="34" y="122">Total throughput (thousand tok/s/GPU)</text>
+<path class="grid" d="M77 330.00H485"/>
+<text x="70" y="334.00" text-anchor="end">0</text>
+<path class="grid" d="M77 269.38H485"/>
+<text x="70" y="273.38" text-anchor="end">200</text>
+<path class="grid" d="M77 208.77H485"/>
+<text x="70" y="212.77" text-anchor="end">400</text>
+<path class="grid" d="M77 148.15H485"/>
+<text x="70" y="152.15" text-anchor="end">600</text>
+<path class="grid" d="M77.00 133V330"/>
+<text x="77.00" y="351" text-anchor="middle">25</text>
+<path class="grid" d="M153.17 133V330"/>
+<text x="153.17" y="351" text-anchor="middle">50</text>
+<path class="grid" d="M229.35 133V330"/>
+<text x="229.35" y="351" text-anchor="middle">100</text>
+<path class="grid" d="M305.52 133V330"/>
+<text x="305.52" y="351" text-anchor="middle">200</text>
+<path class="grid" d="M381.70 133V330"/>
+<text x="381.70" y="351" text-anchor="middle">400</text>
+<path class="grid" d="M457.87 133V330"/>
+<text x="457.87" y="351" text-anchor="middle">800</text>
+<path class="axis" d="M77 133V330H485"/>
+<text x="281.0" y="378" text-anchor="middle">Per-user speed (tok/s/user, log scale)</text>
+<polyline class="frontier" points="135.32,140.11 138.39,155.95 156.16,179.88 463.59,327.95"/>
+<g><title>Point 1: TP4 / 64 GiB, c1, 842.75 tok/s/user, 6,779 total tok/s/GPU</title>
+<circle class="ring" cx="463.59" cy="327.95" r="8.4"/>
+<circle class="ll mark" cx="463.59" cy="327.95" r="5"/>
+<text class="label" x="441.59" y="317.95">#1</text>
+</g>
+<g><title>Point 2: TP1 / 160 GiB, c160, 43.71 tok/s/user, 574,282 total tok/s/GPU</title>
+<circle class="ring" cx="138.39" cy="155.95" r="8.4"/>
+<rect class="old mark" x="133.89" y="151.45" width="9" height="9"/>
+</g>
+<g><title>Point 3: TP1 / 160 GiB, c176, 36.84 tok/s/user, 589,390 total tok/s/GPU</title>
+<rect class="old mark" x="115.12" y="146.87" width="9" height="9"/>
+</g>
+<g><title>Point 4: TP1 / 160 GiB, c128, 51.38 tok/s/user, 495,308 total tok/s/GPU</title>
+<circle class="ring" cx="156.16" cy="179.88" r="8.4"/>
+<rect class="old mark" x="151.66" y="175.38" width="9" height="9"/>
+</g>
+<g><title>Point 5: TP1 / 160 GiB, c192, 31.92 tok/s/user, 574,716 total tok/s/GPU</title>
+<rect class="old mark" x="99.36" y="151.32" width="9" height="9"/>
+</g>
+<g><title>Point 6: TP1 / 160 GiB, c184, 32.59 tok/s/user, 559,781 total tok/s/GPU</title>
+<rect class="old mark" x="101.63" y="155.84" width="9" height="9"/>
+</g>
+<g><title>Point 7: TP1 / 320 GiB, capped, c176, 41.13 tok/s/user, 606,371 total tok/s/GPU</title>
+<path class="new mark" d="M131.72 140.22l6 6 -6 6 -6 -6Z"/>
+</g>
+<g><title>Point 8: TP1 / 320 GiB, capped, c180, 42.50 tok/s/user, 626,549 total tok/s/GPU</title>
+<circle class="ring" cx="135.32" cy="140.11" r="8.4"/>
+<path class="new mark" d="M135.32 134.11l6 6 -6 6 -6 -6Z"/>
+<text class="label" x="148.32" y="143.11">#8</text>
+</g>
+<rect class="panel" x="531" y="77" width="488" height="319" rx="6"/>
+<text class="heading" x="545" y="102">High-concurrency points</text>
+<text x="545" y="122">Total throughput (thousand tok/s/GPU)</text>
+<path class="grid" d="M588 297.17H998"/>
+<text x="581" y="301.17" text-anchor="end">500</text>
+<path class="grid" d="M588 242.44H998"/>
+<text x="581" y="246.44" text-anchor="end">550</text>
+<path class="grid" d="M588 187.72H998"/>
+<text x="581" y="191.72" text-anchor="end">600</text>
+<path class="grid" d="M588 133.00H998"/>
+<text x="581" y="137.00" text-anchor="end">650</text>
+<path class="grid" d="M588.00 133V330"/>
+<text x="588.00" y="351" text-anchor="middle">30</text>
+<path class="grid" d="M670.00 133V330"/>
+<text x="670.00" y="351" text-anchor="middle">35</text>
+<path class="grid" d="M752.00 133V330"/>
+<text x="752.00" y="351" text-anchor="middle">40</text>
+<path class="grid" d="M834.00 133V330"/>
+<text x="834.00" y="351" text-anchor="middle">45</text>
+<path class="grid" d="M916.00 133V330"/>
+<text x="916.00" y="351" text-anchor="middle">50</text>
+<path class="grid" d="M998.00 133V330"/>
+<text x="998.00" y="351" text-anchor="middle">55</text>
+<path class="axis" d="M588 133V330H998"/>
+<text x="793.0" y="378" text-anchor="middle">Per-user speed (tok/s/user, linear scale)</text>
+<polyline class="frontier" points="793.01,158.67 812.76,215.87 938.62,302.30"/>
+<g><title>Point 2: TP1 / 160 GiB, c160, 43.71 tok/s/user, 574,282 total tok/s/GPU</title>
+<circle class="ring" cx="812.76" cy="215.87" r="8.4"/>
+<rect class="old mark" x="808.26" y="211.37" width="9" height="9"/>
+<text class="label" x="821.76" y="231.87">#2</text>
+</g>
+<g><title>Point 3: TP1 / 160 GiB, c176, 36.84 tok/s/user, 589,390 total tok/s/GPU</title>
+<rect class="old mark" x="695.72" y="194.83" width="9" height="9"/>
+<text class="label" x="680.22" y="192.33">#3</text>
+</g>
+<g><title>Point 4: TP1 / 160 GiB, c128, 51.38 tok/s/user, 495,308 total tok/s/GPU</title>
+<circle class="ring" cx="938.62" cy="302.30" r="8.4"/>
+<rect class="old mark" x="934.12" y="297.80" width="9" height="9"/>
+<text class="label" x="946.62" y="294.30">#4</text>
+</g>
+<g><title>Point 5: TP1 / 160 GiB, c192, 31.92 tok/s/user, 574,716 total tok/s/GPU</title>
+<rect class="old mark" x="615.02" y="210.89" width="9" height="9"/>
+<text class="label" x="608.52" y="204.39">#5</text>
+</g>
+<g><title>Point 6: TP1 / 160 GiB, c184, 32.59 tok/s/user, 559,781 total tok/s/GPU</title>
+<rect class="old mark" x="625.93" y="227.24" width="9" height="9"/>
+<text class="label" x="638.43" y="246.74">#6</text>
+</g>
+<g><title>Point 7: TP1 / 320 GiB, capped, c176, 41.13 tok/s/user, 606,371 total tok/s/GPU</title>
+<path class="new mark" d="M770.58 174.75l6 6 -6 6 -6 -6Z"/>
+<text class="label" x="749.58" y="175.75">#7</text>
+</g>
+<g><title>Point 8: TP1 / 320 GiB, capped, c180, 42.50 tok/s/user, 626,549 total tok/s/GPU</title>
+<circle class="ring" cx="793.01" cy="158.67" r="8.4"/>
+<path class="new mark" d="M793.01 152.67l6 6 -6 6 -6 -6Z"/>
+<text class="label" x="802.01" y="150.67">#8</text>
+</g>
+<text class="heading" x="20" y="422">Frontier by measurement order</text>
+<text x="20" y="443">After #2: 1, 2   /   After #6: 1, 2, 3, 4   /   After #7: 1, 2, 4, 7   /   After #8: 1, 2, 4, 8</text>
+</svg>

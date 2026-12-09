@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/tensorrt_llm/_torch/pyexecutor/breakable_cuda_graph_runner.py
++++ b/tensorrt_llm/_torch/pyexecutor/breakable_cuda_graph_runner.py
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ 
+ import bisect
++from tensorrt_llm._torch.pyexecutor import budget_observer as _p12
+ import contextlib
+ import inspect
+ from enum import Enum
+@@ -512,6 +513,7 @@
+         self._graphs[num_tokens].replay(
+             self._break_graph_pool if self._capturing_break_graphs else None
+         )
++        _p12.replay_return(self, num_tokens, self._graphs[num_tokens])
+         return self._outputs[num_tokens]
+ 
+     def execute(self, num_tokens: int, outer_forward: Callable[[], Any]) -> Any:

@@ -1,0 +1,117 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..c3ef16651571e7e7f5b0a05b5a31faffde4f8d6b 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -721,6 +721,8 @@ _FP8_ROWTILE_MAX_SCRATCH = 1 << 30  # capacity: fixed: bounds a per-call scratch
+ #: outputs then move by rounding. Read once, when the target is built; `check_deployment`
+ #: declines it without an FP8 KV cache, where it does nothing.
+ ROWTILE_SCRATCH_GROUPS_ENV = "TRTLLM_MODELING_V2_ROWTILE_SCRATCH_GROUPS"
++#: Opt-in: remove interior context assignments from a mixed draft-extend grouped expert call.
++DRAFT_EXPERT_MASK_ENV = "TRTLLM_MODELING_V2_DRAFT_EXPERT_MASK"
+ #: The stock MoE communication override (`communication_factory`), compared upper-cased like the
+ #: stock factory and, like it, read only under attention DP with `dp_size > 1`: other layouts
+ #: have no MoE round trip and ignore it. There `NVLINK_ONE_SIDED` runs the round trip as an
+@@ -2817,7 +2819,9 @@ class _WindowRun(NamedTuple):
+         )
+ 
+ 
+-def _mtp_moe_parts(core, M: _MtpWeights, x, pad_rows: _DpPadding | None = None, mm=None) -> tuple:
++def _mtp_moe_parts(
++    core, M: _MtpWeights, x, pad_rows: _DpPadding | None = None, mm=None, expert_mask=None
++) -> tuple:
+     """Return `_mtp_moe_block`'s uncombined `(routed, gate_logits, shared)`, side stream joined."""
+     mm = mm or cublas_mm
+     main = torch.cuda.current_stream()
+@@ -2827,7 +2831,8 @@ def _mtp_moe_parts(core, M: _MtpWeights, x, pad_rows: _DpPadding | None = None,
+         gug = mm(x, M.sh_gug)
+         shared = mm(silu_and_mul_rows(gug, core.shared_inter), M.sh_dn)
+         gate_logits = gug[:, 2 * core.shared_inter : 2 * core.shared_inter + 1]
+-    routed = core.expert_sum(_WindowRun(core, M.router, M.experts, mm), x, pad_rows)
++    run = _WindowRun(core, M.router, M.experts, mm, pad_mask=expert_mask)
++    routed = core.expert_sum(run, x, pad_rows)
+     main.wait_stream(side)
+     return routed, gate_logits, shared
+ 
+@@ -2842,7 +2847,7 @@ def _mtp_moe_block(
+ 
+ 
+ def _mtp_tail(
+-    core, M: _MtpWeights, x, attn, inject, pad_rows: _DpPadding | None, mm=None
++    core, M: _MtpWeights, x, attn, inject, pad_rows: _DpPadding | None, mm=None, expert_mask=None
+ ) -> torch.Tensor:
+     """Run the draft layer after its attention core: output projection, MoE-side site, MoE.
+ 
+@@ -2853,7 +2858,7 @@ def _mtp_tail(
+     )
+     if _combine_inject_fits(x, inject):
+         # Combine and inject in one launch, bitwise equal to the composed ops below.
+-        routed, gate_logits, shared = _mtp_moe_parts(core, M, mixed, pad_rows, mm)
++        routed, gate_logits, shared = _mtp_moe_parts(core, M, mixed, pad_rows, mm, expert_mask)
+         if (
+             routed.dtype == shared.dtype == torch.bfloat16
+             and routed.stride(1) == shared.stride(1) == 1
+@@ -2900,6 +2905,14 @@ class _DraftRowCounts(NamedTuple):
+     all_rank_num_tokens: list
+ 
+ 
++def _draft_expert_mask(req_idx, num_ctx: int):
++    """[live rows, 1]: skip a context row only if the next context row is of the same request."""
++    mask = torch.zeros((req_idx.shape[0], 1), dtype=torch.bool, device=req_idx.device)
++    if num_ctx > 1:
++        torch.eq(req_idx[: num_ctx - 1], req_idx[1:num_ctx], out=mask[: num_ctx - 1, 0])
++    return mask
++
++
+ def _draft_pad_rows(core, all_rank_num_tokens, rows: int) -> _DpPadding | None:
+     """Return `_dp_pad_rows` over the row counts the spec worker passes for this draft step.
+ 
+@@ -4406,6 +4419,16 @@ class PrefillTarget:
+             )
+         self._selection_split = split
+         self._rowtile_groups = _weights.switch(ROWTILE_SCRATCH_GROUPS_ENV)
++        self._mask_draft_experts = (
++            _weights.switch(DRAFT_EXPERT_MASK_ENV)
++            and core.mtp_enabled
++            and core.mtp_index_share
++            and core.mapping.world_size == 1
++            and core.quant_mode == QM_NVFP4_KV_CACHE
++            and core.prefill_grouped
++            and core.prefill_grouped_geom == (2048, 512, 8)
++            and torch.cuda.get_device_capability() == archs.SM_103
++        )
+         self._sequence_parallel = split
+         # TP sum, or reduce-scatter under SP; set by `forward`, a capture-time constant per bucket.
+         self._block_sum = core.tp_sum
+@@ -5944,7 +5967,20 @@ class PrefillTarget:
+                 **_CALL_CONSTANTS,
+             )
+         fused_sigmoid_mul_inplace(attn, gate, direct_launch=True)
+-        out = _mtp_tail(core, M, x, attn, inject, pad_rows)
++        expert_mask = None
++        if (
++            self._mask_draft_experts
++            and sparse
++            and share
++            and gen_seqs > 0
++            and p == 4
++            and num_ctx > md.num_contexts
++            and 0 < _MOE_PREFILL_GROUPED_MIN_ROWS <= rows <= core.moe_max_rows
++            and prefill_grouped_ready(M.experts.count, core.prefill_grouped_geom)
++        ):
++            # Keep the grouped path, router GEMM shape and slot order of every live output.
++            expert_mask = _draft_expert_mask(req_idx, num_ctx)
++        out = _mtp_tail(core, M, x, attn, inject, pad_rows, expert_mask=expert_mask)
+         if tail_rows is None:
+             return out
+         full = out.new_zeros([rows, out.shape[1]])
+@@ -7581,3 +7617,10 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
+                 dims.local_experts,
+                 getattr(core, "prefill_grouped_geom", _MOE_PREFILL_GROUPED_GEOMETRIES[0]),
+             )
++            if core._prefill._mask_draft_experts:
++                # Load the two native pointwise operations on the new mask path before serving.
++                owner = torch.zeros(core.max_num_tokens, dtype=torch.int32, device=device)
++                mask = _draft_expert_mask(owner, core.max_num_tokens - 4)
++                ids = owner.new_zeros((core.max_num_tokens, core.topk))
++                ids.masked_fill_(mask, _NO_EXPERT)
++                torch.cuda.synchronize(device)

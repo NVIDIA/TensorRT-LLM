@@ -1,0 +1,150 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/attention/qsa_triton_kernels__stable_jit.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/attention/qsa_triton_kernels__stable_jit.py
+index 0265172be74a2ded7fa5f0a18f48264328d8784e..65a7e4dd651f32aae75ddc7d9d217bdda5bbc63b 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/attention/qsa_triton_kernels__stable_jit.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/attention/qsa_triton_kernels__stable_jit.py
+@@ -541,6 +541,7 @@ def _qsa_splitk_stable_kernel(
+     HEAD_DIM: tl.constexpr,
+     USE_PDL: tl.constexpr,
+     ROW_MAJOR: tl.constexpr,
++    PEEL_VERIFY: tl.constexpr = False,
+ ):
+     row = tl.program_id(0)
+     kv_head = tl.program_id(1)
+@@ -573,67 +574,78 @@ def _qsa_splitk_stable_kernel(
+     running_max = tl.full([BLOCK_M], -float("inf"), tl.float32)
+     running_sum = tl.zeros([BLOCK_M], tl.float32)
+     accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
++    if PEEL_VERIFY:
++        tl.static_assert(NUM_TILES == 129 and NUM_SPLITS == 64 and TOPK == 2051 and BLOCK_N == 16)
++        tl.static_assert(HEAD_DIM == 256 and GROUP_SIZE == 4 and NUM_QUERY_HEADS == 4 and ROW_MAJOR)
++        tl.static_assert(TOKENS_PER_BLOCK == 32 and BLOCK_M == 16 and USE_PDL)
++        tl.static_assert(q.dtype.element_ty == tl.bfloat16 and k_cache.dtype.element_ty == tl.bfloat16)
++        tl.static_assert(v_cache.dtype.element_ty == tl.bfloat16)
+     split_tile_start = split * NUM_TILES // NUM_SPLITS
+     split_tile_end = (split + 1) * NUM_TILES // NUM_SPLITS
+-
+-    for tile in range(split_tile_start, split_tile_end):
+-        selected_columns = tile * BLOCK_N + token_offsets
+-        logical_tokens = tl.load(
+-            selected_tokens + row * selected_stride_row + selected_columns * selected_stride_token,
+-            mask=selected_columns < TOPK,
+-            other=-1,
+-        )
+-        safe_tokens = tl.maximum(logical_tokens, 0)
+-        logical_pages = safe_tokens // TOKENS_PER_BLOCK
+-        token_in_page = safe_tokens % TOKENS_PER_BLOCK
+-        valid = (
+-            valid_request & (selected_columns < TOPK) & (logical_tokens.to(tl.uint32) < token_span)
+-        )
+-        pages32 = tl.load(
+-            block_table
+-            + safe_request * block_table_stride_request
+-            + tl.minimum(logical_pages, page_table_width - 1) * block_table_stride_page,
+-            mask=valid,
+-            other=-1,
+-        )
+-        valid &= pages32.to(tl.uint32) < num_cache_pages.to(tl.uint32)
+-        safe_pages = tl.maximum(pages32.to(tl.int64), 0)
+-
+-        keys = tl.load(
+-            k_cache
+-            + safe_pages[None, :] * k_stride_page
+-            + kv_head * k_stride_head
+-            + token_in_page[None, :] * k_stride_token
+-            + dim_offsets[:, None] * k_stride_dim,
+-            mask=valid[None, :],
+-            other=0.0,
+-        ).to(query_values.dtype)
+-        values = tl.load(
+-            v_cache
+-            + safe_pages[:, None] * v_stride_page
+-            + kv_head * v_stride_head
+-            + token_in_page[:, None] * v_stride_token
+-            + dim_offsets[None, :] * v_stride_dim,
+-            mask=valid[:, None],
+-            other=0.0,
+-        ).to(query_values.dtype)
+-        scores = tl.dot(query_values, keys)
+-        scores *= softmax_scale * _LOG2_E
+-        scores = tl.where(valid[None, :], scores, -float("inf"))
+-        next_max = tl.maximum(running_max, tl.max(scores, axis=1))
+-        correction = tl.math.exp2(running_max - next_max)
+-        probabilities = tl.where(
+-            valid[None, :],
+-            tl.math.exp2(scores - next_max[:, None]),
+-            0.0,
+-        )
+-        accumulator = tl.dot(
+-            probabilities.to(values.dtype),
+-            values,
+-            accumulator * correction[:, None],
+-        )
+-        running_sum = running_sum * correction + tl.sum(probabilities, axis=1)
+-        running_max = next_max
++    # 129 tiles over 64 splits: two consecutive tiles per split, plus tile 128 in split 63.
++    # Keep one copy of the tile math for both the ordinary and the operator-only launch.
++    for i in (tl.static_range if PEEL_VERIFY else range)(
++        0 if PEEL_VERIFY else split_tile_start, 3 if PEEL_VERIFY else split_tile_end
++    ):
++        if not PEEL_VERIFY or i < 2 or split == 63:
++            tile = 2 * split + i if PEEL_VERIFY else i
++            selected_columns = tile * BLOCK_N + token_offsets
++            logical_tokens = tl.load(
++                selected_tokens + row * selected_stride_row + selected_columns * selected_stride_token,
++                mask=selected_columns < TOPK,
++                other=-1,
++            )
++            safe_tokens = tl.maximum(logical_tokens, 0)
++            logical_pages = safe_tokens // TOKENS_PER_BLOCK
++            token_in_page = safe_tokens % TOKENS_PER_BLOCK
++            valid = (
++                valid_request & (selected_columns < TOPK) & (logical_tokens.to(tl.uint32) < token_span)
++            )
++            pages32 = tl.load(
++                block_table
++                + safe_request * block_table_stride_request
++                + tl.minimum(logical_pages, page_table_width - 1) * block_table_stride_page,
++                mask=valid,
++                other=-1,
++            )
++            valid &= pages32.to(tl.uint32) < num_cache_pages.to(tl.uint32)
++            safe_pages = tl.maximum(pages32.to(tl.int64), 0)
++
++            keys = tl.load(
++                k_cache
++                + safe_pages[None, :] * k_stride_page
++                + kv_head * k_stride_head
++                + token_in_page[None, :] * k_stride_token
++                + dim_offsets[:, None] * k_stride_dim,
++                mask=valid[None, :],
++                other=0.0,
++            ).to(query_values.dtype)
++            values = tl.load(
++                v_cache
++                + safe_pages[:, None] * v_stride_page
++                + kv_head * v_stride_head
++                + token_in_page[:, None] * v_stride_token
++                + dim_offsets[None, :] * v_stride_dim,
++                mask=valid[:, None],
++                other=0.0,
++            ).to(query_values.dtype)
++            scores = tl.dot(query_values, keys)
++            scores *= softmax_scale * _LOG2_E
++            scores = tl.where(valid[None, :], scores, -float("inf"))
++            next_max = tl.maximum(running_max, tl.max(scores, axis=1))
++            correction = tl.math.exp2(running_max - next_max)
++            probabilities = tl.where(
++                valid[None, :],
++                tl.math.exp2(scores - next_max[:, None]),
++                0.0,
++            )
++            accumulator = tl.dot(
++                probabilities.to(values.dtype),
++                values,
++                accumulator * correction[:, None],
++            )
++            running_sum = running_sum * correction + tl.sum(probabilities, axis=1)
++            running_max = next_max
+ 
+     has_values = running_sum > 0
+     normalized = tl.where(

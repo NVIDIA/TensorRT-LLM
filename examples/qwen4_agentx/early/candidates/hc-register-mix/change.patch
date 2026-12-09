@@ -1,0 +1,685 @@
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+index 0f1ea866062baa3ab8646e1f714b16a945b7e5f1..3eed8215af535f80b81393f8e1294d39a6133945 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py
+@@ -315,6 +315,7 @@ from .ops.embedding.embed_rows__decode import embed_rows
+ from .ops.gemm.low_m_bf16_mm__decode import low_m_bf16_mm
+ from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import GEOMETRIES as _HC_ROWS_TC_GEOMETRIES
+ from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import MAX_ROWS as _HC_ROWS_TC_ROWS
++from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import first_rows as _first_rows
+ from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+     qwen4_exp_hc_decode_rows_first,
+     qwen4_exp_hc_decode_rows_mix,
+@@ -322,6 +323,7 @@ from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+ from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import MAX_ROWS as _HC_TC_FIRST_ROWS
+ from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import precompile as hc_tc_first_precompile
+ from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import qwen4_exp_hc_decode_tc_first
++from .ops.hc.register_mix__decode import mix_registers, pack_up
+ from .ops.moe.bf16_moe_runner import bf16_moe_runner
+ from .ops.moe.fp8_block_scale_moe_runner import (
+     fp8_block_scale_moe_front,
+@@ -1179,6 +1181,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         self._cos_sin: torch.Tensor | None = None
+         self._hc_first: dict | None = None
+         self._hc_norm_w1: dict | None = None
++        self._hc_register_up: dict[int, torch.Tensor] = {}
+         # KV scales: fp32 [1] ones (fp8 pool), fp32 [3] ones for q, K, V (NVFP4), None (bf16).
+         self.kv_scale_orig_quant: torch.Tensor | None = None
+         self.kv_scale_quant_orig: torch.Tensor | None = None
+@@ -1256,6 +1259,28 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+             norms += [w[f"{p}{tag}_norm"] for tag in ("ahc", "mhc", "fhc")]
+         self._hc_norm_w1 = {t.data_ptr(): (1.0 + t.float()).contiguous() for t in norms}
+ 
++    def _pack_hc_register_weights(self, device) -> None:
++        """Keep immutable packed BF16 up weights on this loaded core, never on a step or global cache."""
++        self._hc_register_up = {}
++        if not (
++            os.environ.get("TRTLLM_QWEN4_HC_REGISTER_MIX", "0") == "1"
++            and device.type == "cuda"
++            and self.hc_rows_tc
++            and (self.hidden, self.hc_lowrank, self.hc_count) == (2048, 256, 4)
++            and self.attn_tp_size == self.mapping.world_size == 4
++            and self.dp_size == 1
++            and torch.cuda.get_device_capability(device) == (10, 3)
++        ):
++            return
++        names = [f"l{i}_{tag}_up" for i in range(self.num_layers) for tag in ("ahc", "mhc")]
++        names.append("fhc_up")
++        if self.mtp_enabled:
++            names += [f"l{self.mtp_layer_idx}_mtp_{tag}_up" for tag in ("ahc", "mhc", "fhc")]
++        for name in names:
++            w = self.w[name]
++            if w.dtype == torch.bfloat16 and w.is_contiguous():
++                self._hc_register_up[w.data_ptr()] = pack_up(w.detach().t())
++
+     def _precompile_hc_rstd(self, device) -> None:
+         """Pre-compile every prefill rstd kernel variant (each K split and form) over zeros."""
+         hi = self.max_num_tokens
+@@ -1303,10 +1328,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+                 (M.fhc_norm, M.fhc_first, M.fhc_up, None, None, self.hc_lowrank),
+             )
+             for norm, first, up, block_out, inject, n_cols in sites:
+-                out, low, _, rstd = qwen4_exp_hc_decode_rows_first(
+-                    hc[:rows], block_out, inject, norm, first, c, n_cols, self.eps
++                _hc_small_site(
++                    self, hc[:rows], block_out, inject, norm, first, up, n_cols, None, None
+                 )
+-                qwen4_exp_hc_decode_rows_mix(low, rstd, up, out, norm, c)
+         torch.cuda.synchronize(device)
+ 
+     def post_load_weights(self) -> None:
+@@ -1332,6 +1356,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
+         self._cos_sin = self._index_rope_table(self.theta, device)
+         # Before the draft layer's views, which read its fused first projections.
+         self._fuse_hc_first_projections()
++        self._pack_hc_register_weights(device)
+         if self.mtp_enabled:
+             # The draft layer's index rope uses the MTP module's own rope base.
+             self._mtp_cos_sin = (
+@@ -2988,6 +3013,34 @@ def _hc_mixer_rstd(core, hc, rstd, norm, first, up, with_inject):
+     return qwen4_exp_hc_up_gate_mean_rstd(low, up, hc, rstd, w1, core.hc_count), inject
+ 
+ 
++def _hc_small_site(core, hc, block_out, inject, norm, first, up, n_cols, shared, gate_logits):
++    """Run a two-launch small-row site with one private low layout from producer to consumer."""
++    bank = getattr(core, "_hc_register_up", None)
++    args = (
++        hc,
++        block_out,
++        inject,
++        norm,
++        first,
++        core.hc_count,
++        n_cols,
++        core.eps,
++        shared,
++        gate_logits,
++    )
++    if bank and hc.shape[0] in (1, 4):
++        packed = bank.get(up.data_ptr())
++        if packed is not None:
++            hc, low, inject, rstd = _first_rows(*args, register_low=True)
++            return (
++                hc,
++                mix_registers(low, rstd, packed, hc, norm, bool(get_env_enable_pdl())),
++                inject,
++            )
++    hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(*args)
++    return hc, qwen4_exp_hc_decode_rows_mix(low, rstd, up, hc, norm, core.hc_count), inject
++
++
+ def _hc_site(
+     core,
+     hc,
+@@ -3014,20 +3067,9 @@ def _hc_site(
+     ):
+         assert partial is None, "a deferred TP partial reached a site that does not sum it"
+         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
+-        hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
+-            hc,
+-            block_out,
+-            inject,
+-            norm,
+-            first,
+-            core.hc_count,
+-            n_cols,
+-            core.eps,
+-            shared,
+-            gate_logits,
++        return _hc_small_site(
++            core, hc, block_out, inject, norm, first, up, n_cols, shared, gate_logits
+         )
+-        mixed = qwen4_exp_hc_decode_rows_mix(low, rstd, up, hc, norm, core.hc_count)
+-        return hc, mixed, inject
+     if partial is not None:
+         fused = getattr(core, "hc_ar_inject", None)
+         if (
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/qwen4_exp_hc_decode_rows_tc__decode.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/qwen4_exp_hc_decode_rows_tc__decode.py
+index 3a55557d592994500be38dd28f095f66e835ca88..62a7d5be5308bb01f377e88377f00995dfe5e89c 100644
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/qwen4_exp_hc_decode_rows_tc__decode.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/qwen4_exp_hc_decode_rows_tc__decode.py
+@@ -52,6 +52,7 @@ PAD = 8
+ KH = 2  # K halves
+ KHW = 1280  # Qwen3.8's K half (`_First2.khw` = hidden / KH)
+ NC = 24  # columns a CTA
++_REGISTER_N = 16  # two n8 tiles per warp for the register-mix site
+ NCH = 14  # 14 x 24 = 336 >= 324 (`_First2.nch` = ceil(n_cols / NC))
+ WARPS = 8
+ THREADS = WARPS * 32
+@@ -127,31 +128,36 @@ def _bulk_g2s(dst, src, nbytes: int, mbar, *, loc=None, ip=None):
+     )
+ 
+ 
+-def chunks(n_cols: int) -> int:
+-    """N chunks of NC columns a launch runs over `n_cols` columns (14 for Qwen3.8's 320 / 324)."""
+-    return -(-n_cols // NC)
++def chunks(n_cols: int, tile_n: int = NC) -> int:
++    """Number of column tiles, including the partly used last tile."""
++    return -(-n_cols // tile_n)
+ 
+ 
+ class _First2:
+-    def __init__(self, *, hidden, rank, n_cols, rows, inject, combine, pdl):
++    def __init__(self, *, hidden, rank, n_cols, rows, inject, combine, pdl, register_low=False):
+         assert (hidden, rank) in GEOMETRIES and rows <= M
+         assert inject or not combine, "the combine forms the injected block output"
+         self.hidden, self.rank, self.n_cols, self.rows = hidden, rank, n_cols, rows
+         self.inject, self.combine, self.pdl = inject, combine, pdl
++        assert not register_low or (hidden == 2048 and rank == 256 and rows in (1, 4))
++        self.register_low = register_low
+         self.khw = hidden // KH
+         self.kw = self.khw // WARPS
+-        self.nch = chunks(n_cols)
++        # Two n8 tiles per warp on the four/one-row path: 16 or 17 clusters instead of 11.
++        self.tile_n = _REGISTER_N if register_low else NC
++        self.nch = chunks(n_cols, self.tile_n)
+         # A warp's K slice is whole m16n8k16 steps; 16 threads a row sum whole vectors.
+         assert self.kw % 16 == 0 and (self.khw // VEC) % (THREADS // M) == 0
+         self.ld = self.khw + PAD
+-        self.rld = NC + 2  # pushed slot: NC partials + the sum of squares (+pad)
++        self.rld = self.tile_n + 2  # pushed slot: partials + the sum of squares (+pad)
+ 
+     def smem_bytes(self):
+         def r(n):
+             return -(-n // 128) * 128
+ 
+-        assert WARPS * M * NC * 4 + M * NC * 4 <= NC * self.ld * 2
+-        b = r(max(self.rows, A_MIN_ROWS) * self.ld * 2) + r(NC * self.ld * 2)
++        tile_n = self.tile_n
++        assert WARPS * M * tile_n * 4 + M * tile_n * 4 <= tile_n * self.ld * 2
++        b = r(max(self.rows, A_MIN_ROWS) * self.ld * 2) + r(tile_n * self.ld * 2)
+         b += r(self.rows * (self.khw // VEC) * 4)
+         b += r(CL * RPO * self.rld * 4) + r(M * 4)
+         b += r(self.khw * 2)  # the norm-weight slice
+@@ -230,13 +236,14 @@ class _First2:
+         hidden: cutlass.Constexpr = self.hidden
+         rank: cutlass.Constexpr = self.rank
+         n_cols: cutlass.Constexpr = self.n_cols
++        tile_n: cutlass.Constexpr = self.tile_n
+         ld: cutlass.Constexpr = self.ld
+         rld: cutlass.Constexpr = self.rld
+         khw: cutlass.Constexpr = self.khw
+         kw: cutlass.Constexpr = self.kw
+         nvec: cutlass.Constexpr = khw // VEC
+         k0 = kh * khw
+-        n0 = nc * NC
++        n0 = nc * tile_n
+         me = kh + KH * s  # cluster rank
+ 
+         smem = cutlass.utils.SmemAllocator()
+@@ -248,15 +255,19 @@ class _First2:
+             byte_alignment=128,
+         )
+         sW = smem.allocate_tensor(
+-            cutlass.BFloat16, cute.make_layout((NC, khw), stride=(ld, 1)), byte_alignment=128
++            cutlass.BFloat16, cute.make_layout((tile_n, khw), stride=(ld, 1)), byte_alignment=128
+         )
+         sSs = smem.allocate_tensor(
+             cutlass.Float32, cute.make_layout((rows, nvec), stride=(nvec, 1)), byte_alignment=128
+         )
+         # The warps' partials and their sum reuse sW once every warp holds its B fragment.
+         wp_ptr = cute.recast_ptr(sW.iterator, dtype=cutlass.Float32)
+-        sWp = cute.make_tensor(wp_ptr, cute.make_layout((WARPS, M, NC), stride=(M * NC, NC, 1)))
+-        sAcc = cute.make_tensor(wp_ptr + WARPS * M * NC, cute.make_layout((M, NC), stride=(NC, 1)))
++        sWp = cute.make_tensor(
++            wp_ptr, cute.make_layout((WARPS, M, tile_n), stride=(M * tile_n, tile_n, 1))
++        )
++        sAcc = cute.make_tensor(
++            wp_ptr + WARPS * M * tile_n, cute.make_layout((M, tile_n), stride=(tile_n, 1))
++        )
+         sRed = smem.allocate_tensor(
+             cutlass.Float32,
+             cute.make_layout((CL, RPO, rld), stride=(RPO * rld, rld, 1)),
+@@ -276,8 +287,8 @@ class _First2:
+         # CTAs, by st.async on `rbar` (no cluster barrier after the pushes).
+         rows_me = cutlass.max(cutlass.min(cutlass.Int32(RPO), rows - me * RPO), cutlass.Int32(0))
+         if tidx == 0:
+-            _mbar_init_tx(rbar, rows_me * (CL * (NC + 1) * 4))
+-            _mbar_init_tx(wbar, NC * khw * 2)
++            _mbar_init_tx(rbar, rows_me * (CL * (tile_n + 1) * 4))
++            _mbar_init_tx(wbar, tile_n * khw * 2)
+         cute.arch.cluster_arrive()
+ 
+         # 1. Before the wait: the norm weight's slice (its own cp.async group, waited on right
+@@ -297,7 +308,7 @@ class _First2:
+         if tidx == 0:
+             w_base = mW.iterator.toint() + cutlass.Int64(col0 * VEC * 2)
+             sw_base = cutlass.Int32(sW.iterator.toint())
+-            for n in cutlass.range_constexpr(NC):
++            for n in cutlass.range_constexpr(tile_n):
+                 _bulk_g2s(
+                     sw_base + n * (ld * 2),
+                     w_base + cutlass.Int64(n0 + n) * (4 * hidden * 2),
+@@ -405,7 +416,7 @@ class _First2:
+                 cute.AddressSpace.smem,
+                 assumed_align=16,
+             ),
+-            cute.make_layout((NC, kw), stride=(ld, 1)),
++            cute.make_layout((tile_n, kw), stride=(ld, 1)),
+         )
+         thr = mma.get_slice(lane)
+         tCsA = thr.partition_A(a_w)
+@@ -423,14 +434,18 @@ class _First2:
+         cpb = ldsm_b.get_slice(lane)
+         cute.copy(ldsm_a, cpa.partition_S(a_w), cpa.retile(tCrA))
+         cute.copy(ldsm_b, cpb.partition_S(b_w), cpb.retile(tCrB))
+-        acc = cute.make_rmem_tensor(thr.partition_shape_C((M, NC)), cutlass.Float32)
++        acc = cute.make_rmem_tensor(thr.partition_shape_C((M, tile_n)), cutlass.Float32)
+         acc.fill(0.0)
+         cute.gemm(mma, acc, tCrA, tCrB, acc)
+         cute.arch.sync_threads()  # every warp's fragments are loaded: sW may be reused
+-        co = thr.partition_C(cute.make_identity_tensor((M, NC)))
++        co = thr.partition_C(cute.make_identity_tensor((M, tile_n)))
+         for j in cutlass.range_constexpr(cute.size(acc)):
+             rr, nn = co[j]
+-            sWp[warp_i, rr, nn] = acc[j]
++            if const_expr(self.register_low):
++                if rr < rows:
++                    sWp[warp_i, rr, nn] = acc[j]
++            else:
++                sWp[warp_i, rr, nn] = acc[j]
+         # Sums of squares: 16 threads a row (nvec / 16 vectors each), then a 16-lane butterfly.
+         segs: cutlass.Constexpr = THREADS // M
+         per_seg: cutlass.Constexpr = nvec // segs
+@@ -445,33 +460,39 @@ class _First2:
+             if rq < rows:
+                 sSsr[rq] = t
+         cute.arch.sync_threads()
+-        for i in cutlass.range_constexpr(-(-(M * NC) // THREADS)):
+-            e = tidx + i * THREADS
+-            if e < M * NC:
+-                rr = e // NC
+-                nn = e % NC
+-                t = cutlass.Float32(0.0)
+-                for w in cutlass.range_constexpr(WARPS):
+-                    t = t + sWp[w, rr, nn]
+-                sAcc[rr, nn] = t
+-        cute.arch.sync_threads()
++        if const_expr(not self.register_low):
++            for i in cutlass.range_constexpr(-(-(M * tile_n) // THREADS)):
++                e = tidx + i * THREADS
++                if e < M * tile_n:
++                    rr = e // tile_n
++                    nn = e % tile_n
++                    t = cutlass.Float32(0.0)
++                    for w in cutlass.range_constexpr(WARPS):
++                        t = t + sWp[w, rr, nn]
++                    sAcc[rr, nn] = t
++            cute.arch.sync_threads()
+ 
+         # 4. Push rows (2o, 2o+1) (and their sums of squares) to cluster rank o, slot `me`.
+         cute.arch.cluster_wait()
+         red_addr = cutlass.Int32(sRed.iterator.toint())
+-        per: cutlass.Constexpr = RPO * (NC + 1)
++        per: cutlass.Constexpr = RPO * (tile_n + 1)
+         for it in cutlass.range_constexpr(-(-(CL * per) // THREADS)):
+             c = tidx + it * THREADS
+             if c < CL * per:
+                 o = c // per
+                 rem = c % per
+-                rl = rem // (NC + 1)
+-                nn = rem % (NC + 1)
++                rl = rem // (tile_n + 1)
++                nn = rem % (tile_n + 1)
+                 rr = o * RPO + rl
+                 if rr < rows:
+                     v = cutlass.Float32(0.0)
+-                    if nn < NC:
+-                        v = sAcc[rr, nn]
++                    if nn < tile_n:
++                        if const_expr(self.register_low):
++                            # This sender owns the complete sum; no intermediate CTA tile or barrier.
++                            for w in cutlass.range_constexpr(WARPS):
++                                v = v + sWp[w, rr, nn]
++                        else:
++                            v = sAcc[rr, nn]
+                     else:
+                         v = sSsr[rr]
+                     dst = red_addr + ((me * RPO + rl) * rld + nn) * 4
+@@ -490,24 +511,28 @@ class _First2:
+         prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+ 
+         # 5. Rank `me` finishes rows (2 me, 2 me + 1): rstd per stream, the logits, low / injection.
+-        for it in cutlass.range_constexpr(-(-(RPO * NC) // THREADS)):
++        for it in cutlass.range_constexpr(-(-(RPO * tile_n) // THREADS)):
+             c = tidx + it * THREADS
+-            if c < RPO * NC:
+-                rl = c // NC
+-                nn = c % NC
++            if c < RPO * tile_n:
++                rl = c // tile_n
++                nn = c % tile_n
+                 rr = me * RPO + rl
+                 col = n0 + nn
+                 if rr < rows:
+                     if col < n_cols:
+                         z = cutlass.Float32(0.0)
+                         for st in cutlass.range_constexpr(4):
+-                            ssv = sRed[KH * st, rl, NC] + sRed[KH * st + 1, rl, NC]
++                            ssv = sRed[KH * st, rl, tile_n] + sRed[KH * st + 1, rl, tile_n]
+                             rs = cute.math.rsqrt(ssv / hidden + eps)
+                             z = (sRed[KH * st, rl, nn] + sRed[KH * st + 1, rl, nn]) * rs + z
+                         z = z * 0.25
+                         sig = 1.0 / (1.0 + cute.math.exp(-z))
+                         if col < rank:
+-                            mLow[rr, col] = (z * sig).to(cutlass.BFloat16)
++                            dst_col = col
++                            if const_expr(self.register_low):
++                                # Logical [step, k8, lane%4, pair] -> [lane%4, step, k8, pair].
++                                dst_col = ((col // 2) % 4) * 64 + (col // 8) * 2 + col % 2
++                            mLow[rr, dst_col] = (z * sig).to(cutlass.BFloat16)
+                         else:
+                             mInjOut[rr, col - rank] = (2.0 * sig).to(cutlass.BFloat16)
+         if nc == 0:
+@@ -516,7 +541,7 @@ class _First2:
+                 st = tidx % 4
+                 rr = me * RPO + rl
+                 if rr < rows:
+-                    ssv = sRed[KH * st, rl, NC] + sRed[KH * st + 1, rl, NC]
++                    ssv = sRed[KH * st, rl, tile_n] + sRed[KH * st + 1, rl, tile_n]
+                     mRstd[rr, st] = cute.math.rsqrt(ssv / hidden + eps)
+ 
+ 
+@@ -538,6 +563,7 @@ def _compiled_first(
+     hc_stride,
+     block_stride,
+     gate_stride,
++    register_low=False,
+ ):
+     kern = _First2(
+         hidden=hidden,
+@@ -547,6 +573,7 @@ def _compiled_first(
+         inject=inject,
+         combine=combine,
+         pdl=pdl,
++        register_low=register_low,
+     )
+     dev, bf = "cuda", torch.bfloat16
+     width = hidden * hc_count
+@@ -592,6 +619,8 @@ def first_rows(
+     shared=None,
+     gate_logits=None,
+     rank=None,
++    *,
++    register_low=False,
+ ):
+     """Returns `(hc_out, low [R, rank] bf16, inject_out [R, C] bf16 or None, rstd [R, C] fp32)`;
+     `n_cols` = rank + C with the injection, rank without (the stack-final mixer)."""
+@@ -611,7 +640,8 @@ def first_rows(
+     inj_out = torch.empty((rows, hc_count), dtype=hyper_input.dtype, device=dev)
+     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=dev)
+     weight = first.t()
+-    assert weight.shape[0] >= NC * chunks(n_cols)
++    tile_n = _REGISTER_N if register_low else NC
++    assert weight.shape[0] >= tile_n * chunks(n_cols, tile_n)
+     blk = block_out if has_inject else hyper_input.new_empty(rows, hidden)
+     inj = inject if has_inject else hyper_input.new_empty(rows, hc_count)
+     sh = shared if has_shared else hyper_input.new_empty(rows, hidden)
+@@ -630,6 +660,7 @@ def first_rows(
+         hyper_input.stride(0),
+         blk.stride(0),
+         gate.stride(0),
++        register_low,
+     )
+     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+     fn(
+diff --git a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_hc_ops.py b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_hc_ops.py
+index f98f84fa90ac7868600762b4c40c69160fb0170f..39c309ad963defc0473058f3b042af050982049a 100644
+--- a/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_hc_ops.py
++++ b/tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_hc_ops.py
+@@ -342,6 +342,42 @@ def _inject_norm_launch(rows, kind):
+     assert torch.equal(hc_g, hc_e) and torch.equal(normed_g, normed_e)
+ 
+ 
++@pytest.mark.parametrize("rows,site,with_inject", [(1, "norm", False), (4, "combine", True)])
++def test_register_site(rows: int, site: str, with_inject: bool) -> None:
++    """A captured packed site has the stock site's BF16 bits, including padding and aliases."""
++    if torch.cuda.get_device_capability() != (10, 3):
++        pytest.skip("the register site is a GB300 specialization")
++    o = _operands(rows, seed=41 + rows, hidden=2048)
++    src = o["hc"].clone()
++    hc = torch.empty(rows, 8208, device=DEV, dtype=src.dtype)[:, :8192]
++    hc.copy_(src)
++    block, inj, shared, gate = _site_inputs(o, site)
++    args = (hc, block, inj, o["norm"], o["first"], o["up"], with_inject, shared, gate)
++    stock = SimpleNamespace(hc_count=4, hc_lowrank=256, eps=EPS, hc_rows_tc=True)
++    packed = SimpleNamespace(
++        **vars(stock), _hc_register_up={o["up"].data_ptr(): M.pack_up(o["up"])}
++    )
++    M._hc_site(stock, *args)
++    M._hc_site(packed, *args)
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        torch.neg(src, out=hc)
++        got = M._hc_site(packed, *args)
++    assert (got[0] is hc) == (site == "norm")
++    assert (got[2] is not None) == with_inject
++    for factor in (-0.5, 1.5):
++        src.mul_(factor)
++        graph.replay()
++        want = M._hc_site(stock, *args)
++        for actual, expected in zip(got, want, strict=True):
++            assert (actual is None) == (expected is None)
++            if actual is not None:
++                assert actual.dtype == expected.dtype == torch.bfloat16
++                assert actual.shape == expected.shape and actual.stride() == expected.stride()
++                assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
++
++
+ _CELL_CHECKS = ((op, _check_tc_first), (first_op, _check_rows_first), (mix_op, _check_rows_mix))
+ CASES = [(entry, check, cell) for entry, check in _CELL_CHECKS for cell in entry.CELLS]
+ 
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/register_mix__decode.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/register_mix__decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d867b4496f35dc2f93552605b1880781eeb2c8d2
+--- /dev/null
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/hc/register_mix__decode.py
+@@ -0,0 +1,207 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Register-fed HC up projection for H=2048, four streams, rank=256, and one or four rows.
++
++Each warp owns two hidden columns across all four streams: the eight MMA output columns are
++[h0/s0, h0/s1, h0/s2, h0/s3, h1/s0, h1/s1, h1/s2, h1/s3]. Its four-lane groups reduce the
++streams in order. Only the two immutable weight operands may be read before the PDL wait.
++"""
++
++from __future__ import annotations
++
++import functools
++from typing import TYPE_CHECKING
++
++import cuda.bindings.driver as cuda
++import cutlass
++import cutlass.cute as cute
++from cutlass import const_expr
++from cutlass._mlir.dialects import llvm
++from cutlass.cute import experimental as cute_ext
++from cutlass.cute.runtime import from_dlpack
++from cutlass.cutlass_dsl import T, dsl_user_op
++
++if TYPE_CHECKING:
++    import torch
++
++_HIDDEN = 2048
++_STREAMS = 4
++_RANK = 256
++_WARPS = 8
++_STEPS = _RANK // 16
++_LOADS = _STEPS // 2  # a 16-byte load supplies both B registers of two k16 steps
++
++
++def pack_up(up: torch.Tensor) -> torch.Tensor:
++    """Pack the BF16 [256, 8192] transposed view once; no casting or changed values.
++
++    For a k16 step, lane 4*g+t needs B[column=g, k=2*t+(0,1)] and the pair eight
++    elements later. Two consecutive steps form one coalesced v4.u32 load per lane.
++    """
++    assert up.shape == (_RANK, _STREAMS * _HIDDEN) and up.t().is_contiguous()
++    # [stream, hpair, h%2, step//2, step%2, k8, t, pair] -> [hpair, load, lane, 8].
++    return (
++        up.t()
++        .view(4, _HIDDEN // 2, 2, _LOADS, 2, 2, 4, 2)
++        .permute(1, 3, 2, 0, 6, 4, 5, 7)
++        .contiguous()
++        .view(_HIDDEN // 2, _LOADS, 32, 8)
++    )
++
++
++@dsl_user_op
++def _load4(addr, *, loc=None, ip=None):
++    """Four raw bf16x2 words at a 16-byte aligned address, kept on this side of the PDL wait."""
++    ty = T.i32()
++    res = llvm.inline_asm(
++        llvm.StructType.get_literal([ty] * 4),
++        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
++        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
++        "=r,=r,=r,=r,l,~{memory}",
++        has_side_effects=True,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++        loc=loc,
++        ip=ip,
++    )
++    return [cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)]
++
++
++@dsl_user_op
++def _mul_rn(x, y, *, loc=None, ip=None):
++    """Keep the stock shared-memory store's FP32 rounding before summing streams."""
++    return cutlass.Float32(
++        llvm.inline_asm(
++            T.f32(),
++            [v.ir_value(loc=loc, ip=ip) for v in (x, y)],
++            "mul.rn.f32 $0, $1, $2;",
++            "=f,f,f",
++            has_side_effects=False,
++            asm_dialect=llvm.AsmDialect.AD_ATT,
++            loc=loc,
++            ip=ip,
++        )
++    )
++
++
++@dsl_user_op
++def _mma(a0, a2, b0, b1, acc, *, loc=None, ip=None):
++    """Accumulate one k16 in the stock operand orientation. A's unused rows 8..15 are zero."""
++    ty = T.f32()
++    args = [cutlass.Int32(i) for i in (a0, a2, b0, b1)] + [cutlass.Float32(v) for v in acc]
++    res = llvm.inline_asm(
++        llvm.StructType.get_literal([ty] * 4),
++        [v.ir_value(loc=loc, ip=ip) for v in args],
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{$0,$1,$2,$3}, {$4,0,$5,0}, {$6,$7}, {$8,$9,$10,$11};",
++        "=f,=f,=f,=f,r,r,r,r,f,f,f,f",
++        has_side_effects=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++        loc=loc,
++        ip=ip,
++    )
++    return [cutlass.Float32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)]
++
++
++class _RegisterMix:
++    def __init__(self, rows: int, pdl: bool) -> None:
++        assert rows in (1, 4)
++        self.rows, self.pdl = rows, pdl
++
++    @cute.jit
++    def __call__(self, low, rstd, up, hc, norm, mixed, stream: cuda.CUstream):
++        self.kernel(low, rstd, up, hc, norm, mixed).launch(
++            grid=[_HIDDEN // (2 * _WARPS), 1, 1],
++            block=[32 * _WARPS, 1, 1],
++            stream=stream,
++            use_pdl=self.pdl,
++        )
++
++    @cute.kernel
++    def kernel(self, low, rstd, up, hc, norm, mixed):
++        bx, _, _ = cute.arch.block_idx()
++        lane = cute.arch.lane_idx()
++        pair = bx * _WARPS + cute.arch.warp_idx()
++        group, tid = lane // 4, lane % 4
++        # Pack order [hidden pair, load, lane, 8 BF16]. Each warp reads one contiguous
++        # 512-byte strip per load. All B fragments are live across the wait; no shared stage.
++        b_addr = up.iterator.toint() + (pair * _LOADS * 32 + lane) * 16
++        b = cute.make_rmem_tensor(cute.make_layout((_LOADS, 4), stride=(4, 1)), cutlass.Int32)
++        for i in cutlass.range_constexpr(_LOADS):
++            words = _load4(b_addr + i * (32 * 16))
++            for j in cutlass.range_constexpr(4):
++                b[i, j] = words[j]
++        h = 2 * pair + tid // 2
++        col = (2 * (tid % 2)) * _HIDDEN + h
++        w0 = 1.0 + norm[0, col].to(cutlass.Float32)
++        w1 = 1.0 + norm[0, col + _HIDDEN].to(cutlass.Float32)
++        if const_expr(self.pdl):
++            cute.arch.griddepcontrol_launch_dependents()
++            cute.arch.griddepcontrol_wait()
++        # cuTe's wait has a memory clobber. Read *all* step-dependent inputs after it.
++        rr = cutlass.min(group, cutlass.Int32(self.rows - 1))
++        x0 = hc[rr, col].to(cutlass.Float32)
++        x1 = hc[rr, col + _HIDDEN].to(cutlass.Float32)
++        r0 = rstd[rr, 2 * (tid % 2)]
++        r1 = rstd[rr, 2 * (tid % 2) + 1]
++        # First stores [row, t, step, k8, pair] BF16. One 16-byte load supplies
++        # both nonzero A words of two consecutive k16 steps, including padded live rows.
++        a_addr = low.iterator.toint() + rr * (_RANK * 2) + tid * (_RANK // 4 * 2)
++        a = cute.make_rmem_tensor(cute.make_layout((_LOADS, 4), stride=(4, 1)), cutlass.Int32)
++        for i in cutlass.range_constexpr(_LOADS):
++            words = _load4(a_addr + i * 16)
++            for j in cutlass.range_constexpr(4):
++                a[i, j] = words[j]
++        acc = [cutlass.Float32(0.0)] * 4
++        for i in cutlass.range_constexpr(_LOADS):
++            acc = _mma(a[i, 0], a[i, 1], b[i, 0], b[i, 1], acc)
++            acc = _mma(a[i, 2], a[i, 3], b[i, 2], b[i, 3], acc)
++        # MMA C elements 0/1 belong to row group, columns 2*tid and 2*tid+1.
++        # Shuffle the last two stream contributions to the preceding lane. Do not
++        # reassociate a pair sum or contract gate*x with the following stream sum.
++        g0 = 1.0 / (1.0 + cute.math.exp(-acc[0]))
++        g1 = 1.0 / (1.0 + cute.math.exp(-acc[1]))
++        v0 = _mul_rn(g0, (x0 * r0) * w0)
++        v1 = _mul_rn(g1, (x1 * r1) * w1)
++        v2 = cute.arch.shuffle_sync_bfly(v0, 1)
++        v3 = cute.arch.shuffle_sync_bfly(v1, 1)
++        if group < self.rows and tid % 2 == 0:
++            total = (((cutlass.Float32(0.0) + v0) + v1) + v2) + v3
++            mixed[group, h] = (total * 0.25).to(cutlass.BFloat16)
++
++
++@functools.lru_cache(maxsize=None)
++def _compiled(rows: int, hc_stride: int, pdl: bool):
++    from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
++
++    bf = cutlass.BFloat16
++    fake = make_fake_tensor
++    return cute_ext.compile(
++        _RegisterMix(rows, pdl),
++        fake(bf, (rows, _RANK), (_RANK, 1), assumed_align=16),
++        fake(cutlass.Float32, (rows, 4), (4, 1), assumed_align=4),
++        fake(bf, (_HIDDEN // 2, _LOADS, 32, 8), (_LOADS * 256, 256, 8, 1), assumed_align=16),
++        fake(bf, (rows, 4 * _HIDDEN), (hc_stride, 1), assumed_align=16),
++        fake(bf, (1, 4 * _HIDDEN), (4 * _HIDDEN, 1), assumed_align=2),
++        fake(bf, (rows, _HIDDEN), (_HIDDEN, 1), assumed_align=2),
++        make_fake_stream(),
++    )
++
++
++def mix_registers(low, rstd, packed_up, hc_out, norm_weight, pdl: bool):
++    """Consume the private lane-packed low, return a fresh contiguous BF16 [rows, 2048]."""
++    import torch
++
++    rows = hc_out.shape[0]
++    dev = hc_out.device
++    mixed = torch.empty((rows, _HIDDEN), dtype=hc_out.dtype, device=dev)
++    fn = _compiled(rows, hc_out.stride(0), pdl)
++    fn(
++        from_dlpack(low, assumed_align=16),
++        from_dlpack(rstd, assumed_align=4),
++        from_dlpack(packed_up, assumed_align=16),
++        from_dlpack(hc_out, assumed_align=16),
++        from_dlpack(norm_weight.reshape(1, -1), assumed_align=2),
++        from_dlpack(mixed, assumed_align=2),
++        cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream),
++    )
++    return mixed

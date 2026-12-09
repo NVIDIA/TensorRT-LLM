@@ -1,0 +1,26 @@
+{
+  "format": "Independent contrasts, not a serving configuration. Do not merge these treatments.",
+  "incoming_pdl_edge": {
+    "common": "Same prefetched expert source, router, inputs and output consumer in both copies.",
+    "control": "Incoming front-to-expert edges are programmatic.",
+    "candidate": "Make only the incoming edges ordinary completion edges.",
+    "reject": "Reject a disconnected graph, fewer than 40 front-to-expert pairs, or a change to the 39 expert-to-next-front edges."
+  },
+  "scheduler": {
+    "control": {},
+    "candidate_config_delta": {"disable_overlap_scheduler": true},
+    "reject": "Different actual KV capacities, different work or unverified final loop. No overlap-off recommendation."
+  },
+  "attached_frontends": {
+    "control_frontends": 8,
+    "candidate_frontends": 1,
+    "candidate_cli_delta": ["--num_serve_frontends", "1"],
+    "constant": {"stream_interval": 1, "num_postprocess_workers": 0},
+    "reject": "No comparison without complete controls and observed actual frontend counts."
+  },
+  "steady_prepare_plus_projection": {
+    "control": ["stock prepare", "16-column projection"],
+    "candidate": ["singleton verify prepare", "32-column projection with 16 valid tail columns"],
+    "reject": "A combined treatment cannot attribute a gain to either part. It did not clear control variation at every prefix."
+  }
+}

@@ -1,0 +1,94 @@
+--- a/fp8BlockMoeTpb.cu
++++ b/fp8BlockMoeTpb.cu
+@@ -607,6 +607,14 @@
+         }
+         return;
+     }
++    // In the four-row Qwen4 trunk each selected expert owns one cluster partial when nB <= NC.
++    // Omit a (cluster, warp, token) slice only if EVERY FP32 word in it is exactly +0.
++    // Preserve -0 and NaN payloads; for an unselected row that is not all-+0 the warp spills its
++    // entire slice, including its zero words. The original grid fence publishes the exception mask.
++    constexpr bool canOmit = kSh && kCs == 4 && Geo::kH == 2048 && Geo::kK == 8 && Geo::kBlocks == 4;
++    bool const omit = canOmit && T == 4 && nB <= NC;
++    static_assert(16 + 4 * kMaxClusters * 4 * sizeof(uint32_t) <= kWsPart, "header holds per-warp masks");
++    auto* spillMasks = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(p.workspace) + 16);
+     int const NCa = min(NC, nB);
+     int const nMy = cl < NCa ? (nB - cl + NC - 1) / NC : 0;
+ 
+@@ -1095,6 +1103,40 @@
+         if (nMy > 0)
+         {
+             int const t0 = 2 * tig, t1 = 2 * tig + 1;
++            bool store0 = t0 < T, store1 = t1 < T;
++            if constexpr (canOmit)
++            {
++                if (omit && cl < D)
++                {
++                    bool const absent0 = store0 && s.slotOf[cl][t0] < 0;
++                    bool const absent1 = store1 && s.slotOf[cl][t1] < 0;
++                    uint32_t bits0 = 0, bits1 = 0;
++                    if (absent0 || absent1)
++                    {
++#pragma unroll
++                        for (int u = 0; u < kNh; ++u)
++                        {
++#pragma unroll
++                            for (int mi = 0; mi < kMtPerWarp; ++mi)
++                            {
++                                bits0 |= __float_as_uint(out[u][mi][0]) | __float_as_uint(out[u][mi][2]);
++                                bits1 |= __float_as_uint(out[u][mi][1]) | __float_as_uint(out[u][mi][3]);
++                            }
++                        }
++                    }
++                    uint32_t const lo = __ballot_sync(0xffffffffu, absent0 && bits0 != 0);
++                    uint32_t const hi = __ballot_sync(0xffffffffu, absent1 && bits1 != 0);
++                    uint32_t const group = 0x11111111u << tig;
++                    store0 = store0 && (!absent0 || (lo & group) != 0);
++                    store1 = store1 && (!absent1 || (hi & group) != 0);
++                    if (lane == 0)
++                    {
++                        uint32_t const mask = ((lo & 0x11111111u) != 0) | (((hi & 0x11111111u) != 0) << 1)
++                            | (((lo & 0x22222222u) != 0) << 2) | (((hi & 0x22222222u) != 0) << 3);
++                        __stcg(spillMasks + cta * kConsumerWarps + warp, mask);
++                    }
++                }
++            }
+ #pragma unroll
+             for (int u = 0; u < kNh; ++u)
+             {
+@@ -1103,12 +1145,12 @@
+                 {
+                     int const row = crank * kFc2Rows + u * kItemFc2Rows + (warp + kConsumerWarps * mi) * 16 + g;
+                     float* pp = part + static_cast<size_t>(cl) * kRows * kH + row;
+-                    if (t0 < T)
++                    if (store0)
+                     {
+                         __stcg(pp + t0 * kH, out[u][mi][0]);
+                         __stcg(pp + t0 * kH + 8, out[u][mi][2]);
+                     }
+-                    if (t1 < T)
++                    if (store1)
+                     {
+                         __stcg(pp + t1 * kH, out[u][mi][1]);
+                         __stcg(pp + t1 * kH + 8, out[u][mi][3]);
+@@ -1160,7 +1202,19 @@
+                 for (int i = 0; i < 3; ++i)
+                 {
+                     int const k = q + 16 * i;
+-                    x[h][i] = live[h] && k < NCa
++                    bool stored = live[h] && k < NCa;
++                    if constexpr (canOmit)
++                    {
++                        if (stored && omit && k < D && s.slotOf[k][tt[h]] < 0)
++                        {
++                            // All four consecutive words belong to the same 16-row tile and owner warp.
++                            int const crankOwner = rr[h] / kFc2Rows;
++                            int const warpOwner = (rr[h] % kItemFc2Rows / 16) % kConsumerWarps;
++                            uint32_t const mask = __ldcg(spillMasks + (k * kCs + crankOwner) * kConsumerWarps + warpOwner);
++                            stored = (mask & (1u << tt[h])) != 0;
++                        }
++                    }
++                    x[h][i] = stored
+                         ? __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH))
+                         : make_float4(0.f, 0.f, 0.f, 0.f);
+                 }

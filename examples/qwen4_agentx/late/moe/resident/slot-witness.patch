@@ -1,0 +1,24 @@
+--- a/resident.cu
++++ b/resident.cu
+@@ -554,7 +554,11 @@
+     // Every CTA in this cluster sees the same logits and therefore the same distinct expert list.
+     // No dependency on a different cluster: all four input-channel blocks belong to this physical GPU.
+     static_assert(!kSh && Geo::kH == 2048 && Geo::kK == 8 && Geo::kBlocks == 4);
+-    if (cta==0 && threadIdx.x<nSlots) weights[threadIdx.x]=s.topkW[threadIdx.x/kK][threadIdx.x%kK];
++    // Diagnostic only: mirror IDs and weights from the same shared table used by the selected-expert producer.
++    if (cta==0 && threadIdx.x<nSlots) {
++        weights[threadIdx.x]=s.topkW[threadIdx.x/kK][threadIdx.x%kK];
++        weights[nSlots+threadIdx.x]=static_cast<float>(s.topkId[threadIdx.x/kK][threadIdx.x%kK]);
++    }
+     if (cl>=D*4) return;
+     const int distinct=cl/4, ib=cl%4, expert=s.expertOf[distinct];
+     if (!threadIdx.x){s.blkJ[0]=expert;s.blkD[0]=distinct;}
+@@ -1116,7 +1120,7 @@
+     e=cudaLaunchKernelEx(&cfg,isolated_routed_full<G,CS,false>,p,stages,x,ring,ring,down.map);if(e!=cudaSuccess)return int(e);
+     tp1Finish<T><<<dim3(2048/256,T),256,0,stream>>>(static_cast<float const*>(p.workspace),static_cast<__nv_bfloat16*>(p.out));return int(cudaGetLastError());
+ }
+-extern "C" size_t isolated_internal_workspace(int rows){return rows==1||rows==4?size_t(rows)*8*(4*2048+1)*sizeof(float):0;}
++extern "C" size_t isolated_internal_workspace(int rows){return rows==1||rows==4?size_t(rows)*8*(4*2048+2)*sizeof(float):0;}
+ // Diagnostic caller must prove the current layer's full FP8 bank shapes/strides, disjoint buffers and physical TP1 worker.
+ extern "C" int isolated_routed_probe(TpbParams const* p,PreparedDown const* down,size_t workBytes,cudaStream_t stream){
+     if(!p||!down||reinterpret_cast<uintptr_t>(down)%alignof(PreparedDown)||down->base!=p->w2 || !p->logits||!p->xq||!p->xsf||!p->w1||!p->w2||!p->s1||!p->s2||!p->out||!p->workspace || p->shBlocks!=0 || p->rank!=0 || p->hidden!=2048 || p->experts!=256 || p->topK!=8 || (p->numRows!=1 && p->numRows!=4) || p->xsfStride<p->numRows || workBytes<isolated_internal_workspace(p->numRows))return -7;

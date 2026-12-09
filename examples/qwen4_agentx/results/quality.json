@@ -1,0 +1,197 @@
+{
+  "license": "Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
+  "contract": {
+    "acceptance": "natural",
+    "thinking": true,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0,
+    "max_tokens": 65536,
+    "reasoning_effort": "xhigh",
+    "preserve_thinking": true,
+    "reduction": "Bootstrap by question, not by draw. Truncations count as wrong; a normal stop with no final answer fails the strict suite. No non-inferiority margin was specified."
+  },
+  "suites": [
+    {
+      "deployment": "historical-ht",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 1319,
+      "correct": 1281,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-ht",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 792,
+      "correct": 679,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-ht",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 1800,
+      "correct": 1486,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-reference",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 1319,
+      "correct": 1284,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-reference",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 792,
+      "correct": 688,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp4-host64",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 1319,
+      "correct": 1285,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp4-host64",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 792,
+      "correct": 682,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-tp1-host320-uncapped",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 792,
+      "correct": 691,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-tp1-host320-uncapped",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 1319,
+      "correct": 1290,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-tp1-host320-uncapped",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 1800,
+      "correct": 1492,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp1-host160",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 792,
+      "correct": 683,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp1-host160",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 1319,
+      "correct": 1283,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp1-host160",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 1800,
+      "correct": 1487,
+      "status": "measured",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp4-host64",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 1800,
+      "correct": 1483,
+      "status": "descriptive only: strict gate failed",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "historical-reference",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 1800,
+      "correct": 1484,
+      "status": "descriptive only: strict gate failed",
+      "noninferiority": "not established"
+    },
+    {
+      "deployment": "tp1-host320-capped",
+      "task": "gsm8k",
+      "questions": 1319,
+      "draws_per_question": 1,
+      "samples": 0,
+      "correct": null,
+      "status": "not measured",
+      "noninferiority": "not evaluated"
+    },
+    {
+      "deployment": "tp1-host320-capped",
+      "task": "gpqa",
+      "questions": 198,
+      "draws_per_question": 4,
+      "samples": 0,
+      "correct": null,
+      "status": "not measured",
+      "noninferiority": "not evaluated"
+    },
+    {
+      "deployment": "tp1-host320-capped",
+      "task": "mmmu",
+      "questions": 900,
+      "draws_per_question": 2,
+      "samples": 0,
+      "correct": null,
+      "status": "not measured",
+      "noninferiority": "not evaluated"
+    }
+  ]
+}

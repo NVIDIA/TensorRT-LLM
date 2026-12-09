@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+diff --git a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/pool.py b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/pool.py
+--- a/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/pool.py
++++ b/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/pool.py
+@@ -458,6 +458,51 @@
+     kv: KvPlanes
+ 
+ 
++def _diag_kv_bind(cm, role, planes, indices, position, recurrent, separate):
++    """Describe final bound views. Only tensor metadata, never contents or addresses."""
++    import json
++
++    if cm.is_estimating_kv_cache:
++        return
++    planes, indices = tuple(planes), tuple(indices)
++    first, idx = planes[0], indices[0]
++    k, v = first.k, first.v
++    uniform = all(
++        p.k.dtype == k.dtype
++        and p.v.dtype == v.dtype
++        and p.k.shape == k.shape
++        and p.v.shape == v.shape
++        and (p.k_scale is None) == (first.k_scale is None)
++        and (p.v_scale is None) == (first.v_scale is None)
++        for p in planes
++    ) and all(i.dtype == idx.dtype and i.shape == idx.shape and i.stride(0) == idx.stride(0) for i in indices)
++    tiers = cm.impl.init_config.cache_tiers
++    quotas = {type(tier).__name__: int(tier.quota) for tier in tiers}
++    report = dict(
++        rank=int(cm.mapping.rank),
++        role=role,
++        layers=len(planes),
++        uniform=bool(uniform),
++        gpu_quota=quotas.get("GpuCacheTierConfig"),
++        host_quota=quotas.get("HostCacheTierConfig", 0),
++        separate=separate,
++        tpb=int(cm.tokens_per_block),
++        pages=int(k.shape[0]),
++        k=str(k.dtype),
++        v=str(v.dtype),
++        kv_tail=list(k.shape[1:]),
++        scale_k=None if first.k_scale is None else str(first.k_scale.dtype),
++        scale_v=None if first.v_scale is None else str(first.v_scale.dtype),
++        index=str(idx.dtype),
++        index_tail=list(idx.shape[1:]),
++        index_stride=int(idx.stride(0)),
++        position=str(position.dtype),
++        position_tail=list(position.shape[1:]),
++        ssm=None if recurrent is None else str(recurrent.dtype),
++    )
++    print("AGENTX_KV_META " + json.dumps(report, sort_keys=True, separators=(",", ":")), flush=True)
++
++
+ def kv_planes(cm, g: PoolGeometry, layer: int, index_cache) -> KvPlanes:
+     """One layer's checked paged K/V views from `cm`, plus the block-scale views under NVFP4."""
+     pool = cm.get_buffers(layer, kv_layout="HND")
+@@ -510,6 +555,7 @@
+     ple_conv, ple_ngram = ple_cache
+     check_ple_pools(g, ple_conv, ple_ngram, conv[gdn_layers[0]])
+     check_state_slots(cm.mapping, cm.max_batch_size, ple_conv.shape[0])
++    _diag_kv_bind(cm, "target", kv.values(), index_cache.values(), position_cache, ssm[gdn_layers[0]], False)
+     return RankPools(pool_idx, index_cache, position_cache, kv, conv, ssm, (ple_conv, ple_ngram))
+ 
+ 
+@@ -541,6 +587,7 @@
+     kv = kv_planes(cm, g, layer, index_cache)
+     if separate:
+         check_side_planes(g, {layer: index_cache}, position_cache)
++    _diag_kv_bind(cm, "draft", [kv], [index_cache], position_cache, None, separate)
+     return DraftPools(cm.layer_offsets[layer], index_cache, position_cache, kv)
+ 
+ 

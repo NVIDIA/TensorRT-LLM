@@ -1,0 +1,62 @@
+{
+  "base": "b6155672f2fe81d47a8e239121daf13e201f6465",
+  "targets": [
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/modeling.py",
+      "base_sha256": "2155a697b7a85f50791cdd1ebae94ae2856013799cf0856ddd8e856041849e60",
+      "patched_sha256": "7ec629dc1081515ea2be7f84c6c5bbd037d26510e5305f8ac04764c2eca350cc"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_in_proj_conv__verify.py",
+      "base_sha256": "6ced2e53eed84c42ec152c883e8b0a66e2b58d35cae29275cf4172420c9de895",
+      "patched_sha256": "7dfb0ac00098db25aac63ac7ec242e7e56e2af43d1cc425ea852346020691fc9"
+    },
+    {
+      "path": "tests/unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_ssm_ops.py",
+      "base_sha256": "5a2a645a9335228188cd0953c7146ef35388f32ae70239b07ff62f26bc9eef17",
+      "patched_sha256": "7b17986ac98c0bb5c352d1eeae0e6f0050cb26e7aaa22ff128618d9411427c1b"
+    }
+  ],
+  "unchanged_dependencies": [
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/gemm/low_m_bf16_mm__decode.py",
+      "base_sha256": "8aa749dacc75bd0431b12bf4dfbefd9410625ffc7eaafc776a996bcf33aadf30",
+      "patched_sha256": "8aa749dacc75bd0431b12bf4dfbefd9410625ffc7eaafc776a996bcf33aadf30"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/causal_conv1d_token_major__verify.py",
+      "base_sha256": "44831fdead9f078fd6f9c9e96ee71149b51160f36aba64e52b9d083ddf50ef82",
+      "patched_sha256": "44831fdead9f078fd6f9c9e96ee71149b51160f36aba64e52b9d083ddf50ef82"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/ops/ssm/gdn_cached_replay_cute__verify.py",
+      "base_sha256": "2c5b88531c29305f84612b2b887e30b4b64724a623e6507d9b8b9abdca6fae54",
+      "patched_sha256": "2c5b88531c29305f84612b2b887e30b4b64724a623e6507d9b8b9abdca6fae54"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/weights.py",
+      "base_sha256": "9b6fa9bf21012c697db2b01243e1613a47b420f9208db8af8ecd56fb72238ecb",
+      "patched_sha256": "9b6fa9bf21012c697db2b01243e1613a47b420f9208db8af8ecd56fb72238ecb"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/pool.py",
+      "base_sha256": "5f42caefb6d6379f67db50bb62a2792fb78121bd6efca4ce048ae9f41c9ffec1",
+      "patched_sha256": "5f42caefb6d6379f67db50bb62a2792fb78121bd6efca4ce048ae9f41c9ffec1"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modules/mamba/causal_conv1d_triton.py",
+      "base_sha256": "14c1964b46ff7db8bede55d03a2f309f7b6a2f8691e2c4f61379efb5608a84af",
+      "patched_sha256": "14c1964b46ff7db8bede55d03a2f309f7b6a2f8691e2c4f61379efb5608a84af"
+    },
+    {
+      "path": "tensorrt_llm/_torch/modules/fla/replay_promotion.py",
+      "base_sha256": "981bfa50a5543e2b1ddf11a949b23fa7d70ce42997bfa4a9026f21669b3e86e3",
+      "patched_sha256": "981bfa50a5543e2b1ddf11a949b23fa7d70ce42997bfa4a9026f21669b3e86e3"
+    },
+    {
+      "path": "requirements.txt",
+      "base_sha256": "814cf6e3e28fec73161a5b18a51e621a5f8bd2fb2d5cecb5dc056bff963c1746",
+      "patched_sha256": "814cf6e3e28fec73161a5b18a51e621a5f8bd2fb2d5cecb5dc056bff963c1746"
+    }
+  ]
+}

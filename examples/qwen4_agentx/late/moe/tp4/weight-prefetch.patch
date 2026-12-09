@@ -1,0 +1,32 @@
+--- a/fp8BlockMoeTpb.cu
++++ b/fp8BlockMoeTpb.cu
+@@ -479,6 +479,29 @@
+ 
+     unsigned long long* counter = static_cast<unsigned long long*>(p.workspace);
+     float* part = reinterpret_cast<float*>(static_cast<uint8_t*>(p.workspace) + kWsPart);
++
++    // Only static, folded shared-expert weights: all four items are used independently of route winners.
++    // The prior graph node writes logits, xq and xsf; no input, workspace, or output is read pre-wait.
++    if constexpr (kSh && kCs == 4 && Geo::kH == 2048 && Geo::kE == 256 && Geo::kK == 8)
++    {
++        if (T == 4 && p.shBlocks == 4 && threadIdx.x == 0)
++        {
++            constexpr int piece = 16 * 1024;
++            constexpr int guBytes = 4 * 64 * 2048 * sizeof(__nv_bfloat16);
++            constexpr int dnBytes = 4 * 2048 * 32 * sizeof(__nv_bfloat16);
++            static_assert(guBytes % piece == 0 && dnBytes % piece == 0);
++            for (int j = cta; j < (guBytes + dnBytes) / piece; j += G)
++            {
++                int const byte = j * piece;
++                auto* a = byte < guBytes ? static_cast<uint8_t const*>(p.shGu) + byte
++                                         : static_cast<uint8_t const*>(p.shDn) + (byte - guBytes);
++                if ((reinterpret_cast<uintptr_t>(a) & 15u) == 0)
++                {
++                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(__cvta_generic_to_global(a)), "r"(piece) : "memory");
++                }
++            }
++        }
++    }
+ 
+     if (threadIdx.x == 0)
+     {

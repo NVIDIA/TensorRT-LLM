@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "model": "Qwen4-35B-A3B FP8",
+  "runtime_revision": "b6155672f2fe81d47a8e239121daf13e201f6465",
+  "checkpoint_revision": "4d35041",
+  "device": "GB300, compute capability 10.3",
+  "trace": {
+    "scenario": "agentx",
+    "dataset_option": "semianalysis_cc_traces_weka_062126_256k",
+    "dataset_repo": "semianalysisai/cc-traces-weka-062126-256k",
+    "revision": "8fecd2fc56694469f758f0afbbb6335ad3043740",
+    "split": "train",
+    "source_traces": 393,
+    "processed_shard_rows": [336, 57],
+    "replay_client_distribution": "agentx-harness 1.0.12 (aiperf entry point)",
+    "seed": 42,
+    "warmup_requests_per_lane": 10,
+    "trace_idle_gap_cap_s": 300,
+    "failed_request_threshold_client_option": 0.10,
+    "accepted_hour_errors": 0,
+    "warmup_grace_period_s": 1800,
+    "connection_reuse_strategy": "never",
+    "endpoint": "/v1/chat/completions",
+    "server_token_count": true,
+    "no_server_metrics": true,
+    "no_gpu_telemetry": true,
+    "session_headers_from_correlation_id": ["X-Session-ID", "X-Dynamo-Session-ID"]
+  },
+  "formal_server_env": {
+    "null_means": "unset for portable replay, not an explicit zero or proof of a complete historical environment",
+    "tp4-host64": {"TRTLLM_ENABLE_PDL": "1", "TRTLLM_MODELING_V2_DECODE_MOE_TPB": "rr", "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.32"},
+    "tp1-host160": {"TRTLLM_ENABLE_PDL": null, "TRTLLM_MODELING_V2_DECODE_MOE_TPB": null, "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.32"},
+    "tp1-host320-capped": {"TRTLLM_ENABLE_PDL": null, "TRTLLM_MODELING_V2_DECODE_MOE_TPB": null, "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.32"},
+    "tp1_historical_evidence": "TPB explicitly removed. PDL not set by these launchers. There is no full historical process environment; do not claim PDL was explicitly disabled.",
+    "force_scope": "Aggregate model server or generation worker only. Never set on the prefill worker, router, replay client or natural quality evaluator. Unset on every process for natural tests.",
+    "interpretation": "1 + 1.32 = 2.32 is a borrowed MTP3 comparison target, not an observed or official natural acceptance length for this model."
+  },
+  "primer": {
+    "tp4-trace": "Fresh primer service: c1 warm 300 s, c1 unscored trace 3600 s. Retire all ranks. Restore only the compiled seed to the original active cache location in a fresh service. Warm c1 for 300 s before its separate 3600 s window.",
+    "two-trace": "At c160 warm 300 s then replay 900 s in each of two unscored processes. Carry forward the compiler cache, never KV. Verified historical coverage progressed from six to nine required groups.",
+    "paired-single-in-trace": "Use the same two trace primers at c160. Before ordinary warmup issue a targeted synthetic completion if its required pair is missing: r24 in primer one, r16 in primer two. Both were needed. Final warm and timing use offered c176.",
+    "four-single-then-trace": "At c128, four sequential fresh primer processes each took one request (r24, r16, r64, r112). Carry only their cumulative compiler seed. One c160 trace primer (300 s warm plus 900 s trace) closed 13 required groups. Final fresh process uses c128. The same 13-group design did not qualify c192.",
+    "row-classes-then-trace": "In one separate unscored worker start with an empty local compiler cache. Issue sequential requests for the 14 representatives in row-classes.json, with distinct first tokens and independent prefixes. Require actual trunk AND draft launches and the matching restored group/binary identity. Retire the process. Next service: c160 warm 300 s, unscored trace 900 s. Final service: warm 300 s and time 3600 s at the offered workload. Host160 required 31 groups; capped host320 required 32 for the recorded build. Do not use counts alone as an admission gate.",
+    "shape": {"input_length": "8192 + r + 2", "expected_ordered_context_chunks": [8192, "r", 2], "output_length": 8, "temperature": 0, "seed": 42, "ignore_eos": true, "detokenize": false, "add_special_tokens": false, "cache_hit_tokens": "zero or absent"},
+    "cache": "No imported binaries. Preserve the private active Triton cache path across processes when restoring a seed: group manifests may contain local absolute child references. Validate every required manifest, metadata and cubin against the locally witnessed bytes before scoring. Isolate other caches, KV and all observer hooks across service restarts."
+  },
+  "admission": ["exclusive placement; verify actual model ranks and native identity", "same resolved engine, capacities and shape limits across prime and formal services", "fresh formal process, no primer hooks and no metrics HTTP polling", "complete, submission-valid exports and server-reported lengths", "no request error, no output-length discrepancy, no compile/cache mutation inside the actual profiling window", "separate natural acceptance quality validation per deployment"],
+  "quality": {"force": null, "enable_parsers": ["qwen4", "qwen4"], "client_concurrency_tp4": 4, "client_concurrency_tp1": 64, "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0, "max_tokens": 65536}, "chat_template_kwargs": {"reasoning_effort": "xhigh", "preserve_thinking": true}, "suite_counts_by_design": {"gsm8k": 1319, "gpqa_diamond": 198, "mmmu": 900}, "fixed_device_attempts": "preflight failure, no quality measurements"},
+  "unscored_synthetic_mps_workload": {
+    "not_agentx": true,
+    "base_schedule": "17 serial warm requests (seats 0..16), four serial c1 requests on seat 0, then three barrier-released bursts of 16 requests (seats 1..16). No randomized arrival-rate model.",
+    "input_length": "base = 81920 + 256*seat. Warm: base. Follow-up: base + 65 + wave + (14336 if (wave+seat) is odd else 0), with wave numbered from zero within each stage.",
+    "output_length": {"warm": 64, "followup": 256},
+    "sampling": "Completions, temperature 0, seed 42, ignore EOS, same per-seat conversation across turns. Natural speculative acceptance, streaming usage. Generate your own synthetic content; length matching alone is not byte-for-byte input equivalence.",
+    "conditioning": "69 requests for the base sequence. Expanded: prepend an independently prefixed +32-token copy (138 total). Fixed-pool attempt: also insert an independently prefixed +8192-token copy before the base sequence (207 planned). Admission may stop an arm before all planned requests. Do not transplant compiler caches across arms."
+  }
+}

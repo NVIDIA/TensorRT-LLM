@@ -1,0 +1,98 @@
+--- a/metadata.py
++++ b/metadata.py
+@@ -8,6 +8,12 @@
+ import torch
+ 
+ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
++from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
++from tensorrt_llm._torch.pyexecutor import device_copy, h2d_cache
++from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
++from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_pool_shared
++from tensorrt_llm._torch.utils import get_global_attrs, get_model_extra_attrs
++import weakref
+ 
+ from .constants import QSA_KEY_ROLE_INDEX
+ from .kernels import (
+@@ -374,6 +380,82 @@
+         self.swap_for_draft("_qsa_attention_pool_id", self._qsa_draft_attention_pool_id)
+         self.swap_for_draft("_qsa_page_index_scale", self._qsa_draft_page_index_scale)
+ 
++    @property
++    def supports_steady_decode_step(self) -> bool:
++        # A recorded graph for ONE request verifying four tokens, on the two-pool
++        # block-reuse route. A record is never a witness that a page number is unchanged.
++        return (type(self) is QSAAttentionMetadata and self.is_cuda_graph
++                and self.num_contexts == 0 and self.num_seqs == 1 and self.num_tokens == 4
++                and self.beam_width == 1 and not self.is_cross and self.qsa_has_local_layers
++                and self.host_uploader is None and device_copy.current() is None and not h2d_cache.enabled()
++                and not self.qsa_in_mtp_draft_loop and self.qsa_draft_block_table is not None
++                and self.kv_cache_manager is not None and self.draft_kv_cache_manager is not None
++                and self.kv_cache_manager is not self.draft_kv_cache_manager
++                and self.kv_cache_params is not None and self.kv_cache_params.use_cache
++                and self.kv_cache_manager.enable_block_reuse and self.draft_kv_cache_manager.enable_block_reuse
++                and not self.locality_domain_enabled and not self.is_ragged_verify
++                and not self.beam_shared_prefix_enabled and self.draft_mixed_precision_high_block_table is None
++                and self._steady_decode_config_supported())
++
++    def prepare_steady_decode_step(self, kv_lens, prompt_lens=None) -> None:
++        # A change of route or an admission must get the entire normal prepare,
++        # even if the stager has already written kv_lens_cuda on this step.
++        if (prompt_lens is not None or not self.supports_steady_decode_step
++                or self.request_ids is None or len(self.request_ids) != 1
++                or self.prompt_lens is None or len(self.prompt_lens) != 1
++                or type(kv_lens) is not list or len(kv_lens) != 1 or type(kv_lens[0]) is not int
++                or type(self.kv_cache_params.num_cached_tokens_per_seq) is not list
++                or len(self.kv_cache_params.num_cached_tokens_per_seq) != 1
++                or type(self.kv_cache_params.num_cached_tokens_per_seq[0]) is not int
++                or self.seq_lens_kv.device.type != 'cpu' or self.seq_lens_kv.numel() != 1
++                or kv_lens[0] != self.kv_cache_params.num_cached_tokens_per_seq[0] + int(self.seq_lens_kv[0])
++                or type(self.kv_cache_params.num_extra_kv_tokens) is not int
++                or self.kv_cache_params.num_extra_kv_tokens < 0
++                or not 0 <= kv_lens[0] <= 2147483647 - self.kv_cache_params.num_extra_kv_tokens):
++            self.prepare()
++            return
++        self._prepare_four_verify_rows(kv_lens)
++
++    def _prepare_four_verify_rows(self, kv_lens) -> None:
++        # Keep ALL dynamic recurrent metadata, including the current accepted-token work.
++        AttentionMetadata.prepare(self)
++        self.context_plan = None
++        self.fmha_step_caches = {}
++        self._invalidate_mla_scheduler_buffers()
++        self._steady_block_table_keys = (None, None)
++        self._prepared_full_block_offsets = False
++        if get_model_extra_attrs() is None:
++            get_global_attrs().attention_metadata = weakref.ref(self)
++        # A different graph key may have written the same destination. Copy prompt length
++        # through the same uploader/pack as the full path even on an unchanged request.
++        prompt_cpu = self.prompt_lens_cpu[:1]
++        prompt_gpu = self.prompt_lens_cuda[:1]
++        prompt_cpu.copy_(torch.as_tensor(self.prompt_lens, dtype=torch.int, device='cpu'))
++        if device_copy.current() is not None:
++            device_copy.copy(CopySite.ATTN_PROMPT_LENS, prompt_gpu, prompt_cpu)
++        elif not self._upload_to_device('prompt_lens', prompt_gpu, prompt_cpu, h2d_cache.enabled()):
++            copy_h2d_pool_shared(prompt_gpu, prompt_cpu, pack=True)
++        self._prepare_helix_context_slots(None)
++        # The owning steady stage has already written the base length to kv_lens_cuda.
++        # Snapshot host base length independently of the writable paged capacity.
++        length = kv_lens[0]
++        host_base = torch.tensor(kv_lens, dtype=torch.int, device='cpu')
++        capacity = length + self.kv_cache_params.num_extra_kv_tokens
++        self.kv_lens[:1].fill_(capacity)
++        self.host_total_kv_lens[0] = 0
++        self.host_total_kv_lens[1] = length
++        self.host_request_types[:1].fill_(1)
++        assert capacity <= self.kv_cache_manager.max_seq_len, 'KV cache capacity exceeded'
++        for manager, offsets in ((self.kv_cache_manager, self.kv_cache_block_offsets),
++                                 (self.draft_kv_cache_manager, self.draft_kv_cache_block_offsets)):
++            manager.copy_batch_block_offsets(offsets, self.request_ids, 1, 0, 1, max_blocks=None)
++        self._prepared_full_block_offsets = True
++        self._bind_runtime_views(kv_lens_cuda=self.kv_lens_cuda[:1], kv_lens=host_base,
++                                 prompt_lens_cuda=prompt_gpu, prompt_lens_cpu=prompt_cpu,
++                                 host_request_types=self.host_request_types[:1])
++        self._refresh_qsa_speculative_snapshot_state()
++        self._refresh_qsa_device_state()
++
+     def prepare(self) -> None:
+         """Refresh host decisions, then rebuild graph-stable device mappings."""
+         super().prepare()
