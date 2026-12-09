@@ -1183,7 +1183,11 @@ def test_nonfinite_logits_requests_get_no_first_token() -> None:
     assert executor._failed_request_ids(batch) == {1}
 
 
-def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather() -> None:
+# Memory profiling gathers every response; serving does not.
+@pytest.mark.parametrize("gather_all_responses", [False, True])
+def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(
+    gather_all_responses: bool,
+) -> None:
     requests = [_sequence(i) for i in range(2)]
     batch = ScheduledRequests()
     batch.generation_requests = list(requests)
@@ -1191,6 +1195,7 @@ def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather() -> No
     executor.enable_attention_dp = True
     executor.dist = types.SimpleNamespace(rank=0, tp_size=2, pp_size=1, world_size=2)
     executor._merged_transfer_flush = None
+    executor.gather_all_responses = gather_all_responses
     executor.capturable_guided_decoder = None
     executor.previous_batch = BatchState(
         scheduled_requests=batch,

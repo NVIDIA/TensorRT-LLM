@@ -2395,7 +2395,8 @@ class PyExecutor:
         ``merge`` under multi-rank attention DP, every rank defers the buffers
         to its next _enqueue_responses call instead of gathering here.
         """
-        if merge and self._merge_pending_transfer_responses():
+        if (merge and not self.gather_all_responses
+                and self._merge_pending_transfer_responses()):
             return
         responses = self._pending_transfer_responses
         self._pending_transfer_responses = []
@@ -2412,12 +2413,11 @@ class PyExecutor:
     def _merge_pending_transfer_responses(self) -> bool:
         """Defer the buffered responses to the next _enqueue_responses call.
 
-        Only under multi-rank attention DP without gathering every response,
-        where that call's gather publishes them; returns whether it deferred.
-        Issues no collective, so any rank may call it.
+        Only under multi-rank attention DP, where that call's gather publishes
+        them; returns whether it deferred. Issues no collective, so any rank
+        may call it.
         """
-        if not (self.enable_attention_dp and self.dist.world_size != 1
-                and not self.gather_all_responses):
+        if not (self.enable_attention_dp and self.dist.world_size != 1):
             return False
         responses = self._pending_transfer_responses
         self._pending_transfer_responses = []
