@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -16,6 +18,13 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     maybe_create_moe_load_balancer,
 )
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import PerLayerDynamicMoeLoadBalancer
+from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
+    RebalanceSlotSchedulerGroup,
+)
+from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+    PER_LAYER_DYNAMIC_PLANNERS,
+)
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 
 pytestmark = pytest.mark.cpu_only
 
@@ -79,6 +88,7 @@ class _Group:
         self.wait_calls = 0
         self.finish_calls = []
         self.events = []
+        self.forget_calls = 0
 
     def plan(self, routes, *, defer_wait):
         assert defer_wait
@@ -102,6 +112,9 @@ class _Group:
 
     def finish(self, completion_event=None):
         self.finish_calls.append(completion_event)
+
+    def forget_helper_residency(self):
+        self.forget_calls += 1
 
     def close(self):
         pass
@@ -240,6 +253,41 @@ def test_load_balancer_overlap_is_consumed_once_and_always_cleared():
     assert MoE._load_balancer_uses_replica_plan(moe)
 
 
+def test_load_balancer_overlap_opens_the_parent_moe_graph():
+    events = []
+
+    class _Layer:
+        produces_replica_plan = True
+
+        @contextmanager
+        def use_parent_moe_graph(self):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+    moe = SimpleNamespace(layer_load_balancer=_Layer(), _load_balancer_overlap_fn=None)
+
+    with MoE.load_balancer_overlap(moe, lambda: None):
+        events.append("eager")
+    with enable_parent_moe_graph(), MoE.load_balancer_overlap(moe, lambda: None):
+        events.append("graph")
+    assert events == ["eager", "enter", "graph", "exit"]
+
+
+def test_route_rejects_a_parent_graph_forward_outside_the_overlap_scope():
+    manager = _manager()
+    layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
+    group = _Group()
+    layer.bind_runtime(arena=_Arena(), scheduler_group=group)
+
+    with enable_parent_moe_graph(), pytest.raises(ValueError, match="load_balancer_overlap"):
+        layer.route(torch.tensor([[0, 1]], dtype=torch.int32), True)
+    assert group.events == []
+    assert layer.replica_plan is None
+
+
 def test_layer_disables_standard_host_migration_and_checks_geometry():
     manager = _manager()
     layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
@@ -257,21 +305,24 @@ def test_layer_disables_standard_host_migration_and_checks_geometry():
         )
 
 
-def test_bind_backend_is_idempotent_before_scheduler_construction(monkeypatch):
-    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import planner
+def _patch_halo_q_builder(monkeypatch: pytest.MonkeyPatch, builder: MagicMock) -> None:
+    """Replace HALO-Q's group builder in the registry that a new manager reads."""
+    spec = dataclasses.replace(PER_LAYER_DYNAMIC_PLANNERS["halo_q"], build_group=builder)
+    monkeypatch.setitem(PER_LAYER_DYNAMIC_PLANNERS, "halo_q", spec)
+
+
+def test_bind_backend_is_idempotent_before_scheduler_construction(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    group = _Group()
+    builder = MagicMock(return_value=group)
+    _patch_halo_q_builder(monkeypatch, builder)
 
     manager = _manager()
     layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
     arena = _Arena()
     assert _allocate_arena(layer, monkeypatch, arena) is arena
     backend = _Backend()
-    group = _Group()
-    builder = MagicMock(return_value=group)
-    monkeypatch.setattr(
-        planner,
-        "build_rebalance_slot_scheduler_group",
-        builder,
-    )
 
     layer.bind_backend(backend)
     layer.bind_backend(backend)
@@ -291,22 +342,26 @@ def test_bind_backend_is_idempotent_before_scheduler_construction(monkeypatch):
     )
     assert layer._arena is arena
     assert layer._scheduler_group is group
+    # The second bind, as a standard load makes, calls the group's residency reset.
+    assert group.forget_calls == 1
+
+
+def test_halo_q_group_declares_a_no_op_helper_residency_reset() -> None:
+    """HALO-Q's group has the reset that the layer handle calls on a rebind, and it does nothing."""
+    group = object.__new__(RebalanceSlotSchedulerGroup)
+    assert group.forget_helper_residency() is None
+    assert vars(group) == {}
 
 
 def test_bind_backend_requires_the_layer_arena_and_rejects_another_backend(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import planner
+    builder = MagicMock(return_value=_Group())
+    _patch_halo_q_builder(monkeypatch, builder)
 
     manager = _manager()
     layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
     backend = _Backend()
-    builder = MagicMock(return_value=_Group())
-    monkeypatch.setattr(
-        planner,
-        "build_rebalance_slot_scheduler_group",
-        builder,
-    )
     with pytest.raises(RuntimeError, match="no live-weight arena"):
         layer.bind_backend(backend)
 
@@ -445,7 +500,7 @@ def test_layer_allocates_arena_from_model_owned_resources(monkeypatch):
 
 @pytest.mark.parametrize(
     ("helper_slot_mode", "per_layer_sets"),
-    [(None, True), ("per_layer_resident", True), ("shared_banks", False)],
+    [(None, False), ("per_layer_resident", True), ("shared_banks", False)],
 )
 def test_helper_slot_mode_selects_helper_residency(helper_slot_mode, per_layer_sets):
     config = _Config()
@@ -499,7 +554,8 @@ def test_per_layer_dynamic_manager_shares_the_base_lifecycle_only():
     assert not isinstance(manager, MoeLoadBalancer)
     assert manager.is_dynamic_routing()
     assert repr(manager) == (
-        "PerLayerDynamicMoeLoadBalancer(ep_rank=0, ep_size=4, num_slots=24, auxiliary_sms=8)"
+        "PerLayerDynamicMoeLoadBalancer(ep_rank=0, ep_size=4, num_slots=24, auxiliary_sms=8, "
+        "planner=halo_q)"
     )
     layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
     assert layer.produces_replica_plan

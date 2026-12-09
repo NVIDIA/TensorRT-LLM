@@ -18,6 +18,7 @@
 MODEL_PATH_DICT = {
     "kimi_k3_nvfp4_dep8": "Kimi-K3-NVFP4",
     "glm_5.3_flash_nvfp4_mtp_bf16_kv": "GLM-5.3-Flash-NVFP4",
+    "qwen3.8_flash_next_nvfp4_mtp_tep4": "Qwen3.8-Flash-Next-NVFP4",
     "qwen3.8_flash_next_fp8_mtp_tep4": "Qwen3.8-Flash-Next-FP8",
     "minimax_m3.1_flash_nvfp4": "MiniMax-M3.1-Flash",
     "minimax_m3.1_flash_nvfp4_dspark": "MiniMax-M3.1-Flash",
@@ -28,6 +29,7 @@ MODEL_PATH_DICT = {
     "llama_v3.1_8b_instruct_fp4": "modelopt-hf-model-hub/Llama-3.1-8B-Instruct-fp4",
     "gemma_4_26b_a4b_nvfp4": "gemma/nvidia-Gemma-4-26B-A4B-NVFP4",
     "gemma_4_31b_it_nvfp4": "gemma/nvidia-Gemma-4-31B-IT-NVFP4",
+    "mistral_large_4_nvfp4": "Mistral-Large-4-1T-A52B-NVFP4",
     "deepseek_r1_0528_fp8": "DeepSeek-R1/DeepSeek-R1-0528/",
     "deepseek_r1_0528_fp4": "DeepSeek-R1/DeepSeek-R1-0528-FP4/",
     "deepseek_r1_0528_fp4_v2": "DeepSeek-R1/DeepSeek-R1-0528-FP4-v2/",

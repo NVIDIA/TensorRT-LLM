@@ -12,7 +12,6 @@ import torch
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import BaseMambaCacheManager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
     KVCacheManager,
@@ -125,7 +124,7 @@ class DecoderMetadata:
             max_total_draft_tokens=self._config.max_total_draft_tokens,
             enable_ragged_verification=self._ragged_verification_enabled,
         )
-        if isinstance(kv_cache_manager, BaseMambaCacheManager):
+        if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
             self.attn_metadata.mamba_chunk_size = getattr(
                 config, "chunk_size", self.attn_metadata.mamba_chunk_size
             )
@@ -218,6 +217,10 @@ class DecoderMetadata:
             return
 
         metadata = getattr(self, "attn_metadata", None)
+        if not getattr(metadata, "needs_ragged_compressor_warmup", True):
+            # Dense metadata has no KV compressor, so no such helpers to compile. Metadata
+            # that does not say so is held to the contract below.
+            return
         required_attributes = (
             "_compute_compressed_mask",
             "_compute_gen_compressed_position_ids",

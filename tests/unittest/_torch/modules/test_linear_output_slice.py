@@ -96,11 +96,13 @@ def test_linear_output_slice(backend, bias, start, end):
 @pytest.mark.parametrize("start,end", [(0, 576), (576, 1152), (513, 1107)])
 @torch.inference_mode()
 def test_kimi_fp8_output_slice(start, end):
-    from tensorrt_llm._torch.models.modeling_kimi_linear import _Fp8BlockScaleWeightReadLinear
+    from tensorrt_llm._torch.modules.fp8_block_scale_weight_read_linear import (
+        Fp8BlockScaleWeightReadLinear,
+    )
 
     backend = "fp8_cute" if get_sm_version() == 107 else "fp8_deepgemm"
     linear, _ = _make_linear(backend, False)
-    projection = _Fp8BlockScaleWeightReadLinear(
+    projection = Fp8BlockScaleWeightReadLinear(
         linear.weight.detach(), linear.weight_scale.detach(), linear.out_features
     )
     inputs = torch.randn(2, 17, linear.in_features, dtype=torch.bfloat16, device="cuda")
@@ -134,7 +136,7 @@ def test_linear_output_slice_reload(backend):
         return runner(operands, tactic=0)
 
     # A small-M GEMM captured before the reload must read the reloaded weights and scales.
-    graph = None
+    graph = captured = None
     if getattr(linear, "weight_scale_block128", None) is not None:
         small_m()
         graph = torch.cuda.CUDAGraph()
@@ -211,8 +213,16 @@ def test_prepare_output_slice_dispatches_to_linear_method():
 @pytest.mark.cpu_only
 def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
     """A prepared row slice must not reuse the full projection's low-M range."""
-    monkeypatch.setattr(linear_module, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(linear_module, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(
+        linear_module,
+        "is_sm_100f",
+        (lambda: True),
+    )
+    monkeypatch.setattr(
+        linear_module,
+        "get_sm_version",
+        (lambda: 103),
+    )
 
     weight = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
     scale = torch.empty((256, 1), dtype=torch.int32)
@@ -244,8 +254,8 @@ def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
     method = FP8BlockScalesLinearMethod()
     inputs = torch.empty((2, 128), dtype=torch.bfloat16)
 
-    assert torch.all(method.apply(module, inputs, None) == 1)
-    sliced = method.apply_slice(module, inputs, 129, 190)
+    assert torch.all(method.apply((module), inputs, None) == 1)
+    sliced = method.apply_slice((module), inputs, 129, 190)
     assert sliced.shape == (2, 61)
     assert torch.all(sliced == 0)
     assert calls == [("low_m", True, 256), ("regular", False, 128)]
@@ -254,16 +264,21 @@ def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("rubin", [False, True])
 def test_kimi_fp8_low_m_dispatch_uses_full_weight_only(monkeypatch, rubin):
-    from tensorrt_llm._torch.models import modeling_kimi_linear as kimi_module
+    from tensorrt_llm._torch.modules import fp8_block_scale_weight_read_linear as weight_read
 
-    monkeypatch.setattr(kimi_module, "_rubin_mxfp8_is_available", lambda: rubin)
+    def _mock_rubin_mxfp8_is_available() -> bool:
+        return rubin
+
+    # Patch the helper on its module. Fp8BlockScaleWeightReadLinear and the
+    # Kimi K3 loader both call it through this module.
+    monkeypatch.setattr(weight_read, "_rubin_mxfp8_is_available", _mock_rubin_mxfp8_is_available)
     weight = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
     scale = (
         torch.empty((256 * 4,), dtype=torch.uint8)
         if rubin
         else torch.empty((256, 1), dtype=torch.int32)
     )
-    projection = kimi_module._Fp8BlockScaleWeightReadLinear(weight, scale, 256)
+    projection = weight_read.Fp8BlockScaleWeightReadLinear(weight, scale, 256)
     projection._low_m = Fp8BlockScaleLowMGemmRange(max_m=32)
     projection._low_m_weight_scale = torch.empty((256, 1), dtype=torch.int32)
     calls = []
@@ -290,7 +305,7 @@ def test_kimi_fp8_low_m_dispatch_uses_full_weight_only(monkeypatch, rubin):
         monkeypatch.setattr(
             torch.ops.trtllm,
             "fp8_quantize_1x128_cutedsl_ue8m0",
-            lambda inputs: (inputs, torch.empty(0)),
+            (lambda inputs: (inputs, torch.empty(0))),
             raising=False,
         )
         monkeypatch.setattr(
