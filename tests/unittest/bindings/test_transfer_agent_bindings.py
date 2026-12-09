@@ -38,7 +38,7 @@ except ImportError:
     HAS_MOONCAKE = False
 
 
-def _run_in_ucx_subprocess(script: str) -> None:
+def _run_in_ucx_subprocess(script: str, env_overrides: dict[str, str] | None = None) -> None:
     """Run a UCX-specific NIXL test in an isolated child process.
 
     Keeps the native backend selector's std::call_once cache and UCX_TLS overrides from leaking
@@ -49,6 +49,8 @@ def _run_in_ucx_subprocess(script: str) -> None:
     env = dict(os.environ)
     env["TRTLLM_NIXL_KVCACHE_BACKEND"] = "UCX"
     env["UCX_TLS"] = "^ib,gdr_copy"
+    if env_overrides:
+        env.update(env_overrides)
     res = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script)],
         env=env,
@@ -774,7 +776,8 @@ class TestNixlTransferAgent:
                 assert agent_a.last_submitted_desc_count == num_pages
                 assert torch.equal(src, dst)
                 body_ok = True
-            """
+            """,
+            env_overrides={"TRTLLM_NIXL_DISABLE_COALESCE": "0"},
         )
 
 
