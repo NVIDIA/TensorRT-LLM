@@ -150,7 +150,9 @@ class ModelEngine:
     ):
         """``defer_checkpoint``: build the engine on dummy weights for a KernelBuilder
         rehearsal, where the loader can (``ModelLoader.load``); ``has_deferred_checkpoint``
-        then tells, and the caller runs ``rehearse`` and ``load_deferred_checkpoint``."""
+        then tells, and the caller runs ``rehearse`` and ``load_deferred_checkpoint``.
+        Otherwise the builds that need no forward go on while the checkpoint loads;
+        ``has_load_builds`` then tells, and the caller runs ``join_load_builds``."""
         # cleanup() also runs on an engine whose construction failed part-way.
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None

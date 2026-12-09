@@ -2154,6 +2154,10 @@ class AutoTuner:
             self._debug_logger(
                 f"[Autotuner] {name}: {deferred.deferred} calls deferred, nothing to tune"
             )
+            # Every rank had every profile cached (a cache file, an earlier pass): the capture
+            # that follows looks the winners up all the same.
+            with self._tune_mode():
+                self._prime_deferred(deferred)
             return
         pending = sorted((key for key in deferred.profiles if key in missed),
                          key=repr)
@@ -2225,15 +2229,7 @@ class AutoTuner:
             self.profiling_cache.merge_cache_data(
                 _fastest_entries(self._dist.tp_cp_allgather(obj=entries)))
             # The capture that follows looks the winners up; compile them here first.
-            for call in deferred.calls:
-                inputs, kwargs = call.make_inputs()
-                self._prime_cached_tactics(call.custom_op,
-                                           call.runners,
-                                           call.tuning_config,
-                                           inputs,
-                                           profiles=call.profiles,
-                                           **kwargs)
-                del inputs, kwargs
+            self._prime_deferred(deferred)
         for op in sorted(failed):
             logger.warning_once(
                 f"[Autotuner] New tuning error occurs: Total failed profiling tactics occurs: "
@@ -2249,6 +2245,19 @@ class AutoTuner:
             f"timed {timed} profiles in {profiling_seconds:.1f}s, "
             f"{time.perf_counter() - begin:.1f}s with planning, merge and priming"
         )
+
+    def _prime_deferred(self, deferred: _TuningPass) -> None:
+        """Compile the cached winners of the calls a tuning pass deferred
+        (``_prime_cached_tactics``), which the capture that follows looks up."""
+        for call in deferred.calls:
+            inputs, kwargs = call.make_inputs()
+            self._prime_cached_tactics(call.custom_op,
+                                       call.runners,
+                                       call.tuning_config,
+                                       inputs,
+                                       profiles=call.profiles,
+                                       **kwargs)
+            del inputs, kwargs
 
     def _note_tuned_op(self, custom_op: str, tuning_config: TuningConfig,
                        runners: List[TunableRunner]) -> None:

@@ -1312,7 +1312,10 @@ def _create_py_executor(
         # checkpoint loads after the rehearsal below. Not with what takes the
         # weights over as they load (DWDP) or captures graphs on them (the
         # multimodal encoders' CUDA graphs), nor with context parallelism, whose
-        # forwards the rehearsal does not run (DecoderWarmup.rehearse).
+        # forwards the rehearsal does not run (DecoderWarmup.rehearse). The same
+        # opt-in starts the builds that need no forward while the checkpoint
+        # loads (ModelLoader._start_load_builds), joined below: not beside the
+        # encoders' CUDA graphs either, which the engine captures as it is built.
         mm_config = llm_args.multimodal_config
         model_engine = ModelEngine(
             model_path=checkpoint_dir,

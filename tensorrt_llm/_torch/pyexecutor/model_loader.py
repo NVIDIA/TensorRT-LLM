@@ -1717,11 +1717,15 @@ class ModelLoader:
         Args:
             checkpoint_dir: The directory of the model checkpoint.
             checkpoint_loader: The loader object for model checkpoints.
-            defer_checkpoint: Where the checkpoint can load later as it would
-                now (`_can_defer_checkpoint`) and the KernelBuilder rehearsal
-                is on, return the model with dummy weights instead;
+            defer_checkpoint: The caller's one opt-in to the KernelBuilder
+                startup. Where the checkpoint can load later as it would now
+                (`_can_defer_checkpoint`) and the KernelBuilder rehearsal is
+                on, return the model with dummy weights instead;
                 `has_deferred_checkpoint` then tells, and
-                `load_deferred_checkpoint` loads the checkpoint.
+                `load_deferred_checkpoint` loads the checkpoint. Otherwise the
+                builds of the model's `flashinfer_modules_to_prebuild`, which
+                need no forward, go on while the checkpoint loads
+                (`_start_load_builds`), until the caller's `join_load_builds`.
 
         Returns:
             The loaded and initialized PyTorch model.
