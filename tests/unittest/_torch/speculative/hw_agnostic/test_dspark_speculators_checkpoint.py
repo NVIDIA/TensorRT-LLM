@@ -154,71 +154,16 @@ CAUSAL_WINDOW = {
 }
 TRANSLATED_CONFIG = {**CONVERTED_CONFIG, **CAUSAL_WINDOW}
 
-# Inferact/Kimi-K3.1-Pro-DSpark config.json, as published.
-K31_SPECULATORS_CONFIG = {
-    "architectures": ["DSparkDraftModel"],
-    "auto_map": {"": "config.DSparkSpeculatorConfig"},
-    "aux_hidden_state_layer_ids": [76, 80, 84, 88, 92],
-    "block_size": 7,
-    "confidence_head_with_markov": True,
-    "draft_vocab_size": 163840,
-    "dtype": "bfloat16",
-    "enable_confidence_head": True,
-    "full_attention_causal": True,
-    "markov_head_type": "vanilla",
-    "markov_rank": 512,
-    "mask_token_id": 163839,
-    "sample_from_anchor": True,
-    "sliding_window_non_causal": False,
-    "speculators_config": {
-        "algorithm": "dspark",
-        "default_proposal_method": "greedy",
-        "proposal_methods": [
-            {
-                "accept_tolerance": 0.0,
-                "proposal_type": "greedy",
-                "speculative_tokens": 7,
-                "verifier_accept_k": 1,
-            }
-        ],
-        "verifier": {
-            "architectures": ["KimiK31ForConditionalGeneration"],
-            "name_or_path": "Inferact/Kimi-K3.1-Pro",
-        },
-    },
-    "speculators_model_type": "dspark",
-    "speculators_version": "0.9.0a331",
-    "target_hidden_size": None,
-    "tie_word_embeddings": False,
-    "transformer_layer_config": {
-        "attention_bias": False,
-        "attention_dropout": 0.0,
-        "bos_token_id": 163584,
-        "eos_token_id": 163586,
-        "head_dim": 64,
-        "hidden_act": "silu",
-        "hidden_size": 7168,
-        "initializer_range": 0.02,
-        "intermediate_size": 14336,
-        "layer_types": ["sliding_attention"] * 5,
-        "max_position_embeddings": 1048576,
-        "max_window_layers": 28,
-        "model_type": "qwen3",
-        "num_attention_heads": 96,
-        "num_hidden_layers": 5,
-        "num_key_value_heads": 16,
-        "pad_token_id": 163839,
-        "rms_norm_eps": 1e-05,
-        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-        "sliding_window": 2048,
-        "tie_word_embeddings": False,
-        "transformers_version": "5.20.2",
-        "use_cache": True,
-        "use_sliding_window": True,
-        "vocab_size": 163840,
-    },
-    "transformers_version": "5.20.2",
-}
+# Inferact/Kimi-K3.1-Pro-DSpark (the Kimi K3.1 Pro drafter) has the layout of the
+# K3 drafter above. These are the fields the translation reads that differ.
+K31_SPECULATORS_CONFIG = copy.deepcopy(SPECULATORS_CONFIG)
+K31_SPECULATORS_CONFIG.update(
+    aux_hidden_state_layer_ids=[76, 80, 84, 88, 92],
+    block_size=7,
+    markov_rank=512,
+    mask_token_id=163839,
+    full_attention_causal=True,
+)
 
 # Bookkeeping that differs between a config read from a directory and one built
 # from a dict, without changing the model.
