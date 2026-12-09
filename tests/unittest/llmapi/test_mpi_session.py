@@ -1391,3 +1391,70 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+def test_mpi_session_destructors_survive_cleared_globals(monkeypatch) -> None:
+    """Destructors and shutdown_abort must not raise when module globals are cleared."""
+    import types
+
+    from tensorrt_llm.llmapi import mpi_session
+
+    pool_shutdown_calls = []
+    pool_session = mpi_session.MpiPoolSession.__new__(
+        mpi_session.MpiPoolSession)
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = False
+    pool_session.mpi_pool = types.SimpleNamespace(
+        shutdown=lambda wait=True: pool_shutdown_calls.append(wait))
+
+    comm_shutdown_calls = []
+    comm_session = mpi_session.MpiCommSession.__new__(
+        mpi_session.MpiCommSession)
+    comm_session.n_workers = 2
+    comm_session.owns_mpi_pool = True
+    comm_session._rank0_dispatcher = None
+    comm_session.mpi_pool = types.SimpleNamespace(
+        shutdown=lambda wait=True: comm_shutdown_calls.append(wait))
+
+    monkeypatch.setattr(mpi_session, "sys", None)
+    monkeypatch.setattr(mpi_session, "logger", None)
+
+    pool_session.__del__()
+    comm_session.__del__()
+
+    assert pool_shutdown_calls == [False]
+    assert pool_session.mpi_pool is None
+    assert comm_shutdown_calls == [False]
+    assert comm_session.mpi_pool is None
+
+
+@pytest.mark.cpu_only
+def test_mpi_session_del_suppresses_errors_only_during_finalization(
+        monkeypatch) -> None:
+    """__del__ suppresses teardown errors during finalization, but propagates them normally."""
+    import types
+
+    from tensorrt_llm.llmapi import mpi_session
+
+    def _boom(wait=True):
+        raise RuntimeError("boom")
+
+    session = mpi_session.MpiPoolSession.__new__(mpi_session.MpiPoolSession)
+    session.n_workers = 1
+    session._wait_shutdown = False
+    session.mpi_pool = types.SimpleNamespace(shutdown=_boom)
+
+    # During finalization (sys cleared to None), teardown exceptions are suppressed.
+    monkeypatch.setattr(mpi_session, "sys", None)
+    session.__del__()
+
+    # During normal runtime, unexpected teardown exceptions still propagate.
+    monkeypatch.undo()
+    monkeypatch.setattr(session, "shutdown_abort",
+                        lambda: (_ for _ in ()).throw(RuntimeError("normal")))
+    try:
+        with pytest.raises(RuntimeError, match="normal"):
+            session.__del__()
+    finally:
+        session.mpi_pool = None
