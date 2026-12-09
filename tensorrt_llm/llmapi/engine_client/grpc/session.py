@@ -13,6 +13,7 @@ import os
 import socket
 import time
 from collections.abc import Callable, Sequence
+from typing import Protocol, cast
 
 import grpc
 from google.protobuf.message import DecodeError
@@ -61,6 +62,20 @@ _KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
         int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
     }
 )
+
+
+class _RejectedRequestProto(Protocol):
+    """Typed structural view over ``common_pb2.RejectedRequest``."""
+
+    handle: int
+    error: ProtoMessage
+
+
+class _SubmitAckProto(Protocol):
+    """Typed structural view over ``common_pb2.SubmitAck``."""
+
+    batch_seq: int
+    rejected: Sequence[_RejectedRequestProto]
 
 
 def _retry_scope_for_phase(phase: int) -> int:
@@ -1184,22 +1199,23 @@ class SessionClient:
             self._apply_iteration_stats(payload)
 
     def _apply_submit_ack(self, ack: ProtoMessage) -> None:
+        ack_msg = cast(_SubmitAckProto, ack)
         rejected_by_handle: dict[int, ProtoMessage] = {
-            int(rej.handle): rej.error for rej in ack.rejected
+            int(rej.handle): rej.error for rej in ack_msg.rejected
         }
         batch_handles: list[int] | None = None
         if self._pending_batches:
             expected_seq, handles = self._pending_batches[0]
-            if ack.batch_seq == expected_seq:
+            if ack_msg.batch_seq == expected_seq:
                 self._pending_batches.popleft()
                 batch_handles = handles
-            elif ack.batch_seq == 0:
+            elif ack_msg.batch_seq == 0:
                 if not rejected_by_handle or set(rejected_by_handle).issubset(handles):
                     self._pending_batches.popleft()
                     batch_handles = handles
-            elif ack.batch_seq > expected_seq:
+            elif ack_msg.batch_seq > expected_seq:
                 for idx, (bseq, bhandles) in enumerate(self._pending_batches):
-                    if bseq == ack.batch_seq:
+                    if bseq == ack_msg.batch_seq:
                         # Drain skipped older batches (accepted without explicit ack) to avoid leaks.
                         for _ in range(idx):
                             _skipped_seq, skipped_handles = self._pending_batches.popleft()

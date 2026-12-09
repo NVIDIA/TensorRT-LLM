@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Collection
-from typing import TypeVar
+from typing import Protocol, TypeVar, cast
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -86,6 +86,22 @@ class DecodedTimeBreakdown:
     complete: bool = False
 
 
+class _PromptLogprobsProto(Protocol):
+    """Typed structural view over ``output_pb2.PromptLogprobs``."""
+
+    start: int
+    count: int
+    ids: bytes
+    sampled: bytes
+    rank: bytes
+    topk_offsets: bytes
+    topk_ids: bytes
+    topk_logprobs: bytes
+    has_more: bool
+
+    def WhichOneof(self, oneof_group: str) -> str | None: ...
+
+
 def decode_prompt_logprobs_proto(
     plp: ProtoMessage,
     *,
@@ -93,14 +109,15 @@ def decode_prompt_logprobs_proto(
     max_topk_entries: int = _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
 ) -> DecodedPromptLogprobs:
     """Decode inline columnar bytes of output_pb2.PromptLogprobs into lists."""
-    ref_kind = plp.WhichOneof("payload_ref")
+    plp_msg = cast(_PromptLogprobsProto, plp)
+    ref_kind = plp_msg.WhichOneof("payload_ref")
     if ref_kind is not None:
         raise EngineProtocolError(
             f"PromptLogprobs payload_ref={ref_kind} is not supported on inline-only client"
         )
 
-    count = int(plp.count)
-    start = int(plp.start)
+    count = int(plp_msg.count)
+    start = int(plp_msg.start)
     if start < 0 or count < 0:
         raise EngineProtocolError(
             f"PromptLogprobs start={start} and count={count} must be non-negative"
@@ -112,28 +129,32 @@ def decode_prompt_logprobs_proto(
 
     if count == 0:
         inline_cols: tuple[tuple[str, bytes], ...] = (
-            ("ids", plp.ids),
-            ("sampled", plp.sampled),
-            ("rank", plp.rank),
-            ("topk_offsets", plp.topk_offsets),
-            ("topk_ids", plp.topk_ids),
-            ("topk_logprobs", plp.topk_logprobs),
+            ("ids", plp_msg.ids),
+            ("sampled", plp_msg.sampled),
+            ("rank", plp_msg.rank),
+            ("topk_offsets", plp_msg.topk_offsets),
+            ("topk_ids", plp_msg.topk_ids),
+            ("topk_logprobs", plp_msg.topk_logprobs),
         )
         for col_name, raw in inline_cols:
             if raw:
                 raise EngineProtocolError(
                     f"PromptLogprobs.{col_name} must be empty when count=0 (got {len(raw)}B)"
                 )
-        return DecodedPromptLogprobs(start=start, complete=not bool(plp.has_more))
+        return DecodedPromptLogprobs(start=start, complete=not bool(plp_msg.has_more))
 
-    ids = _unpack_le_int(plp.ids, "i", count, "prompt_logprobs.ids")
-    sampled = _unpack_le_float(plp.sampled, "f", count, "prompt_logprobs.sampled")
+    ids = _unpack_le_int(plp_msg.ids, "i", count, "prompt_logprobs.ids")
+    sampled = _unpack_le_float(plp_msg.sampled, "f", count, "prompt_logprobs.sampled")
     ranks = (
-        _unpack_le_int(plp.rank, "I", count, "prompt_logprobs.rank") if plp.rank else [0] * count
+        _unpack_le_int(plp_msg.rank, "I", count, "prompt_logprobs.rank")
+        if plp_msg.rank
+        else [0] * count
     )
     topk: list[list[tuple[int, float]]] = [[] for _ in range(count)]
-    if plp.topk_offsets:
-        offsets = _unpack_le_int(plp.topk_offsets, "I", count + 1, "prompt_logprobs.topk_offsets")
+    if plp_msg.topk_offsets:
+        offsets = _unpack_le_int(
+            plp_msg.topk_offsets, "I", count + 1, "prompt_logprobs.topk_offsets"
+        )
         if offsets[0] != 0:
             raise EngineProtocolError(f"prompt_logprobs.topk_offsets[0]={offsets[0]} != 0")
         for i in range(count):
@@ -144,12 +165,12 @@ def decode_prompt_logprobs_proto(
             raise EngineProtocolError(
                 f"PromptLogprobs topk candidates {total} exceed limit {max_topk_entries}"
             )
-        c_ids = _unpack_le_int(plp.topk_ids, "i", total, "prompt_logprobs.topk_ids")
-        c_lps = _unpack_le_float(plp.topk_logprobs, "f", total, "prompt_logprobs.topk_logprobs")
+        c_ids = _unpack_le_int(plp_msg.topk_ids, "i", total, "prompt_logprobs.topk_ids")
+        c_lps = _unpack_le_float(plp_msg.topk_logprobs, "f", total, "prompt_logprobs.topk_logprobs")
         for i in range(count):
             c0, c1 = offsets[i], offsets[i + 1]
             topk[i] = [(c_ids[j], c_lps[j]) for j in range(c0, c1)]
-    elif plp.topk_ids or plp.topk_logprobs:
+    elif plp_msg.topk_ids or plp_msg.topk_logprobs:
         raise EngineProtocolError(
             "PromptLogprobs topk_ids/topk_logprobs must be empty when topk_offsets is absent"
         )
@@ -160,7 +181,7 @@ def decode_prompt_logprobs_proto(
         sampled=sampled,
         ranks=ranks,
         topk=topk,
-        complete=not bool(plp.has_more),
+        complete=not bool(plp_msg.has_more),
     )
 
 
