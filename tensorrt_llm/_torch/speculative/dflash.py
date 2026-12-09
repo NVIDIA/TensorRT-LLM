@@ -1447,10 +1447,24 @@ class DFlashWorker(SpecWorkerBase):
             attn_metadata, "kv_cache_manager", None
         )
 
+    def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
+        """Whether the fused paged-latent preparation prepares this drafter's steps.
+
+        It stores single-latent context entries projected from the captured target
+        features through ``fc`` and ``hidden_norm`` (which every loaded DFlash drafter
+        owns), as the eager path does, and embeds the block from the drafter's token
+        embedding. LiLiCorr drafters keep the eager path, as does a subclass whose
+        drafter projects or embeds otherwise.
+        """
+        return kv_factor == 1 and not draft_model._uses_lilicorr
+
     def _lazy_init_ctx_buffers(
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
         self._validate_draft_attention_backend(draft_model)
+        # Read before any fallback below drops the manager: the scheduler pairs
+        # the two pools on this flag whatever the drafter ends up reading.
+        joins_reuse = bool(getattr(draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False))
         self._ctx_unified_cache = self._reads_shared_manager_offsets(
             draft_kv_cache_manager, attn_metadata
         )
@@ -1505,6 +1519,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables_read = None
         self._ctx_block_counts = None
         self._paged_latent_prepare = False
+        self._ctx_reuse_addressable = False
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
@@ -1677,11 +1692,9 @@ class DFlashWorker(SpecWorkerBase):
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
                 )
-                # The fused preparation stores single-latent context entries
-                # projected from the captured target features through fc and
-                # hidden_norm (which every loaded DFlash drafter owns), as the
-                # eager path does; LiLiCorr drafters keep the eager path.
-                self._paged_latent_prepare = kv_factor == 1 and not draft_model._uses_lilicorr
+                self._paged_latent_prepare = self._uses_fused_paged_latent_prepare(
+                    draft_model, kv_factor
+                )
                 # Only a manager that publishes and matches its own blocks can
                 # hand back a reused prefix's drafter K/V; the private arena and
                 # an unpaired draft pool both start every request at 0.
@@ -1726,22 +1739,11 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_v_buf = (
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
+        # Marked inited only once the check passes, so a forward that survives
+        # the error repeats it rather than serving unreadable prefixes.
+        self._check_ctx_reuse_addressable(joins_reuse)
         self._ctx_buf_inited = True
-
-        joint_fallback = not self._ctx_reuse_addressable and getattr(
-            draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False
-        )
-        if joint_fallback:
-            # Every fallback above (shape mismatch, stride mismatch, pool layer
-            # count) logs its own reason and then costs only memory -- except
-            # this one, where the scheduler goes on matching prefixes the
-            # drafter can no longer read. Silent, and it looks exactly like the
-            # unpaired build in every metric but acceptance length.
-            logger.warning(
-                "DFlash: the draft KV cache manager joins block reuse but the drafter "
-                "fell back to a private ctx arena, so a reused prefix's drafter K/V "
-                "stays unreachable and acceptance length drops as if unpaired."
-            )
+        joint_fallback = not self._ctx_reuse_addressable and joins_reuse
         self._report_prefix_reuse(cache_manager, joint_fallback)
 
         logger.info(
@@ -1807,6 +1809,37 @@ class DFlashWorker(SpecWorkerBase):
             f"{name}: KV-cache block reuse is on and {why}: {loss}",
             key="dflash_prefix_reuse_report",
         )
+
+    def _check_ctx_reuse_addressable(self, joins_reuse: bool) -> None:
+        """Flag a drafter that cannot read a reused prefix's K/V from its paired pool.
+
+        Every fallback in _lazy_init_ctx_buffers (no draft block offsets, shape
+        or stride mismatch, pool layer count) logs its own reason and then costs
+        only memory -- except under a paired draft pool, where the scheduler
+        goes on matching prefixes the drafter can no longer read. That shows in
+        no metric but acceptance length, so helix context parallelism raises
+        rather than serve at a silently lower acceptance rate.
+        """
+        if self._ctx_reuse_addressable or not joins_reuse:
+            return
+        message = (
+            f"{type(self).__name__}: the draft KV cache manager joins block reuse but "
+            "the drafter fell back to a private ctx arena, so a reused prefix's "
+            "drafter K/V stays unreachable and acceptance length drops as if unpaired."
+        )
+        # The worker gets the mapping repurpose_helix_cp_to_tp() returns, which
+        # drops cp_size to 1 and keeps the Helix CP size in helix_repurposed_cp_size.
+        if self.mapping is not None and (
+            self.mapping.has_cp_helix() or self.mapping.helix_repurposed_cp_size > 1
+        ):
+            raise ValueError(
+                f"{message} Helix context parallelism with block reuse needs the drafter "
+                "to read the draft KV cache manager's pool, but it fell back to a private "
+                f"context arena (attention backend {self._dflash_attention_backend}; any "
+                "fallback reason is logged above). Set kv_cache_config.enable_block_reuse=False "
+                "to run without reuse."
+            )
+        logger.warning(message)
 
     def _ctx_paged_index_args(self):
         """(kv_indices, kv_indptr) for the append op, and what ``rows`` means.
@@ -2159,7 +2192,7 @@ class DFlashWorker(SpecWorkerBase):
         and store them per-request so the draft model can use the full prompt
         as cross-attention context on subsequent gen steps.
         """
-        if not hasattr(draft_model, "fc") or not hasattr(draft_model, "hidden_norm"):
+        if not callable(getattr(draft_model, "project_target_hidden", None)):
             return
 
         num_ctx_tokens = attn_metadata.num_ctx_tokens
@@ -2502,7 +2535,9 @@ class DFlashWorker(SpecWorkerBase):
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
-                hidden_states_out = draft_model.dflash_forward(
+                hidden_states_out = self._draft_block_forward(
+                    draft_model,
+                    attn_metadata,
                     noise_embedding=inputs["noise_embedding"],
                     query_positions=inputs["query_positions"],
                     num_ctx_per_req=inputs["num_ctx_per_req"],
@@ -2714,6 +2749,36 @@ class DFlashWorker(SpecWorkerBase):
         variant, which reads slots 0..K-1 instead.
         """
         return dflash_draft_slot_ids(num_gens, block_size, num_draft_tokens, False, device="cuda")
+
+    def _draft_block_embedding(
+        self,
+        draft_model,
+        bonus: torch.Tensor,
+        mask_token_id: int,
+        block_size: int,
+        trained_mask_embedding: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """The drafter's input block per request, ``[len(bonus), block_size, hidden]``.
+
+        The accepted anchor token, then mask tokens, through the drafter's token
+        embedding (:func:`dflash_noise_block_embedding`). A subclass whose drafter
+        embeds its block otherwise overrides this.
+        """
+        return dflash_noise_block_embedding(
+            draft_model.draft_model_full.model.embed_tokens,
+            bonus,
+            mask_token_id,
+            block_size,
+            trained_mask_embedding,
+        )
+
+    def _draft_block_forward(self, draft_model, attn_metadata, **block_inputs) -> torch.Tensor:
+        """Run the drafter's block forward over this step's generation requests.
+
+        A subclass whose drafter's forward depends on the step's attention metadata
+        overrides this.
+        """
+        return draft_model.dflash_forward(**block_inputs)
 
     def _refine_block_logits(
         self,
@@ -2934,8 +2999,6 @@ class DFlashWorker(SpecWorkerBase):
                 )
         mask_token_id = self._resolved_mask_token_id
 
-        # Get the embed_tokens layer from the draft model
-        embed_tokens = draft_model.draft_model_full.model.embed_tokens
         hidden_dim = (
             spec_metadata.hidden_size if spec_metadata.hidden_size > 0 else hidden_states.shape[-1]
         )
@@ -2968,10 +3031,8 @@ class DFlashWorker(SpecWorkerBase):
 
             # Get captured multi-layer hidden states from spec_metadata
             captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
-            has_target_features = (
-                captured_hs is not None
-                and hasattr(draft_model, "fc")
-                and hasattr(draft_model, "hidden_norm")
+            has_target_features = captured_hs is not None and callable(
+                getattr(draft_model, "project_target_hidden", None)
             )
 
             # Use cached block_size (resolved once on first call)
@@ -3002,8 +3063,8 @@ class DFlashWorker(SpecWorkerBase):
             query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
             ctx_position_ids = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
 
-            noise_embed_2d = dflash_noise_block_embedding(
-                embed_tokens, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
+            noise_embed_2d = self._draft_block_embedding(
+                draft_model, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
             )
 
             # Accumulate new accepted features into context buffers

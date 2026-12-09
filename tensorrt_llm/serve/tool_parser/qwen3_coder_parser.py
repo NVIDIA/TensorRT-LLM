@@ -868,3 +868,9 @@ class Qwen3CoderToolParser(BaseToolParser):
                 )
             return param_value
         return _coerce_to_schema_type(param_value, _extract_types_from_schema(schema))
+
+
+class Qwen4ToolParser(Qwen3CoderToolParser):
+    """Qwen4 uses the Qwen3-Coder XML format with special-token ``<tool_call>`` delimiters."""
+
+    needs_raw_special_tokens = True

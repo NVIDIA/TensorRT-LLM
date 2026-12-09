@@ -249,6 +249,10 @@ class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.
     is_context_only_cache: bool = False
+    # True on the cache manager of a model with recurrent (conv/SSM) layers, on
+    # every rank, including a pipeline rank that holds none of them; ask
+    # ``has_state_layers()`` for this rank's layout.
+    keeps_recurrent_state: bool = False
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -465,12 +469,6 @@ class KVCacheManager(BaseResourceManager):
     # prepare_resources reads it on such test-built instances. Zero disables
     # the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # Whether this manager also holds recurrent (conv/SSM) state. Hybrid
-    # Mamba/GDN managers override this: a reused request's recurrent slot
-    # already summarizes the matched prefix, so a partial rewind would apply
-    # the tokens between the rewind target and the matched length to that
-    # state a second time. Only a full re-prefill (rewind target 0) is safe.
-    _has_recurrent_state: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -525,8 +523,7 @@ class KVCacheManager(BaseResourceManager):
             "TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month "
             "migration period; it keeps working until then. Use KV cache "
             "manager V2 (kv_cache_config.use_kv_cache_manager_v2=True, the "
-            "default) for supported features. Sleep mode still requires V1 "
-            "until V2 support is available. See "
+            "default) for supported features. See "
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_kv_cache_manager_v1")
         self.mapping = mapping
@@ -644,10 +641,10 @@ class KVCacheManager(BaseResourceManager):
         # silently serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
         tail = -1 if tail is None else int(tail)
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # A partial rewind double-applies the rewound span to the
-            # recurrent state (see _has_recurrent_state); only a full
-            # re-prefill rebuilds that state from scratch.
+            # recurrent state, which already summarizes the matched prefix;
+            # only a full re-prefill rebuilds that state from scratch.
             logger.warning(
                 "context_recompute_tail > 0 is unsupported on recurrent-state "
                 "cache managers: a partial rewind would apply reused tokens "

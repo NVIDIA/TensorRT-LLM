@@ -14,12 +14,15 @@ from .._utils import global_mpi_rank, local_mpi_rank, mpi_rank
 # yapf: disable
 from ..bindings.executor import (CapacitySchedulerPolicy, ContextChunkingPolicy,
                                  KvCacheRetentionConfig)
+from ..checkpoint_format import CheckpointFormat
 # yapf: enable
+from ..executor.mpi_session import MpiSession
 from ..logger import logger
 from ..models.modeling_utils import QuantAlgo, QuantConfig
 from ..models.quant_config_utils import \
     update_quant_config_from_compressed_tensors
-from ..quantization.modelopt_config import (is_modelopt_quant_config,
+from ..quantization.modelopt_config import (is_foreign_hf_quant_config,
+                                            is_modelopt_quant_config,
                                             read_modelopt_quant_config,
                                             reject_checkpoint_nvfp4_plus,
                                             warn_if_inline_diverges)
@@ -34,7 +37,6 @@ from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
                        _ParallelConfig, update_llm_args_with_extra_dict,
                        update_llm_args_with_extra_options)
 # yapf: enable
-from .mpi_session import MpiSession
 from .tokenizer import TransformersTokenizer, load_hf_tokenizer
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import download_hf_model, print_traceback_on_error
@@ -136,6 +138,15 @@ class ModelLoader:
             setattr(quant_config, key, value)
         self.llm_args.quant_config = quant_config
 
+    def _is_mistral_large4_checkpoint(self) -> bool:
+        """Whether the model is a Mistral-Large-4 checkpoint read in the Mistral-native format."""
+        if self.llm_args.checkpoint_format not in (
+                CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
+            return False
+        from .._torch.models.checkpoints.mistral.config_loader import \
+            is_mistral_large4_checkpoint
+        return is_mistral_large4_checkpoint(self._model_dir)
+
     def _update_from_hf_quant_config(self) -> bool:
         """Update quant_config from the config file of pre-quantized HF checkpoint.
 
@@ -153,11 +164,21 @@ class ModelLoader:
 
         hf_quant_config_path = f"{self._model_dir}/hf_quant_config.json"
         if os.path.exists(hf_quant_config_path):
+            with open(hf_quant_config_path, "r") as f:
+                hf_quant_config_raw = json.load(f)
+            if is_foreign_hf_quant_config(hf_quant_config_raw):
+                # The model implementation reads the checkpoint's own format;
+                # the inline config.json block does not apply either.
+                logger.info(
+                    "hf_quant_config.json declares quant_method="
+                    f"{hf_quant_config_raw['quant_method']!r}, which is not a "
+                    "ModelOpt config; leaving the checkpoint's quantization to "
+                    "the model implementation")
+                return False
             logger.info(
                 f"Found {hf_quant_config_path}, pre-quantized checkpoint is used."
             )
-            with open(hf_quant_config_path, "r") as f:
-                normalized = read_modelopt_quant_config(json.load(f))
+            normalized = read_modelopt_quant_config(hf_quant_config_raw)
             # Cross-check against inline config.json.quantization_config if any.
             # Done before _apply_modelopt_quant_config since the apply step
             # mutates ``normalized`` via ``.pop()``.
@@ -187,14 +208,24 @@ class ModelLoader:
 
         hf_config_path = f"{self._model_dir}/config.json"
         hf_quant_config = None
-        if os.path.exists(hf_config_path):
+        hf_config = None
+        if self._is_mistral_large4_checkpoint():
+            # Its params.json states the ModelOpt quantization a config.json
+            # would.
+            from .._torch.models.checkpoints.mistral.config_loader import \
+                MistralConfigLoader
+            hf_config = MistralConfigLoader().load_pretrained_config(
+                self._model_dir).to_dict()
+            hf_config_path = f"{self._model_dir}/params.json"
+        elif os.path.exists(hf_config_path):
             with open(hf_config_path, "r") as f:
                 hf_config = json.load(f)
-                hf_quant_config = hf_config.get("quantization_config", None)
-                if hf_quant_config is not None:
-                    logger.info(
-                        f"Found quantization_config field in {hf_config_path}, pre-quantized checkpoint is used."
-                    )
+        if hf_config is not None:
+            hf_quant_config = hf_config.get("quantization_config", None)
+            if hf_quant_config is not None:
+                logger.info(
+                    f"Found quantization_config field in {hf_config_path}, pre-quantized checkpoint is used."
+                )
         if self.llm_args.model_kwargs is not None and "quantization_config" in self.llm_args.model_kwargs:
             logger.info(
                 f"Update hf_quant_config from model_kwargs: quantization_config={self.llm_args.model_kwargs['quantization_config']} (previous value: {hf_quant_config})"
