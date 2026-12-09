@@ -3076,7 +3076,9 @@ def test_mistral_large4_default_target_sm103_fallbacks_without_switch(mode, with
     ],
     ids=["dep4_lm_head_tp_sm107", "tp4_moetp2_ep2_sm107"],
 )
-def test_mistral_large4_default_target_sm107_fallbacks_raise_no_target(monkeypatch, mapping, detail):
+def test_mistral_large4_default_target_sm107_fallbacks_raise_no_target(
+    monkeypatch, mapping, detail
+):
     """The sm_107 forms of the fallback layouts are not validated for the default target and raise
     NoTarget saying so (under auto, modeling_v2_resolve returns None; under require, ValueError)."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))

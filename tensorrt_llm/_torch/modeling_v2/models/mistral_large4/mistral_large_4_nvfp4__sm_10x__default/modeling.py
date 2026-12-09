@@ -271,9 +271,7 @@ def _layer_views(core: "MistralLarge4DefaultModelingV2") -> list[SimpleNamespace
                 fc1_s=w[p + "fc1_s"],
                 fc2_w=w[p + "fc2_w"],
                 fc2_s=w[p + "fc2_s"],
-                **vars(
-                    _moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])
-                ),
+                **vars(_moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])),
             )
         layers.append(
             SimpleNamespace(
@@ -510,7 +508,9 @@ class MistralLarge4DefaultModelingV2(DecoderModel):
         self._max_ctx_len = md.max_seq_len
         # The indexer's prefill logits budget and the held context workspace's rows, from the
         # engine's max_num_tokens, max_num_requests, max_seq_len and runtime features.
-        ceiling = _PREFILL_LOGITS_CEILING_DP if self.enable_attention_dp else _PREFILL_LOGITS_CEILING_TP
+        ceiling = (
+            _PREFILL_LOGITS_CEILING_DP if self.enable_attention_dp else _PREFILL_LOGITS_CEILING_TP
+        )
         self.prefill_logits_budget = _prefill_logits_budget(
             md.max_num_tokens, md.max_seq_len, ceiling
         )
@@ -749,11 +749,7 @@ class _MistralLarge4TargetBase:
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, **attn_kw)
             residual = torch.add(residual, self._linear_fp8(attn_out, L.wo, L.wo_s))
             o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
-            mlp = (
-                self._dense_mlp(o, L)
-                if L.moe is None
-                else self._moe_dp(o, L, padded, pad_rows)
-            )
+            mlp = self._dense_mlp(o, L) if L.moe is None else self._moe_dp(o, L, padded, pad_rows)
             residual = torch.add(residual, mlp)
             x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
         return x

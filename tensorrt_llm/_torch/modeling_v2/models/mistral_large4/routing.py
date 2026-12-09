@@ -289,9 +289,7 @@ def route(
         and mapping.moe_ep_size == 2
         and not mapping.enable_attention_dp
     )
-    default_core_ok = (
-        shape == _SHAPE and layers and math_ok and nvfp4 and spec_config is None
-    )
+    default_core_ok = shape == _SHAPE and layers and math_ok and nvfp4 and spec_config is None
     # Validation switch: when TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET=1 on every rank, sm_103
     # 4-rank tp4, tep4 and dep4 deployments (speculation off) go to the unified default target
     # ahead of the per-layout branches. Unset, routing below is unchanged for the six targets.
@@ -406,11 +404,7 @@ def route(
     # Fallback (switch unset): after the six per-layout targets, route the validated sm_103
     # 4-rank layouts they refuse (speculation off) to the unified default target. sm_107 is not
     # validated for the default target and falls through to NoTarget.
-    if (
-        compute_capability == (10, 3)
-        and (dep4_lm_head_tp or tp4_moetp2_ep2)
-        and default_core_ok
-    ):
+    if compute_capability == (10, 3) and (dep4_lm_head_tp or tp4_moetp2_ep2) and default_core_ok:
         # One line on purpose: the claims suite reads the routed targets off
         # `from .<target>.modeling import <Class>` lines.
         # fmt: off
