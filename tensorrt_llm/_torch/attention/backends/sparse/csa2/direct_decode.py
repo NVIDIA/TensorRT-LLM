@@ -648,6 +648,58 @@ def _kernel_type():
         )
 
     @dsl_user_op
+    def quantize_e4m3_bf16x2(
+        w: Int32, inv_scale: Float32, scale: Float32, scaled: bool, *, loc=None, ip=None
+    ) -> Int32:
+        """Both BF16 halves of ``w`` rounded RN/satfinite to E4M3 at ``scale`` (power of two)
+        and widened back to BF16: ``E4M3(x * inv_scale) * scale``."""
+        if scaled:
+            return Int32(
+                asm(
+                    T.i32(),
+                    [
+                        Int32(w).ir_value(loc=loc, ip=ip),
+                        Float32(inv_scale).ir_value(loc=loc, ip=ip),
+                        Float32(scale).ir_value(loc=loc, ip=ip),
+                    ],
+                    "{\n\t.reg .b32 lo_u, hi_u, h;\n\t.reg .f32 f0, f1;\n\t"
+                    ".reg .b16 q8, h0, h1;\n\t"
+                    "shl.b32 lo_u, $1, 16;\n\tand.b32 hi_u, $1, 0xffff0000;\n\t"
+                    "mov.b32 f0, lo_u;\n\tmov.b32 f1, hi_u;\n\t"
+                    "mul.rn.f32 f0, f0, $2;\n\tmul.rn.f32 f1, f1, $2;\n\t"
+                    "cvt.rn.satfinite.e4m3x2.f32 q8, f1, f0;\n\t"
+                    "cvt.rn.f16x2.e4m3x2 h, q8;\n\t"
+                    "mov.b32 {h0, h1}, h;\n\t"
+                    "cvt.f32.f16 f0, h0;\n\tcvt.f32.f16 f1, h1;\n\t"
+                    "mul.rn.f32 f0, f0, $3;\n\tmul.rn.f32 f1, f1, $3;\n\t"
+                    "cvt.rn.bf16x2.f32 $0, f1, f0;\n\t}",
+                    "=r,r,f,f",
+                    side_effects=False,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(w).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b32 lo_u, hi_u, h;\n\t.reg .f32 f0, f1;\n\t"
+                ".reg .b16 q8, h0, h1;\n\t"
+                "shl.b32 lo_u, $1, 16;\n\tand.b32 hi_u, $1, 0xffff0000;\n\t"
+                "mov.b32 f0, lo_u;\n\tmov.b32 f1, hi_u;\n\t"
+                "cvt.rn.satfinite.e4m3x2.f32 q8, f1, f0;\n\t"
+                "cvt.rn.f16x2.e4m3x2 h, q8;\n\t"
+                "mov.b32 {h0, h1}, h;\n\t"
+                "cvt.f32.f16 f0, h0;\n\tcvt.f32.f16 f1, h1;\n\t"
+                "cvt.rn.bf16x2.f32 $0, f1, f0;\n\t}",
+                "=r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
     def swa_decode4_x2(w: Int32, scale: Float32, *, loc=None, ip=None):
         """``swa_decode4`` with its scale multiplies paired as ``mul.rn.f32x2`` (same products)."""
         out = asm(
@@ -1142,13 +1194,16 @@ def _kernel_type():
             # SWA rows carry UE8M0 scales per 32 channels (528 B) or are E4M3(x / 2**e) (512 B).
             self.swa_scaled = swa_scaled
             self.swa_scale_exponent = 0 if swa_scaled else swa_scale_exponent
-            # ``saturate`` (PrimTS): the operands are clamped where PrimTS's packed kernels round
-            # them RN/satfinite to E4M3: MAIN keys at 448 * 2**e in the SWA rows' domain, scaled
-            # SWA records at 448 (swa_fp8 rows are E4M3 already), and the RoPE'd query at
-            # 448 * 2**q_scale_exponent. BF16 pairs, 0 for no clamp.
+            # ``saturate`` (PrimTS): the operands match PrimTS's packed kernels' E4M3 domain:
+            # MAIN keys clamped at 448 * 2**e in the SWA rows' domain, scaled SWA records clamped
+            # at 448 (swa_fp8 rows are E4M3 already), and the RoPE'd query rounded RN/satfinite to
+            # E4M3 at 2**q_scale_exponent and widened back to BF16. BF16 pairs, 0 for no clamp.
             self.main_limit = _bf16_pair(448.0 * 2.0**self.swa_scale_exponent) if saturate else 0
             self.swa_limit = _bf16_pair(448.0) if saturate and swa_scaled else 0
-            self.q_limit = _bf16_pair(448.0 * 2.0**q_scale_exponent) if saturate else 0
+            self.q_quantize = saturate
+            self.q_scale_exponent = q_scale_exponent if saturate else 0
+            self.q_inv_scale = 2.0**-self.q_scale_exponent
+            self.q_scale = 2.0**self.q_scale_exponent
             self.inputs_ready = inputs_ready
             self.main_ready = main_ready and main_width > 0
             self.keys_as_m = keys_as_m
@@ -1926,7 +1981,7 @@ def _kernel_type():
                     self._store_coefs(tidx, sSink, sRope, sink_v, rope_v)
                 cp_async_wait_all()
                 cute.arch.sync_threads()
-                if const_expr(self.q_rope or self.q_limit != 0):
+                if const_expr(self.q_rope or self.q_quantize):
                     self._prepare_query(tidx, q_addr, sRope)
                     cute.arch.sync_threads()
                 self._part(
@@ -2074,7 +2129,7 @@ def _kernel_type():
             if const_expr(self.rows_out):
                 if tidx == 0:
                     bulk_store_global(image_src, k_addr, cta_image_bytes)
-            if const_expr((self.q_rope or self.q_limit != 0) and not self.pre_main):
+            if const_expr((self.q_rope or self.q_quantize) and not self.pre_main):
                 self._prepare_query(tidx, q_addr, sRope)
                 cute.arch.sync_threads()
             if const_expr(self.keys_as_m):
@@ -2604,13 +2659,21 @@ def _kernel_type():
             return bf16_pair(v0 * inv, v1 * inv), bf16_pair(v2 * inv, v3 * inv)
 
         @cute.jit
+        def _quantize_q_pair(self, word):
+            if const_expr(self.q_scale_exponent != 0):
+                return quantize_e4m3_bf16x2(
+                    word, Float32(self.q_inv_scale), Float32(self.q_scale), True
+                )
+            return quantize_e4m3_bf16x2(word, Float32(1.0), Float32(1.0), False)
+
+        @cute.jit
         def _prepare_query(self, tidx, q_addr, sRope):
-            """The query's RoPE (``q_rope``) and clamp (``q_limit``), in shared memory. The clamp
-            of the rotated channels follows their rotation; the other channels are clamped by
+            """The query's RoPE (``q_rope``) and E4M3 rounding (``q_quantize``), in shared memory.
+            The rotated channels are rounded after their rotation; the other channels are rounded by
             other stores, so one barrier after this call orders both."""
             if const_expr(self.q_rope):
                 self._rope_query(tidx, q_addr, sRope)
-            if const_expr(self.q_limit != 0):
+            if const_expr(self.q_quantize):
                 # Chunks of 16 bytes, 64 per head; with RoPE the last 8 hold the rotated channels.
                 plain_chunks: cutlass.Constexpr = 56 if self.q_rope else 64
                 for i in cutlass.range_constexpr(ceil_div(self.q_heads * 64, _THREADS)):
@@ -2620,12 +2683,13 @@ def _kernel_type():
                             addr = q_addr + (c // 64) * _KEY_ROW + (c % 64) * 16
                             for w in cutlass.range_constexpr(4):
                                 word = ld_shared_b32(addr + 4 * w)
-                                st_shared_b32(addr + 4 * w, clamp_bf16x2(word, self.q_limit))
+                                st_shared_b32(addr + 4 * w, self._quantize_q_pair(word))
 
         @cute.jit
         def _rope_query(self, tidx, q_addr, sRope):
             """The query's interleaved RoPE on its last 64 channels, in shared memory, as
-            mla_rope_inplace computes it (FP32, one BF16 rounding), clamped to ``q_limit``."""
+            mla_rope_inplace computes it (FP32, one BF16 rounding), rounded to PrimTS's E4M3 Q
+            when ``q_quantize`` is set."""
             rope_n: cutlass.Constexpr = ceil_div(self.q_heads * 32, _THREADS)
             for i in cutlass.range_constexpr(rope_n):
                 pair = tidx + _THREADS * i
@@ -2637,8 +2701,8 @@ def _kernel_type():
                 x = fma_rn(c, a, -mul_rn(sn, b))
                 y = fma_rn(sn, a, mul_rn(c, b))
                 word = bf16_pair(x, y)
-                if const_expr(self.q_limit != 0):
-                    word = clamp_bf16x2(word, self.q_limit)
+                if const_expr(self.q_quantize):
+                    word = self._quantize_q_pair(word)
                 st_shared_b32(addr, word)
 
     return DirectSparseDecode
@@ -2712,8 +2776,8 @@ def direct_sparse_decode(
 
     ``saturate`` attends the operands as PrimTS's packed kernels see them: MAIN clamped to
     ``±448 * 2**e`` (``e`` the swa_fp8 storage exponent, 0 with scaled SWA records), scaled SWA
-    records to ``±448`` and the RoPE'd query to ``±448 * 2**e_q`` (``q_fp8_scale_exponent``),
-    where those kernels round them RN/satfinite to E4M3.
+    records to ``±448`` and the RoPE'd query rounded RN/satfinite to E4M3 at ``2**e_q``
+    (``q_fp8_scale_exponent``) and widened back to BF16, matching both saturation and underflow.
     """
     import cuda.bindings.driver as cuda
     import cutlass
