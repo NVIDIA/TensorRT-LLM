@@ -35,10 +35,10 @@ from .kernel import PingPongAttention
 from .tuning import tuning
 
 
-def split_plan(s: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
+def split_plan(s: int, sk: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
     """Return (work units, units of the main launch, KV pieces per unit of the split launch) at this shape."""
     n_units = ((s + 255) // 256) * h * b
-    n_kv = key_tiles(s)
+    n_kv = key_tiles(sk)
     n_full = (n_units // sm_count) * sm_count
     rem = n_units - n_full
     n_parts = 1
@@ -52,14 +52,14 @@ def split_plan(s: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
     return n_units, n_full, n_parts
 
 
-def scratch(b: int, s: int, h: int, sm_count: int) -> Layout:
+def scratch(b: int, s: int, sk: int, h: int, sm_count: int) -> Layout:
     """Return the merge scratch of the split launch at this shape, name -> (dtype, shape); empty without one.
 
     A merge slot is a (tail unit, KV piece, O tile) triple. The pieces write its unnormalized O rows and (anchor, row
     sum) pairs before they are read. The word of a unit's first slot of a tile counts the pieces that published the
     tile; it must be zero when the launch starts (the piece that merges zeroes it again).
     """
-    n_units, n_full, n_parts = split_plan(s, h, b, sm_count)
+    n_units, n_full, n_parts = split_plan(s, sk, h, b, sm_count)
     n_slots = (n_units - n_full) * n_parts * 2
     if not n_slots:
         return {}
@@ -112,6 +112,7 @@ def _make_args(
     v_mean: torch.Tensor,
     o: torch.Tensor,
     s: int,
+    sk: int,
     h: int,
     b: int,
     score_scale: torch.Tensor,
@@ -128,6 +129,7 @@ def _make_args(
         gmem_ptr(cutlass.BFloat16, v_mean),
         gmem_ptr(cutlass.BFloat16, o),
         Int32(s),
+        Int32(sk),
         Int32(h),
         Int32(b),
         Int64(score_scale.data_ptr()),
@@ -170,10 +172,11 @@ def run(
         gmem_ptr(cutlass.Float8E4M3FN, k_sf),
     )
     b, s, h, _ = q4.shape
+    sk = k4.shape[1]
     dev = q4.device
     stream = current_stream(dev)
     sm_count = num_sms(dev)
-    _, n_full, n_parts = split_plan(s, h, b, sm_count)
+    _, n_full, n_parts = split_plan(s, sk, h, b, sm_count)
 
     def make_args(n_parts=1, ws=None):
         return _make_args(
@@ -182,6 +185,7 @@ def run(
             v_mean,
             o,
             s,
+            sk,
             h,
             b,
             score_scale,

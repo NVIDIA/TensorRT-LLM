@@ -84,7 +84,7 @@ def workspace_size(
     b: int, s: int, h: int, device: torch.device | str, pv: str, rank: tuple[int, int], bases: str
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, PV format, rank and bases on `device`."""
-    return workspace_bytes(_KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device)))
+    return workspace_bytes(_KERNELS[pv].layout(b, s, s, h, rank, bases, num_sms(device)))
 
 
 def prepare(
@@ -104,7 +104,7 @@ def prepare(
     """
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device))
+    layout = kernel.layout(b, s, k.shape[1], h, comp.rank, comp.bases, num_sms(q.device))
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)

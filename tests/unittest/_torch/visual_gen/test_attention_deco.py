@@ -201,7 +201,7 @@ def _multi_launch_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int,
     sms = num_sms(device)
     if deco_attention.target.kernel_family() == "tcgen05":
         seq_len, num_heads = 256 * (sms // 4 + 1), 8
-        plan = _split_plan("tcgen05.fp8pv")(seq_len, num_heads, 1, sms)
+        plan = _split_plan("tcgen05.fp8pv")(seq_len, seq_len, num_heads, 1, sms)
         units, main_units, pieces = plan
         tail_units = units % sms
         assert units >= 2 * sms and tail_units > 0, (plan, sms)

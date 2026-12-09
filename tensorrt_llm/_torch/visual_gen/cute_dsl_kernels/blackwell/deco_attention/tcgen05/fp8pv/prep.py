@@ -80,16 +80,34 @@ def _launch_chain(
     rank, separate, eig, two_row_sets, rows_mode, pdl, grams = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, S, H = (Int32(n) for n in q.shape[:3])
+    SK = Int32(k.shape[1])
     BH = B * H
     NB = (S + (KEY_TILE - 1)) // KEY_TILE
-    v_units = B * ((S + (V_BLOCK - 1)) // V_BLOCK)
-    ntiles = BH * NB * 2
+    NBK = (SK + (KEY_TILE - 1)) // KEY_TILE
+    v_units = B * ((SK + (V_BLOCK - 1)) // V_BLOCK)
+    ntiles = BH * (NB + NBK)
     min_prod = HEAD_DIM * 2.0**MIN_SCORE_LOG2
     with_lens = rows_mode is not None
     clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
     if eig:
         NQ = Int32(rows_q.shape[-1])
-        eig_args = (q, k, rows_q, rows_k, hadamard, ut_q, S, H, QP, KP, NQ, NK, gram_weight, lens)
+        eig_args = (
+            q,
+            k,
+            rows_q,
+            rows_k,
+            hadamard,
+            ut_q,
+            S,
+            SK,
+            H,
+            QP,
+            KP,
+            NQ,
+            NK,
+            gram_weight,
+            lens,
+        )
         eig_kernel(
             *eig_args, eig_directions(rank), rows_mode, two_row_sets, separate, grams
         ).launch(
@@ -98,8 +116,8 @@ def _launch_chain(
             use_pdl=pdl,
             stream=stream,
         )
-    vs = v_scan_kernel(v, v_mean, gmax, S, H, VP, NB, v_units, v_counted, lens, with_lens)
-    ve = v_encode_kernel(v, v8, v_mean, gmax, S, H, VP, NB, v_units, lens, with_lens)
+    vs = v_scan_kernel(v, v_mean, gmax, SK, H, VP, NBK, v_units, v_counted, lens, with_lens)
+    ve = v_encode_kernel(v, v8, v_mean, gmax, SK, H, VP, NBK, v_units, lens, with_lens)
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
@@ -129,10 +147,10 @@ def _launch_chain(
         op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
     )
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, q_sfv, k_sfv, gmax)
-    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, separate)
+    qkp = qk_kernel(*qk_args, S, SK, H, NB, NBK, ntiles, lens, rank, with_lens, separate)
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     encode_kernel(
-        q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank
+        q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, BH * NBK, v8_scale, min_prod, rank
     ).launch(grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream)
 
 
@@ -227,10 +245,10 @@ def _ffi_tensor(t: torch.Tensor) -> cute.Tensor:
 _HOST_OPERANDS = ("q4", "k4", "q_sf", "k_sf", "score_scale", "v8", "v_mean", "v8_scale")
 
 
-def scratch(B: int, S: int, H: int, rank: tuple[int, int], bases: str) -> Layout:
+def scratch(B: int, S: int, SK: int, H: int, rank: tuple[int, int], bases: str) -> Layout:
     """Return the scratch of the chain at this shape, rank and bases, name -> (dtype, shape); every call rewrites it
     first, except uT under a caller's basis."""
-    NB = key_tiles(S)
+    NB, NBK = key_tiles(S), key_tiles(SK)
     atoms = qk_scale_atoms(qk_channels(rank))
     directions = eig_directions(rank)
     return {
@@ -248,7 +266,7 @@ def scratch(B: int, S: int, H: int, rank: tuple[int, int], bases: str) -> Layout
             else {}
         ),
         "q_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
-        "k_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
+        "k_sfv": (torch.bfloat16, (B, H, NBK, atoms, 512)),
     }
 
 
@@ -276,7 +294,8 @@ def run(
       rows. With a caller's basis or rank (0, 0) it is not launched.
     """
     B, S, H, _ = q.shape
-    NB = key_tiles(S)
+    SK = k.shape[1]
+    NB, NBK = key_tiles(S), key_tiles(SK)
     dev = q.device
     nsm = num_sms(dev)
     BH = B * H
@@ -303,12 +322,12 @@ def run(
     # the device's); a larger one on every SM.
     eig_ctas = BH * (2 if separate else 1) if eig else 0
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
-    v_sms = free if eig_ctas < nsm and B * S * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
-    v_grid = min(V_CTAS_PER_SM * v_sms, B * ((S + V_BLOCK - 1) // V_BLOCK))
+    v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
+    v_grid = min(V_CTAS_PER_SM * v_sms, B * ((SK + V_BLOCK - 1) // V_BLOCK))
     # a V scan on SMs that also hold eigensolver CTAs takes its work from the counter of the call (v_pass.py)
     v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
-    qgrid = min(nsm, BH * NB * 2)
-    egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * NB)
+    qgrid = min(nsm, BH * (NB + NBK))
+    egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, buffers["q_sfv"], buffers["k_sfv"])
     sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk)
