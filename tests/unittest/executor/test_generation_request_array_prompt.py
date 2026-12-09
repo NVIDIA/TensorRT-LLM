@@ -184,7 +184,7 @@ def test_list_and_relayed_prompts_reach_the_worker_as_the_same_bytes():
 
 
 def test_server_prompt_length_does_not_build_the_list():
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.serve.openai_server import _num_prompt_tokens
 
     ids = _ids()
@@ -199,7 +199,7 @@ def test_server_prompt_length_does_not_build_the_list():
 
 
 def test_prompt_logprobs_read_the_relayed_ids():
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 
     ids = _ids()
     req = GenerationRequest(
@@ -214,7 +214,7 @@ def test_prompt_logprobs_read_the_relayed_ids():
 
 def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
 
     ids = _ids().tolist()
@@ -284,7 +284,7 @@ def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read):
 
 def test_postprocessed_response_counts_the_prompt_without_building_the_list():
     from tensorrt_llm.executor.postproc_worker import PostprocWorker
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.metrics import MetricNames
 
     ids = _ids()
@@ -328,7 +328,7 @@ def test_a_request_keeps_the_wire_encoding_only_when_asked(request_type):
 
 @pytest.mark.parametrize("keep", [False, True])
 def test_the_executor_passes_the_keep_flag_to_the_request(keep):
-    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
     submitted = []
     executor = SimpleNamespace(
@@ -344,7 +344,7 @@ def test_the_executor_passes_the_keep_flag_to_the_request(keep):
 
 @pytest.mark.parametrize("keep", [False, True])
 def test_the_llm_passes_the_keep_flag_to_the_executor(keep):
-    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, RequestOutput
 
     received = []

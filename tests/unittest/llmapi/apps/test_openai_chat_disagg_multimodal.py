@@ -294,7 +294,7 @@ def test_a_base64_prompt_with_media_reaches_the_executor_as_ints(
     ints. LLaVA-Next's expansion stands in for every processor that expands
     token ids.
     """
-    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
     from tensorrt_llm.sampling_params import SamplingParams
 
     client, captured = route_client
