@@ -1474,7 +1474,7 @@ def launch(
     _w768 = (
         os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
         and width > MAX_WIDTH
-        and rows >= 192
+        and rows >= _TOPK_WIDE768_MIN_ROWS
         and 768 >= block_topk
     )
     context = False if _w768 else (bool(context) and takes_context(scores, block_topk))

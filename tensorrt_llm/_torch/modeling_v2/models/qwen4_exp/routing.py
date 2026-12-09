@@ -45,7 +45,11 @@ _LAYOUTS = {
 #: served as well, with the dep8 transport and decode forms; a form keyed on dep8's expert window
 #: declines there as it does at any other size. Read at routing.
 DEP16_ENV = "TRTLLM_QWEN4_EXP_DEP16"
+#: Off by default (experiment). Set to 1 to route 32-rank attention-DP / EP32 (16 experts a rank,
+#: eight GB300 trays in one NVLink domain); read once at routing.
 DEP32_ENV = "TRTLLM_QWEN4_EXP_DEP32"
+#: Off by default (experiment). Set to 1 to route 8-rank TEP8 (attention TP8 + EP8 across two
+#: GB300 trays in one NVLink domain); read once at routing.
 TEP8_ENV = "TRTLLM_QWEN4_EXP_TEP8"
 
 

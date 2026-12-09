@@ -454,18 +454,34 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
     return idx.transpose(0, 1).reshape(-1)
 
 
+def resolve_dep_cutedsl_moe(dp_size: int) -> bool:
+    """Resolve once at model load whether DEP CuTeDSL MoE weights/runners are used.
+
+    Checks SM103 capability when CUDA is available so SM107 never materializes CuTeDSL-only
+    weights when its fast path is SM103-only.
+    """
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip().lower()
+    if raw:
+        want = raw in ("1", "true", "yes", "on")
+    else:
+        a2a = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "").strip().lower()
+        want = dp_size in (16, 32) and a2a in ("", "fp4")
+    if not want:
+        return False
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 3):
+        return False
+    return True
+
+
 def _use_cutedsl_weights(d) -> bool:
     if getattr(d, "force_trtllm_gen", False):
         return False
     if d.trunk_moe_backend == "CUTEDSL":
         return True
-    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip()
-    if raw:
-        return raw == "1"
-    a2a = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "").strip().lower()
-    if a2a in ("0", "off", "false", "no"):
-        return False
-    return getattr(d, "dp_size", 1) in (16, 32) and a2a in ("", "fp4")
+    resolved = getattr(d, "dep_cutedsl_moe", None)
+    if resolved is not None:
+        return bool(resolved)
+    return resolve_dep_cutedsl_moe(getattr(d, "dp_size", 1))
 
 
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
@@ -1913,6 +1929,9 @@ def rank_dims(
         # --- MoE ---
         moe_ep_size=mapping.moe_ep_size,
         dp_size=mapping.tp_size if mapping.enable_attention_dp else 1,
+        dep_cutedsl_moe=resolve_dep_cutedsl_moe(
+            mapping.tp_size if mapping.enable_attention_dp else 1
+        ),
         num_experts=num_experts,
         physical_experts=physical_experts,
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",

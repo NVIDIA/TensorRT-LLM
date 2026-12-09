@@ -169,18 +169,19 @@ def preload_core_fc12(core, max_g_served: int | None = None, max_m_hint: int = 1
     in_place = (
         in_place_env and not dual_copy and max_g_served is not None and max_g_served < gate_max
     )
+    # Pre-allocate runner workspace BEFORE mutating any layer weight in-place so an allocation
+    # failure or invalid MMA N setting never leaves half-repacked weights behind.
+    L0 = layers[0]
+    dev = L0.fc1_w.device
+    inter = L0.fc1_w.shape[1] // 2
+    mma_n = int(_FC12_N_ENV) if _FC12_N_ENV else 128
+    runner = _get_runner(core, dev, mma_n=mma_n, tile=128)
+    runner.ensure_workspace(max(max_m_hint, 16384), inter, core.hidden, dev, num_layers=len(layers))
     for L in layers:
         if getattr(L, "fc1_w", None) is not None and getattr(L, "fc1_s", None) is not None:
             _repack_layer_fc1(core, L, core.hidden, in_place=in_place)
     core._fc12_in_place = in_place
     core._fc12_preloaded = True
-    # Pre-allocate runner workspace up to max_m_hint so graph capture NEVER allocates.
-    L0 = layers[0]
-    dev = L0.fc1_w.device
-    inter = L0.fc1_w.shape[1] // 2
-    mma_n = int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", "128"))
-    runner = _get_runner(core, dev, mma_n=mma_n, tile=128)
-    runner.ensure_workspace(max(max_m_hint, 16384), inter, core.hidden, dev, num_layers=len(layers))
     return True
 
 

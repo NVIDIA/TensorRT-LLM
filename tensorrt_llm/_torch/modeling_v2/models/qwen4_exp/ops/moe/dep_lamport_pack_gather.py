@@ -59,7 +59,6 @@ from tensorrt_llm._torch.kernels.blackwell import moe_route_front as _mrf
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_round_trip as _rt
 
-_SKIP_OWNK_EARLY_REL = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V3", "0") == "1"
 _ALIGN = _rt._ALIGN
 _PING_PONG = _rt._PING_PONG
 #: Two marker lanes in one word.
@@ -244,8 +243,7 @@ def _pack_kernel(
     bdim, _, _ = cute.arch.block_dim()
     # The routing front behind it may be scheduled now; its own wait holds it until this grid has
     # completed. This grid is no PDL launch: everything before it has completed.
-    if const_expr(not (OWNK and _SKIP_OWNK_EARLY_REL)):
-        cute.arch.griddepcontrol_launch_dependents()
+    cute.arch.griddepcontrol_launch_dependents()
     cv: cutlass.Constexpr = HIDDEN // 32
     sv: cutlass.Constexpr = HIDDEN // 256
     lv: cutlass.Constexpr = 3 if OWNK else EXPERTS // 8

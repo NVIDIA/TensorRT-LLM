@@ -1047,6 +1047,10 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         if variant.get("dp_rows"):
             env["TRTLLM_QWEN4_EXP_DP_GQA_MIN_REQUESTS"] = "2"
             env["TRTLLM_QWEN4_EXP_DP_TOPK_CLUSTER_ROWS"] = "256"
+            if not variant.get("dp_bitmap"):
+                # Keep dep4_fp8_kv_dp_rows distinct from dep4_fp8_kv_dp_bitmap so grouped_cute is covered.
+                env["TRTLLM_QWEN4_EXP_DP_GQA_BITMAP"] = "0"
+                env["TRTLLM_QWEN4_EXP_DP_DRAFT_GQA_GROUPED1"] = "0"
         if variant.get("dp_bitmap"):
             env["TRTLLM_QWEN4_EXP_DP_GQA_BITMAP"] = "1"
             env["TRTLLM_QWEN4_EXP_DP_DRAFT_GQA_GROUPED1"] = "1"

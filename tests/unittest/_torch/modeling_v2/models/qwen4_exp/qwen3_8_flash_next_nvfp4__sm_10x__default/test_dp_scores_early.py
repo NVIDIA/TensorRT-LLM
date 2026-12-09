@@ -31,7 +31,7 @@ def _core(**over):
 @pytest.mark.parametrize(
     "value, dp, fp8, pdl, engaged, warned",
     [
-        (None, True, True, True, True, 0),
+        (None, True, True, True, False, 0),
         ("0", True, True, True, False, 0),
         ("1", True, True, True, True, 0),
         ("1", False, True, True, False, 1),
