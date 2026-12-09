@@ -126,7 +126,9 @@ class DecoderMetadata:
             max_total_draft_tokens=self._config.max_total_draft_tokens,
             enable_ragged_verification=self._ragged_verification_enabled,
         )
-        if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
+        if kv_cache_manager is not None and getattr(
+            kv_cache_manager, "keeps_recurrent_state", False
+        ):
             self.attn_metadata.mamba_chunk_size = getattr(
                 config, "chunk_size", self.attn_metadata.mamba_chunk_size
             )

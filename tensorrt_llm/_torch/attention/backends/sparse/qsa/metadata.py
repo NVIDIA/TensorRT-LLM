@@ -462,6 +462,9 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         not None), its block-offset copy and QSA unscale in one launch (``triton_qsa_copy_block_offsets``),
         where its copy is ``KVCacheManagerV2``'s plain one. The key is then recorded, so the parent skips its
         own copy of that table. Returns, per manager (target, draft), whether its table was taken here."""
+        if getattr(self, "beam_width", 1) != 1:
+            self._precomputed_steady_block_table_keys = None
+            return False, False
         managers = (self.kv_cache_manager, self.draft_kv_cache_manager)
         offsets = (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets)
         tables = (
@@ -480,9 +483,6 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         taken = [False, False]
         precomputed: list = [None, None]
         has_pre = False
-        if getattr(self, "beam_width", 1) != 1:
-            self._precomputed_steady_block_table_keys = None
-            return False, False
         plain_cache = getattr(self, "_plain_copy_cache", None)
         if plain_cache is None:
             plain_cache = {}

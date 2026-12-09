@@ -236,6 +236,14 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
 
     # Its QSA side buffers and get_buffers override do not support mixed-precision KV.
     _supports_mixed_precision_kv = False
+    # Safe defaults for unit-test stubs constructed via object.__new__ without __init__.
+    _hot_compact_index: bool = False
+    _qsa_tail_num_layers: int = 0
+    _qsa_tail_host_layer_id: Optional[int] = None
+    _qsa_tail_k: Optional[torch.Tensor] = None
+    _qsa_tail_pos: Optional[torch.Tensor] = None
+    _inforward_stage_qsa_tail_k: Optional[torch.Tensor] = None
+    _inforward_stage_qsa_tail_pos: Optional[torch.Tensor] = None
     mamba_metadata_cls = GDNMambaMetadata
     _replay_region: GDNReplayRegion | None = None
     _context_only = False
