@@ -2587,15 +2587,74 @@ def test_touching_items_are_cut_by_the_declared_framing(ids, refs, lengths, star
     sound = (27, 28, 29) if 27 in ids else (None, None, None)
     processor._sound_context_token_id = sound[0]
     processor._sound_start_token_id, processor._sound_end_token_id = sound[1:]
+    processor.video_pruning_rate = 0.0
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
 
     placed = processor.find_mm_item_positions(ids, refs, metadata)
     assert placed is not None
     assert placed[1].multimodal_positions == starts
     assert placed[1].multimodal_lengths == [b - a for a, b in zip(starts, [*starts[1:], len(ids)])]
-    # A closing token typed between the two items belongs to neither.
+    # A closing token typed between the two items belongs to neither and stays text.
     cut = starts[1]
-    assert processor.find_mm_item_positions([*ids[:cut], 20, *ids[cut:]], refs, metadata) is None
+    typed = processor.find_mm_item_positions([*ids[:cut], 20, *ids[cut:]], refs, metadata)
+    assert typed[1].multimodal_positions == [starts[0], *(start + 1 for start in starts[1:])]
+    assert typed[1].multimodal_lengths == placed[1].multimodal_lengths
+
+
+@pytest.mark.parametrize(
+    "ids,refs,lengths,runs",
+    [
+        # <img> typed directly before and after one image, </img> apart from it.
+        ([19, 19, 18, 18, 20, 19, 5, 20], [("image", 0)], [2], [[(1, 4)]]),
+        # </img> typed before two touching images, <img> apart between two images.
+        (
+            [20, 19, 18, 20, 19, 18, 18, 20],
+            [("image", 0), ("image", 1)],
+            [1, 2],
+            [[(1, 3)], [(4, 4)]],
+        ),
+        (
+            [19, 18, 20, 5, 19, 5, 19, 18, 20],
+            [("image", 0), ("image", 1)],
+            [1, 1],
+            [[(0, 3)], [(6, 3)]],
+        ),
+        # <img> typed before and <so_end> after touching items of two modalities.
+        (
+            [19, 19, 18, 20, 28, 27, 29, 29],
+            [("image", 0), ("audio", 0)],
+            [1, 1],
+            [[(1, 3)], [(4, 3)]],
+        ),
+        # <img> typed before the frame label (5) of a video that touches an image.
+        (
+            [19, 5, 19, 18, 18, 20, 19, 18, 20],
+            [("video", 0), ("image", 0)],
+            [2, 1],
+            [[(2, 4)], [(6, 3)]],
+        ),
+        # </img> typed after a video of two frames.
+        ([5, 19, 18, 20, 5, 19, 18, 20, 20], [("video", 0)], [2], [[(1, 3), (5, 3)]]),
+    ],
+)
+def test_typed_framing_token_stays_out_of_the_item(ids, refs, lengths, runs):
+    processor = object.__new__(NemotronHMultimodalInputProcessor)
+    processor._config = SimpleNamespace(llm_config=SimpleNamespace(vocab_size=1000))
+    processor.img_context_token_id = 18
+    processor._img_start_token_ids, processor._img_end_token_ids = [19], [20]
+    processor._sound_context_token_id = 27
+    processor._sound_start_token_id, processor._sound_end_token_id = 28, 29
+    processor.video_pruning_rate = 0.0
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
+
+    spans = processor.find_mm_item_positions(ids, refs, metadata)[1]
+    flat = list(zip(spans.multimodal_run_positions, spans.multimodal_run_lengths))
+    bounds = spans.multimodal_item_run_cu_offsets
+    # Each item owns its own (start, length) runs; a typed token is in none of them.
+    assert [flat[a:b] for a, b in zip(bounds, bounds[1:])] == runs
+    # The offsets of the framing tokens count within the item runs.
+    owned = [p for start, size in flat for p in range(start, start + size)]
+    assert spans.special_token_offsets == [n for n, p in enumerate(owned) if ids[p] not in (18, 27)]
 
 
 def test_tokenized_image_and_video_preserve_prompt_order():

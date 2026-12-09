@@ -378,11 +378,28 @@ class BaseMultimodalInputProcessor(ABC):
     ) -> dict[str, tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]]:
         """Return the token IDs that open and close one item of each modality.
 
-        The item search reads them only where two items of a request with
-        more than one modality touch and nothing else gives their boundary. It
-        cuts there when the tokens between the two items are exactly one
-        closing of the left item and one opening of the right one. The default
-        declares none.
+        The item search reads the declaration for a prompt that holds
+        multimodal special tokens when the processor gave no run counts. An
+        item of a declared modality then runs from one opening directly before
+        its first embedding slot to one closing directly after its last one,
+        also where it touches another declared item. A framing token outside
+        the bounds, such as one typed into the text, stays text.
+
+        A declaration must meet these conditions, which the search does not
+        check:
+
+        - Every declared token is also in ``get_mm_special_token_ids()``.
+        - Each sequence is non-empty.
+        - No item starts or ends with a framed part that holds no embedding
+          slot. Leave such a modality undeclared.
+        - The item order and the lengths that the processor publishes describe
+          the items in the order it expanded them.
+
+        An item is not placed when no declared opening stands directly before
+        its first slot or no declared closing directly after its last one, or
+        when declared sequences of different lengths match on one side. One
+        image whose bounds enclose a run of framing tokens without an
+        embedding slot is still not placed. The default declares none.
 
         Returns:
             ``{modality: (openings, closings)}``, each a sequence of ID sequences.
@@ -483,6 +500,9 @@ class BaseMultimodalInputProcessor(ABC):
                 zip(item_metadata.item_refs,
                     item_metadata.output_embedding_lengths))
 
+        # The producer's run counts already give each item its framing.
+        framing = (self.get_mm_framing_token_ids()
+                   if framed and item_run_cu_offsets is None else {})
         items = []
         for token, refs in groups.items():
             if not ordered and len({ref[0] for ref in refs}) > 1:
@@ -519,7 +539,10 @@ class BaseMultimodalInputProcessor(ABC):
                 for neighbor, count in enumerate(ends[:-1], 1):
                     left, right = int(indices[count - 1]), int(indices[count])
                     cut = right
-                    if right > left + 1:
+                    # Two items with declared framing are bounded by it below.
+                    if right > left + 1 and not (
+                            framing and refs[neighbor - 1][0] in framing
+                            and refs[neighbor][0] in framing):
                         # Framing tokens between embedding slots belong to the
                         # occurrences on either side of the intervening text.
                         gaps = np.flatnonzero(
@@ -566,25 +589,8 @@ class BaseMultimodalInputProcessor(ABC):
                                         return None
                                     checked_closing = True
                             cut = left + 1 + closing.size
-                        elif gaps.size:
-                            return None
                         else:
-                            # Only the processor knows which framing token ends
-                            # the left item and which starts the right one.
-                            framing = self.get_mm_framing_token_ids()
-                            first, second = refs[neighbor - 1:neighbor + 1]
-                            closings = framing.get(first[0], ((), ()))[1]
-                            openings = framing.get(second[0], ((), ()))[0]
-                            between = values[group_pos[left + 1:right]].tolist()
-                            widths = {
-                                len(closing)
-                                for closing in closings
-                                for opening in openings
-                                if between == [*closing, *opening]
-                            }
-                            if len(widths) != 1:
-                                return None
-                            cut = left + 1 + widths.pop()
+                            return None
                     cuts.append(cut)
             chunks = np.split(group_pos, cuts)
             for ref, chunk in zip(refs, chunks):
@@ -597,6 +603,28 @@ class BaseMultimodalInputProcessor(ABC):
                 if not embedding_length or expected.get(
                         ref, embedding_length) != embedding_length:
                     return None
+                if ref[0] in framing:
+                    # The item runs from one declared opening directly before
+                    # its first embedding slot to one declared closing directly
+                    # after its last one. A framing token outside these bounds,
+                    # such as one typed into the text, is not a part of it.
+                    openings, closings = framing[ref[0]]
+                    begin, end = int(slots[0]), int(slots[-1]) + 1
+                    heads = {
+                        len(ids)
+                        for ids in openings
+                        if values[begin - len(ids):begin].tolist() == list(ids)
+                    }
+                    tails = {
+                        len(ids)
+                        for ids in closings
+                        if values[end:end + len(ids)].tolist() == list(ids)
+                    }
+                    if len(heads) != 1 or len(tails) != 1:
+                        return None
+                    begin, end = begin - heads.pop(), end + tails.pop()
+                    lo, hi = np.searchsorted(group_pos, (begin, end))
+                    chunk = group_pos[lo:hi]
                 items.append((int(chunk[0]), ref, chunk, embedding_length))
 
         items.sort(key=itemgetter(0))
@@ -626,6 +654,10 @@ class BaseMultimodalInputProcessor(ABC):
         # Check the token type once on the tensor instead of on each token.
         if ids.is_floating_point() or ids.is_complex():
             raise TypeError("prompt_token_ids must contain only integers")
+        if framing and sum(lengths) != positions.size:
+            # A framing token outside the bounds is in no item run, and the
+            # special offsets index the tokens of the item runs.
+            positions = np.concatenate([chunk for _, _, chunk, _ in items])
         return refs, MultimodalItemSpans(
             multimodal_positions=[starts[i] for i in offsets[:-1]],
             multimodal_lengths=[
