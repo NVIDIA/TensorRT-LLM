@@ -32,9 +32,88 @@ def test_branch_norm_rounds_before_applying_weight():
     torch.testing.assert_close(rms_norm(x, weight, 1e-6), expected, atol=0, rtol=0)
 
 
+def _text_config(**overrides):
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+
+    settings = dict(
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=["shortcut_moe_attn"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    settings.update(overrides)
+    return NemotronShortcutTextConfig(**settings)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires SM100, SM103 or SM107",
+)
+def test_deterministic_stream_reads_ignore_cobatched_rows(monkeypatch):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    width = 4096
+    model_config = ModelConfig(
+        pretrained_config=_text_config(hidden_size=width), mapping=Mapping(world_size=1)
+    )
+    core = ShortcutDecoder(model_config)
+    assert core.batch_invariant
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    streams = torch.randn(16, core.streams, width, device="cuda", generator=gen)
+    factors = torch.sigmoid(torch.randn(core.streams, device="cuda", generator=gen))
+    weight = torch.randn(width, device="cuda", generator=gen).bfloat16()
+    batched = core._read_streams(streams, factors, weight)
+    for row in range(streams.shape[0]):
+        single = core._read_streams(streams[row : row + 1], factors, weight)
+        assert torch.equal(batched[row : row + 1], single)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires SM100, SM103 or SM107",
+)
+def test_fixed_rows_logits_ignore_cobatched_rows():
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        FixedRowsLogitsProcessor,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    head = torch.nn.Linear(4096, 32768, bias=False, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn(head.weight.shape, device="cuda", generator=gen) * 0.02)
+        hidden = torch.randn(16, 4096, device="cuda", generator=gen).bfloat16()
+        processor = FixedRowsLogitsProcessor()
+        batched = processor(hidden, head, None, True)
+        for row in range(hidden.shape[0]):
+            single = processor(hidden[row : row + 1], head, None, True)
+            assert torch.equal(batched[row : row + 1], single)
+
+
 @pytest.mark.cpu_only
 def test_decoder_allreduce_strategy_selection(monkeypatch):
-    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
     from tensorrt_llm.functional import AllReduceStrategy
@@ -48,32 +127,8 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     )
 
     def run(strategy, *, attn_dp=False, det=False):
-        cfg = NemotronShortcutTextConfig(
-            dtype=torch.bfloat16,
-            vocab_size=128,
-            hidden_size=64,
-            intermediate_size=128,
-            num_attention_heads=4,
-            num_key_value_heads=1,
-            head_dim=64,
-            index_topk=16,
-            index_head_dim=64,
-            gdp_num_heads=4,
-            gdp_num_groups=4,
-            gdp_head_dim=32,
-            gdp_key_head_dim=128,
-            n_routed_experts=4,
-            num_experts_per_tok=2,
-            moe_intermediate_size=64,
-            moe_shared_expert_intermediate_size=64,
-            moe_latent_size=32,
-            block_types=["shortcut_moe_attn"],
-            residual_in_fp32=True,
-            moe_router_bias_space="logit",
-            gdp_g_clamp_value=20.0,
-        )
         mc = ModelConfig(
-            pretrained_config=cfg,
+            pretrained_config=_text_config(),
             mapping=Mapping(
                 world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2, enable_attention_dp=attn_dp
             ),

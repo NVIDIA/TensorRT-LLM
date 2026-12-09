@@ -22,6 +22,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
@@ -694,7 +695,13 @@ class ShortcutDecoder(DecoderModel):
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        return self._norm(torch.matmul(factors, streams).to(weight.dtype), weight)
+        if self.batch_invariant:
+            blended = streams[:, 0] * factors[0]
+            for idx in range(1, self.streams):
+                blended = blended + streams[:, idx] * factors[idx]
+        else:
+            blended = torch.matmul(factors, streams)
+        return self._norm(blended.to(weight.dtype), weight)
 
     def _norm_reads(
         self,
@@ -864,6 +871,33 @@ class DecodeTarget(_DecoderTarget):
     decode = True
 
 
+class FixedRowsLogitsProcessor(LogitsProcessor):
+    """Project logits in fixed 128-row output-head launches under FORCE_DETERMINISTIC=1."""
+
+    def __init__(self) -> None:
+        super().__init__(allow_context_logits_plan=False)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: Any,
+        attn_metadata: Any,
+        return_context_logits: bool = False,
+        *,
+        keep_lm_head_dtype: bool = False,
+    ) -> torch.Tensor:
+        def head(rows: torch.Tensor) -> torch.Tensor:
+            return ShortcutDecoder._fixed_rows(lm_head, rows) if rows.ndim == 2 else lm_head(rows)
+
+        return super().forward(
+            hidden_states,
+            head,
+            attn_metadata,
+            return_context_logits,
+            keep_lm_head_dtype=keep_lm_head_dtype,
+        )
+
+
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
@@ -884,6 +918,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        if self.model.batch_invariant:
+            self.logits_processor = FixedRowsLogitsProcessor()
         self.lora_owner = ShortcutLoraOwner(
             module_path="model",
             head_size=self.model.head_dim,
