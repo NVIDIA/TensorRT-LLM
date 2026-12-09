@@ -95,13 +95,19 @@ class _Workload:
 @dataclass(frozen=True)
 class _AccuracyConfig:
     model_name: str
+    ref_accuracy: float
     request_count: int = 1319
     max_retries: int = 0
-    quant_algo: str | None = None
+    threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
 
     def __post_init__(self) -> None:
+        for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
+            if name == "threshold" and value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
+                raise ValueError(f"Accuracy {name} must be a finite percentage between 0 and 100")
         if type(self.request_count) is not int or self.request_count <= 0:
             raise ValueError("Accuracy request_count must be a positive integer")
         if type(self.max_retries) is not int or self.max_retries < 0:
@@ -212,9 +218,12 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
     elif config.model == "DeepSeek-V4.1-Flash-NVFP4":
         baseline = model_kwargs()
     else:
-        raise ValueError(f"Unsupported stress model: {config.model}")
+        baseline = {}
     common = deepcopy(config.worker_config)
-    common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
+    common["kv_cache_config"] = {
+        **baseline.get("kv_cache_config", {}),
+        **common["kv_cache_config"],
+    }
     return deepcopy({**baseline, **common, **overrides})
 
 
@@ -326,11 +335,10 @@ class _Cluster:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
-    from defs.accuracy.accuracy_core import GSM8K
+    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
     from openai import OpenAI
 
     from tensorrt_llm.llmapi import SamplingParams
-    from tensorrt_llm.llmapi.llm_args import LlmArgs
     from tensorrt_llm.tokenizer import load_custom_tokenizer, load_hf_tokenizer
 
     config = cluster.config.accuracy
@@ -343,9 +351,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         else load_hf_tokenizer(cluster.model_path)
     )
     assert tokenizer is not None
-    args = LlmArgs(model=cluster.model_path, speculative_config=worker.get("speculative_config"))
-    args.quant_config.quant_algo = config.quant_algo
-    args.quant_config.kv_cache_quant_algo = "FP8"
     deadline = time.monotonic() + cluster.budget.timeout("accuracy")
     with (
         pytest.MonkeyPatch.context() as monkeypatch,
@@ -431,10 +436,21 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
             task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
+            hypothesis = HypothesisTestingParams(
+                ref_accuracy=config.ref_accuracy,
+                threshold=config.threshold,
+                num_samples=config.request_count,
+                metric_name=task.METRIC_NAME,
+                alpha=task.ALPHA,
+                beta=task.BETA,
+                sigma=task.SIGMA,
+                higher_is_better=task.HIGHER_IS_BETTER,
+            )
             evaluator = task.create_evaluator(
                 config.request_count,
                 dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
             )
+            assert evaluator.num_samples == config.request_count
             gsm8k_task = evaluator.task_dict["gsm8k"]
             gsm8k_task.set_config(
                 key="generation_kwargs",
@@ -443,20 +459,25 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                     "max_gen_toks": workload.output_len_mean,
                 },
             )
-            score = task.evaluate(
-                SimpleNamespace(args=args, tokenizer=tokenizer, generate_async=generate_async),
+            score = evaluator.evaluate(
+                SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async),
                 sampling_params=SamplingParams(
                     max_tokens=workload.output_len_mean,
                     truncate_prompt_tokens=workload.input_len_mean,
                     temperature=0,
                 ),
-                prepared_evaluator=evaluator,
+                streaming=False,
+                **task.EVALUATE_KWARGS,
             )
             assert submitted == config.request_count, (submitted, config.request_count)
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
+            print(hypothesis.report(score), flush=True)
+            hypothesis.assert_passing(score)
             summary = dict(
                 score=score,
+                ref_accuracy=config.ref_accuracy,
+                threshold=hypothesis.threshold,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
@@ -680,5 +701,14 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Stress GLM-5.3-Flash context and generation workers on separate nodes."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(21600)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(180000)
+def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
+    """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
