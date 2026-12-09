@@ -61,7 +61,6 @@ env:
   OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
   PYTORCH_ALLOC_CONF: expandable_segments:True
   TRTLLM_NIXL_KVCACHE_BACKEND: UCX
-  UCX_TLS: cuda_copy,cuda_ipc,sm,self,tcp
 
 stress:
   request_count: 50000
