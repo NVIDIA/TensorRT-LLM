@@ -110,6 +110,7 @@ def test_rejects_mutable_or_dynamic_inputs(size, field, value):
     [
         ("mapping", "tp_size", 2),
         ("parallel", "async_ulysses", True),
+        ("parallel", "ring_size", 2),
         ("visual_gen_mapping", "cp_size", 2),
         ("visual_gen_mapping", "world_size", 8),
         ("attention", "sparse_attention_config", object()),
@@ -129,6 +130,14 @@ def test_rejects_incompatible_execution(size, section, field, value):
 @pytest.mark.parametrize("size", [1, 4])
 def test_sm100_keeps_family_path(size):
     config, check = _admission(size, (10, 0))
+    with pytest.raises(Declined):
+        check(config)
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_rejects_step_dependent_linear_quantization(size):
+    config, check = _admission(size)
+    config.quant_config.ignore_steps = [0]
     with pytest.raises(Declined):
         check(config)
 

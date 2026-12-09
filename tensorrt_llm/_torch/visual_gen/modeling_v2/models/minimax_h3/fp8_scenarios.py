@@ -19,6 +19,7 @@ def _check_common(config):
         or dynamic
         or config.force_dynamic_quantization
         or getattr(model, "force_dynamic_quantization", False)
+        or getattr(quant, "ignore_steps", None)
     ):
         raise NoScenario("FP8 scenarios require a static per-tensor FP8 checkpoint")
     pretrained = getattr(model, "pretrained_config", None)
@@ -42,7 +43,11 @@ def _check_common(config):
         or getattr(recipe, "ignore_steps", None)
     ):
         raise NoScenario("FP8 scenarios require dense CUDNN FP8 Q/K/V in every block and step")
-    if config.mapping.tp_size != 1 or config.parallel.async_ulysses:
+    if (
+        config.mapping.tp_size != 1
+        or config.parallel.async_ulysses
+        or getattr(config.parallel, "ring_size", 1) != 1
+    ):
         raise NoScenario("FP8 scenarios require TP=1 and synchronous Ulysses")
     mapping = config.visual_gen_mapping
     if mapping is not None and getattr(mapping, "cp_size", 1) != 1:
