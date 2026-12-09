@@ -662,16 +662,35 @@ class RequestMapper:
 
         stop_entries: list[tuple[int | str, tuple[int, ...]]] = []
         if not ignore_eos:
+            model_eos_set_raw = (
+                getattr(sp, "_model_eos_stop_token_ids", None) if sp is not None else None
+            )
+            model_eos_set: set[int] = (
+                {int(x) for x in model_eos_set_raw} if model_eos_set_raw else set()
+            )
+            raw_stop_ids = getattr(sp, "stop_token_ids", None) if sp is not None else None
+            user_stop_ids: list[int] | None = None
+            sp_model_extra_eos: list[int] = []
+            if raw_stop_ids is not None:
+                user_stop_ids = []
+                for tid in raw_stop_ids:
+                    tid_int = int(tid)
+                    if tid_int in model_eos_set:
+                        sp_model_extra_eos.append(tid_int)
+                    else:
+                        user_stop_ids.append(tid_int)
             user_entries = (
                 tokenize_stop_sequences(
                     tokenizer,
-                    stop_token_ids=getattr(sp, "stop_token_ids", None),
+                    stop_token_ids=user_stop_ids or None,
                     stop_strings=getattr(sp, "stop", None),
                 )
                 if sp is not None
                 else []
             )
-            extra_eos = [x for x in self._extra_eos_token_ids if x != end_id]
+            extra_eos = [
+                x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id
+            ]
             seen_seqs = {seq for _label, seq in user_entries}
             dedup_extra: list[int] = []
             for tid in extra_eos:
@@ -727,11 +746,18 @@ class RequestMapper:
         )
         perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
         forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
-        explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
+        sp_perf_flag = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
+        from_llm_args = (
+            bool(getattr(sp, "_return_perf_metrics_from_llm_args", False))
+            if sp is not None
+            else False
+        )
+        explicit_perf = sp_perf_flag and not from_llm_args
+        default_perf = self._return_perf_metrics_default or (sp_perf_flag and from_llm_args)
         if forced_perf and not perf_supported:
             emit_perf = False
         else:
-            emit_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
+            emit_perf = explicit_perf or (default_perf and perf_supported)
         want_tb = bool(return_time_breakdown)
         if sp is None and not (emit_perf or want_tb or return_decoding_stats):
             return

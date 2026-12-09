@@ -401,6 +401,15 @@ class SamplingParams:
     # request-provided. Serving adapters set this to preserve which fields were
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
+    # Token ids appended to stop_token_ids from model config/generation_config EOS
+    # defaults during _setup(), so transports with capability-gated stop sequences
+    # can distinguish model-default extra EOS tokens from user-supplied stop_token_ids.
+    _model_eos_stop_token_ids: frozenset[int] = field(
+        default_factory=frozenset, init=False, repr=False
+    )
+    # Whether return_perf_metrics was enabled only by LLM.args.return_perf_metrics
+    # (rather than requested explicitly on this SamplingParams instance).
+    _return_perf_metrics_from_llm_args: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         if self.pad_id is None:
@@ -682,9 +691,15 @@ class SamplingParams:
     def _add_stop_token_ids(self, token_ids) -> None:
         """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
         stop_token_ids = list(self.stop_token_ids or [])
+        added_model_eos: list[int] = []
         for token_id in token_ids:
             if token_id != self.end_id and token_id not in stop_token_ids:
                 stop_token_ids.append(token_id)
+                added_model_eos.append(int(token_id))
+        if added_model_eos:
+            self._model_eos_stop_token_ids = self._model_eos_stop_token_ids | frozenset(
+                added_model_eos
+            )
         self.stop_token_ids = stop_token_ids or None
 
     def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:

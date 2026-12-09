@@ -1142,16 +1142,17 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
             assert out_greedy.outputs[0].text == "Hello world"
             assert out_greedy.outputs[0].finish_reason == "stop"
 
-            # 2. Streaming generate (sync + async)
+            # 2. Streaming generate (sync + async) with bounded waits
             sp_stream = SamplingParams(max_tokens=3, temperature=0.0, end_id=2, pad_id=0)
             res_stream = proxy.submit(
                 GenerationRequest(prompt_token_ids=[21], sampling_params=sp_stream, streaming=True)
             )
             out_stream = RequestOutput._from_generation_result(res_stream, "hi", tok)
             chunks: list[str] = []
-            for step in out_stream:
-                if step.outputs[0].text_diff:
-                    chunks.append(step.outputs[0].text_diff)
+            while not out_stream.finished:
+                out_stream._result_step(timeout=10.0)
+                if out_stream.outputs[0].text_diff:
+                    chunks.append(out_stream.outputs[0].text_diff)
             assert "".join(chunks) == "Hello world"
             assert out_stream.outputs[0].finish_reason == "length"
 
@@ -1171,7 +1172,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
                         parts.append(item.outputs[0].text_diff)
                 return "".join(parts)
 
-            assert asyncio.run(_run_async_stream()) == "Hello world"
+            assert asyncio.run(asyncio.wait_for(_run_async_stream(), timeout=10.0)) == "Hello world"
 
             # 3. Stop string -> finish_reason == "stop" and CancelBatch(CANCEL_REASON_STOP_STRING)
             sp_stop = SamplingParams(
@@ -1188,6 +1189,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
                     prompt_token_ids=[25, 21], sampling_params=sp_stop, streaming=True
                 )
             )
+            stop_handle = proxy._client_to_handle.get(res_stop.id)
             out_stop = RequestOutput._from_generation_result(res_stop, "SLOW_STREAM hi", tok)
             out_stop.result(timeout=10.0)
             assert out_stop.outputs[0].finish_reason == "stop"
@@ -1196,14 +1198,24 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
             assert out_stop.aborted() is True
 
             deadline = time.monotonic() + 5.0
-            stop_reasons: list[int] = []
+            stop_pairs: list[tuple[int, int]] = []
             while time.monotonic() < deadline:
                 state_data = json.loads(state_file.read_text(encoding="utf-8"))
-                stop_reasons = state_data["cancelled_reasons"]
-                if pb.common_pb2.CANCEL_REASON_STOP_STRING in stop_reasons:
+                stop_pairs = list(
+                    zip(state_data["cancelled_handles"], state_data["cancelled_reasons"])
+                )
+                if any(
+                    (stop_handle is None or h == stop_handle)
+                    and r == pb.common_pb2.CANCEL_REASON_STOP_STRING
+                    for h, r in stop_pairs
+                ):
                     break
                 time.sleep(0.05)
-            assert pb.common_pb2.CANCEL_REASON_STOP_STRING in stop_reasons
+            assert any(
+                (stop_handle is None or h == stop_handle)
+                and r == pb.common_pb2.CANCEL_REASON_STOP_STRING
+                for h, r in stop_pairs
+            )
 
             # 4. Capability-rejected param raises ValueError immediately
             sp_bad = SamplingParams(
@@ -1230,7 +1242,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
                     )
                 )
 
-            # 5. Explicit client abort sends CANCEL_REASON_CLIENT_DISCONNECTED
+            # 5. Explicit client abort sends CANCEL_REASON_CLIENT_DISCONNECTED for that handle
             prev_cancels = len(
                 json.loads(state_file.read_text(encoding="utf-8"))["cancelled_handles"]
             )
@@ -1240,20 +1252,25 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
                     prompt_token_ids=[25, 21], sampling_params=sp_slow, streaming=True
                 )
             )
-            first_step = next(res_abort)
-            assert first_step.outputs[0].token_ids
+            abort_handle = proxy._client_to_handle.get(res_abort.id)
+            res_abort._result_step(timeout=10.0)
+            assert res_abort.outputs[0].token_ids
             res_abort.abort()
             deadline = time.monotonic() + 5.0
-            state_after_abort: dict[str, object] = {}
+            new_cancel_pairs: list[tuple[int, int]] = []
             while time.monotonic() < deadline:
                 state_after_abort = json.loads(state_file.read_text(encoding="utf-8"))
-                if len(state_after_abort["cancelled_handles"]) > prev_cancels:
+                handles = state_after_abort["cancelled_handles"]
+                reasons = state_after_abort["cancelled_reasons"]
+                if len(handles) > prev_cancels:
+                    new_cancel_pairs = list(zip(handles[prev_cancels:], reasons[prev_cancels:]))
                     break
                 time.sleep(0.05)
-            assert len(state_after_abort["cancelled_handles"]) > prev_cancels
-            assert (
-                pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
-                in (state_after_abort["cancelled_reasons"])
+            assert new_cancel_pairs
+            assert any(
+                (abort_handle is None or h == abort_handle)
+                and r == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                for h, r in new_cancel_pairs
             )
 
             # 6. get_stats / aget_stats (NaN stripped, per-rank dedupe), kv capacity/events, and 501s
@@ -1377,8 +1394,8 @@ def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None
                 streaming=True,
             )
         )
-        first = next(res)
-        assert first.outputs[0].token_ids
+        res._result_step(timeout=10.0)
+        assert res.outputs[0].token_ids
 
         # Terminate external engine while request is still streaming.
         proc.terminate()
@@ -1484,15 +1501,24 @@ def test_llm_construction_via_env_endpoint_on_cpu(
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
         monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
-        # Simulate a frontend host with an older GPU (SM80) to prove
-        # check_quantization_compute_capability is skipped for remote engines.
+        # Simulate a CPU-only frontend host: neither get_sm_version nor
+        # torch.cuda.device_count may be needed when constructing a remote LLM.
         monkeypatch.setattr("tensorrt_llm.llmapi.startup_checks.get_sm_version", lambda: 80)
+        cuda_probe_calls: list[int] = []
+
+        def _forbid_cuda_device_count() -> int:
+            cuda_probe_calls.append(1)
+            raise AssertionError("remote engine frontend must not probe torch.cuda.device_count")
+
+        monkeypatch.setattr("torch.cuda.device_count", _forbid_cuda_device_count)
         llm = LLM(
             model=str(model_dir),
             tokenizer=_WrappedChatTokenizer(),
             tensor_parallel_size=2,
+            return_perf_metrics=True,
         )
         try:
+            assert cuda_probe_calls == []
             assert llm._hf_model_config is not None
             assert llm._hf_model_config.architectures == ["UnregisteredCustomEngineForCausalLM"]
             assert isinstance(llm._executor, GenerationExecutorGrpcProxy)

@@ -47,12 +47,20 @@ _REMOTE_METADATA_PATTERNS: list[str] = [
     "generation_config.json",
     "tokenizer*",
     "special_tokens_map.json",
+    "added_tokens.json",
     "vocab*",
     "merges.txt",
+    "*.model",
+    "*.tiktoken",
     "chat_template*",
+    "*.jinja",
     "preprocessor_config.json",
     "processor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
     "tekken.json",
+    "params.json",
 ]
 
 
@@ -414,7 +422,7 @@ class CachedModelLoader:
                  llm_args: LlmArgs,
                  mpi_session: Optional[MpiSession] = None,
                  is_attached_frontend: bool = False,
-                 metadata_only_download: bool = False):
+                 metadata_only_download: bool = False) -> None:
         self.llm_args = llm_args
         self.mpi_session = mpi_session
         self._is_attached_frontend = is_attached_frontend
@@ -441,10 +449,12 @@ class CachedModelLoader:
         """
         if model_obj.is_hub_model:
             if self._metadata_only_download:
-                model_dir = download_hf_partial(
-                    model_obj.model_name,
-                    allow_patterns=_REMOTE_METADATA_PATTERNS,
-                    revision=revision)
+                patterns = list(_REMOTE_METADATA_PATTERNS)
+                if getattr(self.llm_args, "trust_remote_code", False):
+                    patterns.append("*.py")
+                model_dir = download_hf_partial(model_obj.model_name,
+                                                allow_patterns=patterns,
+                                                revision=revision)
             elif self._is_attached_frontend:
                 # Attached frontends have no MPI session; resolve the cached
                 # snapshot locally, independent of their CUDA device index.
@@ -497,13 +507,14 @@ class CachedModelLoader:
         self._hf_model_dir = self._download_hf_model_if_needed(
             self.model_loader.model_obj, revision=self.llm_args.revision)
 
-        if self.llm_args.quant_config.quant_algo is not None:
-            logger.warning(
-                "QuantConfig for pytorch backend is ignored. You can load "
-                "quantized model with hf_quant_config.json directly.")
-        # Currently, this is to make updated quant_config visible by llm.args.quant_config
-        # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
-        self.model_loader._update_from_hf_quant_config()
+        if not self._metadata_only_download:
+            if self.llm_args.quant_config.quant_algo is not None:
+                logger.warning(
+                    "QuantConfig for pytorch backend is ignored. You can load "
+                    "quantized model with hf_quant_config.json directly.")
+            # Currently, this is to make updated quant_config visible by llm.args.quant_config
+            # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
+            self.model_loader._update_from_hf_quant_config()
 
         return self._hf_model_dir
 
