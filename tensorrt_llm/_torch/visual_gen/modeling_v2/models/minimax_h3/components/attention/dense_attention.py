@@ -744,19 +744,26 @@ def create_h3_attention(
             f"sparse={sparse.algorithm if sparse is not None else None!r}"
         )
     if issubclass(cls, H3TrtllmSolAttention):
-        dense_config = config.model_copy(
-            deep=False,
-            update={
-                "attention": attention.model_copy(update={"sparse_attention_config": None}),
-            },
+        sparse = attention.sparse_attention_config
+        assert isinstance(sparse, SolAttentionConfig)
+        needs_dense = sparse.disabled_until_timestep is not None or layer_idx in (
+            sparse.dense_layers or ()
         )
-        dense_child = create_h3_attention(
-            dense_config,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            layer_idx=layer_idx,
-            module_name=module_name,
-        )
+        dense_child = None
+        if needs_dense:
+            dense_config = config.model_copy(
+                deep=False,
+                update={
+                    "attention": attention.model_copy(update={"sparse_attention_config": None}),
+                },
+            )
+            dense_child = create_h3_attention(
+                dense_config,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                layer_idx=layer_idx,
+                module_name=module_name,
+            )
         return cls.build(
             config,
             num_heads=num_heads,

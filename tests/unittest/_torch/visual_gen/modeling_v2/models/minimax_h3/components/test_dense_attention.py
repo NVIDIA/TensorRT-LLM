@@ -338,6 +338,62 @@ def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkey
 
 
 @pytest.mark.cpu_only
+def test_trtllm_sol_skips_dense_delegate_when_not_needed(monkeypatch):
+    monkeypatch.setattr(
+        FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: True)
+    )
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
+
+    fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    sparse_only_sol = SolAttentionConfig(tau=0.5, thresh_type="exact")
+    sol_attn = create_h3_attention(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
+                backend="TRTLLM",
+                quant_attention_config=fp8,
+                sparse_attention_config=sparse_only_sol,
+            )
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=1,
+        module_name="attn",
+    )
+    assert isinstance(sol_attn, H3TrtllmSolAttention)
+    assert sol_attn._dense is None
+
+    q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    routed_out = torch.full((1, 8, 2, 128), 2.0, dtype=torch.bfloat16)
+    sentinel_routes = {"q_block_size": 128, "kv_block_size": 128}
+    monkeypatch.setattr(sol_attn, "_sol_routes", lambda q_in, k_in, v_in, ts: sentinel_routes)
+    monkeypatch.setattr(
+        sol_attn._routed, "_run_routed", lambda q_in, k_in, v_in, routes, **kw: routed_out
+    )
+    assert torch.equal(
+        sol_attn.forward(q, q, q, batch_size=1, seq_len=8, timestep=0.5), routed_out.flatten(2)
+    )
+
+    for dense_sol, layer_idx in (
+        (SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6), 1),
+        (SolAttentionConfig(tau=0.5, thresh_type="exact", dense_layers=[1]), 1),
+    ):
+        with pytest.raises(RuntimeError, match="per-tensor FP8 recipe requires"):
+            create_h3_attention(
+                _cpu_model_config(
+                    AttentionConfig.model_construct(
+                        backend="TRTLLM",
+                        quant_attention_config=fp8,
+                        sparse_attention_config=dense_sol,
+                    )
+                ),
+                num_heads=2,
+                head_dim=128,
+                layer_idx=layer_idx,
+                module_name="attn",
+            )
+
+
+@pytest.mark.cpu_only
 def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
     attn = create_h3_attention(

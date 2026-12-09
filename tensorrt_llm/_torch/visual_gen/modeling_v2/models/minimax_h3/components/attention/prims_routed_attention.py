@@ -261,9 +261,9 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
-        dense_attention: Any,
+        dense_attention: Any = None,
     ) -> H3TrtllmSolAttention:
-        """Construct ``H3TrtllmSolAttention`` with its caller-built dense TRTLLM delegate."""
+        """Construct ``H3TrtllmSolAttention`` with an optional dense TRTLLM delegate."""
         del module_name
         sparse = config.attention.sparse_attention_config
         assert isinstance(sparse, SolAttentionConfig)
@@ -285,19 +285,20 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
         head_dim: int,
         attention_metadata_state: dict,
         sparse_params: SolAttentionConfig,
-        dense_attention: Any,
+        dense_attention: Any = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
         attention_config: AttentionConfig | None = None,
     ) -> None:
-        """Initialize SOL sparse attention over a dense TRTLLM delegate and routed PrimTS child.
+        """Initialize SOL sparse attention over a routed PrimTS child and optional dense delegate.
 
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             attention_metadata_state: Model-scoped mutable cache shared with child adapters.
             sparse_params: Normalized SOL configuration.
-            dense_attention: TRTLLM adapter used on ``dense_layers`` and dense-prefix steps.
+            dense_attention: TRTLLM adapter used on ``dense_layers`` and dense-prefix steps, or
+                ``None`` when neither is active for this layer.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             attention_config: Optional attention config supplying an optional quantization recipe.
@@ -311,6 +312,14 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
         )
         self.sparse = sparse_params
         self.recipe = attention_config.quant_attention_config if attention_config else None
+        needs_dense = sparse_params.disabled_until_timestep is not None or layer_idx in (
+            sparse_params.dense_layers or ()
+        )
+        if needs_dense and dense_attention is None:
+            raise ValueError(
+                "H3TrtllmSolAttention requires dense_attention when disabled_until_timestep or "
+                "dense_layers includes this layer."
+            )
         self._dense = dense_attention
         self._routed = H3PrimsRoutedAttention(
             layer_idx=layer_idx,
@@ -402,4 +411,6 @@ class H3TrtllmSolAttention(H3TrtllmAttentionBase):
             return self._routed._run_routed(
                 q, k, v, sol_routes, skip_threshold_active=False
             ).flatten(2)
+        if self._dense is None:
+            raise RuntimeError("TRTLLM SOL dense fallback was not built for this layer.")
         return self._dense.forward(q, k, v, batch_size=batch_size, seq_len=seq_len)
