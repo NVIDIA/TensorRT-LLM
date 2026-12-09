@@ -1389,6 +1389,15 @@ def _tie_staged_pass(
 
 
 @cute.jit
+def _radix_bin_hi(lower: Uint32, upper: Uint32, shift: Uint32) -> Uint32:
+    """Intersect the selected bin with the score range before adding its width."""
+    span = (Uint32(1) << shift) - Uint32(1)
+    if upper - lower > span:
+        upper = lower + span
+    return upper
+
+
+@cute.jit
 def _tie_narrow(
     x_addr,
     n,
@@ -1512,9 +1521,7 @@ def _tie_narrow(
             sB = s_res[RES_B]
             nlo = Uint32(rlo) + (Uint32(sB) << sh2u)
             # the range is not bin aligned: the crossing bin may reach past rhi (or past 2^32)
-            nr_span = (Uint32(1) << sh2u) - Uint32(1)
-            if Uint32(rhi) - nlo > nr_span:
-                rhi = nlo + nr_span
+            rhi = _radix_bin_hi(nlo, rhi, sh2u)
             rlo = nlo
             # the crossing bin's keys lie in this level's key range; one key there is the K-th key
             if lv_mn == lv_mx:
@@ -1646,7 +1653,13 @@ def _tie_candidate_row(
     )
     handled = Int32(0)
     if n > k:
-        key = fkey(ldg_f32(x_addr, Int32(0)))
+        # One lane probes the tie key. Publish it at the existing segment-setup barrier.
+        if tidx == Int32(0):
+            middle = ldg_f32(x_addr, n >> Int32(1))
+            quarter = ldg_f32(x_addr, n >> Int32(2))
+            if u32_of_f32(middle) != u32_of_f32(quarter):
+                middle = ldg_f32(x_addr, Int32(0))
+            s_hist[0] = Int32(fkey(middle))
         nv = (n + Int32(VE - 1)) // Int32(VE)
         span = (nv + Int32(cs - 1)) // Int32(cs)
         first = min(rank * span, nv) * Int32(VE)
@@ -1658,6 +1671,7 @@ def _tie_candidate_row(
             shift = shift + Int32(1)
         nseg = (local_nv + (Int32(1) << shift) - Int32(1)) >> shift
         cute.arch.barrier()
+        key = Uint32(s_hist[0])
         gt, eq = _tie_seg_count(
             addr, local_n, Int64(key), Int32(1), s_seg, s_hist, shift, nseg, tidx, lane, blk, VU
         )
@@ -2270,7 +2284,7 @@ class GvrMainKernel:
         remap: bool = False,
         early_release: bool = False,
         bitmap_log_width: int = 0,
-        guard_bitmap_width: bool = False,
+        wide_bitmap_rows: bool = False,
     ) -> None:
         # Programmatic dependent launch: every CTA waits for the producer of the scores before its
         # first read. EARLY RELEASE: every CTA releases the dependent grid right after that wait.
@@ -2348,7 +2362,7 @@ class GvrMainKernel:
         self.bitmap_log_width = (
             bitmap_log_width if (8 * blk << bitmap_log_width) <= self.dyn_bytes else 0
         )
-        self.wide_bitmap_rows = guard_bitmap_width and self.bitmap_log_width > 0
+        self.wide_bitmap_rows = wide_bitmap_rows and self.bitmap_log_width > 0
         self.lb = self.nbs.bit_length() - 1  # log2(NBS)=8
         # degen B (no prefill window): ``tie_degen_row`` over the blob, minus the output alias at
         # its end.
@@ -3137,16 +3151,14 @@ class GvrMainKernel:
         att = cutlass.Int32(0)
         running = cutlass.Int32(1)
         if cutlass.const_expr(self.tie_fix and self.shd):
-            # Rows past the staging that the pass could only hand to degen B skip it: the floor
-            # sentinel (hint-free row, degenerate sample) bins every finite key alike, and a K-th
-            # estimate in a sample bin of half the sample admits that bin whole (half the row,
-            # past the crossing-bin cap) -- tie-heavy rows, which degen B takes in one pass.
+            # A collapsed sample uses the floor. For a nonuniform sample, keep streaming
+            # unless the dominant observed bin already exceeds the crossing-list capacity.
             if n > cutlass.Int32(SCPB):
                 if T == cutlass.Float32(C.SENT_LO):
                     running = cutlass.Int32(0)
                 elif sok != cutlass.Int32(0):
                     if tot0 >= TGT:
-                        if s_res[C.RES_M] * cutlass.Int32(2) >= tot0:
+                        if s_res[C.RES_M] > max(tot0 >> Int32(1), Int32(CMPB)):
                             running = cutlass.Int32(0)
         while running != cutlass.Int32(0):
             if cutlass.const_expr(not self.split):  # SPLIT never retries (NATT=1)
@@ -4613,8 +4625,7 @@ class GvrMainKernel:
                                 mm = s_res[C.RES_M]
                                 sB = s_res[C.RES_B]
                                 nlo = cutlass.Uint32(rlo) + (cutlass.Uint32(sB) << sh2u)
-                                if sB != cutlass.Int32(NBS - 1):
-                                    rhi = nlo + ((cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1))
+                                rhi = _radix_bin_hi(nlo, rhi, sh2u)
                                 rlo = nlo
                                 lev = lev + cutlass.Int32(1)
                         if tidx == cutlass.Int32(0):
@@ -5688,7 +5699,7 @@ def get_compiled(
     fused_k: int = 0,
     remap: bool = False,
     bitmap_log_width: int = 0,
-    guard_bitmap_width: bool = False,
+    wide_bitmap_rows: bool = False,
 ) -> Any:
     """Launcher of the gvr_main variant for the constexpr tuple
     tpl = (BLK, U, MINB, NBS, KPT, SPLIT, TSHG, NEXT_N, CR_SHIFT, R_CONST)
@@ -5696,7 +5707,7 @@ def get_compiled(
     and gated per row at runtime).
 
     A log width of 0 selects the bitmap at runtime. Fixed log widths of 2 and 3
-    check each live row before use. ``guard_bitmap_width`` selects the prefetch
+    check each live row before use. ``wide_bitmap_rows`` selects the prefetch
     and tie-scan settings for envelopes wider than the fixed bitmap. Under a
     1M envelope the bitmap saves 1.3-1.7 us up to 262k scores per row and
     costs 0.1 us above that range. Both emitters return the same ascending
@@ -5716,7 +5727,7 @@ def get_compiled(
             remap,
             early_release=bool(remap) and _EARLY_RELEASE,
             bitmap_log_width=bitmap_log_width,
-            guard_bitmap_width=guard_bitmap_width,
+            wide_bitmap_rows=wide_bitmap_rows,
         )(*args)
 
     return dispatch
@@ -5730,7 +5741,7 @@ def _get_compiled_main(
     remap: bool = False,
     early_release: bool = False,
     bitmap_log_width: int = 0,
-    guard_bitmap_width: bool = False,
+    wide_bitmap_rows: bool = False,
 ) -> Any:
     """Compile (or fetch) the gvr_main variant for the constexpr tuple of :func:`get_compiled`.
 
@@ -5744,7 +5755,7 @@ def _get_compiled_main(
         + (("remap",) if remap else ())
         + (("early",) if early_release else ())
         + (("bitmap", bitmap_log_width) if bitmap_log_width else ())
-        + (("guard_bitmap",) if guard_bitmap_width else ())
+        + (("wide_bitmap_rows",) if wide_bitmap_rows else ())
     )
     hit = _COMPILE_CACHE.get(key)
     if hit is not None:
@@ -5766,7 +5777,7 @@ def _get_compiled_main(
         remap=bool(remap),
         early_release=bool(early_release),
         bitmap_log_width=bitmap_log_width,
-        guard_bitmap_width=guard_bitmap_width,
+        wide_bitmap_rows=wide_bitmap_rows,
     )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()

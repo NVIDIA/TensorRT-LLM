@@ -860,7 +860,7 @@ def _varlen_launcher(
         fused_k=k,
         remap=remap,
         bitmap_log_width=bitmap_log_width,
-        guard_bitmap_width=wide_bitmap_rows,
+        wide_bitmap_rows=wide_bitmap_rows,
     )
     big = num_rows * r_const <= 148
     aim_base = (

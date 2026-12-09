@@ -87,6 +87,46 @@ def test_tie_heavy_rows(kv, next_n, cr, k, single_cta, pattern):
         assert torch.equal(torch.sort(got).values, torch.sort(ref).values), f"row {r}"
 
 
+# MV2-EXCEPTION(unit-test): partial top bins can leave deterministic output slots unwritten.
+@pytest.mark.parametrize(
+    "rows,n,k",
+    [(64, 131072, 512), (32, 262144, 512), (50, 180000, 2048)],
+    ids=["cluster2", "cluster4", "main"],
+)
+def test_partial_score_bin(rows: int, n: int, k: int) -> None:
+    """Refine a partial FP32_MAX bin and select the smallest indices in the boundary tie."""
+    if k == 2048:
+        row = torch.linspace(-3, -2, n, device="cuda")
+        cols = torch.arange(n, device="cuda")
+        high = cols[(cols % 128 >= 56) & (cols % 128 < 64)][: k + 1]
+        row[55] = -1.125
+    else:
+        row = torch.full((n,), -2.0, device="cuda")
+        high = torch.arange(32, 32 + k + 1, device="cuda")
+        row[16] = -1.125
+    row[high] = torch.finfo(row.dtype).max
+    logits = row.repeat(rows, 1)
+    patterns = 1
+    if k == 512:
+        patterns = 4
+        # 3,000 winners exceed the 2,048-entry crossing buffer.
+        logits[1::patterns] = 0
+        logits[1::patterns, 1] = 1
+        logits[1::patterns, -2999:] = 1
+        # The first score may be an outlier, or the two agreeing probes may be outliers.
+        logits[2::patterns] = 0
+        logits[2::patterns, 0] = 5
+        logits[3::patterns] = 0
+        logits[3::patterns, [n // 4, n // 2]] = 5
+    lens = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+    out = torch.full((rows, k), -7, dtype=torch.int32, device="cuda")
+    gvr.run_varlen(logits, lens, out, n)
+    for offset in range(patterns):
+        expected = logits[offset].argsort(descending=True, stable=True)[:k].sort().values
+        actual = out[offset::patterns].sort(dim=1).values
+        assert torch.equal(actual, expected.expand_as(actual))
+
+
 def test_tie_probe_above_kth():
     """Every probe sees a high score, but all highs combined fill only half the output."""
     rows, n, k, envelope = 40, 32768, 2048, 180000

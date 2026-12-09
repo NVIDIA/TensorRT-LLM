@@ -721,11 +721,19 @@ def test_selfsampling_topk_varlen_det_cluster_partial_score_bin():
     logits = torch.full((rows, n), -2.0, dtype=torch.float32, device=_DEV)
     logits[:, 16] = -1.125
     logits[:, 32 : 32 + k + 1] = torch.finfo(logits.dtype).max
+    # Ninety sampled groups and one unsampled winner still fit the crossing buffer.
+    groups, _, stride, _ = ss_host._clus_env_samples(n, k, 2, rows, 8192, 256)
+    starts = torch.arange(groups - 90, groups, device=_DEV) * (16 * stride)
+    logits[1::2] = 0
+    logits[1::2, (starts[:, None] + torch.arange(16, device=_DEV)).flatten()] = 1
+    logits[1::2, 64] = 1
     limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
     out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
     ss_host.run_varlen(logits, limits, out, max_seq_len=n, deterministic=True)
-    expected = torch.arange(32, 32 + k, dtype=out.dtype, device=_DEV).expand_as(out)
-    assert torch.equal(out.sort(dim=1).values, expected)
+    for offset in (0, 1):
+        expected = logits[offset].argsort(descending=True, stable=True)[:k].sort().values
+        actual = out[offset::2].sort(dim=1).values
+        assert torch.equal(actual, expected.expand_as(actual))
 
 
 def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
@@ -2647,6 +2655,23 @@ def test_selfsampling_varlen_clus_parity_and_oracle():
                 assert torch.equal(out[r] < 0, ref[r] < 0), f"cs={want_cs} row {r} pad mask"
             else:
                 assert torch.equal(out[r], ref[r]), f"cs={want_cs} row {r} expected all -1"
+
+
+@pytest.mark.skipif(getSMVersion() != 100, reason="FP32 rolling cluster prefetch runs on SM100")
+def test_selfsampling_varlen_clus_long_stream_tail() -> None:
+    """A strict winner in the last full vector survives the partial rolling-prefetch tile."""
+    rows, envelope, n, k = 64, 131080, 131077, 512
+    row = ((torch.arange(envelope, device=_DEV) * 131) % 262144).float()
+    row[n - n % 4 - 1] = 1e8
+    row[n:] = float("inf")
+    logits = row.repeat(rows, 1)
+    lengths = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=envelope)
+    launcher = ss_host._VARLEN_CACHE[_varlen_cache_key(rows, envelope, k, envelope, 1, 1)]
+    assert launcher[3][1]["long_stream"]
+    expected = row[:n].topk(k).indices.sort().values
+    assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
 
 
 def test_selfsampling_varlen_clus_cuda_graph():

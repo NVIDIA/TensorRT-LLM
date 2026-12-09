@@ -3290,6 +3290,15 @@ def _tie_staged_pass(
 
 
 @cute.jit
+def _radix_bin_hi(lower: Uint32, upper: Uint32, shift: Uint32) -> Uint32:
+    """Intersect the selected bin with the score range before adding its width."""
+    span = (Uint32(1) << shift) - Uint32(1)
+    if upper - lower > span:
+        upper = lower + span
+    return upper
+
+
+@cute.jit
 def _tie_narrow(
     x_addr,
     n,
@@ -3413,9 +3422,7 @@ def _tie_narrow(
             sB = s_res[RES_B]
             nlo = Uint32(rlo) + (Uint32(sB) << sh2u)
             # the range is not bin aligned: the crossing bin may reach past rhi (or past 2^32)
-            nr_span = (Uint32(1) << sh2u) - Uint32(1)
-            if Uint32(rhi) - nlo > nr_span:
-                rhi = nlo + nr_span
+            rhi = _radix_bin_hi(nlo, rhi, sh2u)
             rlo = nlo
             # the crossing bin's keys lie in this level's key range; one key there is the K-th key
             if lv_mn == lv_mx:
@@ -3775,7 +3782,13 @@ def _tie_candidate_row(
                     bits = middle
             key = fkey16_of_code16(bits)
         else:
-            key = fkey(ldg_f32(x_addr, Int32(0)))
+            # One lane probes the tie key. Publish it at the existing segment-setup barrier.
+            if tidx == Int32(0):
+                middle = ldg_f32(x_addr, n >> Int32(1))
+                quarter = ldg_f32(x_addr, n >> Int32(2))
+                if u32_of_f32(middle) != u32_of_f32(quarter):
+                    middle = ldg_f32(x_addr, Int32(0))
+                s_hist[0] = Int32(fkey(middle))
         nv = (n + Int32(VE - 1)) // Int32(VE)
         span = (nv + Int32(cs - 1)) // Int32(cs)
         first = min(rank * span, nv) * Int32(VE)
@@ -3787,6 +3800,8 @@ def _tie_candidate_row(
             shift = shift + Int32(1)
         nseg = (local_nv + (Int32(1) << shift) - Int32(1)) >> shift
         cute.arch.barrier()
+        if cutlass.const_expr(not packed16):
+            key = Uint32(s_hist[0])
         gt, eq = _tie_seg_count(
             addr,
             local_n,
@@ -5870,16 +5885,14 @@ class GvrMainKernel:
         att = cutlass.Int32(0)
         running = cutlass.Int32(1)
         if cutlass.const_expr(self.tie_fix and self.shd):
-            # Rows past the staging that the pass could only hand to degen B skip it: the floor
-            # sentinel (hint-free row, degenerate sample) bins every finite key alike, and a K-th
-            # estimate in a sample bin of half the sample admits that bin whole (half the row,
-            # past the crossing-bin cap) -- tie-heavy rows, which degen B takes in one pass.
+            # A collapsed sample uses the floor. For a nonuniform sample, keep streaming
+            # unless the dominant observed bin already exceeds the crossing-list capacity.
             if n > cutlass.Int32(SCPB):
                 if T == cutlass.Float32(C.SENT_LO):
                     running = cutlass.Int32(0)
                 elif sok != cutlass.Int32(0):
                     if tot0 >= TGT:
-                        if s_res[C.RES_M] * cutlass.Int32(2) >= tot0:
+                        if s_res[C.RES_M] > max(tot0 >> Int32(1), Int32(CMPB)):
                             running = cutlass.Int32(0)
         while running != cutlass.Int32(0):
             if cutlass.const_expr(not self.split):  # SPLIT never retries (NATT=1)
@@ -8202,8 +8215,7 @@ class GvrMainKernel:
                                 mm = s_res[C.RES_M]
                                 sB = s_res[C.RES_B]
                                 nlo = cutlass.Uint32(rlo) + (cutlass.Uint32(sB) << sh2u)
-                                if sB != cutlass.Int32(NBS - 1):
-                                    rhi = nlo + ((cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1))
+                                rhi = _radix_bin_hi(nlo, rhi, sh2u)
                                 rlo = nlo
                                 lev = lev + cutlass.Int32(1)
                         if tidx == cutlass.Int32(0):
@@ -9467,6 +9479,11 @@ class GvrMainKernel:
             min_blocks_per_mp=self.minb,
             use_pdl=self.pdl,
         )
+
+
+GvrMainKernel.kern.set_name_prefix(
+    GvrMainKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------
@@ -14031,11 +14048,7 @@ class GvrTopkRegKernel:
                                     mm = s_res[RES_M]
                                     b_lv = s_res[RES_B]
                                     nlo = rlo + (cutlass.Uint32(b_lv) << cutlass.Uint32(sh2))
-                                    if b_lv != cutlass.Int32(self.nbh - 1):
-                                        rhi = nlo + (
-                                            (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                            - cutlass.Uint32(1)
-                                        )
+                                    rhi = _radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                     rlo = nlo
                                     lev = lev + cutlass.Int32(1)
                             if tid == cutlass.Int32(0):
@@ -14571,11 +14584,7 @@ class GvrTopkRegKernel:
                                         mm = s_res[RES_M]
                                         b_lv = s_res[RES_B]
                                         nlo = rlo + (cutlass.Uint32(b_lv) << cutlass.Uint32(sh2))
-                                        if b_lv != cutlass.Int32(self.nbh - 1):
-                                            rhi = nlo + (
-                                                (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                                - cutlass.Uint32(1)
-                                            )
+                                        rhi = _radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                         rlo = nlo
                                         lev = lev + cutlass.Int32(1)
                                 # final two-predicate ballot emit
@@ -15572,11 +15581,7 @@ class GvrTopkRegKernel:
                                             nlo = rlo + (
                                                 cutlass.Uint32(b_lv) << cutlass.Uint32(sh2)
                                             )
-                                            if b_lv != cutlass.Int32(self.nbh - 1):
-                                                rhi = nlo + (
-                                                    (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                                    - cutlass.Uint32(1)
-                                                )
+                                            rhi = _radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                             rlo = nlo
                                             lev = lev + cutlass.Int32(1)
                                     # final two-predicate ballot emit
@@ -17273,6 +17278,11 @@ class GvrTopkRegKernel:
             )
 
 
+GvrTopkRegKernel.kern.set_name_prefix(
+    GvrTopkRegKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
@@ -17854,6 +17864,15 @@ class GvrClusKernel:
         self.stepc = blk * u
         # Leave registers available for the deterministic path. FP16 keeps its streaming prefetch.
         self.pfd = min(u, 1 if self.det and cs in (2, 4) else 4)
+        # Two live float4 preloads fit the register budget of the 1,024-thread CS=4 streaming CTA.
+        if (
+            dtype == cutlass.Float32
+            and blk == 1024
+            and cs == 4
+            and not self.det
+            and not self.push_merge
+        ):
+            self.pfd = min(u, 2)
         self.fp16_tie_prefix = dtype == cutlass.Float16 and not self.fin and cs in (2, 4)
         self.long_stream = long_stream
         self.bf16_zero_window = (
@@ -19068,7 +19087,7 @@ class GvrClusKernel:
                         running = cutlass.Int32(0)
                     elif sok != cutlass.Int32(0):
                         if tot0 >= TGT:
-                            if s_res[C.RES_M] * cutlass.Int32(2) >= tot0:
+                            if s_res[C.RES_M] > max(tot0 >> Int32(1), Int32(self.cmp)):
                                 running = cutlass.Int32(0)
                 if cutlass.const_expr(self.push_merge):
                     if running == cutlass.Int32(0):
@@ -20251,10 +20270,7 @@ class GvrClusKernel:
                                     mm = s_res[C.RES_M]
                                     sB = s_res[C.RES_B]
                                     nlo = cutlass.Uint32(rlo) + (cutlass.Uint32(sB) << sh2u)
-                                    span = (cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1)
-                                    # The top occupied bin can be partial at any bin index.
-                                    if cutlass.Uint32(rhi) - nlo > span:
-                                        rhi = nlo + span
+                                    rhi = _radix_bin_hi(nlo, rhi, sh2u)
                                     rlo = nlo
                                     lev = lev + cutlass.Int32(1)
                             if tidx == cutlass.Int32(0):
@@ -20268,7 +20284,7 @@ class GvrClusKernel:
                                 )  # ~idx >= 2^32 - n
                                 det_hi = cutlass.Uint32(0xFFFFFFFF)
                                 det_need = needC
-                                det_thr = cutlass.Int64(-1)
+                                last_index = n - cutlass.Int32(1)
                                 det_sh = cutlass.Uint32(0)
                                 det_ph = cutlass.Int32(1)
                                 if needC > cutlass.Int32(0):
@@ -20284,56 +20300,37 @@ class GvrClusKernel:
                                         if det_s < cutlass.Int32(0):
                                             det_s = cutlass.Int32(0)
                                         det_sh = cutlass.Uint32(det_s)
-                                    dc1 = cutlass.Int32(0)  # DET CLUS: class counts, pass 1
+                                    dc1 = cutlass.Int32(0)
                                     dc2 = cutlass.Int32(0)
-                                    it = cutlass.Int32(0)
-                                    while it < it2:  # ballot emit
-                                        i = it * cutlass.Int32(BLK) + tidx
-                                        p1 = cutlass.Int32(0)
-                                        p2 = cutlass.Int32(0)
-                                        idv = cutlass.Int32(0)
-                                        if i < mc:
+                                    i = tidx
+                                    # The phase is CTA-uniform. Count index bins or count output slots in one pass.
+                                    if det_ph == cutlass.Int32(0):
+                                        while i < mc:
                                             w64 = s_ck64[i]
                                             iu = cutlass.Int64(
                                                 cutlass.Uint32(w64 >> cutlass.Uint64(32))
                                             )
-                                            idv = cutlass.Int32(
-                                                cutlass.Uint32(w64 & cutlass.Uint64(0xFFFFFFFF))
-                                            )
-                                            if iu > ethr:
-                                                p1 = cutlass.Int32(1)
-                                            if iu == ethr:
-                                                det_u = cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(
-                                                    idv
+                                            # Unsigned wrap excludes indices below the active bin.
+                                            offset = ~cutlass.Uint32(w64) - det_lo
+                                            if iu == ethr and offset <= det_hi - det_lo:
+                                                det_b = offset >> det_sh
+                                                C.atomic_add_cta(
+                                                    s_hist.iterator + cutlass.Int32(det_b),
+                                                    cutlass.Int32(1),
                                                 )
-                                                if det_ph == cutlass.Int32(0):
-                                                    if cutlass.Uint32(det_u) >= cutlass.Uint32(
-                                                        det_lo
-                                                    ):
-                                                        if cutlass.Uint32(det_u) <= cutlass.Uint32(
-                                                            det_hi
-                                                        ):
-                                                            det_b = (
-                                                                cutlass.Uint32(det_u)
-                                                                - cutlass.Uint32(det_lo)
-                                                            ) >> cutlass.Uint32(det_sh)
-                                                            if det_b > cutlass.Uint32(NBS - 1):
-                                                                det_b = cutlass.Uint32(NBS - 1)
-                                                            C.atomic_add_cta(
-                                                                s_hist.iterator
-                                                                + cutlass.Int32(det_b),
-                                                                cutlass.Int32(1),
-                                                            )
-                                                else:
-                                                    if (
-                                                        cutlass.Int64(cutlass.Uint32(det_u))
-                                                        > det_thr
-                                                    ):
-                                                        p2 = cutlass.Int32(1)
-                                        if det_ph == cutlass.Int32(1):
-                                            dc1 = dc1 + p1
-                                            dc2 = dc2 + p2
-                                        it = it + cutlass.Int32(1)
+                                            i = i + cutlass.Int32(BLK)
+                                    else:
+                                        while i < mc:
+                                            w64 = s_ck64[i]
+                                            iu = cutlass.Int64(
+                                                cutlass.Uint32(w64 >> cutlass.Uint64(32))
+                                            )
+                                            idv = cutlass.Int32(cutlass.Uint32(w64))
+                                            if iu > ethr:
+                                                dc1 = dc1 + cutlass.Int32(1)
+                                            if iu == ethr and idv <= last_index:
+                                                dc2 = dc2 + cutlass.Int32(1)
+                                            i = i + cutlass.Int32(BLK)
                                     if det_ph == cutlass.Int32(1):
                                         s1_, s2_ = C.warp_incl_scan_add2(dc1, dc2, lane)
                                         if lane == cutlass.Int32(31):
@@ -20346,16 +20343,8 @@ class GvrClusKernel:
                                             v1_ = s_ws[lane]
                                             v2_ = cutlass.Int32(s_wmn[lane])
                                         i1_, i2_ = C.warp_incl_scan_add2(v1_, v2_, lane)
-                                        p1e = (
-                                            cute.arch.shuffle_sync(i1_, wid)
-                                            - cute.arch.shuffle_sync(v1_, wid)
-                                            + (s1_ - dc1)
-                                        )
-                                        p2e = (
-                                            cute.arch.shuffle_sync(i2_, wid)
-                                            - cute.arch.shuffle_sync(v2_, wid)
-                                            + (s2_ - dc2)
-                                        )
+                                        p1e = cute.arch.shuffle_sync(i1_ - v1_, wid) + (s1_ - dc1)
+                                        p2e = cute.arch.shuffle_sync(i2_ - v2_, wid) + (s2_ - dc2)
                                         it = cutlass.Int32(0)
                                         while it < it2:
                                             i = it * cutlass.Int32(BLK) + tidx
@@ -20372,34 +20361,8 @@ class GvrClusKernel:
                                                 )
                                                 if iu > ethr:
                                                     p1 = cutlass.Int32(1)
-                                                if iu == ethr:
-                                                    det_u = cutlass.Uint32(
-                                                        0xFFFFFFFF
-                                                    ) - cutlass.Uint32(idv)
-                                                    if det_ph == cutlass.Int32(0):
-                                                        if cutlass.Uint32(det_u) >= cutlass.Uint32(
-                                                            det_lo
-                                                        ):
-                                                            if cutlass.Uint32(
-                                                                det_u
-                                                            ) <= cutlass.Uint32(det_hi):
-                                                                det_b = (
-                                                                    cutlass.Uint32(det_u)
-                                                                    - cutlass.Uint32(det_lo)
-                                                                ) >> cutlass.Uint32(det_sh)
-                                                                if det_b > cutlass.Uint32(NBS - 1):
-                                                                    det_b = cutlass.Uint32(NBS - 1)
-                                                                C.atomic_add_cta(
-                                                                    s_hist.iterator
-                                                                    + cutlass.Int32(det_b),
-                                                                    cutlass.Int32(1),
-                                                                )
-                                                    else:
-                                                        if (
-                                                            cutlass.Int64(cutlass.Uint32(det_u))
-                                                            > det_thr
-                                                        ):
-                                                            p2 = cutlass.Int32(1)
+                                                if iu == ethr and idv <= last_index:
+                                                    p2 = cutlass.Int32(1)
                                             if p1 != cutlass.Int32(0):
                                                 if p1e < aboveC:
                                                     out_row[above + p1e] = idv
@@ -20429,26 +20392,10 @@ class GvrClusKernel:
                                         det_nlo = cutlass.Uint32(det_lo) + (
                                             cutlass.Uint32(det_bin) << cutlass.Uint32(det_sh)
                                         )
-                                        # [2^32 - n, 2^32 - 1] is n wide: det_nlo + span may wrap
-                                        # past 2^32 at its partial top bin, so only shrink det_hi.
-                                        det_span = (
-                                            cutlass.Uint32(1) << cutlass.Uint32(det_sh)
-                                        ) - cutlass.Uint32(1)
-                                        if (
-                                            cutlass.Uint32(det_hi) - cutlass.Uint32(det_nlo)
-                                            > det_span
-                                        ):
-                                            det_hi = det_nlo + det_span
+                                        det_hi = _radix_bin_hi(det_nlo, det_hi, det_sh)
                                         det_lo = det_nlo
-                                        if det_need == det_m:
-                                            det_thr = cutlass.Int64(
-                                                cutlass.Uint32(det_lo)
-                                            ) - cutlass.Int64(1)
-                                            det_ph = cutlass.Int32(1)
-                                        elif cutlass.Uint32(det_lo) >= cutlass.Uint32(det_hi):
-                                            det_thr = cutlass.Int64(
-                                                cutlass.Uint32(det_lo)
-                                            ) - cutlass.Int64(1)
+                                        if det_need == det_m or det_lo >= det_hi:
+                                            last_index = cutlass.Int32(~det_lo)
                                             det_ph = cutlass.Int32(1)
                                     else:
                                         det_ph = cutlass.Int32(2)
@@ -20925,6 +20872,14 @@ class GvrClusKernel:
             min_blocks_per_mp=self.minb,
             use_pdl=self.pdl,
         )
+
+
+GvrClusKernel.kern.set_name_prefix(
+    GvrClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+GvrClusKernel.kern_fin.set_name_prefix(
+    GvrClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------
@@ -22384,11 +22339,7 @@ class GvrRegClusKernel:
                                         nlo = cutlass.Uint32(rlo) + (
                                             cutlass.Uint32(b_lv) << cutlass.Uint32(sh2)
                                         )
-                                        if b_lv != cutlass.Int32(NB__regclus - 1):
-                                            rhi = nlo + (
-                                                (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                                - cutlass.Uint32(1)
-                                            )
+                                        rhi = _radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                         rlo = nlo
                                         lev = lev + cutlass.Int32(1)
                                 cute.arch.barrier()  # narrowing done
@@ -25126,11 +25077,7 @@ class GvrRegClusKernel:
                                         nlo = cutlass.Uint32(rlo) + (
                                             cutlass.Uint32(b_lv) << cutlass.Uint32(sh2)
                                         )
-                                        if b_lv != cutlass.Int32(self.nbh - 1):
-                                            rhi = nlo + (
-                                                (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                                - cutlass.Uint32(1)
-                                            )
+                                        rhi = _radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                         rlo = nlo
                                         lev = lev + cutlass.Int32(1)
                                 cute.arch.barrier()
@@ -25360,6 +25307,11 @@ class GvrRegClusKernel:
             min_blocks_per_mp=1,
             use_pdl=self.pdl,
         )
+
+
+GvrRegClusKernel.kern.set_name_prefix(
+    GvrRegClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------
