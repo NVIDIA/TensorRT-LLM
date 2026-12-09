@@ -38,6 +38,10 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 CLOSE_LINGER_MS = 1000
 MAX_MSG_SIZE_ENV_VAR = "TLLM_IPC_MAX_MSG_SIZE"
 _MAX_INT64 = (1 << 63) - 1
+# Bounded number of immediately-readable rejected frames skipped on explicit
+# zero-timeout poll(0) / get(timeout=0) calls so a ready valid frame behind
+# invalid traffic is still observed without spinning indefinitely.
+_MAX_ZERO_TIMEOUT_DROPS = 64
 # Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
@@ -126,8 +130,9 @@ class ZeroMqQueue:
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
             max_msg_size (int, optional): Optional maximum inbound ZeroMQ frame size in bytes
-                enforced via ``zmq.MAXMSGSIZE``. When omitted, uses ``TLLM_IPC_MAX_MSG_SIZE`` if
-                set; otherwise leaves the socket unbounded. Must be a positive integer when set.
+                enforced via ``zmq.MAXMSGSIZE`` on TCP and IPC transports (not ``inproc://``).
+                When omitted, uses ``TLLM_IPC_MAX_MSG_SIZE`` if set; otherwise leaves the socket
+                unbounded. Must be a positive integer when set.
         '''
 
         if not use_hmac_encryption:
@@ -290,6 +295,7 @@ class ZeroMqQueue:
             return bool(events.get(self.socket, 0) & zmq.POLLIN)
 
         deadline = None if timeout < 0 else time.monotonic() + timeout
+        zero_timeout_drops = 0
         while True:
             if deadline is None:
                 remaining_ms = -1
@@ -314,7 +320,11 @@ class ZeroMqQueue:
                 logger.warning(
                     f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
                     f"on queue [{self.name}]")
-            if deadline is not None and time.monotonic() >= deadline:
+            if timeout == 0:
+                zero_timeout_drops += 1
+                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
+                    return False
+            elif deadline is not None and time.monotonic() >= deadline:
                 return False
 
     def _pop_staged_message(self) -> Optional[tuple[bytes, Optional[bytes]]]:
@@ -442,6 +452,7 @@ class ZeroMqQueue:
                                                return_identity=False)
             return result
         deadline = time.monotonic() + timeout
+        zero_timeout_drops = 0
         while True:
             remaining_s = deadline - time.monotonic()
             remaining_ms = (max(1, math.ceil(remaining_s *
@@ -456,7 +467,11 @@ class ZeroMqQueue:
                 continue
             if valid:
                 return obj
-            if time.monotonic() >= deadline:
+            if timeout == 0:
+                zero_timeout_drops += 1
+                if zero_timeout_drops >= _MAX_ZERO_TIMEOUT_DROPS:
+                    raise Empty()
+            elif time.monotonic() >= deadline:
                 raise Empty()
 
     def drain(self) -> list[Any]:
@@ -531,6 +546,7 @@ class ZeroMqQueue:
             if remaining_ms <= 0:
                 raise asyncio.TimeoutError()
             if dropped and (self.socket.get(zmq.EVENTS) & zmq.POLLIN):
+                await asyncio.sleep(0)
                 continue
             # Use async poller to wait for data without busy-polling on a
             # fixed interval, which avoids latency spikes from sleep(0.01)
@@ -937,6 +953,7 @@ class ZeroMqQueue:
                 return_identity=return_identity)
             if valid:
                 return result
+            await asyncio.sleep(0)
 
     def notify_with_retry(self, message, max_retries=5, timeout=1):
         """

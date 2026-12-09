@@ -462,8 +462,6 @@ def test_submit_rejection_preserves_transport_error_route(
 
 def test_postproc_collector_stops_promptly_after_unauthenticated_frame() -> None:
     """Postproc collector uses bounded get() and exits on shutdown after invalid frames."""
-    import time
-
     import zmq
 
     worker = _RpcWorkerStub([])
@@ -472,23 +470,69 @@ def test_postproc_collector_stops_promptly_after_unauthenticated_frame() -> None
     )
     worker._postproc_collector_stop = Event()
     worker._postproc_futures = []
+    worker._postproc_collector_thread = None
+    worker._postproc_input_queues = None
+    worker._postproc_collector = None
+    worker._postproc_pool = None
     raw_ctx = zmq.Context()
     raw_push = raw_ctx.socket(zmq.PUSH)
     raw_push.setsockopt(zmq.LINGER, 0)
+    rejected = Event()
+    cycled_after_reject = Event()
+    collector_errors: list[BaseException] = []
     try:
+        from queue import Empty
+
         with patch("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool):
             worker.init_postproc_workers()
+        orig_verify_hmac = worker._postproc_collector._verify_hmac
+        orig_get = worker._postproc_collector.get
+
+        def tracked_verify_hmac(data, actual_hmac) -> bool:
+            valid = orig_verify_hmac(data, actual_hmac)
+            if not valid:
+                rejected.set()
+            return valid
+
+        def tracked_get(*args, **kwargs):
+            try:
+                return orig_get(*args, **kwargs)
+            except Empty:
+                if rejected.is_set():
+                    cycled_after_reject.set()
+                raise
+            except BaseException as exc:
+                collector_errors.append(exc)
+                cycled_after_reject.set()
+                raise
+
+        worker._postproc_collector._verify_hmac = tracked_verify_hmac
+        worker._postproc_collector.get = tracked_get
         raw_push.connect(worker._postproc_collector.address_endpoint)
         raw_push.send(b"unauthenticated" * 16)
-        time.sleep(0.2)
+        assert rejected.wait(timeout=3.0), "Collector did not verify and reject the invalid frame"
+        assert cycled_after_reject.wait(timeout=3.0), (
+            "Collector did not return from bounded get() after rejecting the invalid frame"
+        )
+        assert not collector_errors, f"Collector raised after invalid frame: {collector_errors}"
         assert worker._postproc_collector_thread.is_alive()
         worker._postproc_collector_stop.set()
         worker._postproc_collector_thread.join(timeout=3.0)
         assert not worker._postproc_collector_thread.is_alive()
     finally:
         worker._postproc_collector_stop.set()
+        collector_exited = True
         if worker._postproc_collector_thread is not None:
+            if (
+                worker._postproc_collector_thread.is_alive()
+                and worker._postproc_collector is not None
+            ):
+                try:
+                    raw_push.send(worker._postproc_collector._prepare_data(None), flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    pass
             worker._postproc_collector_thread.join(timeout=3.0)
+            collector_exited = not worker._postproc_collector_thread.is_alive()
             worker._postproc_collector_thread = None
         raw_push.close()
         raw_ctx.term()
@@ -498,9 +542,12 @@ def test_postproc_collector_stops_promptly_after_unauthenticated_frame() -> None
             queue.close()
         worker._postproc_input_queues = None
         if worker._postproc_collector is not None:
-            if worker._postproc_collector.socket is not None:
-                worker._postproc_collector.socket.setsockopt(zmq.LINGER, 0)
-            worker._postproc_collector.close()
+            if collector_exited:
+                if worker._postproc_collector.socket is not None:
+                    worker._postproc_collector.socket.setsockopt(zmq.LINGER, 0)
+                worker._postproc_collector.close()
+            else:
+                worker._postproc_collector.abandon_on_del()
             worker._postproc_collector = None
         worker._postproc_pool = None
 

@@ -28,6 +28,7 @@ from typing import Literal
 
 import pytest
 import zmq
+from zmq.utils.monitor import recv_monitor_message
 
 from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFrame, ZeroMqQueue
 
@@ -1032,6 +1033,26 @@ class TestIpcPressureTest:
 class TestIpcFrameBoundsAndAuthHandling:
     """Test opt-in inbound frame bounds and invalid-frame handling in ZeroMqQueue."""
 
+    @staticmethod
+    def _make_preloaded_pull(
+        name: str, *, is_async: bool = False
+    ) -> tuple[ZeroMqQueue, zmq.Socket]:
+        """Create a PULL queue with a same-context inproc PUSH for sleep-free preloading."""
+        endpoint = f"inproc://{name}"
+        server = ZeroMqQueue(
+            address=(endpoint, None),
+            socket_type=zmq.PULL,
+            is_server=True,
+            is_async=is_async,
+            name=name,
+        )
+        server.setup_lazily()
+        pusher = server.context.socket(zmq.PUSH)
+        pusher.setsockopt(zmq.LINGER, 0)
+        pusher.set_hwm(0)
+        pusher.connect(endpoint)
+        return server, pusher
+
     def test_opt_in_max_msg_size_and_validation(self, monkeypatch: pytest.MonkeyPatch):
         """Default leaves zmq.MAXMSGSIZE unbounded; opt-in env/arg validates and configures it."""
         from tensorrt_llm.executor.ipc import MAX_MSG_SIZE_ENV_VAR
@@ -1142,9 +1163,11 @@ class TestIpcFrameBoundsAndAuthHandling:
             is_server=False,
             name="oversized_signed_peer",
         )
+        monitor = None
         try:
             server.setup_lazily()
             valid_client.setup_lazily()
+            monitor = oversized_peer.socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
             oversized_peer.setup_lazily()
 
             # Valid signed record at the exact limit arrives intact.
@@ -1156,6 +1179,14 @@ class TestIpcFrameBoundsAndAuthHandling:
             over_limit = make_signed_payload(oversized_peer, limit + 1)
             oversized_peer.put(over_limit)
 
+            mon_poller = zmq.Poller()
+            mon_poller.register(monitor, zmq.POLLIN)
+            assert monitor in dict(mon_poller.poll(timeout=2000)), (
+                "Expected libzmq disconnect event on oversized peer connection"
+            )
+            disconnect_event = recv_monitor_message(monitor)
+            assert disconnect_event["event"] == zmq.EVENT_DISCONNECTED
+
             with pytest.raises(Empty):
                 server.get(timeout=0.3)
 
@@ -1164,6 +1195,10 @@ class TestIpcFrameBoundsAndAuthHandling:
             valid_client.put(follow_up)
             assert server.get(timeout=2.0) == follow_up
         finally:
+            if monitor is not None:
+                monitor.setsockopt(zmq.LINGER, 0)
+                monitor.close()
+                oversized_peer.socket.disable_monitor()
             oversized_peer.socket.setsockopt(zmq.LINGER, 0)
             valid_client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)
@@ -1172,79 +1207,106 @@ class TestIpcFrameBoundsAndAuthHandling:
             server.close()
 
     def test_sync_receive_poll_and_drain_drop_unauthenticated_and_malformed_frames(
-        self, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch
     ):
         """Sync get(), get(timeout), poll(), and drain() drop invalid frames without raising."""
-        endpoint = f"ipc://{tmp_path / 'sync_pull.sock'}"
-        server = ZeroMqQueue(
-            address=(endpoint, None),
-            socket_type=zmq.PULL,
-            is_server=True,
-            name="sync_pull_server",
-        )
-        valid_client = ZeroMqQueue(
-            address=server.address,
-            socket_type=zmq.PUSH,
-            is_server=False,
-            name="sync_pull_client",
-        )
-        raw_ctx = zmq.Context()
-        raw_push = raw_ctx.socket(zmq.PUSH)
-        raw_push.setsockopt(zmq.LINGER, 0)
+        import tensorrt_llm.executor.ipc as ipc_mod
+
+        server, raw_push = self._make_preloaded_pull("sync_pull_preloaded")
         try:
-            server.setup_lazily()
-            valid_client.setup_lazily()
-            raw_push.connect(endpoint)
+            server.socket.setsockopt(zmq.RCVTIMEO, 5000)
 
             forged_body = b"unauthenticated-payload"
             forged_sig = hmac.new(b"\x00" * 32, forged_body, hashlib.sha256).digest()
             forged_frame = forged_body + forged_sig
 
-            # Blocking get() skips forged and malformed multipart frames.
+            # Blocking get() skips forged and malformed multipart frames on the same pipe.
             raw_push.send(forged_frame)
             raw_push.send(b"short")
             raw_push.send_multipart([b"part1", b"part2"])
-            valid_client.put({"step": 1})
+            raw_push.send(server._prepare_data({"step": 1}))
             assert server.get() == {"step": 1}
 
             # Timed get() raises Empty when only invalid frames arrive.
             raw_push.send(forged_frame)
             with pytest.raises(Empty):
-                server.get(timeout=0.2)
+                server.get(timeout=0.05)
 
             # poll() drops invalid frames and returns False on timeout.
             raw_push.send(forged_frame)
             raw_push.send_multipart([b"extra1", b"extra2"])
-            assert server.poll(0.2) is False
+            assert server.poll(0.05) is False
 
-            # poll() returns True and stages a valid frame following invalid ones.
+            # Explicit zero-timeout poll(0) and get(timeout=0) skip an immediately ready invalid
+            # frame in a single call to reach the ready valid frame behind it.
             raw_push.send(forged_frame)
-            valid_client.put({"step": 2})
+            raw_push.send(server._prepare_data({"step": "zero_poll"}))
+            assert server.poll(0) is True
+            assert server.get(timeout=0.5) == {"step": "zero_poll"}
+
+            raw_push.send(forged_frame)
+            raw_push.send(server._prepare_data({"step": "zero_get"}))
+            assert server.get(timeout=0) == {"step": "zero_get"}
+
+            # Explicit zero-timeout calls stop at _MAX_ZERO_TIMEOUT_DROPS, leaving a valid record
+            # beyond the budget available to the next call.
+            drop_cap = ipc_mod._MAX_ZERO_TIMEOUT_DROPS
+            for _ in range(drop_cap):
+                raw_push.send(forged_frame)
+            raw_push.send(server._prepare_data({"step": "after_poll_cap"}))
+            assert server.poll(0) is False
+            assert server.poll(0) is True
+            assert server.get(timeout=0) == {"step": "after_poll_cap"}
+
+            for _ in range(drop_cap):
+                raw_push.send(forged_frame)
+            raw_push.send(server._prepare_data({"step": "after_get_cap"}))
+            with pytest.raises(Empty):
+                server.get(timeout=0)
+            assert server.get(timeout=0) == {"step": "after_get_cap"}
+
+            # Positive-timeout poll() and get() stop immediately when their deadline expires
+            # instead of scanning additional rejected frames.
+            for _ in range(4):
+                raw_push.send(forged_frame)
+
+            verify_calls = 0
+            orig_verify = server._verify_hmac
+            fake_now = [0.0]
+
+            def counting_verify(data, actual_hmac):
+                nonlocal verify_calls
+                verify_calls += 1
+                fake_now[0] += 1.0
+                return orig_verify(data, actual_hmac)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(server, "_verify_hmac", counting_verify)
+                mp.setattr(ipc_mod.time, "monotonic", lambda: fake_now[0])
+                assert server.poll(0.01) is False
+                assert verify_calls == 1
+                verify_calls = 0
+                with pytest.raises(Empty):
+                    server.get(timeout=0.01)
+                assert verify_calls == 1
+            # Drain remaining queued invalid frames before the staged-drain check.
+            assert server.drain() == []
+
+            # poll() stages a valid frame and a single drain() returns it followed by a ready
+            # second valid frame, leaving the next drain() empty.
+            raw_push.send(forged_frame)
+            raw_push.send(server._prepare_data({"step": 2}))
             assert server.poll(2.0) is True
-            assert server.get(timeout=0.5) == {"step": 2}
-
-            # drain() skips invalid frames and returns only valid messages.
-            raw_push.send(forged_frame)
-            valid_client.put({"step": 3})
-            raw_push.send_multipart([b"bad1", b"bad2"])
-            valid_client.put({"step": 4})
-            drained = []
-            deadline = time.monotonic() + 2.0
-            while len(drained) < 2 and time.monotonic() < deadline:
-                drained.extend(server.drain())
-                if len(drained) < 2:
-                    time.sleep(0.02)
-            assert drained == [{"step": 3}, {"step": 4}]
+            raw_push.send(server._prepare_data({"step": 3}))
+            assert server.drain() == [{"step": 2}, {"step": 3}]
+            assert server.drain() == []
 
             # Direct _parse_data still raises RuntimeError("HMAC verification failed").
             with pytest.raises(RuntimeError, match="HMAC verification failed"):
                 server._parse_data(forged_frame)
         finally:
             raw_push.close()
-            raw_ctx.term()
-            valid_client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)
-            valid_client.close()
             server.close()
 
     def test_sync_parse_gate_runs_before_hmac_verification(self):
@@ -1281,7 +1343,7 @@ class TestIpcFrameBoundsAndAuthHandling:
 
     def test_strict_serve_engine_wire_drops_unauthenticated_frames(self, tmp_path: Path):
         """Strict serve_engine mode drops unauthenticated frames before strict/format errors."""
-        from tensorrt_llm.executor.zmq_wire.transport import StrictProtoWireError
+        from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError, StrictProtoWireError
 
         endpoint = f"ipc://{tmp_path / 'strict_pull.sock'}"
         server = ZeroMqQueue(
@@ -1318,6 +1380,10 @@ class TestIpcFrameBoundsAndAuthHandling:
             signed_pickle = server._sign_data(pickle.dumps({"signed_pickle": True}))
             with pytest.raises(StrictProtoWireError):
                 server._parse_data(signed_pickle)
+
+            # Direct _parse_data verifies HMAC before length checks on unsigned short 0x53 frames.
+            with pytest.raises(FrameAuthError, match="HMAC verification failed"):
+                server._parse_data(truncated_wire)
         finally:
             raw_push.close()
             raw_ctx.term()
@@ -1433,45 +1499,52 @@ class TestIpcFrameBoundsAndAuthHandling:
                 raw_ctx.term()
 
     @pytest.mark.asyncio
-    async def test_async_pull_drops_invalid_and_multipart_frames(self, tmp_path: Path):
+    async def test_async_pull_drops_invalid_and_multipart_frames(self):
         """Async PULL drops unauthenticated and multipart frames across get_async and noblock."""
-        endpoint = f"ipc://{tmp_path / 'async_pull.sock'}"
-        server = ZeroMqQueue(
-            address=(endpoint, None),
-            socket_type=zmq.PULL,
-            is_server=True,
-            is_async=True,
-            name="async_pull_server",
-        )
-        client = ZeroMqQueue(
-            address=server.address,
-            socket_type=zmq.PUSH,
-            is_server=False,
-            is_async=True,
-            name="async_pull_client",
-        )
-        raw_ctx = zmq.Context()
-        raw_push = raw_ctx.socket(zmq.PUSH)
-        raw_push.setsockopt(zmq.LINGER, 0)
+        server, raw_push = self._make_preloaded_pull("async_pull_preloaded", is_async=True)
         try:
-            server.setup_lazily()
-            client.setup_lazily()
-            raw_push.connect(endpoint)
+            # Single-pipe send order forces both receive paths through invalid/multipart drops.
+            # Schedule the sibling coroutine inside the first rejection so it can run before the
+            # valid frame is accepted only if the receiver yields after dropping a frame.
+            events: list[str] = []
+            scheduled_tasks: list[asyncio.Task] = []
+            orig_verify = server._verify_hmac
 
-            raw_push.send(b"bad-pull" + b"\x00" * 32)
-            raw_push.send_multipart([b"m1", b"m2"])
-            await client.put_async({"pull_step": 1})
+            async def sibling_task():
+                events.append("sibling")
+
+            def tracked_verify(data, actual_hmac):
+                ok = orig_verify(data, actual_hmac)
+                if ok:
+                    events.append("accept")
+                else:
+                    events.append("drop")
+                    if events.count("drop") == 1:
+                        scheduled_tasks.append(asyncio.create_task(sibling_task()))
+                return ok
+
+            server._verify_hmac = tracked_verify
+
+            zmq.Socket.send(raw_push, b"bad-pull-a" + b"\x00" * 32)
+            zmq.Socket.send(raw_push, b"bad-pull-b" + b"\x00" * 32)
+            zmq.Socket.send_multipart(raw_push, [b"m1", b"m2"])
+            zmq.Socket.send(raw_push, server._prepare_data({"pull_step": 1}))
             assert await asyncio.wait_for(server.get_async(), timeout=2.0) == {"pull_step": 1}
+            assert events == ["drop", "sibling", "drop", "accept"]
+            await asyncio.gather(*scheduled_tasks)
 
-            raw_push.send(b"bad-pull-2" + b"\x00" * 32)
-            await client.put_async({"pull_step": 2})
+            events.clear()
+            scheduled_tasks.clear()
+            zmq.Socket.send(raw_push, b"bad-pull-2a" + b"\x00" * 32)
+            zmq.Socket.send(raw_push, b"bad-pull-2b" + b"\x00" * 32)
+            zmq.Socket.send_multipart(raw_push, [b"m3", b"m4"])
+            zmq.Socket.send(raw_push, server._prepare_data({"pull_step": 2}))
             assert await server.get_async_noblock(timeout=2.0) == {"pull_step": 2}
+            assert events == ["drop", "sibling", "drop", "accept"]
+            await asyncio.gather(*scheduled_tasks)
         finally:
             raw_push.close()
-            raw_ctx.term()
-            client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)
-            client.close()
             server.close()
 
     @pytest.mark.asyncio
@@ -1494,14 +1567,21 @@ class TestIpcFrameBoundsAndAuthHandling:
         raw_ctx = zmq.Context()
         raw_dealer = raw_ctx.socket(zmq.DEALER)
         raw_dealer.setsockopt(zmq.LINGER, 0)
+        tasks: list[asyncio.Task] = []
         try:
             server.setup_lazily()
             dealer.setup_lazily()
             raw_dealer.connect(server.address_endpoint)
 
             num_readers = 8
+            ready_count = 0
+            all_ready = asyncio.Event()
 
             async def read_one():
+                nonlocal ready_count
+                ready_count += 1
+                if ready_count == num_readers:
+                    all_ready.set()
                 if use_noblock:
                     obj, _identity = await server.get_async_noblock(
                         timeout=3.0, return_identity=True
@@ -1510,7 +1590,8 @@ class TestIpcFrameBoundsAndAuthHandling:
                 return await asyncio.wait_for(server.get_async(), timeout=3.0)
 
             tasks = [asyncio.create_task(read_one()) for _ in range(num_readers)]
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(all_ready.wait(), timeout=2.0)
+            await asyncio.sleep(0)
 
             for idx in range(num_readers):
                 if idx % 2 == 0:
@@ -1520,6 +1601,11 @@ class TestIpcFrameBoundsAndAuthHandling:
             received = await asyncio.gather(*tasks)
             assert sorted(item["seq"] for item in received) == list(range(num_readers))
         finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             raw_dealer.close()
             raw_ctx.term()
             dealer.socket.setsockopt(zmq.LINGER, 0)
