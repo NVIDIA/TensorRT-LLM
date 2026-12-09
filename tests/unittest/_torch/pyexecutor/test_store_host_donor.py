@@ -1183,6 +1183,50 @@ def test_auto_late_defers_its_client_when_room_goes_before_setup(logs, late_mode
     assert donor.close()
 
 
+@pytest.mark.parametrize("late_mode", ["auto", "new_client"])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_auto_late_refits_when_room_drops_before_setup(logs, late_mode, recovers):
+    # In the late phase each attempt reads socket 0 twice: the fit, then the
+    # pre-allocation check. A short check sees 1.5 GiB, short of any share.
+    # When room recovers, the first two checks are short and the third
+    # (last permitted) attempt sees 24 GiB at both readings.
+    late = {"phase": False, "reads": 0}
+
+    def meminfo(node):
+        free = 4096 * GIB
+        if node == 0 and late["phase"]:
+            late["reads"] += 1
+            check = late["reads"] % 2 == 0
+            if recovers and late["reads"] > 4:
+                free = 24 * GIB
+            elif check:
+                free = 1536 * MIB
+        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
+
+    donor = auto_donor(head=False, late_mode=late_mode, meminfo=meminfo)
+    donor.start_startup()
+    donor.wait_startup()
+    late["phase"] = True
+    donor.register_late()
+    allocated = [
+        c[-1] if c[0] == "setup" else c[1]
+        for store in FakeStore.instances
+        for c in store.calls
+        if c[0] in ("setup", "mount")
+    ]
+    registered = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    # The size planned from the first reading never reaches the native call.
+    assert 37 * GIB not in allocated
+    calls = [c[0] for store in FakeStore.instances for c in store.calls]
+    assert ("setup" if late_mode == "new_client" else "mount") in calls or not recovers
+    if recovers:
+        ((node, size),) = [(r["numa_node"], r["bytes"]) for r in registered]
+        assert node == 0 and 0 < size < 24 * GIB and size in allocated
+    else:
+        assert registered == []
+    assert donor.close()
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "same_client"])
 def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
     # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB

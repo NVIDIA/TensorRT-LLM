@@ -188,6 +188,8 @@ JOIN_TIMEOUT_S = 900.0
 #: others, instead of holding every rank in the collective.
 STARTUP_TIMEOUT_S = 3600.0
 _LOCK_POLL_S = 0.2
+# Fits of an AUTO late share before it is skipped while room keeps dropping.
+_LATE_FIT_ATTEMPTS = 3
 _LOCK_LOG_S = 30.0
 
 
@@ -1219,9 +1221,32 @@ class StoreHostDonor:
 
     def _open_client(self, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
-            if fit and not self._fit_late_auto(reg, client=True):
+            if fit:
+                self._register_fitted(reg, True, lambda: self._open_client_locked(reg))
+            else:
+                self._open_client_locked(reg)
+
+    def _register_fitted(
+        self, reg: _Registration, client: bool, register: Callable[[], None]
+    ) -> None:
+        """Fit an AUTO late share, then register it, refitting when room drops.
+
+        Memory can be taken between the fit and the final headroom check, which
+        refuses before allocating: refit to the new reading and try again, and
+        skip the share if it still does not fit. Call with the node lock held.
+        """
+        for _ in range(_LATE_FIT_ATTEMPTS):
+            if not self._fit_late_auto(reg, client=client):
                 return
-            self._open_client_locked(reg)
+            try:
+                register()
+                return
+            except _NoRoom as error:
+                last = error
+        logger.warning(
+            f"{LOG_TAG}: skipping the AUTO late share on rank {self.rank}, NUMA node "
+            f"{reg.share.numa_node}: room kept shrinking before setup ({last})"
+        )
 
     def _open_client_locked(self, reg: _Registration) -> None:
         node = reg.share.numa_node
@@ -1262,9 +1287,10 @@ class StoreHostDonor:
 
     def _mount_on(self, base: _Registration, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
-            if fit and not self._fit_late_auto(reg, client=False):
-                return
-            self._mount_on_locked(base, reg)
+            if fit:
+                self._register_fitted(reg, False, lambda: self._mount_on_locked(base, reg))
+            else:
+                self._mount_on_locked(base, reg)
 
     def _mount_on_locked(self, base: _Registration, reg: _Registration) -> None:
         node = reg.share.numa_node
