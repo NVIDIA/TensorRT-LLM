@@ -46,8 +46,8 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .media_io import (MEDIA_IO_REGISTRY, VideoMediaIO, hash_local_file,
-                       is_local_media_url, local_file_identity,
+from .media_io import (MEDIA_IO_REGISTRY, VideoMediaIO, decode_base64_image,
+                       hash_local_file, is_local_media_url, local_file_identity,
                        read_media_bytes)
 from .model_config import resolve_top_level_model_type
 # yapf: disable
@@ -1936,10 +1936,17 @@ def create_input_processor_with_hash(
                 elif isinstance(item, (bytes, str, Path)):
                     # The standard video decoder rejects an item over the
                     # encoded size limit, so do not read one.
-                    item = read_media_bytes(
-                        item,
-                        limited=loader is None
-                        and not input_processor.decodes_video_bytes)
+                    try:
+                        item = read_media_bytes(
+                            item,
+                            limited=loader is None
+                            and not input_processor.decodes_video_bytes)
+                    except ValueError:
+                        # HF image loaders also take a bare base64 string.
+                        item = decode_base64_image(
+                            item) if modality == "image" else None
+                        if item is None:
+                            raise
                     if loader:
                         item = loader.load_bytes(item)
                     else:
