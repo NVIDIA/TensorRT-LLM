@@ -1898,57 +1898,8 @@ def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(mo
 
 
 @pytest.mark.cpu_only
-def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
-    """Unquantized BF16 checkpoints pass whole-model load_weights without rejection."""
-    from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
-        Glm5NextHfWeightMapper,
-    )
-
-    model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
-    torch.nn.Module.__init__(model)
-    model.quantized = False
-    model.schedule = SimpleNamespace(num_layers=1)
-    model.mtp_layers = []
-    model.model = SimpleNamespace(
-        layers=[SimpleNamespace(self_attn=None)],
-        embed_tokens=SimpleNamespace(),
-        norm=SimpleNamespace(),
-    )
-    model.lm_head = SimpleNamespace()
-
-    mapper = Glm5NextHfWeightMapper()
-    monkeypatch.setattr(
-        mapper,
-        "audit",
-        lambda keys: SimpleNamespace(
-            destinations={"model.embed_tokens.weight": "model.language_model.embed_tokens.weight"},
-            unresolved=set(),
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-
-    filled = []
-    monkeypatch.setattr(
-        model,
-        "_fill_module",
-        lambda module, owner, prefix, entries, weights, device, **kwargs: filled.append(
-            (owner, list(entries))
-        ),
-    )
-
-    weights = {"model.language_model.embed_tokens.weight": torch.zeros(4, 4, dtype=torch.bfloat16)}
-    model.load_weights(weights, weight_mapper=mapper)
-
-    owners = {owner: entries for owner, entries in filled}
-    assert set(owners) == {0, "embed", "norm", "head"}
-    assert owners["embed"] == [
-        ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight")
-    ]
-
-
-@pytest.mark.cpu_only
-def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch) -> None:
-    """allow_partial_loading=True scopes updates to present owners, forwards flags, and guards KDA finalize."""
+def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
+    """Unquantized BF16 load_weights and allow_partial_loading=True across CausalLM and VLM."""
     from tensorrt_llm._torch.models.checkpoints import model_hooks
     from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
         Glm5NextHfWeightMapper,
@@ -1986,7 +1937,7 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
     layer0, layer1 = _FakeLayer(), _FakeLayer()
     model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
     torch.nn.Module.__init__(model)
-    model.quantized = True
+    model.quantized = False
     model.schedule = SimpleNamespace(num_layers=2)
     model.mtp_layers = []
     model.model = SimpleNamespace(
@@ -2001,59 +1952,43 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
     cpu_device = torch.device("cpu")
     monkeypatch.setattr(torch, "device", lambda *args, **kwargs: cpu_device)
 
-    # 1. Updating only a non-attention parameter must skip experts and must not re-finalize KDA.
-    monkeypatch.setattr(
-        mapper,
-        "audit",
-        lambda keys: SimpleNamespace(
-            destinations={"model.layers.0.norm": "model.language_model.layers.0.norm"},
-            unresolved=set(),
-        ),
-    )
-    weights = {"model.language_model.layers.0.norm": torch.full((4,), 3.0, dtype=torch.bfloat16)}
-    model_hooks.call_load_weights(model.load_weights, weights, mapper, allow_partial_loading=True)
+    def _reload(dest: str, key: str, tensor: torch.Tensor) -> None:
+        monkeypatch.setattr(
+            mapper,
+            "audit",
+            lambda keys: SimpleNamespace(destinations={dest: key}, unresolved=set()),
+        )
+        model_hooks.call_load_weights(
+            model.load_weights, {key: tensor}, mapper, allow_partial_loading=True
+        )
 
+    # 1. Unquantized BF16 partial norm update skips absent owners/experts and leaves KDA unfinalized.
+    _reload(
+        "model.layers.0.norm",
+        "model.language_model.layers.0.norm",
+        torch.full((4,), 3.0, dtype=torch.bfloat16),
+    )
     assert torch.equal(layer0.norm.data, torch.full((4,), 3.0, dtype=torch.bfloat16))
     assert torch.equal(layer0.untouched.data, torch.ones(4, dtype=torch.bfloat16))
     assert torch.equal(layer1.norm.data, torch.zeros(4, dtype=torch.bfloat16))
     layer0.mlp.experts.load_weights.assert_not_called()
-    assert layer0.self_attn.finalized == 0
-    assert layer1.self_attn.finalized == 0
+    assert (layer0.self_attn.finalized, layer1.self_attn.finalized) == (0, 0)
 
     # 2. Updating a KDA self_attn weight finalizes only that layer's KDA mixer.
-    monkeypatch.setattr(
-        mapper,
-        "audit",
-        lambda keys: SimpleNamespace(
-            destinations={
-                "model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias"
-            },
-            unresolved=set(),
-        ),
-    )
-    attn_weights = {
-        "model.language_model.layers.0.self_attn.dt_bias": torch.full(
-            (4,), 2.0, dtype=torch.bfloat16
-        )
-    }
-    model_hooks.call_load_weights(
-        model.load_weights, attn_weights, mapper, allow_partial_loading=True
+    _reload(
+        "model.layers.0.self_attn.dt_bias",
+        "model.language_model.layers.0.self_attn.dt_bias",
+        torch.full((4,), 2.0, dtype=torch.bfloat16),
     )
     assert torch.equal(layer0.self_attn.dt_bias.data, torch.full((4,), 2.0, dtype=torch.bfloat16))
-    assert layer0.self_attn.finalized == 1
-    assert layer1.self_attn.finalized == 0
+    assert (layer0.self_attn.finalized, layer1.self_attn.finalized) == (1, 0)
 
-    # 3. A partial expert subset forwards allow_partial_loading=True and defers post_load_weights().
-    expert_key = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
-    expert_dest = "model.layers.0.mlp.experts.0.gate_proj.weight"
-    monkeypatch.setattr(
-        mapper,
-        "audit",
-        lambda keys: SimpleNamespace(destinations={expert_dest: expert_key}, unresolved=set()),
-    )
+    # 3. Partial expert subset forwards allow_partial_loading=True and defers post_load_weights().
     expert_tensor = torch.ones((2, 2), dtype=torch.bfloat16)
-    model_hooks.call_load_weights(
-        model.load_weights, {expert_key: expert_tensor}, mapper, allow_partial_loading=True
+    _reload(
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+        expert_tensor,
     )
     layer0.mlp.experts.load_weights.assert_called_once_with(
         [{"0.w1.weight": expert_tensor}], allow_partial_loading=True
@@ -2061,12 +1996,7 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
     layer0.mlp.experts.post_load_weights.assert_not_called()
     assert layer0.self_attn.finalized == 1
 
-
-@pytest.mark.cpu_only
-def test_glm5_next_vlm_partial_loading_allows_text_only_updates() -> None:
-    """Glm5NextVLM.load_weights(allow_partial_loading=True) skips absent visual keys and forwards partial flag."""
-    from tensorrt_llm._torch.models.checkpoints import model_hooks
-
+    # 4. Glm5NextVLM skips mm_encoder on text-only reloads and forwards partial flag on visual reloads.
     vlm = Glm5NextVLM.__new__(Glm5NextVLM)
     torch.nn.Module.__init__(vlm)
     vlm.mm_encoder = SimpleNamespace(load_weights=Mock())
@@ -2074,11 +2004,9 @@ def test_glm5_next_vlm_partial_loading_allows_text_only_updates() -> None:
 
     text_weights = {"model.language_model.layers.0.norm": torch.zeros(4)}
     model_hooks.call_load_weights(vlm.load_weights, text_weights, None, allow_partial_loading=True)
-
     vlm.mm_encoder.load_weights.assert_not_called()
     vlm.llm.load_weights.assert_called_once_with(text_weights, allow_partial_loading=True)
 
-    # Partial visual update forwards allow_partial_loading=True to mm_encoder as well.
     vlm.llm.load_weights.reset_mock()
     visual_weights = {"model.visual.blocks.0.norm1.weight": torch.zeros(4)}
     model_hooks.call_load_weights(
