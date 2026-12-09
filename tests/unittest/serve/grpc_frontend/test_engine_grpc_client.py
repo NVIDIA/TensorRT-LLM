@@ -1090,3 +1090,231 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
             await server.stop(grace=0.5)
 
     asyncio.run(_run())
+
+
+def test_session_client_frame_sink_mode_and_error_handling() -> None:
+    """SessionClient(frame_sink=...) forwards raw FrameRows, preserves acks/stats/flow-control."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+        received_frames: list[tuple[int, list[wire_codec.FrameRow]]] = []
+        cancelled_on_server: list[tuple[int, int]] = []
+        cancel_seen = asyncio.Event()
+
+        class _SinkSessionSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=88,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=1,
+                                progress_interval_ms=50,
+                                session_stall_timeout_ms=2000,
+                            ),
+                        )
+                    )
+                )
+                fseq = 0
+                bseq = 0
+                async for msg in request_iterator:
+                    which = msg.WhichOneof("payload")
+                    if which == "submit_batch":
+                        bseq += 1
+                        ack = pb.common_pb2.SubmitAck(batch_seq=bseq)
+                        rows: list[wire_codec.FrameRow] = []
+                        for r in msg.submit_batch.requests:
+                            h = int(r.handle)
+                            if list(r.prompt_tokens) == [99]:
+                                # Emit FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE to
+                                # verify sink mode pops _inflight and issues cancel().
+                                rows.append(
+                                    wire_codec.FrameRow(
+                                        handle=h,
+                                        seq=0,
+                                        tokens=[],
+                                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+                                        | wire_codec.ROW_FLAG_HAS_EXTRA,
+                                        extra=pb.output_pb2.RowExtra(
+                                            error=pb.common_pb2.ErrorInfo(
+                                                code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                                                message="boom",
+                                            )
+                                        ),
+                                    )
+                                )
+                            else:
+                                rows.append(
+                                    wire_codec.FrameRow(
+                                        handle=h,
+                                        seq=0,
+                                        tokens=[10, 11],
+                                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                                        row_flags=(
+                                            wire_codec.ROW_FLAG_FIRST_ROW
+                                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                                        ),
+                                    )
+                                )
+                        # Include an unknown handle row that must be filtered out by SessionClient.
+                        rows.append(
+                            wire_codec.FrameRow(
+                                handle=999999,
+                                seq=0,
+                                tokens=[42],
+                                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                                row_flags=wire_codec.ROW_FLAG_REQUEST_DONE,
+                            )
+                        )
+                        fseq += 1
+                        frame = wire_codec.encode_frame(
+                            rows,
+                            frame_seq=fseq,
+                            acks=[ack],
+                            iteration_stats=[
+                                pb.stats_pb2.IterationStats(iter=fseq, num_active_requests=1)
+                            ],
+                        )
+                        await context.write(pb.session_pb2.ServerMessage(frame=frame))
+                    elif which == "cancel_batch":
+                        for item in msg.cancel_batch.cancels:
+                            cancelled_on_server.append((int(item.handle), int(item.reason)))
+                        cancel_seen.set()
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_SinkSessionSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        sink_ready = asyncio.Event()
+
+        def _sink(fseq: int, rows: list[wire_codec.FrameRow]) -> None:
+            received_frames.append((fseq, rows))
+            sink_ready.set()
+
+        try:
+            sess = SessionClient(
+                channel,
+                endpoint=f"127.0.0.1:{port}",
+                want_iteration_stats=True,
+                frame_sink=_sink,
+            )
+            await sess.open(timeout=5.0)
+            s_ok = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[1, 2],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            s_err = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[99],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            await asyncio.wait_for(sink_ready.wait(), timeout=10.0)
+            await asyncio.wait_for(s_ok.wait_accepted(), timeout=10.0)
+            await asyncio.wait_for(s_err.wait_accepted(), timeout=10.0)
+            await asyncio.wait_for(cancel_seen.wait(), timeout=10.0)
+
+            assert len(received_frames) == 1
+            fseq, rows = received_frames[0]
+            assert fseq == 1
+            assert [int(r.handle) for r in rows] == [s_ok.handle, s_err.handle]
+            assert s_ok.done is True
+            assert s_err.done is True
+            assert sess.inflight_count == 0
+            assert sess.consumed_frame_seq == 1
+            assert (s_err.handle, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED) in (
+                cancelled_on_server
+            )
+            drained_stats = sess.drain_iteration_stats()
+            assert len(drained_stats) == 1 and int(drained_stats[0].iter) == 1
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=True)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_finalize_step_responses_direct_and_parity() -> None:
+    """finalize_step_responses matches proxy_decode_raw_frame and handles errors/beam/logprobs."""
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.codec import _decode_frame_rows
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
+
+    rows = [
+        wire_codec.FrameRow(
+            handle=11,
+            seq=0,
+            tokens=[5, 6],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=(
+                wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE
+                | wire_codec.ROW_FLAG_HAS_LOGPROBS
+            ),
+            lp_sampled=[-0.2, -0.4],
+            lp_rank=[1, 1],
+            lp_topk=[[(5, -0.2), (7, -1.5)], [(6, -0.4)]],
+        ),
+        wire_codec.FrameRow(
+            handle=12,
+            seq=0,
+            tokens=[],
+            finish=pb.common_pb2.FINISH_REASON_ERROR,
+            row_flags=wire_codec.ROW_FLAG_REQUEST_DONE | wire_codec.ROW_FLAG_HAS_EXTRA,
+            extra=pb.output_pb2.RowExtra(
+                error=pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                    message="engine failed",
+                )
+            ),
+        ),
+    ]
+    step_rsps = _decode_frame_rows(rows, 3, unlink_shm=True)
+    results_map = {
+        11: SimpleNamespace(
+            sampling_params=SimpleNamespace(
+                use_beam_search=False,
+                logprobs_simple_format=True,
+                return_perf_metrics=False,
+            )
+        )
+    }
+    row_errors: list[tuple[int, Exception]] = []
+    finalized = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    assert row_errors == []
+    assert len(finalized) == 2
+    ok_rsp = finalized[0]
+    assert ok_rsp.client_id == 11
+    assert ok_rsp.result is not None
+    assert ok_rsp.result.is_final is True
+    assert ok_rsp.result.output_token_ids == [[5, 6]]
+    assert ok_rsp.result.log_probs == [pytest.approx([-0.2, -0.4])]
+    err_rsp = finalized[1]
+    assert isinstance(err_rsp, ErrorResponse)
+    assert err_rsp.client_id == 12
+    assert "engine failed" in err_rsp.error_msg

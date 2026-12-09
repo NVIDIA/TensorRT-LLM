@@ -135,6 +135,22 @@ CONTRACTS = (
             "engine-server imports; place OpenAIServer adapters in tensorrt_llm.serve.grpc_frontend."
         ),
     ),
+    Contract(
+        name="llmapi/engine_client/grpc_proxy talks to trtllm.engine.v1 without serve, commands, or runtime imports",
+        importers=("tensorrt_llm.llmapi.engine_client.grpc_proxy",),
+        forbidden=(
+            "tensorrt_llm.serve",
+            "tensorrt_llm.commands",
+            "tensorrt_llm._torch",
+            "tensorrt_llm.grpc",
+            "tensorrt_llm.executor.grpc",
+        ),
+        fix=(
+            "Keep tensorrt_llm.llmapi.engine_client.grpc_proxy free of serving, CLI, local "
+            "runtime, and engine-server imports; reuse tensorrt_llm.llmapi.engine_client.grpc "
+            "and tensorrt_llm.executor contracts instead."
+        ),
+    ),
 )
 
 
