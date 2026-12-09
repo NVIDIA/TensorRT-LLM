@@ -33,7 +33,6 @@ Architecture (v1 — 2-CTA ``tcgen05`` FP8 MMA + preferred 4x1 cluster TMA B-mul
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._utils import get_sm_version
 
 from ....catalog.quantization.fp8_quantize import native_static_fp8_per_tensor_quantize
 
@@ -41,6 +40,8 @@ from ....catalog.quantization.fp8_quantize import native_static_fp8_per_tensor_q
 K_DIM = 5376
 I_DIM = 14336
 N_DIM = 2 * I_DIM
+# Keep gridDim.z = ceil(rows / 512) * 56 <= 65535 (CUDA uint16 gridDim.z cap).
+_MAX_ROWS_PER_LAUNCH = 1170 * 512  # 599,040 rows -> gridDim.z <= 65,520
 
 LOG2E = 1.4426950408889634
 
@@ -1196,8 +1197,17 @@ if _CUTE_DSL_AVAILABLE:
                     )
 
                 c_pipeline.producer_tail()
+                pipeline.NamedBarrier(
+                    barrier_id=6, num_threads=128 * self.epi_groups
+                ).arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
+
+    Fp8GateUpSwiGLU.h3_sp_fp8_ffn_cutedsl_gemm.set_name_prefix(
+        Fp8GateUpSwiGLU.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -1206,9 +1216,13 @@ if _CUTE_DSL_AVAILABLE:
 _compiled: dict[int, object] = {}
 
 
-def sp_fp8_ffn_cutedsl_available() -> bool:
-    """Return True when the Blackwell SM100+ CuTe-DSL fused FP8 FFN kernel is usable."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+def sp_fp8_ffn_cutedsl_available(device: torch.device | None = None) -> bool:
+    """Return True when the Blackwell SM100 CuTe-DSL fused FP8 FFN kernel is usable."""
+    if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor, align: int = 16) -> torch.Tensor:
@@ -1285,7 +1299,13 @@ def run(
     out_u8 = out.view(torch.uint8)
     with torch.cuda.device(dev):
         fn = _get_compiled(dev)
-        fn(x_u8, w_u8, sa_c, sb_c, ds_c, out_u8)
+        rows = x_u8.shape[0]
+        if rows <= _MAX_ROWS_PER_LAUNCH:
+            fn(x_u8, w_u8, sa_c, sb_c, ds_c, out_u8)
+        else:
+            for start in range(0, rows, _MAX_ROWS_PER_LAUNCH):
+                end = min(start + _MAX_ROWS_PER_LAUNCH, rows)
+                fn(x_u8[start:end], w_u8, sa_c, sb_c, ds_c, out_u8[start:end])
 
 
 @torch.library.custom_op(

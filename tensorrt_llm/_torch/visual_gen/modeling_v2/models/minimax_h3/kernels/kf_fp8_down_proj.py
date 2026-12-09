@@ -16,8 +16,6 @@ with per-tensor FP32 scales ``scale_a`` and ``scale_b``, wrapped in an opaque
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
 _CUTE_DSL_AVAILABLE = False
 try:
     import cutlass
@@ -192,7 +190,7 @@ if _CUTE_DSL_AVAILABLE:
             )
 
         @cute.jit
-        def _tile_coords(self, tile_id, columns: cutlass.Constexpr):
+        def _tile_coords(self, tile_id, columns: cutlass.Int32):
             band_size = self.weight_band * columns
             band = tile_id // band_size
             offset = tile_id % band_size
@@ -220,7 +218,7 @@ if _CUTE_DSL_AVAILABLE:
             epi,
             order: cutlass.Constexpr,
             tma_bytes: cutlass.Constexpr,
-            grids_n: cutlass.Constexpr,
+            grids_n: cutlass.Int32,
         ):
             tm, tn, tk = self.tile
             warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -488,8 +486,31 @@ if _CUTE_DSL_AVAILABLE:
             out[0, first_row] = ((sum_first * sa) * sb).to(BF16)
             out[0, first_row + 1] = ((sum_second * sa) * sb).to(BF16)
 
+    PersistentGemm.h3_kf_fp8_down_proj_gemm.set_name_prefix(
+        PersistentGemm.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     @cute.jit
-    def _launch_bytes(
+    def _launch_gemv_bytes(
+        ax,
+        bw,
+        scale_a,
+        scale_b,
+        out,
+        stream: cuda.CUstream,
+    ):
+        a = cute.make_tensor(cute.recast_ptr(ax.iterator, dtype=FP8), ax.layout)
+        b = cute.make_tensor(cute.recast_ptr(bw.iterator, dtype=FP8), bw.layout)
+        h3_kf_fp8_down_proj_gemv(a, b, scale_a, scale_b, out).launch(
+            grid=(N // 8, 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.jit
+    def _launch_gemm_bytes(
         config: cutlass.Constexpr,
         ax,
         bw,
@@ -500,22 +521,19 @@ if _CUTE_DSL_AVAILABLE:
     ):
         a = cute.make_tensor(cute.recast_ptr(ax.iterator, dtype=FP8), ax.layout)
         b = cute.make_tensor(cute.recast_ptr(bw.iterator, dtype=FP8), bw.layout)
-        if cutlass.const_expr(ax.shape[0] == 1):
-            h3_kf_fp8_down_proj_gemv(a, b, scale_a, scale_b, out).launch(
-                grid=(N // 8, 1, 1),
-                block=(128, 1, 1),
-                stream=stream,
-            )
-        else:
-            config.launch(a, b, scale_a, scale_b, out, stream)
+        config.launch(a, b, scale_a, scale_b, out, stream)
 
 
-_compiled: dict[tuple[int, int], object] = {}
+_compiled: dict[tuple[int, str], object] = {}
 
 
-def kf_fp8_down_proj_available() -> bool:
-    """Return True when the SM100+ CuTe-DSL static-FP8 down_proj GEMM kernel is usable."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+def kf_fp8_down_proj_available(device: torch.device | None = None) -> bool:
+    """Return True when the SM100 CuTe-DSL static-FP8 down_proj GEMM kernel is usable."""
+    if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -537,6 +555,18 @@ def _ensure_scale_1d_fp32(scale: torch.Tensor, device: torch.device) -> torch.Te
     return scale
 
 
+def _config_bucket(rows: int) -> tuple[str, object | None]:
+    if rows == 1:
+        return "gemv", None
+    if rows <= 96:
+        columns = max(32, ((rows + 31) // 32) * 16)
+        return f"s128_{columns}", PersistentGemm(128, columns, 8, 14)
+    if rows <= 384:
+        columns = ((rows + 95) // 96) * 32
+        return f"m256_{columns}", PersistentGemm(256, columns, 8, 7)
+    return "l256_256", PersistentGemm(256, 256, 6, 7)
+
+
 @torch.no_grad()
 def run(
     x: torch.Tensor,
@@ -549,7 +579,8 @@ def run(
     device = x.device
     device_idx = device.index if device.index is not None else torch.cuda.current_device()
     rows = x.shape[0]
-    key = (device_idx, rows)
+    bucket, config = _config_bucket(rows)
+    key = (device_idx, bucket)
     x_bytes = x.view(torch.uint8)
     w_bytes = weight.view(torch.uint8)
     sa = _ensure_scale_1d_fp32(scale_a, device)
@@ -557,26 +588,46 @@ def run(
     compiled = _compiled.get(key)
     with torch.cuda.device(device):
         if compiled is None:
-            if rows <= 96:
-                columns = max(32, ((rows + 31) // 32) * 16)
-                config = PersistentGemm(128, columns, 8, 14)
-            elif rows <= 384:
-                columns = ((rows + 95) // 96) * 32
-                config = PersistentGemm(256, columns, 8, 7)
-            else:
-                config = PersistentGemm(256, 256, 6, 7)
             fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-            compiled = cute.compile(
-                _launch_bytes,
-                config,
-                from_dlpack(x_bytes, assumed_align=16, enable_tvm_ffi=True),
-                from_dlpack(w_bytes, assumed_align=16, enable_tvm_ffi=True),
-                from_dlpack(sa, assumed_align=4, enable_tvm_ffi=True),
-                from_dlpack(sb, assumed_align=4, enable_tvm_ffi=True),
-                from_dlpack(out, assumed_align=16, enable_tvm_ffi=True),
-                fake_stream,
-                options="--enable-tvm-ffi",
-            )
+            if config is None:
+                compiled = cute.compile(
+                    _launch_gemv_bytes,
+                    from_dlpack(x_bytes, assumed_align=16, enable_tvm_ffi=True),
+                    from_dlpack(w_bytes, assumed_align=16, enable_tvm_ffi=True),
+                    from_dlpack(sa, assumed_align=4, enable_tvm_ffi=True),
+                    from_dlpack(sb, assumed_align=4, enable_tvm_ffi=True),
+                    from_dlpack(out, assumed_align=16, enable_tvm_ffi=True),
+                    fake_stream,
+                    options="--enable-tvm-ffi",
+                )
+            else:
+                s_sym = cute.sym_int()
+                ax_f = cute.runtime.make_fake_tensor(
+                    cutlass.Uint8, (s_sym, K), stride=(K, 1), assumed_align=16
+                )
+                bw_f = cute.runtime.make_fake_tensor(
+                    cutlass.Uint8, (N, K), stride=(K, 1), assumed_align=16
+                )
+                sa_f = cute.runtime.make_fake_tensor(
+                    cutlass.Float32, (1,), stride=(1,), assumed_align=4
+                )
+                sb_f = cute.runtime.make_fake_tensor(
+                    cutlass.Float32, (1,), stride=(1,), assumed_align=4
+                )
+                out_f = cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16, (s_sym, N), stride=(N, 1), assumed_align=16
+                )
+                compiled = cute.compile(
+                    _launch_gemm_bytes,
+                    config,
+                    ax_f,
+                    bw_f,
+                    sa_f,
+                    sb_f,
+                    out_f,
+                    fake_stream,
+                    options="--enable-tvm-ffi",
+                )
             _compiled[key] = compiled
         compiled(x_bytes, w_bytes, sa, sb, out)
 

@@ -73,7 +73,12 @@ class GatedMLP(nn.Module):
 
     def refresh_quantization_fusions(self) -> None:
         """Re-evaluate BF16 fused gate_up + SwiGLU eligibility after quantization exclusions."""
-        enable = not self.gate_up_proj.has_any_quant and self.gate_up_proj.dtype == torch.bfloat16
+        enable = (
+            not self.gate_up_proj.has_any_quant
+            and not self.down_proj.has_fp8_block_scales
+            and not self.down_proj.has_fp8_qdq
+            and self.gate_up_proj.dtype == torch.bfloat16
+        )
         self.fuse_bf16_gate_up_swiglu = bool(enable and h3_gate_up_swiglu.available())
         self._fuse_gate_up_swiglu_static = (
             self.fuse_bf16_gate_up_swiglu

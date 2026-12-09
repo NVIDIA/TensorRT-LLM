@@ -1438,6 +1438,38 @@ def adaln_gate_res_norm_mod_cute(
     return torch.ops.trtllm.minimax_h3_v2_adaln_cute(x, a, w, mod, idx)
 
 
+def _get_or_disable_compiled(device: torch.device, getter, op_label: str):
+    """Compile via ``getter(device_idx)`` or record compile failure on ``device`` and return None."""
+    device_idx = device.index if device.index is not None else torch.cuda.current_device()
+    if not adaln_cute_available(device):
+        return None
+    try:
+        with torch.cuda.device(device):
+            return getter(device_idx)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        _FAILED_DEVICES.add(device_idx)
+        logger.warning(
+            "MiniMax-H3 CuTe-DSL %s compile failed on cuda:%d (%s); falling back to Triton.",
+            op_label,
+            device_idx,
+            exc,
+        )
+        return None
+
+
+def _static_fp8_triton_fallback(m: torch.Tensor, input_scale: torch.Tensor) -> torch.Tensor:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_quantize import (
+        native_static_fp8_per_tensor_quantize,
+    )
+
+    m2 = m.reshape(-1, m.shape[-1])
+    if not m2.is_contiguous():
+        m2 = m2.contiguous()
+    return native_static_fp8_per_tensor_quantize(m2, input_scale).view(m.shape)
+
+
 @torch.library.custom_op(
     "trtllm::minimax_h3_v2_adaln_fp8_cute",
     mutates_args=(),
@@ -1452,25 +1484,32 @@ def _adaln_gate_res_norm_mod_fp8_cute_op(
     idx: torch.Tensor,
     input_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Opaque SM100+ CuTe-DSL op: gate_res_norm_mod (cols 2/3/4) + static per-tensor FP8 quant."""
+    """Opaque SM100 CuTe-DSL op: gate_res_norm_mod (cols 2/3/4) + static per-tensor FP8 quant."""
     _validate_common(x, w, mod, a=a)
     x2 = _ensure_aligned_32(x.reshape(-1, D))
     rows = x2.shape[0]
     idx1 = _prep_idx(idx, rows, x2.device)
     scale1 = _prep_scale(input_scale, x2.device)
 
+    if rows == 0:
+        return (
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x2.device),
+            torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x2.device),
+        )
+
+    fn = _get_or_disable_compiled(x2.device, _get_compiled_fp8, "AdaLN-FP8")
+    if fn is None:
+        x1_fb, m_fb = fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
+        return x1_fb, _static_fp8_triton_fallback(m_fb, input_scale)
+
     x1 = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
     q = torch.empty((rows, D), dtype=torch.float8_e4m3fn, device=x2.device)
-    if rows == 0:
-        return x1.view(x.shape), q.view(x.shape)
-
     a2 = _ensure_aligned_32(a.reshape(-1, D))
     w1 = _ensure_aligned_32(w)
     mod2 = _ensure_aligned_32(mod)
 
-    device_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled_fp8(device_idx)(x2, a2, w1, mod2, idx1, scale1, x1, q)
+        fn(x2, a2, w1, mod2, idx1, scale1, x1, q)
     return x1.view(x.shape), q.view(x.shape)
 
 
@@ -1520,19 +1559,25 @@ def _adaln_gate_res_norm_mod_ext_cute_op(
     rows = x2.shape[0]
     idx1 = _prep_idx(idx, rows, x2.device)
 
+    if rows == 0:
+        return (
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x2.device),
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x2.device),
+        )
+
+    fn = _get_or_disable_compiled(x2.device, _get_compiled_ext, "AdaLN-ext")
+    if fn is None:
+        return fused_adaln.h3_gate_res_norm_mod_ext(x, a, prev_gate, w, mod, idx, EPS, 1, 0)
+
     x1 = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
     m = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
-    if rows == 0:
-        return x1.view(x.shape), m.view(x.shape)
-
     a2 = _ensure_aligned_32(a.reshape(-1, D))
     gate2 = _ensure_gate_aligned_32(prev_gate)
     w1 = _ensure_aligned_32(w)
     mod2 = _ensure_aligned_32(mod)
 
-    device_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled_ext(device_idx)(x2, a2, gate2, w1, mod2, idx1, x1, m)
+        fn(x2, a2, gate2, w1, mod2, idx1, x1, m)
     return x1.view(x.shape), m.view(x.shape)
 
 
@@ -1584,19 +1629,26 @@ def _adaln_gate_res_norm_mod_ext_fp8_cute_op(
     idx1 = _prep_idx(idx, rows, x2.device)
     scale1 = _prep_scale(input_scale, x2.device)
 
+    if rows == 0:
+        return (
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x2.device),
+            torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x2.device),
+        )
+
+    fn = _get_or_disable_compiled(x2.device, _get_compiled_ext_fp8, "AdaLN-ext-FP8")
+    if fn is None:
+        x1_fb, m_fb = fused_adaln.h3_gate_res_norm_mod_ext(x, a, prev_gate, w, mod, idx, EPS, 1, 0)
+        return x1_fb, _static_fp8_triton_fallback(m_fb, input_scale)
+
     x1 = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
     q = torch.empty((rows, D), dtype=torch.float8_e4m3fn, device=x2.device)
-    if rows == 0:
-        return x1.view(x.shape), q.view(x.shape)
-
     a2 = _ensure_aligned_32(a.reshape(-1, D))
     gate2 = _ensure_gate_aligned_32(prev_gate)
     w1 = _ensure_aligned_32(w)
     mod2 = _ensure_aligned_32(mod)
 
-    device_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled_ext_fp8(device_idx)(x2, a2, gate2, w1, mod2, idx1, scale1, x1, q)
+        fn(x2, a2, gate2, w1, mod2, idx1, scale1, x1, q)
     return x1.view(x.shape), q.view(x.shape)
 
 
@@ -1652,16 +1704,20 @@ def _adaln_norm_mod_fp8_cute_op(
     idx1 = _prep_idx(idx, rows, x2.device)
     scale1 = _prep_scale(input_scale, x2.device)
 
-    q = torch.empty((rows, D), dtype=torch.float8_e4m3fn, device=x2.device)
     if rows == 0:
-        return q.view(x.shape)
+        return torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x2.device)
 
+    fn = _get_or_disable_compiled(x2.device, _get_compiled_norm_mod_fp8, "AdaLN-norm-mod-FP8")
+    if fn is None:
+        m_fb = fused_adaln.h3_norm_mod(x, w, mod, idx, EPS, 1, 0)
+        return _static_fp8_triton_fallback(m_fb, input_scale)
+
+    q = torch.empty((rows, D), dtype=torch.float8_e4m3fn, device=x2.device)
     w1 = _ensure_aligned_32(w)
     mod2 = _ensure_aligned_32(mod)
 
-    device_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled_norm_mod_fp8(device_idx)(x2, w1, mod2, idx1, scale1, q)
+        fn(x2, w1, mod2, idx1, scale1, q)
     return q.view(x.shape)
 
 

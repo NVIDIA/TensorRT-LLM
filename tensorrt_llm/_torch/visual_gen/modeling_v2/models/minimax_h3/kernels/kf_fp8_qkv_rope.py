@@ -19,7 +19,6 @@ Tensor contracts:
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._utils import get_sm_version
 
 K_DIM = 5376
 HEADS_PER_PLANE = 56
@@ -47,14 +46,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
     except ImportError:
         _CUTE_DSL_AVAILABLE = False
 
-_KF_FP8_QKV_ROPE_AVAILABLE = bool(
-    _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
-)
 
-
-def kf_fp8_qkv_rope_available() -> bool:
-    """Return True when the Blackwell SM100+ CuTe-DSL fused FP8 QKV+QK-Norm+RoPE kernel can run."""
-    return _KF_FP8_QKV_ROPE_AVAILABLE
+def kf_fp8_qkv_rope_available(device: torch.device | None = None) -> bool:
+    """Return True when the Blackwell SM100 CuTe-DSL fused FP8 QKV+QK-Norm+RoPE kernel can run."""
+    if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 if _CUTE_DSL_AVAILABLE:

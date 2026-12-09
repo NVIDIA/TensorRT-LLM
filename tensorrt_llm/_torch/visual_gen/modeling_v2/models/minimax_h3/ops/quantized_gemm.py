@@ -18,6 +18,12 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
 from ..kernels.kf_fp8_down_proj import K as KF_FP8_DOWN_PROJ_K
 from ..kernels.kf_fp8_down_proj import N as KF_FP8_DOWN_PROJ_N
 from ..kernels.kf_fp8_down_proj import kf_fp8_down_proj_available
+from ..kernels.kf_fp8_qkv_rope import EPS as _KF_FP8_QKV_EPS
+from ..kernels.kf_fp8_qkv_rope import HEAD_DIM as _KF_FP8_QKV_HEAD_DIM
+from ..kernels.kf_fp8_qkv_rope import K_DIM as _KF_FP8_QKV_K
+from ..kernels.kf_fp8_qkv_rope import N_QKV as _KF_FP8_QKV_N
+from ..kernels.kf_fp8_qkv_rope import NUM_HEADS as _KF_FP8_QKV_NUM_HEADS
+from ..kernels.kf_fp8_qkv_rope import ROT as _KF_FP8_QKV_ROT
 from ..kernels.kf_fp8_qkv_rope import kf_fp8_qkv_rope, kf_fp8_qkv_rope_available
 from ..kernels.sp_fp8_ffn_cutedsl import K_DIM as _SP_FP8_FFN_K
 from ..kernels.sp_fp8_ffn_cutedsl import N_DIM as _SP_FP8_FFN_N2
@@ -91,7 +97,7 @@ class Fp8ScaledGemm(OpWrapper):
             and x.ndim == 2
             and weight.shape == (KF_FP8_DOWN_PROJ_N, KF_FP8_DOWN_PROJ_K)
             and x.shape[1] == KF_FP8_DOWN_PROJ_K
-            and kf_fp8_down_proj_available()
+            and kf_fp8_down_proj_available(x.device)
         ):
             return torch.ops.trtllm.minimax_h3_kf_fp8_down_proj(x, weight, scale_x, scale_w)
         mm = torch.ops.trtllm.cuda_scaled_mm if cuda_core else torch.ops.trtllm.cublas_scaled_mm
@@ -226,13 +232,13 @@ class H3Fp8QkvQkNormRope(OpWrapper):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> bool:
         if (
-            not kf_fp8_qkv_rope_available()
+            not hidden_states.is_cuda
+            or not kf_fp8_qkv_rope_available(hidden_states.device)
             or use_async_ulysses
             or rotary_emb is None
             or hidden_states.ndim != 3
             or hidden_states.shape[0] != 1
-            or hidden_states.shape[2] != 5376
-            or not hidden_states.is_cuda
+            or hidden_states.shape[2] != _KF_FP8_QKV_K
             or hidden_states.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
         ):
             return False
@@ -244,25 +250,25 @@ class H3Fp8QkvQkNormRope(OpWrapper):
             or qkv_proj.all_reduce is not None
             or qkv_proj.input_scale is None
             or qkv_proj.weight_scale is None
-            or qkv_proj.weight.shape != (21504, 5376)
+            or qkv_proj.weight.shape != (_KF_FP8_QKV_N, _KF_FP8_QKV_K)
             or qkv_proj.weight.dtype != torch.float8_e4m3fn
             or qkv_proj.weight.device != hidden_states.device
         ):
             return False
         if (
-            local_num_heads != 56
-            or local_num_kv_heads != 56
-            or head_dim != 128
+            local_num_heads != _KF_FP8_QKV_NUM_HEADS
+            or local_num_kv_heads != _KF_FP8_QKV_NUM_HEADS
+            or head_dim != _KF_FP8_QKV_HEAD_DIM
             or norm_q.weight is None
             or norm_k.weight is None
-            or norm_q.weight.shape != (128,)
-            or norm_k.weight.shape != (128,)
+            or norm_q.weight.shape != (_KF_FP8_QKV_HEAD_DIM,)
+            or norm_k.weight.shape != (_KF_FP8_QKV_HEAD_DIM,)
             or norm_q.weight.dtype != torch.bfloat16
             or norm_k.weight.dtype != torch.bfloat16
             or norm_q.weight.device != hidden_states.device
             or norm_k.weight.device != hidden_states.device
-            or abs(float(norm_q.variance_epsilon) - 1e-5) > 1e-12
-            or abs(float(norm_k.variance_epsilon) - 1e-5) > 1e-12
+            or abs(float(norm_q.variance_epsilon) - _KF_FP8_QKV_EPS) > 1e-12
+            or abs(float(norm_k.variance_epsilon) - _KF_FP8_QKV_EPS) > 1e-12
         ):
             return False
         cos, sin = rotary_emb
@@ -272,8 +278,8 @@ class H3Fp8QkvQkNormRope(OpWrapper):
             or not sin.is_cuda
             or cos.device != hidden_states.device
             or sin.device != hidden_states.device
-            or cos.shape != (seq_len, 96)
-            or sin.shape != (seq_len, 96)
+            or cos.shape != (seq_len, _KF_FP8_QKV_ROT)
+            or sin.shape != (seq_len, _KF_FP8_QKV_ROT)
             or cos.dtype not in (torch.float32, torch.bfloat16)
             or sin.dtype not in (torch.float32, torch.bfloat16)
         ):
@@ -333,7 +339,11 @@ class H3Fp8QkvQkNormRope(OpWrapper):
 
         def _norm_rope(t: torch.Tensor, nw: torch.Tensor) -> torch.Tensor:
             tf = t.view(1, rows, num_heads, head_dim).float()
-            tf = tf * torch.rsqrt(tf.square().mean(dim=-1, keepdim=True) + 1e-5) * nw.float()
+            tf = (
+                tf
+                * torch.rsqrt(tf.square().mean(dim=-1, keepdim=True) + _KF_FP8_QKV_EPS)
+                * nw.float()
+            )
             return (
                 apply_minimax_h3_rotary_emb(tf, cos.float(), sin.float())
                 .reshape(rows, q_dim)
@@ -353,11 +363,18 @@ class H3Fp8QkvQkNormRope(OpWrapper):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> None:
-        assert x_2d.is_cuda and x_2d.ndim == 2 and x_2d.shape[1] == 5376
-        assert weight.shape == (21504, 5376) and weight.dtype == torch.float8_e4m3fn
+        assert x_2d.is_cuda and x_2d.ndim == 2 and x_2d.shape[1] == _KF_FP8_QKV_K
+        assert (
+            weight.shape == (_KF_FP8_QKV_N, _KF_FP8_QKV_K) and weight.dtype == torch.float8_e4m3fn
+        )
         assert scale_a.numel() == 1 and scale_b.numel() == 1
-        assert weight_q.shape == (128,) and weight_k.shape == (128,)
-        assert cos.shape == (x_2d.shape[0], 96) and sin.shape == (x_2d.shape[0], 96)
+        assert weight_q.shape == (_KF_FP8_QKV_HEAD_DIM,) and weight_k.shape == (
+            _KF_FP8_QKV_HEAD_DIM,
+        )
+        assert cos.shape == (x_2d.shape[0], _KF_FP8_QKV_ROT) and sin.shape == (
+            x_2d.shape[0],
+            _KF_FP8_QKV_ROT,
+        )
 
 
 h3_fp8_qkv_qk_norm_rope = H3Fp8QkvQkNormRope()
@@ -382,7 +399,8 @@ class H3Fp8GateUpSwiGLUFp8(OpWrapper):
         x: torch.Tensor,
     ) -> bool:
         return (
-            sp_fp8_ffn_cutedsl_available()
+            x.is_cuda
+            and sp_fp8_ffn_cutedsl_available(x.device)
             and gate_up_proj.has_fp8_qdq
             and down_proj.has_fp8_qdq
             and not gate_up_proj.force_dynamic_quantization
