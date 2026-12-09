@@ -11,8 +11,9 @@ the head instead of falling on the few low-frequency coordinates that carry most
 
 The kernels read the switch once per process, and ``mla_rope_hadamard_enabled`` asks them for that
 value. Code of the built-in model implementations that applies the RoPE of the MLA keys or queries
-without those kernels refuses to run with the switch (``reject_mla_rope_hadamard``); a Modeling V2
-ModelCore decides for itself whether it follows the switch.
+without those kernels refuses to run with the switch (``reject_mla_rope_hadamard``). A Modeling V2
+ModelCore decides for itself whether it follows the switch; one whose own RoPE kernels do not mix
+has to be declined by its route while the switch is on.
 """
 
 import functools

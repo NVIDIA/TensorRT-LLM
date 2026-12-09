@@ -226,6 +226,27 @@ def _tep4_checkpoint(model_config: ModelConfig) -> tuple[bool, str]:
     return _unquantized_mlps(model_config)
 
 
+def _decline_unmixed_mla_rope(target: str, own_rope: str) -> None:
+    """Raise ``NoTarget`` while ``TRTLLM_MLA_ROPE_HADAMARD=1`` mixes the MLA RoPE, for a target
+    that also applies it with kernels of its own (``own_rope``).
+
+    The switch mixes the RoPE part of the MLA keys and queries in the built-in MLA RoPE kernels
+    (``tensorrt_llm._torch.attention.mla_rope_hadamard``), which these targets run on some paths.
+    The prefill, decode and fallback paths of a target share one KV cache, so they have to keep
+    one basis, and the target's own kernels do not mix.
+    """
+    from tensorrt_llm._torch.attention.mla_rope_hadamard import (
+        MLA_ROPE_HADAMARD_ENV,
+        mla_rope_hadamard_enabled,
+    )
+
+    if mla_rope_hadamard_enabled():
+        raise NoTarget(
+            f"{MLA_ROPE_HADAMARD_ENV}=1 mixes the MLA RoPE in the built-in kernels, and {target} "
+            f"applies it without the mixing in {own_rope}"
+        )
+
+
 def _mtp_eagle_linear(spec_config: Optional[Any], draft_len: int) -> bool:
     """The checkpoint's MTP layer driven by the one-model MTP-Eagle loop, as a
     linear chain of exactly ``draft_len`` draft tokens.
@@ -297,6 +318,10 @@ def route(
         and mtp_eagle_or_none
         and kv_cache_quant_algo == QuantAlgo.FP8
     ):
+        _decline_unmixed_mla_rope(
+            "ModelingV2Glm52Nvfp4Sm107LowLatency",
+            "its decode kernels (q_b_fp8_rope, mla_kv_half_append and the decode megakernel)",
+        )
         from .glm_5_2_nvfp4__sm_107__low_latency.modeling import ModelingV2Glm52Nvfp4Sm107LowLatency
 
         return ModelingV2Glm52Nvfp4Sm107LowLatency
@@ -335,6 +360,7 @@ def route(
             raise NoTarget(
                 "GLM high-throughput does not support prefill_cuda_graph_backend='piecewise'"
             )
+        # Its MLA RoPE runs only in the built-in kernels, so it follows TRTLLM_MLA_ROPE_HADAMARD.
         # fmt: off
         # isort: off
         from .glm_5_2_nvfp4__sm_107__high_throughput.modeling import ModelingV2Glm52Nvfp4Sm107HighThroughput
@@ -387,6 +413,11 @@ def route(
     ):
         served, tep4_checkpoint = _tep4_checkpoint(model_config)
         if served:
+            _decline_unmixed_mla_rope(
+                "ModelingV2Glm52Nvfp4Sm103Tep4",
+                "its CuTe DSL prefill and decode RoPE kernels (cute_dsl_mla_rope_append_prefill, "
+                "cute_dsl_mla_rope_generation)",
+            )
             from .glm_5_2_nvfp4__sm_103__tep4.modeling import ModelingV2Glm52Nvfp4Sm103Tep4
 
             return ModelingV2Glm52Nvfp4Sm103Tep4
@@ -419,6 +450,9 @@ def route(
     ):
         served, quantization = _nvfp4_with_bf16_mtp_layer(pretrained_config)
         if served:
+            _decline_unmixed_mla_rope(
+                "ModelingV2Glm52Nvfp4Sm103Tp8", "its rope_kv_append decode kernels"
+            )
             # fmt: off
             # isort: off
             from .glm_5_2_nvfp4__sm_103__tp8.modeling import ModelingV2Glm52Nvfp4Sm103Tp8

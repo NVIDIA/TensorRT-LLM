@@ -172,14 +172,17 @@ FP16 activations and a KV cache in the model's dtype or in FP8, or an NVFP4 KV
 cache with DSA sparse attention (`fp8rope` records or the `residual` layout).
 Layers without a RoPE part have nothing to mix and are left alone.
 
-Modeling V2 ModelCores are outside its scope: each ModelCore decides for itself
-whether it follows the setting. A ModelCore that applies the MLA RoPE partly
-with the kernels above and partly with kernels of its own would store the keys
-and read the queries in different bases, so set `modeling_v2: off` together
-with the switch to run the built-in implementation. That can be slower where a ModelCore is the default (for
-example GLM-5.2/5.3-NVFP4 on some B300 and Rubin configurations, or Kimi K3),
-and a model without a built-in implementation (Kimi K3.1) has no implementation
-the switch covers.
+Each Modeling V2 ModelCore decides for itself whether it follows the setting,
+and has to keep one RoPE basis across the prefill, decode and fallback kernels
+that share its KV cache. While the setting is on, the GLM-5.2/5.3-NVFP4 route
+declines the ModelCores that also apply the MLA RoPE with kernels of their own
+(the sm103 TP8 and TEP4 and the sm107 low-latency ones): `modeling_v2: auto`
+builds the built-in implementation instead, which can be slower, and `require`
+fails. The sm107 high-throughput ModelCore applies the MLA RoPE only with the
+kernels above and follows the setting. The routes of other models do not check
+the setting; with it, set `modeling_v2: "off"` to run their built-in
+implementation, which can be slower where a ModelCore is the default (such as
+Kimi K3) and which Kimi K3.1 does not have.
 
 In the built-in implementations, every other path that applies the RoPE of the
 target model's MLA layers fails with an error instead of running without the
@@ -197,7 +200,10 @@ KV caches, such as the context and generation servers of a disaggregated
 deployment, must use the same one; nothing checks this across servers. When
 changing this setting, use a fresh namespace for externally cached prefixes: a
 Mooncake pool, for example, can retain keys written before a restart, even when
-all live workers now use the same setting.
+all live workers now use the same setting. For a Mooncake store, that is
+`kv_connector_config.mooncake_store.namespace`, or the `namespace` of the client
+configuration that an inherited `MOONCAKE_CONFIG_PATH` names, which takes
+precedence over it.
 
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 
