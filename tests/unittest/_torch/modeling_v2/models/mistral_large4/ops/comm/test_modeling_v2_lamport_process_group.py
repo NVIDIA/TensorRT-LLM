@@ -4,14 +4,14 @@
 
 import os
 import socket
-import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 
+import tensorrt_llm._utils as utils
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import _lamport
 
@@ -34,39 +34,49 @@ def _mpi_comm(monkeypatch, rank, address=None):
     comm.Get_size.return_value = 8
     comm.Get_rank.return_value = rank
     comm.bcast.side_effect = lambda value, root: value if rank == root else address
-    monkeypatch.setitem(
-        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=comm))
-    )
+    monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
     return comm
 
 
-def test_mpi_root_broadcasts_routable_address_for_loopback_hostname(monkeypatch, process_group):
+@pytest.mark.parametrize("dns_addr", ["127.0.1.1", "172.17.0.2"])
+def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
+    monkeypatch, process_group, dns_addr
+):
     comm = _mpi_comm(monkeypatch, rank=0)
     monkeypatch.setattr(socket, "gethostname", lambda: "rank-zero")
-    monkeypatch.setattr(socket, "gethostbyname", lambda name: "127.0.1.1")
-    listener = MagicMock()
-    listener.__enter__.return_value = listener
-    listener.getsockname.return_value = ("0.0.0.0", 23456)
+    monkeypatch.setattr(socket, "gethostbyname", lambda name: dns_addr)
     route = MagicMock()
     route.__enter__.return_value = route
     route.getsockname.return_value = ("10.20.30.40", 54321)
     monkeypatch.setattr(
         socket,
         "socket",
-        lambda family=socket.AF_INET, kind=socket.SOCK_STREAM: (
-            route if kind == socket.SOCK_DGRAM else listener
-        ),
+        lambda family=socket.AF_INET, kind=socket.SOCK_STREAM: route,
     )
+    fake_store = Mock(port=23456)
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=0, world=8)
 
-    listener.bind.assert_called_once_with(("", 0))
     route.connect.assert_called_once_with(("10.255.255.255", 1))
-    comm.bcast.assert_called_once_with(("10.20.30.40", 23456), root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once_with(
+        "10.20.30.40",
+        0,
+        8,
+        is_master=True,
+        timeout=default_pg_timeout,
+        wait_for_workers=False,
+    )
+    comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None), root=0)
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=0, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=0,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 
@@ -78,13 +88,17 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
         "WORLD_SIZE": "8",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setitem(sys.modules, "mpi4py", None)
+    single_comm = Mock()
+    single_comm.Get_size.return_value = 1
+    single_comm.Get_rank.return_value = 0
+    monkeypatch.setattr(utils, "mpi_comm", lambda: single_comm)
     discover = Mock(side_effect=AssertionError("Explicit rendezvous must not discover an address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
 
     _lamport.ensure_process_group(rank=3, world=8)
 
     discover.assert_not_called()
+    single_comm.bcast.assert_not_called()
     assert os.environ["MASTER_ADDR"] == "explicit-master.example"
     assert os.environ["MASTER_PORT"] == "34567"
     process_group.assert_called_once_with(
@@ -93,21 +107,35 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
 
 
 def test_mpi_nonroot_uses_broadcast_address(monkeypatch, process_group):
-    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456))
+    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456, False, None))
     discover = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
     open_socket = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous port"))
     monkeypatch.setattr(socket, "socket", open_socket)
+    fake_store = Mock()
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=5, world=8)
 
     discover.assert_not_called()
     open_socket.assert_not_called()
     comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once_with(
+        "10.20.30.40",
+        23456,
+        8,
+        is_master=False,
+        timeout=default_pg_timeout,
+    )
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=5, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=5,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 

@@ -110,49 +110,11 @@ def ensure_process_group(rank: int, world: int) -> None:
 
     `symm_mem.rendezvous` needs a process group. The engine's ranks are
     MPI-spawned and TRT-LLM's collectives use their own transport, so there may
-    be none. Three cases, in order:
-
-    * A group is already up (the engine brought one up, or a test launcher
-      did): it has to be this rank in a group of `world`, and is used as is.
-    * The rendezvous address is in the environment (`MASTER_ADDR`,
-      `MASTER_PORT`, `RANK`, `WORLD_SIZE`): the group comes up from it.
-      MPI is not touched.
-    * Otherwise (the engine under MPI): rank 0 draws a free port and the
-      address is broadcast over `MPI.COMM_WORLD`, as TRT-LLM's MegaMoE path
-      does. Only this case needs MPI, so only it checks that `COMM_WORLD` is
-      the TP group.
+    be none. Delegates to `ensure_lamport_torch_distributed`.
     """
-    import torch.distributed as dist
+    from tensorrt_llm._torch.distributed.initialization import ensure_lamport_torch_distributed
 
-    if dist.is_initialized():
-        assert dist.get_world_size() == world and dist.get_rank() == rank, (
-            f"the process group is rank {dist.get_rank()} of {dist.get_world_size()}; "
-            f"the collective was built for rank {rank} of {world}"
-        )
-        return
-    if not all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-        from mpi4py import MPI
-
-        comm = MPI.COMM_WORLD
-        assert comm.Get_size() == world and comm.Get_rank() == rank, (comm.Get_size(), world)
-        addr = None
-        if rank == 0:
-            import socket
-
-            with socket.socket() as sock:
-                sock.bind(("", 0))
-                port = sock.getsockname()[1]
-            # The bare hostname does not resolve on every node; its address does.
-            addr = (socket.gethostbyname(socket.gethostname()), port)
-        host, port = comm.bcast(addr, root=0)
-        os.environ["MASTER_ADDR"] = host
-        os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(
-        backend="nccl",
-        rank=rank,
-        world_size=world,
-        device_id=torch.device("cuda", torch.cuda.current_device()),
-    )
+    ensure_lamport_torch_distributed(rank, world)
 
 
 @dataclass(frozen=True)
