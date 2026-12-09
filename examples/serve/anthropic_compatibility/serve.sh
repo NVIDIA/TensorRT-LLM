@@ -125,8 +125,8 @@ if [[ "${MODE}" == "agg" ]]; then
 else
     # Both workers hold a full copy of the weights, so a single-GPU box cannot
     # run this mode; CUDA_VISIBLE_DEVICES splits them across two devices.
-    CUDA_VISIBLE_DEVICES="${CTX_GPU:-0}" start_server ctx "${CTX_PORT}" || exit 1
-    CUDA_VISIBLE_DEVICES="${GEN_GPU:-1}" start_server gen "${GEN_PORT}" || exit 1
+    CUDA_VISIBLE_DEVICES="${CTX_GPU:-0}" start_server ctx "${CTX_PORT}" --server_role context || exit 1
+    CUDA_VISIBLE_DEVICES="${GEN_GPU:-1}" start_server gen "${GEN_PORT}" --server_role generation || exit 1
 
     cat > "${RUN_DIR}/disagg.yaml" <<EOF
 hostname: 0.0.0.0

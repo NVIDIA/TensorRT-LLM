@@ -151,16 +151,16 @@ export TRTLLM_NIXL_KVCACHE_BACKEND=UCX  # Optional, UCX is default
 # Start Context servers with NIXL using UCX
 CUDA_VISIBLE_DEVICES=0 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8001 --backend pytorch \
-  --config ./context_config_nixl.yml &> log_ctx_0 &
+  --server_role context --config ./context_config_nixl.yml &> log_ctx_0 &
 
 CUDA_VISIBLE_DEVICES=1 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8002 --backend pytorch \
-  --config ./context_config_nixl.yml &> log_ctx_1 &
+  --server_role context --config ./context_config_nixl.yml &> log_ctx_1 &
 
 # Start Generation server with NIXL using UCX
 CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8003 --backend pytorch \
-  --config ./gen_config_nixl.yml &> log_gen_0 &
+  --server_role generation --config ./gen_config_nixl.yml &> log_gen_0 &
 ```
 
 #### Example 2: Using NIXL with LIBFABRIC backend
@@ -180,16 +180,16 @@ export TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC
 # Start Context servers with NIXL using LIBFABRIC
 CUDA_VISIBLE_DEVICES=0 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8001 --backend pytorch \
-  --config ./context_config_nixl.yml &> log_ctx_0 &
+  --server_role context --config ./context_config_nixl.yml &> log_ctx_0 &
 
 CUDA_VISIBLE_DEVICES=1 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8002 --backend pytorch \
-  --config ./context_config_nixl.yml &> log_ctx_1 &
+  --server_role context --config ./context_config_nixl.yml &> log_ctx_1 &
 
 # Start Generation server with NIXL using LIBFABRIC
 CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
   --host localhost --port 8003 --backend pytorch \
-  --config ./gen_config_nixl.yml &> log_gen_0 &
+  --server_role generation --config ./gen_config_nixl.yml &> log_gen_0 &
 ```
 
 ### Environment Variables for NIXL Backends
@@ -230,16 +230,16 @@ Suppose we have three CUDA devices on the same machine. The first two devices ar
 # Start context servers
 CUDA_VISIBLE_DEVICES=0 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8001 \
-    --config ./ctx_config.yaml &> log_ctx_0 &
+    --server_role context --config ./ctx_config.yaml &> log_ctx_0 &
 
 CUDA_VISIBLE_DEVICES=1 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8002 \
-    --config ./ctx_config.yaml &> log_ctx_1 &
+    --server_role context --config ./ctx_config.yaml &> log_ctx_1 &
 
 # Start generation server
 CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8003 \
-    --config ./gen_config.yaml &> log_gen_0 &
+    --server_role generation --config ./gen_config.yaml &> log_gen_0 &
 ```
 
 Once the context and generation servers are launched, you can launch the disaggregated
@@ -342,16 +342,16 @@ After starting the node and entering interactive mode, you can run the following
 # Start context servers
 CUDA_VISIBLE_DEVICES=0 trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8001 \
-    --config ./ctx_config.yaml &> log_ctx_0 &
+    --server_role context --config ./ctx_config.yaml &> log_ctx_0 &
 
 CUDA_VISIBLE_DEVICES=1 trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8002 \
-    --config ./ctx_config.yaml &> log_ctx_1 &
+    --server_role context --config ./ctx_config.yaml &> log_ctx_1 &
 
 # Start generation server
 CUDA_VISIBLE_DEVICES=2 trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --host localhost --port 8003 \
-    --config ./gen_config.yaml &> log_gen_0 &
+    --server_role generation --config ./gen_config.yaml &> log_gen_0 &
 
 # Start proxy
 trtllm-llmapi-launch trtllm-serve disaggregated -c disagg_config.yaml
@@ -393,7 +393,7 @@ srun -A <account> -p <partition> -t <time> \
     --container-image=<container_image> \
     --container-mounts=<mount_paths> \
     --mpi=pmix \
-    bash -c "trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --tp_size 8 --host 0.0.0.0 --port $PORT --config $WORK/ctx_config.yaml"
+    bash -c "trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --tp_size 8 --host 0.0.0.0 --port $PORT --server_role context --config $WORK/ctx_config.yaml"
 
 # Launch a generation with `tp_size=4` using one 4-GPU node.
 srun -A <account> -p <partition> -t <time> \
@@ -401,7 +401,7 @@ srun -A <account> -p <partition> -t <time> \
     --container-image=<container_image> \
     --container-mounts=<mount_paths> \
     --mpi=pmix \
-    bash -c "trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --tp_size 4 --host 0.0.0.0 --port $PORT --config $WORK/gen_config.yaml"
+    bash -c "trtllm-llmapi-launch trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --tp_size 4 --host 0.0.0.0 --port $PORT --server_role generation --config $WORK/gen_config.yaml"
 
 # Launch a proxy.
 # The above-mentioned value needs to be replaced with the IP address of the host machine accessible to external
@@ -490,13 +490,13 @@ Launch services:
 TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC \
 trtllm-serve <model> \
     --host localhost --port 8001 \
-    --config /configs/context.yaml
+    --server_role context --config /configs/context.yaml
 
 # For generation servers
 TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC \
 trtllm-serve <model> \
     --host localhost --port 8002 \
-    --config /configs/generation.yaml
+    --server_role generation --config /configs/generation.yaml
 
 # For disaggregated proxy server
 trtllm-serve disaggregated -c disagg_config.yaml

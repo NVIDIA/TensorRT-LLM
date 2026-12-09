@@ -40,11 +40,10 @@ Non-chunked prefill is treated as a single chunk, so group 2 is always populated
 Two properties of the data are relied on, both measured rather than assumed (see
 ``docs`` in ``compute_time_breakdown_metrics`` for the verification identities):
 
-**Role is not in the filename.** Every worker writes ``perf_metrics-server-<host>-<pid>-*``
-because ``openai_server.py`` falls back to ``"server"`` when ``server_role is None``. Files are
-therefore classified by *content*: ``ctx_chunk_metrics`` => context worker, ``step_metrics``
-=> generation worker. Do not use ``kv_cache_transfer_start`` -- the context worker records it
-too, as the send side.
+**Worker files are classified by content.** Dedicated workers can include their role in the
+filename. Aggregated runs and older workers can use the generic ``server`` label.
+``ctx_chunk_metrics`` identifies context work and ``step_metrics`` identifies generation work.
+The context worker also records ``kv_cache_transfer_start`` on the send side.
 
 **Per-chunk / per-step timestamps use a different clock base than the request timestamps.**
 ``ctx_chunk_metrics`` / ``step_metrics`` timestamps come from a per-worker-process monotonic
@@ -244,8 +243,7 @@ class _RecordView:
 def _classify(path: str, records: List[Dict[str, Any]]) -> str:
     """Return one of ``combined``, ``ctx_worker``, ``gen_worker``, ``empty``.
 
-    Content-based on purpose: the filename's ``<kind>`` field is ``server`` for *every*
-    worker, so it cannot distinguish ctx from gen.
+    Classify by content so files with a generic ``server`` label also work.
     """
     if not records:
         return "empty"

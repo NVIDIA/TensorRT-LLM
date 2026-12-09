@@ -198,7 +198,7 @@ cache_transceiver_config:
   backend: NIXL
 EOF
 
-trtllm-serve Qwen3-30B-A3B/ --port 8001 --config ./ctx_config.yaml &> output_ctx &
+trtllm-serve Qwen3-30B-A3B/ --port 8001 --server_role context --config ./ctx_config.yaml &> output_ctx &
 ```
 
 And you can launch two generation servers on port 8002 and 8003 with:
@@ -213,7 +213,7 @@ cache_transceiver_config:
 EOF
 
 for port in {8002..8003}; do \
-trtllm-serve Qwen3-30B-A3B/ --port ${port} --config ./gen_config.yaml &> output_gen_${port} & \
+trtllm-serve Qwen3-30B-A3B/ --port ${port} --server_role generation --config ./gen_config.yaml &> output_gen_${port} & \
 done
 ```
 
