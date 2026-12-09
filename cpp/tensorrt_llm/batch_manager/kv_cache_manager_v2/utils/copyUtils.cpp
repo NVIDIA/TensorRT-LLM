@@ -172,6 +172,22 @@ public:
     void configure(size_t capacity) noexcept
     {
         size_t const previous = mCapacity.exchange(capacity, std::memory_order_acq_rel);
+        if (capacity < previous)
+        {
+            std::lock_guard<std::mutex> lock(mBufferMutex);
+            while (mFreeBytes > 0 && mFreeBytes + reservedBytes() > capacity)
+            {
+                for (auto& [size, list] : mFreeBuffers)
+                {
+                    if (!list.empty())
+                    {
+                        list.pop_back();
+                        mFreeBytes -= size;
+                        break;
+                    }
+                }
+            }
+        }
         if (previous != capacity)
         {
             TLLM_LOG_INFO("[kvCacheManagerV2Utils] disk write-behind staging: %zu MiB", capacity >> 20);

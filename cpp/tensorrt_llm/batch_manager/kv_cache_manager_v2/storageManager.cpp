@@ -2088,7 +2088,8 @@ void StorageManager::submitStagedDiskMigration(bool srcIsHot, LayerGroupId batch
     // `stream` (which already waits for the move's source pages and destination slots) and `stream` waits for every
     // lane before returning, so the caller's finish event covers the whole move -- also when a stretch throws.
     size_t const lanePages = ringPages / lanes;
-    CachedCudaEvent const forkEvent(reinterpret_cast<CudaStream>(stream));
+    auto forkEvent = CudaEventPool::instance().get();
+    cuCheck(cuEventRecord(forkEvent.get(), stream));
     std::vector<std::unique_ptr<TemporaryCudaStream>> laneStreams;
     laneStreams.reserve(lanes);
     auto join = FuncGuard(
@@ -2097,12 +2098,14 @@ void StorageManager::submitStagedDiskMigration(bool srcIsHot, LayerGroupId batch
             try
             {
                 std::vector<CUevent> laneEnds;
-                std::vector<CachedCudaEvent> laneEvents;
+                std::vector<CudaEventPool::PoolItem> laneEvents;
+                laneEnds.reserve(laneStreams.size());
                 laneEvents.reserve(laneStreams.size());
                 for (auto const& lane : laneStreams)
                 {
-                    laneEvents.emplace_back(reinterpret_cast<CudaStream>(lane->get()));
-                    laneEnds.push_back(laneEvents.back().handle());
+                    laneEvents.push_back(CudaEventPool::instance().get());
+                    cuCheck(cuEventRecord(laneEvents.back().get(), lane->get()));
+                    laneEnds.push_back(laneEvents.back().get());
                 }
                 streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(laneEnds));
             }
@@ -2139,7 +2142,7 @@ void StorageManager::submitStagedDiskMigration(bool srcIsHot, LayerGroupId batch
         });
     for (size_t lane = 0; lane < lanes; ++lane)
     {
-        laneStreams.push_back(std::make_unique<TemporaryCudaStream>(std::vector<CUevent>{forkEvent.handle()}));
+        laneStreams.push_back(std::make_unique<TemporaryCudaStream>(std::vector<CUevent>{forkEvent.get()}));
     }
     size_t offset = 0;
     for (size_t chunk = 0; offset < numPages; ++chunk)
