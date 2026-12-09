@@ -123,10 +123,41 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     if n == 0:
         return out
-    if os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0" and x.dtype == torch.bfloat16 and c % 256 == 0 and int(seqlen) == 4 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
-        return _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
-    if os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1" and x.dtype == torch.bfloat16 and c % 1024 == 0 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
-        return _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0"
+        and x.dtype == torch.bfloat16
+        and c % 256 == 0
+        and int(seqlen) == 4
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and conv_state.stride(0) % 8 == 0
+        and conv_state.stride(1) == 3
+        and conv_state.stride(2) == 1
+        and x.data_ptr() % 16 == 0
+        and conv_state.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and xsave.data_ptr() % 16 == 0
+    ):
+        return _conv_lean_v4_dispatch(
+            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+        )
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
+        and x.dtype == torch.bfloat16
+        and c % 1024 == 0
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and conv_state.stride(0) % 8 == 0
+        and conv_state.stride(1) == 3
+        and conv_state.stride(2) == 1
+        and x.data_ptr() % 16 == 0
+        and conv_state.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and xsave.data_ptr() % 16 == 0
+    ):
+        return _conv_lean_vec_dispatch(
+            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+        )
     bn = block_n if c % block_n == 0 else (256 if c % 256 == 0 else block_n)
     assert c % bn == 0, f"gdn_conv_lean: c={c} is not divisible by bn={bn}"
     _conv_lean_kernel[(n, c // bn)](
@@ -1247,8 +1278,16 @@ def _conv_lean_v4_dispatch(
         _cl_v4.cuda.initialize_cuda_context(dev_idx)
         st0 = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
         fn = _ct_v4.compile(
-            _cv4._conv_v4_entry, *([_cl_v4.Int64(1 << 20)] * 9), _cl_v4.Int32(-1), _cl_v4.Int32(n), st0,
-            c, int(seqlen), th, pdl, options="--enable-tvm-ffi",
+            _cv4._conv_v4_entry,
+            *([_cl_v4.Int64(1 << 20)] * 9),
+            _cl_v4.Int32(-1),
+            _cl_v4.Int32(n),
+            st0,
+            c,
+            int(seqlen),
+            th,
+            pdl,
+            options="--enable-tvm-ffi",
         )
         _CONV_V4_COMPILED[key] = fn
     st = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)

@@ -36,7 +36,15 @@ _BLOCK_S = 512
 
 @triton.jit
 def _slot(
-    req_idx, logical, block_table, bt_stride, bt_rows, bt_cols, rows, tpb, COMPACT: tl.constexpr = False
+    req_idx,
+    logical,
+    block_table,
+    bt_stride,
+    bt_rows,
+    bt_cols,
+    rows,
+    tpb,
+    COMPACT: tl.constexpr = False,
 ):
     req = tl.load(req_idx + rows).to(tl.int64)
     pos = tl.load(logical + rows).to(tl.int64)

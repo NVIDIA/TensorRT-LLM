@@ -466,7 +466,9 @@ class SpecRollbackCommit(OpWrapper):
             pos_old_arg = position_old
             pos_s0, pos_s1, pos_s2 = position.stride(0), position.stride(1), position.stride(2)
             tk_arg = tp_arg = vk_arg = vc_arg = lp_arg = accepted
-            tk_s0 = tk_s1 = tk_s2 = tk_s3 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = vk_s1 = vc_s0 = vc_s1 = 0
+            tk_s0 = tk_s1 = tk_s2 = tk_s3 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = vk_s1 = vc_s0 = (
+                vc_s1
+            ) = 0
         _commit_kernel[(n, blocks)](
             accepted,
             slots,

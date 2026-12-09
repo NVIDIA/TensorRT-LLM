@@ -170,7 +170,15 @@ class QsaRollbackGather(OpWrapper):
         out = torch.empty([num_planes, rows, ROW], dtype=dt, device=pages.device)
         if rows:
             _gather_kernel[(num_planes, rows)](
-                ptrs, page_strides, pages, within, out, rows, ROW=ROW, COMPACT=bool(compact), num_warps=1
+                ptrs,
+                page_strides,
+                pages,
+                within,
+                out,
+                rows,
+                ROW=ROW,
+                COMPACT=bool(compact),
+                num_warps=1,
             )
         return out
 
@@ -270,10 +278,14 @@ class QsaRollbackRestore(OpWrapper):
         now = torch.stack([t[pages, within].reshape(-1, ROW) for t in planes[: old.shape[0]]])
         return torch.where(rejected.bool()[None, :, None], old, now)
 
-    def is_valid(self, ptrs, page_strides, pages, within, rejected, old, compact: bool = False) -> None:
-        assert old.dtype in (torch.bfloat16, torch.float8_e4m3fn) and old.dim() == 3 and old.shape[2] == ROW, (
-            "old must be qsa_rollback_gather's [L, R, 128] bf16 or compact e4m3 output"
-        )
+    def is_valid(
+        self, ptrs, page_strides, pages, within, rejected, old, compact: bool = False
+    ) -> None:
+        assert (
+            old.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and old.dim() == 3
+            and old.shape[2] == ROW
+        ), "old must be qsa_rollback_gather's [L, R, 128] bf16 or compact e4m3 output"
         assert old.is_contiguous(), (
             "old must be contiguous; the kernel reads it as dense [L, R, 128] and a strided "
             "view restores the wrong values"

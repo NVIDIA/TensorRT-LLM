@@ -1768,7 +1768,10 @@ class A2aFold:
         close_cpp=True,
     ):
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (slots >= 24 or self.world > 16):
+
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 24 or self.world > 16
+        ):
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", str(self.world - 1)))
             return run_2k(
                 self,
@@ -2002,9 +2005,9 @@ def _a2a_fold_push_kernel(
 ):
     """Kernel 1 (PUSH ONLY): grid = `(C_PUSH, slots, 1)`, block = `(N // _VEC, 1, 1)`.
     Each CTA handles `MP = ceil((W-1) / C_PUSH)` remote peers of slot `t = bid_y`.
-    1026243 (real 16-GPU W=16 R=384, mism=0): early `griddepcontrol_launch_dependents()` at TOP
-    allows `fold_poll` (`PDL_WAIT=False`, sentinel-synchronized!) to overlap directly onto `fold_push`'s tail wave
-    (52.46 -> 49.47 us/L = -0.144 ms/step)!"""
+    `griddepcontrol_launch_dependents()` is issued after each branch's `griddepcontrol_wait()` so
+    `fold_poll` never races with local-expert producer writes at small `slots` while still
+    overlapping with `fold_push`'s remote pushes."""
     tidx, _, _ = cute.arch.thread_idx()
     cta, t, _ = cute.arch.block_idx()
     one = cutlass.Int32(1)

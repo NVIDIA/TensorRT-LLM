@@ -216,6 +216,12 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.draft_contin
     draft_continue_select,
     draft_rows_gather,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_c1_prefill_compress_store import (
+    qsa_c1_commit_tail,
+    qsa_c1_init_draft_work_tail,
+    qsa_c1_prefill_compress_store,
+    qsa_c1_rebuild_tail_at_points,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (
     qsa_canonical_selection,
 )
@@ -451,10 +457,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
     qwen4_exp_hc_inject_norm as _stock_hc_inject_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_rstd import (
+    hc_fused_unperm_inject_rstd_inplace,
     qwen4_exp_hc_inject_rstd,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowrank_act import (
     qwen4_exp_hc_lowrank_act,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gate_mean import (
+    hc_up_gate_mean_fp4 as _hc_up_gate_mean_fp4_raw,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gate_mean import (
     precompile as hc_up_precompile,
@@ -702,15 +712,17 @@ if TYPE_CHECKING:
 
 def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs):
     if (
-        all(a is None for a in args)
-        and all(v is None for v in kwargs.values())
-        and os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "1") != "0"
+        os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "1") != "0"
         and block_out is not None
         and inject is not None
         and hc.dim() == 2
         and block_out.dim() == 2
         and inject.dim() == 2
-        and 64 <= hc.shape[0] <= 512
+        and 20 <= hc.shape[0] <= 512
+        and block_out.shape[0] == hc.shape[0]
+        and inject.shape[0] == hc.shape[0]
+        and 2048 < block_out.shape[1] <= 4096
+        and hc.shape[1] == hc_count * block_out.shape[1]
         and hc.dtype == torch.bfloat16
         and block_out.dtype == torch.bfloat16
         and inject.dtype == torch.bfloat16
@@ -718,15 +730,44 @@ def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args
         and hc.stride(1) == 1
         and block_out.stride(1) == 1
         and inject.stride(1) == 1
+        and hc.stride(0) % 8 == 0
+        and block_out.stride(0) % 8 == 0
         and hc.data_ptr() % 16 == 0
         and block_out.data_ptr() % 16 == 0
         and norm_w.data_ptr() % 16 == 0
     ):
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
-            hc_inject_norm_spp1,
-        )
+        shared = args[0] if len(args) >= 1 else kwargs.get("shared")
+        gate = args[1] if len(args) >= 2 else kwargs.get("gate_logits")
+        rest_args = args[2:] if len(args) > 2 else ()
+        rest_kw = {k: v for k, v in kwargs.items() if k not in ("shared", "gate_logits")}
+        if all(a is None for a in rest_args) and all(v is None for v in rest_kw.values()):
+            if shared is None and gate is None:
+                from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+                    hc_inject_norm_spp1,
+                )
 
-        return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
+                return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
+            if (
+                shared is not None
+                and gate is not None
+                and shared.dim() == 2
+                and shared.shape == block_out.shape
+                and shared.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and shared.stride(1) == 1
+                and shared.stride(0) % 8 == 0
+                and shared.data_ptr() % 16 == 0
+                and gate.dim() in (1, 2)
+                and gate.shape[0] == hc.shape[0]
+                and (gate.dim() == 1 or gate.shape[1] == 1)
+            ):
+                from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+                    hc_inject_norm_spp1,
+                )
+
+                return hc_inject_norm_spp1(
+                    hc, block_out, inject, norm_w, eps, hc_count, shared, gate
+                )
     return _stock_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs)
 
 
@@ -757,7 +798,14 @@ _RNG_V4_C: dict = {}
 
 
 def rms_norm_gated_token_major(
-    x, z, weight, eps=1e-6, fp8_scale=None, gate_activation="sigmoid", pdl=False
+    x,
+    z,
+    weight,
+    eps=1e-6,
+    fp8_scale=None,
+    gate_activation="sigmoid",
+    pdl=False,
+    max_v4_rows: int = 512,
 ):
     if (
         os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
@@ -767,7 +815,7 @@ def rms_norm_gated_token_major(
         and z.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and z.dim() == 3
-        and 256 <= z.shape[0] <= 512
+        and 256 <= z.shape[0] <= max_v4_rows
         and z.shape[2] == 128
         and x.is_contiguous()
         and z.stride(2) == 1
@@ -1388,6 +1436,7 @@ _TOPK_NARROW_ON = ("1", "w", "16w", "true", "on", "yes")
 #: servers of a dep4 x 2 deployment, more where restores from disk dominate. Read once, when the
 #: core is built (the marks) and when the shell is built (the codec).
 CTX_COLDIDX_ENV = "TRTLLM_QWEN4_EXP_CTX_COLDIDX"
+HOT_COMPACT_INDEX_ENV = "TRTLLM_QWEN4_EXP_HOT_COMPACT_INDEX"
 #: Requests from which `DP_GQA_BITMAP_ENV` takes a step when `DP_GQA_MIN_REQUESTS_ENV` is unset:
 #: the measured front's floor at caps 8-52.
 _BITMAP_MIN_REQUESTS = 8  # capacity: fixed: a dispatch threshold
@@ -1433,7 +1482,9 @@ _MTP_MOE_MAX_ROWS = 8192
 # A context launch of at least this many rows over a bf16 or fp8 pool takes
 # `qsa_sparse_gqa_rowtile` (tensor cores, K/V tiles shared by a group of rows); below it the
 # per-row kernel is faster.
-_ROWTILE_MIN_ROWS = 2048  # capacity: fixed: a dispatch threshold, not a buffer size
+_ROWTILE_MIN_ROWS = int(
+    os.environ.get("TRTLLM_QWEN4_EXP_CTX_ROWTILE_MIN_ROWS", "2048")
+)  # capacity: fixed: a dispatch threshold, not a buffer size
 # Over an fp8 pool the launch reads its requests' pages widened into a bf16 scratch; a launch
 # whose scratch would pass this many bytes stays on the per-row kernel.
 _FP8_ROWTILE_MAX_SCRATCH = 1 << 30  # capacity: fixed: bounds a per-call scratch allocation
@@ -1892,19 +1943,57 @@ _TEP_RANKS = 4  # capacity: fixed: the certified layout
 #: Rows per (q heads, KV heads, pool dtype) up to which a tep4 rank sends a gated decode GQA to
 #: `qsa_sparse_gqa_splitk_cute` beyond the op's own table (`serves`, which the FP8 target routes
 #: by): 1-4 requests of four verify rows over the e4m3 pool.
-_TEP_SPLITK_MAX_ROWS = {(6, 1, torch.float8_e4m3fn): 16, (3, 1, torch.float8_e4m3fn): 16}
-#: Rows up to which a tep4 rank's trunk MoE takes the route front (1-4 requests of four rows).
-#: Its tactic is `DECODE_TACTICS`' pin for the row count's bucket: measured on the whole
-#: 512-expert layer (one rank), where the tactics compared were bitwise one another. A stock tep4
-#: window call is not pinned (`fp4_block_scale_moe_renorm_routed` pins the whole layer only) and
-#: runs the AutoTuner's tactic; the build check compares at the pinned tactic.
-_TEP_ROUTE_FRONT_MAX_ROWS = 16  # capacity: fixed: a dispatch threshold
+_TEP_SPLITK_MAX_ROWS = {(6, 1, torch.float8_e4m3fn): 32, (3, 1, torch.float8_e4m3fn): 32}
+
+
+def _tep_splitk_max_rows_init(core) -> int:
+    """Parse & validate `TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS` once at core init (1..32, default 32)."""
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS", "").strip()
+    if not raw:
+        return 32
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 0
+    if not 1 <= val <= 32:
+        raise ValueError(f"TRTLLM_QWEN4_EXP_TEP_SPLITK_MAX_ROWS={raw!r}: expected 1..32")
+    return val
+
+
+def _tep_splitk_cap(core, heads_q: int, heads_kv: int, dtype, p: int = 4) -> int:
+    """Row cap for TEP `qsa_paged_sparse_gqa_e4m3_decode` / `splitk_cute`.
+    Always keeps >= 32 for `p == 1` (MTP draft passes, which never enter `grouped_cute`) so
+    draft passes at b=17..32 never regress to slow Triton GQA."""
+    base = _TEP_SPLITK_MAX_ROWS.get((heads_q, heads_kv, dtype), 0)
+    if not base:
+        return 0
+    cap = getattr(core, "tep_splitk_cap", base)
+    return max(cap, base) if p == 1 else cap
+
+
+#: Rows up to which a tep4/tep8 rank's trunk MoE takes the route front (1-32 requests of four rows).
+#: Its tactic is `DECODE_TACTICS`' pin for the row count's bucket where valid, else the window's
+#: route-front table fallback; the build check compares every built row count bitwise.
+_TEP_ROUTE_FRONT_MAX_ROWS = 128  # capacity: fixed: a dispatch threshold
 
 
 def _dp_gqa_min_requests(core) -> int:
-    """`DP_GQA_MIN_REQUESTS_ENV` at this core's layout: the requests from which a generation
-    step's rows take `qsa_sparse_gqa_grouped_cute` (`_GROUPED_DECODE_MIN_REQUESTS` unset or at a
-    layout without attention DP). A value outside the op's range raises."""
+    """`DP_GQA_MIN_REQUESTS_ENV` (or `TRTLLM_QWEN4_EXP_TEP_GQA_MIN_REQUESTS` on TEP) at this core's
+    layout: validated in `[SMALL_MIN_GROUPS, _GROUPED_DECODE_MIN_REQUESTS]` once at core init."""
+    if getattr(core, "tep_fast", False):
+        raw = os.environ.get("TRTLLM_QWEN4_EXP_TEP_GQA_MIN_REQUESTS", "").strip()
+        if not raw:
+            return 9  # b=1..8 uses faster e4m3_decode; b=9..32 uses bitmap / grouped_cute
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if not _GROUPED_SMALL_MIN_GROUPS <= value <= _GROUPED_DECODE_MIN_REQUESTS:
+            raise ValueError(
+                f"TRTLLM_QWEN4_EXP_TEP_GQA_MIN_REQUESTS={raw!r}: expected an integer in "
+                f"{_GROUPED_SMALL_MIN_GROUPS}..{_GROUPED_DECODE_MIN_REQUESTS}"
+            )
+        return value
     raw = os.environ.get(DP_GQA_MIN_REQUESTS_ENV, "").strip()
     if not raw:
         return _GROUPED_DECODE_MIN_REQUESTS
@@ -1927,10 +2016,25 @@ def _dp_gqa_min_requests(core) -> int:
 
 
 def _dp_gqa_bitmap(core) -> int:
-    """`DP_GQA_BITMAP_ENV` at this core's layout: the requests from which the trunk verify
-    step's sparse GQA takes the bitmap-union kernel (`DP_GQA_MIN_REQUESTS_ENV` when set, else
-    `_BITMAP_MIN_REQUESTS`), or 0 (off, or a layout without attention DP). Reads
-    `core.dp_gqa_min_requests`, so it runs after `_dp_gqa_min_requests`."""
+    """`DP_GQA_BITMAP_ENV` (or `TRTLLM_QWEN4_EXP_TEP_GQA_BITMAP` on TEP) at this core's layout:
+    validated once at core init. On TEP defaults to 9 (e4m3_decode wins at b<=8, bitmap-union wins
+    at b>=9 vs grouped_cute)."""
+    if getattr(core, "tep_fast", False):
+        raw = os.environ.get("TRTLLM_QWEN4_EXP_TEP_GQA_BITMAP", "").strip()
+        if not raw:
+            return 9
+        if raw.lower() in _SWITCH_OFF:
+            return 0
+        try:
+            value = int(raw)
+        except ValueError:
+            value = -1
+        if value != 0 and not (_GROUPED_SMALL_MIN_GROUPS <= value <= _GROUPED_DECODE_MIN_REQUESTS):
+            raise ValueError(
+                f"TRTLLM_QWEN4_EXP_TEP_GQA_BITMAP={raw!r}: expected 0 or "
+                f"{_GROUPED_SMALL_MIN_GROUPS}..{_GROUPED_DECODE_MIN_REQUESTS}"
+            )
+        return value
     if not _switch(DP_GQA_BITMAP_ENV, default=True):
         return 0
     if core.dp_size == 1:
@@ -1961,13 +2065,18 @@ def _dp_draft_gqa_g1(core) -> bool:
 
 
 def _dp_scores_early(core, device) -> bool:
-    """`DP_SCORES_EARLY_ENV`, read once at build: True at a dep4 / dep8 rank on SM103 with the e4m3
-    index anchors and PDL on; set where it cannot apply: one warning, False."""
+    """`DP_SCORES_EARLY_ENV`, read once at build: True at a dep4 / dep8 / tep4 / tep8 rank on
+    SM103 with the e4m3 index anchors and PDL on; set where it cannot apply: one warning, False."""
     if not _switch(DP_SCORES_EARLY_ENV, default=True):
         return False
     why = None
-    if not _dp_decode_rank(core, device):
-        why = "it serves a dep4 / dep8 rank on SM103"
+    _tep_sm103 = (
+        getattr(core, "tep_fast", False)
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == archs.SM_103
+    )
+    if not (_dp_decode_rank(core, device) or _tep_sm103):
+        why = "it serves a dep4 / dep8 / tep4 / tep8 rank on SM103"
     elif not getattr(core, "index_key_fp8", False):
         why = f"it serves the e4m3 index anchors ({INDEX_KEY_FP8_ENV}), which are off"
     elif not _INDEX_SCORES_PDL:
@@ -2096,10 +2205,11 @@ def _topk_cowrite_check(core, device) -> str:
 
 def _dp_topk_cluster_rows(core) -> int:
     """`DP_TOPK_CLUSTER_ROWS_ENV` at this core's layout: the most rows a generation step's
-    selection takes the cluster top-k at (`_TOPK_CLUSTER_MAX_ROWS` unset or at a layout without
-    attention DP). A value outside the op's range raises."""
+    selection takes the cluster top-k at (`_TOPK_CLUSTER_MAX_ROWS` unset, or 152 on tep4/tep8)."""
     raw = os.environ.get(DP_TOPK_CLUSTER_ROWS_ENV, "").strip()
     if not raw:
+        if getattr(core, "tep_fast", False):
+            return 152
         return _TOPK_CLUSTER_MAX_ROWS
     try:
         value = int(raw)
@@ -2110,9 +2220,9 @@ def _dp_topk_cluster_rows(core) -> int:
             f"{DP_TOPK_CLUSTER_ROWS_ENV}={raw!r}: expected an integer in "
             f"{_TOPK_CLUSTER_MAX_ROWS + 1}..{_TOPK_CLUSTER_PAIR_MAX_ROWS}"
         )
-    if core.dp_size == 1:
+    if core.dp_size == 1 and not getattr(core, "tep_fast", False):
         logger.warning(
-            f"{DP_TOPK_CLUSTER_ROWS_ENV} is set but ignored: it serves attention-DP ranks; this "
+            f"{DP_TOPK_CLUSTER_ROWS_ENV} is set but ignored: it serves attention-DP or TEP ranks; this "
             f"rank has attention DP {core.dp_size}"
         )
         return _TOPK_CLUSTER_MAX_ROWS
@@ -2652,7 +2762,11 @@ TEP_FINAR_SHARED_ENV = "TRTLLM_QWEN4_EXP_TEP_FINAR_SHARED"
 #: Row counts that take the quarter (3 and 4 requests of four verify rows): GB300 tep4 against the
 #: whole shared expert on the side stream, -0.014 / -0.038 / -0.015 ms a step at 3 / 4 / 5
 #: requests; measured slower at 8 rows and at 20-32.
-_TEP_FINAR_SHARED_ROWS = (12, 16)  # capacity: fixed: a dispatch table
+_TEP_FINAR_SHARED_ROWS = (
+    12,
+    16,
+    32,
+)  # capacity: fixed: a dispatch table (12/16/32 on FlashInfer split-K)
 #: The quarters a shared expert's intermediate splits into: the group's ranks.
 _TEP_FINAR_QUARTERS = 4  # capacity: fixed: the tep4 group
 
@@ -2775,6 +2889,23 @@ _INPROJ_RELEASE_PLANS: dict = {
         (128, "op", MidPlan(1, 4, 6, 4, 16)),
         (256, "fine", MidPlan(1, 4, 5, 1, 16)),
     ),
+    # TEP8 attention in-proj (2816 = 22 * 128) & GDN in_proj (2064)
+    (2816, 2560): (
+        (64, "op", MidPlan(1, 8, 5, 2, 16)),
+        (96, "fine", MidPlan(1, 4, 8, 4, 16)),
+        (128, "op", MidPlan(1, 4, 6, 4, 16)),
+    ),
+    (2064, 2560): (
+        (64, "op", MidPlan(1, 8, 5, 2, 16)),
+        (96, "fine", MidPlan(1, 4, 8, 4, 16)),
+        (128, "op", MidPlan(1, 4, 6, 4, 16)),
+    ),
+    # TEP4 attention in-proj (4352 = 34 * 128; GDN 4120 % 16 == 8 != 0 so skipped cleanly)
+    (4352, 2560): (
+        (64, "op", MidPlan(1, 8, 5, 2, 16)),
+        (96, "fine", MidPlan(1, 4, 8, 4, 16)),
+        (128, "op", MidPlan(1, 4, 6, 4, 16)),
+    ),
 }
 
 
@@ -2813,9 +2944,9 @@ def _gdn_replay_map(n: int) -> dict | None:
 
 
 def _gdn_replay_map_on(core, cm, device, ring: bool) -> bool:
-    """`DP_GDN_REPLAY_MAP_ENV` against a bound manager: an attention-DP rank on SM103, the CuTe
-    replay over a bf16 pool (not FlashInfer's ring), the measured partition threshold and rows
-    a request."""
+    """`DP_GDN_REPLAY_MAP_ENV` against a bound manager: an attention-DP rank on SM103 (32 v-heads;
+    NOT TEP where 4..8 v-heads/rank would starve SMs at tpc=8, +0.095 ms on TEP4 b8), the CuTe
+    replay over a bf16 pool (not FlashInfer's ring), the measured partition threshold and rows."""
     return (
         _switch(DP_GDN_REPLAY_MAP_ENV, default=True)
         and _dp_decode_rank(core, device)
@@ -5048,7 +5179,14 @@ def _hc_tiles_build(core, device) -> bool:
     on SM103 with the switch on (default), after compiling every plan `_hc_first` and `_hc_mixer`
     can then launch; False elsewhere, and where a plan does not compile (one warning: the rank
     keeps the 128-row plans, which it compiled before; no other rank needs to agree)."""
-    if not (_switch(DP_HC_TILES_ENV, default=True) and _dp_decode_rank(core, device)):
+    _tep_sm103 = (
+        getattr(core, "tep_fast", False)
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == archs.SM_103
+    )
+    if not (
+        _switch(DP_HC_TILES_ENV, default=True) and (_dp_decode_rank(core, device) or _tep_sm103)
+    ):
         return False
     try:
         hc_tc_first_precompile(core.stream, core.hc_lowrank, core.hc_count, device, tile64=True)
@@ -5143,15 +5281,25 @@ def _inproj_release_build(core, device) -> dict | None:
     drops that row count (one warning); a difference anywhere else, or a GEMM that does not
     compile or run, leaves the switch off at this rank (one warning; the release is rank-local,
     so no other rank needs to agree). None where it is off or cannot take effect."""
+    _tep_inproj = (
+        getattr(core, "tep_fast", False)
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and os.environ.get("TRTLLM_QWEN4_EXP_TEP_INPROJ_RELEASE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
     if not (
         _switch(DP_INPROJ_RELEASE_ENV, default=True)
-        and _dp_decode_rank(core, device)
+        and (_dp_decode_rank(core, device) or _tep_inproj)
         and _DECODE_PROJ_PDL
     ):
         return None
-    rows_list = _graph_rows(
-        core, _dp_lowrows_floor(_INPROJ_RELEASE_ROWS[0]), _INPROJ_RELEASE_ROWS[1]
+    _min_r = (
+        33  # b=1..8 keeps FlashInfer split-K (M<=32); b=9..32 takes mid_rows_mm + early HC release
+        if _tep_inproj and not _dp_decode_rank(core, device)
+        else _dp_lowrows_floor(_INPROJ_RELEASE_ROWS[0])
     )
+    rows_list = _graph_rows(core, _min_r, _INPROJ_RELEASE_ROWS[1])
     table: dict = {}
     gen = torch.Generator(device=device).manual_seed(20261125)
     checked = {}
@@ -5178,8 +5326,13 @@ def _inproj_release_build(core, device) -> dict | None:
         if not ents:
             continue
         if geom not in checked:
-            # The stock entry the block runs without the switch (`_dense_mm`'s bf16 branch).
-            stock = core.decode_mm if core.is_attn[i] else core.decode_in_mm
+            # The stock entry the block runs without the switch (`cublas_mm` for TEP rows > 32,
+            # else `_dense_mm`'s bf16 branch).
+            stock = (
+                cublas_mm
+                if (_tep_inproj and not _dp_decode_rank(core, device))
+                else (core.decode_mm if core.is_attn[i] else core.decode_in_mm)
+            )
             try:
                 x = torch.randn(max(ents), geom[1], generator=gen, device=device)
                 x = x.to(torch.bfloat16)
@@ -5204,13 +5357,13 @@ def _inproj_release_build(core, device) -> dict | None:
                     f"projection differs from the stock entry at rows {low_bad} on rank "
                     f"{core.dp_rank}; those row counts keep the stock forms"
                 )
+            if bad:
+                logger.warning(
+                    f"{DP_INPROJ_RELEASE_ENV}: the bf16 mid-rows GEMM of a {geom[0]} x {geom[1]} "
+                    f"input projection {bad} at rank {core.dp_rank}; skipping this geometry"
+                )
         if checked[geom][0]:
-            logger.warning(
-                f"{DP_INPROJ_RELEASE_ENV}: the bf16 mid-rows GEMM of a {geom[0]} x {geom[1]} "
-                f"input projection {checked[geom][0]} at rank {core.dp_rank}; every site and input "
-                "projection keeps the stock forms"
-            )
-            return None
+            continue
         for rows in checked[geom][1]:
             ents.pop(rows)
         if ents:
@@ -5308,6 +5461,7 @@ def _decode_forms(core) -> str:
             "route front rows": rows(route.tactics if route else None),
             "decode front rows": rows(route.decode if route else None),
             "finar": core._tep_finar is not None,
+            "finar rows": list(core._tep_finar.rows) if core._tep_finar is not None else [],
             "draft layer": core.tep_draft_layer,
             "proj split-k": getattr(core, "tep_proj", False),
             "finar shared": getattr(core._tep_finar, "shared", None) is not None,
@@ -5489,7 +5643,7 @@ def _dep_cd_exec_tables(core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, 
         ],
         tactic=_fc1_tac,
     )
-    if out is not None and m >= 8192:
+    if out is not None and m >= 8192 and os.environ.get("TRTLLM_QWEN4_EXP_CD_FC2_FIN", "1") != "0":
         out.zero_()
         fc2_fin.forward(
             [
@@ -5979,6 +6133,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # `DP_MOE_SITE_RELEASE_ENV` (opt-in), settled after load.
         self.moe_site_release = False
         # The requests from which the grouped sparse GQA serves a step (`DP_GQA_MIN_REQUESTS_ENV`).
+        self.tep_splitk_cap = _tep_splitk_max_rows_init(self) if self.tep_fast else 32
         self.dp_gqa_min_requests = _dp_gqa_min_requests(self)
         # The trunk verify step's bitmap-union sparse GQA floor, 0 = off (`DP_GQA_BITMAP_ENV`).
         self.dp_gqa_bitmap = _dp_gqa_bitmap(self)
@@ -5995,6 +6150,20 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.cold_index_marks = (
             self.index_key_fp8 and self.compress_ratio == 4 and _switch(CTX_COLDIDX_ENV)
         )
+        # Hot-tier compact QSA index (C1): unified 439,296 B/page across all tiers.
+        self.hot_compact_index = _switch(HOT_COMPACT_INDEX_ENV)
+        if self.hot_compact_index:
+            if not self.index_key_fp8:
+                raise ValueError(f"{HOT_COMPACT_INDEX_ENV}=1 requires {INDEX_KEY_FP8_ENV}=1")
+            if _switch(CTX_COLDIDX_ENV):
+                raise ValueError(
+                    f"{HOT_COMPACT_INDEX_ENV}=1 is mutually exclusive with {CTX_COLDIDX_ENV}=1"
+                )
+            logger.warning(
+                f"{HOT_COMPACT_INDEX_ENV}=1: C1 hot-tier compact QSA index enabled "
+                "(439,296 B/page unified; PG1 per-layer QSA tail active)"
+            )
+        self._draft_work_tail: dict | None = None
         # 1-sweep hybrid CuTe DSL context index scorer + top-512 select/expand (opt-in).
         self.ctx_index_hybrid_cute = self.index_key_fp8 and _switch(
             CTX_INDEX_HYBRID_CUTE_ENV, default=True
@@ -6219,6 +6388,48 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             # Every first-half variant `_hc_mixer` launches up to `_HC_TC_FIRST_MAX_ROWS` rows,
             # compiled here so that no serving step (or graph capture) meets a compile.
             hc_tc_first_precompile(self.stream, self.hc_lowrank, self.hc_count, device)
+            # Pre-compile qwen4_exp_qk_norm_rope (both Triton buckets and persistent CuTe ring)
+            # outside any CUDA graph capture so breakable prefill capture never hits cold compile.
+            if (
+                os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
+                and self._cos_sin is not None
+                and (self.heads_q + self.heads_kv) * self.head_dim <= self.index_col
+            ):
+                _w_q = torch.zeros(self.head_dim, dtype=torch.bfloat16, device=device)
+                _w_k = torch.zeros(self.head_dim, dtype=torch.bfloat16, device=device)
+                _w_iq = torch.zeros(self.index_head_dim, dtype=torch.bfloat16, device=device)
+                for _wt in (1, 17, 64, 768):
+                    _p = torch.zeros(_wt, self.attn_in_width, dtype=torch.bfloat16, device=device)
+                    _iq = torch.zeros(
+                        _wt,
+                        self.index_heads,
+                        self.index_head_dim,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    _p3 = torch.zeros(3, _wt, dtype=torch.int32, device=device)
+                    qwen4_exp_qk_norm_rope(
+                        _p,
+                        _iq,
+                        _p3,
+                        self._cos_sin,
+                        _w_q,
+                        _w_k,
+                        _w_iq,
+                        num_heads_q=self.heads_q,
+                        num_heads_k=self.heads_kv,
+                        head_dim=self.head_dim,
+                        index_heads=self.index_heads,
+                        index_head_dim=self.index_head_dim,
+                        index_q_col=self.index_col,
+                        rotary_dim=self.rotary_dim,
+                        eps=self.eps,
+                        mrope_section1=self.mrope_section1,
+                        mrope_section2=self.mrope_section2,
+                        index_mrope_section1=0,
+                        index_mrope_section2=0,
+                    )
+                del _w_q, _w_k, _w_iq, _p, _iq, _p3
             self._report_ple_residency()
             self._side_stream = torch.cuda.Stream(device=device)
             # A tep4 rank's PLE front (`DecodeTarget._ple_fork`); its cuBLAS workspace is made
@@ -6337,6 +6548,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._tep_tpsum = _tep_tpsum_build(self, device)
         elif getattr(self, "_tep_tpsum", None) is not None:
             _tep_tpsum_bind(self, self._tep_tpsum)
+        if getattr(self, "_tep_hc_fuse", None) is None and device.type == "cuda":
+            self._tep_hc_fuse = _tep_hc_fuse_build(self, device)
         if device.type == "cuda" and not one_rank:
             logger.info(_decode_forms(self))
 
@@ -6827,9 +7040,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             )
         bound = _Bound(cm, rank_pools)
         if self.spec_rollback is not None:
-            self.spec_rollback.set_index_planes(
-                [rank_pools.index_cache[i] for i in self.attn_layers]
-            )
+            compact = bool(getattr(cm, "hot_compact_index", False))
+            planes = [rank_pools.index_cache[i] for i in self.attn_layers]
+            if compact and self.mtp_enabled and self.mtp_layer_idx in cm.layer_offsets:
+                draft_ic = cm.get_index_k_buffer(self.mtp_layer_idx)
+                if draft_ic is not None:
+                    planes.append(draft_ic)
+            self.spec_rollback.set_index_planes(planes, compact=compact)
+            if compact:
+                self.spec_rollback.set_c1_tail_pools(cm.qsa_tail_cache(), cm._qsa_tail_num_layers)
         if self.mtp_enabled:
             bound = bound._replace(**self._bind_step_buffers(cm, g, mm, rank_pools))
         self._bound = bound
@@ -6931,7 +7150,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         layer = self.mtp_layer_idx
         index_cache = cm.get_index_k_buffer(layer)
         position_cache = cm.get_qsa_position_buffer()
-        _pool.check_position_plane(g, position_cache)
+        _pool.check_position_plane(
+            g, position_cache, compact_index=bool(getattr(cm, "hot_compact_index", False))
+        )
         kv = _pool.kv_planes(cm, g, layer, index_cache)
         share_slot = None
         if self.mtp_index_share:
@@ -7772,7 +7993,20 @@ def _mtp_qkv(core, M: _MtpWeights, mixed, pos3) -> tuple:
     return qkv, gate, k_dst, v_dst
 
 
-def _mtp_index_branch(core, M: _MtpWeights, mixed, draft: _DraftBound, qsa) -> torch.Tensor:
+def _mtp_index_branch(
+    core,
+    M: _MtpWeights,
+    mixed,
+    draft: _DraftBound,
+    qsa,
+    *,
+    si_all=None,
+    md=None,
+    p: int = 1,
+    is_prefill_step: bool = False,
+    num_ctx: int | None = None,
+    inforward=None,
+) -> torch.Tensor:
     """The draft layer's QSA index branch over its own planes, as a trunk attention layer
     runs it: the raw key stored before anything normalizes it, the query's norm and rotation
     (coordinate 0 alone, at the module's rope base), then the compression of every group this
@@ -7785,6 +8019,49 @@ def _mtp_index_branch(core, M: _MtpWeights, mixed, draft: _DraftBound, qsa) -> t
         [core.index_heads, core.index_kv_heads],
         1,
     )[1]
+    if getattr(core, "hot_compact_index", False):
+        _c1_draft_index_write(
+            core,
+            token_k,
+            coords,
+            draft,
+            req_idx,
+            logical,
+            block_table,
+            tokens_per_block,
+            M.idx_kn,
+            core._mtp_cos_sin,
+            si_all,
+            md,
+            p,
+            is_prefill_step=is_prefill_step,
+            num_ctx=num_ctx,
+            inforward=inforward,
+        )
+        index_scratch = torch.empty(
+            [rows, core.index_scratch_width], dtype=mixed.dtype, device=mixed.device
+        )
+        index_scratch[:, : core.index_width].copy_(qk_index)
+        fused_qk_norm_rope(
+            index_scratch,
+            num_heads_q=core.index_heads,
+            num_heads_k=core.index_kv_heads,
+            num_heads_v=core.index_kv_heads,
+            head_dim=core.index_head_dim,
+            rotary_dim=core.rotary_dim,
+            eps=core.eps,
+            q_weight=M.idx_qn,
+            k_weight=M.idx_kn,
+            base=core.mtp_theta,
+            is_neox=True,
+            position_ids=pos,
+            is_qk_norm=True,
+            use_gemma=True,
+            use_mrope=False,
+            mrope_section1=0,
+            mrope_section2=0,
+        )
+        return _index_query(core, index_scratch)
     qsa_paged_index_store(
         token_k,
         coords,
@@ -8423,6 +8700,8 @@ def _decode_router_mid(core, L: _LayerWeights, captured: bool):
         if not captured:
             return cublas_mm
         return getattr(core, "_router_front", None) or _decode_router
+    if captured and getattr(core, "_router_front", None) is not None:
+        return core._router_front
     fallback = core.decode_mm if core.one_rank else _decode_router
     if L.router_m is None:
         return fallback
@@ -8595,9 +8874,11 @@ def _route_front_w64_tactic(runner, core, rows: int) -> tuple:
 
 
 def _tep_route_front_tactic(runner, core, rows: int) -> tuple | None:
-    """A tep4 rank's pinned tactic for `rows` rows: `DECODE_TACTICS`' pin for the row count's
-    bucket (measured on the whole layer, where `fp4_block_scale_moe_renorm_routed` runs it; its
-    window calls take the AutoTuner's) where the runner lists it for the window, else None."""
+    """A tep4/tep8 rank's pinned tactic for `rows <= 16` rows: `DECODE_TACTICS`' pin for the row
+    count's bucket (certified at b=1..4) where the runner lists it for the window, else None.
+    For `rows > 16` on sharded expert windows, `pin()` routes to `_route_front_w64_tactic` (64
+    experts) or `_route_front_tactic` (128 experts) — never applying 512-expert `tp1` tactics
+    or an uncertified `valid[0]` fallback."""
     tactic = _MOE_DECODE_TACTICS.get(last_positive_power_of_2(rows))
     valid = [
         list(t)
@@ -8935,6 +9216,7 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
             )
         )
         and torch.cuda.get_device_capability(device) == archs.SM_103
+        and not _dep_cutedsl_moe_enabled(core)
     ):
         return None
     # Under attention DP the group's gathered rows, at a tep4 rank its own.
@@ -8974,6 +9256,13 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                 if lowm is not None:
                     return lowm
             return (*_route_front_w64_tactic(runner, core, rows), None)
+        if not dp and rows > 16:
+            # Sharded TEP expert windows (64 or 128 local experts) must use their window-certified
+            # route-front tactics (`(8, 53)` for <96, `(16, 32)` for <192), NEVER 512-expert `tp1`
+            # `DECODE_TACTICS` (which pinned slow 2-CTA `(16, 38)` / `(16, 36)` at rows 64/128).
+            if core.local_experts == _ROUTE_FRONT_WINDOWS[8]:
+                return (*_route_front_w64_tactic(runner, core, rows), None)
+            return (_route_front_tactic(runner, core, rows), None, None)
         return (
             (_route_front_tactic if dp else _tep_route_front_tactic)(runner, core, rows),
             None,
@@ -9299,25 +9588,38 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
         return None
     why = ""
     trip = core._lamport_trip
-    if core.dp_size not in _DP_ROUTER_FRONT_RELEASE_ROWS or trip is None:
-        why = (
-            f"it serves a dep4 or dep8 rank on the Lamport transport ({DP_MOE_COMM_ENV}); this "
-            f"rank: attention DP size {core.dp_size}, transport "
-            f"{'lamport' if trip is not None else 'nccl'}"
-        )
-    elif torch.cuda.get_device_capability(device) != archs.SM_103:
-        why = "it serves SM103 only"
+    is_tep = (
+        core.dp_size == 1
+        and getattr(core, "tep_fast", False)
+        and not core.one_rank
+        and torch.cuda.get_device_capability(device) == archs.SM_103
+    )
+    if not is_tep:
+        if core.dp_size not in _DP_ROUTER_FRONT_RELEASE_ROWS or trip is None:
+            why = (
+                f"it serves a dep4 or dep8 rank on the Lamport transport ({DP_MOE_COMM_ENV}); this "
+                f"rank: attention DP size {core.dp_size}, transport "
+                f"{'lamport' if trip is not None else 'nccl'}"
+            )
+        elif torch.cuda.get_device_capability(device) != archs.SM_103:
+            why = "it serves SM103 only"
     if why:
         if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
             logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
         return None
-    per_batch = core.dp_size * core.max_verify_rows
+    per_batch = (1 if is_tep else core.dp_size) * core.max_verify_rows
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     graph_rows = {per_batch * int(b) for b in sizes}
-    lo, hi = _DP_ROUTER_FRONT_RELEASE_ROWS[core.dp_size]
-    release = frozenset(r for r in graph_rows if lo <= r <= hi)
-    lo, hi = _DP_ROUTER_FRONT_ROWS
-    rows = frozenset(r for r in graph_rows if lo <= r <= min(hi, _MID_ROWS_MAX))
+    if is_tep:
+        release = frozenset()
+        rows = frozenset(
+            r for r in graph_rows if _ROUTER_LOW_M_MAX_ROWS < r <= min(128, _MID_ROWS_MAX)
+        )
+    else:
+        lo, hi = _DP_ROUTER_FRONT_RELEASE_ROWS[core.dp_size]
+        release = frozenset(r for r in graph_rows if lo <= r <= hi)
+        lo, hi = _DP_ROUTER_FRONT_ROWS
+        rows = frozenset(r for r in graph_rows if lo <= r <= min(hi, _MID_ROWS_MAX))
     mids, error = {}, ""
     try:
         with torch.cuda.device(device):
@@ -9536,12 +9838,23 @@ def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
 def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | None":
     """`TEP_FINAR_SHARED_ENV` at the fused finalize all-reduce's build (`rows` the row counts it
     serves on every rank): None where it is off or cannot apply (one warning, alike on every
-    rank), else every MoE layer's quarter and the zero hand-off tensors."""
-    if not _switch(TEP_FINAR_SHARED_ENV, default=True):
-        return None
+    rank), else every MoE layer's shard. Checks cross-rank agreement BEFORE any early return, and
+    precompiles the stack-final `combine=False` rows-pair kernel so CUDA graph capture never JITs."""
+    on = _switch(TEP_FINAR_SHARED_ENV, default=True)
     n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q = core.shared_inter // n_shards
-    served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows)
+    served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows) if on else None
+    import torch.distributed as _dist_sh
+
+    if _dist_sh.is_initialized() and _dist_sh.get_world_size() == n_shards:
+        _all_served = [None] * n_shards
+        _dist_sh.all_gather_object(_all_served, served)
+        if len(set(_all_served)) != 1:
+            raise RuntimeError(
+                f"{TEP_FINAR_SHARED_ENV}: rank disagreement on served rows: {_all_served}"
+            )
+    if not on:
+        return None
     why = None
     if q * n_shards != core.shared_inter or q % 8:
         why = f"shared intermediate {core.shared_inter} is not {n_shards} shards of a multiple of 8"
@@ -9555,12 +9868,23 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     quarters = {
         L.sh_gug.data_ptr(): _tep_finar_quarter_weights(core, L, rank) for L in core._decode._layers
     }
-    width = next(iter(quarters.values()))[0].shape[1]
-    zero_shared = torch.zeros([max(served), core.hidden], dtype=torch.bfloat16, device=device)
-    # A column of a `[rows, width]` buffer, as the quarter GEMM hands its gate logit.
-    zero_gate = torch.zeros([max(served), width], dtype=torch.bfloat16, device=device)
-    zero_gate = zero_gate[:, 2 * q : 2 * q + 1]
-    return _TepFinarShared(served, quarters, q, zero_shared, zero_gate)
+    if core.hc_decode_pairs:
+        # Precompile stack-final (`n_cols=core.hc_lowrank`, `combine=False`) so CUDA-graph capture
+        # never misses the CuTe-DSL JIT cache when `_moe` returns `(routed, None)`.
+        S = core._decode._stack
+        for r in served:
+            if _HC_DECODE_GEMV_MAX_ROWS < r <= _HC_DECODE_ROWS_MAX:
+                qwen4_exp_hc_decode_rows_first(
+                    torch.zeros([r, core.stream], dtype=torch.bfloat16, device=device),
+                    torch.zeros([r, core.hidden], dtype=torch.bfloat16, device=device),
+                    torch.zeros([r, core.hc_count], dtype=torch.bfloat16, device=device),
+                    S.fhc_norm,
+                    S.fhc_first,
+                    core.hc_count,
+                    core.hc_lowrank,
+                    core.eps,
+                )
+    return _TepFinarShared(served, quarters, q, None, None)
 
 
 def _tep_finar_takes_quarter(core, x) -> bool:
@@ -9647,7 +9971,7 @@ def _tep_finar_rows(core, device) -> tuple:
     mine = ()
     if st is not None and len(st.layers) % _TEP_FINAR.SLOTS == 0:
         mine = tuple(r for r in sorted(st.tactics) if r <= cap)
-    flags = torch.zeros([cap, core.hidden], dtype=torch.bfloat16, device=device)
+    flags = torch.zeros([1, core.hidden], dtype=torch.bfloat16, device=device)
     for r in mine:
         flags[0, r - 1] = 1.0
     total = core.tp_sum(flags)[0, :cap].float().cpu()
@@ -9666,7 +9990,7 @@ def _tep_finar_max_rows(core) -> int:
 #: Off by default (opt-in, bitwise). At a tep4 rank (`TEP_FAST_DECODE_ENV`) inside one NVLink
 #: domain, every attention-TP sum (`core.tp_sum`: the trunk attention / GDN output projections,
 #: the draft's, a MoE block's window sum where the fused finalize all-reduce does not serve it)
-#: of a bf16 `[1..32, 2560]` partial runs on the fused finalize all-reduce's transport without
+#: of a bf16 `[1..128, 2560]` partial runs on the fused finalize all-reduce's transport without
 #: the finalize (`tep_finalize_allreduce.build_tp_sum`: one CuTe DSL launch, publish to the three
 #: peers' symmetric slots, read theirs, fp32 sum in rank order, one rounding; its dependents
 #: released right after its PDL wait) instead of the stock one-shot Lamport all-reduce. The sum is
@@ -9678,21 +10002,206 @@ def _tep_finar_max_rows(core) -> int:
 #: three slots rotate by call order. Read once, when the target is built; set at another layout
 #: it warns and does nothing.
 TEP_TPSUM_LAMPORT_ENV = "TRTLLM_QWEN4_EXP_TEP_TPSUM_LAMPORT"
-#: Row counts the build check compares against the stock sum.
-_TEP_TPSUM_CHECK_ROWS = (1, 4, 16, 20, 32)  # capacity: fixed: build-check coverage
+#: Row counts the build check compares against the stock sum (covers single-wave <=32 & multi-wave).
+_TEP_TPSUM_CHECK_ROWS = (1, 4, 16, 20, 32, 64, 96, 128)  # capacity: fixed: build-check coverage
 
 
 class _TepTpSumOp:
     """`TEP_TPSUM_LAMPORT_ENV`'s `core.tp_sum`: the plain Lamport launch where it takes the
-    operand, else the stock sum; the slot is the call count mod 3 (host, baked into a capture)."""
+    operand, else the stock sum; when `pending` is armed by Track 3 `TEP_FINAR_HC_FUSE`, fuses
+    Site-B `hc_inject_rstd` into the Lamport epilogue and returns `_SiteBFolded`."""
 
     def __init__(self, op, stock):
         self.op, self.stock = op, stock
+        self.pending = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        pend = self.pending
+        self.pending = None
+        if pend is not None and self.op.takes(x):
+            hc_in, inj, norm_w = pend
+            if (
+                hc_in.dtype == torch.bfloat16
+                and hc_in.is_contiguous()
+                and inj.dtype == torch.bfloat16
+                and inj.is_contiguous()
+                and norm_w.dtype == torch.bfloat16
+                and norm_w.is_contiguous()
+                and hc_in.data_ptr() % 16 == 0
+                and norm_w.data_ptr() % 16 == 0
+            ):
+                return _SiteBFolded(*self.op.fused_hc(x, hc_in, inj, norm_w))
         if not self.op.takes(x):
             return self.stock(x)
         return self.op(x)
+
+
+TEP_FINAR_HC_FUSE_ENV = "TRTLLM_QWEN4_EXP_TEP_FINAR_HC_FUSE"
+
+
+class _TepHcFuse:
+    """Track 3 P1v4: fuses `hc_inject_rstd` into `TepTpSum` (Site B, 48 layers) and `TepFinar`
+    (Site A, 46 layers) for `rows` in `20..128`, feeding `hc_first_ss` + `hc_up_gate_mean(rstd=)`."""
+
+    __slots__ = ("rows", "site_a", "first", "up_tm")
+
+    def __init__(self, rows: frozenset, site_a: bool, first: dict, up_tm: dict) -> None:
+        self.rows = rows
+        self.site_a = site_a
+        self.first = first
+        self.up_tm = up_tm
+
+
+def _tep_hc_fuse_build(core, device) -> "_TepHcFuse | None":
+    raw = os.environ.get(TEP_FINAR_HC_FUSE_ENV, "0").strip().lower()
+    if raw in _SWITCH_OFF:
+        return None
+    site_a = raw != "siteb"
+    fin = getattr(core, "_tep_finar", None)
+    ts = getattr(core, "_tep_tpsum", None)
+    if (
+        not getattr(core, "tep_fast", False)
+        or core.one_rank
+        or core.dp_size != 1
+        or fin is None
+        or ts is None
+        or core.hc_count != 4
+        or core.hidden != _TEP_FINAR.HIDDEN
+        or torch.cuda.get_device_capability(device) != archs.SM_103
+    ):
+        return None
+    rows = frozenset(r for r in fin.rows if _HC_DECODE_ROWS_MAX < r <= _TEP_FINAR.MAX_ROWS)
+    if not rows:
+        return None
+    first_forms, up_tm = {}, {}
+    error = ""
+    try:
+        with torch.cuda.device(device):
+            ts.ensure_hc_compiled()
+            if site_a:
+                fin.op.ensure_hc_compiled(
+                    with_shared=(fin.shared is not None), with_ext_shared=True
+                )
+            L0 = core._decode._layers[0]
+            seen_u = set()
+            for r in sorted(rows):
+                f = _hc_first_form(core, r, True)
+                first_forms[r] = f
+                up_tm[r] = _hc_up_tile(core, r, False)
+                plan = hc_tc_first_ss_plan(
+                    r, f.get("tm", 128), f.get("rows_on_n", False), f.get("tm64x2", False)
+                )
+                for u in {ts.ss_units(r), fin.op.ss_units(r)}:
+                    if (plan, u) not in seen_u:
+                        seen_u.add((plan, u))
+                        hc_tc_first_ss(
+                            torch.empty((r, core.stream), dtype=torch.bfloat16, device=device),
+                            torch.empty((r, core.hc_count, u), dtype=torch.float32, device=device),
+                            L0.mhc_first,
+                            core.hc_lowrank,
+                            core.hc_count,
+                            core.eps,
+                            plan,
+                            compile_only=True,
+                        )
+            hc_up_precompile(
+                core.hc_count,
+                core.hidden,
+                core.hc_lowrank,
+                device,
+                [(False, 64), (False, 128), (True, 64), (True, 128)],
+                ss=True,
+            )
+            hc_up_precompile(
+                core.hc_count,
+                core.hidden,
+                core.hc_lowrank,
+                device,
+                [(False, 128)],
+                ss=True,
+                fp4=True,
+            )
+            # Collective-safe eager self-check at min(rows) & max(rows) on Layer 0 weights
+            # (never break early on a single rank so every rank executes identical collective calls).
+            gen = torch.Generator(device=device).manual_seed(20261208 + core.mapping.tp_rank)
+            for cr in sorted({min(rows), max(rows)}):
+                xp = (torch.randn([cr, core.hidden], generator=gen, device=device) * 0.25).to(
+                    torch.bfloat16
+                )
+                g_shared = torch.Generator(device=device).manual_seed(20261209 + cr)
+                hc0 = (torch.randn([cr, core.stream], generator=g_shared, device=device) * 0.5).to(
+                    torch.bfloat16
+                )
+                inj0 = (
+                    torch.rand([cr, core.hc_count], generator=g_shared, device=device) * 1.5
+                ).to(torch.bfloat16)
+                ref_sum = ts(xp)
+                ref_hc, ref_n = qwen4_exp_hc_inject_norm(
+                    hc0, ref_sum, inj0, L0.mhc_norm, core.eps, core.hc_count
+                )
+                ref_mix, ref_inj, _ = _hc_moe_mixer(core, ref_n, L0)
+                got_hc, got_y, got_ss = ts.fused_hc(xp, hc0, inj0, L0.mhc_norm)
+                if not error and not torch.equal(
+                    got_hc.view(torch.int16), ref_hc.view(torch.int16)
+                ):
+                    error = f"hc_out mismatch at rows={cr}"
+                gl, ginj, grstd = qwen4_exp_hc_decode_tc_first_ss(
+                    got_y,
+                    got_ss,
+                    L0.mhc_first,
+                    core.hc_lowrank,
+                    core.hc_count,
+                    core.eps,
+                    **first_forms[cr],
+                )
+                gmix, _, _ = _hc_up_gate_mean_fp4_raw(
+                    gl, L0.mhc_up, got_y, core.hc_count, L0.moe_gscale, 32, rstd=grstd
+                )
+                mdiff = float((gmix.float() - ref_mix.float()).abs().max().item())
+                idiff = float((ginj.float() - ref_inj.float()).abs().max().item())
+                if not error and (mdiff > 0.08 or idiff > 0.08):
+                    error = f"rows={cr} mixed_diff={mdiff:.4g} inj_diff={idiff:.4g}"
+            torch.cuda.synchronize(device)
+    except Exception as e:  # noqa: BLE001
+        error = f"{type(e).__name__}: {e}"
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    errors = [e for e in Distributed.get(core.mapping).tp_allgather(error) if e]
+    if errors:
+        logger.warning(f"{TEP_FINAR_HC_FUSE_ENV} disabled: {errors[0]}")
+        return None
+    logger.info(
+        f"TEP HC epilogue fusion ({TEP_FINAR_HC_FUSE_ENV}={raw}): rank {core.mapping.tp_rank} of "
+        f"{core.attn_tp_size}, rows {sorted(rows)}, site_b=True, site_a={site_a} (self-check OK)"
+    )
+    return _TepHcFuse(rows, site_a, first_forms, up_tm)
+
+
+def _tep_siteb_moe_site(core, folded: _SiteBFolded, L: _LayerWeights) -> tuple:
+    """TEP Site-B mixer behind `TepTpSum.fused_hc`: deferred-rstd first + FP4 up_gate_mean."""
+    st = core._tep_hc_fuse
+    rows = folded.hc.shape[0]
+    low, inject, rstd = qwen4_exp_hc_decode_tc_first_ss(
+        folded.y, folded.ss, L.mhc_first, core.hc_lowrank, core.hc_count, core.eps, **st.first[rows]
+    )
+    mixed, xq, xsf = _hc_up_gate_mean_fp4_raw(
+        low, L.mhc_up, folded.y, core.hc_count, L.moe_gscale, 32, rstd=rstd
+    )
+    return folded.hc, mixed, inject, (xq, xsf)
+
+
+def _tep_sitea_site(core, folded: _SiteBFolded, first, up, release: bool) -> tuple:
+    """TEP Site-A mixer behind `TepFinar.fused_hc`: deferred-rstd first + BF16 up_gate_mean."""
+    st = core._tep_hc_fuse
+    rows = folded.hc.shape[0]
+    low, inject, rstd = qwen4_exp_hc_decode_tc_first_ss(
+        folded.y, folded.ss, first, core.hc_lowrank, core.hc_count, core.eps, **st.first[rows]
+    )
+    tm = _hc_up_tile(core, rows, release)
+    mixed = qwen4_exp_hc_up_gate_mean(
+        low, up, folded.y, core.hc_count, release_early=release, tm=tm, rstd=rstd
+    )
+    return folded.hc, mixed, inject
 
 
 def _tep_tpsum_bind(core, op) -> None:
@@ -9851,7 +10360,8 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         )
     logger.info(
         f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
-        f"rows {list(rows)}, {op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "
+        f"rows {list(rows)}, max_grid_rows={op.max_grid_rows}, "
+        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "
         f"the runner's finalize + tp_sum at the build check {[v[1] for v in verdicts]}"
         + (
             f"; shared-expert quarter ({TEP_FINAR_SHARED_ENV}=1) {shared.inter_q} of "
@@ -9869,25 +10379,37 @@ def _tep_finar_serves(core, fin: _TepFinar, x, L: _LayerWeights, fp4, router_mm)
     only, the same on every rank."""
     st = core._route_front
     rows = x.shape[0]
+    _max_r = 64 if core.attn_tp_size >= 8 else _TEP_FINAR.MAX_ROWS
     return (
-        rows in fin.rows
+        rows <= _max_r
+        and rows in fin.rows
         and rows in st.tactics
         and st.layers.get(L.fc1_w.data_ptr()) is not None
         and fp4 is not None
-        and router_mm is _decode_router
+        and (router_mm is _decode_router or isinstance(router_mm, _DpRouterFront))
         and torch.cuda.is_current_stream_capturing()
         and x.stride(1) == 1
         and x.stride(0) == core.hidden
     )
 
 
-def _tep_finar_routed(core, fin: _TepFinar, x, L: _LayerWeights, fp4, router_mm, quarter=None):
-    """A tep4 captured block's routed experts summed over the group in one launch (the route
+def _tep_finar_routed(
+    core,
+    fin: _TepFinar,
+    x,
+    L: _LayerWeights,
+    fp4,
+    router_mm,
+    quarter=None,
+    late_shared=None,
+    hc_next=None,
+    ext_shared_operands=None,
+):
+    """A tep4/tep8 captured block's routed experts summed over the group in one launch (the route
     front, the runner without its finalize, `tep_finalize_allreduce`), or None where the block
     keeps the route front's finalized path and `core.tp_sum` (another row count, an eager step).
-    Host values only, the same on every rank (`fin.rows` the row counts every rank's route
-    front serves). `quarter` is the `(shared, gate)` of `_tep_finar_quarter` in flight on the side
-    stream (`TEP_FINAR_SHARED_ENV`): the launch joins the side stream and adds it."""
+    When `hc_next` (`(hc, inject, next_norm)`) is given, fuses Site-A `hc_inject_rstd` into the
+    Lamport epilogue and returns `_SiteBFolded`."""
     st = core._route_front
     rows = x.shape[0]
     if not _tep_finar_serves(core, fin, x, L, fp4, router_mm):
@@ -9899,16 +10421,58 @@ def _tep_finar_routed(core, fin: _TepFinar, x, L: _LayerWeights, fp4, router_mm,
             "launches must take three slots"
         )
     fin.prev = layer
-    logits = _tep_front_logits(st, x, L)
+    logits = _tep_front_logits(st, x, L, router_mm)
     fc2, _, _, _, wts = _route_front_run(core, st, x, L, layer, logits, fp4, finalize=False)
     perm = st.views[rows][layer][0].view(rows, core.topk)
+    slot = layer % _TEP_FINAR.SLOTS
+    if hc_next is not None:
+        hc_in, inj, norm_w = hc_next
+        if quarter is not None:
+            torch.cuda.current_stream().wait_stream(core._side_stream)
+            return _SiteBFolded(
+                *fin.op.fused_hc(
+                    fc2,
+                    wts,
+                    perm,
+                    rows,
+                    slot,
+                    hc_in,
+                    inj,
+                    norm_w,
+                    shared=quarter[0],
+                    gate=quarter[1],
+                    ext_shared=False,
+                )
+            )
+        if ext_shared_operands is not None:
+            sh_bf16, gate_bf16 = ext_shared_operands()
+            return _SiteBFolded(
+                *fin.op.fused_hc(
+                    fc2,
+                    wts,
+                    perm,
+                    rows,
+                    slot,
+                    hc_in,
+                    inj,
+                    norm_w,
+                    shared=sh_bf16,
+                    gate=gate_bf16,
+                    ext_shared=True,
+                )
+            )
+    if late_shared is not None:
+        core._side_stream.wait_stream(torch.cuda.current_stream())
+        late_shared()
     if quarter is None:
-        return tep_finalize_allreduce(fc2, wts, perm, rows, layer % _TEP_FINAR.SLOTS, fin.op)
+        return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op)
     torch.cuda.current_stream().wait_stream(core._side_stream)
-    return tep_finalize_allreduce(fc2, wts, perm, rows, layer % _TEP_FINAR.SLOTS, fin.op, *quarter)
+    return tep_finalize_allreduce(fc2, wts, perm, rows, slot, fin.op, *quarter)
 
 
-def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) -> torch.Tensor:
+def _routed_experts(
+    core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm, return_permuted: bool = False
+) -> torch.Tensor:
     """This rank's partial of the routed experts over every row of `x`: the router logits
     over the whole routing space, and the trtllm-gen runner over this rank's expert window
     entered with them -- its own Renormalize routing (bitwise `renorm_moe_routing_op` then
@@ -9945,6 +10509,10 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
             return routed
     if core.trunk_moe_backend == "CUTEDSL":
         xq, xsf = fp4_quantize(x, L.moe_gscale, _SF_VEC, False, False) if fp4 is None else fp4
+        if return_permuted:
+            return _cute_dsl_routed(
+                core, L, router_mm(x, L.router), xq, xsf, None, return_permuted=True
+            )
         routed_out = torch.empty([rows, core.hidden], dtype=x.dtype, device=x.device)
         return _cute_dsl_routed(core, L, router_mm(x, L.router), xq, xsf, routed_out)
     if L.fc1_w_cd is not None and _CUTE_DSL_MOE_MIN_ROWS <= rows <= _CUTE_DSL_MOE_MAX_ROWS:
@@ -10059,7 +10627,7 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
-def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
+def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out, return_permuted: bool = False):
     """The trunk's routed experts on the CuteDSL pipeline (one rank, every expert):
     Renormalize routing, the sort into per-expert row tiles, FC1 gathering its rows from the
     unpermuted NVFP4 activation `xq` / `xsf` (linear scales) with SwiGLU and the requantize to
@@ -10114,6 +10682,8 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
         output_dtype=torch.bfloat16,
         scaling_vector_size=_SF_VEC,
     )
+    if return_permuted:
+        return (y, expanded_to_permuted, topk_w)
     return moe_unpermute_inplace(
         permuted_input=y,
         output=routed_out,
@@ -10221,7 +10791,7 @@ def _dp_a2a_wide_state(
                 f"wide at {g} received rows: no pin for a {core.local_experts}-expert window"
             )
             continue
-        if _dep_cutedsl_moe_enabled(core) and g >= 1024 and (g * core.topk) % 256 == 0:
+        if _dep_cutedsl_moe_enabled(core) and g >= 512 and (g * core.topk) % 256 == 0:
             tactic = (128, 4)
         tile = int(tactic[0])
         n = sum(table_sizes(g, core.topk, core.local_experts, tile))
@@ -10334,7 +10904,10 @@ def _dp_a2a_routed(
             pre_gug is not None
             and _rs_w is not None
             and os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
-            and x.shape[0] >= 128
+            and (
+                x.shape[0] >= 128
+                or (x.shape[0] >= 24 and os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0")
+            )
         ):
             _rs_out = cublas_mm(x, _rs_w)
             logits = _rs_out[:, : core.num_experts]
@@ -10352,7 +10925,7 @@ def _dp_a2a_routed(
             os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
             and os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
             and core.dp_size in (4, 8, 16, 32)
-            and (padded >= 64 or core.dp_size > 16)
+            and padded >= 24
             and padded % (64 // core.dp_size) == 0
             and (core.dp_size * padded * core.topk) % 256 == 0
             and 1 <= core.local_experts <= 128
@@ -10591,6 +11164,19 @@ def _dp_a2a_front_check(core, L: _LayerWeights, rows: int, tables, gen, device) 
     return ""
 
 
+def _dep_cd_takes_prerouted(core, g: int, tile: int) -> bool:
+    """Single source of truth for CuteDSL MoE dispatch inside `_dp_a2a_routed_front` /
+    `_dp_a2a_prerouted` / `_dp_a2a_routed_check` (guarantees `expanded_p2e` and tile=128 parity)."""
+    return (
+        _dep_cutedsl_moe_enabled(core)
+        and os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+        and g >= 512
+        and (g * core.topk) % 256 == 0
+        and 1 <= core.local_experts <= 128
+        and int(tile) == 128
+    )
+
+
 def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, ids, wts, out):
     """`routed`: the pre-routed runner over `g` received rows (`xq` / `xsf` their NVFP4 codes and
     scales) at the route front's pinned tactic, over the tables the routing-only front wrote
@@ -10599,10 +11185,17 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
     tactic = st.tactics[g]
     tile = int(tactic[0])
     if _dep_cutedsl_moe_enabled(core):
+        assert _dep_cd_takes_prerouted(core, g, tile), (
+            f"DEP_CUTEDSL_MOE weights cannot run TRTLLM-GEN prerouted at g={g}, tile={tile}; "
+            "set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0 for small-batch DEP16 (g<1024)"
+        )
         v = st.views[g][layer]
         return _dep_cd_exec_tables(
             core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile
         )
+    assert not _dep_cutedsl_moe_enabled(core), (
+        "DEP_CUTEDSL_MOE weights cannot run TRTLLM-GEN prerouted"
+    )
     head = (
         None,
         None,
@@ -10876,6 +11469,37 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             )
             if disp.world <= 16:
                 disp.compiled(True, 2)
+            if os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0":
+                _dev_chk = device.index if device.index is not None else torch.cuda.current_device()
+                _disp_op._compile_dpush(
+                    (
+                        disp.rank,
+                        disp.world,
+                        _dev_chk,
+                        disp.hidden,
+                        disp.num_experts,
+                        disp.topk,
+                        True,
+                        disp.pdl,
+                        True,
+                        getattr(core, "_eplb544_luts", None) is not None,
+                        int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1")),
+                    )
+                )
+                _disp_op._compile_dpoll(
+                    (
+                        disp.rank,
+                        disp.world,
+                        _dev_chk,
+                        disp.hidden,
+                        disp.topk,
+                        int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1")),
+                        disp.pdl,
+                        core.local_experts,
+                        True,
+                        0,
+                    )
+                )
         except Exception as e:
             derr = f"{type(e).__name__}: {e}"
         derrs = [e for e in dist.tp_allgather(derr) if e]
@@ -10917,16 +11541,55 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 _dp_a2a_routed_front(core, a2a, L0, r, gx.view(xq_r.dtype), gsf, gid, gw, out_r)
                 ref_routed = a2a.comm.combine(out_r).clone()
                 ferr = ""
-                for _ep in range(2):
+                _check_inline = (
+                    os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+                    and os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+                    and r >= 24
+                    and r % (64 // core.dp_size) == 0
+                    and (g_r * core.topk) % 256 == 0
+                    and 1 <= core.local_experts <= 128
+                )
+                _check_part = None
+                if _check_inline:
+                    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
+                        get_part_buf,
+                    )
+
+                    _check_part = get_part_buf(device, core.local_experts, 64)
+                for _ep in range(4 if _check_inline else 2):
+                    _inline_check = _ep >= 2
+                    _parts = _check_part if _inline_check else None
                     _l0_lut = (
                         core._eplb544_luts[0]
                         if getattr(core, "_eplb544_luts", None) is not None
                         else None
                     )
                     disp.run_fused(
-                        lg_t, x_t, L0.moe_gscale, r, rxq, rxsf, rids, rwts, lut_buf=_l0_lut
+                        lg_t,
+                        x_t,
+                        L0.moe_gscale,
+                        r,
+                        rxq,
+                        rxsf,
+                        rids,
+                        rwts,
+                        part_buf=_parts,
+                        lut_buf=_l0_lut,
+                        zc_par=_ep & 1,
                     )
-                    unfin_f = _dp_a2a_routed_front(core, a2a, L0, r, rxq, rxsf, rids, rwts, None)
+                    unfin_f = _dp_a2a_routed_front(
+                        core,
+                        a2a,
+                        L0,
+                        r,
+                        rxq,
+                        rxsf,
+                        rids,
+                        rwts,
+                        None,
+                        skip_pass1=_inline_check,
+                        part_buf=_parts,
+                    )
                     got_routed = fold.run(
                         r, r, None, unfin_f, None, None, core.eps, close_cpp=False
                     )
@@ -11065,7 +11728,7 @@ def _dp_a2a_routed_front(
         return None if out is None else False
     if (
         os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
-        and g >= 768
+        and g >= 512
         and (g * core.topk) % 256 == 0
         and 1 <= core.local_experts <= 128
         and int(st.tactics[g][0]) in (128, 256)
@@ -11080,12 +11743,14 @@ def _dp_a2a_routed_front(
             int(st.tactics[g][0]),
             core.expert_offset,
             core.local_experts,
-            expanded_p2e=_dep_cutedsl_moe_enabled(core),
+            expanded_p2e=_dep_cd_takes_prerouted(core, g, int(st.tactics[g][0])),
             skip_pass1=skip_pass1,
             part_buf=part_buf,
         )
         ids2, wts2 = ids, wts
     else:
+        if _dep_cutedsl_moe_enabled(core):
+            return None if out is None else False
         ids2, wts2 = _route_front_only(
             ids,
             st.flats[g][layer],
@@ -11129,21 +11794,21 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     xsf = xsf.view(torch.uint8).reshape(g, -1)
     ref = torch.zeros([g, core.hidden], dtype=torch.bfloat16, device=device)
     if _dep_cutedsl_moe_enabled(core):
+        if not (
+            _dep_cd_takes_prerouted(core, g, int(st.tactics[g][0])) and int(st.tactics[g][0]) == 128
+        ):
+            return (
+                f"DEP_CUTEDSL_MOE cannot use TRTLLM-GEN prerouted at g={g}, "
+                f"tile={int(st.tactics[g][0])}"
+            )
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
             route6144_ids32_fast,
         )
 
-        _dep_cd_exec_ids(
-            core, L, xq, xsf, ids, wts, ref, tile=int(st.tactics[g][0]), already_phys=True
-        )
+        _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, ref, tile=128, already_phys=True)
         got_cd = torch.zeros_like(ref)
         route6144_ids32_fast(
-            ids,
-            st.flats[g][layer],
-            int(st.tactics[g][0]),
-            core.expert_offset,
-            core.local_experts,
-            expanded_p2e=True,
+            ids, st.flats[g][layer], 128, core.expert_offset, core.local_experts, expanded_p2e=True
         )
         _dp_a2a_prerouted(core, st, L, layer, g, xq, xsf, ids, wts, got_cd)
         _diff = float((got_cd - ref).abs().max().item())
@@ -11263,7 +11928,16 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
                     cands[g] = st
         if {"routed", "wide"} <= want:
             # also where the route front built no row count at all (it is then None)
-            rest = [core.dp_size * r for r in own if core.dp_size * r not in cands]
+            rest = [
+                core.dp_size * r
+                for r in own
+                if (core.dp_size * r not in cands)
+                or (
+                    _dep_cutedsl_moe_enabled(core)
+                    and core.dp_size * r >= 512
+                    and int(cands[core.dp_size * r].tactics[core.dp_size * r][0]) != 128
+                )
+            ]
             rf = _dp_a2a_wide_state(core, st, layers, rest, device, notes)
             cands.update({g: rf for g in rf.tactics})
         elif "wide" in want:
@@ -11274,12 +11948,14 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             try:
                 _use_r6_direct = (
                     os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
-                    and g >= 1024
+                    and g >= 512
                     and (g * core.topk) % 256 == 0
                     and 1 <= core.local_experts <= 128
                     and int(st.tactics[g][0]) in (128, 256)
                 )
-                if (not _use_r6_direct) and not _route_front_compile(
+                if _dep_cutedsl_moe_enabled(core) and not _use_r6_direct:
+                    bad = "DEP_CUTEDSL_MOE requires route6144_ids32_fast (expanded_p2e)"
+                elif (not _use_r6_direct) and not _route_front_compile(
                     g,
                     core.hidden,
                     core.hidden,
@@ -11363,6 +12039,7 @@ def _moe_block(
     router_mm=cublas_mm,
     decode_gemm=None,
     rs_next=None,
+    return_permuted: bool = False,
 ) -> tuple:
     """One MoE layer: NVFP4 routed experts plus the replicated bf16 shared expert, left
     uncombined. Returns `(routed, gate_logits, shared)`: the next `qwen4_exp_hc_inject_norm`
@@ -11407,23 +12084,64 @@ def _moe_block(
             else:
                 forked.append(_shared_expert(core, x, L, decode_gemm))
 
+    tep_hc_next = (
+        rs_next
+        if (
+            rs_next is not None
+            and core.dp_size == 1
+            and fin is not None
+            and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
+        )
+        else None
+    )
+    tep_late = False
     if quarter:
-        # A tep4 rank only (`TEP_FINAR_SHARED_ENV` never serves attention DP): the side stream
-        # runs this rank's quarter, which the fused launch adds; the next site reads zeros.
+        # A tep4/tep8 rank only (`TEP_FINAR_SHARED_ENV` never serves attention DP): the side stream
+        # runs this rank's shard, which the fused launch adds; the next site needs no shared addend.
         with torch.cuda.stream(side):
             quarter = _tep_finar_quarter(core, x, L)
-        rows = x.shape[0]
-        forked.append((fin.shared.zero_shared[:rows], fin.shared.zero_gate[:rows]))
+        forked.append((None, None))
     else:
         quarter = None
         # `DP_LAUNCH_ORDER_ENV`: under attention DP the shared expert is launched from inside the
         # round trip, right after its gather (the round trip calls its window once).
-        late = getattr(core, "dp_launch_order", False) and core.dp_size > 1
+        # `TEP_LATE_SHARED`: on unsharded TEP (b>=16) without Site-A HC fusion, defer shared_expert
+        # until fc2 completes so fc1/fc2 run uncontended and shared_expert overlaps TepFinar.
+        tep_late = (
+            tep_hc_next is None
+            and fin is not None
+            and x.shape[0] >= 32
+            and os.environ.get("TRTLLM_QWEN4_EXP_TEP_LATE_SHARED", "0") != "0"
+            and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
+        )
+        late = (getattr(core, "dp_launch_order", False) and core.dp_size > 1) or tep_late
         if not late:
             shared_expert()
     routed = None
     if fin is not None:
-        routed = _tep_finar_routed(core, fin, x, L, fp4, router_mm, quarter)
+
+        def _ext_sh_ops():
+            main.wait_stream(side)
+            return forked[0]
+
+        routed = _tep_finar_routed(
+            core,
+            fin,
+            x,
+            L,
+            fp4,
+            router_mm,
+            quarter,
+            late_shared=(shared_expert if tep_late else None),
+            hc_next=tep_hc_next,
+            ext_shared_operands=(
+                _ext_sh_ops if (tep_hc_next is not None and quarter is None) else None
+            ),
+        )
+        if type(routed) is _SiteBFolded:
+            return routed, None, None
+    if tep_late and not forked:
+        shared_expert()
     a2a = getattr(core, "_dp_a2a", None)
     if routed is None and a2a is not None and a2a.takes(x.shape[0] + pad_rows):
         # `DP_MOE_A2A_ENV`: the dispatch / combine in place of the round trip, and so of the
@@ -11498,7 +12216,14 @@ def _moe_block(
                 unfinalized = _route_front_unfinalized(core, rows, L, router_mm)
                 if unfinalized is not None:
                     return unfinalized
-            return _routed_experts(core, rows, L, fp4, router_mm)
+            _can_perm = (
+                return_permuted
+                and core.trunk_moe_backend == "CUTEDSL"
+                and core.one_rank
+                and not pad_rows
+                and rsi is None
+            )
+            return _routed_experts(core, rows, L, fp4, router_mm, return_permuted=_can_perm)
 
         if rsi is None:
             routed = core.expert_sum(window, x, pad_rows)
@@ -11533,11 +12258,44 @@ def _packed_q(core, qkv):
 
 
 def _attention_rope(core, proj, index_scratch, L: _LayerWeights, pos3, pos) -> None:
-    """Both planes' Gemma norm + rope. The main q/k heads in place on the fused projection
-    row (interleaved mRoPE over the three position rows; everything after k is passed as v
-    heads, which only sets the row stride). The index projection's query and key are copied
-    into the index scratch and normalized and rotated there (coordinate 0 alone), so the raw
-    index key stays in `proj` for the index plane's store."""
+    """Both planes' Gemma norm + rope. Uses the fused persistent CuTe DSL kernel
+    `qwen4_exp_qk_norm_rope` (identical table & semantics to `DecodeTarget._attention_prologue`),
+    eliminating the `index_scratch` copy and second kernel launch; falls back to two
+    `fused_qk_norm_rope` launches when disabled or geometry does not match."""
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
+        and core._cos_sin is not None
+        and proj.dtype == torch.bfloat16
+        and pos3.dtype == torch.int32
+        and pos3.ndim == 2
+        and pos3.shape == (3, proj.shape[0])
+        and (core.heads_q + core.heads_kv) * core.head_dim <= core.index_col
+    ):
+        q_index = _index_query(core, index_scratch)
+        p3 = pos3 if pos3.is_contiguous() else pos3.contiguous()
+        qwen4_exp_qk_norm_rope(
+            proj,
+            q_index,
+            p3,
+            core._cos_sin,
+            L.q_norm,
+            L.k_norm,
+            L.idx_qn,
+            num_heads_q=core.heads_q,
+            num_heads_k=core.heads_kv,
+            head_dim=core.head_dim,
+            index_heads=core.index_heads,
+            index_head_dim=core.index_head_dim,
+            index_q_col=core.index_col,
+            rotary_dim=core.rotary_dim,
+            eps=core.eps,
+            mrope_section1=core.mrope_section1,
+            mrope_section2=core.mrope_section2,
+            index_mrope_section1=0,
+            index_mrope_section2=0,
+        )
+        _ctx_form("ctx cute qk_norm_rope", proj.shape[0])
+        return
     fused_qk_norm_rope(
         proj,
         num_heads_q=core.heads_q,
@@ -11595,7 +12353,360 @@ def _index_query(core, index_scratch):
     )[0]
 
 
-def _index_plane(core, proj, i, L: _LayerWeights, qsa) -> None:
+def _c1_index_plane_write(
+    core,
+    token_k: torch.Tensor,
+    coords: torch.Tensor,
+    index_cache: torch.Tensor,
+    req_idx: torch.Tensor,
+    logical: torch.Tensor,
+    block_table: torch.Tensor,
+    tokens_per_block: int,
+    k_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    layer_idx: int,
+    si_all: torch.Tensor,
+    *,
+    stage: bool = False,
+    inforward=None,
+    num_ctx: int | None = None,
+    mrope_section=_QSA_MROPE_SECTION,
+) -> None:
+    """C1 compact QSA index compress + store + PG1 tail maintenance for a trunk layer."""
+    cm = core._bound.cm
+    tail_k, tail_pos = cm.qsa_tail_cache()
+    layer_ord = cm.qsa_layer_ordinal(layer_idx)
+    rows = token_k.shape[0]
+    if num_ctx is not None and 0 < num_ctx < rows:
+        # Mixed context + generation batch: context rows always update live tail;
+        # generation rows defer live tail update to rollback commit when stage=True.
+        qsa_c1_prefill_compress_store(
+            token_k=token_k[:num_ctx],
+            coords=coords[:num_ctx],
+            index_cache=index_cache,
+            tail_k_read=tail_k,
+            tail_pos_read=tail_pos,
+            read_slots=si_all,
+            request_indices=req_idx[:num_ctx],
+            logical_positions=logical[:num_ctx],
+            block_table=block_table,
+            k_norm_weight=k_norm_weight,
+            cos_sin=cos_sin,
+            eps=core.eps,
+            tokens_per_block=tokens_per_block,
+            compress_ratio=core.compress_ratio,
+            layer_ord=layer_ord,
+            mrope_section=mrope_section,
+            update_tail=True,
+        )
+        qsa_c1_prefill_compress_store(
+            token_k=token_k[num_ctx:],
+            coords=coords[num_ctx:],
+            index_cache=index_cache,
+            tail_k_read=tail_k,
+            tail_pos_read=tail_pos,
+            read_slots=si_all,
+            request_indices=req_idx[num_ctx:],
+            logical_positions=logical[num_ctx:],
+            block_table=block_table,
+            k_norm_weight=k_norm_weight,
+            cos_sin=cos_sin,
+            eps=core.eps,
+            tokens_per_block=tokens_per_block,
+            compress_ratio=core.compress_ratio,
+            layer_ord=layer_ord,
+            mrope_section=mrope_section,
+            update_tail=not stage,
+        )
+        if stage:
+            core.spec_rollback.stage_c1_verify_layer(layer_ord, token_k[num_ctx:], coords[num_ctx:])
+        return
+
+    qsa_c1_prefill_compress_store(
+        token_k=token_k,
+        coords=coords,
+        index_cache=index_cache,
+        tail_k_read=tail_k,
+        tail_pos_read=tail_pos,
+        read_slots=si_all,
+        request_indices=req_idx,
+        logical_positions=logical,
+        block_table=block_table,
+        k_norm_weight=k_norm_weight,
+        cos_sin=cos_sin,
+        eps=core.eps,
+        tokens_per_block=tokens_per_block,
+        compress_ratio=core.compress_ratio,
+        layer_ord=layer_ord,
+        mrope_section=mrope_section,
+        update_tail=not stage,
+    )
+    if stage:
+        core.spec_rollback.stage_c1_verify_layer(layer_ord, token_k, coords)
+    if inforward is not None:
+        split = inforward.split
+        stage_tail_k, stage_tail_pos = cm.inforward_qsa_tail_stage_views()
+        stage_tail_k[:, layer_ord].index_copy_(
+            0, split.stage_rows, tail_k[:, layer_ord].index_select(0, split.tail_slots)
+        )
+        stage_tail_pos[:, layer_ord].index_copy_(
+            0, split.stage_rows, tail_pos[:, layer_ord].index_select(0, split.tail_slots)
+        )
+        points = split.cu.index_select(0, split.split_rows + 1)
+        qsa_c1_rebuild_tail_at_points(
+            token_k,
+            coords,
+            logical,
+            tail_k,
+            tail_pos,
+            split.tail_slots,
+            points,
+            layer_ord,
+            core.compress_ratio,
+        )
+
+
+def _c1_draft_index_write(
+    core,
+    token_k: torch.Tensor,
+    coords: torch.Tensor,
+    draft: _DraftBound,
+    req_idx: torch.Tensor,
+    logical: torch.Tensor,
+    block_table: torch.Tensor,
+    tokens_per_block: int,
+    k_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    si_all: torch.Tensor,
+    md,
+    p: int,
+    *,
+    is_prefill_step: bool = False,
+    num_ctx: int | None = None,
+    inforward=None,
+) -> None:
+    """C1 compact QSA index compress + store + PG1/transient tail for MTP draft layer 12.
+
+    Preserves live PG1[:, 12] intact during speculative draft steps i=1,2 (both CTX before
+    finish_inforward_snapshots/NIXL and GEN before commit_speculative_states) by routing
+    draft-loop p=1 steps through a transient per-forward work tail (`core._draft_work_tail`).
+    """
+    cm = core._bound.cm
+    tail_k, tail_pos = cm.qsa_tail_cache()
+    layer_ord = cm.qsa_layer_ordinal(core.mtp_layer_idx)
+    rollback = core.spec_rollback
+    is_verify_gen = rollback is not None and rollback.is_active
+    rows = token_k.shape[0]
+
+    if is_prefill_step:
+        nc_tok = rows if num_ctx is None else int(num_ctx)
+        num_contexts = int(md.num_contexts)
+        batch = int(md.num_seqs)
+        if nc_tok > 0:
+            qsa_c1_prefill_compress_store(
+                token_k=token_k[:nc_tok],
+                coords=coords[:nc_tok],
+                index_cache=draft.index_cache,
+                tail_k_read=tail_k,
+                tail_pos_read=tail_pos,
+                read_slots=si_all,
+                request_indices=req_idx[:nc_tok],
+                logical_positions=logical[:nc_tok],
+                block_table=block_table,
+                k_norm_weight=k_norm_weight,
+                cos_sin=cos_sin,
+                eps=core.eps,
+                tokens_per_block=tokens_per_block,
+                compress_ratio=core.compress_ratio,
+                layer_ord=layer_ord,
+                mrope_section=_QSA_MROPE_SECTION,
+                update_tail=True,
+            )
+        # Snapshot prompt-end L tails for draft steps i=1,2 BEFORE inforward resets live to P.
+        if not core.mtp_index_share and md.qsa_in_mtp_draft_loop:
+            work_k = torch.zeros(
+                [batch, 1, tail_k.shape[2], tail_k.shape[3]],
+                dtype=tail_k.dtype,
+                device=tail_k.device,
+            )
+            work_pos = torch.zeros(
+                [batch, 1, tail_pos.shape[2]], dtype=tail_pos.dtype, device=tail_pos.device
+            )
+            if num_contexts > 0:
+                ctx_slots = si_all[:num_contexts].to(torch.long)
+                valid_c = ctx_slots >= 0
+                safe_c = ctx_slots.clamp(min=0)
+                work_k[:num_contexts, 0].copy_(
+                    torch.where(
+                        valid_c[:, None, None],
+                        tail_k.index_select(0, safe_c)[:, layer_ord],
+                        work_k[:num_contexts, 0],
+                    )
+                )
+                work_pos[:num_contexts, 0].copy_(
+                    torch.where(
+                        valid_c[:, None],
+                        tail_pos.index_select(0, safe_c)[:, layer_ord],
+                        work_pos[:num_contexts, 0],
+                    )
+                )
+            core._draft_work_tail = dict(
+                work_k=work_k,
+                work_pos=work_pos,
+                num_contexts=num_contexts,
+                gen_ready=not is_verify_gen,
+            )
+        if inforward is not None:
+            split = inforward.split
+            stage_tail_k, stage_tail_pos = cm.inforward_qsa_tail_stage_views()
+            stage_tail_k[:, layer_ord].index_copy_(
+                0, split.stage_rows, tail_k[:, layer_ord].index_select(0, split.tail_slots)
+            )
+            stage_tail_pos[:, layer_ord].index_copy_(
+                0, split.stage_rows, tail_pos[:, layer_ord].index_select(0, split.tail_slots)
+            )
+            points = split.cu.index_select(0, split.split_rows + 1)
+            qsa_c1_rebuild_tail_at_points(
+                token_k,
+                coords,
+                logical,
+                tail_k,
+                tail_pos,
+                split.tail_slots,
+                points,
+                layer_ord,
+                core.compress_ratio,
+            )
+        if nc_tok < rows:
+            qsa_c1_prefill_compress_store(
+                token_k=token_k[nc_tok:],
+                coords=coords[nc_tok:],
+                index_cache=draft.index_cache,
+                tail_k_read=tail_k,
+                tail_pos_read=tail_pos,
+                read_slots=si_all,
+                request_indices=req_idx[nc_tok:],
+                logical_positions=logical[nc_tok:],
+                block_table=block_table,
+                k_norm_weight=k_norm_weight,
+                cos_sin=cos_sin,
+                eps=core.eps,
+                tokens_per_block=tokens_per_block,
+                compress_ratio=core.compress_ratio,
+                layer_ord=layer_ord,
+                mrope_section=_QSA_MROPE_SECTION,
+                update_tail=not is_verify_gen,
+            )
+            if is_verify_gen:
+                rollback.stage_c1_verify_layer(layer_ord, token_k[nc_tok:], coords[nc_tok:])
+        return
+
+    # Generation-only draft step: d=0 (p > 1) vs d=1,2 (p == 1 inside draft loop) vs standalone.
+    if p > 1:
+        qsa_c1_prefill_compress_store(
+            token_k=token_k,
+            coords=coords,
+            index_cache=draft.index_cache,
+            tail_k_read=tail_k,
+            tail_pos_read=tail_pos,
+            read_slots=si_all,
+            request_indices=req_idx,
+            logical_positions=logical,
+            block_table=block_table,
+            k_norm_weight=k_norm_weight,
+            cos_sin=cos_sin,
+            eps=core.eps,
+            tokens_per_block=tokens_per_block,
+            compress_ratio=core.compress_ratio,
+            layer_ord=layer_ord,
+            mrope_section=_QSA_MROPE_SECTION,
+            update_tail=not is_verify_gen,
+        )
+        if is_verify_gen:
+            rollback.stage_c1_verify_layer(layer_ord, token_k, coords)
+        core._draft_work_tail = None
+        return
+
+    if md.qsa_in_mtp_draft_loop:
+        batch = int(md.num_seqs)
+        dwt = core._draft_work_tail
+        if dwt is None or dwt["work_k"].shape[0] != batch:
+            dwt = dict(
+                work_k=torch.zeros(
+                    [batch, 1, tail_k.shape[2], tail_k.shape[3]],
+                    dtype=tail_k.dtype,
+                    device=tail_k.device,
+                ),
+                work_pos=torch.zeros(
+                    [batch, 1, tail_pos.shape[2]], dtype=tail_pos.dtype, device=tail_pos.device
+                ),
+                num_contexts=0,
+                gen_ready=False,
+            )
+            core._draft_work_tail = dwt
+        if not dwt["gen_ready"] and is_verify_gen:
+            qsa_c1_init_draft_work_tail(
+                tail_k=tail_k,
+                tail_pos=tail_pos,
+                slots=rollback.gen_slots,
+                verify_raw_k_draft=rollback.verify_raw_k[layer_ord],
+                verify_coords=rollback.verify_coords,
+                logical_d0=rollback.logical_positions,
+                logical_d1=logical,
+                work_k=dwt["work_k"],
+                work_pos=dwt["work_pos"],
+                p=rollback.p,
+                draft_layer_ord=layer_ord,
+                req_offset=dwt["num_contexts"],
+                compress_ratio=core.compress_ratio,
+            )
+            dwt["gen_ready"] = True
+        work_slots = torch.arange(batch, dtype=torch.int64, device=token_k.device)
+        qsa_c1_prefill_compress_store(
+            token_k=token_k,
+            coords=coords,
+            index_cache=draft.index_cache,
+            tail_k_read=dwt["work_k"],
+            tail_pos_read=dwt["work_pos"],
+            read_slots=work_slots,
+            request_indices=req_idx,
+            logical_positions=logical,
+            block_table=block_table,
+            k_norm_weight=k_norm_weight,
+            cos_sin=cos_sin,
+            eps=core.eps,
+            tokens_per_block=tokens_per_block,
+            compress_ratio=core.compress_ratio,
+            layer_ord=0,
+            mrope_section=_QSA_MROPE_SECTION,
+            update_tail=True,
+        )
+        return
+
+    qsa_c1_prefill_compress_store(
+        token_k=token_k,
+        coords=coords,
+        index_cache=draft.index_cache,
+        tail_k_read=tail_k,
+        tail_pos_read=tail_pos,
+        read_slots=si_all,
+        request_indices=req_idx,
+        logical_positions=logical,
+        block_table=block_table,
+        k_norm_weight=k_norm_weight,
+        cos_sin=cos_sin,
+        eps=core.eps,
+        tokens_per_block=tokens_per_block,
+        compress_ratio=core.compress_ratio,
+        layer_ord=layer_ord,
+        mrope_section=_QSA_MROPE_SECTION,
+        update_tail=True,
+    )
+
+
+def _index_plane(
+    core, proj, i, L: _LayerWeights, qsa, *, si_all=None, stage=False, inforward=None, num_ctx=None
+) -> None:
     """The QSA index branch of attention layer `i`: store the raw index key and the
     positions of `proj`'s rows into the paged index plane, then compress every group this
     step completes. The raw key is stored before anything normalizes or rotates it, because
@@ -11612,6 +12723,25 @@ def _index_plane(core, proj, i, L: _LayerWeights, qsa) -> None:
     )[1]
     pools = core._bound.pools
     index_cache = pools.index_cache[i]
+    if getattr(core, "hot_compact_index", False):
+        _c1_index_plane_write(
+            core,
+            token_k,
+            coords,
+            index_cache,
+            req_idx,
+            logical,
+            block_table,
+            tokens_per_block,
+            L.idx_kn,
+            core._cos_sin,
+            i,
+            si_all,
+            stage=stage,
+            inforward=inforward,
+            num_ctx=num_ctx,
+        )
+        return
     qsa_paged_index_store(
         token_k,
         coords,
@@ -11697,7 +12827,10 @@ def _selection(
     cluster_rows = _TOPK_CLUSTER_MAX_ROWS
     if not context:
         cluster_rows = getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
-    if _topk_expand_cluster_supports(scores, max_rows=cluster_rows):
+    _pq_sel = (
+        out is not None and topk_indices is not None and out.shape[1] == topk_indices.shape[1] + 1
+    )
+    if not _pq_sel and _topk_expand_cluster_supports(scores, max_rows=cluster_rows):
         placement = _topk_placement(scores, draft) if cluster_rows > _TOPK_CLUSTER_MAX_ROWS else {}
         if not context and getattr(core, "topk_cowrite", False):
             placement["cowrite"] = True
@@ -11746,6 +12879,7 @@ def _selection(
             packed_quads=_pq_sel,
         )
         return
+    assert not _pq_sel, "packed_quads output buffer requires qsa_topk_expand_decode"
     if context:
         _ctx_form("ctx top-k select + expand", scores.shape[0])
     _select(core, scores, row_starts, visible_blocks, topk_indices, live_cols)
@@ -12033,8 +13167,68 @@ def _fp8_context_groups(core, md, tpb: int, fp8_pages: int) -> list | None:
     ]
 
 
+_FP8_ROWTILE_WS: dict[int, torch.Tensor] = {}
+
+
+def _get_fp8_rowtile_kv_scratch(
+    fp8_pages: int, page_shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fixed reusable BF16 K/V scratch buffer (capped at `_FP8_ROWTILE_MAX_SCRATCH`) to eliminate
+    24 variable-sized CachingAllocator allocations per prefill step without dual-live peak."""
+    if torch.cuda.is_current_stream_capturing():
+        k_c = torch.empty([fp8_pages, *page_shape], dtype=dtype, device=device)
+        return k_c, torch.empty_like(k_c)
+    dev = device.index if device.index is not None else 0
+    page_elems = 1
+    for d in page_shape:
+        page_elems *= int(d)
+    need = fp8_pages * page_elems
+    max_elems = _FP8_ROWTILE_MAX_SCRATCH // max(dtype.itemsize, 1)
+    buf = _FP8_ROWTILE_WS.get(dev)
+    if buf is None or buf.dtype != dtype or buf.numel() < 2 * need:
+        _FP8_ROWTILE_WS.pop(dev, None)
+        buf = None
+        buf = torch.empty((max(max_elems, 2 * need),), dtype=dtype, device=device)
+        _FP8_ROWTILE_WS[dev] = buf
+    return buf[:need].view(fp8_pages, *page_shape), buf[need : 2 * need].view(
+        fp8_pages, *page_shape
+    )
+
+
+def _build_fp8_rowtile_plan(
+    block_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    tpb: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute `(slots_i32, counts, offsets, scratch_table)` once per step/group so all 12
+    attention layers reuse it without 144-288 redundant eager PyTorch launches."""
+    slots = torch.arange(
+        block_table.shape[0], dtype=request_indices.dtype, device=request_indices.device
+    )
+    held = request_indices[None, :] == slots[:, None]
+    last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
+    counts = torch.div(last + tpb, tpb, rounding_mode="floor")
+    offsets = torch.cumsum(counts, 0) - counts
+    table = torch.full_like(block_table, -1)
+    return slots.int(), counts, offsets, table
+
+
 def _sparse_gqa_rowtile(
-    core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages, out=None
+    core,
+    kv,
+    q,
+    block_table,
+    selected,
+    request_indices,
+    tpb,
+    query_positions,
+    fp8_pages,
+    out=None,
+    fp8_plan=None,
+    topk_indices=None,
+    seq_lens_q=None,
+    fp8_meta_cache=None,
 ):
     """The row-tile pass over a context launch, or None where it does not serve it. A bf16
     pool is read in place. Over an fp8 pool, request slot `s`'s first `ceil((p_s + 1) / tpb)`
@@ -12045,28 +13239,44 @@ def _sparse_gqa_rowtile(
     contiguous) is where the pass writes, or None for a fresh tensor."""
     k_cache, v_cache, table = kv.k, kv.v, block_table
     if kv.k.dtype == torch.float8_e4m3fn:
-        # Each slot's highest position among the launch's rows, -1 for a slot it does not
-        # hold: a compare-and-max over `[slots, rows]` (a scatter max would serialize every
-        # row of a request on one address).
-        slots = torch.arange(block_table.shape[0], dtype=request_indices.dtype, device=q.device)
-        held = request_indices[None, :] == slots[:, None]
-        last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
-        counts = torch.div(last + tpb, tpb, rounding_mode="floor")
-        if fp8_pages is None:
-            fp8_pages = int(counts.sum())
-        # K and V pages, bf16.
-        if fp8_pages * kv.k[0].numel() * 4 > _FP8_ROWTILE_MAX_SCRATCH:
-            return None
-        k_cache = torch.empty([fp8_pages, *kv.k.shape[1:]], dtype=q.dtype, device=q.device)
-        v_cache = torch.empty_like(k_cache)
-        table = torch.full_like(block_table, -1)
+        if fp8_plan is not None:
+            slots_i32, counts, offsets, table = fp8_plan
+            if fp8_pages is None:
+                fp8_pages = int(counts.sum())
+            if fp8_pages * kv.k[0].numel() * 4 > _FP8_ROWTILE_MAX_SCRATCH:
+                return None
+        elif fp8_meta_cache is not None and "meta" in fp8_meta_cache:
+            slots_i32, counts, offsets, fp8_pages, table = fp8_meta_cache["meta"]
+        else:
+            # Each slot's highest position among the launch's rows, -1 for a slot it does not
+            # hold: a compare-and-max over `[slots, rows]` (a scatter max would serialize every
+            # row of a request on one address).
+            slots = torch.arange(block_table.shape[0], dtype=request_indices.dtype, device=q.device)
+            held = request_indices[None, :] == slots[:, None]
+            last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
+            counts = torch.div(last + tpb, tpb, rounding_mode="floor")
+            if fp8_pages is None:
+                fp8_pages = int(counts.sum())
+            # K and V pages, bf16.
+            if fp8_pages * kv.k[0].numel() * 4 > _FP8_ROWTILE_MAX_SCRATCH:
+                return None
+            slots_i32 = slots.int()
+            offsets = torch.cumsum(counts, 0) - counts
+            table = torch.full_like(block_table, -1)
+            if fp8_meta_cache is not None:
+                fp8_meta_cache["meta"] = (slots_i32, counts, offsets, fp8_pages, table)
+        # Eager path unifies onto the fixed reusable 1 GiB _FP8_ROWTILE_WS (pop-before-realloc,
+        # zero per-step variable CachingAllocator fragmentation); graph capture falls back safely.
+        k_cache, v_cache = _get_fp8_rowtile_kv_scratch(
+            fp8_pages, tuple(kv.k.shape[1:]), q.dtype, q.device
+        )
         qsa_fp8_pages_to_bf16(
             kv.k,
             kv.v,
             block_table,
-            slots.int(),
+            slots_i32,
             counts,
-            torch.cumsum(counts, 0) - counts,
+            offsets,
             table,
             k_cache,
             v_cache,
@@ -12085,6 +13295,8 @@ def _sparse_gqa_rowtile(
         query_positions=query_positions,
         compress_ratio=core.compress_ratio,
         out=out,
+        topk_indices=topk_indices,
+        seq_lens_q=seq_lens_q,
     )
 
 
@@ -12102,6 +13314,10 @@ def _sparse_gqa(
     rows_per_request=1,
     rowtile_out=None,
     rowtile_min_rows=None,
+    fp8_plan=None,
+    topk_indices=None,
+    seq_lens_q=None,
+    fp8_meta_cache=None,
 ):
     """Sparse GQA over the layer's paged pool. `query_positions` is a context row's bound on
     its scan (the prefill pair with `compress_ratio`), or None for decode rows. A context
@@ -12115,7 +13331,8 @@ def _sparse_gqa(
         if query_positions is not None and q.shape[0] >= rowtile_min_rows:
             out = _sparse_gqa_rowtile(
                 core, kv, q, block_table, selected, request_indices, tpb, query_positions,
-                fp8_pages, rowtile_out,
+                fp8_pages, rowtile_out, fp8_plan=fp8_plan, topk_indices=topk_indices,
+                seq_lens_q=seq_lens_q, fp8_meta_cache=fp8_meta_cache,
             )  # fmt: skip
             if out is None:
                 _ctx_form("row-tile declined, per-row kernel", q.shape[0])
@@ -12222,7 +13439,7 @@ def _index_anchors_fp8(
     already_fused: bool = False,
     clear_pos0: bool = False,
 ) -> None:
-    if already_fused:
+    if already_fused or getattr(core, "hot_compact_index", False):
         return
     """Under `INDEX_KEY_FP8_ENV`, the anchors a writer just compressed (as bf16) at `logical`'s
     group ends, converted to e4m3 in place; on the writer's stream, right behind it. `use_pdl`
@@ -12371,7 +13588,7 @@ def _sparse_gqa_decode(
         )  # fmt: skip
     if (
         getattr(core, "tep_gqa_e4m3", False)
-        and _splitk_serves(core, q, kv.k, selected)
+        and _splitk_serves(core, q, kv.k, selected, p=p)
         and _e4m3_gqa_supports(q, kv.k, kv.v, block_table, selected, req_idx, tpb, output_gate=gate)
     ):
         return qsa_paged_sparse_gqa_e4m3_decode(
@@ -12404,12 +13621,12 @@ def _sparse_gqa_decode(
             gate,
             **_grp_kw,
         )
-    if _splitk_serves(core, q, kv.k, selected):
-        # A tep4 shard the op's table leaves out names its reach, so the first call compiles
-        # every plan up to it (`_TEP_SPLITK_MAX_ROWS`) and no later row count compiles one.
+    if _splitk_serves(core, q, kv.k, selected, p=p):
+        # A tep4/tep8 shard the op's table leaves out names its reach, so the first call compiles
+        # every plan up to it (`_tep_splitk_cap`) and no later row count compiles one.
         cap = None
         if core.tep_fast:
-            cap = _TEP_SPLITK_MAX_ROWS.get((q.shape[1], kv.k.shape[1], kv.k.dtype))
+            cap = _tep_splitk_cap(core, q.shape[1], kv.k.shape[1], kv.k.dtype, p=p)
         return qsa_sparse_gqa_splitk_cute(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate,
             max_rows=cap,
@@ -12461,16 +13678,16 @@ def _gqa_bitmap_serves(
     )
 
 
-def _splitk_serves(core, q, k_cache, selected) -> bool:
+def _splitk_serves(core, q, k_cache, selected, p: int = 4) -> bool:
     """Whether `qsa_sparse_gqa_splitk_cute` takes this decode call: where the op's own table
-    serves it (`serves`, the FP8 target's routing), and at a tep4 rank under
+    serves it (`serves`, the FP8 target's routing), and at a tep4/tep8 rank under
     `TEP_FAST_DECODE_ENV` also the geometries of `_TEP_SPLITK_MAX_ROWS` up to their rows."""
     if qsa_sparse_gqa_splitk_cute.serves(q, k_cache, selected):
         return True
     if not core.tep_fast or q.dim() != 3 or k_cache.dim() != 4:
         return False
     rows, heads_q, head_dim = q.shape
-    cap = _TEP_SPLITK_MAX_ROWS.get((heads_q, k_cache.shape[1], k_cache.dtype), 0)
+    cap = _tep_splitk_cap(core, heads_q, k_cache.shape[1], k_cache.dtype, p=p)
     return (
         0 < rows <= cap
         and q.dtype == torch.bfloat16
@@ -12713,6 +13930,8 @@ class _PrefillStep(NamedTuple):
     fp8_pages: int | None = None
     # Over an fp8 pool, `_fp8_context_groups` when those pages pass one scratch; None otherwise.
     fp8_groups: list | None = None
+    # Precomputed per-group `(slots_i32, counts, offsets, scratch_table)` shared by all 12 attn layers.
+    fp8_plans: list | None = None
     # `_live_score_columns`: a bound on every row's selection window.
     live_cols: int | None = None
     # A context-only step with in-forward snapshots: `_InforwardSplit`.
@@ -12835,7 +14054,17 @@ class PrefillTarget:
             qkv.copy_(proj[:, : core.qkv_width])
         if step.stage:
             core.spec_rollback.stage_index(core._bound.pools.position_cache)
-        _index_plane(core, proj, i, L, (req_idx, logical, block_table, tokens_per_block, coords))
+        _index_plane(
+            core,
+            proj,
+            i,
+            L,
+            (req_idx, logical, block_table, tokens_per_block, coords),
+            si_all=step.ple[2],
+            stage=step.stage,
+            inforward=step.inforward,
+            num_ctx=step.attn["num_ctx_tokens"],
+        )
 
         if sparse:
             kv = core._bound.pools.kv[i]
@@ -12898,20 +14127,49 @@ class PrefillTarget:
                 # The step passed `_ROWTILE_MIN_ROWS`; each group then launches on its own and
                 # takes the row-tile pass from `_FP8_GROUP_ROWTILE_MIN_ROWS` rows.
                 parts = [
-                    (lo, hi, True, pages, _FP8_GROUP_ROWTILE_MIN_ROWS)
-                    for lo, hi, pages in step.fp8_groups
-                ] + [(lo, hi, context_rows, None, None) for lo, hi, context_rows in parts[1:]]
+                    (
+                        lo,
+                        hi,
+                        True,
+                        pages,
+                        _FP8_GROUP_ROWTILE_MIN_ROWS,
+                        step.fp8_plans[g] if step.fp8_plans else None,
+                    )
+                    for g, (lo, hi, pages) in enumerate(step.fp8_groups)
+                ] + [(lo, hi, context_rows, None, None, None) for lo, hi, context_rows in parts[1:]]
             else:
                 parts = [
-                    (lo, hi, context_rows, step.fp8_pages, None) for lo, hi, context_rows in parts
+                    (
+                        lo,
+                        hi,
+                        context_rows,
+                        step.fp8_pages,
+                        None,
+                        step.fp8_plans[0] if (context_rows and step.fp8_plans) else None,
+                    )
+                    for lo, hi, context_rows in parts
                 ]
-            for lo, hi, context_rows, pages, rowtile_min_rows in parts:
+            _use_fcache = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FP8_META_CACHE", "1") != "0"
+            if _use_fcache and (
+                not hasattr(self, "_fp8_rt_cache_step") or self._fp8_rt_cache_step is not step
+            ):
+                self._fp8_rt_cache_step = step
+                self._fp8_rt_caches = {}
+                self._fp8_rt_scratch = {}
+            for lo, hi, context_rows, pages, rowtile_min_rows, fp8_plan in parts:
                 # A context launch's row-tile pass writes its rows of `attn_out` itself.
                 direct = None
                 if context_rows and attn_out.is_contiguous():
                     direct = attn_out[lo:hi].view(hi - lo, core.heads_q, core.head_dim)
                     if direct.data_ptr() % 16:
                         direct = None
+                _cache_key = (lo, hi) if (_use_fcache and context_rows) else None
+                if _cache_key is not None:
+                    _fcache = self._fp8_rt_caches.setdefault(
+                        _cache_key, {"_shared_scratch": self._fp8_rt_scratch}
+                    )
+                else:
+                    _fcache = None
                 out = _sparse_gqa(
                     core,
                     kv,
@@ -12924,9 +14182,19 @@ class PrefillTarget:
                     pages,
                     rowtile_out=direct,
                     rowtile_min_rows=rowtile_min_rows,
+                    fp8_plan=fp8_plan,
+                    topk_indices=topk_indices[lo:hi] if context_rows else None,
+                    seq_lens_q=seq_lens_q[lo:hi] if context_rows else None,
+                    fp8_meta_cache=_fcache,
                 )
                 if direct is None or out.data_ptr() != direct.data_ptr():
                     attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
+            if _use_fcache and core.attn_layers and i == core.attn_layers[-1]:
+                # Release step-level FP8 rowtile scratch immediately after the last attention layer
+                # (essential during breakable prefill CUDA graph replay, where forward() does not run).
+                self._fp8_rt_caches.clear()
+                self._fp8_rt_scratch.clear()
+                self._fp8_rt_cache_step = None
         else:
             thop_attention(
                 q=qkv,
@@ -12941,7 +14209,8 @@ class PrefillTarget:
                 **step.attn,
                 **_CALL_CONSTANTS,
             )
-        attn_out[num_tokens:].zero_()
+        if num_tokens < step.physical_tokens:
+            attn_out[num_tokens:].zero_()
 
     def _gdn_block(self, x, i, L, core_out) -> torch.Tensor:
         """One Gated-DeltaNet layer over a batch with a context prefix, at this rank's heads:
@@ -13106,7 +14375,8 @@ class PrefillTarget:
                 has_initial_state=hi_all,
                 linear_gate=True,
             )
-        out[:, num_tokens:].zero_()
+        if num_tokens < step.physical_tokens:
+            out[:, num_tokens:].zero_()
 
     def _gdn_inforward(self, mq, a, b, L, i, qsl, si, hi, out, num_tokens) -> None:
         """The context-only recurrence of a step with in-forward snapshots (`_InforwardSplit`).
@@ -13279,6 +14549,9 @@ class PrefillTarget:
             eps=core.eps,
             fp8_scale=None,
             gate_activation="sigmoid",
+            max_v4_rows=2048
+            if os.environ.get("TRTLLM_QWEN4_EXP_CTX_RNG_V4_2K", "1") != "0"
+            else 512,
         )
         o = torch.reshape(o, [num_tokens, core.value_dim])
         return core.tp_sum(_dense_mm(o, L.out, L.out8, cublas_mm, "out"))
@@ -13604,6 +14877,7 @@ class PrefillTarget:
         # every draft row, accepted or not; `SpeculativeRollback` keeps what its commit needs
         # to undo the rejected ones. Reopened on every forward, so a step whose commit never
         # ran leaves nothing for the next one. Context rows are never staged.
+        core._draft_work_tail = None
         rollback = core.spec_rollback
         if rollback is not None:
             rollback.discard()
@@ -13618,9 +14892,11 @@ class PrefillTarget:
                 logical_positions=md.qsa_logical_positions[num_prefill_tokens:num_tokens],
                 block_table=md.qsa_block_table,
                 tokens_per_block=md.tokens_per_block,
+                coords=coords[num_prefill_tokens:num_tokens],
             )
         fp8_pages = None
         fp8_groups = None
+        fp8_plans = None
         if (
             sparse
             and core.quant_mode == QM_FP8_KV_CACHE
@@ -13628,6 +14904,22 @@ class PrefillTarget:
         ):
             fp8_pages = _fp8_context_pages(md, md.tokens_per_block)
             fp8_groups = _fp8_context_groups(core, md, md.tokens_per_block, fp8_pages)
+            if fp8_groups is not None:
+                fp8_plans = [
+                    _build_fp8_rowtile_plan(
+                        md.qsa_block_table, qsa[0][lo:hi], qsa[1][lo:hi], md.tokens_per_block
+                    )
+                    for lo, hi, _ in fp8_groups
+                ]
+            else:
+                fp8_plans = [
+                    _build_fp8_rowtile_plan(
+                        md.qsa_block_table,
+                        qsa[0][:num_prefill_tokens],
+                        qsa[1][:num_prefill_tokens],
+                        md.tokens_per_block,
+                    )
+                ]
         nvfp4_context = None
         if (
             sparse
@@ -13650,6 +14942,7 @@ class PrefillTarget:
             stage=is_verify,
             fp8_pages=fp8_pages,
             fp8_groups=fp8_groups,
+            fp8_plans=fp8_plans,
             nvfp4_context=nvfp4_context,
             live_cols=_live_score_columns(core, md, batch),
             inforward=_inforward_split(md, mm, si_all, hi_all, pools),
@@ -13743,17 +15036,46 @@ class PrefillTarget:
                 mixed, inject, fp4 = _hc_moe_mixer(core, normed, L)
             next_norm = layers[i + 1].ahc_norm if i + 1 < len(layers) else S.fhc_norm
             # The MoE block output is formed inside the injection: routed + sigmoid(gate) *
-            # shared, rounded once.
-            routed, gate_logits, shared = _moe_block(core, mixed, L, pad_rows, fp4)
+            # shared, rounded once. On TP1 CUTEDSL rstd sites, fuse moeUnpermute directly into
+            # hc_inject_rstd_inplace to eliminate the 126 MB `routed_out` round-trip.
+            _fuse_unp = (
+                by_rstd
+                and core.one_rank
+                and core.trunk_moe_backend == "CUTEDSL"
+                and not pad_rows
+                and hc_count == 4
+                and os.environ.get("TRTLLM_QWEN4_EXP_CTX_FUSED_UNPERM_HC", "1") != "0"
+            )
+            routed, gate_logits, shared = _moe_block(
+                core, mixed, L, pad_rows, fp4, return_permuted=_fuse_unp
+            )
             if by_rstd:
-                hc, rstd = qwen4_exp_hc_inject_rstd(
-                    hc, routed, inject, core.eps, hc_count, shared, gate_logits
-                )
+                if isinstance(routed, tuple):
+                    _ctx_form("fused unperm hc_inject_rstd", hc.shape[0])
+                    hc, rstd = hc_fused_unperm_inject_rstd_inplace(
+                        routed[0],
+                        routed[1],
+                        routed[2],
+                        shared,
+                        gate_logits,
+                        hc,
+                        inject,
+                        core.eps,
+                        hc_count,
+                    )
+                else:
+                    hc, rstd = qwen4_exp_hc_inject_rstd(
+                        hc, routed, inject, core.eps, hc_count, shared, gate_logits
+                    )
             else:
                 hc, normed = qwen4_exp_hc_inject_norm(
                     hc, routed, inject, next_norm, core.eps, hc_count, shared, gate_logits
                 )
             del routed, gate_logits, shared, fp4
+        if hasattr(self, "_fp8_rt_caches"):
+            self._fp8_rt_caches.clear()
+        if hasattr(self, "_fp8_rt_scratch"):
+            self._fp8_rt_scratch.clear()
         # The stack-final mixer with no injection weight is the final norm.
         if by_rstd:
             final, _ = _hc_mixer_rstd(
@@ -13861,10 +15183,12 @@ class PrefillTarget:
         tokens_per_block = md.tokens_per_block
 
         x, mixed, inject = _mtp_front(core, M, embed_tokens, input_ids, hidden_states)
-        qkv, gate, k_dst, v_dst = _mtp_qkv(core, M, mixed, pos3)
-        q_index = _mtp_index_branch(
-            core, M, mixed, draft, (req_idx, logical, block_table, tokens_per_block, pos, coords)
+        si_draft = (
+            md.mamba_metadata.state_indices[:batch]
+            if getattr(core, "hot_compact_index", False)
+            else None
         )
+        inf_draft = self._step.inforward if self._step is not None else None
         keep = None
         if core.dp_size == 1 and num_ctx > md.num_contexts:
             ctx_lens = md.seq_lens_cuda[: md.num_contexts].to(torch.long)
@@ -13874,10 +15198,152 @@ class PrefillTarget:
                     torch.arange(num_ctx, rows, dtype=torch.long, device=x.device),
                 ]
             )
-        if sparse and keep is not None:
+        _mtp_prune = (
+            sparse
+            and keep is not None
+            and core.heads_kv >= 2
+            and core.heads_q >= 2
+            and os.environ.get("TRTLLM_QWEN4_EXP_CTX_MTP_PRUNE", "1") != "0"
+        )
+        if _mtp_prune:
+            _ctx_form("ctx mtp q/gate/idx_q pruned", rows)
             kv = draft.kv
+            # Full-row K, V, and raw index K store/compress (all tokens feed the paged caches).
+            k_flat = cublas_mm(mixed, M.k)
+            fused_qk_norm_rope(
+                k_flat,
+                num_heads_q=1,
+                num_heads_k=core.heads_kv - 1,
+                num_heads_v=0,
+                head_dim=core.head_dim,
+                rotary_dim=core.rotary_dim,
+                eps=core.eps,
+                q_weight=M.k_norm,
+                k_weight=M.k_norm,
+                base=core.mtp_theta,
+                is_neox=True,
+                position_ids=pos3,
+                is_qk_norm=True,
+                use_gemma=True,
+                use_mrope=True,
+                mrope_section1=core.mrope_section1,
+                mrope_section2=core.mrope_section2,
+            )
+            k_dst = k_flat.view(rows, core.heads_kv, core.head_dim)
+            v_dst = cublas_mm(mixed, M.v).view(rows, core.heads_kv, core.head_dim)
+            token_k = cublas_mm(mixed, M.idx[:, core.index_heads * core.index_head_dim :]).view(
+                rows, core.index_kv_heads, core.index_head_dim
+            )
+            if getattr(core, "hot_compact_index", False):
+                _c1_draft_index_write(
+                    core,
+                    token_k,
+                    coords,
+                    draft,
+                    req_idx,
+                    logical,
+                    block_table,
+                    tokens_per_block,
+                    M.idx_kn,
+                    core._mtp_cos_sin,
+                    si_draft,
+                    md,
+                    p,
+                    is_prefill_step=True,
+                    num_ctx=num_ctx,
+                    inforward=inf_draft,
+                )
+            else:
+                qsa_paged_index_store(
+                    token_k,
+                    coords,
+                    draft.index_cache,
+                    draft.position_cache,
+                    req_idx,
+                    logical,
+                    block_table,
+                    tokens_per_block,
+                )
+                qsa_prefill_compress(
+                    logical_positions=logical,
+                    request_indices=req_idx,
+                    block_table=block_table,
+                    index_cache=draft.index_cache,
+                    position_cache=draft.position_cache,
+                    k_norm_weight=M.idx_kn,
+                    cos_sin=core._mtp_cos_sin,
+                    eps=core.eps,
+                    tokens_per_block=tokens_per_block,
+                    compress_ratio=core.compress_ratio,
+                    mrope_section=_QSA_MROPE_SECTION,
+                )
+                _index_anchors_fp8(
+                    core,
+                    draft.index_cache,
+                    block_table,
+                    req_idx,
+                    logical,
+                    tokens_per_block,
+                )
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
+            # Pruned keep-rows-only Q, gate, and index Q.
             q_rows = keep.shape[0]
+            mixed_k = mixed[keep]
+            pos3_k = pos3[:, keep].contiguous()
+            pos_k = pos[keep].contiguous()
+            qg_k = cublas_mm(mixed_k, M.q)
+            q_src_k, gate_k = torch.split(
+                torch.reshape(qg_k, [q_rows, core.heads_q, 2 * core.head_dim]),
+                [core.head_dim, core.head_dim],
+                2,
+            )
+            q_att_flat = q_src_k.contiguous().view(q_rows, core.q_width)
+            fused_qk_norm_rope(
+                q_att_flat,
+                num_heads_q=core.heads_q - 1,
+                num_heads_k=1,
+                num_heads_v=0,
+                head_dim=core.head_dim,
+                rotary_dim=core.rotary_dim,
+                eps=core.eps,
+                q_weight=M.q_norm,
+                k_weight=M.q_norm,
+                base=core.mtp_theta,
+                is_neox=True,
+                position_ids=pos3_k,
+                is_qk_norm=True,
+                use_gemma=True,
+                use_mrope=True,
+                mrope_section1=core.mrope_section1,
+                mrope_section2=core.mrope_section2,
+            )
+            q_att = q_att_flat.view(q_rows, core.heads_q, core.head_dim)
+            gate = gate_k.contiguous().view(q_rows, core.q_width)
+            qk_idx_k = cublas_mm(mixed_k, M.idx)
+            index_scratch_k = torch.empty(
+                [q_rows, core.index_scratch_width], dtype=mixed.dtype, device=mixed.device
+            )
+            index_scratch_k[:, : core.index_width].copy_(qk_idx_k)
+            fused_qk_norm_rope(
+                index_scratch_k,
+                num_heads_q=core.index_heads,
+                num_heads_k=core.index_kv_heads,
+                num_heads_v=core.index_kv_heads,
+                head_dim=core.index_head_dim,
+                rotary_dim=core.rotary_dim,
+                eps=core.eps,
+                q_weight=M.idx_qn,
+                k_weight=M.idx_kn,
+                base=core.mtp_theta,
+                is_neox=True,
+                position_ids=pos_k,
+                is_qk_norm=True,
+                use_gemma=True,
+                use_mrope=False,
+                mrope_section1=0,
+                mrope_section2=0,
+            )
+            q_index_k = _index_query(core, index_scratch_k)
             q_req, q_logical = req_idx[keep], logical[keep]
             visible_blocks = md.qsa_visible_blocks[:rows][keep]
             seq_lens_q = md.qsa_sequence_lengths[:rows][keep]
@@ -13885,7 +15351,7 @@ class PrefillTarget:
             topk_indices = md.qsa_topk_indices[:q_rows]
             scores = _index_scores(
                 core,
-                q=q_index[keep],
+                q=q_index_k,
                 index_cache=draft.index_cache,
                 block_table=block_table,
                 query_positions=q_logical,
@@ -13893,13 +15359,12 @@ class PrefillTarget:
                 tokens_per_block=tokens_per_block,
                 compress_ratio=core.compress_ratio,
                 only_visible_blocks=True,
-                # One row per context request: no run of rows to share a key gather.
                 context_rows=False,
             )
             selected = torch.empty(
                 [q_rows, core.token_topk + core.compress_ratio - 1],
                 dtype=torch.int32,
-                device=qkv.device,
+                device=mixed.device,
             )
             _selection(
                 core,
@@ -13915,11 +15380,8 @@ class PrefillTarget:
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, compact=True)
-            q_att = _packed_q(core, qkv)[keep]
-            attn = torch.empty([q_rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
+            attn = torch.empty([q_rows, core.q_width], dtype=mixed.dtype, device=mixed.device)
             if kv.k_scale is not None and core.one_rank:
-                # One row per context request, then `p` per generation request: the split-K
-                # kernel for the first, the verify kernel for the rest where it serves.
                 _sparse_gqa_nvfp4_context(
                     core,
                     kv,
@@ -13939,68 +15401,147 @@ class PrefillTarget:
                     core, kv, q_att, block_table, selected, q_req, tokens_per_block, q_logical
                 )
                 attn.copy_(torch.reshape(out, [q_rows, core.q_width]))
-            gate = torch.reshape(gate[keep], [q_rows, core.q_width])
-        elif sparse:
-            kv = draft.kv
-            _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
-            topk_indices = md.qsa_topk_indices[:rows]
-            visible_blocks = md.qsa_visible_blocks[:rows]
-            seq_lens_q = md.qsa_sequence_lengths[:rows]
-            row_starts = md.qsa_topk_row_starts[:rows]
-            parts = [(0, num_ctx, True)]
-            if num_ctx < rows:
-                parts.append((num_ctx, rows, False))
-            selected = torch.empty(
-                [rows, core.token_topk + core.compress_ratio - 1],
-                dtype=torch.int32,
-                device=qkv.device,
-            )
-            _score_and_select(
-                core,
-                draft.index_cache,
-                q_index,
-                block_table,
-                logical,
-                req_idx,
-                tokens_per_block,
-                parts,
-                visible_blocks,
-                seq_lens_q,
-                topk_indices,
-                row_starts,
-                selected,
-                _live_score_columns(core, md, batch),
-                sort_topk=share,
-            )
-            if share:
-                self._capture_selection(md, topk_indices, visible_blocks)
-            attn = torch.empty([rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
-            for lo, hi, context_rows in parts:
-                out = _sparse_gqa(
-                    core,
-                    kv,
-                    _packed_q(core, qkv)[lo:hi],
-                    block_table,
-                    selected[lo:hi],
-                    req_idx[lo:hi],
-                    tokens_per_block,
-                    logical[lo:hi] if context_rows else None,
-                )
-                attn[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
         else:
-            attn = thop_attention(
-                q=qkv,
-                output=torch.empty([rows, core.q_width], dtype=qkv.dtype, device=qkv.device),
-                local_layer_idx=layer_idx,
-                num_heads=core.heads_q,
-                num_kv_heads=core.heads_kv,
-                head_size=core.head_dim,
-                quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
-                **step,
-                **_CALL_CONSTANTS,
+            qkv, gate, k_dst, v_dst = _mtp_qkv(core, M, mixed, pos3)
+            q_index = _mtp_index_branch(
+                core,
+                M,
+                mixed,
+                draft,
+                (req_idx, logical, block_table, tokens_per_block, pos, coords),
+                si_all=si_draft,
+                md=md,
+                p=p,
+                is_prefill_step=True,
+                num_ctx=num_ctx,
+                inforward=inf_draft,
             )
+            if sparse and keep is not None:
+                kv = draft.kv
+                _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
+                q_rows = keep.shape[0]
+                q_req, q_logical = req_idx[keep], logical[keep]
+                visible_blocks = md.qsa_visible_blocks[:rows][keep]
+                seq_lens_q = md.qsa_sequence_lengths[:rows][keep]
+                row_starts = md.qsa_topk_row_starts[:rows][keep]
+                topk_indices = md.qsa_topk_indices[:q_rows]
+                scores = _index_scores(
+                    core,
+                    q=q_index[keep],
+                    index_cache=draft.index_cache,
+                    block_table=block_table,
+                    query_positions=q_logical,
+                    request_indices=q_req,
+                    tokens_per_block=tokens_per_block,
+                    compress_ratio=core.compress_ratio,
+                    only_visible_blocks=True,
+                    # One row per context request: no run of rows to share a key gather.
+                    context_rows=False,
+                )
+                selected = torch.empty(
+                    [q_rows, core.token_topk + core.compress_ratio - 1],
+                    dtype=torch.int32,
+                    device=qkv.device,
+                )
+                _selection(
+                    core,
+                    scores,
+                    visible_blocks,
+                    q_logical,
+                    seq_lens_q,
+                    topk_indices,
+                    row_starts,
+                    selected,
+                    _live_score_columns(core, md, batch),
+                    draft=True,
+                )
+                if share:
+                    self._capture_selection(md, topk_indices, visible_blocks, compact=True)
+                q_att = _packed_q(core, qkv)[keep]
+                attn = torch.empty([q_rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
+                if kv.k_scale is not None and core.one_rank:
+                    # One row per context request, then `p` per generation request: the split-K
+                    # kernel for the first, the verify kernel for the rest where it serves.
+                    _sparse_gqa_nvfp4_context(
+                        core,
+                        kv,
+                        None,
+                        q_att,
+                        block_table,
+                        selected,
+                        q_req,
+                        q_logical,
+                        tokens_per_block,
+                        md.num_contexts,
+                        attn,
+                        p,
+                    )
+                else:
+                    out = _sparse_gqa(
+                        core, kv, q_att, block_table, selected, q_req, tokens_per_block, q_logical
+                    )
+                    attn.copy_(torch.reshape(out, [q_rows, core.q_width]))
+                gate = torch.reshape(gate[keep], [q_rows, core.q_width])
+            elif sparse:
+                kv = draft.kv
+                _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
+                topk_indices = md.qsa_topk_indices[:rows]
+                visible_blocks = md.qsa_visible_blocks[:rows]
+                seq_lens_q = md.qsa_sequence_lengths[:rows]
+                row_starts = md.qsa_topk_row_starts[:rows]
+                parts = [(0, num_ctx, True)]
+                if num_ctx < rows:
+                    parts.append((num_ctx, rows, False))
+                selected = torch.empty(
+                    [rows, core.token_topk + core.compress_ratio - 1],
+                    dtype=torch.int32,
+                    device=qkv.device,
+                )
+                _score_and_select(
+                    core,
+                    draft.index_cache,
+                    q_index,
+                    block_table,
+                    logical,
+                    req_idx,
+                    tokens_per_block,
+                    parts,
+                    visible_blocks,
+                    seq_lens_q,
+                    topk_indices,
+                    row_starts,
+                    selected,
+                    _live_score_columns(core, md, batch),
+                )
+                if share:
+                    self._capture_selection(md, topk_indices, visible_blocks)
+                attn = torch.empty([rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
+                for lo, hi, context_rows in parts:
+                    out = _sparse_gqa(
+                        core,
+                        kv,
+                        _packed_q(core, qkv)[lo:hi],
+                        block_table,
+                        selected[lo:hi],
+                        req_idx[lo:hi],
+                        tokens_per_block,
+                        logical[lo:hi] if context_rows else None,
+                    )
+                    attn[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
+            else:
+                attn = thop_attention(
+                    q=qkv,
+                    output=torch.empty([rows, core.q_width], dtype=qkv.dtype, device=qkv.device),
+                    local_layer_idx=layer_idx,
+                    num_heads=core.heads_q,
+                    num_kv_heads=core.heads_kv,
+                    head_size=core.head_dim,
+                    quant_mode=core.quant_mode,
+                    kv_scale_orig_quant=core.kv_scale_orig_quant,
+                    kv_scale_quant_orig=core.kv_scale_quant_orig,
+                    **step,
+                    **_CALL_CONSTANTS,
+                )
         fused_sigmoid_mul_inplace(attn, gate)
         out = x
         if keep is not None:
@@ -14059,7 +15600,20 @@ class DecodeTarget:
 
     # --------------------------------------------------------------- blocks ---
 
-    def _attention_prologue(self, proj, q_index, index_view, index_cache, L, qsa, side, stage):
+    def _attention_prologue(
+        self,
+        proj,
+        q_index,
+        index_view,
+        index_cache,
+        L,
+        qsa,
+        side,
+        stage,
+        *,
+        layer_idx=None,
+        si_all=None,
+    ):
         """At one rank, without the fused prologue: the norm + rope of both planes on this stream
         and the QSA index branch (the verify step's staging, the raw-key store, then compression)
         on the side stream, which reads only the projection's index-key columns and the index
@@ -14105,39 +15659,58 @@ class DecodeTarget:
             )[1]
             if stage:
                 core.spec_rollback.stage_index(pools.position_cache)
-            qsa_paged_index_store(
-                token_k,
-                coords,
-                index_cache,
-                pools.position_cache,
-                req_idx,
-                logical,
-                block_table,
-                tokens_per_block,
-            )
-            qsa_prefill_compress(
-                logical_positions=logical,
-                request_indices=req_idx,
-                block_table=block_table,
-                index_cache=index_cache,
-                position_cache=pools.position_cache,
-                k_norm_weight=L.idx_kn,
-                cos_sin=core._cos_sin,
-                eps=core.eps,
-                tokens_per_block=tokens_per_block,
-                compress_ratio=core.compress_ratio,
-                mrope_section=_QSA_MROPE_SECTION,
-            )
-            _index_anchors_fp8(
-                core,
-                index_cache,
-                block_table,
-                req_idx,
-                logical,
-                tokens_per_block,
-            )
+            if getattr(core, "hot_compact_index", False):
+                _c1_index_plane_write(
+                    core,
+                    token_k,
+                    coords,
+                    index_cache,
+                    req_idx,
+                    logical,
+                    block_table,
+                    tokens_per_block,
+                    L.idx_kn,
+                    core._cos_sin,
+                    layer_idx,
+                    si_all,
+                    stage=stage,
+                )
+            else:
+                qsa_paged_index_store(
+                    token_k,
+                    coords,
+                    index_cache,
+                    pools.position_cache,
+                    req_idx,
+                    logical,
+                    block_table,
+                    tokens_per_block,
+                )
+                qsa_prefill_compress(
+                    logical_positions=logical,
+                    request_indices=req_idx,
+                    block_table=block_table,
+                    index_cache=index_cache,
+                    position_cache=pools.position_cache,
+                    k_norm_weight=L.idx_kn,
+                    cos_sin=core._cos_sin,
+                    eps=core.eps,
+                    tokens_per_block=tokens_per_block,
+                    compress_ratio=core.compress_ratio,
+                    mrope_section=_QSA_MROPE_SECTION,
+                )
+                _index_anchors_fp8(
+                    core,
+                    index_cache,
+                    block_table,
+                    req_idx,
+                    logical,
+                    tokens_per_block,
+                )
 
-    def _attention_one_rank(self, x, i, L, qkv, index_scratch, attn_out, qsa, step, stage):
+    def _attention_one_rank(
+        self, x, i, L, qkv, index_scratch, attn_out, qsa, step, stage, si_all=None
+    ):
         """`_attention_block` at one rank, where a layer holds every head: the input
         projection's output row is `[q | k | v | gate | index q, k | v slot]`. Over a bf16 or
         NVFP4 pool above the dense threshold everything up to the index scores is one launch,
@@ -14198,6 +15771,20 @@ class DecodeTarget:
         if fused_prologue:
             if stage:
                 main.wait_stream(side)
+            c1_kw = {}
+            if getattr(core, "hot_compact_index", False):
+                cm = core._bound.cm
+                tail_k, tail_pos = cm.qsa_tail_cache()
+                layer_ord = cm.qsa_layer_ordinal(i)
+                c1_kw = dict(
+                    tail_k=tail_k,
+                    tail_pos=tail_pos,
+                    state_indices=si_all,
+                    layer_ord=layer_ord,
+                    verify_raw_k=(
+                        core.spec_rollback.get_c1_verify_raw_k_slice(layer_ord) if stage else None
+                    ),
+                )
             one_rank_attn_decode_prologue(
                 proj,
                 q_index,
@@ -14235,10 +15822,22 @@ class DecodeTarget:
                 kv_scale_orig_quant=None if kv.k_scale is None else core.kv_scale_orig_quant,
                 rows_per_request=rows_per_request,
                 index_scores=scores,
+                **c1_kw,
             )
             _index_anchors_fp8(core, index_cache, block_table, req_idx, logical, tokens_per_block)
         else:
-            self._attention_prologue(proj, q_index, index_view, index_cache, L, qsa, side, stage)
+            self._attention_prologue(
+                proj,
+                q_index,
+                index_view,
+                index_cache,
+                L,
+                qsa,
+                side,
+                stage,
+                layer_idx=i,
+                si_all=si_all,
+            )
         if self._kv_probe is not None and not self._kv_probe.observe(i, k_dst, v_dst):
             self._kv_probe = None
         gated = False
@@ -14362,7 +15961,9 @@ class DecodeTarget:
             fused_sigmoid_mul_inplace(out, gate)
         return _dense_mm(out, L.o, L.o8, core.decode_mm, "out", L.o_g, mid=L.o_m)
 
-    def _attention_block(self, x, i, L, qkv, index_scratch, attn_out, qsa, step, stage, q_in=None):
+    def _attention_block(
+        self, x, i, L, qkv, index_scratch, attn_out, qsa, step, stage, q_in=None, si_all=None
+    ):
         """One gated GQA layer plus its QSA index branch for a generation-only batch, at this
         rank's heads. `q_in` (`DP_INPROJ_RELEASE_ENV`): the `_InProj` the input projection runs
         on behind a releasing site A.
@@ -14380,7 +15981,9 @@ class DecodeTarget:
         `_attention_one_rank` runs instead."""
         core = self.core
         if core.one_rank:
-            return self._attention_one_rank(x, i, L, qkv, index_scratch, attn_out, qsa, step, stage)
+            return self._attention_one_rank(
+                x, i, L, qkv, index_scratch, attn_out, qsa, step, stage, si_all=si_all
+            )
         (
             req_idx,
             logical,
@@ -14418,6 +16021,20 @@ class DecodeTarget:
         )
         if stage:
             core.spec_rollback.stage_index(pools.position_cache)
+        c1_kw = {}
+        if getattr(core, "hot_compact_index", False) and (inplace or prologue):
+            cm = core._bound.cm
+            tail_k, tail_pos = cm.qsa_tail_cache()
+            layer_ord = cm.qsa_layer_ordinal(i)
+            c1_kw = dict(
+                tail_k=tail_k,
+                tail_pos=tail_pos,
+                state_indices=si_all,
+                layer_ord=layer_ord,
+                verify_raw_k=(
+                    core.spec_rollback.get_c1_verify_raw_k_slice(layer_ord) if stage else None
+                ),
+            )
         if inplace:
             kv = pools.kv[i]
             one_rank_attn_decode_prologue(
@@ -14453,6 +16070,7 @@ class DecodeTarget:
                 index_mrope_section2=0,
                 compress_mrope_section=_QSA_MROPE_SECTION,
                 rows_per_request=step["predicted_tokens_per_seq"],
+                **c1_kw,
             )
             _index_anchors_fp8(
                 core, pools.index_cache[i], block_table, req_idx, logical, tokens_per_block
@@ -14497,6 +16115,7 @@ class DecodeTarget:
                         and _switch("TRTLLM_QWEN4_EXP_ANCHOR_FP8_FUSED", default=True)
                     )
                 ),
+                **c1_kw,
             )
             _index_anchors_fp8(
                 core,
@@ -14512,7 +16131,13 @@ class DecodeTarget:
             _, k_dst, v_dst = _attn_in_heads(core, proj)
             _attention_rope(core, proj, index_scratch, L, pos3, pos)
             _index_plane(
-                core, proj, i, L, (req_idx, logical, block_table, tokens_per_block, coords)
+                core,
+                proj,
+                i,
+                L,
+                (req_idx, logical, block_table, tokens_per_block, coords),
+                si_all=si_all,
+                stage=stage,
             )
             # The packed `[q | k | v]` as one compact copy: the dense op reads it flat, and
             # the sparse GQA reads its query heads from it.
@@ -14551,6 +16176,8 @@ class DecodeTarget:
             _pq384 = (
                 os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "1") != "0"
                 and p == 4
+                and num_tokens > getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
+                and _topk_expand_supports(scores)
                 and (
                     num_tokens > 304
                     or (
@@ -14656,10 +16283,14 @@ class DecodeTarget:
         `DP_MOE_SITE_RELEASE_ENV` at its MoE site): the mixer's up kernel releases its dependents
         before its wait; only the inject-norm route takes it, the one an attention-DP rank runs."""
         core = self.core
+        if type(block_out) is _SiteBFolded:
+            return _tep_sitea_site(core, block_out, first, up, release)
         gate_logits, shared, topk_w, topk_rows = moe if moe is not None else (None,) * 4
         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
         fast = core.hc_decode_pairs
-        assert not (release and fast), "the early release serves the inject-norm route only"
+        assert not (release and fast and hc.shape[0] <= _HC_DECODE_ROWS_MAX), (
+            "the early release serves the inject-norm route only"
+        )
         if fast and _HC_DECODE_GEMV_MAX_ROWS < hc.shape[0] <= _HC_DECODE_ROWS_MAX:
             hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
                 hc,
@@ -14843,7 +16474,7 @@ class DecodeTarget:
         M = core._mtp
         dt, dev = x.dtype, x.device
         proj, q_index = self._mtp_attn_front(
-            x, md, draft, rows, reuse, pos3, coords, gemm, p=0 if core.one_rank else p
+            x, md, draft, rows, reuse, pos3, coords, gemm, p=0 if core.one_rank else p, step_p=p
         )
         qkv_view, gate, _ = torch.split(
             proj, [core.qkv_width, core.q_width, core.index_scratch_width], 1
@@ -14997,7 +16628,9 @@ class DecodeTarget:
             fused_sigmoid_mul_inplace(out, gate)
         return _draft_mm(out, M.o, core._mtp_gemv8.get("o"), gemm)
 
-    def _mtp_attn_front(self, x, md, draft, rows, reuse, pos3, coords, gemm, p=0) -> tuple:
+    def _mtp_attn_front(
+        self, x, md, draft, rows, reuse, pos3, coords, gemm, p=0, step_p=0
+    ) -> tuple:
         """The draft layer's attention input in the one-rank form: one GEMM against the fused
         `[q | k | v | gate | index | pad]` operand (`core._mtp_attn_in`), the norm + rope of both
         planes in one launch at the module's rope base, and (unless `reuse`) the raw index key's
@@ -15020,6 +16653,12 @@ class DecodeTarget:
         block_table = md.qsa_block_table
         tokens_per_block = md.tokens_per_block
         kv = draft.kv
+        p_eff = step_p if step_p else (p if p else (rows // max(int(md.num_seqs), 1)))
+        si_draft = (
+            md.mamba_metadata.state_indices[: md.num_seqs]
+            if getattr(core, "hot_compact_index", False)
+            else None
+        )
         if (
             p
             and not reuse
@@ -15027,7 +16666,26 @@ class DecodeTarget:
             and kv.k_scale is None
             and kv.k.dtype == torch.float8_e4m3fn
             and rows % p == 0
+            and not (
+                getattr(core, "hot_compact_index", False) and p == 1 and md.qsa_in_mtp_draft_loop
+            )
         ):
+            c1_kw = {}
+            if getattr(core, "hot_compact_index", False):
+                cm = core._bound.cm
+                tail_k, tail_pos = cm.qsa_tail_cache()
+                layer_ord = cm.qsa_layer_ordinal(core.mtp_layer_idx)
+                rb = core.spec_rollback
+                is_vg = rb is not None and rb.is_active
+                c1_kw = dict(
+                    tail_k=tail_k,
+                    tail_pos=tail_pos,
+                    state_indices=si_draft,
+                    layer_ord=layer_ord,
+                    verify_raw_k=(rb.get_c1_verify_raw_k_slice(layer_ord) if is_vg else None),
+                )
+                if p > 1:
+                    core._draft_work_tail = None
             one_rank_attn_decode_prologue(
                 proj, q_index, pos3, coords, core._mtp_cos_sin, M.q_norm, M.k_norm, M.idx_qn,
                 M.idx_kn, kv.k, kv.v, draft.index_cache, draft.position_cache, req_idx, logical,
@@ -15037,7 +16695,7 @@ class DecodeTarget:
                 rotary_dim=core.rotary_dim, eps=core.eps, mrope_section1=core.mrope_section1,
                 mrope_section2=core.mrope_section2, index_mrope_section1=0,
                 index_mrope_section2=0, compress_mrope_section=_QSA_MROPE_SECTION,
-                rows_per_request=p,
+                rows_per_request=p, **c1_kw,
             )  # fmt: skip
             _index_anchors_fp8(
                 core, draft.index_cache, block_table, req_idx, logical, tokens_per_block
@@ -15082,37 +16740,55 @@ class DecodeTarget:
                     [core.index_heads, core.index_kv_heads, 1],
                     1,
                 )[1]
-                qsa_paged_index_store(
-                    token_k,
-                    coords,
-                    draft.index_cache,
-                    draft.position_cache,
-                    req_idx,
-                    logical,
-                    block_table,
-                    tokens_per_block,
-                )
-                qsa_prefill_compress(
-                    logical_positions=logical,
-                    request_indices=req_idx,
-                    block_table=block_table,
-                    index_cache=draft.index_cache,
-                    position_cache=draft.position_cache,
-                    k_norm_weight=M.idx_kn,
-                    cos_sin=core._mtp_cos_sin,
-                    eps=core.eps,
-                    tokens_per_block=tokens_per_block,
-                    compress_ratio=core.compress_ratio,
-                    mrope_section=_QSA_MROPE_SECTION,
-                )
-                _index_anchors_fp8(
-                    core,
-                    draft.index_cache,
-                    block_table,
-                    req_idx,
-                    logical,
-                    tokens_per_block,
-                )
+                if getattr(core, "hot_compact_index", False):
+                    _c1_draft_index_write(
+                        core,
+                        token_k,
+                        coords,
+                        draft,
+                        req_idx,
+                        logical,
+                        block_table,
+                        tokens_per_block,
+                        M.idx_kn,
+                        core._mtp_cos_sin,
+                        si_draft,
+                        md,
+                        p_eff,
+                        is_prefill_step=False,
+                    )
+                else:
+                    qsa_paged_index_store(
+                        token_k,
+                        coords,
+                        draft.index_cache,
+                        draft.position_cache,
+                        req_idx,
+                        logical,
+                        block_table,
+                        tokens_per_block,
+                    )
+                    qsa_prefill_compress(
+                        logical_positions=logical,
+                        request_indices=req_idx,
+                        block_table=block_table,
+                        index_cache=draft.index_cache,
+                        position_cache=draft.position_cache,
+                        k_norm_weight=M.idx_kn,
+                        cos_sin=core._mtp_cos_sin,
+                        eps=core.eps,
+                        tokens_per_block=tokens_per_block,
+                        compress_ratio=core.compress_ratio,
+                        mrope_section=_QSA_MROPE_SECTION,
+                    )
+                    _index_anchors_fp8(
+                        core,
+                        draft.index_cache,
+                        block_table,
+                        req_idx,
+                        logical,
+                        tokens_per_block,
+                    )
         main.wait_stream(side)
         return proj, q_index
 
@@ -15236,6 +16912,8 @@ class DecodeTarget:
         mixed, inject, fp4)`."""
         core = self.core
         if type(block_out) is _SiteBFolded:
+            if core.dp_size == 1 and getattr(core, "_tep_hc_fuse", None) is not None:
+                return _tep_siteb_moe_site(core, block_out, L)
             # `DP_OUT_PROJ_INJECT_ENV`: the block's output projection injected already.
             return _siteb_site(core, block_out, L)
         if core.dp_size > 1:
@@ -15292,7 +16970,7 @@ class DecodeTarget:
             routed, gate_logits, shared = _moe_block(
                 core, x, L, pad_rows, fp4, router_mm, core.decode_mm, rs_next
             )
-            if type(routed) is _RsInjected:
+            if type(routed) is _RsInjected or (gate_logits is None and shared is None):
                 return routed, None
             return routed, (gate_logits, shared, None, None)
         main = torch.cuda.current_stream()
@@ -15737,6 +17415,7 @@ class DecodeTarget:
                     md.qsa_block_table,
                     md.tokens_per_block,
                     *rollback.index_planes,
+                    compact=getattr(core, "hot_compact_index", False),
                 )
             )
         else:
@@ -15755,6 +17434,7 @@ class DecodeTarget:
         # Staging for the speculative rollback (see PrefillTarget.prepare); every row here is
         # a generation row. A captured step stages and commits the PLE pools in one launch
         # each.
+        core._draft_work_tail = None
         if rollback is not None:
             rollback.discard()
         if fused_setup:
@@ -15765,6 +17445,8 @@ class DecodeTarget:
                 pages=staged_pages,
                 within=staged_within,
                 index_all=staged_index,
+                logical_positions=md.qsa_logical_positions[:num_tokens],
+                coords=coords,
             )
         elif is_verify:
             rollback.begin(
@@ -15778,6 +17460,7 @@ class DecodeTarget:
                 block_table=md.qsa_block_table,
                 tokens_per_block=md.tokens_per_block,
                 fused=md.is_cuda_graph,
+                coords=coords,
             )
 
         # Dense/sparse decision once per forward, from a host-side metadata read: a
@@ -15852,13 +17535,33 @@ class DecodeTarget:
                 moe,
                 release=q_in is not None,
             )
-            # `DP_OUT_PROJ_INJECT_ENV`: where this layer's site B folds, the residual and the
-            # injection ride the block's output projection (False with the switch off).
+            # `DP_OUT_PROJ_INJECT_ENV` / `TEP_FINAR_HC_FUSE`: where this layer's site B folds,
+            # the residual and injection ride the output projection (DEP) or TepTpSum (TEP).
             armed = _siteb_arm(core, L, i, num_tokens, hc, inject)
+            tep_fuse = getattr(core, "_tep_hc_fuse", None)
+            tep_b_armed = (
+                not armed
+                and md.is_cuda_graph
+                and tep_fuse is not None
+                and num_tokens in tep_fuse.rows
+                and isinstance(core.tp_sum, _TepTpSumOp)
+            )
+            if tep_b_armed:
+                core.tp_sum.pending = (hc, inject, L.mhc_norm)
             try:
                 if core.is_attn[i]:
                     block_out = self._attention_block(
-                        mixed, i, L, qkv, index_scratch, attn_out, qsa, step, is_verify, q_in
+                        mixed,
+                        i,
+                        L,
+                        qkv,
+                        index_scratch,
+                        attn_out,
+                        qsa,
+                        step,
+                        is_verify,
+                        q_in,
+                        si_all=si_all,
                     )
                 else:
                     block_out = self._gdn_block(
@@ -15867,7 +17570,22 @@ class DecodeTarget:
             finally:
                 if armed:
                     _siteb_disarm(core)
+                if tep_b_armed:
+                    core.tp_sum.pending = None
             hc, mixed, inject, fp4 = self._hc_moe_site(hc, block_out, inject, L)
+            _rs_n = _dp_rs_inject_next(
+                core, md.is_cuda_graph, pad_rows, num_tokens, i, layers, S.fhc_norm, hc, inject
+            )
+            if (
+                _rs_n is None
+                and md.is_cuda_graph
+                and tep_fuse is not None
+                and tep_fuse.site_a
+                and num_tokens in tep_fuse.rows
+                and i + 1 < len(layers)
+                and i + 1 != core.ple_layer
+            ):
+                _rs_n = (hc, inject, layers[i + 1].ahc_norm)
             block_out, moe = self._moe(
                 mixed,
                 L,
@@ -15875,9 +17593,7 @@ class DecodeTarget:
                 fp4,
                 core.moe_fold and i + 1 != core.ple_layer,
                 md.is_cuda_graph,
-                _dp_rs_inject_next(
-                    core, md.is_cuda_graph, pad_rows, num_tokens, i, layers, S.fhc_norm, hc, inject
-                ),
+                _rs_n,
             )
             if type(block_out) is _RsInjected:
                 # The block's reduce-scatter injected and normalized for the next site.
@@ -16047,7 +17763,9 @@ class DecodeTarget:
             # `DP_MTP_ATTN_PACK_ENV`: the attention input in the one-rank form, then the
             # multi-rank core past it (a rank's own row counts and collectives are unchanged).
             gemm = core.decode_mm if md.is_cuda_graph else cublas_mm
-            proj, q_index = self._mtp_attn_front(mixed, md, draft, rows, reuse, pos3, coords, gemm)
+            proj, q_index = self._mtp_attn_front(
+                mixed, md, draft, rows, reuse, pos3, coords, gemm, step_p=p
+            )
             attn = self._mtp_attention_tp(
                 md, step, draft, layer_idx, proj, q_index, rows, gen_seqs, p, sparse, share,
                 reuse, cont,
@@ -16064,12 +17782,21 @@ class DecodeTarget:
         qkv, gate, k_dst, v_dst = _mtp_qkv(core, M, mixed, pos3)
         q_index = None
         if not reuse:
+            si_draft = (
+                md.mamba_metadata.state_indices[:gen_seqs]
+                if getattr(core, "hot_compact_index", False)
+                else None
+            )
             q_index = _mtp_index_branch(
                 core,
                 M,
                 mixed,
                 draft,
                 (req_idx, logical, block_table, tokens_per_block, pos, coords),
+                si_all=si_draft,
+                md=md,
+                p=p,
+                is_prefill_step=False,
             )
         # The step's operands at the rows that go on (all of them without `cont`).
         kept = {"x": x, "inject": inject}
@@ -16730,11 +18457,22 @@ class SpeculativeRollback:
         # (base addresses, page strides, plane count) of every attention layer's index-K
         # plane, once the cache manager is bound.
         self._planes: tuple | None = None
+        self._compact: bool = False
+        self._tail_pools: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._n_tail_layers: int = 0
 
-    def set_index_planes(self, planes: list) -> None:
+    def set_index_planes(self, planes: list, *, compact: bool = False) -> None:
         """Bind the attention layers' index-K planes (static for the manager's lifetime)."""
         ptrs, strides = _plane_table(planes)
         self._planes = (ptrs, strides, len(planes))
+        self._compact = bool(compact)
+
+    def set_c1_tail_pools(
+        self, tail_pools: tuple[torch.Tensor, torch.Tensor] | None, n_tail_layers: int
+    ) -> None:
+        """Bind the PG1 QSA tail pools for C1 compact index mode."""
+        self._tail_pools = tail_pools
+        self._n_tail_layers = int(n_tail_layers)
 
     # ------------------------------------------------------------- staging ---
 
@@ -16743,9 +18481,46 @@ class SpeculativeRollback:
         self._pending = None
 
     @property
+    def is_active(self) -> bool:
+        return self._pending is not None
+
+    @property
+    def gen_slots(self) -> torch.Tensor:
+        return self._pending["slots"]
+
+    @property
+    def verify_raw_k(self) -> torch.Tensor:
+        return self._pending["verify_raw_k"]
+
+    @property
+    def verify_coords(self) -> torch.Tensor:
+        return self._pending["verify_coords"]
+
+    @property
+    def logical_positions(self) -> torch.Tensor:
+        return self._pending["logical_positions"]
+
+    @property
+    def p(self) -> int:
+        return self._pending["p"]
+
+    @property
     def index_planes(self) -> tuple | None:
         """`(base addresses, page strides, plane count)` of the bound index-K planes."""
         return self._planes
+
+    def get_c1_verify_raw_k_slice(self, layer_ord: int) -> torch.Tensor:
+        return self._pending["verify_raw_k"][layer_ord]
+
+    def stage_c1_verify_layer(
+        self, layer_ord: int, token_k: torch.Tensor, coords: torch.Tensor
+    ) -> None:
+        pending = self._pending
+        pending["verify_raw_k"][layer_ord].copy_(
+            token_k.reshape(token_k.shape[0], -1).to(torch.bfloat16)
+        )
+        if pending.get("verify_coords") is None:
+            pending["verify_coords"] = coords.contiguous()
 
     def begin_staged(
         self,
@@ -16756,6 +18531,8 @@ class SpeculativeRollback:
         pages: torch.Tensor,
         within: torch.Tensor,
         index_all: torch.Tensor,
+        logical_positions: torch.Tensor | None = None,
+        coords: torch.Tensor | None = None,
     ) -> None:
         """Open a generation-only verify step's staging from what `verify_step_setup`
         resolved: the requests' int64 recurrent slots, the rows' int64 QSA pages and offsets,
@@ -16768,6 +18545,26 @@ class SpeculativeRollback:
         )
         assert pages.shape[0] == n * p and index_all.shape[1] == n * p, (
             f"{n} generation requests of {p} rows are {n * p} rows; got {pages.shape[0]} slots"
+        )
+        verify_raw_k = (
+            torch.empty(
+                [self._n_tail_layers, n * p, 128], dtype=torch.bfloat16, device=pages.device
+            )
+            if self._compact
+            else None
+        )
+        # P0 fix: snapshot immutable copies so eagle3's update_for_spec_dec() in-place
+        # mutations to md.qsa_logical_positions / position_ids during draft steps d=1,2
+        # cannot clobber verify-step start positions before commit_speculative_states.
+        lp_snap = (
+            logical_positions.contiguous().clone()
+            if (self._compact and logical_positions is not None)
+            else logical_positions
+        )
+        vc_snap = (
+            coords.contiguous().clone()
+            if (self._compact and coords is not None)
+            else (coords.contiguous() if coords is not None else None)
         )
         self._pending = dict(
             num_contexts=0,
@@ -16782,6 +18579,9 @@ class SpeculativeRollback:
             index_all=index_all,
             fused=True,
             ngram_stream=None,
+            verify_raw_k=verify_raw_k,
+            verify_coords=vc_snap,
+            logical_positions=lp_snap,
         )
 
     def begin(
@@ -16797,6 +18597,7 @@ class SpeculativeRollback:
         block_table: torch.Tensor,
         tokens_per_block: int,
         fused: bool = False,
+        coords: torch.Tensor | None = None,
     ) -> None:
         """Open a verify step's staging. The generation rows follow the `prefix_tokens`
         context rows as `num_gens` runs of `rows_per_gen`, so row `s * p + t` is ordinal `t`
@@ -16815,10 +18616,37 @@ class SpeculativeRollback:
         )
         assert self._planes is not None, "the attention layers' index planes are not bound"
         positions = logical_positions.to(torch.long)
-        pages = block_table[request_indices.to(torch.long), positions // tokens_per_block]
-        pages = pages.to(torch.long)
-        within = positions % tokens_per_block
+        if self._compact:
+            reqs = request_indices.to(torch.long)
+            cols = positions // tokens_per_block
+            bt_rows, bt_cols = block_table.shape[0], block_table.shape[1]
+            valid = (reqs >= 0) & (reqs < bt_rows) & (positions >= 0) & (cols < bt_cols)
+            safe_r = reqs.clamp(0, max(bt_rows - 1, 0))
+            safe_c = cols.clamp(0, max(bt_cols - 1, 0))
+            pages = torch.where(valid, block_table[safe_r, safe_c].to(torch.long), -1)
+            within = torch.where(valid, positions % tokens_per_block, 0)
+        else:
+            pages = block_table[request_indices.to(torch.long), positions // tokens_per_block]
+            pages = pages.to(torch.long)
+            within = positions % tokens_per_block
         ptrs, strides, count = self._planes
+        verify_raw_k = (
+            torch.empty(
+                [self._n_tail_layers, n * p, 128], dtype=torch.bfloat16, device=pages.device
+            )
+            if self._compact
+            else None
+        )
+        lp_snap = (
+            logical_positions.contiguous().clone()
+            if (self._compact and logical_positions is not None)
+            else logical_positions
+        )
+        vc_snap = (
+            coords.contiguous().clone()
+            if (self._compact and coords is not None)
+            else (coords.contiguous() if coords is not None else None)
+        )
         self._pending = dict(
             num_contexts=num_contexts,
             prefix=prefix_tokens,
@@ -16829,9 +18657,14 @@ class SpeculativeRollback:
             within=within,
             staged_layers=0,
             position=None,
-            index_all=qsa_rollback_gather(ptrs, strides, pages, within, count),
+            index_all=qsa_rollback_gather(
+                ptrs, strides, pages, within, count, compact=self._compact
+            ),
             fused=fused,
             ngram_stream=None,
+            verify_raw_k=verify_raw_k,
+            verify_coords=vc_snap,
+            logical_positions=lp_snap,
         )
 
     def stage_ple_verify(
@@ -16867,12 +18700,13 @@ class SpeculativeRollback:
         conv_x = torch.reshape(conv_input[prefix:], [n, p, -1])
         pending["conv_x"] = conv_x.clone() if prefix else conv_x
 
-    def stage_index(self, position_cache: torch.Tensor) -> None:
+    def stage_index(self, position_cache: torch.Tensor | None) -> None:
         """Before an attention layer's index store: on the step's first attention layer (the
         first to write the shared plane) the generation rows' position slots. The index-K
-        slots of every layer were gathered when the step was opened."""
+        slots of every layer were gathered when the step was opened. Under C1 compact mode,
+        position_cache is None and skipped."""
         pending = self._pending
-        if pending["position"] is None:
+        if not self._compact and pending["position"] is None:
             pages, within = pending["pages"], pending["within"]
             pending["position"] = (position_cache, position_cache[pages, within])
         pending["staged_layers"] += 1
@@ -16903,8 +18737,61 @@ class SpeculativeRollback:
             "did not run the staging it opened"
         )
         ptrs, strides, _ = self._planes
-        position, position_old = pending["position"]
         pages, within = pending["pages"], pending["within"]
+        if self._compact:
+            tail_k, tail_pos = self._tail_pools
+            if pending["fused"]:
+                spec_rollback_commit(
+                    num_accepted_tokens[num_contexts : num_contexts + n],
+                    state_indices[num_contexts:],
+                    pending["ngram_pool"],
+                    pending["ngram_stream"],
+                    pending["conv_pool"],
+                    pending["conv_prev"],
+                    pending["conv_x"],
+                    None,
+                    None,
+                    pages,
+                    within,
+                    ptrs,
+                    strides,
+                    pending["index_all"],
+                    compact=True,
+                    tail_k=tail_k,
+                    tail_pos=tail_pos,
+                    verify_raw_k=pending["verify_raw_k"],
+                    verify_coords=pending["verify_coords"],
+                    logical_positions=pending["logical_positions"],
+                    n_tail_layers=self._n_tail_layers,
+                )
+                return
+            accepted = num_accepted_tokens[num_contexts : num_contexts + n].to(torch.long)
+            slots = state_indices[num_contexts:].to(torch.long)
+            rows = torch.arange(n, device=accepted.device)
+            ngram_pool, conv_pool = pending["ngram_pool"], pending["conv_pool"]
+            state_len = conv_pool.shape[-1]
+            ngram_pool[slots] = pending["ngram_candidates"][rows, accepted - 1]
+            history = torch.cat([pending["conv_prev"], torch.transpose(pending["conv_x"], 1, 2)], 2)
+            conv_pool[slots] = history.unfold(2, state_len, 1)[rows, :, accepted]
+            rejected = torch.reshape(
+                torch.arange(p, device=accepted.device).unsqueeze(0) >= accepted.unsqueeze(1), [-1]
+            )
+            qsa_rollback_restore(
+                ptrs, strides, pages, within, rejected, pending["index_all"], compact=True
+            )
+            qsa_c1_commit_tail(
+                accepted,
+                slots,
+                tail_k,
+                tail_pos,
+                pending["verify_raw_k"],
+                pending["verify_coords"],
+                pending["logical_positions"],
+                p,
+                self._n_tail_layers,
+            )
+            return
+        position, position_old = pending["position"]
         if pending["fused"]:
             spec_rollback_commit(
                 num_accepted_tokens[num_contexts : num_contexts + n],
@@ -17028,6 +18915,10 @@ def _runtime_hooks(spec_config=None, core=None) -> RuntimeHooks:
         core.host_step_forms = forms
     cold_page_codec = None
     if _switch(CTX_COLDIDX_ENV):
+        if _switch(HOT_COMPACT_INDEX_ENV):
+            raise ValueError(
+                f"{HOT_COMPACT_INDEX_ENV}=1 is mutually exclusive with {CTX_COLDIDX_ENV}=1"
+            )
         draft_len = getattr(spec_config, "max_draft_len", None)
         compress_ratio = getattr(core, "compress_ratio", 4)
 

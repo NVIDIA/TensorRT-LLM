@@ -966,7 +966,10 @@ class A2aDispatchFused:
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (slots >= 24 or lut_buf is not None or self.world > 16):
+
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 24 or lut_buf is not None or self.world > 16
+        ):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=x.device
@@ -1058,7 +1061,10 @@ class A2aDispatchFused:
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (slots >= 24 or self.world > 16):
+
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 24 or self.world > 16
+        ):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=xq.device
@@ -1313,7 +1319,10 @@ def _a2a_disp_push_kernel(
                 while part_row < 64:
                     _st_s32p(part_base + Int64(part_row * Int32(EPR) + tidx) * 4, one, zero)
                     part_row = part_row + slots
-    vw0 = zero; vw1 = zero; vw2 = zero; vw3 = zero
+    vw0 = zero
+    vw1 = zero
+    vw2 = zero
+    vw3 = zero
     if cutlass.const_expr(FUSED_ROUTE):
         if tidx < PVEC:
             gs_val = _ld_f32(in2_base)

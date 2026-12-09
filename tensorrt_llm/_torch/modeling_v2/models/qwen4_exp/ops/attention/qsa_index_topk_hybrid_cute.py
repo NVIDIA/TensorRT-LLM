@@ -1733,7 +1733,9 @@ _SMS: dict = {}
 _INDEX = {torch.int32: Int32, torch.int64: Int64}
 
 
-def _compile_k1(tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, scores_t, compact_cache=False):
+def _compile_k1(
+    tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, scores_t, compact_cache=False
+):
     key = (tpb, cr, chunk_tiles, load_warps, pos_dtype, req_dtype, bool(compact_cache))
     fn = _C_K1.get(key)
     if fn is None:

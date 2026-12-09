@@ -113,10 +113,16 @@ def _anchors_to_fp8_kernel(
 
 def _fp8_view(index_cache: torch.Tensor) -> torch.Tensor:
     """The plane as e4m3 bytes: stock `[pages, tokens, 1, 2 * dim]` or compact C1 `[pages, 8, 1, dim]`."""
-    return index_cache if index_cache.dtype == torch.float8_e4m3fn else index_cache.view(torch.float8_e4m3fn)
+    return (
+        index_cache
+        if index_cache.dtype == torch.float8_e4m3fn
+        else index_cache.view(torch.float8_e4m3fn)
+    )
 
 
-def _is_compact_index_cache(index_cache: torch.Tensor, tokens_per_block: int, compress_ratio: int) -> bool:
+def _is_compact_index_cache(
+    index_cache: torch.Tensor, tokens_per_block: int, compress_ratio: int
+) -> bool:
     return (
         index_cache.dtype == torch.float8_e4m3fn
         and index_cache.shape[1] == tokens_per_block // compress_ratio
@@ -701,14 +707,7 @@ def _qsa_index_scores_flat_kernel(
                     mask=vb,
                     other=0,
                 ).to(tl.int64)
-                kp = (
-                    cache8
-                    + (
-                        pp * cache_stride_page16
-                        + tok_pf * cache_stride_token16
-                    )
-                    * 16
-                )
+                kp = cache8 + (pp * cache_stride_page16 + tok_pf * cache_stride_token16) * 16
                 acc += tl.where(vb, _l2_prefetch(kp), 0)
         tl.store(sink + pid, tl.sum(acc, axis=0), mask=pid < 0)
         gdc_wait_with_memory_clobber()
@@ -1237,7 +1236,10 @@ class QsaIndexScoresFp8(OpWrapper):
     ) -> None:
         assert q.dtype == torch.bfloat16 and q.dim() == 3 and q.shape[1] in (2, 4, 8)
         assert index_cache.dim() == 4 and index_cache.shape[2] == 1
-        assert index_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn) and index_cache.shape[3] == q.shape[2]
+        assert (
+            index_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and index_cache.shape[3] == q.shape[2]
+        )
         assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
         assert query_positions.shape == (q.shape[0],) and request_indices.shape == (q.shape[0],)
         assert 1 <= int(rows_per_request) <= 8

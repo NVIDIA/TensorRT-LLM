@@ -80,14 +80,14 @@ def _hc_inject_rstd_kernel(
 
 @triton.jit
 def _fused_unperm_hc_inject_rstd_inplace_kernel(
-    y_ptr,          # [permuted_rows, H] bf16
-    e2p_ptr,        # [T, TOPK] int32
-    tw_ptr,         # [T, TOPK] fp32
-    shared_ptr,     # [T, H] bf16
-    gate_ptr,       # [T, 1] bf16
-    hc_ptr,         # [T, 4*H] bf16 (updated IN-PLACE)
-    inj_ptr,        # [T, 4] bf16
-    rstd_ptr,       # [T, 4] fp32
+    y_ptr,  # [permuted_rows, H] bf16
+    e2p_ptr,  # [T, TOPK] int32
+    tw_ptr,  # [T, TOPK] fp32
+    shared_ptr,  # [T, H] bf16
+    gate_ptr,  # [T, 1] bf16
+    hc_ptr,  # [T, 4*H] bf16 (updated IN-PLACE)
+    inj_ptr,  # [T, 4] bf16
+    rstd_ptr,  # [T, 4] fp32
     stride_y,
     stride_sh,
     stride_gt,
@@ -149,7 +149,9 @@ def hc_fused_unperm_inject_rstd_inplace(
     assert hc_count >= 1 and width % hc_count == 0, f"bad hc width {width} for hc_count={hc_count}"
     hidden = width // hc_count
     topk = topk_scales.shape[1]
-    assert inject.shape == (rows, hc_count), f"inject shape {tuple(inject.shape)} vs {(rows, hc_count)}"
+    assert inject.shape == (rows, hc_count), (
+        f"inject shape {tuple(inject.shape)} vs {(rows, hc_count)}"
+    )
     assert (
         permuted_y.stride(-1) == 1
         and shared.stride(-1) == 1
@@ -157,7 +159,9 @@ def hc_fused_unperm_inject_rstd_inplace(
         and inject.stride(-1) == 1
         and expanded_to_permuted.is_contiguous()
         and topk_scales.is_contiguous()
-    ), "hc_fused_unperm_inject_rstd_inplace requires unit last-dim strides and contiguous routing tensors"
+    ), (
+        "hc_fused_unperm_inject_rstd_inplace requires unit last-dim strides and contiguous routing tensors"
+    )
     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=hc.device)
     if rows > 0:
         block = triton.next_power_of_2(hidden)

@@ -1262,30 +1262,71 @@ class _BlockGroupPlanV2Kernel:
     @cute.jit
     def __call__(
         self,
-        topk_ptr: cute.Pointer, qp: cute.Pointer, req: cute.Pointer, seq: cute.Pointer,
-        table: cute.Pointer, slots: cute.Pointer, packed: cute.Pointer, plan: cute.Pointer,
-        info: cute.Pointer, lone: cute.Pointer, lone_count: cute.Pointer,
-        rows: cutlass.Int32, num_groups: cutlass.Int32, num_requests: cutlass.Int32,
-        num_pages: cutlass.Int32, topk_stride: cutlass.Int32,
-        table_stride_request: cutlass.Int32, table_stride_page: cutlass.Int32,
-        slots_stride: cutlass.Int32, packed_stride: cutlass.Int32,
+        topk_ptr: cute.Pointer,
+        qp: cute.Pointer,
+        req: cute.Pointer,
+        seq: cute.Pointer,
+        table: cute.Pointer,
+        slots: cute.Pointer,
+        packed: cute.Pointer,
+        plan: cute.Pointer,
+        info: cute.Pointer,
+        lone: cute.Pointer,
+        lone_count: cute.Pointer,
+        rows: cutlass.Int32,
+        num_groups: cutlass.Int32,
+        num_requests: cutlass.Int32,
+        num_pages: cutlass.Int32,
+        topk_stride: cutlass.Int32,
+        table_stride_request: cutlass.Int32,
+        table_stride_page: cutlass.Int32,
+        slots_stride: cutlass.Int32,
+        packed_stride: cutlass.Int32,
         stream,
     ):
         self.kernel(
-            topk_ptr, qp, req, seq, table, slots, packed, plan, info, lone, lone_count,
-            rows, num_requests, num_pages, topk_stride, table_stride_request, table_stride_page,
-            slots_stride, packed_stride,
+            topk_ptr,
+            qp,
+            req,
+            seq,
+            table,
+            slots,
+            packed,
+            plan,
+            info,
+            lone,
+            lone_count,
+            rows,
+            num_requests,
+            num_pages,
+            topk_stride,
+            table_stride_request,
+            table_stride_page,
+            slots_stride,
+            packed_stride,
         ).launch(grid=[num_groups, 1, 1], block=[self.nt, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel(
         self,
-        topk_ptr: cute.Pointer, qp: cute.Pointer, req: cute.Pointer, seq: cute.Pointer,
-        table: cute.Pointer, slots: cute.Pointer, packed: cute.Pointer, plan: cute.Pointer,
-        info: cute.Pointer, lone: cute.Pointer, lone_count: cute.Pointer,
-        rows: cutlass.Int32, num_requests: cutlass.Int32, num_pages: cutlass.Int32,
-        topk_stride: cutlass.Int32, table_stride_request: cutlass.Int32,
-        table_stride_page: cutlass.Int32, slots_stride: cutlass.Int32,
+        topk_ptr: cute.Pointer,
+        qp: cute.Pointer,
+        req: cute.Pointer,
+        seq: cute.Pointer,
+        table: cute.Pointer,
+        slots: cute.Pointer,
+        packed: cute.Pointer,
+        plan: cute.Pointer,
+        info: cute.Pointer,
+        lone: cute.Pointer,
+        lone_count: cute.Pointer,
+        rows: cutlass.Int32,
+        num_requests: cutlass.Int32,
+        num_pages: cutlass.Int32,
+        topk_stride: cutlass.Int32,
+        table_stride_request: cutlass.Int32,
+        table_stride_page: cutlass.Int32,
+        slots_stride: cutlass.Int32,
         packed_stride: cutlass.Int32,
     ):
         Int32, Int64 = cutlass.Int32, cutlass.Int64
@@ -1551,7 +1592,10 @@ class _BlockGroupPlanV2Kernel:
                                 bs = page * self.tpb + (b % self.b_per_page) * self.cr
                                 _bgpv2_stg_v4_i32(
                                     slots_row_bytes + Int64(rank) * Int64(4),
-                                    bs, bs + 1, bs + 2, bs + 3,
+                                    bs,
+                                    bs + 1,
+                                    bs + 2,
+                                    bs + 3,
                                 )
                                 rank = rank + 4
                                 m = m ^ low_bit
@@ -1629,7 +1673,9 @@ class _BlockGroupPlanV2Kernel:
                                     cur_pw = Int32(-1)
                                     cur_pm = Int64(0)
                                 _red_or_shared(pk_my_base + pw * 8, Int64(15) << Int64(sh))
-                                _red_or_shared(pk_my_base + (pw + 1) * 8, Int64(15) >> Int64(64 - sh))
+                                _red_or_shared(
+                                    pk_my_base + (pw + 1) * 8, Int64(15) >> Int64(64 - sh)
+                                )
                 if cur_pw >= 0:
                     _red_or_shared(pk_my_base + cur_pw * 8, cur_pm)
                 if lane == 0 and my_tb >= 0 and my_tm != 0:
@@ -1645,7 +1691,9 @@ class _BlockGroupPlanV2Kernel:
                         for k in cutlass.range_constexpr(4):
                             if (my_tm & (Int32(1) << k)) != 0:
                                 rk = rank + k
-                                _red_or_shared(pk_my_base + (rk >> 6) * 8, Int64(1) << Int64(rk & 63))
+                                _red_or_shared(
+                                    pk_my_base + (rk >> 6) * 8, Int64(1) << Int64(rk & 63)
+                                )
                     else:
                         for u in cutlass.range(0, ntu, 1, unroll=1):
                             if t_ublk[u] == my_tb:
@@ -1654,7 +1702,10 @@ class _BlockGroupPlanV2Kernel:
                                 for k in cutlass.range_constexpr(4):
                                     if (um & (Int32(1) << k)) != 0:
                                         if (my_tm & (Int32(1) << k)) != 0:
-                                            _red_or_shared(pk_my_base + (rk >> 6) * 8, Int64(1) << Int64(rk & 63))
+                                            _red_or_shared(
+                                                pk_my_base + (rk >> 6) * 8,
+                                                Int64(1) << Int64(rk & 63),
+                                            )
                                         rk = rk + 1
                 cute.arch.sync_warp()
                 mPacked = cute.make_tensor(
@@ -1685,19 +1736,47 @@ def _bgpv2_compiled(block_topk, cr, tpb, table_width, rpt, packed_words, qp64, r
     kern = _BlockGroupPlanV2Kernel(block_topk, cr, tpb, table_width, rpt, packed_words)
     gm = cute.AddressSpace.gmem
     i32, i64 = cutlass.Int32, cutlass.Int64
-    fake = lambda dt, al: make_ptr(dt, 16 * 1024, gm, assumed_align=al)
+
+    def fake(dt, al):
+        return make_ptr(dt, 16 * 1024, gm, assumed_align=al)
+
     args = (
-        fake(i32, 4), fake(i64 if qp64 else i32, 4), fake(i64 if req64 else i32, 4),
-        fake(i64 if seq64 else i32, 4), fake(i32, 4),
-        fake(i32, 4), fake(i64, 8), fake(i32, 4), fake(i32, 4), fake(i32, 4), fake(i32, 4),
-        1, 1, 1, 1, 1, 1, 1, 1, 1, cuda_drv.CUstream(0),
+        fake(i32, 4),
+        fake(i64 if qp64 else i32, 4),
+        fake(i64 if req64 else i32, 4),
+        fake(i64 if seq64 else i32, 4),
+        fake(i32, 4),
+        fake(i32, 4),
+        fake(i64, 8),
+        fake(i32, 4),
+        fake(i32, 4),
+        fake(i32, 4),
+        fake(i32, 4),
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        cuda_drv.CUstream(0),
     )
     return cute.compile(kern, *args)
 
 
 def _bgpv2_fits(
-    topk_indices, seq_lens_q, query_positions, request_indices, block_table,
-    compress_ratio, tokens_per_block, rows_per_tile, packed_words, rows,
+    topk_indices,
+    seq_lens_q,
+    query_positions,
+    request_indices,
+    block_table,
+    compress_ratio,
+    tokens_per_block,
+    rows_per_tile,
+    packed_words,
+    rows,
     selected_width: int | None = None,
 ) -> bool:
     if os.environ.get("TRTLLM_QWEN4_EXP_CTX_BGP_V2", "1") == "0":
@@ -1716,7 +1795,10 @@ def _bgpv2_fits(
         or topk_indices.stride(0) % 4 != 0
     ):
         return False
-    if selected_width is not None and selected_width != topk_indices.shape[1] * compress_ratio + compress_ratio - 1:
+    if (
+        selected_width is not None
+        and selected_width != topk_indices.shape[1] * compress_ratio + compress_ratio - 1
+    ):
         return False
     dev = block_table.device
     if (
@@ -1741,23 +1823,41 @@ def _bgpv2_fits(
 
 
 def _run_bgpv2(
-    topk_indices, query_positions, request_indices, seq_lens_q, block_table,
-    compress_ratio, tokens_per_block, num_cache_pages, rows_per_tile,
-    slots, packed_bits, group_plan, lone_rows, lone_count,
+    topk_indices,
+    query_positions,
+    request_indices,
+    seq_lens_q,
+    block_table,
+    compress_ratio,
+    tokens_per_block,
+    num_cache_pages,
+    rows_per_tile,
+    slots,
+    packed_bits,
+    group_plan,
+    lone_rows,
+    lone_count,
 ):
     rows, block_topk = topk_indices.shape
     device = topk_indices.device
     row_info = torch.empty((rows, 2), dtype=torch.int32, device=device)
     fn = _bgpv2_compiled(
-        block_topk, compress_ratio, tokens_per_block, block_table.shape[1],
-        rows_per_tile, packed_bits.shape[1],
+        block_topk,
+        compress_ratio,
+        tokens_per_block,
+        block_table.shape[1],
+        rows_per_tile,
+        packed_bits.shape[1],
         query_positions.dtype == torch.int64,
         request_indices.dtype == torch.int64,
         seq_lens_q.dtype == torch.int64,
     )
     gm = cute.AddressSpace.gmem
     i32, i64 = cutlass.Int32, cutlass.Int64
-    p = lambda t, dt, al: make_ptr(dt, t.data_ptr(), gm, assumed_align=al)
+
+    def p(t, dt, al):
+        return make_ptr(dt, t.data_ptr(), gm, assumed_align=al)
+
     fn(
         p(topk_indices, i32, 4),
         p(query_positions, i64 if query_positions.dtype == torch.int64 else i32, 4),
@@ -1860,8 +1960,16 @@ def qsa_rowtile_sparse_gqa(
     listed_cap = min(num_words * 64, rows_per_tile * selected_tokens.shape[1])
     packed_words = triton.cdiv(listed_cap, 64)
     use_bgpv2 = _bgpv2_fits(
-        topk_indices, seq_lens_q, query_positions, request_indices, block_table,
-        compress_ratio, tokens_per_block, rows_per_tile, packed_words, rows,
+        topk_indices,
+        seq_lens_q,
+        query_positions,
+        request_indices,
+        block_table,
+        compress_ratio,
+        tokens_per_block,
+        rows_per_tile,
+        packed_words,
+        rows,
         selected_width=selected_tokens.shape[1],
     )
     group_planned = False if use_bgpv2 else _group_plan_fits(
@@ -1869,7 +1977,9 @@ def qsa_rowtile_sparse_gqa(
         rows_per_tile, packed_words,
     )  # fmt: skip
     global last_plan
-    last_plan = "block group plan v2" if use_bgpv2 else ("group plan" if group_planned else "two passes")
+    last_plan = (
+        "block group plan v2" if use_bgpv2 else ("group plan" if group_planned else "two passes")
+    )
     slots = torch.empty((num_groups, packed_words * 64), dtype=torch.int32, device=q.device)
     packed_bits = (
         torch.empty((rows, packed_words), dtype=torch.int64, device=q.device)
@@ -1883,9 +1993,20 @@ def qsa_rowtile_sparse_gqa(
     lone_count = counters[:1]
     if use_bgpv2:
         row_info = _run_bgpv2(
-            topk_indices, query_positions, request_indices, seq_lens_q, block_table,
-            compress_ratio, tokens_per_block, k_cache.shape[0], rows_per_tile,
-            slots, packed_bits, group_plan, lone_rows, lone_count,
+            topk_indices,
+            query_positions,
+            request_indices,
+            seq_lens_q,
+            block_table,
+            compress_ratio,
+            tokens_per_block,
+            k_cache.shape[0],
+            rows_per_tile,
+            slots,
+            packed_bits,
+            group_plan,
+            lone_rows,
+            lone_count,
         )
     elif group_planned:
         row_info = _group_plan(

@@ -319,7 +319,9 @@ def _attn_decode_prologue_kernel(
             if IN_LAUNCH_GROUPS:
                 first_in_launch = tl.sum(tl.where(offsets == 0, in_launch, False).to(tl.int32)) > 0
                 cached = group_end & ~first_in_launch & slot_ok
-                pos_t = tl.load(coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0)
+                pos_t = tl.load(
+                    coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0
+                )
                 pos_t = tl.where(cached, tl.load(p_tail_base, mask=cached, other=0), pos_t)
             else:
                 pos_t = tl.load(p_tail_base, mask=group_end & slot_ok, other=0)
@@ -340,14 +342,18 @@ def _attn_decode_prologue_kernel(
             )
             first = tl.maximum(logical - (CR - 1), 0)
             first_page = tl.load(
-                block_table + request * s_bt_req + (first // TPB) * s_bt_col, mask=group_end, other=0
+                block_table + request * s_bt_req + (first // TPB) * s_bt_col,
+                mask=group_end,
+                other=0,
             ).to(tl.int64)
             first_base = position_cache + first_page * s_pc_page + (first % TPB) * s_pc_slot
             if IN_LAUNCH_GROUPS:
                 # A first member written by this launch has its coordinates in its row.
                 first_in_launch = tl.sum(tl.where(offsets == 0, in_launch, False).to(tl.int32)) > 0
                 cached = group_end & ~first_in_launch
-                pos_t = tl.load(coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0)
+                pos_t = tl.load(
+                    coords + (token - (CR - 1)) * s_c_row, mask=first_in_launch, other=0
+                )
                 pos_t = tl.where(cached, tl.load(first_base, mask=cached, other=0), pos_t)
             else:
                 pos_t = tl.load(first_base, mask=group_end, other=0)
@@ -672,7 +678,11 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             ic8_arg = index_cache.view(torch.float8_e4m3fn)
             ic8_s0, ic8_s1 = ic8_arg.stride(0), ic8_arg.stride(1)
             pc_arg = position_cache
-            pc_s0, pc_s1, pc_s2 = position_cache.stride(0), position_cache.stride(1), position_cache.stride(2)
+            pc_s0, pc_s1, pc_s2 = (
+                position_cache.stride(0),
+                position_cache.stride(1),
+                position_cache.stride(2),
+            )
             tk_arg, tp_arg, si_arg, vk_arg = proj, coords, request_indices, proj
             tk_s0 = tk_s1 = tk_s2 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = 0
             stage_verify = False

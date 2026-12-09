@@ -222,8 +222,16 @@ def _st_v4_volatile(
 
 @dsl_user_op
 def _st_v4_pred(
-    addr: Int64, row: Int32, num_rows: Int32, a: Int32, b: Int32, c: Int32, d: Int32,
-    *, loc=None, ip=None,
+    addr: Int64,
+    row: Int32,
+    num_rows: Int32,
+    a: Int32,
+    b: Int32,
+    c: Int32,
+    d: Int32,
+    *,
+    loc=None,
+    ip=None,
 ) -> None:
     """Predicated 16-byte store: writes only when `row < num_rows` (zero branch divergence)."""
     _asm(
@@ -276,8 +284,7 @@ def _poll3(a0: Int64, a1: Int64, a2: Int64, *, tag: str = "1S", loc=None, ip=Non
     text = (
         "{\n.reg .pred p0, p1, p2, pt;\n.reg .b32 t;\n.reg .u32 sp;\n"
         "mov.u32 sp, 0;\n"
-        f"{lbl}:\n" + loads + "".join(checks) +
-        f"@!p0 bra {lbl}_DONE;\n"
+        f"{lbl}:\n" + loads + "".join(checks) + f"@!p0 bra {lbl}_DONE;\n"
         f"add.u32 sp, sp, 1;\nsetp.gt.u32 pt, sp, {_SPIN_LIMIT};\n@pt trap;\n"
         f"bra {lbl};\n{lbl}_DONE:\n}}\n"
     )
@@ -294,8 +301,17 @@ def _poll3(a0: Int64, a1: Int64, a2: Int64, *, tag: str = "1S", loc=None, ip=Non
 
 @dsl_user_op
 def _poll7(
-    a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64,
-    *, tag: str = "1S", loc=None, ip=None,
+    a0: Int64,
+    a1: Int64,
+    a2: Int64,
+    a3: Int64,
+    a4: Int64,
+    a5: Int64,
+    a6: Int64,
+    *,
+    tag: str = "1S",
+    loc=None,
+    ip=None,
 ):
     """Spin until the seven 16-byte vectors at a0..a6 hold no marker. Returns the 28 words.
     Uses 4-way independent predicate tree (4x shorter dependency chain) + `_SPIN_LIMIT` trap."""
@@ -318,8 +334,7 @@ def _poll7(
     text = (
         "{\n.reg .pred p0, p1, p2, p3, pt;\n.reg .b32 t;\n.reg .u32 sp;\n"
         "mov.u32 sp, 0;\n"
-        f"{lbl}:\n" + loads + "".join(checks) +
-        f"@!p0 bra {lbl}_DONE;\n"
+        f"{lbl}:\n" + loads + "".join(checks) + f"@!p0 bra {lbl}_DONE;\n"
         f"add.u32 sp, sp, 1;\nsetp.gt.u32 pt, sp, {_SPIN_LIMIT};\n@pt trap;\n"
         f"bra {lbl};\n{lbl}_DONE:\n}}\n"
     )
@@ -731,7 +746,9 @@ def _reduce_store_clean(
             gate_row_bytes,
         )
     else:
-        _st_v4(out + Int64(row) * Int64(k.hidden * 2) + Int64(col) * Int64(2), o[0], o[1], o[2], o[3])
+        _st_v4(
+            out + Int64(row) * Int64(k.hidden * 2) + Int64(col) * Int64(2), o[0], o[1], o[2], o[3]
+        )
 
 
 class _Kernel:
@@ -1312,13 +1329,30 @@ def _compile(
 
         if two_shot:
             kern = _TwoShotKernel(
-                rank, chunk, use_pdl, early, has_shared, plain, buf_rows, world,
-                fuse_hc=fuse_hc, ext_shared=ext_shared,
+                rank,
+                chunk,
+                use_pdl,
+                early,
+                has_shared,
+                plain,
+                buf_rows,
+                world,
+                fuse_hc=fuse_hc,
+                ext_shared=ext_shared,
             )
         else:
             kern = _Kernel(
-                rank, chunk, use_pdl, early, has_shared, plain, buf_rows, world, row_base,
-                fuse_hc=fuse_hc, ext_shared=ext_shared,
+                rank,
+                chunk,
+                use_pdl,
+                early,
+                has_shared,
+                plain,
+                buf_rows,
+                world,
+                row_base,
+                fuse_hc=fuse_hc,
+                ext_shared=ext_shared,
             )
         z64, z32 = Int64(0), Int32(0)
         state_fake = cute_runtime.make_fake_compact_tensor(
@@ -1340,9 +1374,9 @@ def _compile(
 @dataclass
 class TepFinar:
     """One rank's workspace and compiled launches across 3 strictly <= 1 CTA/SM disjoint regimes:
-      - rows 1..small_max_rows : One-Shot chunk=512  (rows [0..27],   <=140 CTAs)
-      - rows ..mid_max_rows    : One-Shot chunk=1280 (rows [28..91],  <=128 CTAs)
-      - rows >=twoshot_min_rows: Two-Shot RS+AG      (rows [92..155], <=80 CTAs)"""
+    - rows 1..small_max_rows : One-Shot chunk=512  (rows [0..27],   <=140 CTAs)
+    - rows ..mid_max_rows    : One-Shot chunk=1280 (rows [28..91],  <=128 CTAs)
+    - rows >=twoshot_min_rows: Two-Shot RS+AG      (rows [92..155], <=80 CTAs)"""
 
     rank: int
     chunk: int
@@ -1387,21 +1421,112 @@ class TepFinar:
 
     def ensure_hc_compiled(self, with_shared: bool = False, with_ext_shared: bool = True) -> None:
         if self.fn_hc is None:
-            self.fn_hc = _compile(self.rank, self.chunk, self.use_pdl, self.early, world=self.world, row_base=0, fuse_hc=True)
-            self.fn_hc_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
-            self.fn_hc_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, world=self.world, two_shot=True, fuse_hc=True)
+            self.fn_hc = _compile(
+                self.rank,
+                self.chunk,
+                self.use_pdl,
+                self.early,
+                world=self.world,
+                row_base=0,
+                fuse_hc=True,
+            )
+            self.fn_hc_mid = _compile(
+                self.rank,
+                CHUNK_MID,
+                self.use_pdl,
+                self.early,
+                world=self.world,
+                row_base=_MID_ROW_BASE,
+                fuse_hc=True,
+            )
+            self.fn_hc_2shot = _compile(
+                self.rank,
+                self.ts_chunk,
+                self.use_pdl,
+                self.early,
+                world=self.world,
+                two_shot=True,
+                fuse_hc=True,
+            )
         if with_shared and self.fn_hc_sh is None:
-            self.fn_hc_sh = _compile(self.rank, self.chunk, self.use_pdl, self.early, True, world=self.world, row_base=0, fuse_hc=True)
-            self.fn_hc_sh_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, True, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
-            self.fn_hc_sh_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, True, world=self.world, two_shot=True, fuse_hc=True)
+            self.fn_hc_sh = _compile(
+                self.rank,
+                self.chunk,
+                self.use_pdl,
+                self.early,
+                True,
+                world=self.world,
+                row_base=0,
+                fuse_hc=True,
+            )
+            self.fn_hc_sh_mid = _compile(
+                self.rank,
+                CHUNK_MID,
+                self.use_pdl,
+                self.early,
+                True,
+                world=self.world,
+                row_base=_MID_ROW_BASE,
+                fuse_hc=True,
+            )
+            self.fn_hc_sh_2shot = _compile(
+                self.rank,
+                self.ts_chunk,
+                self.use_pdl,
+                self.early,
+                True,
+                world=self.world,
+                two_shot=True,
+                fuse_hc=True,
+            )
         if with_ext_shared and self.fn_hc_ext is None:
-            self.fn_hc_ext = _compile(self.rank, self.chunk, self.use_pdl, self.early, False, world=self.world, row_base=0, fuse_hc=True, ext_shared=True)
-            self.fn_hc_ext_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, False, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True, ext_shared=True)
-            self.fn_hc_ext_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, False, world=self.world, two_shot=True, fuse_hc=True, ext_shared=True)
+            self.fn_hc_ext = _compile(
+                self.rank,
+                self.chunk,
+                self.use_pdl,
+                self.early,
+                False,
+                world=self.world,
+                row_base=0,
+                fuse_hc=True,
+                ext_shared=True,
+            )
+            self.fn_hc_ext_mid = _compile(
+                self.rank,
+                CHUNK_MID,
+                self.use_pdl,
+                self.early,
+                False,
+                world=self.world,
+                row_base=_MID_ROW_BASE,
+                fuse_hc=True,
+                ext_shared=True,
+            )
+            self.fn_hc_ext_2shot = _compile(
+                self.rank,
+                self.ts_chunk,
+                self.use_pdl,
+                self.early,
+                False,
+                world=self.world,
+                two_shot=True,
+                fuse_hc=True,
+                ext_shared=True,
+            )
 
     def fused_hc(
-        self, fc2, wts, perm, rows: int, slot: int, hc_in, inj, norm_w,
-        shared=None, gate=None, ext_shared: bool = False,
+        self,
+        fc2,
+        wts,
+        perm,
+        rows: int,
+        slot: int,
+        hc_in,
+        inj,
+        norm_w,
+        shared=None,
+        gate=None,
+        ext_shared: bool = False,
     ):
         has_q = shared is not None and not ext_shared
         has_e = shared is not None and ext_shared
@@ -1452,24 +1577,48 @@ class TepFinar:
         has_e = shared is not None and ext_shared
         if r >= self.twoshot_min_rows:
             grid_rows = (r + self.world - 1) // self.world
-            launch_fn = self.fn_hc_sh_2shot if has_q else (self.fn_hc_ext_2shot if has_e else self.fn_hc_2shot)
+            launch_fn = (
+                self.fn_hc_sh_2shot
+                if has_q
+                else (self.fn_hc_ext_2shot if has_e else self.fn_hc_2shot)
+            )
         elif r <= self.small_max_rows:
             grid_rows = r
             launch_fn = self.fn_hc_sh if has_q else (self.fn_hc_ext if has_e else self.fn_hc)
         else:
             grid_rows = r
-            launch_fn = self.fn_hc_sh_mid if has_q else (self.fn_hc_ext_mid if has_e else self.fn_hc_mid)
+            launch_fn = (
+                self.fn_hc_sh_mid if has_q else (self.fn_hc_ext_mid if has_e else self.fn_hc_mid)
+            )
         launch_fn(
-            fc2.data_ptr(), fc2.stride(0) * 2, fc2.shape[0],
-            wts.data_ptr(), perm.data_ptr(),
+            fc2.data_ptr(),
+            fc2.stride(0) * 2,
+            fc2.shape[0],
+            wts.data_ptr(),
+            perm.data_ptr(),
             shared.data_ptr() if (has_q or has_e) else 0,
             gate.data_ptr() if (has_q or has_e) else 0,
             gate.stride(0) * 2 if (has_q or has_e) else 0,
             0,
-            p8[0], p8[1], p8[2], p8[3], p8[4], p8[5], p8[6], p8[7],
-            int(slot), 0, self.state, r, int(grid_rows),
-            hc_in.data_ptr(), inj.data_ptr(), norm_w.data_ptr(),
-            hc_out.data_ptr(), y_out.data_ptr(), ss_out.data_ptr(),
+            p8[0],
+            p8[1],
+            p8[2],
+            p8[3],
+            p8[4],
+            p8[5],
+            p8[6],
+            p8[7],
+            int(slot),
+            0,
+            self.state,
+            r,
+            int(grid_rows),
+            hc_in.data_ptr(),
+            inj.data_ptr(),
+            norm_w.data_ptr(),
+            hc_out.data_ptr(),
+            y_out.data_ptr(),
+            ss_out.data_ptr(),
         )
         return hc_out, y_out, ss_out
 
@@ -1779,11 +1928,40 @@ class TepTpSum:
 
     def ensure_hc_compiled(self) -> None:
         if self.fn_hc is None:
-            self.fn_hc = _compile(self.rank, self.chunk, self.use_pdl, self.early, plain=True, world=self.world, row_base=0, fuse_hc=True)
-            self.fn_hc_mid = _compile(self.rank, CHUNK_MID, self.use_pdl, self.early, plain=True, world=self.world, row_base=_MID_ROW_BASE, fuse_hc=True)
-            self.fn_hc_2shot = _compile(self.rank, self.ts_chunk, self.use_pdl, self.early, plain=True, world=self.world, two_shot=True, fuse_hc=True)
+            self.fn_hc = _compile(
+                self.rank,
+                self.chunk,
+                self.use_pdl,
+                self.early,
+                plain=True,
+                world=self.world,
+                row_base=0,
+                fuse_hc=True,
+            )
+            self.fn_hc_mid = _compile(
+                self.rank,
+                CHUNK_MID,
+                self.use_pdl,
+                self.early,
+                plain=True,
+                world=self.world,
+                row_base=_MID_ROW_BASE,
+                fuse_hc=True,
+            )
+            self.fn_hc_2shot = _compile(
+                self.rank,
+                self.ts_chunk,
+                self.use_pdl,
+                self.early,
+                plain=True,
+                world=self.world,
+                two_shot=True,
+                fuse_hc=True,
+            )
 
-    def fused_hc(self, x: torch.Tensor, hc_in: torch.Tensor, inj: torch.Tensor, norm_w: torch.Tensor):
+    def fused_hc(
+        self, x: torch.Tensor, hc_in: torch.Tensor, inj: torch.Tensor, norm_w: torch.Tensor
+    ):
         rows = int(x.shape[0])
         if not (
             self.takes(x)
@@ -1819,12 +1997,34 @@ class TepTpSum:
             launch_fn = self.fn_hc_mid
             ctr_ptr = self.counters_mid.data_ptr()
         launch_fn(
-            x.data_ptr(), x.stride(0) * 2, rows,
-            0, 0, 0, 0, 0, 0,
-            p8[0], p8[1], p8[2], p8[3], p8[4], p8[5], p8[6], p8[7],
-            0, ctr_ptr, self.state, rows, int(grid_rows),
-            hc_in.data_ptr(), inj.data_ptr(), norm_w.data_ptr(),
-            hc_out.data_ptr(), y_out.data_ptr(), ss_out.data_ptr(),
+            x.data_ptr(),
+            x.stride(0) * 2,
+            rows,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            p8[0],
+            p8[1],
+            p8[2],
+            p8[3],
+            p8[4],
+            p8[5],
+            p8[6],
+            p8[7],
+            0,
+            ctr_ptr,
+            self.state,
+            rows,
+            int(grid_rows),
+            hc_in.data_ptr(),
+            inj.data_ptr(),
+            norm_w.data_ptr(),
+            hc_out.data_ptr(),
+            y_out.data_ptr(),
+            ss_out.data_ptr(),
         )
         return hc_out, y_out, ss_out
 
@@ -1925,7 +2125,9 @@ def build_tp_sum(
     dev = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     small_max, mid_max, ts_min, ts_chunk = _resolve_regimes(chunk, sms, world)
-    _check_rank_config_agreement((chunk, small_max, mid_max, ts_min, ts_chunk, sms), world, "tep_tpsum")
+    _check_rank_config_agreement(
+        (chunk, small_max, mid_max, ts_min, ts_chunk, sms), world, "tep_tpsum"
+    )
     shape = (SLOTS, world, _TOTAL_BUF_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD

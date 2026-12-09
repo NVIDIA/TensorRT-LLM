@@ -165,9 +165,7 @@ def _c1_compress_anchors_kernel(
     col = logical // TOKENS_PER_BLOCK
     if col >= table_width:
         return
-    anchor_page = tl.load(
-        block_table + req * bt_stride_req + col * bt_stride_page
-    ).to(tl.int64)
+    anchor_page = tl.load(block_table + req * bt_stride_req + col * bt_stride_page).to(tl.int64)
     if anchor_page < 0 or anchor_page >= num_pages:
         return
     anchor_group = (logical % TOKENS_PER_BLOCK) // COMPRESS_RATIO
@@ -265,9 +263,15 @@ def _c1_update_tail_kernel(
                     km.to(tail_k_write.dtype.element_ty),
                 )
                 if m == 0:
-                    tl.store(pw + 0 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 0 * c_stride_axis))
-                    tl.store(pw + 1 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 1 * c_stride_axis))
-                    tl.store(pw + 2 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 2 * c_stride_axis))
+                    tl.store(
+                        pw + 0 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 0 * c_stride_axis)
+                    )
+                    tl.store(
+                        pw + 1 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 1 * c_stride_axis)
+                    )
+                    tl.store(
+                        pw + 2 * tailp_w_s2, tl.load(coords + rm * c_stride_row + 2 * c_stride_axis)
+                    )
             elif DIFFERENT_DEST and slot_r >= 0:
                 # Copy pre-chunk prefix from read_slot into distinct destination (inforward stage).
                 km = tl.load(
@@ -320,7 +324,9 @@ def qsa_c1_prefill_compress_store(
     rows = int(logical_positions.shape[0])
     if rows == 0:
         return
-    assert index_cache.dtype == torch.float8_e4m3fn, f"C1 requires float8_e4m3fn index_cache, got {index_cache.dtype}"
+    assert index_cache.dtype == torch.float8_e4m3fn, (
+        f"C1 requires float8_e4m3fn index_cache, got {index_cache.dtype}"
+    )
     assert compress_ratio == 4 and tokens_per_block % compress_ratio == 0
     tk = token_k.reshape(rows, -1)
     head_dim = tk.shape[1]
@@ -387,7 +393,9 @@ def qsa_c1_prefill_compress_store(
     tk_w = tail_k_read if tail_k_write is None else tail_k_write
     tp_w = tail_pos_read if tail_pos_write is None else tail_pos_write
     w_slots = read_slots if write_slots is None else write_slots
-    different_dest = (tk_w.data_ptr() != tail_k_read.data_ptr()) or (w_slots.data_ptr() != read_slots.data_ptr())
+    different_dest = (tk_w.data_ptr() != tail_k_read.data_ptr()) or (
+        w_slots.data_ptr() != read_slots.data_ptr()
+    )
 
     # Part B: update trailing 0..3 keys & per-layer coord at each request segment end.
     _c1_update_tail_kernel[(rows,)](
@@ -475,7 +483,11 @@ def _c1_rebuild_tail_at_points_kernel(
             if rm >= 0:
                 km = tl.load(token_k + rm * tk_s0 + dims * tk_s1)
                 tl.store(
-                    tail_k + slot * tailk_s0 + layer_ord * tailk_s1 + m * tailk_s2 + dims * tailk_s3,
+                    tail_k
+                    + slot * tailk_s0
+                    + layer_ord * tailk_s1
+                    + m * tailk_s2
+                    + dims * tailk_s3,
                     km.to(tail_k.dtype.element_ty),
                 )
                 if m == 0:
@@ -694,7 +706,9 @@ def _c1_init_draft_work_tail_kernel(
                 kv = tl.load(
                     tail_k + slot * tk_s0 + draft_layer_ord * tk_s1 + m * tk_s2 + dims * tk_s3
                 )
-            tl.store(work_k + dst_req * wk_s0 + m * wk_s2 + dims * wk_s3, kv.to(work_k.dtype.element_ty))
+            tl.store(
+                work_k + dst_req * wk_s0 + m * wk_s2 + dims * wk_s3, kv.to(work_k.dtype.element_ty)
+            )
     if group_start >= pos0 and (group_start - pos0) < P:
         gs_r = i * P + (group_start - pos0)
         tl.store(pw + 0 * wp_s2, tl.load(verify_coords + gs_r * vc_s0 + 0 * vc_s1))

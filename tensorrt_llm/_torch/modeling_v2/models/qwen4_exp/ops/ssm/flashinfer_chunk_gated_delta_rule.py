@@ -21,8 +21,8 @@ carrying nothing instead of reading its slot, so the caller need not zero the sl
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import os
+from collections import OrderedDict
 from typing import Optional, Tuple
 
 import torch
@@ -244,7 +244,7 @@ def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_
     TPrecompute + MNPrecompute on Chunks 1&2 [L0:L0+2*Lm] (Lm ≈ 2T/9, 96 CTAs) on side_stream (144/152 SMs).
     Bridge computes exact H_2, H_3 via SM100 fixup (all internal bridge states kept strictly in FP32).
     Stage 2 runs ONE nseq=3 chunk_gated_delta_rule_sm100 on Chunks 1,2,3 (144/152 SMs)."""
-    if os.environ.get("TRTLLM_QWEN4_EXP_CTX_GDN_ASYM_CP", "1") == "0":
+    if os.environ.get("TRTLLM_QWEN4_EXP_CTX_GDN_ASYM_CP", "0") != "1":
         return False
     if cu_seqlens.numel() != 2:
         return False
@@ -280,7 +280,7 @@ def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_
     )
     from flashinfer.gdn_kernels.blackwell.gdn_prefill import chunk_gated_delta_rule_sm100
 
-    sc = (D ** -0.5) if scale is None else float(scale)
+    sc = (D**-0.5) if scale is None else float(scale)
     di = dev.index if dev.index is not None else 0
     side_stream = _ASYM_STREAMS.get(di)
     if side_stream is None:
@@ -311,7 +311,9 @@ def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_
     lkey = (di, T)
     if lkey not in _ASYM_LOGGED:
         _ASYM_LOGGED.add(lkey)
-        logger.info(f"[track2] ctx gdn asym 4-chunk CP (fp32 state bridge) engaged: T={T} L0={L0} Lm={Lm} Lt={T-L0-2*Lm}")
+        logger.info(
+            f"ctx gdn asym 4-chunk CP (fp32 state bridge) engaged: T={T} L0={L0} Lm={Lm} Lt={T - L0 - 2 * Lm}"
+        )
 
     init_fp32 = packed if packed.dtype == torch.float32 else packed.float()
     g2c = g2.contiguous()
@@ -330,33 +332,68 @@ def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_
     b_mid.record_stream(side_stream)
     with torch.cuda.stream(side_stream):
         t_mid = cp_delta_rule_t_precompute_dsl_sm100(
-            k_mid, b_mid, cu_mid, mid_len, max_seqlen=mid_len, _skip_check=True, _device=dev,
+            k_mid,
+            b_mid,
+            cu_mid,
+            mid_len,
+            max_seqlen=mid_len,
+            _skip_check=True,
+            _device=dev,
         )
         tr_mid, st_mid = cp_delta_rule_mn_precompute_dsl_sm100(
-            k_mid, v_mid, t_mid, g_mid, cu_mid, mid_len,
-            cp_chunk_len=Lm, max_seqlen=mid_len, _skip_check=True, _device=dev,
+            k_mid,
+            v_mid,
+            t_mid,
+            g_mid,
+            cu_mid,
+            mid_len,
+            cp_chunk_len=Lm,
+            max_seqlen=mid_len,
+            _skip_check=True,
+            _device=dev,
         )
         t_mid.record_stream(side_stream)
         tr_mid.record_stream(main_stream)
         st_mid.record_stream(main_stream)
 
     chunk_gated_delta_rule_sm100(
-        q3[:L0], k3[:L0], v3[:L0], g2c[:L0], b2c[:L0],
-        output=out[:L0], cu_seqlens=cu0,
-        initial_state=init_fp32, output_state=h1_buf, scale=sc,
+        q3[:L0],
+        k3[:L0],
+        v3[:L0],
+        g2c[:L0],
+        b2c[:L0],
+        output=out[:L0],
+        cu_seqlens=cu0,
+        initial_state=init_fp32,
+        output_state=h1_buf,
+        scale=sc,
     )
 
     main_stream.wait_stream(side_stream)
     fixed = cp_delta_rule_fixup_dsl_sm100(
-        tr_mid, st_mid, cu_mid, mid_len, cp_chunk_len=Lm,
-        initial_state=h1_buf, output_state=None, _skip_check=True, _device=dev,
+        tr_mid,
+        st_mid,
+        cu_mid,
+        mid_len,
+        cp_chunk_len=Lm,
+        initial_state=h1_buf,
+        output_state=None,
+        _skip_check=True,
+        _device=dev,
     )
     h_s2_in[0].copy_(h1_buf[0])
     h_s2_in[1:].copy_(fixed)
     chunk_gated_delta_rule_sm100(
-        q3[L0:], k3[L0:], v3[L0:], g2c[L0:], b2c[L0:],
-        output=out[L0:], cu_seqlens=cu_s2,
-        initial_state=h_s2_in, output_state=h_s2_out, scale=sc,
+        q3[L0:],
+        k3[L0:],
+        v3[L0:],
+        g2c[L0:],
+        b2c[L0:],
+        output=out[L0:],
+        cu_seqlens=cu_s2,
+        initial_state=h_s2_in,
+        output_state=h_s2_out,
+        scale=sc,
     )
     final[0].copy_(h_s2_out[-1].to(packed.dtype))
     return True
