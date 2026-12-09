@@ -569,6 +569,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "validator": _validate_audio_off,
             }
         )
+        specs["output_type"] = specs["output_type"].model_copy(
+            update={
+                "type": "Literal['video']",
+                "description": "Output modality. A rollout generates video only.",
+            }
+        )
         specs["domain_id"] = specs["domain_id"].model_copy(
             update={
                 "type": "int | list[int]",
@@ -793,8 +799,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         names one per row. ``fields`` are the remaining arguments of
         ``_resolve_request``. The checkpoint, not the generic embodiment table, says
         which domain id and action width an embodiment has on this model. Refused: the
-        other action modes, transfer controls, a reference video, audio, a first frame
-        without a trajectory, and a rollout the K/V cache cannot hold."""
+        other action modes, transfer controls, a reference video, audio, image output, a
+        first frame without a trajectory, and a rollout the K/V cache cannot hold."""
         mode = normalize_action_mode(action_mode)
         if mode not in (None, ACTION_MODE_FORWARD_DYNAMICS):
             raise ValueError(
@@ -805,6 +811,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError("Cosmos3 Sim takes no transfer controls and no reference video.")
         if fields.get("enable_audio"):
             raise ValueError("Cosmos3 Sim does not generate audio.")
+        output_type = fields.get("output_type")
+        if output_type not in (None, "video"):
+            raise ValueError(f"Cosmos3 Sim generates video only, got output_type={output_type!r}.")
         if mode is None and fields.get("image") is not None:
             raise ValueError(
                 "Cosmos3 Sim takes a first frame together with an action trajectory: set "

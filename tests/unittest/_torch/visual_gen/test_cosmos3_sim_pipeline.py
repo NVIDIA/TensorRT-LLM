@@ -1205,6 +1205,8 @@ def test_advertised_inputs_are_the_ones_the_rollout_takes():
         validate(video_reference=[MediaRef(content="clip.mp4", format="path")])
     with pytest.raises(ValueError, match="does not generate audio"):
         validate(extra_params={"enable_audio": True})
+    with pytest.raises(ValueError, match=r"expected one of \['video'\]"):
+        validate(extra_params={"output_type": "image"})
     refused = {
         "edge": True,
         "show_input": True,
@@ -1347,8 +1349,8 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
 
 def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
     """A prompt alone and forward dynamics reach the generic resolution. The other
-    action modes, transfer controls, a reference video, audio and a first frame without
-    an action trajectory are refused before it."""
+    action modes, transfer controls, a reference video, audio, image output and a first
+    frame without an action trajectory are refused before it."""
     resolved_modes = []
 
     def generic_resolution(self, **kwargs):
@@ -1374,11 +1376,14 @@ def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
         resolve(image=object())
     with pytest.raises(ValueError, match="does not generate audio"):
         resolve(enable_audio=True)
+    with pytest.raises(ValueError, match="generates video only"):
+        resolve(output_type="image")
     assert resolved_modes == []
 
     resolve()
+    resolve(output_type="video")
     resolve("forward_dynamics", image=object())
-    assert resolved_modes == [None, "forward_dynamics"]
+    assert resolved_modes == [None, None, "forward_dynamics"]
 
 
 def test_request_runs_through_the_sim_entry_point(monkeypatch):
