@@ -1014,6 +1014,92 @@ class TestOpenAIChatIntegration:
         assert response.status_code == 400, response.text
         assert "guided_decoding_backend='llguidance'" in response.json()["message"]
 
+    @pytest.mark.parametrize(
+        ("prompt", "resolved_thinking", "request_thinking"),
+        [
+            ("<|open|>think<|sep|>", True, False),
+            ("<|open|>response<|sep|>", False, True),
+        ],
+    )
+    def test_response_format_uses_prompt_resolved_thinking(
+        self, chat_client, monkeypatch, prompt, resolved_thinking, request_thinking
+    ) -> None:
+        """Structured-output grammar follows the rendered prompt's thinking mode."""
+        import json
+        from unittest.mock import AsyncMock
+
+        from tensorrt_llm.serve.render import chat as render_chat_module
+
+        client, _, rendered = chat_client
+        server = client.app.state.server
+        server.generator.args.reasoning_parser = "kimi_k31"
+        monkeypatch.setattr(
+            render_chat_module, "async_apply_chat_template", AsyncMock(return_value=prompt)
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {
+                    "thinking": request_thinking,
+                    "enable_thinking": request_thinking,
+                },
+                "response_format": {"type": "json_object"},
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        assert guided is not None
+        if resolved_thinking:
+            fmt = json.loads(guided.structural_tag)["format"]
+            assert fmt["type"] == "triggered_tags"
+            assert fmt["triggers"] == ["<|open|>response<|sep|>"]
+        else:
+            assert guided.structural_tag is None
+            assert guided.json_object is True
+
+    def test_text_response_format_preserves_strict_tool_grammar_on_resolved_thinking(
+        self, chat_client, monkeypatch
+    ) -> None:
+        """response_format='text' does not clobber tool-derived guided decoding."""
+        from unittest.mock import AsyncMock
+
+        from tensorrt_llm.serve.render import chat as render_chat_module
+
+        client, _, rendered = chat_client
+        server = client.app.state.server
+        server.generator.args.reasoning_parser = "kimi_k31"
+        server.tool_parser = "kimi_k3"
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+        monkeypatch.setattr(
+            render_chat_module,
+            "async_apply_chat_template",
+            AsyncMock(return_value="<|open|>think<|sep|>"),
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {**_WEATHER_TOOL["function"], "strict": True},
+                    }
+                ],
+                "response_format": {"type": "text"},
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        assert guided is not None
+        assert guided.structural_tag is not None
+
 
 def _chat_request(**overrides):
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
