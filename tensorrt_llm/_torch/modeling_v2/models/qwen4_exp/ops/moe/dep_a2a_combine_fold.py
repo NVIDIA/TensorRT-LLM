@@ -53,6 +53,7 @@ dispatch at the same point.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -1701,6 +1702,15 @@ def _al(n: int) -> int:
     return (n + 255) // 256 * 256
 
 
+#: Enable 2-kernel PDL combine-fold path for slots >= 24 or world > 16 (default on; set =0 to disable).
+_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+#: Optional push-CTA count override for 2-kernel combine-fold (empty: world - 1).
+_FOLD2K_CPUSH_RAW = os.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "").strip()
+_FOLD2K_CPUSH = int(_FOLD2K_CPUSH_RAW) if _FOLD2K_CPUSH_RAW else None
+#: Fold epoch advance into the last finishing fold_poll CTA (default on; set =0 to disable).
+_FOLD2K_INLINE_EPOCH = os.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "1") != "0"
+
+
 @dataclass
 class A2aFold:
     """One rank's fold launches over an `NVLinkOneSided` sentinel workspace, and its closer."""
@@ -1767,12 +1777,8 @@ class A2aFold:
         pre=None,
         close_cpp=True,
     ):
-        import os as _os2k
-
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
-            slots >= 24 or self.world > 16
-        ):
-            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", str(self.world - 1)))
+        if _COMM_2K and (slots >= 24 or self.world > 16):
+            _cp = _FOLD2K_CPUSH if _FOLD2K_CPUSH is not None else (self.world - 1)
             return run_2k(
                 self,
                 slots,
@@ -1975,8 +1981,6 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         closer=torch.cuda.Stream(device=dev),
     )
 
-
-import os as _os_2k  # noqa: E402
 
 from cutlass._mlir.dialects import llvm as llvm  # noqa: E402
 
@@ -2711,9 +2715,7 @@ def run_2k(
         slots,
         stream,
     )
-    _inline_ep = (not close_cpp) and _os_2k.environ.get(
-        "TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "1"
-    ) != "0"
+    _inline_ep = (not close_cpp) and _FOLD2K_INLINE_EPOCH
     if _inline_ep and not hasattr(fold, "_epoch_done_cnt"):
         fold._epoch_done_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
     done_ptr = fold._epoch_done_cnt.data_ptr() if _inline_ep else 0

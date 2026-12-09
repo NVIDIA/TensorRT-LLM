@@ -1390,6 +1390,14 @@ def _sms(device) -> int:
     return sms
 
 
+#: Row threshold for wide 768-thread top-k (default 192; set TRTLLM_QWEN4_EXP_TOPK_WIDE_256_CACHE=1 for 305).
+_TOPK_WIDE768_MIN_ROWS = (
+    305 if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_256_CACHE", "0") != "0" else 192
+)
+#: Opt-in top-4 bound refinement in decode top-k (default off; set =1 to enable).
+_TOPK_TOP4_BOUND = os.environ.get("TRTLLM_QWEN4_EXP_TOPK_TOP4_BOUND", "0") != "0"
+
+
 def _wide_config(
     rows: int, device, ordered: bool = False, context: bool = False, block_topk: int = 512
 ) -> tuple:
@@ -1400,7 +1408,7 @@ def _wide_config(
     takes the shortest windows: one CTA an SM up to two waves, two past them. A `context` call
     (`takes_context`) runs `CONTEXT_CTAS` CTAs of `CONTEXT_THREADS` an SM without the window
     cache, the bound from all lanes. The same selection every way."""
-    _w768_min = 305 if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_256_CACHE", "0") != "0" else 192
+    _w768_min = _TOPK_WIDE768_MIN_ROWS
     if (
         os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
         and rows >= _w768_min
@@ -1472,7 +1480,7 @@ def launch(
     context = False if _w768 else (bool(context) and takes_context(scores, block_topk))
     if context:
         row_order = None
-    t4b = os.environ.get("TRTLLM_QWEN4_EXP_TOPK_TOP4_BOUND", "0") != "0"
+    t4b = _TOPK_TOP4_BOUND
     key = (
         width,
         scores.stride(0),

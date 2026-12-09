@@ -595,6 +595,14 @@ class IdxFp8CuteFlatV2:
 _COMPILED_FLAT = {}
 
 
+#: Tuning knobs for CuTe flat-grid FP8 index scorer (fixed at load; defaults: 4 CTAs/SM,
+#: 3 stages, 0 prefetch tiles).
+_CUTE_FLAT_CTAS_PER_SM = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_CTAS_PER_SM", "4"))
+_CUTE_FLAT_PDL_ENV = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PDL", "").strip()
+_CUTE_FLAT_PF = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF", "0"))
+_CUTE_FLAT_STAGES = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_STAGES", "3"))
+
+
 def qsa_index_scores_fp8_cute_flat(
     q: torch.Tensor,
     index_cache: torch.Tensor,
@@ -623,12 +631,14 @@ def qsa_index_scores_fp8_cute_flat(
     )
     cache8 = index_cache if compact else index_cache.view(torch.float8_e4m3fn)
     sm_cnt = torch.cuda.get_device_properties(q.device).multi_processor_count
-    ctas_per_sm = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_CTAS_PER_SM", "4"))
-    progs = ctas_per_sm * sm_cnt
-    use_pdl_env = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PDL", "").strip()
-    use_pdl = (use_pdl_env not in ("0", "false", "off", "no")) if use_pdl_env else bool(early)
-    pf_t = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF", "0")) if use_pdl else 0
-    stg = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_STAGES", "3"))
+    progs = _CUTE_FLAT_CTAS_PER_SM * sm_cnt
+    use_pdl = (
+        (_CUTE_FLAT_PDL_ENV not in ("0", "false", "off", "no"))
+        if _CUTE_FLAT_PDL_ENV
+        else bool(early)
+    )
+    pf_t = _CUTE_FLAT_PF if use_pdl else 0
+    stg = _CUTE_FLAT_STAGES
     key = (tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
     fn = _COMPILED_FLAT.get(key)
     if fn is None:

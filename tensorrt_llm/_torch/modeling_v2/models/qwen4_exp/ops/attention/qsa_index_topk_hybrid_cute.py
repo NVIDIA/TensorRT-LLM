@@ -1859,16 +1859,21 @@ def qsa_index_topk_hybrid_cute_supports(
 
 _WORKSPACE: dict[int, dict[str, torch.Tensor]] = {}
 _DEFAULT_TILE_ROWS = 4096
+#: Row tile size for context hybrid index+topk scorer (default 4096; <=0 disables tiling).
+_CTX_INDEX_TILE_ROWS_RAW = os.environ.get("TRTLLM_QWEN4_EXP_CTX_INDEX_TILE_ROWS", "").strip()
+_CTX_INDEX_TILE_ROWS = (
+    _DEFAULT_TILE_ROWS
+    if not _CTX_INDEX_TILE_ROWS_RAW
+    else (
+        0
+        if int(_CTX_INDEX_TILE_ROWS_RAW) <= 0
+        else max(64, (int(_CTX_INDEX_TILE_ROWS_RAW) // 64) * 64)
+    )
+)
 
 
 def _get_tile_rows() -> int:
-    raw = os.environ.get("TRTLLM_QWEN4_EXP_CTX_INDEX_TILE_ROWS", "").strip()
-    if not raw:
-        return _DEFAULT_TILE_ROWS
-    val = int(raw)
-    if val <= 0:
-        return 0
-    return max(64, (val // 64) * 64)
+    return _CTX_INDEX_TILE_ROWS
 
 
 def _get_workspace(

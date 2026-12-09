@@ -540,6 +540,15 @@ def _qsa_index_scores_fp8_ctx_tile(
 _FLAT_PROGRAMS_PER_SM = 4
 _FLAT_HEADS = 4
 _FLAT_MAX_GROUP_ROWS = 4
+#: Opt-in CuTe flat-grid FP8 index scorer for rpr=4 (default off; set =1 to enable).
+_INDEX_CUTE_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+#: Opt-in shared-group rpr=4 scoring in flat Triton kernel (default off; set =1 to enable).
+_INDEX_SHARED_RPR4 = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_SHARED_RPR4", "0") != "0"
 _WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "1").strip().lower() not in (
     "0",
     "false",
@@ -913,8 +922,7 @@ def _qsa_index_scores_flat(
     rows, heads, dim = q.shape
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT", "0").strip().lower()
-        in ("1", "true", "yes", "on")
+        _INDEX_CUTE_FLAT
         and rows_per_request == 4
         and heads == 4
         and dim == 128
@@ -965,13 +973,7 @@ def _qsa_index_scores_flat(
         BLOCK_N=_GROUP_BLOCK_N,
         MAX_GROUPS=16 if runs <= 16 else 32 if runs <= 32 else 64 if runs <= 64 else 128,
         PROGRAMS=programs,
-        ROW_BY_ROW=(
-            rows_per_request > 1
-            and not (
-                rows_per_request == 4
-                and os.environ.get("TRTLLM_QWEN4_EXP_INDEX_SHARED_RPR4", "0") != "0"
-            )
-        ),
+        ROW_BY_ROW=(rows_per_request > 1 and not (rows_per_request == 4 and _INDEX_SHARED_RPR4)),
         EARLY=bool(early),
         PF_TILES=_EARLY_PF_TILES if early and not 0 < _EARLY_PF_ROWS < rows else 0,
         COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),

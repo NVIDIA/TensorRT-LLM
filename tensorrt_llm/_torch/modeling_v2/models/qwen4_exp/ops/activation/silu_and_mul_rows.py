@@ -214,9 +214,14 @@ def _build_silu_v4():
     return _e
 
 
+#: Enable vectorized SM103 CuTe SiLU-and-mul kernel for inter=640 (default on; set =0 to
+#: fall back to the Triton kernel).
+_SILU_MUL_V4 = _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "1") != "0"
+
+
 def _try_silu_mul_v4(x: torch.Tensor, inter: int):
     if (
-        _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "1") == "0"
+        not _SILU_MUL_V4
         or x.dtype is not torch.bfloat16
         or inter != 640
         or x.stride(1) != 1

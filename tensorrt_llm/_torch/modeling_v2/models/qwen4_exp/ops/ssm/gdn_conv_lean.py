@@ -115,6 +115,14 @@ def _conv_lean_kernel(
         tl.store(xs_ptr + (xrow * T + t) * C + feats, xs[t])
 
 
+#: Vectorized CuTe conv1d v4 path for seqlen=4 (default on; set =0 to fall back to Triton).
+_CONV_V4 = os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0"
+#: Opt-in vectorized Triton conv1d fallback for C%1024==0 (default off; set =1 to enable).
+_GDN_VEC = os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
+#: Vectorized conv-state promotion kernel (default on; set =0 to disable).
+_PROMOTE_VEC = os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
+
+
 def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, block_n,
                num_warps, wait, release) -> torch.Tensor:  # fmt: skip
     rows = x.shape[0]
@@ -124,7 +132,7 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     if n == 0:
         return out
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0"
+        _CONV_V4
         and x.dtype == torch.bfloat16
         and c % 256 == 0
         and int(seqlen) == 4
@@ -142,7 +150,7 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
             x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
         )
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
+        _GDN_VEC
         and x.dtype == torch.bfloat16
         and c % 1024 == 0
         and x.stride(1) == 1
@@ -423,7 +431,7 @@ def _promote_x(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, r
         return
     ridx = slots if replay_slots is None else replay_slots
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
+        _PROMOTE_VEC
         and pool_stack.dtype == torch.bfloat16
         and c % 2048 == 0
         and pool_stack.stride(2) == 3

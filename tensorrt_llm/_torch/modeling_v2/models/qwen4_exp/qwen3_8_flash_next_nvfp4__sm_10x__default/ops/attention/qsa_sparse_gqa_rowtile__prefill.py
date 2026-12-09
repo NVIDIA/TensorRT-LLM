@@ -1766,6 +1766,10 @@ def _bgpv2_compiled(block_topk, cr, tpb, table_width, rpt, packed_words, qp64, r
     return cute.compile(kern, *args)
 
 
+#: Enable v2 block-gather-pack for prefill rowtile sparse GQA (default on; set =0 to disable).
+_CTX_BGP_V2 = os.environ.get("TRTLLM_QWEN4_EXP_CTX_BGP_V2", "1") != "0"
+
+
 def _bgpv2_fits(
     topk_indices,
     seq_lens_q,
@@ -1779,7 +1783,7 @@ def _bgpv2_fits(
     rows,
     selected_width: int | None = None,
 ) -> bool:
-    if os.environ.get("TRTLLM_QWEN4_EXP_CTX_BGP_V2", "1") == "0":
+    if not _CTX_BGP_V2:
         return False
     if topk_indices is None or seq_lens_q is None:
         return False

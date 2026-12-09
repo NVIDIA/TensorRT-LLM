@@ -16,10 +16,7 @@ Key invariants:
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import pathlib
-import sys
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -32,32 +29,22 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.moe.fused_moe.quantization import swizzle_sf, unswizzle_sf
 from tensorrt_llm._torch.utils import ActivationType as _ActT
 
-
-def _load_sm103_kernel_cls():
-    try:
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.sm103_fused_fc12_contig import (
-            Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel,
-        )
-
-        return Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel
-    except ImportError:
-        here = pathlib.Path(__file__).resolve().parent / "sm103_fused_fc12_contig.py"
-        spec = importlib.util.spec_from_file_location("_sm103_fused_fc12_contig", str(here))
-        mod = importlib.util.module_from_spec(spec)
-        assert spec and spec.loader
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        return mod.Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel
-
-
-Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel = _load_sm103_kernel_cls()
+from .sm103_fused_fc12_contig import Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel
 
 _PERM_CACHE: dict = {}
 _LAUNCHER_CACHE: dict = {}
 
+#: Maximum gathered token count routed to fused SM103 FC12 (default 1024; raise only when
+#: small-batch buckets exceed 1024 and dual-copy is enabled or all buckets stay below the limit).
+_FC12_MAX_M = int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
+#: Optional MMA N tile override for fused SM103 FC12 (empty: 128 for m <= 1280, 256 otherwise).
+_FC12_N_ENV = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", "").strip()
+#: Optional PDL override for fused SM103 FC12 (empty: follow global TRTLLM_ENABLE_PDL).
+_FC12_PDL_ENV = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_PDL", "").strip()
+
 
 def fc12_max_m() -> int:
-    return int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
+    return _FC12_MAX_M
 
 
 def _up64_gate64_to_gate16_up16_perm(n2: int, device) -> torch.Tensor:
@@ -481,8 +468,7 @@ class _Sm103ContigFc12Runner:
 
 def _get_runner(core, dev, mma_n: int = 128, tile: int = 128) -> _Sm103ContigFc12Runner:
     _ep = getattr(core, "num_experts_phys", core.num_experts)
-    pdl_env = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_PDL", "").strip()
-    use_pdl = (pdl_env == "1") if pdl_env else bool(get_env_enable_pdl())
+    use_pdl = (_FC12_PDL_ENV == "1") if _FC12_PDL_ENV else bool(get_env_enable_pdl())
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     key = (id(core), dev_idx, _ep, core.topk, core.local_experts, mma_n, tile, use_pdl)
     r = _LAUNCHER_CACHE.get(key)
@@ -498,6 +484,6 @@ def run_dep_fused_fc12(
     core, L, xq, xsf, t2e, t2lim, p2e_use, live, tile: int = 128, layer_idx: int | None = None
 ):
     m = int(xq.shape[0])
-    mma_n = int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", "128" if m <= 1280 else "256"))
+    mma_n = int(_FC12_N_ENV) if _FC12_N_ENV else (128 if m <= 1280 else 256)
     runner = _get_runner(core, xq.device, mma_n=mma_n, tile=tile)
     return runner.forward(core, L, xq, xsf, t2e, t2lim, p2e_use, live, layer_idx=layer_idx)

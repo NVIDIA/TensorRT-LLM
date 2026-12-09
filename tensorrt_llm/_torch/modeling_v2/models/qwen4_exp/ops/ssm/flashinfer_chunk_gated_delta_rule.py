@@ -238,13 +238,18 @@ _ASYM_LOGGED: set[tuple] = set()
 _ASYM_MIN_TOKENS = 10240
 
 
+#: Opt-in asymmetric 4-chunk context GDN overlap for single-request long chunks (default off;
+#: set =1 only for isolated single-sequence prefill benchmarking).
+_CTX_GDN_ASYM_CP = os.environ.get("TRTLLM_QWEN4_EXP_CTX_GDN_ASYM_CP", "0") == "1"
+
+
 def _try_asym_cp_gdn_unbal(q3, k3, v3, g2, beta2, scale, packed, out, final, cu_seqlens) -> bool:
     """Unbalanced 4-chunk asymmetric overlap GDN CP for single-sequence long CTX chunks (SM10x, HV=48, D=128).
     Stage 1 concurrently runs Chunk 0 [0:L0] (L0 ≈ T/3, 48 CTAs) on main_stream and
     TPrecompute + MNPrecompute on Chunks 1&2 [L0:L0+2*Lm] (Lm ≈ 2T/9, 96 CTAs) on side_stream (144/152 SMs).
     Bridge computes exact H_2, H_3 via SM100 fixup (all internal bridge states kept strictly in FP32).
     Stage 2 runs ONE nseq=3 chunk_gated_delta_rule_sm100 on Chunks 1,2,3 (144/152 SMs)."""
-    if os.environ.get("TRTLLM_QWEN4_EXP_CTX_GDN_ASYM_CP", "0") != "1":
+    if not _CTX_GDN_ASYM_CP:
         return False
     if cu_seqlens.numel() != 2:
         return False

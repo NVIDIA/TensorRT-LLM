@@ -829,9 +829,8 @@ def _eplb_perm() -> list[list[int]] | None:
     if _EPLB_PERM_CACHE is not None:
         return None if _EPLB_PERM_CACHE is False else _EPLB_PERM_CACHE
     import json as _je
-    import os as _oe
 
-    p = _oe.environ.get("TRTLLM_QWEN4_EXP_EPLB_PERM_JSON", "").strip()
+    p = os.environ.get("TRTLLM_QWEN4_EXP_EPLB_PERM_JSON", "").strip()
     if not p:
         _EPLB_PERM_CACHE = False
         return None

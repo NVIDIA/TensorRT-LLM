@@ -1394,6 +1394,14 @@ def precompile(
             _launcher(*_TILE64X2, hc_count, rank, n_cols, k, with_inject, ptrs, 64)
 
 
+#: Optional `bn:ks:tm` tile override for >256 decode rows (empty: default plan).
+_HC1_384_PLAN_RAW = os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_PLAN", "").strip()
+_HC1_384_PLAN = tuple(int(v) for v in _HC1_384_PLAN_RAW.split(":")) if _HC1_384_PLAN_RAW else None
+#: Use 64-row M tile past 256 rows (default on) or past 128 rows (default off).
+_HC1_384_TM64 = os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TM64", "1") != "0"
+_HC1_256_TM64 = os.environ.get("TRTLLM_QWEN4_EXP_HC1_256_TM64", "0") != "0"
+
+
 class Qwen4ExpHcDecodeTcFirst(OpWrapper):
     """With `R = rank`, `C = hc_count`, `normed` the `[T, K]` grouped-normed
     stream and `first` the `[K, >= R (+ C)]` transposed view of the load-time
@@ -1545,15 +1553,9 @@ class Qwen4ExpHcDecodeTcFirst(OpWrapper):
             assert normed.shape[0] <= TILE64_MAX_ROWS, normed.shape
             return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, *_TILE64, 64)
         assert tm == 128, tm
-        _hc1_p = os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_PLAN", "").strip()
-        if _hc1_p and normed.shape[0] > 256:
-            _pbn, _pks, _ptm = (int(v) for v in _hc1_p.split(":"))
-            return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, _pbn, _pks, _ptm)
-        if (
-            os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TM64", "1") != "0" and normed.shape[0] > 256
-        ) or (
-            os.environ.get("TRTLLM_QWEN4_EXP_HC1_256_TM64", "0") != "0" and normed.shape[0] > 128
-        ):
+        if _HC1_384_PLAN is not None and normed.shape[0] > 256:
+            return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, *_HC1_384_PLAN)
+        if (_HC1_384_TM64 and normed.shape[0] > 256) or (_HC1_256_TM64 and normed.shape[0] > 128):
             return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, 64, 4, 64)
         return hc_decode_tc_first(
             normed, first, rank, hc_count, with_inject, *_tile(normed.shape[0])

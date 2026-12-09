@@ -17,6 +17,7 @@ Bitwise identical to `moe_route_front + moeA2ASentinelDispatchKernel`.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -903,6 +904,16 @@ def _al(n: int) -> int:
     return (n + 255) // 256 * 256
 
 
+#: Enable 2-kernel PDL dispatch path for slots >= 24 or world > 16 (default on; set =0 to disable).
+_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+#: Opt-in zero-copy 2-kernel dispatch workspace (default off; set =1 to enable).
+_DISP2K_ZC = os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_ZC", "0") != "0"
+#: Poll/push CTA factors and L2 prefetch line count for 2-kernel dispatch (fixed at load).
+_DISP2K_CPOLL = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
+_DISP2K_CPUSH = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
+_DISP_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
+
+
 @dataclass
 class A2aDispatchFused:
     comm: object
@@ -965,19 +976,12 @@ class A2aDispatchFused:
         zc_par=0,
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
-        import os as _os2k
-
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
-            slots >= 24 or lut_buf is not None or self.world > 16
-        ):
+        if _COMM_2K and (slots >= 24 or lut_buf is not None or self.world > 16):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=x.device
                 )
-            if (
-                self.zc_ws is not None
-                and _os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_ZC", "0") != "0"
-            ):
+            if self.zc_ws is not None and _DISP2K_ZC:
                 return run_disp_2k_zc(
                     self,
                     self._tmask_buf,
@@ -995,7 +999,7 @@ class A2aDispatchFused:
                     pf_ptr=pf_ptr,
                     pf_bytes=pf_bytes,
                 )
-            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
+            _cp = _DISP2K_CPOLL
             return run_disp_2k(
                 self,
                 self._tmask_buf,
@@ -1060,16 +1064,12 @@ class A2aDispatchFused:
         rwts: torch.Tensor,
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
-        import os as _os2k
-
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
-            slots >= 24 or self.world > 16
-        ):
+        if _COMM_2K and (slots >= 24 or self.world > 16):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=xq.device
                 )
-            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
+            _cp = _DISP2K_CPOLL
             return run_disp_2k(
                 self,
                 self._tmask_buf,
@@ -2178,10 +2178,8 @@ def run_disp_2k(
     use_lut = lut_buf is not None
     e_phys = disp.num_experts
     epr = e_phys // disp.world
-    import os as _os_cp
-
-    c_push = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
-    pf_lines = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14")) if pf_ptr else 0
+    c_push = _DISP2K_CPUSH
+    pf_lines = _DISP_PF_LINES if pf_ptr else 0
     fp = _compile_dpush(
         (
             disp.rank,
@@ -2897,9 +2895,7 @@ def run_disp_2k_zc(
     use_lut = lut_buf is not None
     e_phys = disp.num_experts
     epr = e_phys // disp.world
-    import os as _os_zc2
-
-    pf_lines = int(_os_zc2.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14")) if pf_ptr else 0
+    pf_lines = _DISP_PF_LINES if pf_ptr else 0
     par = int(zc_par) & 1
     zc_set_off = par * disp.zc_set
     fp = _compile_dpush_zc(

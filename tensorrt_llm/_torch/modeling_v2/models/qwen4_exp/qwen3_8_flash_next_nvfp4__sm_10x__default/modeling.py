@@ -710,9 +710,61 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
+# ---------------------------------------------------------------------------
+# Load-time kernel/dispatch switches (read once at module load per CODE_RULES)
+# ---------------------------------------------------------------------------
+#: Use CuTe SPP=1 hc_inject_norm kernel for 20..512 rows (default on; set =0 to fall back).
+_HC_INJ_SPP1 = os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "1") != "0"
+#: Use FlashInfer MM at 384-row decode shapes (default on; set =0 to use cuBLAS).
+_FI_MM_384 = os.environ.get("TRTLLM_QWEN4_EXP_FI_MM_384", "1") != "0"
+#: Use CuTe v4 token-major gated RMSNorm for 256..max_v4_rows (default on; set =0 to fall back).
+_RNG_V4 = os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
+#: Opt-in fused reduce-scatter on packed Lamport MoE gather (default off; set =1 to enable).
+_PACK_FUSED_RS = os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0"
+#: Prefetch line count for packed Lamport gather (default 0; >0 enables L2 prefetch).
+_PACK_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
+#: Maximum gathered token count routed to opt-in SM103 fused FC12 (default 1024).
+_DEP_FUSED_FC12_MAX_M = int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
+#: CuTe-DSL FC1/FC2 tactic overrides and large-M FC2-finalize switch (fixed at load).
+_CD_FC1_TACTIC_KEY = os.environ.get("TRTLLM_QWEN4_EXP_CD_FC1_TACTIC", "128x256_1x1")
+_CD_FC2_FIN = os.environ.get("TRTLLM_QWEN4_EXP_CD_FC2_FIN", "1") != "0"
+_CD_FC2_TACTIC_KEY = os.environ.get("TRTLLM_QWEN4_EXP_CD_FC2_TACTIC", "128x128_1x2")
+#: Fast FP8 draft MoE path and M-tile size (default on, bm=32; set =0 to use stock draft MoE).
+_DRAFT_MOE_FAST = os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_FAST", "1") != "0"
+_DRAFT_MOE_BM = int(os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_BM", "32"))
+#: Wide HC2 up-gate-mean tile path past 256 rows (default on; set =0 to disable).
+_HC2_WIDE = os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0"
+#: Fast route6144 ids32 routing for g >= 512 (default on; set =0 to fall back to route_front).
+_ROUTE6144_FAST = os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+#: Fuse router + shared-expert gate|up GEMM into one cuBLAS call (default on; set =0 to split).
+_FUSED_ROUTER_SHARED = os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
+#: Two-kernel PDL MoE all-to-all dispatch/combine-fold path (default on; set =0 for single-kernel).
+_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+#: Launch shared expert before fused MoE dispatch when overlap is profitable (default on; set =0 to defer).
+_SHARED_BEFORE_DISP = os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BEFORE_DISP", "1") != "0"
+#: Inline route pass-1 inside 2-kernel dispatch for padded >= 24 (default on; set =0 to disable).
+_DISP2K_INLINE_PASS1 = os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+#: L2 prefetch line count for 2-kernel dispatch (default 14).
+_DISP_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
+#: Opt-in late shared-expert overlap on TEP decode blocks (default off; set =1 to enable).
+_TEP_LATE_SHARED = os.environ.get("TRTLLM_QWEN4_EXP_TEP_LATE_SHARED", "0") != "0"
+#: Context-side CuTe RoPE, FP8 metadata cache, fused unpermute+HC inject, and MTP pruning (default on).
+_CTX_CUTE_ROPE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
+_CTX_FP8_META_CACHE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FP8_META_CACHE", "1") != "0"
+_CTX_FUSED_UNPERM_HC = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FUSED_UNPERM_HC", "1") != "0"
+_CTX_MTP_PRUNE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_MTP_PRUNE", "1") != "0"
+#: Wide top-k decode context path and 768-thread wide top-k threshold (default on; set =0 to disable).
+_TOPK_WIDE_CTX = os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0"
+_TOPK_WIDE_768 = os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
+#: Packed-quad sparse GQA paths at 384 (default on), 256 (default off), and 128 (default off) rows.
+_DP_GQA_PACKED_QUADS_384 = os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "1") != "0"
+_DP_GQA_PACKED_QUADS_256 = os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_256", "0") != "0"
+_DP_GQA_PACKED_QUADS_128 = os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_128", "0") != "0"
+
+
 def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs):
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "1") != "0"
+        _HC_INJ_SPP1
         and block_out is not None
         and inject is not None
         and hc.dim() == 2
@@ -775,7 +827,7 @@ _FI_MM_SHAPES: set = set()
 
 
 def _fi_mm_enabled() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_FI_MM_384", "1") != "0"
+    return _FI_MM_384
 
 
 def cublas_mm(a, b, bias=None, out_dtype=None):
@@ -808,7 +860,7 @@ def rms_norm_gated_token_major(
     max_v4_rows: int = 512,
 ):
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
+        _RNG_V4
         and fp8_scale is None
         and gate_activation == "sigmoid"
         and x.dtype == torch.bfloat16
@@ -4946,7 +4998,7 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
                         if _dp_router_front_check(mw, r, gen, device) == 0:
                             mid_rows.add(r)
             pk = _DpPack(gather, frozenset(rows), mids, frozenset(mid_rows))
-            if os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0":
+            if _PACK_FUSED_RS:
                 _rs_gug_w = {}
                 for _Ly in core._decode._layers:
                     if _Ly.router.dtype == torch.bfloat16 and _Ly.sh_gug.dtype == torch.bfloat16:
@@ -5084,12 +5136,7 @@ def _dp_pack_block(
         return None
     _rs_map = getattr(pk, "rs_gug_w", None)
     _rs_w = _rs_map.get(L.router.data_ptr()) if _rs_map is not None else None
-    if (
-        pre_gug is not None
-        and _rs_w is not None
-        and os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0"
-        and rows >= 128
-    ):
+    if pre_gug is not None and _rs_w is not None and _PACK_FUSED_RS and rows >= 128:
         _rs_out = cublas_mm(x, _rs_w)
         logits = _rs_out[:, : core.num_experts]
         pre_gug[0] = _rs_out[:, core.num_experts : core.num_experts + 2 * core.shared_inter + 1]
@@ -5097,7 +5144,7 @@ def _dp_pack_block(
         logits = mid_rows_mm_op(x, pk.mids[L.router.data_ptr()]).contiguous()
     else:
         logits = _decode_router(x, L.router).contiguous()
-    _pf_l = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
+    _pf_l = _PACK_PF_LINES
     if _pf_l > 0:
         xq, xsf, lg = gather(
             x,
@@ -5645,12 +5692,7 @@ def _dep_cd_exec_tables(
     _layout = getattr(core, "_fc12_layouts", {}).get(L.fc1_w.data_ptr(), "up64_gate64")
     _fc12_ready = getattr(core, "_fc12_ready", False)
     if tile == 128 and (
-        _layout == "gate16_up16"
-        or (
-            _fc12_ready
-            and out is None
-            and m < int(os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024"))
-        )
+        _layout == "gate16_up16" or (_fc12_ready and out is None and m < _DEP_FUSED_FC12_MAX_M)
     ):
         _fb = getattr(core, "_fc12_bridge_mod", None)
         if _fb is None:
@@ -5672,7 +5714,7 @@ def _dep_cd_exec_tables(
     fc1, fc2, fc2_fin = _dep_cd_runners(core, tile)
     _fp4 = torch.float4_e2m1fn_x2
     _fc1_tac = _CD_FC1_TACTIC_MAP.get(
-        os.environ.get("TRTLLM_QWEN4_EXP_CD_FC1_TACTIC", "128x256_1x1"),
+        _CD_FC1_TACTIC_KEY,
         ((128, 256), (1, 1), False),
     )
     h, h_sf = fc1.forward(
@@ -5690,7 +5732,7 @@ def _dep_cd_exec_tables(
         ],
         tactic=_fc1_tac,
     )
-    if out is not None and m >= 8192 and os.environ.get("TRTLLM_QWEN4_EXP_CD_FC2_FIN", "1") != "0":
+    if out is not None and m >= 8192 and _CD_FC2_FIN:
         out.zero_()
         fc2_fin.forward(
             [
@@ -5720,7 +5762,7 @@ def _dep_cd_exec_tables(
             live,
         ],
         tactic=_CD_FC2_TACTIC_MAP.get(
-            os.environ.get("TRTLLM_QWEN4_EXP_CD_FC2_TACTIC", "128x128_1x2"),
+            _CD_FC2_TACTIC_KEY,
             ((128, 128), (1, 2)),
         ),
     )
@@ -6440,7 +6482,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             # Pre-compile qwen4_exp_qk_norm_rope (both Triton buckets and persistent CuTe ring)
             # outside any CUDA graph capture so breakable prefill capture never hits cold compile.
             if (
-                os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
+                _CTX_CUTE_ROPE
                 and self._cos_sin is not None
                 and (self.heads_q + self.heads_kv) * self.head_dim <= self.index_col
             ):
@@ -8215,7 +8257,7 @@ def _mtp_moe_block(
                 )
             xq, xsf = fp8_quantize_1x128(chunk, use_ue8m0=_MTP_MOE_USE_UE8M0)
             if (
-                os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_FAST", "1") != "0"
+                _DRAFT_MOE_FAST
                 and (
                     (core.mtp_local_experts in (16, 32, 64) and 64 <= chunk.shape[0] <= 2048)
                     or (core.mtp_local_experts == 128 and 256 <= chunk.shape[0] <= 2048)
@@ -8241,7 +8283,7 @@ def _mtp_moe_block(
                         core.mtp_expert_offset,
                         core.mtp_local_experts,
                         core.topk,
-                        bm=int(os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_BM", "32")),
+                        bm=_DRAFT_MOE_BM,
                         exact_requant_y1=True,
                     )
                 )
@@ -8311,7 +8353,7 @@ def _mtp_moe_block(
             core.mtp_expert_offset,
             core.mtp_local_experts,
             core.topk,
-            bm=int(os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_BM", "32")),
+            bm=_DRAFT_MOE_BM,
             exact_requant_y1=True,
             pre_routed=(all_ids, all_wts),
         )
@@ -8674,11 +8716,7 @@ def _hc_mixer(core, normed, first, up, with_inject, release: bool = False):
     releases (bitwise)."""
     low, inject = _hc_first(core, normed, first, with_inject)
     tm = _hc_up_tile(core, normed.shape[0], release)
-    _w2 = (
-        os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0"
-        and 256 <= normed.shape[0] <= 512
-        and tm == 128
-    )
+    _w2 = _HC2_WIDE and 256 <= normed.shape[0] <= 512 and tm == 128
     if tm == 128 and not release and not _w2:
         return qwen4_exp_hc_up_gate_mean(low, up, normed, core.hc_count), inject
     _hc2_kw = {"release_early": release, "tm": tm}
@@ -10830,11 +10868,7 @@ def _dp_a2a_wide_state(
     pins = _DP_A2A_WIDE_TACTICS.get(core.local_experts, ())
     for g in sorted(set(rows_list)):
         tactic = next((t for below, t in pins if g < below), None)
-        _r6_max = (
-            12288
-            if os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
-            else _ROUTE_FRONT_IDS32_MAX_ROWS
-        )
+        _r6_max = 12288 if _ROUTE6144_FAST else _ROUTE_FRONT_IDS32_MAX_ROWS
         if tactic is None or g > max(_ROUTE_FRONT_IDS32_MAX_ROWS, _r6_max):
             notes.append(
                 f"wide at {g} received rows: no pin for a {core.local_experts}-expert window"
@@ -10952,11 +10986,8 @@ def _dp_a2a_routed(
         if (
             pre_gug is not None
             and _rs_w is not None
-            and os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
-            and (
-                x.shape[0] >= 128
-                or (x.shape[0] >= 24 and os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0")
-            )
+            and _FUSED_ROUTER_SHARED
+            and (x.shape[0] >= 128 or (x.shape[0] >= 24 and _COMM_2K))
         ):
             _rs_out = cublas_mm(x, _rs_w)
             logits = _rs_out[:, : core.num_experts]
@@ -10964,15 +10995,12 @@ def _dp_a2a_routed(
         else:
             logits = _dp_a2a_router(core, x, L).contiguous()
         rxq, rxsf, rids, rwts = a2a.fused_disp_bufs[padded]
-        _sh_before = (
-            shared_expert is not None
-            and os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BEFORE_DISP", "1") != "0"
-        )
+        _sh_before = shared_expert is not None and _SHARED_BEFORE_DISP
         if _sh_before:
             shared_expert()
         _inline_p1 = (
-            os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
-            and os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+            _COMM_2K
+            and _DISP2K_INLINE_PASS1
             and core.dp_size in (4, 8, 16, 32)
             and padded >= 24
             and padded % (64 // core.dp_size) == 0
@@ -10990,7 +11018,7 @@ def _dp_a2a_routed(
         _lbuf = (
             core._eplb544_luts[_li_f] if getattr(core, "_eplb544_luts", None) is not None else None
         )
-        _pf_l = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
+        _pf_l = _DISP_PF_LINES
         _pf_ptr = L.fc1_w.data_ptr() if _pf_l > 0 else 0
         _pf_nb = (L.fc1_w.numel() * L.fc1_w.element_size()) if _pf_l > 0 else 0
         got_x, got_sf, got_ids, got_w = a2a.fused_disp.run_fused(
@@ -11218,7 +11246,7 @@ def _dep_cd_takes_prerouted(core, g: int, tile: int) -> bool:
     `_dp_a2a_prerouted` / `_dp_a2a_routed_check` (guarantees `expanded_p2e` and tile=128 parity)."""
     return (
         _dep_cutedsl_moe_enabled(core)
-        and os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+        and _ROUTE6144_FAST
         and g >= 512
         and (g * core.topk) % 256 == 0
         and 1 <= core.local_experts <= 128
@@ -11518,7 +11546,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             )
             if disp.world <= 16:
                 disp.compiled(True, 2)
-            if os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0":
+            if _DISP2K_INLINE_PASS1:
                 _dev_chk = device.index if device.index is not None else torch.cuda.current_device()
                 _disp_op._compile_dpush(
                     (
@@ -11591,8 +11619,8 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 ref_routed = a2a.comm.combine(out_r).clone()
                 ferr = ""
                 _check_inline = (
-                    os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
-                    and os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+                    _DISP2K_INLINE_PASS1
+                    and _COMM_2K
                     and r >= 24
                     and r % (64 // core.dp_size) == 0
                     and (g_r * core.topk) % 256 == 0
@@ -11655,7 +11683,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             if ok_rows:
                 a2a.fused_disp = disp
                 if (
-                    os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+                    _DISP2K_INLINE_PASS1
                     and core.dp_size in (4, 8, 16, 32)
                     and core.local_experts <= 128
                 ):
@@ -11686,7 +11714,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                             _cpush_i,
                         )
                     )
-                    _pfl_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
+                    _pfl_i = _DISP_PF_LINES
                     _compile_dpoll(
                         (
                             disp.rank,
@@ -11701,7 +11729,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                             _pfl_i,
                         )
                     )
-                if os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0":
+                if _FUSED_ROUTER_SHARED:
                     a2a.rs_gug_w = {}
                     for _Ly in core._decode._layers:
                         if (
@@ -11776,7 +11804,7 @@ def _dp_a2a_routed_front(
     ):
         return None if out is None else False
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+        _ROUTE6144_FAST
         and g >= 512
         and (g * core.topk) % 256 == 0
         and 1 <= core.local_experts <= 128
@@ -12138,7 +12166,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             bad = ""
             try:
                 _use_r6_direct = (
-                    os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+                    _ROUTE6144_FAST
                     and g >= 512
                     and (g * core.topk) % 256 == 0
                     and 1 <= core.local_experts <= 128
@@ -12309,7 +12337,7 @@ def _moe_block(
             tep_hc_next is None
             and fin is not None
             and x.shape[0] >= 32
-            and os.environ.get("TRTLLM_QWEN4_EXP_TEP_LATE_SHARED", "0") != "0"
+            and _TEP_LATE_SHARED
             and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
         )
         late = (getattr(core, "dp_launch_order", False) and core.dp_size > 1) or tep_late
@@ -12385,7 +12413,7 @@ def _moe_block(
     ):
         # `DP_MOE_PACK_GATHER_ENV`: the packed gather in place of the bf16 one (None: not here).
         if (
-            os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0"
+            _PACK_FUSED_RS
             and not forked
             and not (decode_gemm is not None and L.sh_gu_g is not None)
         ):
@@ -12461,7 +12489,7 @@ def _attention_rope(core, proj, index_scratch, L: _LayerWeights, pos3, pos) -> N
     eliminating the `index_scratch` copy and second kernel launch; falls back to two
     `fused_qk_norm_rope` launches when disabled or geometry does not match."""
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
+        _CTX_CUTE_ROPE
         and core._cos_sin is not None
         and proj.dtype == torch.bfloat16
         and pos3.dtype == torch.int32
@@ -14347,7 +14375,7 @@ class PrefillTarget:
                     )
                     for lo, hi, context_rows in parts
                 ]
-            _use_fcache = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FP8_META_CACHE", "1") != "0"
+            _use_fcache = _CTX_FP8_META_CACHE
             if _use_fcache and (
                 not hasattr(self, "_fp8_rt_cache_step") or self._fp8_rt_cache_step is not step
             ):
@@ -15242,7 +15270,7 @@ class PrefillTarget:
                 and core.trunk_moe_backend == "CUTEDSL"
                 and not pad_rows
                 and hc_count == 4
-                and os.environ.get("TRTLLM_QWEN4_EXP_CTX_FUSED_UNPERM_HC", "1") != "0"
+                and _CTX_FUSED_UNPERM_HC
             )
             routed, gate_logits, shared = _moe_block(
                 core, mixed, L, pad_rows, fp4, return_permuted=_fuse_unp
@@ -15401,7 +15429,7 @@ class PrefillTarget:
             and keep is not None
             and core.heads_kv >= 2
             and core.heads_q >= 2
-            and os.environ.get("TRTLLM_QWEN4_EXP_CTX_MTP_PRUNE", "1") != "0"
+            and _CTX_MTP_PRUNE
         )
         if _mtp_prune:
             _ctx_form("ctx mtp q/gate/idx_q pruned", rows)
@@ -16070,11 +16098,7 @@ class DecodeTarget:
                     core.compress_ratio,
                     core.token_topk,
                     row_order=_ro,
-                    context=(
-                        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0"
-                        and scores.shape[0] >= 256
-                        and _ro is None
-                    ),
+                    context=(_TOPK_WIDE_CTX and scores.shape[0] >= 256 and _ro is None),
                 )
             else:
                 selected = torch.empty(
@@ -16372,20 +16396,14 @@ class DecodeTarget:
                 behind_prologue=prologue,
             )
             _pq384 = (
-                os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "1") != "0"
+                _DP_GQA_PACKED_QUADS_384
                 and p == 4
                 and num_tokens > getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
                 and _topk_expand_supports(scores)
                 and (
                     num_tokens > 304
-                    or (
-                        num_tokens >= 256
-                        and os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_256", "0") != "0"
-                    )
-                    or (
-                        num_tokens >= 128
-                        and os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_128", "0") != "0"
-                    )
+                    or (num_tokens >= 256 and _DP_GQA_PACKED_QUADS_256)
+                    or (num_tokens >= 128 and _DP_GQA_PACKED_QUADS_128)
                 )
                 and scores.shape[1] > 4096
                 and core.compress_ratio == 4
@@ -16753,10 +16771,7 @@ class DecodeTarget:
                         topk_indices,
                         core.compress_ratio,
                         core.token_topk,
-                        context=(
-                            os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0"
-                            and scores.shape[0] >= 256
-                        ),
+                        context=(_TOPK_WIDE_CTX and scores.shape[0] >= 256),
                     )
                 else:
                     selected = torch.empty(
@@ -17682,11 +17697,7 @@ class DecodeTarget:
             torch.argsort(md.qsa_visible_blocks[:num_tokens], descending=True)
             .to(torch.int32)
             .contiguous()
-            if (
-                sparse
-                and num_tokens >= 256
-                and os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
-            )
+            if (sparse and num_tokens >= 256 and _TOPK_WIDE_768)
             else None
         )
 
