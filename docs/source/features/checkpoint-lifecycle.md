@@ -162,6 +162,11 @@ The private probe uses the normal executor submit and result path. It receives
 one internal, single-use permit. Public requests cannot obtain this permit.
 Generation must match reference tokens and replay a warmed graph on each rank.
 The engine then retires the probe and checks retained storage again.
+For resident TP1, the parked engine checks the graph padding and guard owners
+against the KV manager and scheduler rows. It compares each live page-table
+entry with the slot held by the native cache, ignoring unused table tails.
+Changed resident slot assignments or GPU pool occupancy fail validation;
+public admission stays closed. This check does not apply to compact capture.
 Before `prepare_capture`, select the probe's prompt token IDs and generate its
 reference with the same model and resolved profile. Choose a reference length
 `N` from 2 through 64 and use the shared helper for reference generation:

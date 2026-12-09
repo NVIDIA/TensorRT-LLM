@@ -3,9 +3,12 @@
 
 """Native control ordering tests with CUDA and model work kept at the boundary."""
 
+import socket
 import threading
 import time
+from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import make_dataclass
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -544,6 +547,153 @@ def _native_control(protected_engine):
 @pytest.fixture
 def native_control(protected_engine):
     return _native_control(protected_engine)
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ("unused_tail", None),
+        ("missing_backing", "backing"),
+        ("orphan_row", "owners"),
+        ("wrong_owner", "owner"),
+        ("suspended", "owner"),
+        ("committed_prefix", "owner"),
+        ("evictable_prefix", "evictable"),
+        ("stale_table", "page table"),
+        ("stale_host_row", "page table"),
+        ("missing_live_page", "page table"),
+        ("expired_window_page", None),
+        ("scaled_guard", None),
+        ("wrong_guard", "guard"),
+        ("moved_page", "resident storage"),
+        ("leaked_page", "resident storage"),
+    ],
+)
+def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, change, error) -> None:
+    """Exercise real rank restore and admission with native KV/CUDA reads at the boundary."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _GUARD_PAGE_REQUEST_ID
+
+    control = native_control
+    engine = control.engine
+    queue = engine.executor_request_queue
+    control._host = socket.gethostname()
+    control._device_uuid = "test-gpu"
+    engine.device_id = 0
+    monkeypatch.setattr("torch.cuda.set_device", lambda device: None)
+    monkeypatch.setattr(
+        "torch.cuda.get_device_properties", lambda device: SimpleNamespace(uuid="test-gpu")
+    )
+    control._check_profile = MagicMock()
+    engine.active_requests, engine.waiting_queue, engine.previous_batch = [], [], None
+    engine._has_pending_connector_transfers = lambda: False
+    engine.model_engine = MagicMock()
+    engine.resource_manager = MagicMock()
+    engine.llm_args = SimpleNamespace(kv_cache_config=SimpleNamespace(max_gpu_total_bytes=128))
+    runner = MagicMock()
+    guard = change in ("scaled_guard", "wrong_guard")
+    owner = _GUARD_PAGE_REQUEST_ID if guard else 42
+    runner.retiring_padding_ids.return_value = set() if guard else {owner}
+    control._resident_decoder = lambda: SimpleNamespace(
+        cuda_graph_runner=runner, _buffers=make_dataclass("Buffers", [])()
+    )
+    manager = engine.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
+    manager.layer_offsets = {0: 0} if guard else {}
+    manager.guard_page_index.return_value = 6
+    manager.get_batch_cache_indices.return_value = [[6]]
+    manager.get_buffers.return_value = SimpleNamespace(
+        data_ptr=lambda: 123, shape=(8,), stride=lambda: (1,)
+    )
+    manager.tokens_per_block = 16
+    manager.max_beam_width = 1
+    manager.num_pools = 1
+    manager.impl = MagicMock()
+    manager.impl.get_num_bytes.return_value = 128
+    manager.impl.is_memory_ready.return_value = True
+    manager.impl.is_stats_excluded.return_value = True
+    pool = SimpleNamespace(total=8, free=7, evictable=0)
+    manager.impl.get_storage_statistics.return_value = [pool]
+    manager.index_mapper = MagicMock()
+    manager.index_mapper.size.return_value = 1
+    manager.index_mapper.get_index.return_value = 0
+    manager.index_mapper.num_free_slots.return_value = 3
+    slot = -1 if change in ("missing_live_page", "expired_window_page") else 3
+    manager._stale_block_range.return_value = (0, int(change == "expired_window_page"))
+    owned, table, host_row = [slot], [slot, -1], array("i", [slot, -1])
+    manager.host_kv_cache_block_offsets = {(0, 0, 0): host_row}
+    cache = SimpleNamespace(
+        id=owner,
+        is_active=True,
+        num_committed_tokens=0,
+        capacity=1,
+        history_length=1,
+        num_blocks=1,
+        beam_width=1,
+        get_aggregated_page_indices=lambda group, beam: owned,
+        get_base_page_indices=lambda group, beam: table,
+    )
+    manager.kv_cache_map = {owner: cache}
+    control.profile = CheckpointProfile(profile_digest="a" * 64, cohort_digest="b" * 64, ranks=[0])
+    if change == "missing_live_page":
+        # Agreement between three invalid tables must not establish a capture baseline.
+        with pytest.raises(RuntimeError, match="page table"):
+            control._inventory()
+        assert not queue.can_enqueue_request()
+        return
+    control._baseline = control._inventory()
+    control._phase = CheckpointStep.PREPARE
+    control._source_session_id = "source"
+    if change == "unused_tail":
+        table[1] = 5
+    elif change == "missing_backing":
+        manager.impl.is_memory_ready.return_value = False
+    elif change == "orphan_row":
+        manager.index_mapper.size.return_value += 1
+    elif change == "wrong_owner":
+        cache.id = 41
+    elif change == "suspended":
+        cache.is_active = False
+    elif change == "committed_prefix":
+        cache.num_committed_tokens = 1
+    elif change == "evictable_prefix":
+        pool.evictable = 1
+    elif change == "stale_table":
+        table[0] = 4
+    elif change == "stale_host_row":
+        host_row[0] = 4
+    elif change == "moved_page":
+        owned[0] = table[0] = host_row[0] = 4
+    elif change == "wrong_guard":
+        manager.guard_page_index.return_value = 7
+    elif change == "leaked_page":
+        pool.free -= 1
+    ctx = CheckpointContext(
+        protocol_version=1,
+        operation_id="restore",
+        session_id="destination",
+        session_kind="restore",
+        template_id="template",
+        profile_digest="a" * 64,
+        cohort_digest="b" * 64,
+        expected_state_version=0,
+        time_budget_seconds=1,
+    )
+    message = {
+        "step": "restore",
+        "context": ctx.model_dump(),
+        "remaining_seconds": 1,
+        "source_session_id": "source",
+    }
+    reply = control._run_message(message)
+    assert not queue.can_enqueue_request()
+    if error is None:
+        assert reply["error"] is None
+        assert control._phase is CheckpointStep.RESTORE
+    else:
+        assert error in reply["error"]
+        assert queue.admission_state is RequestAdmissionState.FAILED
+        with pytest.raises(RuntimeError):
+            queue.open_checkpoint_admission("destination")
+        assert not queue.can_enqueue_request()
 
 
 def test_shutdown_retains_resources_while_command_is_active(native_control) -> None:
