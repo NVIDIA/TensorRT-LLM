@@ -2918,7 +2918,7 @@ def test_profiling_failure_releases_resources_and_restores_response_state():
     creator._kv_cache_config = SimpleNamespace(free_gpu_memory_fraction=0.9)
     creator._skip_est = False
     creator._dummy_reqs = []
-    creator._encode_dummy_inputs = Mock(return_value=None)
+    creator._encoder_profile_output = None
     executor = Mock()
     warmup_scope = MagicMock()
     warmup_scope.__exit__.return_value = False
@@ -3570,7 +3570,7 @@ def test_torch_mem_fraction_leaves_headroom_for_lazy_allocations(
             return_value=None if cgroup is None else cgroup * _GiB,
         ),
     ):
-        _adjust_torch_mem_fraction(use_reclaimable_memory=is_v2)
+        fraction = _adjust_torch_mem_fraction(use_reclaimable_memory=is_v2)
     free = raw_free
     if is_v2 and integrated:
         free = raw_free if available is None else min(total, max(raw_free, available * _GiB))
@@ -3579,6 +3579,7 @@ def test_torch_mem_fraction_leaves_headroom_for_lazy_allocations(
     expected = min(total, max(0, reserved + free - min(_GiB, free))) / total
     assert set_fraction.call_args_list[0].args == (1.0,)
     assert set_fraction.call_args_list[1].args == (expected,)
+    assert fraction == expected
     assert 0 <= expected <= 1
     if is_v2 and integrated and available == 20 and cgroup is None:
         # A lazy 4 GiB workspace would exceed the old raw-free cap but fits now.
