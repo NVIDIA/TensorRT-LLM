@@ -115,6 +115,8 @@ class StatePlaneSpec:
                     f"Plane {self.role!r} declares logical_shape={self.logical_shape} without an "
                     "encoding"
                 )
+            if self.logical_shape == self.shape:
+                object.__setattr__(self, "logical_shape", None)
         axis, sections = self.shard.axis, self.shard.sections
         if axis is None:
             if sections:
@@ -436,7 +438,9 @@ def _extract_standard_base_planes(
         len(conv.shape) != 2
         or len(ssm.shape) != 3
         or len(ssm_logical) != 3
+        or conv.shard.axis != 0
         or len(conv.shard.sections) != 3
+        or ssm.shard != PlaneShard(axis=0)
         or ssm_logical[2] < 1
     ):
         raise ValueError(
@@ -503,11 +507,5 @@ def mamba_params_from_recurrent_state_spec(
         _mamba_base_planes(params, "x_b_c"),
         _mamba_base_planes(params, "q_k_v"),
     ):
-        # Accept logical_shape explicitly equal to shape when encoding is set.
-        normalized_ssm = replace(ssm, logical_shape=None) if ssm.logical_shape == ssm.shape else ssm
-        if (conv, normalized_ssm) not in (
-            _mamba_base_planes(params, "x_b_c"),
-            _mamba_base_planes(params, "q_k_v"),
-        ):
-            raise inexpressible
+        raise inexpressible
     return params

@@ -76,11 +76,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.ssm.reset_recurrent_state_rows import (  # noqa: E501
     reset_recurrent_state_rows,
 )
-from tensorrt_llm._torch.models.modeling_utils import (
-    DecoderModel,
-    DecoderModelForCausalLM,
-    resolve_recurrent_state_spec,
-)
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
@@ -1098,15 +1094,14 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
     DecoderModelForCausalLM[Qwen3827BTp1ModelingV2, PretrainedConfig]
 ):
     @staticmethod
-    def get_recurrent_state_spec(
+    def transform_recurrent_state_spec(
+        spec: RecurrentStateSpec,
         pretrained_config: PretrainedConfig,
         *,
         quant_config: QuantConfig | None = None,
-    ) -> RecurrentStateSpec | None:
-        """Declare the physical recurrent-state encoding supported by this target."""
-        spec = resolve_recurrent_state_spec(pretrained_config, quant_config=quant_config)
-        if spec is None:
-            return None
+    ) -> RecurrentStateSpec:
+        """Specialize the SSM plane with this target's packed Q8 storage when int8 is selected."""
+        del quant_config
         ssm_planes = spec.planes_for_role(MambaRole.SSM_STATE)
         if not ssm_planes or any(plane.dtype != torch.int8 for plane in ssm_planes):
             return spec

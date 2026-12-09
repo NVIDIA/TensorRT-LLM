@@ -217,29 +217,33 @@ def validate_and_set_mamba_ssm_cache_dtype(
                                   mamba_ssm_cache_dtype,
                                   mamba_ssm_stochastic_rounding)
 
-    prev_dtype = getattr(config.quant_config, "mamba_ssm_cache_dtype", None)
+    from ..models.modeling_utils import get_model_config_recurrent_state_spec
+    from .kv_cache.mamba_cache_manager.common import MambaRole
+
+    quant_config = config.quant_config
+    if hasattr(quant_config, "model_copy"):
+        candidate_quant = quant_config.model_copy(
+            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
+    else:
+        import copy
+        candidate_quant = copy.copy(quant_config)
+        candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+
+    spec = get_model_config_recurrent_state_spec(config,
+                                                 quant_config=candidate_quant)
+    ssm_planes = (spec.planes_for_role(MambaRole.SSM_STATE)
+                  if spec is not None else ())
+    if any(plane.dtype != mamba_ssm_cache_dtype for plane in ssm_planes):
+        raise ValueError(
+            "SSM state plane dtype differs from the requested cache dtype")
+    if mamba_ssm_cache_dtype == torch.int8 and (not ssm_planes or any(
+            plane.encoding is None for plane in ssm_planes)):
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the model class to "
+            "declare an encoded recurrent-state plane via "
+            "get_recurrent_state_spec or transform_recurrent_state_spec")
+
     config.quant_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
-    try:
-        from ..models.modeling_utils import \
-            get_model_config_recurrent_state_spec
-        from .kv_cache.mamba_cache_manager.common import MambaRole
-
-        spec = get_model_config_recurrent_state_spec(config)
-        ssm_planes = (spec.planes_for_role(MambaRole.SSM_STATE)
-                      if spec is not None else ())
-        if any(plane.dtype != mamba_ssm_cache_dtype for plane in ssm_planes):
-            raise ValueError(
-                "SSM state plane dtype differs from the requested cache dtype")
-        if mamba_ssm_cache_dtype == torch.int8 and (not ssm_planes or any(
-                plane.encoding is None for plane in ssm_planes)):
-            raise ValueError(
-                "mamba_ssm_cache_dtype='int8' requires the model class to "
-                "declare an encoded recurrent-state plane via "
-                "get_recurrent_state_spec")
-    except Exception:
-        config.quant_config.mamba_ssm_cache_dtype = prev_dtype
-        raise
-
     config.quant_config.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
     config.quant_config.mamba_ssm_philox_rounds = mamba_ssm_philox_rounds
 

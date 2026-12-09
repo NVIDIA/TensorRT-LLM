@@ -1043,6 +1043,31 @@ class Runner:
             "NVFP4": tensorrt_llm.bindings.DataType.NVFP4,
             None: torch_dtype_to_binding(config.torch_dtype),
         }[model_config.quant_config.kv_cache_quant_algo]
+
+        def _resolve_benchmark_state_layout(
+            *,
+            mamba_layer_mask: list[bool],
+            layer_mask: list[bool],
+            layout_spec_config,
+            conv_state_layout: Literal["x_b_c", "q_k_v"],
+        ):
+            recurrent_state_spec = model_config.get_recurrent_state_spec()
+            if recurrent_state_spec is None:
+                raise ValueError(
+                    f"Model config {type(config).__name__} "
+                    f"(architectures={getattr(config, 'architectures', None)!r}) "
+                    "does not declare a recurrent state spec"
+                )
+            return resolve_mamba_state_layout(
+                recurrent_state_spec,
+                mapping,
+                mamba_layer_mask=mamba_layer_mask,
+                full_attention_layer_mask=layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=layout_spec_config,
+                conv_state_layout=conv_state_layout,
+            )
+
         # Hybrids below also carry MLA fields, but only some of their layers
         # are MLA, so the pure-MLA route must exclude them.
         if is_mla(config) and not is_hybrid_linear(config):
@@ -1082,20 +1107,10 @@ class Runner:
                 for i in range(text_config.num_hidden_layers)
             ]
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                recurrent_state_spec = model_config.get_recurrent_state_spec()
-                if recurrent_state_spec is None:
-                    raise ValueError(
-                        f"Model config {type(config).__name__} "
-                        f"(architectures={getattr(config, 'architectures', None)!r}) "
-                        "does not declare a recurrent state spec"
-                    )
-                state_layout = resolve_mamba_state_layout(
-                    recurrent_state_spec,
-                    mapping,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
-                    full_attention_layer_mask=layer_mask,
-                    max_batch_size=max_batch_size,
-                    spec_config=spec_config,
+                    layer_mask=layer_mask,
+                    layout_spec_config=spec_config,
                     conv_state_layout="q_k_v",
                 )
                 kv_cache_manager = kv_cache_manager_cls(
@@ -1172,20 +1187,10 @@ class Runner:
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                recurrent_state_spec = model_config.get_recurrent_state_spec()
-                if recurrent_state_spec is None:
-                    raise ValueError(
-                        f"Model config {type(config).__name__} "
-                        f"(architectures={getattr(config, 'architectures', None)!r}) "
-                        "does not declare a recurrent state spec"
-                    )
-                state_layout = resolve_mamba_state_layout(
-                    recurrent_state_spec,
-                    mapping,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
-                    full_attention_layer_mask=layer_mask,
-                    max_batch_size=max_batch_size,
-                    spec_config=None,
+                    layer_mask=layer_mask,
+                    layout_spec_config=None,
                     conv_state_layout="x_b_c",
                 )
                 kv_cache_manager = kv_cache_manager_cls(
@@ -1240,20 +1245,10 @@ class Runner:
             num_mamba_layers = sum(mamba_layer_mask)
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                recurrent_state_spec = model_config.get_recurrent_state_spec()
-                if recurrent_state_spec is None:
-                    raise ValueError(
-                        f"Model config {type(config).__name__} "
-                        f"(architectures={getattr(config, 'architectures', None)!r}) "
-                        "does not declare a recurrent state spec"
-                    )
-                state_layout = resolve_mamba_state_layout(
-                    recurrent_state_spec,
-                    mapping,
+                state_layout = _resolve_benchmark_state_layout(
                     mamba_layer_mask=mamba_layer_mask,
-                    full_attention_layer_mask=layer_mask,
-                    max_batch_size=max_batch_size,
-                    spec_config=None,
+                    layer_mask=layer_mask,
+                    layout_spec_config=None,
                     conv_state_layout="q_k_v",
                 )
                 kv_cache_manager = kv_cache_manager_cls(

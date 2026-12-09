@@ -382,7 +382,8 @@ def validate_kimi_kda_state_dtype(config,
     elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
         raise ValueError(
             "GLM5-next KDA recurrent-state cache supports float32 only; "
-            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}.")
+            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
+            "Use 'auto' or 'float32'.")
 
 
 def resolve_vocab_size(config) -> Optional[int]:

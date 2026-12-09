@@ -83,6 +83,13 @@ class MambaLayerCache:
         return type(self)(**values)
 
 
+def _plane_bytes(shape: tuple[int, ...], dtype: torch.dtype | None) -> int:
+    """Return total byte size of one plane slot, or 0 if empty/untyped."""
+    if not shape or dtype is None:
+        return 0
+    return math.prod(shape) * dtype.itemsize
+
+
 @dataclass(frozen=True, kw_only=True)
 class MambaBaseGeometry:
     """Single-rank per-layer base recurrent-state geometry derived from a declaration."""
@@ -107,15 +114,11 @@ class MambaBaseGeometry:
 
     @property
     def conv_bytes(self) -> int:
-        if not self.conv_state_shape or self.conv_state_dtype is None:
-            return 0
-        return math.prod(self.conv_state_shape) * self.conv_state_dtype.itemsize
+        return _plane_bytes(self.conv_state_shape, self.conv_state_dtype)
 
     @property
     def ssm_bytes(self) -> int:
-        if not self.ssm_state_shape or self.ssm_state_dtype is None:
-            return 0
-        return math.prod(self.ssm_state_shape) * self.ssm_state_dtype.itemsize
+        return _plane_bytes(self.ssm_state_shape, self.ssm_state_dtype)
 
     @property
     def base_state_bytes_per_layer(self) -> int:
@@ -132,6 +135,7 @@ class MambaBaseGeometry:
         state_index_capacity: int = 0,
         spec_config: object | None = None,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
+        attention_layer_mask: Sequence[bool] | None = None,
     ) -> "MambaStateLayout":
         """Build a pre-allocation :class:`MambaStateLayout` carrying this geometry."""
         conv_state_dtype = (
@@ -139,6 +143,9 @@ class MambaBaseGeometry:
         )
         return MambaStateLayout(
             layer_mask=tuple(layer_mask),
+            attention_layer_mask=(
+                tuple(attention_layer_mask) if attention_layer_mask is not None else None
+            ),
             pp_layers=tuple(pp_layers),
             mamba_pp_layers=tuple(mamba_pp_layers),
             mapping=mapping,
@@ -196,6 +203,7 @@ class MambaStateLayout:
     state_index_capacity: int
     slot_capacity: int | None
     spec_config: object | None
+    attention_layer_mask: tuple[bool, ...] | None = None
     conv_section_dims: tuple[int, ...] = field(default_factory=tuple)
     conv_state_layout: Literal["x_b_c", "q_k_v"] | None = "x_b_c"
     global_n_groups: int | None = None
@@ -203,15 +211,11 @@ class MambaStateLayout:
 
     @property
     def conv_bytes(self) -> int:
-        if not self.conv_state_shape or self.conv_state_dtype is None:
-            return 0
-        return math.prod(self.conv_state_shape) * self.conv_state_dtype.itemsize
+        return _plane_bytes(self.conv_state_shape, self.conv_state_dtype)
 
     @property
     def ssm_bytes(self) -> int:
-        if not self.ssm_state_shape or self.ssm_state_dtype is None:
-            return 0
-        return math.prod(self.ssm_state_shape) * self.ssm_state_dtype.itemsize
+        return _plane_bytes(self.ssm_state_shape, self.ssm_state_dtype)
 
     @property
     def base_state_bytes_per_layer(self) -> int:
@@ -354,6 +358,20 @@ def _get_num_cuda_graph_padding_dummy_slots(
     # The second dummy of a ragged graph verifies a window one token longer.
     variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1
     return variants * len(runtime_draft_lengths)
+
+
+def _num_reserved_dummy_slots(
+    spec_config: DecodingBaseConfig | None,
+    max_batch_size: int,
+    mapping: Mapping,
+    num_reserved_index_slots: int = 0,
+) -> int:
+    """Return the reserved recurrent-state dummy slot count for one rank."""
+    return max(
+        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size)
+        + int(mapping.enable_attention_dp),
+        num_reserved_index_slots,
+    )
 
 
 class MambaRole:
@@ -824,10 +842,8 @@ def _resolve_layout_from_base_planes(
         mamba_pp_layers = [
             idx for idx in pp_layers if idx < len(mamba_layer_mask) and mamba_layer_mask[idx]
         ]
-    num_reserved_dummy_slots = max(
-        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size)
-        + int(mapping.enable_attention_dp),
-        num_reserved_index_slots,
+    num_reserved_dummy_slots = _num_reserved_dummy_slots(
+        spec_config, max_batch_size, mapping, num_reserved_index_slots
     )
     if mamba_pp_layers:
         geometry = _resolve_base_geometry_from_planes(
@@ -852,6 +868,7 @@ def _resolve_layout_from_base_planes(
 
     return geometry.to_layout(
         layer_mask=mamba_layer_mask,
+        attention_layer_mask=full_attention_layer_mask,
         pp_layers=pp_layers,
         mamba_pp_layers=mamba_pp_layers,
         mapping=mapping,

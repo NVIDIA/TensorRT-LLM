@@ -84,10 +84,10 @@ from .common import (
     MambaState,
     MambaStateLayout,
     _estimate_mamba_hybrid_cache_cost,
-    _get_num_cuda_graph_padding_dummy_slots,
     _mamba_effective_tp_size,
     _mamba_regular_snapshot_interval,
     _mamba_snapshot_rule_counts,
+    _num_reserved_dummy_slots,
     _PrefixReuseDiagnostics,
     _resolve_layout_from_base_planes,
 )
@@ -230,7 +230,20 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         **kwargs: Any,
     ) -> None:
-        """See the class docstring."""
+        """Initialize the hybrid V2 cache manager.
+
+        Args:
+            mamba_params: Legacy recurrent geometry parameters. Mutually exclusive with
+                ``state_layout``. When ``mamba_layer_mask`` is ``None``, target masks come from
+                ``mamba_params`` (with ``layer_mask`` defaulting to
+                ``mamba_params.target_full_attention_layer_mask``).
+            state_layout: Pre-resolved rank-local recurrent layout from
+                :func:`resolve_mamba_state_layout`. Mutually exclusive with ``mamba_params``.
+                When ``layer_mask`` is omitted, defaults to ``state_layout.attention_layer_mask``
+                if present; otherwise ``layer_mask`` is required.
+            conv_state_layout: Convolution channel section order (``"x_b_c"`` or ``"q_k_v"``).
+                When ``None``, uses ``state_layout.conv_state_layout`` if set, else ``"x_b_c"``.
+        """
         if (state_layout is None) == (mamba_params is None):
             raise ValueError(
                 "MambaHybridCacheManagerV2 requires exactly one of 'state_layout' or 'mamba_params'"
@@ -266,6 +279,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 raise ValueError(
                     "state_layout.mapping must match mapping passed to MambaHybridCacheManagerV2"
                 )
+            if _mamba_effective_tp_size(state_layout.mapping) != _mamba_effective_tp_size(mapping):
+                raise ValueError(
+                    "state_layout.mapping and mapping must have the same mamba effective TP size"
+                )
             if state_layout.max_batch_size != max_batch_size:
                 raise ValueError(
                     f"state_layout.max_batch_size ({state_layout.max_batch_size}) must match "
@@ -274,7 +291,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if mamba_layer_mask is not None and tuple(mamba_layer_mask) != state_layout.layer_mask:
                 raise ValueError("mamba_layer_mask does not match state_layout.layer_mask")
             resolved_mamba_mask = list(state_layout.layer_mask)
-            resolved_layer_mask = None if layer_mask is None else list(layer_mask)
+            if layer_mask is not None:
+                resolved_layer_mask = list(layer_mask)
+            elif state_layout.attention_layer_mask is not None:
+                resolved_layer_mask = list(state_layout.attention_layer_mask)
+            else:
+                raise ValueError(
+                    "layer_mask is required when state_layout does not carry attention_layer_mask"
+                )
         elif mamba_layer_mask is None:
             resolved_mamba_mask = list(mamba_params.mamba_layer_mask)
             resolved_layer_mask = (
@@ -323,15 +347,20 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._page_pruned_tokens_total = 0
         self._branch_snapshots_taken_total = 0
         self._branch_snapshots_skipped_total: Dict[str, int] = {}
-        num_cuda_graph_padding_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-            spec_config, max_batch_size
-        )
         num_reserved_index_slots = kwargs.pop("num_reserved_index_slots", 0)
+        layout_reserved_slots = (
+            max(0, state_layout.state_index_capacity - state_layout.max_batch_size)
+            if state_layout is not None
+            else 0
+        )
         # Every reserved index slot holds a dummy request, which needs a recurrent
-        # state: reserve the larger of this manager's dummies and the caller's count.
-        self._num_reserved_dummy_slots = max(
-            num_cuda_graph_padding_dummy_slots + int(mapping.enable_attention_dp),
-            num_reserved_index_slots,
+        # state: reserve the largest of this manager's dummies, the layout's
+        # pre-resolved reservation, and the caller's explicit count.
+        self._num_reserved_dummy_slots = _num_reserved_dummy_slots(
+            spec_config,
+            max_batch_size,
+            mapping,
+            max(num_reserved_index_slots, layout_reserved_slots),
         )
 
         self.pp_layers, _ = get_pp_layers(
@@ -390,6 +419,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._state_layout = replace(
                 state_layout,
                 layer_mask=tuple(self._mamba_layer_mask),
+                attention_layer_mask=tuple(full_attention_layer_mask),
                 pp_layers=tuple(self.pp_layers),
                 mamba_pp_layers=tuple(self.mamba_pp_layers),
                 state_index_capacity=(max_batch_size + self._num_reserved_dummy_slots),
@@ -422,14 +452,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if self.local_num_mamba_layers > 0:
             if self.ssm_state_dtype == torch.int8 and self.ssm_state_encoding is None:
                 raise ValueError("An int8 SSM pool requires a target-declared state encoding")
-            if self.ssm_state_dtype == torch.int8 and (
+            if self.ssm_state_encoding is not None and (
                 spec_config is not None
                 or kwargs.get("is_disagg", False)
                 or resolved_conv_layout != "q_k_v"
             ):
                 raise NotImplementedError(
-                    "mamba_ssm_cache_dtype=int8 supports only Gated-DeltaNet models without "
-                    "speculative decoding or disaggregated serving"
+                    "Encoded SSM state storage (e.g. mamba_ssm_cache_dtype=int8) supports only "
+                    "Gated-DeltaNet models without speculative decoding or disaggregated serving"
                 )
         self._n_groups_per_rank = self._state_layout.n_groups_per_rank
         self._global_n_groups = (
@@ -602,9 +632,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         layers are charged for it here, and the subclass charges its draft layers.
         """
         spec_config = kwargs.get("spec_config")
-        num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
-            spec_config, max_batch_size
-        ) + int(mapping.enable_attention_dp)
+        num_reserved_dummy_slots = _num_reserved_dummy_slots(spec_config, max_batch_size, mapping)
         attention_slope_override, attention_intercept, attention_page_bytes_override = (
             cls._estimate_attention_cache_cost(
                 model_config,
@@ -1088,8 +1116,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             while low + 1 < high:
                 mid = (low + high) // 2
                 self.max_batch_size = mid
-                dummy_slots = _get_num_cuda_graph_padding_dummy_slots(self.spec_config, mid)
-                self._num_reserved_dummy_slots = dummy_slots + int(self.mapping.enable_attention_dp)
+                self._num_reserved_dummy_slots = _num_reserved_dummy_slots(
+                    self.spec_config, mid, self.mapping
+                )
                 if self._minimum_live_gpu_quota() <= gpu_quota:
                     low = mid
                 else:

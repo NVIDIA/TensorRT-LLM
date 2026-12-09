@@ -1275,6 +1275,65 @@ def test_pcg_fx_fallback_policy_is_model_specific(
             assert model.model is compiled
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("declares_state", [False, True])
+def test_init_from_model_overlap_headroom_reads_target_recurrent_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+    declares_state: bool,
+) -> None:
+    """Overlap headroom must honor a modeling_v2_target's recurrent-state declaration."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    spec = (
+        RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+        if declares_state
+        else None
+    )
+    target = type(
+        "Target",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+    )
+    model_config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            architectures=["UnregisteredDummyForCausalLM"],
+            num_hidden_layers=1,
+            torch_dtype=torch.bfloat16,
+        ),
+        modeling_v2_target=target,
+    )
+    engine = object.__new__(ModelEngine)
+    engine.enable_in_graph_sampling = False
+    engine.mapping = Mapping()
+    engine.batch_size = 4
+    engine.max_beam_width = 1
+    engine.llm_args = SimpleNamespace(
+        disable_overlap_scheduler=False,
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        scheduler_config=SimpleNamespace(gen_preemption=None),
+    )
+    engine.model = SimpleNamespace(model_config=model_config)
+    monkeypatch.setattr(
+        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
+    )
+    monkeypatch.setattr(
+        model_engine_module,
+        "prepare_loaded_model",
+        Mock(side_effect=RuntimeError("headroom checked")),
+    )
+
+    with pytest.raises(RuntimeError, match="headroom checked"):
+        engine._init_from_model()
+
+    assert engine.enable_overlap_headroom is (not declares_state)
+    assert engine.max_num_seq_slots == (4 if declares_state else 8)
+
+
 class TestWarmupCleanup(unittest.TestCase):
     @pytest.mark.cpu_only
     def test_allreduce_tuning_uses_resolved_token_budget(self) -> None:

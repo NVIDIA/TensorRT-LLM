@@ -40,9 +40,9 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config`, and invalidates automatically when `pretrained_config`, `quant_config`, `mamba_ssm_cache_dtype`, `modeling_v2_target`, `architectures`, `torch_dtype`, or `num_hidden_layers` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` (applying `modeling_v2_target.transform_recurrent_state_spec` if defined), and invalidates automatically when `pretrained_config`, `quant_config`, `modeling_v2_target`, or any field tracked by `_recurrent_spec_cache_fingerprint` changes |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
-| Legacy cache parameters (V1 managers, replay estimation, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
+| Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
 | Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_engine.py` and `py_executor_creator.py` |
 | Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
@@ -96,10 +96,12 @@ Rules:
   `local_sections(num_shards)` give one rank's physical storage part, where `num_shards` is
   `mamba_effective_tp_size(mapping)`. A sharded axis that the ranks cannot split evenly is an
   error.
-- **Packed target storage.** A model class (including a `modeling_v2` target) whose kernels pack a
+- **Packed target storage.** A model class (or a `modeling_v2` target) whose kernels pack a
   plane into a different physical shape (for example quantized int16 codes with inline fp32 row
   scales in an `int8` buffer) implements `get_recurrent_state_spec(pretrained_config, *,
-  quant_config=None)` and transforms the base declaration with `spec.with_plane_storage(...)`.
+  quant_config=None)` — or, for a `modeling_v2` target that avoids calling V1 model code,
+  `transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None)` — and transforms
+  the base declaration with `spec.with_plane_storage(...)`.
   `StatePlaneSpec.shape` and `local_shape` stay the real buffer geometry while
   `effective_logical_shape` retains the unpacked dimensions for group/section checks.
 - **Dtypes follow the quantization config.** The SSM dtype comes from

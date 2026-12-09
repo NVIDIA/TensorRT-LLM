@@ -1436,23 +1436,42 @@ def _resolve_model_config_recurrent_state_spec(
 ) -> Optional['RecurrentStateSpec']:
     """Resolve ``RecurrentStateSpec`` for a config, preferring a target's own declaration.
 
-    If ``target`` (e.g. ``model_config.modeling_v2_target``) declares a non-``None``
-    ``get_recurrent_state_spec``, that declaration wins; otherwise fall back to the
-    architecture class registered for ``pretrained_config``.
+    Resolution order:
+    1. If ``target`` (e.g. ``model_config.modeling_v2_target``) declares a non-``None``
+       ``get_recurrent_state_spec``, that declaration wins.
+    2. Otherwise resolve from the architecture class registered for ``pretrained_config``.
+    3. If that base spec is non-``None`` and ``target`` defines
+       ``transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None)``,
+       apply it so a ``modeling_v2`` target can specialize plane storage without calling
+       Modeling V1 model code directly.
     """
+    from ..recurrent_state_spec import RecurrentStateSpec
+
     if isinstance(target, type):
         target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
         if target_get_spec is not None:
             spec = target_get_spec(pretrained_config, quant_config=quant_config)
             if spec is not None:
-                from ..recurrent_state_spec import RecurrentStateSpec
                 if not isinstance(spec, RecurrentStateSpec):
                     raise TypeError(
                         "get_recurrent_state_spec must return RecurrentStateSpec or None"
                     )
                 return spec
-    return resolve_recurrent_state_spec(pretrained_config,
+    spec = resolve_recurrent_state_spec(pretrained_config,
                                         quant_config=quant_config)
+    if spec is not None and isinstance(target, type):
+        transform = getattr(target, 'transform_recurrent_state_spec', None)
+        if transform is not None:
+            transformed = transform(spec,
+                                    pretrained_config,
+                                    quant_config=quant_config)
+            if transformed is not None:
+                if not isinstance(transformed, RecurrentStateSpec):
+                    raise TypeError(
+                        "transform_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return transformed
+    return spec
 
 
 def get_model_config_recurrent_state_spec(

@@ -2729,9 +2729,9 @@ class ModelConfig(Generic[TConfig]):
         """Return the cached recurrent-state declaration for this config.
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
-        and invalidated whenever ``pretrained_config``, ``quant_config``, or
-        ``modeling_v2_target`` changes or mutates in place on declaration-relevant
-        fields.
+        and invalidated whenever ``pretrained_config``, ``quant_config``,
+        ``modeling_v2_target``, or any field tracked by
+        ``_recurrent_spec_cache_fingerprint`` changes.
         """
         pretrained = self.pretrained_config
         quant = self.quant_config
@@ -2755,9 +2755,34 @@ class ModelConfig(Generic[TConfig]):
         """Whether this model's architecture declares recurrent state."""
         return self.get_recurrent_state_spec() is not None
 
-    def _recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
-        """Return the cached declaration; retained for internal callers."""
-        return self.get_recurrent_state_spec()
+
+_RECURRENT_SPEC_FINGERPRINT_FIELDS = (
+    "architectures",
+    "model_type",
+    "torch_dtype",
+    "dtype",
+    "mamba_ssm_cache_dtype",
+    "num_hidden_layers",
+    "hybrid_override_pattern",
+    "ssm_state_size",
+    "conv_kernel",
+    "mamba_num_heads",
+    "n_groups",
+    "mamba_head_dim",
+    "layer_types",
+    "full_attention_interval",
+    "linear_key_head_dim",
+    "linear_conv_kernel_dim",
+    "linear_num_value_heads",
+    "linear_num_key_heads",
+    "linear_value_head_dim",
+    "linear_attn_config",
+    "ple_layer_ids",
+    "hc_count",
+    "hidden_size",
+    "ple_conv_kernel_size",
+    "ngram_size",
+)
 
 
 def _freeze_fingerprint_value(value: Any) -> Any:
@@ -2785,17 +2810,9 @@ def _recurrent_spec_cache_fingerprint(
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return (
-            _freeze_fingerprint_value(getattr(cfg, "architectures", None)),
-            getattr(cfg, "torch_dtype", None),
-            getattr(cfg, "dtype", None),
-            getattr(cfg, "mamba_ssm_cache_dtype", None),
-            getattr(cfg, "num_hidden_layers", None),
-            _freeze_fingerprint_value(
-                getattr(cfg, "hybrid_override_pattern", None)),
-            _freeze_fingerprint_value(getattr(cfg, "layer_types", None)),
-            _freeze_fingerprint_value(getattr(cfg, "linear_attn_config", None)),
-        )
+        return tuple(
+            _freeze_fingerprint_value(getattr(cfg, field_name, None))
+            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
     return (
         getattr(quant_config, "mamba_ssm_cache_dtype", None)

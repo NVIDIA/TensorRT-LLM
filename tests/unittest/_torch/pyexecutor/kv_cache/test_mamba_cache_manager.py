@@ -1251,23 +1251,24 @@ def _capture_nemotron_manager_kwargs(
     if nested_vocab_size:
         config.llm_config = SimpleNamespace(vocab_size=config.vocab_size)
         config.vocab_size = None
-    mamba_params = MambaKVCacheParams(
-        state_size=8,
-        conv_kernel=4,
-        num_heads=4,
-        n_groups=1,
-        head_dim=8,
-        mamba_layer_mask=[True, False],
-        target_full_attention_layer_mask=[False, True],
-        num_mamba_layers=1,
-        num_draft_layers=0,
-        dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_cache_dtype,
-    )
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
-        lambda *args, **kwargs: mamba_params,
-    )
+    if not issubclass(manager_cls, MambaHybridCacheManagerV2):
+        mamba_params = MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_cache_dtype,
+        )
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
+            lambda *args, **kwargs: mamba_params,
+        )
     manager = _create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=target_cls,
@@ -1305,6 +1306,7 @@ def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is False
+        assert captured["state_layout"].ssm_state_dtype == torch.bfloat16
         assert captured["vocab_size"] == 131072
         # The manager tells its draft layers apart by the model's layer count.
         assert captured["pretrained_config"] is config
@@ -1328,6 +1330,7 @@ def test_nemotron_factory_keeps_rounding_seeds_on_an_fp16_ssm_cache(monkeypatch,
     if manager_cls is NemotronHybridCacheManager:
         assert isinstance(manager, NemotronHybridCacheManager)
         assert manager._mamba_ssm_stochastic_rounding is True
+        assert captured["state_layout"].ssm_state_dtype == torch.float16
     else:
         assert captured["mamba_ssm_stochastic_rounding"] is True
 

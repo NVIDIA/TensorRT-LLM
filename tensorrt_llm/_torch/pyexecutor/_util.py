@@ -5156,13 +5156,8 @@ def _create_kv_cache_manager(
                 **manager_extra_kwargs,
             )
         else:
-            mamba_params = (extract_mamba_kv_cache_params(
-                _model_config, spec_config=spec_config) if _model_config
-                            is not None else extract_mamba_kv_cache_params(
-                                config,
-                                spec_config=spec_config,
-                                quant_config=quant_config,
-                            ))
+            mamba_params = extract_mamba_kv_cache_params(
+                _model_config, spec_config=spec_config)
             mamba_layer_mask, full_attention_layer_mask = (
                 _get_mamba_cache_layer_masks(
                     mamba_params,

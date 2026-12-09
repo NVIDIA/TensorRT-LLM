@@ -2122,8 +2122,11 @@ class TestInt8RecurrentStatePool:
         )
 
         target = self._encoded_target(dtype=torch.float32)
+        config = self._model_config(target)
+        config.quant_config.mamba_ssm_cache_dtype = torch.float32
         with pytest.raises(ValueError, match="plane dtype"):
-            validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
+            validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
     def test_the_legacy_python_manager_refuses_int8(self) -> None:
         """Only the V2 hybrid manager lays out the int8 pool; the guard runs before any
