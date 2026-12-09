@@ -1523,11 +1523,23 @@ def test_await_response_helper_ignores_the_env_without_ipc_queues(
     assert helper.serve_engine_wire_mode == "off"
 
 
-def _uncarried_cases() -> list[tuple[str, dict[str, object], dict[str, object]]]:
+def _uncarried_cases() -> list[object]:
+    import torch
+
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    # Full rows, and the identity-only form a generation-only disaggregated
+    # request carries.
+    _, rows = build_prompt_embeds(None, torch.ones(3, 4))
     return [
         ("exclude_input_from_output", dict(exclude_input_from_output=False), {}),
         ("watermarking", dict(watermarking=False), {}),
         ("prompt_adapter_request", {}, dict(prompt_adapter_request=types.SimpleNamespace(id=1))),
+        pytest.param(("prompt_embeds", {}, dict(prompt_embeds=rows)), id="prompt_embeds_rows"),
+        pytest.param(
+            ("prompt_embeds", {}, dict(prompt_embeds=rows.identity_only())),
+            id="prompt_embeds_identity_only",
+        ),
     ]
 
 

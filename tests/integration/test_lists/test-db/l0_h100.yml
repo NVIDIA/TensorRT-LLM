@@ -120,6 +120,7 @@ l0_h100:
   - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_modeling_whisper.py
   - unittest/_torch/modeling/test_gemma4_unified.py
+  - unittest/_torch/modeling/test_prompt_embeds_model_forward.py
   - unittest/_torch/modeling/test_modeling_deepseekv3.py
   - unittest/_torch/modeling/test_modeling_deepseekv32.py
   - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_sanity
@@ -423,6 +424,10 @@ l0_h100:
   # SM90 runs of the SM-agnostic MoE checks that pre-merge runs on B200 (l0_b200).
   - unittest/_torch/moe/test_moe_load_balancer.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
+  # SM90 runs of the GVR Top-K grid cases outside PRE_MERGE_CELLS; the cells run in the
+  # kernels/parallel pre_merge entry. test_indexer_topk.py needs no entry: its other cases
+  # skip on SM90.
+  - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
   # Documentation link validation (CPU-only, no GPU needed)
   - test_doc.py::test_http_url_validity
   - test_doc.py::test_relative_path_validity

@@ -225,7 +225,7 @@ Omit `quant_attention_config` to use the same backend for unquantized FP16 or BF
 
 **Requirements and behavior.**
 
-- Quantized cuDNN attention requires an SM100, SM103 or SM107 GPU.
+- Quantized cuDNN attention runs on SM100, SM103, and SM107 Blackwell GPUs (`fp8` and `mxfp8`) and on SM120 GPUs such as RTX PRO 6000 Blackwell (per-tensor `fp8` only; MXFP8 is not validated on SM120). On SM120 the backend uses the cuDNN Frontend FROST FP8 engine (cuDNN Frontend 1.28 or later), which Frontend gates behind `CUDNN_FRONTEND_ENABLE_FROST_ENGINES`. The backend sets that variable only while it builds the FP8 attention graph and restores it afterwards. If you set it yourself to a truthy value, your value is kept; setting it to `0` makes the backend raise an error. FROST compiles its kernels the first time an attention shape is seen, so the first request at a new shape is much slower (about 457 s versus 42 s in a Wan2.2 test on RTX PRO 6000); later requests run at full speed. The `modeling_v2` cuDNN runner (`TLLM_VISUALGEN_MODELING2_H3=1`) does not yet have this SM120 handling and still requires SM100, SM103, or SM107.
 - The cuDNN backend requires cuDNN 9.1 or later. MXFP8 additionally requires cuDNN 9.21 or later.
 - Quantized attention supports head dimensions of 32, 64, 96, and 128.
 - Self-attention, cross-attention, MHA, GQA, MQA, full attention, and causal attention are supported. Key padding masks are not supported.

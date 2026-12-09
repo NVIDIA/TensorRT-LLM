@@ -655,7 +655,7 @@ class HcDecodeTcFirstKernel:
             # Every load is consumed before the exit barrier, so none is in flight when the
             # peers exit.
             live = cutlass.Int32(0)
-            if local < per and f < total:
+            if local < per and f < total and nt * self.bn + col < self.n_cols:
                 live = cutlass.Int32(1)
             for j in cutlass.range_constexpr(self.ks):
                 vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
@@ -666,9 +666,10 @@ class HcDecodeTcFirstKernel:
         for it in cutlass.range_constexpr(self.red_iters):
             local = tidx + it * nthr
             f = base + local
-            if local < per and f < total:
-                row = f // self.bn
-                col = f - row * self.bn
+            fs = cutlass.min(f, total - 1)
+            row = fs // self.bn
+            col = fs - row * self.bn
+            if local < per and f < total and nt * self.bn + col < self.n_cols:
                 n = nt * self.bn + col
                 acc = vals[it * self.ks]
                 if cutlass.const_expr(self.ss is None):
@@ -1147,7 +1148,7 @@ class HcDecodeTcFirstRowsNKernel:
             # the loop below): every load is consumed before the exit barrier, so none is in
             # flight when the peers exit.
             live = cutlass.Int32(0)
-            if local < per and f < total:
+            if local < per and f < total and col < m:
                 live = cutlass.Int32(1)
             for j in cutlass.range_constexpr(self.ks):
                 vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
@@ -1158,9 +1159,10 @@ class HcDecodeTcFirstRowsNKernel:
         for it in cutlass.range_constexpr(self.red_iters):
             local = tidx + it * nthr
             f = base + local
-            if local < per and f < total:
-                row = f // self.bn
-                col = f - row * self.bn
+            fs = cutlass.min(f, total - 1)
+            row = fs // self.bn
+            col = fs - row * self.bn
+            if local < per and f < total and col < m:
                 n = row0 + row  # rows-on-N: the weight row; `col` is the normed row
                 acc = vals[it * self.ks]
                 if cutlass.const_expr(self.ss is None):
