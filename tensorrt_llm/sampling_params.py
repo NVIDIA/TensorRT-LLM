@@ -42,6 +42,21 @@ _GENERATION_CONFIG_SAMPLING_FIELDS = frozenset(
         "top_p",
     }
 )
+# The request-supplied fields recorded on SamplingParams: those the generation
+# config can fill in, plus fields an external serving engine request carries.
+_RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
+    {
+        "beam_search_diversity_rate",
+        "frequency_penalty",
+        "logprobs_mode",
+        "presence_penalty",
+        "prompt_ignore_length",
+        "seed",
+        "top_p_decay",
+        "top_p_min",
+        "top_p_reset_ids",
+    }
+)
 
 
 def validate_thinking_token_budget(value: Optional[Union[int, float, bool]]) -> Optional[int]:
@@ -494,8 +509,8 @@ class SamplingParams:
             raise ValueError("logprobs_simple_format is not supported with beam search")
 
     def _set_request_provided_fields(self, field_names: Iterable[str]) -> None:
-        """Record sampler fields explicitly supplied by a serving request."""
-        self._request_provided_fields = frozenset(field_names) & _GENERATION_CONFIG_SAMPLING_FIELDS
+        """Record which sampler fields a serving request explicitly supplied."""
+        self._request_provided_fields = frozenset(field_names) & _RECORDED_REQUEST_FIELDS
 
     def _apply_generation_config_defaults(self, generation_config: Mapping[str, Any]) -> None:
         """Apply compatible model defaults without overriding request values."""

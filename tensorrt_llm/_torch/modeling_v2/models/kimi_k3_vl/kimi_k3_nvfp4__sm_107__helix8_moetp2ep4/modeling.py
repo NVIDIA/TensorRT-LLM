@@ -111,6 +111,7 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import HelixCpMnnvlMemory, Mnn
 from tensorrt_llm._torch.distributed.ops import use_mnnvl_fabric_handle
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
@@ -131,6 +132,7 @@ from tensorrt_llm._torch.utils import (
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -7707,6 +7709,12 @@ class KimiK3Sm107Helix8CacheManager(KimiK3Sm107CacheManager):
     STATE_INDEX_UPLOAD_KERNEL: ClassVar[bool] = True
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable prefill CUDA graphs (``eager_on_graph`` around KDA and MLA cores)."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Nvfp4Sm107Helix8Moetp2ep4(KimiK3Sm107ForConditionalGeneration):
     """Kimi K3 NVFP4 on SM107, helix8_moetp2ep4."""
 

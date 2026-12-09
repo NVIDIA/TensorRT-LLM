@@ -43,6 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -1462,6 +1464,9 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
         return tokenizer.apply_chat_template(
