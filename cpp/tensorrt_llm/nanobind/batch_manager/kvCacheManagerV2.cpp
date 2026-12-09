@@ -4265,7 +4265,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "SsmLifeCycle (recurrent state; region_index is set for a region; reuse_policy).")
         .def(
             "transfer_blocks",
-            [](kv::KvCacheManager&, std::vector<std::shared_ptr<kv::KvCache>> const& kvCaches,
+            [](kv::KvCacheManager& self, std::vector<std::shared_ptr<kv::KvCache>> const& kvCaches,
                 std::vector<std::vector<int>> const& blocks, int dstLevel,
                 std::optional<std::vector<int>> layerGroupIds, bool evictDestination)
             {
@@ -4273,6 +4273,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 caches.reserve(kvCaches.size());
                 for (auto const& kvCache : kvCaches)
                 {
+                    if (!kvCache || &kvCache->manager() != &self)
+                    {
+                        throw std::invalid_argument(
+                            "transfer_blocks: every KvCache must belong to this KVCacheManager");
+                    }
                     caches.push_back(kvCache.get());
                 }
                 auto const ordinals = toBlockOrdinalLists(blocks);
@@ -4319,32 +4324,45 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 static constexpr char const* kCauses[]
                     = {"PRESSURE", "ALGORITHM", "RETURN", "PREFETCH", "FALL_THROUGH"};
                 static_assert(std::size(kCauses) == kv::kNumMoveCauses);
-                auto const& storage = self.storage();
-                // Plain counters read without the manager lock, as migration_op_pages.
-                nb::list moved;
-                nb::list dropped;
-                for (kv::LayerGroupId layerGroup{0}; layerGroup < storage.numLifeCycles(); ++layerGroup)
+                std::vector<std::tuple<int, int, int, char const*, uint64_t>> movedSnap;
+                std::vector<std::tuple<int, int, uint64_t>> droppedSnap;
                 {
-                    for (kv::CacheLevel src{0}; src < storage.numCacheLevels(); ++src)
+                    nb::gil_scoped_release release;
+                    auto const apiLock = self.lockShared();
+                    auto const& storage = self.storage();
+                    for (kv::LayerGroupId layerGroup{0}; layerGroup < storage.numLifeCycles(); ++layerGroup)
                     {
-                        if (uint64_t const pages = storage.droppedPages(src, layerGroup); pages != 0)
+                        for (kv::CacheLevel src{0}; src < storage.numCacheLevels(); ++src)
                         {
-                            dropped.append(nb::make_tuple(src.value(), layerGroup.value(), pages));
-                        }
-                        for (kv::CacheLevel dst{0}; dst < storage.numCacheLevels(); ++dst)
-                        {
-                            for (size_t cause = 0; cause < kv::kNumMoveCauses; ++cause)
+                            if (uint64_t const pages = storage.droppedPages(src, layerGroup); pages != 0)
                             {
-                                uint64_t const pages
-                                    = storage.movedPages(src, dst, layerGroup, static_cast<kv::MoveCause>(cause));
-                                if (pages != 0)
+                                droppedSnap.emplace_back(src.value(), layerGroup.value(), pages);
+                            }
+                            for (kv::CacheLevel dst{0}; dst < storage.numCacheLevels(); ++dst)
+                            {
+                                for (size_t cause = 0; cause < kv::kNumMoveCauses; ++cause)
                                 {
-                                    moved.append(nb::make_tuple(
-                                        src.value(), dst.value(), layerGroup.value(), kCauses[cause], pages));
+                                    uint64_t const pages
+                                        = storage.movedPages(src, dst, layerGroup, static_cast<kv::MoveCause>(cause));
+                                    if (pages != 0)
+                                    {
+                                        movedSnap.emplace_back(
+                                            src.value(), dst.value(), layerGroup.value(), kCauses[cause], pages);
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                nb::list moved;
+                for (auto const& [s, d, lg, cause, pages] : movedSnap)
+                {
+                    moved.append(nb::make_tuple(s, d, lg, cause, pages));
+                }
+                nb::list dropped;
+                for (auto const& [s, lg, pages] : droppedSnap)
+                {
+                    dropped.append(nb::make_tuple(s, lg, pages));
                 }
                 nb::dict result;
                 result["moved"] = moved;
@@ -4360,36 +4378,47 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "count.")
         .def(
             "get_in_place_pool_base_address",
-            [](kv::KvCacheManager& self, int layerGroupId)
+            [](kv::KvCacheManager& self, int layerGroupId, std::optional<int> level)
             {
+                auto const lg = checkedLayerGroup(self, layerGroupId, "get_in_place_pool_base_address");
+                nb::gil_scoped_release release;
+                auto const apiLock = self.lockShared();
                 auto const& storage = self.storage();
-                auto const inPlaceLevel = storage.readInPlaceLevel();
-                if (!inPlaceLevel.has_value())
+                auto const target = level.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*level}}
+                                                      : storage.readInPlaceLevel();
+                if (!target.has_value() || !storage.isReadInPlaceLevel(*target))
                 {
-                    throw std::runtime_error("get_in_place_pool_base_address: no cache tier is read in place");
+                    throw std::runtime_error("get_in_place_pool_base_address: target cache level is not read in place");
                 }
-                auto const group = storage.getPoolGroupIndex(*inPlaceLevel, kv::LayerGroupId{layerGroupId});
-                return static_cast<uintptr_t>(std::get<kv::MemAddress>(
-                    storage.slotAddress(*inPlaceLevel, group, kv::SlotId{0}, kv::PoolIndex{0})));
+                auto const group = storage.getPoolGroupIndex(*target, lg);
+                if (!storage.holdsLayerGroup(*target, lg) || storage.getStatistics(*target, group).total <= 0)
+                {
+                    throw std::runtime_error(
+                        "get_in_place_pool_base_address: layer group holds no slots at this read-in-place level");
+                }
+                return static_cast<uintptr_t>(
+                    std::get<kv::MemAddress>(storage.slotAddress(*target, group, kv::SlotId{0}, kv::PoolIndex{0})));
             },
-            nb::arg("layer_group_id"),
-            "Address of slot 0 of the read-in-place level's pool for a layer group; pages are "
-            "get_in_place_page_bytes() apart and hold the cold-page codec's format.")
+            nb::arg("layer_group_id"), nb::arg("level").none() = std::nullopt,
+            "Address of slot 0 of a read-in-place GPU level's pool for a layer group (defaults to the first "
+            "read-in-place level); pages are get_in_place_page_bytes() apart.")
         .def(
             "get_in_place_page_bytes",
-            [](kv::KvCacheManager& self, int layerGroupId)
+            [](kv::KvCacheManager& self, int layerGroupId, std::optional<int> level)
             {
+                auto const lg = checkedLayerGroup(self, layerGroupId, "get_in_place_page_bytes");
                 auto const& storage = self.storage();
-                auto const inPlaceLevel = storage.readInPlaceLevel();
-                if (!inPlaceLevel.has_value())
+                auto const target = level.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*level}}
+                                                      : storage.readInPlaceLevel();
+                if (!target.has_value() || !storage.isReadInPlaceLevel(*target))
                 {
-                    throw std::runtime_error("get_in_place_page_bytes: no cache tier is read in place");
+                    throw std::runtime_error("get_in_place_page_bytes: target cache level is not read in place");
                 }
-                auto const group = storage.getPoolGroupIndex(*inPlaceLevel, kv::LayerGroupId{layerGroupId});
-                return storage.slotSize(*inPlaceLevel, group).at(kv::PoolIndex{0});
+                auto const group = storage.getPoolGroupIndex(*target, lg);
+                return storage.slotSize(*target, group).at(kv::PoolIndex{0});
             },
-            nb::arg("layer_group_id"),
-            "Bytes of one page (the codec's cold-page blob of one block) at the read-in-place level.")
+            nb::arg("layer_group_id"), nb::arg("level").none() = std::nullopt,
+            "Bytes of one page at a read-in-place GPU level (defaults to the first read-in-place level).")
         .def("sparse_index_table_specs", &kv::KvCacheManager::sparseIndexTableSpecs,
             "The index table specs every sparse life cycle needs, one per (layer, pool) run.\n\n"
             "A Batch still has to be given these: it refuses a sparse buffer it was told nothing about, "

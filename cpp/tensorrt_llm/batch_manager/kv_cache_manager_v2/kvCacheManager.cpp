@@ -2067,6 +2067,18 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
 {
     PoolGroupIndex numPg = mStorage->numPoolGroups(level);
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> result(numPg);
+    std::unordered_set<Page const*> seen;
+    auto const recordIfPersistent = [&](LifeCycleId lc, SharedPtr<Page> const& pg)
+    {
+        if (!pg || pg->cacheLevel != level || pg->scheduledForEviction())
+        {
+            return;
+        }
+        if (seen.insert(pg.get()).second)
+        {
+            result[mStorage->getPoolGroupIndex(level, lc)].push_back(pg);
+        }
+    };
 
     for (KvCache* kvc : mLivingKvCaches)
     {
@@ -2085,27 +2097,28 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                     TLLM_CHECK_DEBUG_WITH_INFO(std::holds_alternative<SharedPtr<PageHolder>>(beamPages[lc]),
                         "Non-null holder must be PageHolder in suspended state");
                     auto const& pg = blockPageGetPage(beamPages[lc]);
-                    if (!pg)
+                    if (!pg || pg->cacheLevel != level)
                     {
                         continue;
                     }
-                    // With a level table another chain can end elsewhere; its held pages are not this level's.
-                    if (pg->cacheLevel != level)
-                    {
-                        continue;
-                    }
-                    // Mirrors Python assertions for invariant checking.
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
                     TLLM_CHECK_DEBUG_WITH_INFO(mStorage->hasVirtualLevels()
                             || (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
                         "Eviction scheduling invariant violated");
-                    if (pg->scheduledForEviction())
-                    {
-                        continue;
-                    }
-                    PoolGroupIndex pgIdx = mStorage->getPoolGroupIndex(level, lc);
-                    result[pgIdx].push_back(pg);
+                    recordIfPersistent(lc, pg);
+                }
+            }
+        }
+        auto const& candidates = kvc->optionalCandidates();
+        for (LifeCycleId lc{0}; lc < candidates.size(); ++lc)
+        {
+            for (auto const& [ord, holder] : candidates[lc])
+            {
+                (void) ord;
+                if (holder)
+                {
+                    recordIfPersistent(lc, holder->page);
                 }
             }
         }

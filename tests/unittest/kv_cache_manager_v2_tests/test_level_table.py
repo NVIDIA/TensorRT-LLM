@@ -187,7 +187,7 @@ def test_without_a_level_list_the_manager_is_mains() -> None:
     manager = _manager(_gpu_host())
     try:
         assert manager.has_virtual_levels is False
-        assert _render(manager) == [". P:pack", "R:unpack ."]
+        assert _render(manager) == [". P:enc", "R:dec ."]
         assert manager.transition(0, 1) == (TransitionKind.PRESSURE, LevelConversion.ENCODE)
         assert manager.transition(0, 0) == (TransitionKind.FORBIDDEN, LevelConversion.RAW_COPY)
         assert manager.eviction_successor(0) == 1 and manager.eviction_successor(1) is None
@@ -212,13 +212,13 @@ def test_without_a_level_list_the_manager_is_mains() -> None:
 
 def test_the_matrix_is_the_base_default_and_the_cells_of_the_method() -> None:
     # Only HIGH levels: the base default is main's.
-    assert _matrix(_gpu_host(), [HIGH, HIGH]) == [". P:pack", "R:unpack ."]
+    assert _matrix(_gpu_host(), [HIGH, HIGH]) == [". P:enc", "R:dec ."]
     four = [HIGH, LOW, HIGH, LOW]
     # First N / last N: the one cell; pressure and return stay within one precision below the GPU.
     assert _matrix(_four(), four, FIRST_LAST_N) == [
-        ". A:enc P:pack -",
+        ". A:enc P:enc -",
         "- . - P:copy",
-        "R:unpack - . -",
+        "R:dec - . -",
         "- R:copy - .",
     ]
     two = [GpuCacheTierConfig(quota=8 << 20), GpuCacheTierConfig(quota=8 << 20)]
@@ -236,7 +236,7 @@ def test_the_matrix_is_the_base_default_and_the_cells_of_the_method() -> None:
     ]
     # A method's cell replaces the kind of one pair; the conversion is fixed by the two levels.
     cells = FIRST_LAST_N + [(0, 3, TransitionKind.FORBIDDEN), (0, 2, TransitionKind.BOTH)]
-    assert _matrix(_four(), four, cells)[0] == ". A:enc B:pack -"
+    assert _matrix(_four(), four, cells)[0] == ". A:enc B:enc -"
     # A pressure entry only a page that names it takes: the row keeps its one successor.
     page_pressure = _manager(_four(), four, [(0, 1, TransitionKind.PAGE_PRESSURE)])
     try:

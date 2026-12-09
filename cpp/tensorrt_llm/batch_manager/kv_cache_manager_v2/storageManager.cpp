@@ -3376,17 +3376,23 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
     }
     if (mHasVirtualLevels)
     {
-        // ... and only when a request can take it back from where memory pressure would put it. A page a request
-        // can still write is never put into a LOW level the matrix defines no way back to level 0 from (cold
-        // page without re-quantization): it stays where it is, as a held page does at a level that ends its chain.
+        // ... and only when a request can take it back from every level memory pressure (including fallthrough)
+        // could place it at. A held page whose chain reaches a level with no valid return stays where it is.
         auto const mark = page.pressureTarget();
-        auto const target
-            = (mark.has_value() && mTransitions.pressureMay(lvl, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
+        auto dest = (mark.has_value() && mTransitions.pressureMay(lvl, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
             ? mark
             : pressureTarget(lvl, page.lifeCycle);
-        if (target.has_value() && !comesBackFrom(page, *target))
+        if (!dest.has_value())
         {
             return false;
+        }
+        for (int hops = 0; dest.has_value() && hops < numCacheLevels().value(); ++hops)
+        {
+            if (holdsLayerGroup(*dest, page.lifeCycle) && !comesBackFrom(page, *dest))
+            {
+                return false;
+            }
+            dest = pressureTarget(*dest, page.lifeCycle);
         }
     }
     return true;
@@ -3540,6 +3546,18 @@ bool StorageManager::setPressureTarget(Page& page, std::optional<CacheLevel> tar
     }
     page.mPressureTarget = wanted;
     mPressureTargetsInUse = mPressureTargetsInUse || target.has_value();
+    if (page.status() == PageStatus::HELD)
+    {
+        bool const evictable = isEvictable(page);
+        if (page.scheduledForEviction() && !evictable)
+        {
+            excludeFromEviction(page);
+        }
+        else if (!page.scheduledForEviction() && evictable)
+        {
+            scheduleForEviction(page);
+        }
+    }
     return true;
 }
 

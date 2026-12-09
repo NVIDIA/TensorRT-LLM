@@ -2108,12 +2108,16 @@ class KVCacheManager:
         """The GPU cache level whose committed attention pages requests read where they are, or None."""
         ...
 
-    def get_in_place_pool_base_address(self, layer_group_id: LayerGroupId) -> MemAddress:
-        """Address of slot 0 of the read-in-place level's pool for a layer group (raises without such a level)."""
+    def get_in_place_pool_base_address(
+        self, layer_group_id: LayerGroupId, level: CacheLevel | None = None
+    ) -> MemAddress:
+        """Address of slot 0 of a read-in-place GPU pool (defaults to first in-place level)."""
         ...
 
-    def get_in_place_page_bytes(self, layer_group_id: LayerGroupId) -> int:
-        """Bytes of one page (the codec's cold-page blob of one block) at the read-in-place level."""
+    def get_in_place_page_bytes(
+        self, layer_group_id: LayerGroupId, level: CacheLevel | None = None
+    ) -> int:
+        """Bytes of one page at a read-in-place GPU level (defaults to first in-place level)."""
         ...
 
     def holds_layer_group(self, level: CacheLevel, layer_group_id: LayerGroupId) -> bool:

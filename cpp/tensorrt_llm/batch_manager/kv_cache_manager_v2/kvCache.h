@@ -725,6 +725,12 @@ public:
         return *mManager;
     }
 
+    [[nodiscard]] TypedVec<LifeCycleId, std::vector<std::pair<BlockOrdinal, SharedPtr<PageHolder>>>> const&
+    optionalCandidates() const noexcept
+    {
+        return mOptionalCandidates;
+    }
+
     // ---- SSM support --------------------------------------------------------
 
     // Return the slot ID for the SSM block at the given layer group / beam.

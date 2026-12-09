@@ -3537,7 +3537,7 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
                     if (lifeCycles.isSsm(checkLc))
                     {
                         if (reusePolicy(allLc[checkLc]) == ReusePolicy::REQUIRED && fullReusedEnd > BlockOrdinal{0}
-                            && effectiveMatch.blocks.at(fullReusedEnd - 1)->storage.at(checkLc) == nullptr)
+                            && effectiveMatch.blocks.at(fullReusedEnd - 1)->pageCoverage(checkLc) != mTokensPerBlock)
                         {
                             valid = false;
                         }
