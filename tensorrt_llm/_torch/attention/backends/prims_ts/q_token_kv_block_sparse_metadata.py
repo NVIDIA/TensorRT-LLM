@@ -2017,7 +2017,7 @@ def _prepare_q_token_kv_block_sparse_attention(
         direct_q1_sparse_block_size=sparse_block_size,
         query_major_memberships=layout.query_major_memberships,
         use_q_token_kv_block_sparse_route=True,
-        use_pdl=True,
+        use_pdl=device_support_pdl(block_indices.device),
         split_kv=split_kv,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,

@@ -2714,7 +2714,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             cluster=cluster_shape,
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=acc_o is not None or cfg.use_pdl,
+            use_pdl=cfg.use_pdl,
         )
         if cutlass.const_expr(acc_o is not None):
             if cutlass.const_expr(
@@ -2763,7 +2763,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                         block=[reduction_threads, 1, 1],
                         stream=stream,
                         min_blocks_per_mp=1,
-                        use_pdl=True,
+                        use_pdl=cfg.use_pdl,
                     )
                 else:
                     parallel_reducer.launch(
@@ -2772,7 +2772,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                         cluster=reduction_cluster,
                         stream=stream,
                         min_blocks_per_mp=1,
-                        use_pdl=True,
+                        use_pdl=cfg.use_pdl,
                     )
                 return
             (
@@ -2809,7 +2809,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                 smem=reduction_smem,
                 stream=stream,
                 min_blocks_per_mp=1,
-                use_pdl=True,
+                use_pdl=cfg.use_pdl,
             )
 
     def waits_after_prologue(
@@ -2884,9 +2884,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                 sparse_inputs,
             )
         )
-        if cutlass.const_expr(
-            (cfg.use_pdl or acc_o is not None) and not wait_after_prologue
-        ):
+        if cutlass.const_expr(cfg.use_pdl and not wait_after_prologue):
             # A PDL launch can start before the preceding grid completes, so
             # every input read below (metadata, Q, KV, sinks) waits for it.
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
@@ -3227,7 +3225,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                 cfg.tmem_alloc_cols,
                 group=prims.CTAGroup.CTA_1,
             )
-        if cutlass.const_expr(acc_o is not None or cfg.use_pdl):
+        if cutlass.const_expr(cfg.use_pdl):
             # Every CTA in the producer grid must release the dependent
             # reducer or next PDL launch, including runtime-padded Q/split CTAs
             # that skipped the task graph. One elected thread emits the

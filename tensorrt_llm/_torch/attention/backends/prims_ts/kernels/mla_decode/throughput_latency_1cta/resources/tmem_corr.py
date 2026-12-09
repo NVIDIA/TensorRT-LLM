@@ -887,13 +887,22 @@ class TmemCorrResource(MlaResource):
         # publishes lane 0's ready point to all 128 correction lanes before
         # any of them reads the distributed-SMEM partials below.
         cluster_transaction_ready = prims.mbarrier_try_wait_parity(
-            self._cluster_reduction_barrier, 0, time_limit=0
+            self._cluster_reduction_barrier,
+            0,
+            time_limit=0,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.RELAXED,
         )
         if warp_grp_thread_idx == Int32(0):
             while not cluster_transaction_ready:
                 cluster_transaction_ready = prims.mbarrier_try_wait_parity(
-                    self._cluster_reduction_barrier, 0, time_limit=10_000_000
+                    self._cluster_reduction_barrier,
+                    0,
+                    time_limit=10_000_000,
+                    scope=prims.MBarrierScope.CLUSTER,
+                    order=prims.MemOrder.RELAXED,
                 )
+        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
         prims.barrier_cta_sync(
             barrier_id=self.store_barrier_id,
             thread_count=WARPGROUP_THREADS,

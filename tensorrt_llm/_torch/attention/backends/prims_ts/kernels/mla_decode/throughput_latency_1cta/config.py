@@ -286,6 +286,13 @@ class MlaConfig(Nvfp4KVConfig):
     use_sliding_window_causal: int = 0
     attention_window_size: int = 0
 
+    def __post_init__(self) -> None:
+        if self.use_cluster_reduction == 1 and self.num_heads_q % self.tile_size_q != 0:
+            raise ValueError(
+                "cluster reduction requires num_heads_q to be divisible by tile_size_q: "
+                f"num_heads_q={self.num_heads_q}, tile_size_q={self.tile_size_q}"
+            )
+
     @property
     def sparse_d512(self) -> bool:
         """Two-source D512 sparse MLA: one token row per index (page size

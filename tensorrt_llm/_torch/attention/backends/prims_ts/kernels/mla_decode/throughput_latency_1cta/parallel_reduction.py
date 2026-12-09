@@ -1024,10 +1024,11 @@ def run_parallel_gmem_reduction_kernel(
         raise ValueError(
             "final attention output requires single-CTA reduction clusters"
         )
-    prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
-    # The next PDL launch may start its prologue now; it waits for this
-    # grid's completion before reading anything this reducer writes.
-    prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+    if cutlass.const_expr(cfg.use_pdl):
+        prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
+        # The next PDL launch may start its prologue now; it waits for this
+        # grid's completion before reading anything this reducer writes.
+        prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
     # Reuse the CTA's predicate across the statistics barrier instead of
     # reloading metadata. Sparse finalization can have a live extra source.

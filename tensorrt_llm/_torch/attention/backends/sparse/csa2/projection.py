@@ -227,7 +227,7 @@ def _rms_norm_mxfp8_kernel(
     if NORM:
         weight = tl.load(W + columns, columns < N, 0).to(tl.float32)
     if PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
     x = tl.load(X + row * STRIDE + columns, (row < M) & (columns < N), 0).to(tl.float32)
     if PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -558,7 +558,7 @@ def _wait_prefetching(rows, span: tl.constexpr, LINES: tl.constexpr):
         is_pure=False,
         pack=1,
     )
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
 
 
 @triton.jit
@@ -839,7 +839,7 @@ def _gptj_rope_small_m_kernel(
     base = (token * HEADS + heads[:, None]).to(tl.int64) * HEAD_DIM
     offset = base + (HEAD_DIM - 64) + tl.arange(0, 64)[None, :]
     if PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
     x, y = tl.split(tl.reshape(tl.load(Q + offset, valid, 0.0).to(tl.float32), (BLOCK_H, 32, 2)))
     if HAS_AMAX:
         channels = tl.arange(0, NOPE_BLOCK)[None, :]
