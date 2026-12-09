@@ -350,11 +350,11 @@ def test_setup_attention_clears_cached_metadata_on_policy_error(monkeypatch):
         attention_backend=SimpleNamespace(Metadata=object),
         max_total_draft_tokens=0,
         disable_overlap_scheduler=False,
+        spec_config=None,
     )
     dm._attention_runtime_features = None
     dm.mapping = None
     dm._buffers = SimpleNamespace(cache_indirection=None)
-    dm._ragged_verification_enabled = False
     dm._host_uploader = None
     dm.runtime_hooks = RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True))
     dm.keep_steady_growth_blocks = False
