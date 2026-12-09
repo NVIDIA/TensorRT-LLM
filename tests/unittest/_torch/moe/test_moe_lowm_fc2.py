@@ -956,6 +956,40 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         _assert_same_table_rows(tuned_out, expected, table_kwargs, num_tokens, shape.top_k)
         assert len(fc2_variants) == 2 and fc2_variants[0] == fc2_variants[1]
         expected_variant = fc2_variants[0]
+        # Verify signed-zero parity against the FC2 cubin at inter=576 (zero-filled K-tail)
+        # and inter=768 (both tile_k=256 exact and tile_k=512 zero-tail) for both FC2 variants.
+        sz_runner = _runner()
+        for sz_inter in (shape.inter, 768):
+            sz_shape = shape._replace(inter=sz_inter)
+            sz_ids, sz_w, sz_ins = _inputs(num_tokens, sz_shape, "signed_zeros")
+            sz_fc2_args = SimpleNamespace(
+                gemm2_weights=sz_ins[5],
+                gemm2_weights_scale=sz_ins[6],
+                output2_scale_scalar=sz_ins[8],
+            )
+            seen_tile_ks = set()
+            for sz_tactic in _bitwise_tactics(sz_runner, num_tokens, sz_shape):
+                sz_tk = decode_moe.fc2_cubin_tile_k(sz_runner, 0, list(sz_tactic))
+                if sz_tk in seen_tile_ks:
+                    continue
+                seen_tile_ks.add(sz_tk)
+                sz_common = _common(sz_shape, sz_ins, sz_ids, sz_w, list(sz_tactic))
+                sz_ref = sz_runner.run_moe(*sz_common)
+                sz_fc1 = sz_runner.run_moe_fc1(*decode_moe.fc1_only_args(sz_common))
+                for variant in (
+                    decode_moe.SM103_FC2_COMPACT_3CTA,
+                    decode_moe.SM103_FC2_PIPELINED_2CTA,
+                ):
+                    sz_got = decode_moe.run_sm103_lowm_fc2(
+                        sz_fc1,
+                        sz_fc2_args,
+                        None,
+                        cubin_tile_k=sz_tk,
+                        variant_override=variant,
+                    )
+                    _assert_same_expert_rows(sz_got, sz_ref)
+            assert seen_tile_ks
+
         # Verify default FC2 variant selector cutoff at max_ctas=16 vs 17.
         assert (
             decode_moe._sm103_fc2_default_variant(16) == decode_moe.SM103_FC2_COMPACT_3CTA

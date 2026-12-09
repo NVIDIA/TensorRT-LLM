@@ -1036,7 +1036,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         )
         == tuned_tactic
     )
-    if decode_tuning:
+    if decode_tuning or sm103_lowm_moe_rows > 0:
         # The other do_finalize runs other kernels and is tuned apart.
         assert (
             TRTLLMGenFp4BlockScaleBase.decode_tactic(
@@ -1046,6 +1046,58 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             )
             is None
         )
+
+
+@pytest.mark.cpu_only
+def test_fp4_block_scale_sm103_cache_key_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SM103 tuning cache key tag is added only when native SM103 kernels can run:
+    non-SM103 GPUs (e.g., B200) and finalized/ADP calls keep the stock key so existing caches hit,
+    while unfinalized GB300 calls with ``decode_tuning=False`` are keyed apart from finalized ones."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    def _uid(
+        *,
+        sm103: bool,
+        sm103_rows: int,
+        do_finalize: bool = False,
+        decode_tuning: bool = False,
+        use_dp: bool = False,
+        inter: int = 576,
+        act_type: int = 0,
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: sm103)
+            runner = FP4BlockScaleMoERunner(
+                384, 6, None, None, inter, 0, 192, 2.5, 1, do_finalize, act_type,
+                use_dp=use_dp, decode_tuning=decode_tuning,
+                cute_fc2_rows=16, sm103_lowm_moe_rows=sm103_rows,
+            )  # fmt: skip
+        return runner.unique_id()
+
+    # B200 (non-SM103): declaring sm103_lowm_moe_rows=48 must preserve the exact stock cache key.
+    for do_finalize in (False, True):
+        for decode_tuning in (False, True):
+            assert _uid(
+                sm103=False, sm103_rows=48, do_finalize=do_finalize, decode_tuning=decode_tuning
+            ) == _uid(
+                sm103=False, sm103_rows=0, do_finalize=do_finalize, decode_tuning=decode_tuning
+            )
+
+    # GB300 with decode_tuning=False: finalized keeps the stock key; unfinalized is keyed apart.
+    stock_key = _uid(sm103=True, sm103_rows=0, do_finalize=True, decode_tuning=False)
+    gb300_fin = _uid(sm103=True, sm103_rows=48, do_finalize=True, decode_tuning=False)
+    gb300_unfin = _uid(sm103=True, sm103_rows=48, do_finalize=False, decode_tuning=False)
+    assert gb300_fin == stock_key
+    assert gb300_unfin != gb300_fin
+    assert ("sm103_lowm", 48) == gb300_unfin[4:6]
+
+    # ADP, non-SwiGlu, and unaligned intermediate sizes never run native kernels -> stock key.
+    assert _uid(sm103=True, sm103_rows=48, use_dp=True) == _uid(
+        sm103=True, sm103_rows=0, use_dp=True
+    )
+    assert _uid(sm103=True, sm103_rows=48, act_type=1) == _uid(sm103=True, sm103_rows=0, act_type=1)
+    assert _uid(sm103=True, sm103_rows=48, inter=544) == _uid(sm103=True, sm103_rows=0, inter=544)
 
 
 @pytest.mark.cpu_only
@@ -1077,11 +1129,13 @@ def test_fp4_block_scale_split_rows_tuning_buckets(monkeypatch: pytest.MonkeyPat
     assert (rule_dec(48), rule_dec(49), rule_dec(55), rule_dec(56)) == (48, 49, 49, 56)
 
     # Verify the split points FP4BlockScaleMoERunner.__init__ constructs for each mode.
-    def _runner_rule(*, sm103: bool, decode_tuning: bool = False, use_dp: bool = False):
+    def _runner_rule(
+        *, sm103: bool, decode_tuning: bool = False, use_dp: bool = False, do_finalize: bool = False
+    ):
         with monkeypatch.context() as mp:
             mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: sm103)
             runner = FP4BlockScaleMoERunner(
-                256, 8, None, None, 512, 0, 256, None, 1, False, 0,
+                256, 8, None, None, 512, 0, 256, None, 1, do_finalize, 0,
                 use_dp=use_dp, decode_tuning=decode_tuning, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
             )  # fmt: skip
         return runner.tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
@@ -1090,6 +1144,8 @@ def test_fp4_block_scale_split_rows_tuning_buckets(monkeypatch: pytest.MonkeyPat
     assert (r_sm103(17), r_sm103(31), r_sm103(49)) == (17, 17, 49)
     r_dec = _runner_rule(sm103=True, decode_tuning=True)
     assert (r_dec(17), r_dec(49)) == (16, 49)
+    r_fin = _runner_rule(sm103=True, do_finalize=True)
+    assert (r_fin(17), r_fin(49)) == (16, 32)
     r_dp = _runner_rule(sm103=True, use_dp=True)
     assert (r_dp(17), r_dp(49)) == (16, 32)
     r_off = _runner_rule(sm103=False)

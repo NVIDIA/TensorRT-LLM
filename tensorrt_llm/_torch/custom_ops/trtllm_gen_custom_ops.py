@@ -537,10 +537,14 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.sm103_lowm_moe_rows = sm103_lowm_moe_rows
         self.use_dp = use_dp
 
+        self._sm103_native_active = False
         split_rows: Tuple[int, ...] = ()
-        if sm103_lowm_moe_rows > 0 and not use_dp:
+        if (sm103_lowm_moe_rows > 0 and not use_dp and not do_finalize
+                and act_type == int(ActType_TrtllmGen.SwiGlu)
+                and intermediate_size > 0 and intermediate_size % 64 == 0):
             from ..moe.fused_moe.trtllm_gen import decode_moe
             if decode_moe.sm103_lowm_moe_supported():
+                self._sm103_native_active = True
                 # Split buckets at every row count after which the runner switches kernels:
                 # the native FC1 limit and native rows; without decode tuning also cute_fc2_rows
                 # for weights where native FC2 declines and falls back to cubins above cute_fc2_rows.
@@ -565,7 +569,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
     def _kernel_key(self) -> Tuple:
         key = (self.top_k, self.intermediate_size, self.local_num_experts,
                self.act_type)
-        if self.sm103_lowm_moe_rows > 0:
+        if self._sm103_native_active:
             key = key + ("sm103_lowm", self.sm103_lowm_moe_rows)
         # Without decode tuning the key is the base tuple. With it, finalized and un-finalized calls run
         # different kernels (decode_moe.select), so they are tuned apart.
