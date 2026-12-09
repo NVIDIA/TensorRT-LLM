@@ -971,6 +971,8 @@ class Router(ABC):
                         logger.warning(
                             f"CTX placement paused until registry recovery: {error}"
                         )
+                    else:
+                        self._last_successful_poll = time.monotonic()
                     await asyncio.sleep(poll_interval)
                     continue
                 # Get servers from metadata
