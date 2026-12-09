@@ -98,6 +98,58 @@ TRT-LLM's existing model-specific handling of `eos_token_id`, BART
 `forced_bos_token_id`, and Whisper suppression tokens remains active in both
 modes.
 
+#### Inspecting the resolved sampling controls
+
+To record which sampling controls a request actually ran with, for example to
+attribute a difference between two models or two rollouts, call
+`SamplingParams.sampling_provenance()` after the request was submitted.
+`LLM.generate` and `LLM.generate_async` prepare the `SamplingParams` passed to
+them in place, so the snapshot shows the values after the model's
+`generation_config.json` defaults were applied:
+
+```python
+import json
+
+from tensorrt_llm import LLM, SamplingParams
+
+llm = LLM(model='nvidia/Llama-3.1-8B-Instruct-FP8', generation_config='auto')
+params = SamplingParams(temperature=0.2, max_tokens=64)
+llm.generate("Hello", params)
+print(json.dumps(params.sampling_provenance(), indent=2))
+```
+
+The snapshot is computed only when called, does not modify the parameters, and
+holds no prompt or token contents. It reports the resolved decoding mode
+(`greedy`, `sampling` or `beam`) with `n` and `best_of`, and for each sampling
+control its effective `value` and its `origin`:
+
+* `request`: the caller supplied it.
+* `checkpoint`: the model's `generation_config.json` supplied it.
+* `default`: neither did; it holds the LLM API or serving-protocol default.
+* `unset`: neither did and it holds no value, so the sampler's own default
+  applies.
+
+```json
+{
+  "schema_version": 1,
+  "decoding": {"mode": "sampling", "n": 1, "best_of": 1},
+  "fields": {
+    "temperature": {"value": 0.2, "origin": "request"},
+    "top_p": {"value": 0.9, "origin": "checkpoint"},
+    "top_k": {"value": null, "origin": "unset"},
+    "...": "one entry per tracked control, in sorted order"
+  }
+}
+```
+
+The JSON Schema of the snapshot is
+`tensorrt_llm.sampling_params.SAMPLING_PROVENANCE_JSON_SCHEMA`; a change to its
+shape or meaning increments `schema_version`. Requests served by `trtllm-serve`
+record which fields the request carried, so a value the client sent explicitly
+is reported as `request` even when it equals the protocol default, and a field
+sent as JSON `null` counts as not sent. For `SamplingParams` built directly, a
+value equal to the `SamplingParams` default is reported as `default`.
+
 ### LLM API sampling behavior when using Torch Sampler
 
 * The sampling is controlled via `SamplingParams`.

@@ -30,7 +30,13 @@ from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
     add_thinking_budget_logits_processor,
 )
-from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS, SamplingParams, check_logprobs_limit
+from tensorrt_llm.sampling_params import (
+    MAX_TOP_LOGPROBS,
+    SAMPLING_PROVENANCE_JSON_SCHEMA,
+    SAMPLING_PROVENANCE_SCHEMA_VERSION,
+    SamplingParams,
+    check_logprobs_limit,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
@@ -822,3 +828,230 @@ def test_read_config_eos_token_id_without_a_config_file(tmp_path):
     assert _read_config_eos_token_id(None, None) is None
     (tmp_path / "config.json").write_text("{not json")
     assert _read_config_eos_token_id(tmp_path, None) is None
+
+
+_PROVENANCE_FIELDS = [
+    "beam_search_diversity_rate",
+    "early_stopping",
+    "frequency_penalty",
+    "length_penalty",
+    "logprobs_mode",
+    "min_p",
+    "no_repeat_ngram_size",
+    "presence_penalty",
+    "prompt_ignore_length",
+    "repetition_penalty",
+    "seed",
+    "temperature",
+    "top_k",
+    "top_p",
+    "top_p_decay",
+    "top_p_min",
+    "top_p_reset_ids",
+]
+
+
+def _prepare_with_checkpoint_defaults(
+    sampling_params: SamplingParams, checkpoint_values: dict
+) -> SamplingParams:
+    llm = _TestLLM(generation_config="auto")
+    llm._tokenizer = _WordTokenizer()
+    llm._hf_model_config = None
+    llm._config_eos_token_id = None
+    llm._generation_config = None
+    llm._generation_config_explicit_values = checkpoint_values
+    return llm._prepare_sampling_params(sampling_params)
+
+
+def _origins(snapshot: dict) -> dict:
+    return {name: entry["origin"] for name, entry in snapshot["fields"].items()}
+
+
+def _values(snapshot: dict) -> dict:
+    return {name: entry["value"] for name, entry in snapshot["fields"].items()}
+
+
+def _assert_matches_schema(snapshot: dict) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    jsonschema.validate(snapshot, SAMPLING_PROVENANCE_JSON_SCHEMA)
+    assert json.loads(json.dumps(snapshot)) == snapshot
+
+
+def test_sampling_provenance_schema_contract():
+    jsonschema = pytest.importorskip("jsonschema")
+    jsonschema.Draft202012Validator.check_schema(SAMPLING_PROVENANCE_JSON_SCHEMA)
+
+    snapshot = SamplingParams().sampling_provenance()
+
+    assert SAMPLING_PROVENANCE_SCHEMA_VERSION == 1
+    assert list(snapshot) == ["schema_version", "decoding", "fields"]
+    assert snapshot["schema_version"] == SAMPLING_PROVENANCE_SCHEMA_VERSION
+    assert list(snapshot["decoding"]) == ["mode", "n", "best_of"]
+    assert list(snapshot["fields"]) == _PROVENANCE_FIELDS
+    assert SAMPLING_PROVENANCE_JSON_SCHEMA["properties"]["fields"]["required"] == (
+        _PROVENANCE_FIELDS
+    )
+    _assert_matches_schema(snapshot)
+
+
+def test_sampling_provenance_direct_llm_path():
+    params = SamplingParams(temperature=0.2, seed=7, end_id=1)
+
+    prepared = _prepare_with_checkpoint_defaults(
+        params,
+        {"temperature": 0.7, "top_p": 0.9, "top_k": None, "early_stopping": "never"},
+    )
+    snapshot = prepared.sampling_provenance()
+
+    assert prepared is params
+    origins = _origins(snapshot)
+    values = _values(snapshot)
+    assert (values["temperature"], origins["temperature"]) == (0.2, "request")
+    assert (values["seed"], origins["seed"]) == (7, "request")
+    assert (values["top_p"], origins["top_p"]) == (0.9, "checkpoint")
+    assert (values["top_k"], origins["top_k"]) == (None, "unset")
+    assert (values["early_stopping"], origins["early_stopping"]) == (None, "unset")
+    assert (values["logprobs_mode"], origins["logprobs_mode"]) == ("raw", "default")
+    assert {name for name, origin in origins.items() if origin not in ("unset", "default")} == {
+        "temperature",
+        "seed",
+        "top_p",
+    }
+    assert snapshot["decoding"] == {"mode": "sampling", "n": 1, "best_of": 1}
+    _assert_matches_schema(snapshot)
+
+
+def test_sampling_provenance_generation_config_trtllm_mode_reports_no_checkpoint():
+    llm = _TestLLM(generation_config="trtllm")
+    llm._generation_config_explicit_values = {"top_p": 0.9}
+    params = SamplingParams(end_id=1)
+    llm._apply_generation_config_sampling_defaults(params)
+
+    assert "checkpoint" not in _origins(params.sampling_provenance())
+
+
+@pytest.mark.parametrize(
+    "params, checkpoint_values, expected",
+    [
+        (SamplingParams(end_id=1), {}, {"mode": "greedy", "n": 1, "best_of": 1}),
+        (
+            SamplingParams(end_id=1),
+            {"temperature": 0.7},
+            {"mode": "sampling", "n": 1, "best_of": 1},
+        ),
+        (
+            SamplingParams(end_id=1, temperature=0.0),
+            {"temperature": 0.7},
+            {"mode": "greedy", "n": 1, "best_of": 1},
+        ),
+        (
+            SamplingParams(end_id=1, temperature=0.8, n=2, best_of=3),
+            {},
+            {"mode": "sampling", "n": 2, "best_of": 3},
+        ),
+        (
+            SamplingParams(end_id=1, use_beam_search=True, n=2, best_of=4),
+            {"temperature": 0.7},
+            {"mode": "beam", "n": 2, "best_of": 4},
+        ),
+    ],
+)
+def test_sampling_provenance_reports_resolved_decoding_mode(params, checkpoint_values, expected):
+    prepared = _prepare_with_checkpoint_defaults(params, checkpoint_values)
+
+    assert prepared.sampling_provenance()["decoding"] == expected
+
+
+def test_sampling_provenance_is_read_only():
+    params = _prepare_with_checkpoint_defaults(SamplingParams(end_id=1), {"top_p": 0.9})
+    before = copy.deepcopy(params)
+
+    first = params.sampling_provenance()
+    second = params.sampling_provenance()
+
+    assert first == second
+    assert params == before
+    assert params._checkpoint_default_values == {"top_p": 0.9}
+    first["fields"]["top_p"]["value"] = 0.1
+    assert params.top_p == 0.9
+
+
+def test_sampling_provenance_survives_reuse_copy_and_pickle():
+    params = _prepare_with_checkpoint_defaults(SamplingParams(end_id=1), {"top_p": 0.9})
+    params = _prepare_with_checkpoint_defaults(params, {"top_p": 0.5})
+    assert (params.top_p, _origins(params.sampling_provenance())["top_p"]) == (0.9, "checkpoint")
+
+    for restored in (copy.copy(params), copy.deepcopy(params), pickle.loads(pickle.dumps(params))):
+        assert restored.sampling_provenance() == params.sampling_provenance()
+
+    other = copy.copy(params)
+    other._apply_generation_config_defaults({"temperature": 0.6})
+    assert _origins(other.sampling_provenance())["temperature"] == "checkpoint"
+    assert _origins(params.sampling_provenance())["temperature"] == "unset"
+
+
+def test_sampling_provenance_caller_override_after_defaults_is_request():
+    params = _prepare_with_checkpoint_defaults(SamplingParams(end_id=1), {"top_p": 0.9})
+    params.top_p = 0.5
+
+    snapshot = params.sampling_provenance()
+
+    assert (snapshot["fields"]["top_p"]["value"], _origins(snapshot)["top_p"]) == (0.5, "request")
+
+
+_SERVE_REQUEST_FACTORIES = [
+    pytest.param(
+        lambda **fields: CompletionRequest(model="test", prompt="hi", **fields),
+        id="completion",
+    ),
+    pytest.param(
+        lambda **fields: ChatCompletionRequest(
+            model="test", messages=[{"role": "user", "content": "hi"}], **fields
+        ),
+        id="chat",
+    ),
+    pytest.param(
+        lambda **fields: ResponsesRequest(model="test", input="hi", **fields),
+        id="responses",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_request", _SERVE_REQUEST_FACTORIES)
+def test_sampling_provenance_serving_path_omitted_fields(make_request):
+    params = make_request().to_sampling_params()
+
+    snapshot = _prepare_with_checkpoint_defaults(params, {"top_p": 0.9}).sampling_provenance()
+
+    assert snapshot["fields"]["temperature"] == {"value": 1.0, "origin": "default"}
+    assert snapshot["fields"]["top_p"] == {"value": 0.9, "origin": "checkpoint"}
+    assert "request" not in _origins(snapshot).values()
+    _assert_matches_schema(snapshot)
+
+
+@pytest.mark.parametrize("make_request", _SERVE_REQUEST_FACTORIES)
+def test_sampling_provenance_serving_path_explicit_value_equal_to_default(make_request):
+    params = make_request(temperature=1.0).to_sampling_params()
+
+    snapshot = _prepare_with_checkpoint_defaults(params, {"temperature": 0.7}).sampling_provenance()
+
+    assert snapshot["fields"]["temperature"] == {"value": 1.0, "origin": "request"}
+    _assert_matches_schema(snapshot)
+
+
+@pytest.mark.parametrize("make_request", _SERVE_REQUEST_FACTORIES)
+@pytest.mark.parametrize(
+    "checkpoint_values, expected",
+    [
+        ({"temperature": 0.7}, {"value": 0.7, "origin": "checkpoint"}),
+        ({}, {"value": 1.0, "origin": "default"}),
+    ],
+)
+def test_sampling_provenance_serving_path_explicit_null_is_not_a_request(
+    make_request, checkpoint_values, expected
+):
+    params = make_request(temperature=None).to_sampling_params()
+
+    snapshot = _prepare_with_checkpoint_defaults(params, checkpoint_values).sampling_provenance()
+
+    assert snapshot["fields"]["temperature"] == expected

@@ -36,4 +36,8 @@ methods:
         annotation: bool
         default: false
     return_annotation: None
+  sampling_provenance:
+    parameters: {}
+    return_annotation: dict
+    status: prototype
 properties: {}
