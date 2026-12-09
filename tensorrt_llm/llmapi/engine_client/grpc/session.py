@@ -196,7 +196,13 @@ class RequestStream:
 
 
 class SessionClient:
-    """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance."""
+    """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance.
+
+    When ``frame_sink`` is provided, validated ``wire_codec.FrameRow`` lists for in-flight handles
+    are forwarded directly to ``frame_sink(frame_seq, rows)`` instead of passing through
+    ``FrameDecoder`` and per-request ``RequestStream`` queues; SubmitAck, iteration stats,
+    in-flight lifecycle bookkeeping, and flow-control progress reporting remain active.
+    """
 
     def __init__(
         self,
@@ -214,6 +220,7 @@ class SessionClient:
         on_notice: Callable[[ProtoMessage], None] | None = None,
         on_iteration_stats: Callable[[ProtoMessage], None] | None = None,
         on_disconnect: Callable[[BaseException | None], None] | None = None,
+        frame_sink: Callable[[int, list[wire_codec.FrameRow]], None] | None = None,
     ) -> None:
         self._channel = channel
         self._endpoint = endpoint
@@ -230,6 +237,7 @@ class SessionClient:
         self._on_notice = on_notice
         self._on_iteration_stats = on_iteration_stats
         self._on_disconnect = on_disconnect
+        self._frame_sink = frame_sink
 
         self._state: SessionState | None = None
         self._call: grpc.aio.StreamStreamCall | None = None
@@ -820,6 +828,7 @@ class SessionClient:
         if not self._pending_submits:
             return set()
         locally_cancelled: set[int] = set()
+        sink_cancel_rows: list[wire_codec.FrameRow] = []
         remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
         while self._pending_submits:
             req, stream = self._pending_submits.popleft()
@@ -831,6 +840,24 @@ class SessionClient:
                 stream.cancelled_by_client = True
                 self._inflight.pop(h, None)
                 self._decoder.clear_handle(h)
+                if self._frame_sink is not None:
+                    stream._mark_accepted()
+                    stream.done = True
+                    sink_cancel_rows.append(
+                        wire_codec.FrameRow(
+                            handle=h,
+                            seq=0,
+                            tokens=[],
+                            finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                            row_flags=(
+                                wire_codec.ROW_FLAG_FIRST_ROW
+                                | wire_codec.ROW_FLAG_SEQ_FINAL
+                                | wire_codec.ROW_FLAG_REQUEST_DONE
+                            ),
+                            stop_index=wire_codec.NO_STOP_INDEX,
+                        )
+                    )
+                    continue
                 stream._push_row(
                     DecodedRow(
                         frame_seq=self._local_consumed_frame_seq,
@@ -856,6 +883,8 @@ class SessionClient:
             else:
                 remaining.append((req, stream))
         self._pending_submits = remaining
+        if sink_cancel_rows and self._frame_sink is not None:
+            self._frame_sink(self._local_consumed_frame_seq, sink_cancel_rows)
         return locally_cancelled
 
     async def _flush_pending_cancels(self) -> bool:
@@ -1223,6 +1252,29 @@ class SessionClient:
             )
         )
 
+    def _forward_rows_to_sink(self, frame_seq: int, raw_rows: list[wire_codec.FrameRow]) -> None:
+        assert self._frame_sink is not None
+        kept_rows: list[wire_codec.FrameRow] = []
+        for raw_row in raw_rows:
+            handle = int(raw_row.handle)
+            stream = self._inflight.get(handle)
+            if stream is None:
+                continue
+            raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
+            if not stream.accepted:
+                stream._mark_accepted()
+            if int(raw_row.finish) == pb.common_pb2.FINISH_REASON_ERROR:
+                self._inflight.pop(handle, None)
+                stream.done = True
+                if not raw_request_done:
+                    self.cancel(handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            elif raw_request_done:
+                self._inflight.pop(handle, None)
+                stream.done = True
+            kept_rows.append(raw_row)
+        if kept_rows:
+            self._frame_sink(frame_seq, kept_rows)
+
     def _apply_frame(
         self,
         frame: ProtoMessage | wire_codec.DecodedFrame,
@@ -1247,6 +1299,10 @@ class SessionClient:
         frame_seq = int(frame.frame_seq)
         iter_first = int(frame.iter_first)
         iter_last = int(frame.iter_last)
+
+        if self._frame_sink is not None:
+            self._forward_rows_to_sink(frame_seq, raw_rows)
+            raw_rows = []
 
         for raw_row in raw_rows:
             handle = int(raw_row.handle)

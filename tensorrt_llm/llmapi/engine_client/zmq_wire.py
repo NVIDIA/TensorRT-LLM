@@ -784,6 +784,21 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
+    return finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+
+
+def finalize_step_responses(
+    step_rsps: Sequence[ZmqStepResponse],
+    *,
+    results_map: Mapping[int, object] | None = None,
+    row_errors: list[tuple[int, Exception]] | None = None,
+) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
+    """Post-process decoded step responses into objects consumed by ``GenerationResult``."""
+    if row_errors is None:
+        row_errors = []
+    if not step_rsps:
+        return []
+
     # Coalesce multi-beam rows belonging to the same request into one multi-beam
     # ZmqStepResponse ONLY when beam search is active for that request. Non-beam
     # n > 1 / best_of > 1 rows carry independent sequences indexed by sequence_index
