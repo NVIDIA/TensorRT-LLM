@@ -1761,6 +1761,7 @@ def _shutdown_double(pe, order, donor):
         _release_execution_pools=lambda: True,
         _release_memory_monitor=lambda: None,
         _shutdown_resource_managers=lambda managers: None,
+        _torch_mem_fraction=pe.PyExecutor._torch_mem_fraction,
     )
     executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
     # No model engine owns graphs here, so skip the MoE workspace release
