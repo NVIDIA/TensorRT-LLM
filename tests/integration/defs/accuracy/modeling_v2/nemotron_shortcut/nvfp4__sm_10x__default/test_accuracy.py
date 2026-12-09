@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from tensorrt_llm import SamplingParams
-from tensorrt_llm.executor.result import CompletionOutput
 from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 
 from ....accuracy_core import assert_acceptance_length, compute_acceptance_length
 from .._common import ShortcutTextAccuracy
