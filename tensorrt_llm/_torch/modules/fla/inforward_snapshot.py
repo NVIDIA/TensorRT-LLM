@@ -30,6 +30,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _host_slots_to_device
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 _CHUNK_U64 = 512  # 4096 bytes per CTA
@@ -392,10 +393,12 @@ class InforwardSnapshots:
         cap = max(self.rows, 8)
         if not self._pin_ring_slots or self._pin_ring_slots[0].shape[0] < cap:
             self._pin_ring_slots = [
-                torch.empty(cap, dtype=torch.int64, pin_memory=True) for _ in range(_RING_DEPTH)
+                torch.empty(cap, dtype=torch.int64, pin_memory=prefer_pinned())
+                for _ in range(_RING_DEPTH)
             ]
             self._pin_ring_rows = [
-                torch.empty(cap, dtype=torch.int64, pin_memory=True) for _ in range(_RING_DEPTH)
+                torch.empty(cap, dtype=torch.int64, pin_memory=prefer_pinned())
+                for _ in range(_RING_DEPTH)
             ]
             self._pin_ring_events = [torch.cuda.Event() for _ in range(_RING_DEPTH)]
 
