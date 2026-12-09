@@ -632,7 +632,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # shutdown; see `_reraise_background_error`.
         self._load_error: Optional[BaseException] = None
         # Set by a load that failed with a result that does not rule out an
-        # in-flight native write (see `_QUIESCENT_GET_FAILURES`). Sticky: no
+        # in-flight native write (see `_QUIESCENT_GET_FAILURES`), or that raised
+        # from its store call or from a staged scatter before it completed. Sticky: no
         # load thread reads again, and `shutdown` keeps every buffer such a
         # write may still target, since joining a Python thread does not prove
         # the native transfer has drained.
@@ -1321,7 +1322,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         batch reuses its slots, so no write into a page is in flight on return.
         A raise after a failure that is not a quiescent miss is the exception:
         the native read may still be writing its destination, so this marks the
-        worker unsettled (see `_unsettled_write`) before raising.
+        worker unsettled (see `_unsettled_write`) before raising. So does a
+        raise from the store call or from a staged scatter or its sync, since
+        copies submitted before it may still be reading the slots and writing
+        the device pages.
 
         Args:
             keys: Store key of every page, in transfer order.
@@ -1373,9 +1377,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 else:
                     target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
             with _timed_phase(phases, "get"):
-                results = self._store.batch_get_into_multi_buffers(
-                    batch_keys, target_addresses, target_sizes
-                )
+                try:
+                    results = self._store.batch_get_into_multi_buffers(
+                        batch_keys, target_addresses, target_sizes
+                    )
+                except BaseException:
+                    # A raise gives no result that rules out an in-flight write.
+                    self._mark_unsettled_write()
+                    raise
             store_calls += 1
             quiescent = len(results) == len(batch_keys)
             if not quiescent:
@@ -1401,8 +1410,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     # The native read can report failure before its transfer is
                     # terminal, so its destination (a device page or a staging
                     # slot) may still be written after this returns.
-                    with self._load_lock:
-                        self._unsettled_write = True
+                    self._mark_unsettled_write()
                 if recover and not quiescent:
                     # Restarting would free these pages for recompute while
                     # that write may still land in them.
@@ -1423,15 +1431,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     )
             if staging is not None and landed:
                 # Only filled slots are scattered, so no slot holding a failed
-                # read is copied over a device page.
-                with _timed_phase(phases, "unstage"):
-                    unstage_batch_after_get(
-                        staging, batch_addresses, batch_sizes, handle, only=landed
-                    )
-                # The next batch reuses the slots and the forward pass reads
-                # these pages, so the scatter has to complete before either.
-                with _timed_phase(phases, "sync"):
-                    _sync_stream(handle)
+                # read is copied over a device page. The next batch reuses the
+                # slots and the forward pass reads these pages, so the scatter
+                # has to complete before either.
+                try:
+                    with _timed_phase(phases, "unstage"):
+                        unstage_batch_after_get(
+                            staging, batch_addresses, batch_sizes, handle, only=landed
+                        )
+                    with _timed_phase(phases, "sync"):
+                        _sync_stream(handle)
+                except BaseException:
+                    # Copies already submitted may still read the slots and
+                    # write the device pages, so neither may be reused or freed.
+                    self._mark_unsettled_write()
+                    raise
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
     # ---- asynchronous load path ----
@@ -1678,6 +1692,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         with self._load_lock:
             failed, self._failed_async_load_requests = self._failed_async_load_requests, set()
         return failed
+
+    def _mark_unsettled_write(self) -> None:
+        """Record that a load may still be writing its destination; see `_unsettled_write`."""
+        with self._load_lock:
+            self._unsettled_write = True
 
     def _stash_load_error(self, error: BaseException) -> None:
         """Keep the first background load error for the executor thread to raise."""

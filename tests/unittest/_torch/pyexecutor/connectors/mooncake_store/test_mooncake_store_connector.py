@@ -2300,6 +2300,45 @@ def test_staging_does_not_scatter_a_failed_load(store_config, fake_store, staged
         assert staged_copies == []
 
 
+@pytest.mark.parametrize("failing", ["get", "scatter", "sync"])
+def test_staged_load_raising_mid_transfer_keeps_its_buffers(
+    store_config, fake_store, staged_copies, monkeypatch, failing
+):
+    """A raise before the staged copies are known complete keeps the slots and KV pools.
+
+    A store call that raises gives no result ruling out an in-flight write, and
+    a scatter or sync that raises may leave submitted copies still reading the
+    slots and writing the device pages. Either way the worker is unsettled, so
+    shutdown keeps the store, its staging and, through False, the KV pools.
+    """
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        block_hash = b"\x0b" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        if failing == "get":
+            monkeypatch.setattr(fake_store, "batch_get_into_multi_buffers", fail)
+        elif failing == "scatter":
+            monkeypatch.setattr(staging_module, "_memcpy_async", fail)
+        else:
+            monkeypatch.setattr(worker_module, "_sync_stream", fail)
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
+        )
+        with pytest.raises(RuntimeError, match="injected failure"):
+            worker.start_load_kv(None)
+
+        assert worker._unsettled_write
+        staging = worker._load_staging
+        assert worker.shutdown() is False
+        assert worker._store is fake_store
+        assert not fake_store.closed
+        assert fake_store.unregistered == []
+        assert worker._load_staging is staging
+
+
 def test_staging_scatters_only_the_pages_that_landed(store_config, fake_store, staged_copies):
     """In a mixed batch the filled slot reaches its page and the failed one does not."""
     layout = make_layout(regions_per_group=2)
