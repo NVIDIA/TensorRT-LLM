@@ -581,23 +581,37 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
     with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
         _map_sched(no_adp_caps, sched_rank1, validate=True)
 
-    # Engines that accept DP targeting receive rank 0 unchanged.
-    targeting_caps = _make_sched_caps(
-        parallel=pb.capabilities_pb2.ParallelCapabilities(
-            attention_dp_size=4, attention_dp_enabled=True
-        ),
-        dp_targeting=True,
-    )
-    req = _map_sched(targeting_caps, sched_rank0, validate=True)
+    # Engines that accept DP targeting receive rank 0 unchanged, whatever their topology.
+    for parallel in (
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
+        _NO_ADP,
+    ):
+        targeting_caps = _make_sched_caps(parallel=parallel, dp_targeting=True)
+        req = _map_sched(targeting_caps, sched_rank0, validate=True)
+        assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
+        assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        None,
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_enabled=True),
+    ],
+    ids=["topology_unreported", "adp_on_size4", "adp_on_size_unset"],
+)
+def test_request_mapper_sends_rank0_when_attention_dp_may_be_active(
+    parallel: pb.capabilities_pb2.ParallelCapabilities | None,
+) -> None:
+    # Rank 0 can matter here, so it is sent and an engine without DP targeting rejects it.
+    caps = _make_sched_caps(parallel=parallel)
+    sched = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
+    req = _map_sched(caps, sched, validate=False)
     assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
     assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
-
-    # Without a reported topology the client cannot tell, so rank 0 is sent and rejected.
-    unknown_caps = _make_sched_caps(parallel=None)
-    req = _map_sched(unknown_caps, sched_rank0, validate=False)
-    assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
     with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
-        _map_sched(unknown_caps, sched_rank0, validate=True)
+        _map_sched(caps, sched, validate=True)
 
 
 def test_request_mapper_keeps_other_sched_fields_when_dp_fields_omitted() -> None:

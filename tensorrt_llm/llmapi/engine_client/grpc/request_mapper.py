@@ -860,7 +860,7 @@ class RequestMapper:
         if not caps.HasField("parallel"):
             return False
         parallel = caps.parallel
-        return not parallel.attention_dp_enabled or parallel.attention_dp_size <= 1
+        return not parallel.attention_dp_enabled or parallel.attention_dp_size == 1
 
     def _fill_scheduling(
         self,
