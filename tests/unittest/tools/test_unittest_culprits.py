@@ -477,7 +477,8 @@ def _run_wrapper(
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
     options = {"--run-ray": False}
     request = SimpleNamespace(
-        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
+        node=SimpleNamespace(user_properties=[]),
     )
     output_dir = tmp_path / "output"
     output_dir.mkdir(exist_ok=True)

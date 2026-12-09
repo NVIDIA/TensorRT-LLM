@@ -2757,14 +2757,23 @@ def test_pooled_router_keys_match_runtime(
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     maximum = (1 << DISAGG_NODE_ID_BITS) - 1
     for value in (None, 0, maximum):
         validator.validate({"node_id": value})
+        config = extract_disagg_cfg(node_id=value)
+        if value is None:
+            assert isinstance(config.node_id, int) and not isinstance(config.node_id, bool)
+            assert 0 <= config.node_id <= maximum
+        else:
+            assert config.node_id == value
     for value in (-1, maximum + 1):
         assert not validator.is_valid({"node_id": value})
+        with pytest.raises(ValueError, match="node_id must be in range"):
+            extract_disagg_cfg(node_id=value)
 
 
 @pytest.mark.parametrize(
