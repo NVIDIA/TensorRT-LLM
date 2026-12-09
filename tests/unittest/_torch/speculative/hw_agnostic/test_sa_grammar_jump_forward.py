@@ -163,6 +163,31 @@ def test_steps_without_drafts_keep_the_grammar_state() -> None:
 
 
 @pytest.mark.cpu_only
+def test_requests_that_start_without_drafts_compile_nothing() -> None:
+    """With drafting off (for example above the batch-size cutoff), new requests queue no grammar compiles."""
+    compiler = _compiler()
+    schemas = []
+
+    class CountingCompiler:
+        def compile_json_schema(self, schema, **kwargs):
+            schemas.append(schema)
+            return compiler.compile_json_schema(schema, **kwargs)
+
+    drafter = JumpForwardDrafter(CountingCompiler(), _encode)
+    try:
+        answer = '{"city": "Paris", "days": 3}'
+        committed, steps, proposals = _decode(drafter, answer, draft_len=0)
+        assert committed == _encode(answer) + [EOS]
+        assert steps == len(answer)
+        assert not any(proposals)
+        assert drafter.num_requests == 0
+        drafter._compile_pool.shutdown(wait=True)
+        assert schemas == []
+    finally:
+        drafter.shutdown()
+
+
+@pytest.mark.cpu_only
 def test_without_drafts_every_token_takes_a_step() -> None:
     drafter = JumpForwardDrafter(_compiler(), _encode, styles=())
     answer = '{"city": "Paris", "days": 3}'

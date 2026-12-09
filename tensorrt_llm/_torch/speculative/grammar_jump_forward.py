@@ -207,7 +207,8 @@ class JumpForwardDrafter:
             sampled_tokens: Per row, the token the target sampled at this step (the last accepted one).
             num_accepted_tokens: Per row, the number of accepted tokens, the sampled one included.
             draft_len: Maximum number of draft tokens per row. At zero the step drafts nothing, but the requests
-                still follow their committed tokens.
+                still follow their committed tokens. A request whose prompt completes at such a step is not
+                followed, so no grammar is compiled while drafting is off.
 
         Returns:
             Per row, the tokens the grammar forces next (at most ``draft_len``); empty where it forces none.
@@ -219,7 +220,7 @@ class JumpForwardDrafter:
             if request.guided_decoding_params is None or num_accepted < 1:
                 continue
             if request.is_context_init_state:
-                if not request.is_last_context_chunk:
+                if not request.is_last_context_chunk or draft_len == 0:
                     continue
                 schema = self.json_schema_of(request.guided_decoding_params)
                 if schema is None:
