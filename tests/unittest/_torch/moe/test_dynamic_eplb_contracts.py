@@ -946,6 +946,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor.draft_model_engine = None
     executor._closed = False
     executor._resources_released = False
+    executor._torch_mem_fraction = None
     executor.kv_cache_transceiver = None
     executor.shutdown_all_ranks = True
     executor.can_shutdown = lambda: True
