@@ -29,6 +29,11 @@ def _config(
     sparse=None,
     ring=1,
     runtime_lora=None,
+    cuda_graph=False,
+    cache=None,
+    recipe_ignore=None,
+    recipe_ignore_steps=None,
+    world_size=None,
 ):
     return SimpleNamespace(
         model_configs={
@@ -47,14 +52,27 @@ def _config(
             backend=backend,
             sparse_attention_config=sparse,
             quant_attention_config=(
-                None if recipe is None else SimpleNamespace(qk_dtype=recipe[0], v_dtype=recipe[1])
+                None
+                if recipe is None
+                else SimpleNamespace(
+                    qk_dtype=recipe[0],
+                    v_dtype=recipe[1],
+                    ignore=recipe_ignore,
+                    ignore_steps=recipe_ignore_steps,
+                )
             ),
         ),
         visual_gen_mapping=None
         if ulysses is None
-        else SimpleNamespace(ulysses_size=ulysses, ring_size=ring),
+        else SimpleNamespace(
+            ulysses_size=ulysses,
+            world_size=ulysses if world_size is None else world_size,
+            ring_size=ring,
+        ),
         mapping=SimpleNamespace(tp_size=tp_size),
         parallel=SimpleNamespace(async_ulysses=async_ulysses),
+        cuda_graph=SimpleNamespace(enable=cuda_graph),
+        cache=cache,
         runtime_lora=runtime_lora,
     )
 
@@ -87,6 +105,15 @@ def test_static_admission_reads_the_transformer_flag_not_the_pipeline_flag(sm_10
         ((10, 7), {"sparse": object()}, "dense attention"),
         ((10, 7), {"ring": 2}, "ring parallelism"),
         ((10, 7), {"runtime_lora": object()}, "runtime LoRA"),
+        ((10, 7), {"cuda_graph": True}, "CUDA graphs"),
+        ((10, 7), {"cache": object()}, "diffusion cache"),
+        (
+            (10, 7),
+            {"recipe_ignore": ["transformer_blocks.0.attn"]},
+            "per-tensor FP8 attention recipe",
+        ),
+        ((10, 7), {"recipe_ignore_steps": [0]}, "per-tensor FP8 attention recipe"),
+        ((10, 7), {"ulysses": 4, "world_size": 8}, "Ulysses 1 or 4"),
         ((10, 7), {"backend": "trtllm"}, "attention.backend=CUDNN, found 'TRTLLM'"),
         ((10, 7), {"recipe": None}, "per-tensor FP8 attention recipe"),
         ((10, 7), {"recipe": ("fp8", "bf16")}, "per-tensor FP8 attention recipe"),
@@ -109,6 +136,7 @@ def test_selector_leaves_sm100_and_nonmatching_configs_unchanged(monkeypatch):
     assert scenarios.select_scenario(_config()) == "nvfp4_sm107_u1_u4"
     assert scenarios.select_scenario(_config(dynamic=True)) is None
     assert scenarios.select_scenario(_config(backend="VANILLA")) is None
+    assert scenarios.select_scenario(SimpleNamespace()) is None
 
 
 @pytest.mark.parametrize("size,packed_output", [(1, True), (4, True), (4, False)])

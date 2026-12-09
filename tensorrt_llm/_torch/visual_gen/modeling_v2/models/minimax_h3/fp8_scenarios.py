@@ -12,14 +12,15 @@ from .scenario_types import NoScenario
 
 
 def _check_common(config):
-    model = config.model_configs.get("transformer")
-    quant = getattr(model, "quant_config", None) or config.quant_config
+    model_configs = getattr(config, "model_configs", None)
+    model = model_configs.get("transformer") if isinstance(model_configs, dict) else None
+    quant = getattr(model, "quant_config", None) or getattr(config, "quant_config", None)
     dynamic = getattr(model, "dynamic_weight_quant", None)
-    dynamic = config.dynamic_weight_quant if dynamic is None else dynamic
+    dynamic = getattr(config, "dynamic_weight_quant", False) if dynamic is None else dynamic
     if (
         getattr(quant, "quant_algo", None) != QuantAlgo.FP8
         or dynamic
-        or config.force_dynamic_quantization
+        or getattr(config, "force_dynamic_quantization", False)
         or getattr(model, "force_dynamic_quantization", False)
         or getattr(quant, "ignore_steps", None)
     ):

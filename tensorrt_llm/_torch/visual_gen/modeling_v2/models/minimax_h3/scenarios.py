@@ -24,20 +24,25 @@ def device_capability() -> Optional[tuple[int, int]]:
     return tuple(torch.cuda.get_device_capability())
 
 
+def _transformer_model_config(config):
+    model_configs = getattr(config, "model_configs", None)
+    return model_configs.get("transformer") if isinstance(model_configs, dict) else None
+
+
 def transformer_quant_config(config):
-    model_config = config.model_configs.get("transformer")
+    model_config = _transformer_model_config(config)
     quant_config = getattr(model_config, "quant_config", None)
-    return config.quant_config if quant_config is None else quant_config
+    return getattr(config, "quant_config", None) if quant_config is None else quant_config
 
 
 def transformer_dynamic_weight_quant(config) -> bool:
-    model_config = config.model_configs.get("transformer")
+    model_config = _transformer_model_config(config)
     dynamic = getattr(model_config, "dynamic_weight_quant", None)
-    return bool(config.dynamic_weight_quant if dynamic is None else dynamic)
+    return bool(getattr(config, "dynamic_weight_quant", False) if dynamic is None else dynamic)
 
 
 def ulysses_size(config) -> int:
-    mapping = config.visual_gen_mapping
+    mapping = getattr(config, "visual_gen_mapping", None)
     return 1 if mapping is None else int(mapping.ulysses_size or 1)
 
 
@@ -53,24 +58,29 @@ def check_nvfp4_sm_107_u1_u4(config) -> None:
             "needs a pre-quantized NVFP4 transformer checkpoint (dynamic_weight_quant=False); "
             f"found quant_algo={quant_algo}, dynamic_weight_quant={dynamic}"
         )
-    model = config.model_configs.get("transformer")
+    model = _transformer_model_config(config)
     if getattr(config, "force_dynamic_quantization", False) or getattr(
         model, "force_dynamic_quantization", False
     ):
         raise NoScenario("needs static calibrated activation scales")
+    if getattr(getattr(config, "cuda_graph", None), "enable", False):
+        raise NoScenario("does not serve whole-model CUDA graphs")
     if getattr(getattr(config, "torch_compile", None), "enable_fullgraph", False):
         raise NoScenario("does not serve fullgraph compilation")
     if getattr(getattr(config, "cpu_offload_config", None), "enable", False):
         raise NoScenario("needs resident transformer weights")
     if getattr(config, "runtime_lora", None) is not None:
         raise NoScenario("does not serve runtime LoRA with packed NVFP4 activations")
+    if getattr(config, "cache", None) is not None:
+        raise NoScenario("does not serve diffusion cache approximations")
     if getattr(transformer_quant_config(config), "ignore_steps", None):
         raise NoScenario("does not serve per-step Linear quantization exclusions")
     if getattr(model, "torch_dtype", None) != torch.bfloat16:
         raise NoScenario("needs a BF16 transformer activation dtype")
-    if getattr(config.attention, "sparse_attention_config", None) is not None:
+    attention = getattr(config, "attention", None)
+    if getattr(attention, "sparse_attention_config", None) is not None:
         raise NoScenario("needs dense attention")
-    mapping = config.visual_gen_mapping
+    mapping = getattr(config, "visual_gen_mapping", None)
     if mapping is not None and getattr(mapping, "ring_size", 1) != 1:
         raise NoScenario("does not serve ring parallelism")
     if mapping is not None and getattr(mapping, "cp_size", 1) != 1:
@@ -84,18 +94,27 @@ def check_nvfp4_sm_107_u1_u4(config) -> None:
         or getattr(pretrained, "attention_head_dim", 0) != 128
     ):
         raise NoScenario("needs hidden_size divisible by 64 up to 6144 and head_dim=128")
-    backend = str(config.attention.backend).upper()
+    backend = str(getattr(attention, "backend", "")).upper()
     if backend != "CUDNN":
         raise NoScenario(f"needs attention.backend=CUDNN, found {backend!r}")
-    recipe = config.attention.quant_attention_config
-    if recipe is None or recipe.qk_dtype != "fp8" or recipe.v_dtype != "fp8":
+    recipe = getattr(attention, "quant_attention_config", None)
+    if (
+        recipe is None
+        or recipe.qk_dtype != "fp8"
+        or recipe.v_dtype != "fp8"
+        or getattr(recipe, "ignore", None)
+        or getattr(recipe, "ignore_steps", None)
+    ):
         raise NoScenario("needs the per-tensor FP8 attention recipe (qk_dtype=v_dtype='fp8')")
     ulysses = ulysses_size(config)
-    if ulysses not in _NVFP4_ULYSSES_SIZES:
+    if ulysses not in _NVFP4_ULYSSES_SIZES or (
+        mapping is not None and getattr(mapping, "world_size", ulysses) != ulysses
+    ):
         raise NoScenario(f"serves Ulysses 1 or 4, found {ulysses}")
-    if config.mapping.tp_size > 1:
-        raise NoScenario(f"serves tp_size=1, found {config.mapping.tp_size}")
-    if config.parallel.async_ulysses:
+    tp_size = getattr(getattr(config, "mapping", None), "tp_size", 1)
+    if tp_size > 1:
+        raise NoScenario(f"serves tp_size=1, found {tp_size}")
+    if getattr(getattr(config, "parallel", None), "async_ulysses", False):
         raise NoScenario("serves the packed FP8 Ulysses exchange, not async_ulysses")
 
 

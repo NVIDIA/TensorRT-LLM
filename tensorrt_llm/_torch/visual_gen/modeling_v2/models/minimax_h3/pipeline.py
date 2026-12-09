@@ -162,7 +162,7 @@ class H3PipelineBase(BasePipeline):
         self._sleep_loading: bool = False
         self._h3_scenario = select_scenario(pipeline_config)
         super().__init__(pipeline_config)
-        if self._h3_scenario is not None:
+        if self._h3_scenario is not None and hasattr(self, "transformer"):
             self.transformer.configure_scenario(self._h3_scenario)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:

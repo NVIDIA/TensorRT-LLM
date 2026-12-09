@@ -40,6 +40,7 @@ from ..components.transformer import (
 )
 from ..packing import resolve_canvas_size
 from ..pipeline import H3PipelineBase
+from ..scenarios import select_scenario
 from .ops.text_attention import text_causal_attention_available
 from .ref2va import load_references, prepare_references, validate_reference_order
 
@@ -78,7 +79,11 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "tp_size * ulysses_size=world_size."
                 )
             assert vgm is not None
-            if vgm.ulysses_size > 1 and not takes_key_padding_mask(pipeline_config.attention):
+            if (
+                vgm.ulysses_size > 1
+                and not takes_key_padding_mask(pipeline_config.attention)
+                and select_scenario(pipeline_config) is None
+            ):
                 raise NotImplementedError(
                     f"MiniMax-H3 Ulysses requires {PADDED_ATTENTION}. Other attention "
                     "configurations do not support the required packed-row padding mask."

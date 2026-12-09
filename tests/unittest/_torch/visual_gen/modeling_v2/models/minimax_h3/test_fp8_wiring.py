@@ -353,3 +353,47 @@ def test_block_consumes_precomputed_conditioning(fused):
     )
     assert result == ("fused-result" if fused else "stock-result")
     assert calls == ["norm"]
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_h3_pipeline_ulysses_padding_guard_admits_selected_cudnn_scenario(admitted):
+    """Stub-only: MiniMaxH3Pipeline.__init__ admits CUDNN Ulysses when select_scenario matches."""
+    tree = ast.parse((FAMILY / "h3_pipeline/pipeline.py").read_text())
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MiniMaxH3Pipeline"
+    )
+    init_fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    super_calls = []
+    ns = {
+        "DiffusionPipelineConfig": object,
+        "PADDED_ATTENTION": "VANILLA",
+        "takes_key_padding_mask": lambda attn: attn.backend != "CUDNN",
+        "select_scenario": lambda cfg: "fp8_sm103_107_u4" if admitted else None,
+        "super": lambda: NS(__init__=lambda cfg: super_calls.append(cfg)),
+    }
+    exec(
+        compile(ast.Module(body=[init_fn], type_ignores=[]), "h3_pipeline/pipeline.py", "exec"), ns
+    )
+    cfg = NS(
+        parallel=NS(text_encoder_tp_size=1),
+        visual_gen_mapping=NS(
+            world_size=4,
+            cfg_size=1,
+            cp_size=1,
+            ring_size=1,
+            attn2d_row_size=1,
+            attn2d_col_size=1,
+            ulysses_size=4,
+        ),
+        mapping=NS(world_size=4, tp_size=1),
+        attention=NS(backend="CUDNN"),
+        extra_attrs={},
+    )
+    self_stub = NS(_setup_text_encoder_group=lambda ws: None)
+    if admitted:
+        ns["__init__"](self_stub, cfg)
+        assert super_calls == [cfg]
+    else:
+        with pytest.raises(NotImplementedError, match="VANILLA"):
+            ns["__init__"](self_stub, cfg)
+        assert super_calls == []
