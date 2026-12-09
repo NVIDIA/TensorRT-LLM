@@ -295,7 +295,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
         # model_dump() writes the float field as 4.0.
         (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
-        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=3.75), False),
         (
             generator.DISAGG_SCHEMA,
             _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
