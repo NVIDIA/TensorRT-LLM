@@ -753,22 +753,6 @@ def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(180000)
 def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
-    """Collect the healthy 8k/1k MiniMax baseline before registering its stress gate."""
-    cluster = disagg_cluster
-    if cluster.rank:
-        _run_stress_test(cluster)
-    else:
-        print("BASELINE COLLECTION ONLY: no stress load or reference-accuracy gate", flush=True)
-        summary = _evaluate_accuracy(cluster, f"http://{cluster.hosts[0]}:{FRONTEND_PORT}")
-        summary["measurement_only"] = True
-        print(json.dumps(summary, indent=2), flush=True)
-        (cluster.artifacts / "baseline_collection.json").write_text(
-            json.dumps(summary, indent=2) + "\n"
-        )
-        cluster.check()
-        cluster.check_logs()
-        cluster.connection.sendall(b"D")
-        wait_for_signal(
-            cluster.connection, b"P", cluster.budget.timeout("peer_completion"), cluster.check_local
-        )
-    cluster.succeeded = True
+    """Stress MiniMax M3.1 Flash attention-DP workers and post-load accuracy."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
