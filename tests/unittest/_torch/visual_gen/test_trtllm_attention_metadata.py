@@ -385,7 +385,7 @@ def test_vc_attention_eager_runs_keep_only_the_current_shape(monkeypatch) -> Non
     at that shape share, and eager calls for new shapes (a block call warmup did not
     capture) leave those groupings unchanged. The grouped token range of a call reaches the
     preprocessor."""
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     attention = visual_trtllm.TrtllmAttention(
@@ -394,7 +394,7 @@ def test_vc_attention_eager_runs_keep_only_the_current_shape(monkeypatch) -> Non
         head_dim=128,
         dtype=torch.bfloat16,
         attention_metadata_state=create_attention_metadata_state(),
-        quant_attention_config=QuantAttentionConfig(qk_dtype="bf16", vc_attention=True),
+        quant_attention_config=VCQuantAttentionConfig(),
     )
 
     def operands(seq_len: int) -> None:
