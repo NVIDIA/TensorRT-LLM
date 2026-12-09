@@ -145,10 +145,16 @@ class TestStructuredOutputDispatch:
             serving_extensions._BY_REASONING_PARSER.pop(parser_key, None)
 
     @pytest.mark.parametrize(
-        "reasoning,expect_tag", [({"effort": "none"}, False), ({"effort": "high"}, True)]
+        "reasoning,rendered_prompt,expect_tag",
+        [
+            ({"effort": "none"}, None, False),
+            ({"effort": "high"}, None, True),
+            (None, "<|open|>response<|sep|>", False),
+            ({"effort": "none"}, "<|open|>think<|sep|>", True),
+        ],
     )
     def test_responses_preprocess_forwards_thinking_kwargs(
-        self, monkeypatch, reasoning, expect_tag
+        self, monkeypatch, reasoning, rendered_prompt, expect_tag
     ) -> None:
         import asyncio
         from unittest.mock import AsyncMock
@@ -157,7 +163,9 @@ class TestStructuredOutputDispatch:
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 
         monkeypatch.setattr(
-            responses_utils, "_create_input_tokens", AsyncMock(return_value=[1, 2, 3])
+            responses_utils,
+            "_render_input_tokens",
+            AsyncMock(return_value=([1, 2, 3], rendered_prompt)),
         )
         request = ResponsesRequest(
             model="test-model",
@@ -1052,18 +1060,29 @@ class TestOpenAIChatIntegration:
         assert "guided_decoding_backend='llguidance'" in response.json()["message"]
 
     @pytest.mark.parametrize(
-        "prompt,resolved_thinking,request_thinking",
-        [("<|open|>think<|sep|>", True, False), ("<|open|>response<|sep|>", False, True)],
+        "reasoning_parser,prompt,resolved_thinking,request_thinking",
+        [
+            ("kimi_k31", "<|open|>think<|sep|>", True, False),
+            ("kimi_k31", "<|open|>response<|sep|>", False, True),
+            ("glm47", "<think>", True, False),
+            ("glm47", "<think></think>", False, True),
+        ],
     )
     def test_response_format_uses_prompt_resolved_thinking(
-        self, chat_client, monkeypatch, prompt, resolved_thinking, request_thinking
+        self,
+        chat_client,
+        monkeypatch,
+        reasoning_parser,
+        prompt,
+        resolved_thinking,
+        request_thinking,
     ) -> None:
         from unittest.mock import AsyncMock
 
         from tensorrt_llm.serve.render import chat as render_chat_module
 
         client, _, rendered = chat_client
-        client.app.state.server.generator.args.reasoning_parser = "kimi_k31"
+        client.app.state.server.generator.args.reasoning_parser = reasoning_parser
         monkeypatch.setattr(
             render_chat_module, "async_apply_chat_template", AsyncMock(return_value=prompt)
         )

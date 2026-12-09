@@ -750,6 +750,12 @@ def _response_format_to_guided_decoding_params(
         if stag_format is None:
             return guided_decoding_params
     else:
+        if isinstance(chat_template_kwargs, dict):
+            thinking = chat_template_kwargs.get("thinking")
+            enable_thinking = chat_template_kwargs.get("enable_thinking")
+            if ((thinking is False or enable_thinking is False)
+                    and thinking is not True and enable_thinking is not True):
+                return guided_decoding_params
         # Force thinking and then trigger user constraint
         parser = ReasoningParserFactory.create_reasoning_parser(
             reasoning_parser)
