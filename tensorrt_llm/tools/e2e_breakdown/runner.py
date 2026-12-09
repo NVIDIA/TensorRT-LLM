@@ -202,9 +202,14 @@ def run_breakdown(
     else:
         return [run_rank(spec)]
     try:
-        return session.submit_sync(run_rank, spec)
+        results: Any = session.submit_sync(run_rank, spec)
     finally:
         session.shutdown()
+    # The session of trtllm-llmapi-launch returns the exception of the first rank that failed in
+    # place of the ranks' results.
+    if isinstance(results, BaseException):
+        raise results
+    return results
 
 
 def run_rank(spec: RankSpec) -> Dict[str, Any]:
@@ -327,15 +332,26 @@ def allocator_releases() -> Dict[str, int]:
     return {name: int(stats.get(name, 0)) for name in ALLOCATOR_RELEASE_STATS}
 
 
+def _gather_ranks(value: Dict[str, int]) -> List[Dict[str, int]]:
+    """Every rank's ``value``, in rank order: a collective that every rank calls."""
+    return mpi_comm().allgather(value) if global_mpi_size() > 1 else [value]
+
+
 def check_no_allocator_release(case: str, before: Mapping[str, int]) -> None:
-    """Raise if the allocator released memory or retried since ``before`` (``allocator_releases``)."""
+    """Raise on every rank if the allocator of any rank released memory or retried since ``before``.
+
+    ``before`` is this rank's ``allocator_releases``. Every rank calls it at the same point: the
+    ranks share their counts, so that a rank whose allocator stayed quiet raises too, instead of
+    waiting at its next barrier for a rank that raised.
+    """
     after = allocator_releases()
     risen = {name: after[name] - before[name] for name in before if after[name] > before[name]}
-    if risen:
+    by_rank = {rank: counts for rank, counts in enumerate(_gather_ranks(risen)) if counts}
+    if by_rank:
         raise RuntimeError(
             f"case {case}: the CUDA caching allocator released memory or retried allocations "
-            f"during the timed forwards ({risen}), so their times hold its synchronizations; "
-            "leave the activations more memory beside the KV cache (a lower "
+            f"during the timed forwards (by rank: {by_rank}), so their times hold its "
+            "synchronizations; leave the activations more memory beside the KV cache (a lower "
             "kv_cache_config.free_gpu_memory_fraction)"
         )
 

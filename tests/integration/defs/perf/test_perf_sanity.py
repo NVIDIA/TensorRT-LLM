@@ -6219,6 +6219,9 @@ class PerfSanityTestConfig:
         """
         new_data_dict = {}
         for server_idx, server_config in enumerate(self.server_configs):
+            # It runs the E2E breakdown, which starts no server (run_cold_warmups).
+            if server_idx in self.server_breakdown_configs:
+                continue
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 _, gen_config, disagg_config = server_config
                 warmup_times = warmup_time_fields(self.test_output_dir, server_idx, ["GEN_0"])
