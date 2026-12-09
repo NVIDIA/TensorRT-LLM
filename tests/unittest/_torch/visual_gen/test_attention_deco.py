@@ -216,7 +216,7 @@ def _multi_launch_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int,
     if v_dtype == "fp8":
         plan = _split_plan("sm120.fp8pv")(tiles * num_heads, tiles, sms)
     else:
-        plan = _split_plan("sm120.nvfp4pv")(1, seq_len, num_heads, sms)
+        plan = _split_plan("sm120.nvfp4pv")(1, seq_len, seq_len, num_heads, sms)
     whole_units, split_units, _ = plan
     assert whole_units > 0 and split_units > 0 and 4 * num_heads > sms, (plan, sms)
     return 1, seq_len, num_heads, seq_len // 2 - 156
@@ -1501,7 +1501,9 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
     device = require_deco_kernels("nvfp4")
     seq_len, valid_seq_len, num_heads = 3200, 2049, 1
     split_plan = _split_plan("sm120.nvfp4pv")
-    full_units, split_units, split_tile = split_plan(1, seq_len, num_heads, num_sms(device))
+    full_units, split_units, split_tile = split_plan(
+        1, seq_len, seq_len, num_heads, num_sms(device)
+    )
     # The split units are the last query tiles: the first of them starts below the valid length, and the valid
     # keys reach past the split point, so the merge of a valid query tile has two non-empty halves.
     assert split_units > 0 and full_units * 128 < valid_seq_len and split_tile * 128 < valid_seq_len

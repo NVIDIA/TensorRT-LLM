@@ -43,6 +43,7 @@ def attn_launch(
     ws_ptr: cute.Pointer,
     lens_ptr,
     S: Int32,
+    SK: Int32,
     H: Int32,
     nfull: Int32,
     rsplit: Int32,
@@ -61,6 +62,7 @@ def attn_launch(
         o_ptr,
         ws_ptr,
         S,
+        SK,
         H,
         nfull,
         rsplit,
@@ -72,25 +74,25 @@ def attn_launch(
     )
 
 
-def split_plan(B: int, S: int, H: int, nsm: int) -> tuple[int, int, int]:
+def split_plan(B: int, S: int, SK: int, H: int, nsm: int) -> tuple[int, int, int]:
     """Return (full units, split units, split tile). The units (query tile, head, batch) are equal; the last
     R = units mod nsm of them (nsm: the SM count of the device) run as two key halves each, split at a multiple of 4
     tiles and merged by the half that finishes second through records in global memory."""
-    nT = key_tiles(S)
-    n = nT * H * B
+    nT = key_tiles(SK)
+    n = key_tiles(S) * H * B
     r = n % nsm
     if r == 0 or nT < 24:
         return n, 0, 0
     return n - r, r, 4 * ((nT + 4) // 8)
 
 
-def scratch(B: int, S: int, H: int, nsm: int) -> Layout:
+def scratch(B: int, S: int, SK: int, H: int, nsm: int) -> Layout:
     """Return the scratch of the attention at this shape on a device of nsm SMs, name -> (dtype, shape).
 
     * split: the split units' records, then their arrival counters.
     * Only the counters must be zero when the launch starts; the half of a unit that merges returns its counter to zero.
     """
-    _, rsplit, _ = split_plan(B, S, H, nsm)
+    _, rsplit, _ = split_plan(B, S, SK, H, nsm)
     return {"split": (torch.uint8, (rsplit * (RECORD_BYTES + 4),))}
 
 
@@ -114,6 +116,7 @@ def run(
     constants.RESCALE_THRESHOLDS["nvfp4"]."""
     q4 = buffers["q4"]
     B, S, H, _ = q4.shape
+    SK = buffers["keys"].shape[0]
     dev = q4.device
     stream = current_stream(dev)
     ptrs = [
@@ -129,7 +132,7 @@ def run(
         )
     ]
     lens_ptr = gmem_ptr(cutlass.Int32, lens, 4) if lens is not None else None
-    plan = split_plan(B, S, H, num_sms(dev))
-    args = (*ptrs, lens_ptr, *(Int32(x) for x in (S, H, *plan)), stream)
+    plan = split_plan(B, S, SK, H, num_sms(dev))
+    args = (*ptrs, lens_ptr, *(Int32(x) for x in (S, SK, H, *plan)), stream)
     key = (dev.index, lens is not None, rescale_threshold)
     compiled(_compiled, key, lambda: (attn_launch, *args, rescale_threshold))(*args)

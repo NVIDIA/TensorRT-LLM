@@ -126,7 +126,8 @@ def _uhh_off(k: Int32) -> Int32:
 def sampled_token(st, mat, sidx):
     """Return the token of sample sidx of q (mat 0) or k (mat 1) of this batch element.
 
-    * From the rows of that operand (st.rows_p, st.N of them); without lengths a row is clamped to the sequence.
+    * From the rows of that operand (st.rows_p, st.N of them); without lengths a row is clamped to the sequence of
+      the operand (st.S: that of q, that of k).
     * With lengths (st.lens_p is their address) the batch element has st.nv valid tokens, and the rows mode of
       the operand decides (st.rows_mode holds it once per operand: that of q in bits 0..1, that of k in bits
       2..3):
@@ -137,11 +138,11 @@ def sampled_token(st, mat, sidx):
     rows_p = of_side(Int64, st.rows_p, mat)
     if cutlass.const_expr(st.lens_p is None):
         r = Int32(load_invariant(Uint32, rows_p + Int64(sidx) * 4))
-        return Uint32(cutlass.max(cutlass.min(r, st.S - 1), Int32(0)))
+        return Uint32(cutlass.max(cutlass.min(r, of_side(Int32, st.S, mat) - 1), Int32(0)))
     mode = of_side(Int32, (st.rows_mode & 3, st.rows_mode >> 2), mat)
     own = Int64(cutlass.select_(mode == 2, st.b * of_side(Int32, st.N, mat), Int32(0)))
     r = Int32(load_invariant(Uint32, rows_p + (own + Int64(sidx)) * 4))
-    mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S))
+    mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S[0]))
     tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, st.nv - 1)))
     return Uint32(cutlass.max(tok, Int32(0)))
 
@@ -196,7 +197,8 @@ def chunk_src(st, mat, tok, chk):
     """Global address of 16-byte chunk chk of the row of token tok of q (mat 0) or k (mat 1) of this (batch, head)."""
     return (
         Int64(cutlass.select_(mat != 0, st.k_p, st.q_p))
-        + (st.rowoff + Int64(tok)) * Int64(cutlass.select_(mat != 0, st.KP, st.QP))
+        + (of_side(Int64, st.rowoff, mat) + Int64(tok))
+        * Int64(cutlass.select_(mat != 0, st.KP, st.QP))
         + Int64(st.h * 256 + chk * 16)
     )
 
@@ -802,6 +804,7 @@ def _eig(
     ut_addrs,
     problem: Int32,
     S: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -834,7 +837,7 @@ def _eig(
     * st gets the coordinates, the region addresses and the typed views of a phase where the phase begins. A view
       (s...) covers a regular array of one scalar type, for the scalar loads and stores that index it; the 16-byte
       vector loads and stores, the asynchronous copies, ldmatrix and the predicated loads take the region addresses.
-    * QP, KP: the bytes between consecutive tokens of q and of k.
+    * S, SK: the tokens of q and of k. QP, KP: the bytes between consecutive tokens of q and of k.
     * lens_p, rows_mode: None, or the global address of the valid prefix lengths and the rows mode of
       sampled_token: the sampled tokens then lie in the valid prefix of the batch element.
     """
@@ -864,7 +867,7 @@ def _eig(
     st.used = (Int32(weights[0] != Float32(0.0)), Int32(weights[1] != Float32(0.0)))
     b = bh // H
     st.h = bh - b * H  # head, of batch b
-    st.S = S
+    st.S = (S, SK)
     if cutlass.const_expr(lens_p is not None):
         st.b = b
         st.nv = valid_len(lens_p, b, S)  # the valid tokens of the batch element
@@ -881,7 +884,8 @@ def _eig(
     acc.fill(0.0)
     if cutlass.const_expr(grams is None):
         nrounds = (cutlass.max(N[0] * st.used[0], N[1] * st.used[1]) + 47) // 48
-        st.rowoff = Int64(b) * Int64(S)  # the first token row of the batch
+        # the first token row of the batch: that of q, that of k
+        st.rowoff = (Int64(b) * Int64(S), Int64(b) * Int64(SK))
         part = cute.make_rmem_tensor((64,), Float32)
         part.fill(0.0)
         preload_tokens(st)
@@ -1320,6 +1324,7 @@ def basis_cta(
     had_p: Int64,
     done_p: Int64,
     S: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -1346,7 +1351,8 @@ def basis_cta(
     * eig, the run-time arguments of the eigenproblems: (the addresses of the basis of the Q-residual term and
       of that of the K-residual term, the rows of q and of k, their counts NQ and NK, neig, the weights weight_q and
       weight_k, the rows mode). neig is 0 when the caller gave the basis.
-    * QP, KP: the token pitches of q and k; lens_p, rank, separate: as in _eig.
+    * S, SK, QP, KP: the tokens and the token pitches of q and k; T: the key tiles of v; lens_p, rank, separate: as
+      in _eig.
     """
     ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode = eig
     tid, _, _ = cute.arch.thread_idx()
@@ -1367,6 +1373,7 @@ def basis_cta(
                 (ut_q_p, ut_k_p),
                 pid,
                 S,
+                SK,
                 H,
                 QP,
                 KP,

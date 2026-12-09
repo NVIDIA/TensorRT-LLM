@@ -84,11 +84,11 @@ def max_comp_channels() -> int:
 
 
 def _layout(
-    pv: str, b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str
+    pv: str, b: int, s: int, sk: int, h: int, nsm: int, rank: tuple[int, int], bases: str
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
     their bytes."""
-    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases)
+    layout = _KERNELS[pv].layout(b, s, sk, h, nsm, rank, bases)
     return layout, workspace_bytes(layout)
 
 
@@ -97,7 +97,7 @@ def workspace_size(
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, rank and bases kind with the kernel of PV format
     pv on `device`."""
-    return _layout(pv, b, s, h, num_sms(device), rank, bases)[1]
+    return _layout(pv, b, s, s, h, num_sms(device), rank, bases)[1]
 
 
 def prepare(
@@ -118,7 +118,7 @@ def prepare(
     """
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases)
+    layout, _ = _layout(pv, b, s, k.shape[1], h, num_sms(q.device), comp.rank, comp.bases)
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)

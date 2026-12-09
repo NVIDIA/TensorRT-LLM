@@ -258,6 +258,7 @@ def basis_kernel(
     v4s_p: Int64,
     B: Int32,
     S: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -289,6 +290,7 @@ def basis_kernel(
         had_p,
         done_p,
         S,
+        SK,
         H,
         QP,
         KP,
@@ -298,12 +300,12 @@ def basis_kernel(
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
         grams,
         FUSED,
-        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, S, H, VP, cta, nspare, tid, sb, lens_p),
+        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, SK, H, VP, cta, nspare, tid, sb, lens_p),
         # thread = (16-key group, 8-channel chunk); the mean of a lane's group is over its own keys
         lambda ntiles, tid, sb: vscan_tiles(
             v_p,
             done_p,
-            S,
+            SK,
             H,
             VP,
             T,
@@ -317,7 +319,7 @@ def basis_kernel(
             ),
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, img_p, v4s_p, done_p, S, H, VP, T, ntiles, pid, tid, sb, lens_p
+            v_p, img_p, v4s_p, done_p, SK, H, VP, T, ntiles, pid, tid, sb, lens_p
         ),
         lens_p,
         rank,

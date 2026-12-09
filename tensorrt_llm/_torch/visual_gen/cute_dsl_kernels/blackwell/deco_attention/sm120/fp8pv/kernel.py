@@ -512,13 +512,13 @@ def last_pv_phase(st, n, nzp):
 
 # ------------------------------------------------------------------------------------------------ CTA body
 @cute.jit
-def run_phases(st, ops, rng, S, H):
+def run_phases(st, ops, rng, S, SK, H):
     """Run the phases 0 .. n of a CTA over the key tiles of its range rng; return the softmax state. A single tile goes
     from its QK straight to the last phase."""
-    nT = (S + KT - 1) // KT
+    nT = (S + QT - 1) // QT
     n = rng[1]()
     refill = lambda old, k, stage: refill_loop(st, old, k, stage, rng)  # noqa: E731
-    start_ring(st, ops, H, nT)
+    start_ring(st, ops, H, (SK + KT - 1) // KT)
     if st.warp == 4:
         first_stages(st, rng)
     if st.grp == 1:
@@ -554,11 +554,11 @@ def run_phases(st, ops, rng, S, H):
 
 @cute.jit
 def run_unit(
-    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, with_lens: cutlass.Constexpr
+    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, SK, H, with_lens: cutlass.Constexpr
 ):
     """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
     length on as zeros) or the FP32 partials of piece `slot` for the merge."""
-    anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, S, H)
+    anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, S, SK, H)
     if whole:
         # row sums over the quad; o = O * v8_scale / l, staged through stages 0 and 1 as bf16 rows
         f = inv_row_sums(l0, l1, st.q)
@@ -586,7 +586,9 @@ def run_unit(
 
 
 @cute.jit
-def unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, bid, rescale_threshold):
+def unit_body(
+    ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, SK, H, split, n_full, bid, rescale_threshold
+):
     """Run the CTA body: a whole unit (bid < n_full) or a key-range piece of a unit of the split tail.
 
     * A whole unit runs all key tiles in its order (diagonal first) and stores its rows; piece p of `split` runs the
@@ -596,15 +598,16 @@ def unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, bid, 
       zeros without the phases and a piece returns (the merge stores zeros).
     """
     with_lens = lens_ptr is not None
-    nT = (S + KT - 1) // KT
+    nQ = (S + QT - 1) // QT
+    nT = (SK + KT - 1) // KT
     tidx = Int32(cute.arch.thread_idx()[0])
     whole = bid < n_full
     unit = Int32(cutlass.select_(whole, bid, n_full + (bid - n_full) // split))
-    st = cta_state(tidx, unit % nT, (unit // nT) % H, unit // (nT * H), DIST, rescale_threshold)
+    st = cta_state(tidx, unit % nQ, (unit // nQ) % H, unit // (nQ * H), DIST, rescale_threshold)
     # a whole unit counts as the only piece of one
     piece = Int32(cutlass.select_(whole, Int32(0), (bid - n_full) % split))
     parts = Int32(cutlass.select_(whole, Int32(1), split))
-    nv = valid_len(lens_ptr.toint() if with_lens else None, st.bb, S)
+    nv = valid_len(lens_ptr.toint() if with_lens else None, st.bb, SK)
     if cutlass.const_expr(with_lens):
         if st.tidx == 0:
             cute.arch.store(sptr(Int32, st.smem + LEN_OFF), nv)
@@ -617,11 +620,11 @@ def unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, bid, 
     rng = (lambda: r0, lambda: r1, lambda: r2, lambda: r3)
     slot = bid - n_full
     if cutlass.const_expr(not with_lens):
-        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, False)
+        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, SK, H, False)
     else:
         if st.qt * QT < nv:
             if r0 < kv:
-                run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, True)
+                run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, SK, H, True)
             else:
                 zero = cute.make_rmem_tensor(cute.make_layout(64), Float32)
                 zero.fill(0.0)
@@ -653,6 +656,7 @@ def attn_kernel(
     tma_atom_m: cute.CopyAtom,
     tma_m: cute.Tensor,
     S: Int32,
+    SK: Int32,
     H: Int32,
     n_full: Int32,
     split: Int32,
@@ -662,8 +666,8 @@ def attn_kernel(
 ):
     """Run the attention: CTAs 0 .. n_full - 1 take whole query tiles, the others key-range pieces of the split tail.
 
-    * S, H: the sequence length and the heads of the call; the pieces: split per unit, of the units from n_full on
-      (launch.split_plan); part_ptr: their partials.
+    * S, SK, H: the sequence lengths of q and of k and v and the heads of the call; the pieces: split per unit, of
+      the units from n_full on (launch.split_plan); part_ptr: their partials.
     * ss_ptr, vs_ptr: the score scale and v8_scale; flags_ptr: the per-tile flags of the V pass.
     * lens_ptr: None, or the valid prefix lengths, which the body then reads.
     * rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel
@@ -675,5 +679,16 @@ def attn_kernel(
     tiles = (tma_atom_k, tma_k, tma_atom_v, tma_v, tma_atom_s, tma_s, tma_atom_m, tma_m)
     ops = (q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles)
     unit_body(
-        ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, Int32(bid_), rescale_threshold
+        ops,
+        lens_ptr,
+        vs_ptr,
+        o_ptr,
+        part_ptr,
+        S,
+        SK,
+        H,
+        split,
+        n_full,
+        Int32(bid_),
+        rescale_threshold,
     )

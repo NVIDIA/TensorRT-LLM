@@ -95,7 +95,8 @@ def make_host(
 ) -> Callable:
     """Return the host function of the chain of a kernel package.
 
-    * Every launch takes the shape at run time. FUSED, LENS, RANK, SEPARATE and WITH_GRAMS are trace-time switches.
+    * Every launch takes the shape at run time: S tokens and T key tiles of q, SK and TK of k and v. FUSED, LENS,
+      RANK, SEPARATE and WITH_GRAMS are trace-time switches.
     * ut_q_p, ut_k_p: the addresses of the basis of the Q-residual term and of that of the K-residual term
       (basis_rows); with bases "shared" the one address, twice.
     * Basis launch (basis_kernel): the eigenproblems of the compensation basis, neig of them (none when the caller
@@ -136,6 +137,7 @@ def make_host(
         lens_p: Int64,
         B: Int32,
         S: Int32,
+        SK: Int32,
         H: Int32,
         QP: Int32,
         KP: Int32,
@@ -143,6 +145,7 @@ def make_host(
         NQ: Int32,
         NK: Int32,
         T: Int32,
+        TK: Int32,
         msl: Int32,
         neig: Int32,
         nspare: Int32,
@@ -183,11 +186,12 @@ def make_host(
             *vout,
             B,
             S,
+            SK,
             H,
             QP,
             KP,
             VP,
-            T,
+            TK,
             BH,
             nspare,
             rows_q_p,
@@ -205,7 +209,7 @@ def make_host(
             separate=SEPARATE,
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(not FUSED):
-            v_kernel(v_p, vmax_p, *vout, S, H, VP, T, nspare, nv_items, nv_cta, lens_p).launch(
+            v_kernel(v_p, vmax_p, *vout, SK, H, VP, TK, nspare, nv_items, nv_cta, lens_p).launch(
                 grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream
             )
         qk_kernel(
@@ -220,10 +224,12 @@ def make_host(
             gmax_p,
             B,
             S,
+            SK,
             H,
             QP,
             KP,
             T,
+            TK,
             nqk_items,
             nqk_cta,
             lens_p,
@@ -240,6 +246,7 @@ def make_host(
             B,
             H,
             T,
+            TK,
             nqk_cta,
             msl,
             nenc_cta,
@@ -271,7 +278,9 @@ class Grids(NamedTuple):
     nenc_cta: int
 
 
-def _grids(B: int, S: int, H: int, nsm: int, rank: tuple[int, int], separate: bool) -> Grids:
+def _grids(
+    B: int, S: int, SK: int, H: int, nsm: int, rank: tuple[int, int], separate: bool
+) -> Grids:
     """Return the form and the launch sizes of a chain at a shape on a device of nsm SMs.
 
     * The eigenproblems: those of basis_plan per (batch, head).
@@ -282,21 +291,21 @@ def _grids(B: int, S: int, H: int, nsm: int, rank: tuple[int, int], separate: bo
       second problem per (batch, head) takes none of them.
     """
     BH = B * H
-    T = key_tiles(S)
+    T, TK = key_tiles(S), key_tiles(SK)
     neig = basis_plan(rank, separate)[0] * BH
     fused = 4 * neig <= nsm and nsm - neig >= 16
     nspare = nsm - neig if fused else max(nsm - min(neig, BH), 16)
-    nqk_items = 2 * BH * T
+    nqk_items = BH * (T + TK)
     nqk_cta = min(nqk_items, nsm)
-    nv_items = BH * T
+    nv_items = BH * TK
     nv_cta = min(nv_items, 2 * nsm)
     nenc_cta = min(
-        max((2 * BH * T * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1), 8 * nsm
+        max((nqk_items * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1), 8 * nsm
     )
     return Grids(neig, fused, nspare, nqk_items, nqk_cta, nv_items, nv_cta, nenc_cta)
 
 
-def scratch(B: int, S: int, H: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
+def scratch(B: int, S: int, SK: int, H: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
     """Return the scratch of a chain at this shape on a device of nsm SMs, name -> (dtype, shape), for the rank
     (r_q, r_k) of the compensation terms and a bases kind.
 
@@ -306,8 +315,7 @@ def scratch(B: int, S: int, H: int, nsm: int, rank: tuple[int, int], bases: str)
       counter, V-scan maximum), must be zero at its start.
     """
     separate = bases == "separate"
-    grids = _grids(B, S, H, nsm, rank, separate)
-    BH, T = B * H, key_tiles(S)
+    grids = _grids(B, S, SK, H, nsm, rank, separate)
     return {
         **{
             name: (torch.float32, (B, H, rows, HEAD_DIM))
@@ -315,7 +323,7 @@ def scratch(B: int, S: int, H: int, nsm: int, rank: tuple[int, int], bases: str)
         },
         "vmax": (torch.float32, (grids.nspare,)),
         "gmax": (torch.float32, (grids.nqk_cta * 8,)),
-        "prov": (torch.bfloat16, (2 * BH * T * TILE_SCALES,)),
+        "prov": (torch.bfloat16, (grids.nqk_items * TILE_SCALES,)),
         "done": (torch.int32, (4,)),
     }
 
@@ -332,7 +340,8 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q, k, v [B, S, H, 128] into the buffers of the call.
+    """Run the launches of a chain on the current stream: raw BF16 q [B, S, H, 128] and k, v [B, SK, H, 128] into the
+    buffers of the call.
 
     * q, k, v: contiguous, or views of a fused projection; the kernels read their tokens at the pitch of each tensor.
 
@@ -345,11 +354,11 @@ def run(
     * comp: the compensation of the call (inputs.Compensation).
     """
     B, S, H, _ = q.shape
-    T = key_tiles(S)
+    SK = k.shape[1]
     dev = q.device
     nsm = num_sms(dev)
     separate = comp.bases == "separate"
-    grids = _grids(B, S, H, nsm, comp.rank, separate)
+    grids = _grids(B, S, SK, H, nsm, comp.rank, separate)
     with_grams = comp.grams is not None
     fn = _compile(host, cache, dev, grids.fused, lens is not None, comp.rank, separate, with_grams)
     neig, rows, ut = grids.neig, (comp.rows_q, comp.rows_k), basis(buffers, comp.bases)
@@ -369,10 +378,12 @@ def run(
         lens.data_ptr() if lens is not None else 0,
         B,
         S,
+        SK,
         H,
         *token_pitches(q, k, v),
         *(r.shape[-1] if r is not None else 0 for r in rows),
-        T,
+        key_tiles(S),
+        key_tiles(SK),
         min_score_log2,
         neig,
         grids.nspare,

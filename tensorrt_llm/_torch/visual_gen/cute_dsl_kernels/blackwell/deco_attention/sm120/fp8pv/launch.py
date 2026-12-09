@@ -63,6 +63,7 @@ def attn_launch(
     flags_ptr: cute.Pointer,
     lens_ptr,
     S: Int32,
+    SK: Int32,
     H: Int32,
     B: Int32,
     n_full: Int32,
@@ -71,11 +72,11 @@ def attn_launch(
     stream: cuda.CUstream,
     rescale_threshold: cutlass.Constexpr,
 ):
-    nT = (S + KT - 1) // KT
-    batch = Int64(S) * H * 128
-    # K' as (32 bytes, keys, K_STEPS atom columns) of [S, 128 bytes, H, B]: one box per tile of K_STEPS x 128 keys x
+    nT = (SK + KT - 1) // KT
+    batch = Int64(SK) * H * 128
+    # K' as (32 bytes, keys, K_STEPS atom columns) of [SK, 128 bytes, H, B]: one box per tile of K_STEPS x 128 keys x
     # 32 bytes, atom-major in shared memory (32-byte swizzle)
-    lay_k = cute.make_layout((32, S, K_STEPS, H, B), stride=(1, H * 128, 32, 128, batch))
+    lay_k = cute.make_layout((32, SK, K_STEPS, H, B), stride=(1, H * 128, 32, 128, batch))
     tma_atom_k, tma_k = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(),
         cute.make_tensor(k_ptr, lay_k),
@@ -86,8 +87,8 @@ def attn_launch(
         ),
         (32, KT, K_STEPS),
     )
-    # V as [S, 128 bytes, H, B] in boxes of 128 keys x 128 bytes (128-byte swizzle)
-    lay = cute.make_layout((S, 128, H, B), stride=(H * 128, 1, 128, batch))
+    # V as [SK, 128 bytes, H, B] in boxes of 128 keys x 128 bytes (128-byte swizzle)
+    lay = cute.make_layout((SK, 128, H, B), stride=(H * 128, 1, 128, batch))
     tma_atom_v, tma_v = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(),
         cute.make_tensor(v_ptr, lay),
@@ -138,6 +139,7 @@ def attn_launch(
         tma_atom_m,
         tma_m,
         S,
+        SK,
         H,
         n_full,
         parts,
@@ -169,10 +171,9 @@ def merge_launch(
     )
 
 
-def scratch(B: int, S: int, H: int, nsm: int) -> Layout:
+def scratch(B: int, S: int, SK: int, H: int, nsm: int) -> Layout:
     """Return the scratch of the attention, name -> (dtype, shape), which every call writes before it reads it."""
-    nT = (S + KT - 1) // KT
-    _, n_tail, parts = split_plan(nT * H * B, nT, nsm)
+    _, n_tail, parts = split_plan((S + QT - 1) // QT * H * B, (SK + KT - 1) // KT, nsm)
     return {"partial": (torch.float32, (max(1, n_tail * parts * PART_N * NTHR),))}
 
 
@@ -191,6 +192,7 @@ def run(
     rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
     q4 = buffers["q4"]
     B, S, H, _ = q4.shape
+    SK = buffers["k4"].shape[1]
     dev = q4.device
     stream = current_stream(dev)
     ops = (
@@ -215,10 +217,9 @@ def run(
 
         compiled(_compiled, key, make)(*ptrs, lens_ptr, *sizes, stream)
 
-    nT = (S + KT - 1) // KT
-    plan = split_plan(nT * H * B, nT, num_sms(dev))
+    plan = split_plan((S + QT - 1) // QT * H * B, (SK + KT - 1) // KT, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
-    launch(attn_launch, [*ptrs, partial, flags], (S, H, B, *plan), rescale_threshold)
+    launch(attn_launch, [*ptrs, partial, flags], (S, SK, H, B, *plan), rescale_threshold)
     if plan[1]:
         launch(merge_launch, [partial, ptrs[8], ptrs[6]], (S, H, *plan))

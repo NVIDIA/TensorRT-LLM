@@ -32,24 +32,25 @@ from . import launch, prep
 from .layout import STAGE, key_tiles
 
 
-def layout(b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
+def layout(b: int, s: int, sk: int, h: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch
     (that of the preparation follows the rank (r_q, r_k) of the compensation terms and the bases kind).
 
     q4          the QK channels of Q' as E2M1 in the first bytes of a token row
     q_sf        UE4M3 per token and 16 channels, in the scale atoms of the QK MMA
-    img         per key tile the image of K', V', their scales and v_mean (layout.py); zero past S
+    img         per key tile the image of K', V', their scales and v_mean (layout.py); zero past the keys
+    keys        no bytes: its shape [sk, 0] gives the attention the sequence length of k and v
     score_scale, v4_scale: one float32 each
     """
-    tiles = key_tiles(s)
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "q_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
-        "img": (torch.uint8, (b * h * tiles * STAGE,)),
+        "q_sf": (torch.uint8, (b, h, key_tiles(s), QK_SCALE_ATOMS, 512)),
+        "img": (torch.uint8, (b * h * key_tiles(sk) * STAGE,)),
+        "keys": (torch.uint8, (sk, 0)),
         "score_scale": (torch.float32, (1,)),
         "v4_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, h, nsm, rank, bases),
-        **launch.scratch(b, s, h, nsm),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases),
+        **launch.scratch(b, s, sk, h, nsm),
     }
 
 

@@ -36,8 +36,8 @@ Schedule:
     * An unpaired last tile shares its means slot with the pair that ends three tiles before it: its means copy is
       deferred until the last reader of that pair has left, and completes the same full-barrier phase as its codes.
 Variants:
-    * S, H and the split plan are run-time arguments: thread 0 writes the valid keys and the key range of the CTA into
-      words of shared memory, which the tile ring, the mask and the epilogue read where they need them.
+    * S, SK, H and the split plan are run-time arguments: thread 0 writes the valid keys and the key range of the CTA
+      into words of shared memory, which the tile ring, the mask and the epilogue read where they need them.
     * The last tile of the keys is masked past them.
     * The last units % nsm units (query tile, head, batch) of the grid (nsm: the SM count) run as two CTAs over half
       of the keys each; the half that finishes second merges them in key order (split_plan, epilogue_partial).
@@ -406,6 +406,7 @@ def attn_kernel(
     o_ptr: cute.Pointer,
     ws_ptr: cute.Pointer,
     S: Int32,
+    SK: Int32,
     H: Int32,
     NFULL: Int32,
     RSPLIT: Int32,
@@ -415,7 +416,8 @@ def attn_kernel(
     rescale_threshold: cutlass.Constexpr,
 ):
     """One work unit per CTA, NTHREADS threads: thread (warp, g, t) holds the query rows 16 warp + g and + 8 of the
-    unit's tile, as the warp-level MMAs lay out their fragments. NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr:
+    unit's tile, as the warp-level MMAs lay out their fragments. S, SK: the sequence lengths of q and of k and v.
+    NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr:
     the split units' partials and arrival counters. lens_ptr: None, or the valid prefix lengths: the keys of the
     unit's batch element then end at its length (the tiles after the one that holds it are not run), and the query
     rows from there on are zero in o. rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448)
@@ -444,7 +446,7 @@ def attn_kernel(
     ebar = smem + EBAR_OFF
     cnt = smem + CNT_OFF
     bh = bb * H + hh
-    img = img_ptr.toint() + Int64(bh * nT) * STAGE
+    img = img_ptr.toint() + Int64(bh * key_tiles(SK)) * STAGE
 
     if tidx == 0:
         for s in cutlass.range_constexpr(NST):
@@ -454,7 +456,7 @@ def attn_kernel(
         cute.arch.mbarrier_init_fence()
         # the words of the CTA: the keys end at the valid length; a split unit whose keys end in its first half runs
         # in its first CTA alone
-        nv = valid_len(None if cutlass.const_expr(lens_ptr is None) else lens_ptr.toint(), bb, S)
+        nv = valid_len(None if cutlass.const_expr(lens_ptr is None) else lens_ptr.toint(), bb, SK)
         vt = key_tiles(nv)
         cute.arch.store(sptr(Int32, cnt + CNT_VALID), nv)
         cute.arch.store(
@@ -584,15 +586,17 @@ def attn_kernel(
         rescale_threshold=rescale_threshold,
     )
 
+    # the valid query rows of the batch element: those below its length, or every row of q
+    st.nq = S if cutlass.const_expr(lens_ptr is None) else cta_word(st, CNT_VALID)
     # A CTA with keys runs them; with lengths only a unit with a valid query row, any other unit stores zeros.
-    if (qt * 128 < cta_word(st, CNT_VALID)) & (cta_word(st, CNT_FIRST) < cta_word(st, CNT_END)):
+    if (qt * 128 < st.nq) & (cta_word(st, CNT_FIRST) < cta_word(st, CNT_END)):
         run_range(st)
         # all keys of the unit, or one half of a split unit (part 1: the tiles below KMID, part 2: the others)
         if (part == 0) | (key_tiles(cta_word(st, CNT_VALID)) <= KMID):
             epilogue_final(st)
         else:
             epilogue_partial(st, unit - NFULL, part)
-    elif (part != 2) & (qt * 128 >= cta_word(st, CNT_VALID)):
+    elif (part != 2) & (qt * 128 >= st.nq):
         # a unit without a valid query row: zeros, by its only CTA or by the first of its two
         for rr in cutlass.range_constexpr(2):
             row = row_g + 8 * rr
@@ -612,9 +616,9 @@ def row_sum(st, rr):
 
 @cute.jit
 def store_o(st, word):
-    """Store the thread's 16 words word(rr, jc) of each of its two rows of o, zeros for a row from the valid keys on."""
+    """Store the thread's 16 words word(rr, jc) of each of its two rows of o, zeros for a row from the valid rows on."""
     rows = [st.row_g, st.row_g8]
-    nv = cta_word(st, CNT_VALID)
+    nv = st.nq
     for rr in cutlass.range_constexpr(2):
         if rows[rr] < st.S:
             ob = st.o_base + Int64((st.bb * st.S + rows[rr]) * st.H + st.hh) * 256 + 4 * st.t

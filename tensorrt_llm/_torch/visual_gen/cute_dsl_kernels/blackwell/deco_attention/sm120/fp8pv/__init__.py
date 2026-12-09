@@ -35,7 +35,7 @@ from ...runtime import Layout
 from . import launch, prep
 
 
-def layout(b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
+def layout(b: int, s: int, sk: int, h: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
     """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T key tiles.
     The operands, which the preparation writes and the attention reads, then the scratch of both (that of the
     preparation follows the rank (r_q, r_k) of the compensation terms and the bases kind):
@@ -46,19 +46,19 @@ def layout(b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str) 
         score_scale, v8_scale   one float32 each
         v_flags                 one int32 per key tile: a NaN in v8 or a non-finite v_mean
     """
-    tiles = key_tiles(s)
+    q_tiles, tiles = key_tiles(s), key_tiles(sk)
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "k4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "q_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
+        "k4": (torch.uint8, (b, sk, h, QK_ROW_BYTES)),
+        "q_sf": (torch.uint8, (b, h, q_tiles, QK_SCALE_ATOMS, 512)),
         "k_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
-        "v8": (torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
+        "v8": (torch.float8_e4m3fn, (b, sk, h, HEAD_DIM)),
         "v_mean": (torch.bfloat16, (b, h, tiles * 8, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
         "v_flags": (torch.int32, (b, h, tiles)),
-        **prep.scratch(b, s, h, nsm, rank, bases),
-        **launch.scratch(b, s, h, nsm),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases),
+        **launch.scratch(b, s, sk, h, nsm),
     }
 
 
