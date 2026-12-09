@@ -1022,3 +1022,114 @@ class TestIpcPressureTest:
         finally:
             client.close()
             server.close()
+
+
+class TestIpcShutdownSafety:
+    """Test destructor safety when module globals are cleared during interpreter shutdown."""
+
+    def test_zero_mq_queue_del_survives_cleared_module_globals(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ZeroMqQueue.__del__ closes its socket cleanly even after module teardown."""
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm.executor import ipc
+
+        queue = ZeroMqQueue(
+            address=None,
+            socket_type=zmq.PAIR,
+            is_server=True,
+            is_async=False,
+            name="shutdown_safety_server",
+            use_hmac_encryption=True,
+        )
+        queue.setup_lazily()
+        assert queue.socket is not None
+        assert queue.context is not None
+
+        failing_queue = ZeroMqQueue.__new__(ZeroMqQueue)
+        failing_queue.socket = MagicMock()
+        failing_queue.socket.getsockopt.side_effect = AttributeError("cleared zmq")
+        failing_queue.context = None
+
+        monkeypatch.setattr(ipc, "sys", None)
+        monkeypatch.setattr(ipc, "zmq", None)
+        monkeypatch.setattr(ipc, "CLOSE_LINGER_MS", None)
+
+        queue.__del__()
+        assert queue.socket is None
+        assert queue.context is None
+
+        failing_queue.__del__()
+        failing_queue.socket = None
+
+    def test_fused_ipc_queue_del_survives_cleared_module_globals(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FusedIpcQueue.__del__ must not raise when enable_llm_debug or print_colored is None."""
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm.executor import ipc
+        from tensorrt_llm.executor.ipc import FusedIpcQueue
+
+        fused = FusedIpcQueue.__new__(FusedIpcQueue)
+        fused.queue = MagicMock()
+        send_thread = MagicMock()
+        fused._send_thread = send_thread
+        fused._message_counter = 5
+        fused._obj_counter = 10
+
+        monkeypatch.setattr(ipc, "sys", None)
+        monkeypatch.setattr(ipc, "enable_llm_debug", None)
+        monkeypatch.setattr(ipc, "print_colored", None)
+
+        fused.__del__()
+
+        fused.queue.close.assert_called_once_with()
+        send_thread.stop.assert_called_once_with()
+        send_thread.join.assert_not_called()
+        assert fused._send_thread is None
+
+        # When enable_llm_debug still returns True during shutdown but print_colored is cleared.
+        fused2 = FusedIpcQueue.__new__(FusedIpcQueue)
+        fused2.queue = MagicMock()
+        fused2._send_thread = None
+        fused2._message_counter = 3
+        fused2._obj_counter = 6
+        monkeypatch.setattr(ipc, "enable_llm_debug", lambda: True)
+
+        # Call directly (outside __del__) so the print_colored guard is directly observable.
+        fused2.print_fuse_stats()
+        fused2.close()
+        fused2.queue.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("is_finalizing", [False, True])
+    def test_fused_ipc_queue_close_joins_sender_only_when_not_finalizing(
+        self, monkeypatch: pytest.MonkeyPatch, is_finalizing: bool
+    ) -> None:
+        """FusedIpcQueue.close() joins the sender thread only outside interpreter finalization."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm.executor import ipc
+        from tensorrt_llm.executor.ipc import FusedIpcQueue
+
+        fused = FusedIpcQueue.__new__(FusedIpcQueue)
+        fused.queue = MagicMock()
+        send_thread = MagicMock()
+        fused._send_thread = send_thread
+        fused._message_counter = 0
+        fused._obj_counter = 0
+
+        monkeypatch.setattr(ipc, "sys", SimpleNamespace(is_finalizing=lambda: is_finalizing))
+        monkeypatch.setattr(ipc, "enable_llm_debug", lambda: False)
+
+        fused.close()
+
+        fused.queue.close.assert_called_once_with()
+        send_thread.stop.assert_called_once_with()
+        if is_finalizing:
+            send_thread.join.assert_not_called()
+        else:
+            send_thread.join.assert_called_once_with()
+        assert fused._send_thread is None

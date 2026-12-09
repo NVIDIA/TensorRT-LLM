@@ -18,6 +18,7 @@ import hmac
 import math
 import os
 import pickle  # nosec B403
+import sys
 import threading
 import time
 import traceback
@@ -54,6 +55,9 @@ class RawServeEngineFrame(NamedTuple):
 
 class ZeroMqQueue:
     ''' A Queue-like container for IPC using ZeroMQ. '''
+
+    _ZMQ_LINGER = zmq.LINGER
+    _CLOSE_LINGER_MS = CLOSE_LINGER_MS
 
     socket_type_str = {
         zmq.PAIR: "PAIR",
@@ -461,8 +465,11 @@ class ZeroMqQueue:
         teardown forever. A linger set explicitly by the caller is kept.
         """
         if getattr(self, "socket", None):
-            if self.socket.getsockopt(zmq.LINGER) < 0:
-                self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
+            linger_opt = zmq.LINGER if zmq is not None else self._ZMQ_LINGER
+            close_linger_ms = (CLOSE_LINGER_MS if CLOSE_LINGER_MS is not None
+                               else self._CLOSE_LINGER_MS)
+            if self.socket.getsockopt(linger_opt) < 0:
+                self.socket.setsockopt(linger_opt, close_linger_ms)
             self.socket.close()
             self.socket = None
         if getattr(self, "context", None):
@@ -491,6 +498,12 @@ class ZeroMqQueue:
 
     def __del__(self):
         if getattr(self, "_skip_del_close", False):
+            return
+        if sys is None or sys.is_finalizing():
+            try:
+                self.close()
+            except Exception:
+                pass
             return
         self.close()
 
@@ -848,21 +861,31 @@ class FusedIpcQueue:
     def __del__(self):
         if getattr(self, "_skip_del_close", False):
             return
+        if sys is None or sys.is_finalizing():
+            try:
+                self.close()
+            except Exception:
+                pass
+            return
         self.close()
 
     def print_fuse_stats(self):
-        if self._message_counter > 0:
+        if self._message_counter > 0 and print_colored is not None:
             print_colored(
                 f"IPCQueue: {self._message_counter} messages, {self._obj_counter} objects sent, average: {self._obj_counter/self._message_counter}.\n",
                 "green")
 
     def close(self):
-        self.queue.close()
+        queue = getattr(self, "queue", None)
+        if queue is not None:
+            queue.close()
 
-        if self._send_thread is not None:
-            self._send_thread.stop()
-            self._send_thread.join()
+        send_thread = getattr(self, "_send_thread", None)
+        if send_thread is not None:
+            send_thread.stop()
+            if sys is not None and not sys.is_finalizing():
+                send_thread.join()
             self._send_thread = None
 
-        if enable_llm_debug():
+        if enable_llm_debug is not None and enable_llm_debug():
             self.print_fuse_stats()
