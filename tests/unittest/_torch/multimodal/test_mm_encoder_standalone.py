@@ -385,9 +385,14 @@ def _expected_mm_event_hashes(llm: LLM, inp: TextPrompt,
                               use_kv_cache_manager_v2: bool) -> set[str]:
     """Return item digests for V2 events and optional UUID labels for V1."""
     params = llm.preprocess(inp).multimodal_params
-    assert params is not None and params.multimodal_input is not None
-    hashes = params.multimodal_input.multimodal_hashes
-    assert hashes
+    try:
+        assert params is not None and params.multimodal_input is not None
+        hashes = params.multimodal_input.multimodal_hashes
+        assert hashes
+    finally:
+        # The digests are all this helper reads; return the exported tensors.
+        if params is not None:
+            params.release_handles()
     uuids = (inp.get("multi_modal_uuids")
              or {}).get("image") or [None] * len(hashes)
     return {
