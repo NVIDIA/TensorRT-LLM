@@ -322,7 +322,9 @@ def test_vsa_direct_construction_validates_quant_exclusions() -> None:
     sage = SageQuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
     config = _make_model_config()
     config.skip_create_weights_in_init = True
-    config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=sage)
+    config.attention = AttentionConfig.model_construct(
+        backend="TRTLLM", quant_attention_config=sage
+    )
     config.attention_metadata_state = create_attention_metadata_state()
     attention = attention_module.MiniMaxH3VSAAttention(
         model_config=config,
@@ -341,7 +343,9 @@ def test_vsa_direct_construction_validates_quant_exclusions() -> None:
     ):
         bad_config = _make_model_config()
         bad_config.skip_create_weights_in_init = True
-        bad_config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=excluded)
+        bad_config.attention = AttentionConfig.model_construct(
+            backend="TRTLLM", quant_attention_config=excluded
+        )
         bad_config.attention_metadata_state = create_attention_metadata_state()
         with pytest.raises(NotImplementedError, match="ignore"):
             attention_module.MiniMaxH3VSAAttention(
