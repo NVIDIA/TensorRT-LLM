@@ -40,7 +40,10 @@ it in every rank's environment through the launcher.
 `default` turns the feature off. It is named after CUDA's default event; the
 default setting is `auto`. Any other value raises a `ValueError` that names the
 accepted values. Each rank checks the value when it sets up its communicator,
-before any collective, so a bad value stops every rank at the same point.
+before that communicator's first collective, so a bad value set on every rank
+stops them all at the same point. A rank that alone has a bad value stops there
+too, and its peers wait in their next collective until the job is stopped, as
+with any other error on one rank during setup.
 
 ## Trade-off
 
