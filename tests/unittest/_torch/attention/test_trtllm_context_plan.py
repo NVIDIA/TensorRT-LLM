@@ -16,7 +16,9 @@ from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
+from tensorrt_llm._torch.attention.backends.fmha.fmha_v2 import FmhaV2Fmha
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -195,6 +197,22 @@ def test_fallback_plan_recipe_admission(field: str, value: object, plan_built: b
     setattr(f, field, value)
     assert not a._run_context_plan(q, None, None, m, f)
     lib.run_context.assert_not_called()
+
+
+@pytest.mark.parametrize("cls", [FmhaV2Fmha, TrtllmGenFmha])
+def test_native_context_plan_admission_and_hit(cls: type[PhasedFmha]) -> None:
+    a, fmha, q, m, f = fixture(cls=cls)
+    assert a._run_context_plan(q, None, None, m, f)
+    plan = m.context_plan
+    assert plan is not None
+    assert plan.fmha_cls is cls
+    assert a._run_context_plan(q, None, None, m, f)
+    a._fmha_manager.select.assert_called_once()
+    assert fmha.run_context.call_count == 2
+
+    m.kv_cache_manager.mixed_precision_high_layers = {0: 1}
+    assert not a._run_context_plan(q, None, None, m, f)
+    assert fmha.run_context.call_count == 2
 
 
 class TestContextPlan(unittest.TestCase):

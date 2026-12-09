@@ -85,6 +85,7 @@ from .sparse.skip_softmax import SkipSoftmaxParams
 from .utils import log_attention_failure_context
 
 _SKIP_CORRECTION_SUPPORTED_SMS = frozenset((100, 103))
+_DENSE_NATIVE_CONTEXT_PLAN_FMHA = (FallbackFmha, FmhaV2Fmha, TrtllmGenFmha)
 
 # Set to 0 to run the locality domains one at a time instead of concurrently.
 # Each domain still uses its own stream, workspace and metadata, so only the
@@ -3888,9 +3889,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             gqa_decode (GqaDecodeSetup): Enables the GQA decode FMHA library
                 (fmha/gqa_decode.py) for this layer.
             cache_context_plan (bool): Plan a context-only forward once for the
-                layers sharing metadata, using FlashInfer trtllm-gen or the dense,
-                non-quantized BF16/FP16 FallbackFmha context
-                kernel from that plan (dense, non-sparse layers only).
+                layers sharing metadata, using FlashInfer trtllm-gen or a dense,
+                non-quantized BF16/FP16 native context kernel from that plan.
             context_fmha_head_dim_per_stage_kv (int): See the class attribute.
             context_last_rows_only (bool): See the class attribute.
         """
@@ -5048,7 +5048,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     def _fallback_context_plan_eligible(self, q: torch.Tensor,
                                         metadata: TrtllmAttentionMetadata,
                                         fwd: AttentionForwardArgs) -> bool:
-        """Whether the dense fallback recipe can use a context plan."""
+        """Whether the dense native FMHA recipe can use a context plan."""
         if (q.dtype not in (torch.bfloat16, torch.float16) or fwd.output is None
                 or fwd.output.dtype != q.dtype or self.is_mla_enable
                 or self.sparse_params is not None
@@ -5117,7 +5117,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             return plan
         from .fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
         fmha = self._fmha_manager.select(self, q, None, None, metadata, fwd)
-        if type(fmha) is FallbackFmha:
+        if not isinstance(fmha, PhasedFmha):
+            return plan
+        if type(fmha) in _DENSE_NATIVE_CONTEXT_PLAN_FMHA:
             if not self._fallback_context_plan_eligible(q, metadata, fwd):
                 return plan
         elif not isinstance(fmha, FlashInferTrtllmGenFmha):
@@ -5194,8 +5196,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if not self._context_plan_matches(plan, sig, metadata):
             plan = self._build_context_plan(q, metadata, fwd, sig)
             metadata.context_plan = plan
-        elif plan.fmha_cls is FallbackFmha and not self._fallback_context_plan_eligible(
-                q, metadata, fwd):
+        elif (plan.fmha_cls in _DENSE_NATIVE_CONTEXT_PLAN_FMHA
+              and not self._fallback_context_plan_eligible(q, metadata, fwd)):
             return False
         if plan.fmha_cls is None:
             return False

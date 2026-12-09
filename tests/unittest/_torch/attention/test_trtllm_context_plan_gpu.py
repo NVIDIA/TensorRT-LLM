@@ -6,7 +6,8 @@ import pytest
 import torch
 
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.fmha_v2 import FmhaV2Fmha
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -103,11 +104,13 @@ def test_fallback_context_plan_matches_output_and_kv_pages(
                 assert not fwd.output_gate_applied
                 outputs.append(output.clone())
                 if planned:
-                    assert metadata.context_plan.fmha_cls is FallbackFmha
+                    plan = metadata.context_plan
+                    assert plan is not None
+                    assert plan.fmha_cls in (FmhaV2Fmha, TrtllmGenFmha)
                     if shared_plan is None:
-                        shared_plan = metadata.context_plan
+                        shared_plan = plan
                     else:
-                        assert metadata.context_plan is shared_plan
+                        assert plan is shared_plan
                 else:
                     assert metadata.context_plan is None
             torch.cuda.synchronize()
