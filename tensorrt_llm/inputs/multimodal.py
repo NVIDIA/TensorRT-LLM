@@ -1229,14 +1229,18 @@ class MultimodalParams:
         # For any other type, return as-is
         return input_data
 
+    def _detach_handles(self) -> list[dict[str, Any]]:
+        """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
+        detached: list[dict[str, Any]] = []
+        self.multimodal_data = self._apply_tensor_operation(
+            self.multimodal_data, "detach_handles", detached=detached)
+        return detached
+
     def release_handles(self) -> None:
         """Reclaim exports when preprocessed inputs will not be submitted."""
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
-        detached: list[dict[str, Any]] = []
-        self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "detach_handles", detached=detached)
-        for handle in detached:
+        for handle in self._detach_handles():
             try:
                 SharedTensorContainer.release_dict(handle)
             except Exception as error:

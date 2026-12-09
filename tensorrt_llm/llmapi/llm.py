@@ -106,18 +106,22 @@ def _release_unsubmitted_exports(
         handoff: Optional[DisaggregatedParams]) -> None:
     """Release exports when frontend setup fails before ``_executor.generate_async``.
 
-    Release through one owner: ``multimodal_params`` once ``_preprocess`` has
-    returned (covering exports it adopted), otherwise the raw ``handoff``.
+    Detaches exports owned by ``multimodal_params`` first so subsequent cleanup
+    is idempotent, then releases each unique export across ``multimodal_params``
+    and ``handoff`` once.
     """
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    handles: list[dict[str, Any]] = []
     if multimodal_params is not None:
         try:
-            multimodal_params.release_handles()
+            handles.extend(multimodal_params._detach_handles())
         except Exception as error:
             logger.error(
-                f"Failed to release unsubmitted request exports: {error}")
-        return
+                f"Failed to detach unsubmitted request exports: {error}")
     for handle in _handoff_exports(handoff):
+        if handle not in handles:
+            handles.append(handle)
+    for handle in handles:
         try:
             SharedTensorContainer.release_dict(handle)
         except Exception as error:
@@ -1005,7 +1009,6 @@ class BaseLLM:
             the multimodal exports carried by ``disaggregated_params`` (or
             ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
-        exports_in_params = isinstance(inputs, PreprocessedInputs)
         multimodal_params = (inputs.multimodal_params if isinstance(
             inputs, PreprocessedInputs) else None)
         try:
@@ -1058,7 +1061,6 @@ class BaseLLM:
                      sampling_params,
                      disaggregated_params,
                  )
-                exports_in_params = True
 
             if prompt_embeds is not None:
                 if multimodal_params is not None:
@@ -1136,9 +1138,8 @@ class BaseLLM:
                 _postproc_params.postproc_args.num_prompt_tokens = len(
                     prompt_token_ids)
         except BaseException:
-            _release_unsubmitted_exports(
-                multimodal_params,
-                None if exports_in_params else disaggregated_params)
+            _release_unsubmitted_exports(multimodal_params,
+                                         disaggregated_params)
             raise
         result = self._executor.generate_async(
             prompt_token_ids,

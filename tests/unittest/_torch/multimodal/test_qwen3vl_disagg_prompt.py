@@ -741,6 +741,8 @@ def test_prefill_drops_consumed_layout_before_executor(video_handoff, preprocess
         ("preprocess", "invalid_hidden"),
         ("preprocessed_inputs", "too_long"),
         ("preprocessed_inputs", "shutdown"),
+        ("preprocessed_token_only", "too_long"),
+        ("preprocessed_token_only", "shutdown"),
         ("generate_async", None),
     ],
 )
@@ -789,6 +791,8 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
     inputs = {"prompt": "video prompt"}
     if entry == "preprocessed_inputs":
         inputs = llm.preprocess(inputs, disaggregated_params=handoff)
+    elif entry == "preprocessed_token_only":
+        inputs = PreprocessedInputs(prompt_token_ids=token_ids, multimodal_params=None)
     run = llm.preprocess if entry == "preprocess" else llm.generate_async
 
     with pytest.raises(
@@ -1019,6 +1023,31 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
             use_tqdm=False,
         )
     assert [entry["disaggregated_params"] for entry in queued] == [distinct_a, distinct_b]
+
+    # Public preprocess() followed by generate_async() keeps the caller's empty
+    # context params unchanged and propagates the prepared mRoPE handles on a copy.
+    queued.clear()
+    prep_handles = [
+        export([3, 1, len(token_ids)], "prep_ids"),
+        export([1, 1], "prep_deltas"),
+    ]
+    export_iter = iter(prep_handles)
+    prep_ctx = DisaggregatedParams(request_type="context_only")
+    prepared = llm.preprocess(prompt_a, disaggregated_params=prep_ctx)
+    assert prep_ctx.mrope_position_ids_handle is None
+    assert prep_ctx.mrope_position_deltas_handle is None
+    with patch(
+        "tensorrt_llm.llmapi.llm.RequestOutput._from_generation_result",
+        side_effect=lambda r, *a, **k: r,
+    ):
+        llm.generate_async(prepared, disaggregated_params=prep_ctx)
+    assert len(queued) == 1
+    assert prep_ctx.mrope_position_ids_handle is None
+    assert prep_ctx.mrope_position_deltas_handle is None
+    submitted_prep = queued[0]["disaggregated_params"]
+    assert submitted_prep is not prep_ctx
+    assert submitted_prep.mrope_position_ids_handle is prep_handles[0]
+    assert submitted_prep.mrope_position_deltas_handle is prep_handles[1]
 
     # Broadcasting a scalar carrying IPC handles or passing a mismatched sequence length
     # is rejected before submitting any prompt.

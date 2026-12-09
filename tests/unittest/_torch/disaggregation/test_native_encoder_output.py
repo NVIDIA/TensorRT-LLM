@@ -107,13 +107,30 @@ def test_shared_metadata_rejection_preserves_unclaimed_output(tmp_path, invalid)
 
 
 @pytest.mark.parametrize("location", ["top", "output", "both"])
-def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(monkeypatch, location):
+@pytest.mark.parametrize("input_source", ["params", "prepared"])
+def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(
+    monkeypatch, location, input_source
+):
     incoming, _ = native_result()
     params = incoming.disaggregated_params
     inputs = [params.mrope_position_ids_handle, params.mrope_position_deltas_handle]
     for handle in [*params.multimodal_embedding_handles, *inputs]:
         SharedTensorContainer.from_dict(handle).get_local_view()
-    owner = oe.PrefillResultExports(params)
+    if input_source == "prepared":
+        prepared_mm = SimpleNamespace(
+            multimodal_data={
+                "mrope_config": {
+                    "mrope_position_ids": inputs[0],
+                    "mrope_position_deltas": inputs[1],
+                }
+            }
+        )
+        owner = oe.PrefillResultExports(
+            DisaggregatedParams(request_type="context_only"),
+            multimodal_params=prepared_mm,
+        )
+    else:
+        owner = oe.PrefillResultExports(params)
     released = []
     release = SharedTensorContainer.release_dict
 

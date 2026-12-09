@@ -660,7 +660,12 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             decode_preparation=local_request.decode_preparation,
         )
         prefill_exports = (
-            PrefillResultExports(disaggregated_params) if format_state.is_context_only else None
+            PrefillResultExports(
+                disaggregated_params,
+                multimodal_params=getattr(inputs, "multimodal_params", None),
+            )
+            if format_state.is_context_only
+            else None
         )
         prefill_may_export = format_state.is_context_only and (
             bool(prepared_input.media)

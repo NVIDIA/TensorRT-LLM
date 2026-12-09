@@ -219,12 +219,25 @@ def release_encoder_result(result: Any) -> bool:
 class PrefillResultExports:
     """Reclaim native mRoPE exports omitted from portable prefill responses."""
 
-    def __init__(self, params: DisaggregatedParams) -> None:
+    def __init__(
+        self,
+        params: DisaggregatedParams,
+        multimodal_params: Any = None,
+    ) -> None:
         # Request handles were consumed by the language worker, not abandoned.
+        input_handles: list[Any] = [
+            params.mrope_position_ids_handle,
+            params.mrope_position_deltas_handle,
+        ]
+        mm_data = getattr(multimodal_params, "multimodal_data", None)
+        mrope_config = mm_data.get("mrope_config") if isinstance(mm_data, dict) else None
+        if isinstance(mrope_config, dict):
+            for key in ("mrope_position_ids", "mrope_position_deltas"):
+                value = mrope_config.get(key)
+                if isinstance(value, dict):
+                    input_handles.append(value)
         self._seen = {
-            json.dumps(handle, sort_keys=True)
-            for handle in (params.mrope_position_ids_handle, params.mrope_position_deltas_handle)
-            if handle is not None
+            json.dumps(handle, sort_keys=True) for handle in input_handles if handle is not None
         }
 
     @staticmethod
