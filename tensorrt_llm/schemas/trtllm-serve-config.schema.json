@@ -920,10 +920,12 @@
         },
         "turboquant_bits": {
           "default": 4.0,
-          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "description": "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. 2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. 2.5 and 3.5 follow the paper: a quarter of the channels, those with the largest energy, take one bit more than the rest, so that with two BF16 scales a 128-value vector takes 2.5 or 3.5 bits per value; they need quantized widths divisible by 64 and a head-major KV cache. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
           "enum": [
             2,
+            2.5,
             3,
+            3.5,
             4
           ],
           "status": "prototype",
@@ -8870,7 +8872,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc7/_static/schemas/trtllm-serve-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -10297,7 +10299,7 @@
         }
       ],
       "default": null,
-      "description": "Python import path of a user post-processing hook applied after detokenization and before the per-endpoint response formatter (e.g. 'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable and picklable, take no constructor arguments, and be callable as '__call__(chunk) -> verdict' (see tensorrt_llm.executor.postprocessor_hook). It runs once per output, per streaming chunk, and may rewrite, suppress, or terminate the output; it owns its own per-request state.",
+      "description": "Python import path of a user post-processing hook applied after detokenization and before the per-endpoint response formatter (e.g. 'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable and picklable, take no constructor arguments, and be callable as '__call__(chunk) -> verdict' (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). It runs once per output, per streaming chunk, and may rewrite, suppress, or terminate the output; it owns its own per-request state.",
       "status": "prototype",
       "title": "Post Processor Hook"
     },
@@ -10888,6 +10890,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve --config",
+  "title": "TensorRT-LLM 1.4.0rc7 trtllm-serve --config",
   "type": "object"
 }
