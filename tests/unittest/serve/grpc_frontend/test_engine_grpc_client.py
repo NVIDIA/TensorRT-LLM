@@ -1051,7 +1051,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
             assert rows[0].all_token_ids == [10, 2]
             assert sess.connected is True
 
-            # R2-SESS-01: same-turn submit() + cancel() short-circuits locally without
+            # same-turn submit() + cancel() short-circuits locally without
             # sending CancelBatch ahead of an unsent SubmitBatch on the wire.
             same_turn_stream = sess.submit(
                 pb.request_pb2.Request(
@@ -1068,7 +1068,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
             assert same_turn_stream.cancelled_by_client is True
             assert sess.connected is True
 
-            # R2-SESS-02: explicit near-UINT64_MAX handle must not prematurely exhaust
+            # explicit near-UINT64_MAX handle must not prematurely exhaust
             # subsequent allocate_handle() calls.
             high_handle = (1 << 64) - 2
             high_stream = sess.submit(
@@ -2161,8 +2161,52 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert aborted_inline == [(401, False), (402, True), (403, True), (404, True)]
 
 
-def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Regression suite covering review findings R1–R12 on GenerationExecutorGrpcProxy."""
+def test_grpc_proxy_inline_refs_cancel_reason_and_prompt_logprobs_span() -> None:
+    import enum
+
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqFinishReason
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
+        GenerationExecutorGrpcProxy,
+        _check_prompt_logprobs_span,
+        _is_cancelled_reason,
+    )
+
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+
+    def _tensor(**location: object) -> pb.output_pb2.OutputTensor:
+        return pb.output_pb2.OutputTensor(
+            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+            ref=pb.common_pb2.TensorRef(dtype=pb.common_pb2.DTYPE_F32, shape=[1, 1], **location),
+        )
+
+    # Inline bytes pass the inline-only check; every out-of-band location is rejected by name.
+    proxy._validate_inline_tensor_refs([_tensor(inline_bytes=b"\x00" * 4)], "RowExtra")
+    for kind, location in (
+        ("shm", pb.common_pb2.ShmLocation(name="/trtllm_se_x", size=4)),
+        ("cuda_ipc", pb.common_pb2.CudaIpcLocation(mem_handle=b"\x00" * 64)),
+        ("blob", pb.common_pb2.BlobLocation(blob_id=1, size=4)),
+    ):
+        with pytest.raises(EngineProtocolError, match=f"'{kind}'"):
+            proxy._validate_inline_tensor_refs([_tensor(**{kind: location})], "RowExtra")
+
+    # The compiled bindings expose FinishReason as a non-integer enum; CANCELLED must still match.
+    class _BindingLikeFinishReason(enum.Enum):
+        END_ID = 1
+        CANCELLED = 5
+
+    assert _is_cancelled_reason(ZmqFinishReason.CANCELLED)
+    assert _is_cancelled_reason(_BindingLikeFinishReason.CANCELLED)
+    assert not _is_cancelled_reason(_BindingLikeFinishReason.END_ID)
+    assert not _is_cancelled_reason(ZmqFinishReason.END_ID)
+
+    # An engine-supplied PromptLogprobs.start is bounded before the frontend pads leading entries.
+    _check_prompt_logprobs_span({"start": 3, "count": 2, "entries": [None, None]})
+    with pytest.raises(EngineProtocolError, match="exceeds limit"):
+        _check_prompt_logprobs_span({"start": 2**32 - 1, "count": 0, "entries": []})
+
+
+def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Regression suite for GenerationExecutorGrpcProxy lifecycle, mapping and decode edge cases."""
     import datetime
     from queue import Queue
 
@@ -2181,13 +2225,13 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     from tensorrt_llm.llmapi.utils import download_hf_partial
     from tensorrt_llm.sampling_params import SamplingParams
 
-    # R1: BaseLLM class-level defaults keep object.__new__(BaseLLM) / cls.__new__ safe.
+    # BaseLLM class-level defaults keep object.__new__(BaseLLM) / cls.__new__ safe.
     bare_llm = object.__new__(BaseLLM)
     assert bare_llm._is_remote_engine_frontend is False
     assert bare_llm._is_attached_frontend is False
     assert bare_llm._tokenizer_dir is None
 
-    # R2: _arrival_time_to_ns handles steady_clock_now() timedelta as well as float/None.
+    # _arrival_time_to_ns handles steady_clock_now() timedelta as well as float/None.
     assert _arrival_time_to_ns(None) is None
     assert _arrival_time_to_ns(datetime.timedelta(seconds=1.5)) == 1_500_000_000
     assert _arrival_time_to_ns(datetime.timedelta(seconds=-2.0)) == 0
@@ -2195,7 +2239,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     with pytest.raises(ValueError, match="finite"):
         _arrival_time_to_ns(float("nan"))
 
-    # R6 (stop_token_ids + return_perf_metrics):
+    # stop_token_ids + return_perf_metrics:
     # Model EOS ids appended by SamplingParams._setup must not be treated as user stop_token_ids
     # (so caps.stop.max_sequences=0 still succeeds and extra EOS rewrites to END_ID), and
     # LLM(return_perf_metrics=True) degrades when caps.metrics.perf=False.
@@ -2296,7 +2340,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
         p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
         return p
 
-    # R7: PromptLogprobs start > 0 pads leading None entries AND logprobs=0 with
+    # PromptLogprobs start > 0 pads leading None entries AND logprobs=0 with
     # logprobs_simple_format=False preserves dict[int, Logprob] even when rank=False.
     proxy_r7 = _make_proxy()
     req_r7 = GenerationRequest(
@@ -2352,7 +2396,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert isinstance(out_r7.outputs[0].logprobs[0][7], Logprob)
     assert out_r7.outputs[0].logprobs[0][7].logprob == pytest.approx(-0.75)
 
-    # R4: Unexpected frame_sink exception triggers on_sink_error so GenerationResult never hangs.
+    # Unexpected frame_sink exception triggers on_sink_error so GenerationResult never hangs.
     from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream
 
     proxy_r4 = _make_proxy()
@@ -2406,7 +2450,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     with pytest.raises(RequestError, match="Failed to decode response payload"):
         res_r4.result(timeout=5.0)
 
-    # R5: Generation guard blocks stale cancel / abort from pre-reconnect session handle.
+    # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
     proxy_r5 = _make_proxy()
     cancelled_r5: list[tuple[int, int]] = []
     aborted_r5: list[tuple[int, int]] = []
@@ -2430,7 +2474,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     proxy_r5._cancel_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 2)
     assert cancelled_r5 == [(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)]
 
-    # R8: Slow-consumer queue overflow fails request cleanly and cancels engine handle.
+    # Slow-consumer queue overflow fails request cleanly and cancels engine handle.
     proxy_r8 = _make_proxy(max_queued_responses=2)
     aborted_r8: list[int] = []
 
@@ -2475,7 +2519,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     with pytest.raises(RequestError, match="Slow consumer queue overflow"):
         res_r8.result(timeout=5.0)
 
-    # R9: download_hf_partial supports org/repo/subfolder via split_hf_repo_subfolder.
+    # download_hf_partial supports org/repo/subfolder via split_hf_repo_subfolder.
     snapshot_calls: list[tuple[str, list[str]]] = []
 
     def _fake_snapshot(repo_id: str, **kwargs: object) -> str:
@@ -2491,7 +2535,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert sub_dir == tmp_path / "hf_snap" / "sub_model"
     assert snapshot_calls == [("org/repo", ["sub_model/config.json"])]
 
-    # R10: Setting both TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT raises ValueError.
+    # Setting both TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT raises ValueError.
     monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "/tmp/attach.json")
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
     with pytest.raises(ValueError, match="cannot be set at the same time"):
@@ -2499,7 +2543,7 @@ def test_grpc_proxy_regressions_r1_to_r12(monkeypatch: pytest.MonkeyPatch, tmp_p
     monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
     monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
-    # R12: Out-of-range seq and invalid engine_lost_timeout/health_poll_interval are rejected.
+    # Out-of-range seq and invalid engine_lost_timeout/health_poll_interval are rejected.
     with pytest.raises(ValueError, match="engine_lost_timeout"):
         GenerationExecutorGrpcProxy(
             "127.0.0.1:50051",

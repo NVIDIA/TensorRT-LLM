@@ -312,6 +312,35 @@ _MAX_CONTINUATION_ENTRIES = 1_000_000
 _MAX_CONTINUATION_FRAGMENTS = 10_000
 
 
+def _is_cancelled_reason(fr: object) -> bool:
+    """Return True when ``fr`` is CANCELLED (native binding enum or ZmqFinishReason)."""
+    if fr == ZmqFinishReason.CANCELLED:
+        return True
+    if getattr(fr, "name", None) == "CANCELLED":
+        return True
+    return getattr(fr, "value", None) == int(ZmqFinishReason.CANCELLED)
+
+
+def _check_prompt_logprobs_span(plp: dict[str, object]) -> None:
+    """Reject PromptLogprobs whose ``start + count`` exceeds the continuation entry limit.
+
+    ``start`` is an engine-supplied uint32; the frontend pads ``start`` leading ``None``
+    entries, so an unbounded value would allocate an arbitrarily large list.
+    """
+    raw_start = plp.get("start", 0)
+    start = int(raw_start) if isinstance(raw_start, int) and not isinstance(raw_start, bool) else 0
+    raw_count = plp.get("count", 0)
+    count = int(raw_count) if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 0
+    entries = plp.get("entries")
+    if isinstance(entries, list):
+        count = max(count, len(entries))
+    if start < 0 or start + count > _MAX_CONTINUATION_ENTRIES:
+        raise EngineProtocolError(
+            f"PromptLogprobs span start={start} count={count} exceeds limit "
+            f"{_MAX_CONTINUATION_ENTRIES}"
+        )
+
+
 def _append_bounded_slice(
     buf: list[_T],
     items: Sequence[_T],
@@ -975,7 +1004,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._handle_to_client.pop(handle, None)
         self._stop_entries_by_client.pop(client_id, None)
         self._wire_decode_logged_handles.discard(client_id)
-        for key in [k for k in self._frag_states if k[0] == client_id]:
+        # The event-loop thread mutates _frag_states without _results_lock; list() snapshots the
+        # keys in one C-level call so a concurrent insert cannot break this iteration.
+        for key in [k for k in list(self._frag_states) if k[0] == client_id]:
             self._frag_states.pop(key, None)
         if handle is None or session_gen is None:
             return None
@@ -1321,7 +1352,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         for tensor in tensors:
             if not tensor.HasField("ref"):
                 continue
-            ref_kind = tensor.ref.WhichOneof("data")
+            ref_kind = tensor.ref.WhichOneof("location")
             if ref_kind in ("shm", "cuda_ipc", "blob"):
                 raise EngineProtocolError(
                     f"{location} tensor delivery {ref_kind!r} is not supported on inline-only client"
@@ -1395,11 +1426,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
         is_cancelled_row = bool(
             step_res.finish_reasons
-            and all(fr == ZmqFinishReason.CANCELLED for fr in step_res.finish_reasons)
+            and all(_is_cancelled_reason(fr) for fr in step_res.finish_reasons)
         )
         st = self._frag_states.get(key)
         if isinstance(res, ZmqStepResult):
             if res.prompt_logprobs is not None:
+                _check_prompt_logprobs_span(res.prompt_logprobs)
                 if st is None and bool(res.prompt_logprobs.get("has_more", False)):
                     st = _FragmentAssemblyState()
                     self._frag_states[key] = st
