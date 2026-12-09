@@ -1627,6 +1627,19 @@ def test_grpc_proxy_edge_cases_and_contracts(
     )
     assert captured_proxy_kwargs["hf_model_dir"] == tmp_path
     assert captured_proxy_kwargs["tokenizer_dir"] == tok_dir
+    assert captured_proxy_kwargs["check_tokenizer_fingerprint"] is True
+
+    # A separate tokenizer source that does not resolve must not be fingerprinted against the
+    # model directory: the strict check is skipped instead.
+    captured_proxy_kwargs.clear()
+    GenerationExecutor.create(
+        hf_model_dir=tmp_path,
+        model_world_size=8,
+        tokenizer=None,
+        llm_args=SimpleNamespace(tokenizer="org/other-tokenizer", model="org/model"),
+    )
+    assert captured_proxy_kwargs["tokenizer_dir"] is None
+    assert captured_proxy_kwargs["check_tokenizer_fingerprint"] is False
     monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
     # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
@@ -2026,6 +2039,17 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
     monkeypatch.setattr(wire_codec, "read_shm_bytes", _forbid_shm_read)
 
+    # Rows with out-of-band tensor refs must be rejected before decoding; AssertionError is
+    # not in _on_frame_rows' except tuple, so a row that reaches the decoder fails the test.
+    import tensorrt_llm.llmapi.engine_client.grpc_proxy as grpc_proxy_mod
+
+    real_decode_frame_rows = grpc_proxy_mod._decode_frame_rows
+
+    def _forbid_decode(*args: object, **kwargs: object) -> list[object]:
+        raise AssertionError("out-of-band tensor refs must be rejected before decoding")
+
+    monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", _forbid_decode)
+
     # (a) SHM PromptLogprobs (as protobuf RowExtra)
     req_shm_plp = GenerationRequest(
         prompt_token_ids=[1],
@@ -2159,6 +2183,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         with pytest.raises(RequestError):
             res_t.result(timeout=5.0)
     assert aborted_inline == [(401, False), (402, True), (403, True), (404, True)]
+    monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", real_decode_frame_rows)
 
 
 def test_grpc_proxy_inline_refs_cancel_reason_and_prompt_logprobs_span() -> None:
@@ -2792,3 +2817,86 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     res_trunc = proxy_trunc.submit(req_trunc)
     assert list(req_trunc.prompt_token_ids) == [14, 15]
     assert list(res_trunc.prompt_token_ids) == [14, 15]
+
+
+def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
+    """Remote-frontend prompt limits, arrival-time clock scope and the shutdown sweep.
+
+    Remote frontends skip local prompt limits, send arrival time only over a Unix socket and
+    fail pending results at shutdown even when the caller holds the results lock.
+    """
+    from queue import Queue
+
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.llmapi.llm import LLM
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # The frontend's default max_num_tokens describes no engine, so it does not reject prompts.
+    class _RemoteArgsLLM:
+        _check_arguments = LLM._check_arguments
+        _is_remote_engine_frontend = True
+
+        def __init__(self) -> None:
+            self.args = SimpleNamespace(
+                enable_chunked_prefill=False,
+                max_num_tokens=8192,
+                parallel_config=SimpleNamespace(cp_size=1),
+            )
+
+    _RemoteArgsLLM()._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
+
+    # arrival_time_ns is a same-machine stamp: only Unix-socket endpoints receive it.
+    for endpoint, expected in (
+        ("unix:///tmp/engine.sock", True),
+        ("unix-abstract:engine", True),
+        ("127.0.0.1:50051", False),
+        ("dns:///engine:50051", False),
+    ):
+        p = object.__new__(GenerationExecutorGrpcProxy)
+        p.endpoint = endpoint
+        assert p._endpoint_is_local_socket() is expected
+
+    # shutdown() run from a thread that already holds _results_lock (a GC finalizer on the
+    # event-loop thread) must not deadlock; the pending result is failed once it is released.
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy.endpoint = "127.0.0.1:50051"
+    proxy._closing = False
+    proxy._shutdown_lock = threading.Lock()
+    proxy.doing_shutdown = False
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy._error_queue = Queue()
+    proxy._healthy = True
+    proxy._verified_ready = True
+    proxy._loop = None
+    proxy._thread = None
+    proxy._close_task = None
+    proxy._results = {}
+    proxy._results_lock = threading.Lock()
+    proxy._client_to_handle = {}
+    proxy._handle_to_client = {}
+    proxy._client_session_gen = {}
+    proxy._stop_entries_by_client = {}
+    proxy._frag_states = {}
+    proxy._wire_decode_logged_handles = set()
+    req = GenerationRequest(
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+    )
+    req.set_id(1)
+    pending = GenerationResult(req, executor=proxy)
+    proxy._results[1] = pending
+    finished = threading.Event()
+
+    def _shutdown_holding_lock() -> None:
+        with proxy._results_lock:
+            proxy.shutdown()
+        finished.set()
+
+    caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+    caller.start()
+    assert finished.wait(timeout=30.0), "shutdown() deadlocked while holding _results_lock"
+    with pytest.raises(EngineDeadError):
+        pending.result(timeout=10.0)

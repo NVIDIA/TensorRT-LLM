@@ -677,6 +677,15 @@ class GenerationExecutor(ABC):
                 model_path = Path(hf_model_dir)
                 if model_path.is_dir():
                     resolved_tok_dir = model_path
+            # Never fingerprint the model directory for a tokenizer that came
+            # from elsewhere: skip the check when that source did not resolve.
+            check_fingerprint = not (has_distinct_tok_source
+                                     and resolved_tok_dir is None)
+            if not check_fingerprint:
+                logger.warning(
+                    f"Tokenizer source {str(raw_tok_dir).strip()!r} could not be "
+                    "resolved to local files; skipping the engine tokenizer "
+                    "fingerprint check.")
             endpoint_str = engine_endpoint.strip()
             if endpoint_str:
                 logger.info(
@@ -688,6 +697,7 @@ class GenerationExecutor(ABC):
                 llm_args=llm_args,
                 hf_model_dir=hf_model_dir,
                 tokenizer_dir=resolved_tok_dir,
+                check_tokenizer_fingerprint=check_fingerprint,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)
 

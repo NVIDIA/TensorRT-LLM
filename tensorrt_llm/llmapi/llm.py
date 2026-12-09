@@ -1919,6 +1919,10 @@ class BaseLLM:
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
+        if self._is_remote_engine_frontend:
+            # The frontend's own limits describe no engine; the gRPC proxy
+            # validates each request against the engine's capabilities.
+            return
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.

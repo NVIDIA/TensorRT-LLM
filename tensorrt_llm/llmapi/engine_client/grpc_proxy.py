@@ -558,6 +558,10 @@ def _queue_depth(queue: object) -> int:
     return 0
 
 
+# Bounded wait for the pending-result sweep at shutdown.
+_SHUTDOWN_SWEEP_TIMEOUT_S = 5.0
+
+
 def _engine_fatal_message(row: wire_codec.FrameRow) -> str | None:
     """Return the ErrorInfo message of an engine_fatal row, or None for any other row."""
     if not isinstance(row.extra, ProtoMessage):
@@ -1824,7 +1828,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             or getattr(request.sampling_params, "return_perf_metrics", False)
         )
         eff_return_time_breakdown = return_perf_requested and tb_supported
-        arrival_time_ns = _arrival_time_to_ns(request.arrival_time)
+        # request.proto defines arrival_time_ns as a same-machine monotonic stamp, so only
+        # send it over a Unix socket; a TCP engine may run on another host's clock.
+        arrival_time_ns = (
+            _arrival_time_to_ns(request.arrival_time) if self._endpoint_is_local_socket() else None
+        )
         raw_user_stop_ids = getattr(request.sampling_params, "stop_token_ids", None)
         model_eos_stop_ids_raw = getattr(request.sampling_params, "_model_eos_stop_token_ids", None)
         model_eos_stop_ids: set[int] = (
@@ -2316,6 +2324,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._close_task = asyncio.create_task(self._async_close())
         await asyncio.shield(self._close_task)
 
+    def _endpoint_is_local_socket(self) -> bool:
+        """Return True when the endpoint is a Unix-domain socket on this host."""
+        return self.endpoint.startswith(("unix:", "unix-abstract:"))
+
     def shutdown(self) -> None:
         """Idempotently close session/channel, stop the event loop thread, and fail pending results."""
         with self._shutdown_lock:
@@ -2383,11 +2395,33 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     if self._thread is thread:
                         self._thread = None
 
-        self._fail_all_pending_results(
+        self._fail_pending_on_shutdown(
             EngineDeadError(
                 self._fatal_error or RuntimeError("GenerationExecutorGrpcProxy shut down")
             )
         )
+
+    def _fail_pending_on_shutdown(self, error: EngineDeadError) -> None:
+        """Fail pending results without blocking on locks the calling thread may hold.
+
+        ``shutdown()`` can run from a GC finalizer on a thread that already holds
+        ``_results_lock`` or a result queue's mutex (the event-loop thread while it
+        delivers rows, or a caller inside ``abort_request``), so the sweep runs on a
+        short-lived thread and the caller waits for it only for a bounded time.
+        """
+        sweeper = threading.Thread(
+            target=self._fail_all_pending_results,
+            args=(error,),
+            name="grpc_proxy_shutdown_sweep",
+            daemon=True,
+        )
+        try:
+            sweeper.start()
+        except RuntimeError:
+            # New threads cannot start during interpreter shutdown.
+            self._fail_all_pending_results(error)
+            return
+        sweeper.join(timeout=_SHUTDOWN_SWEEP_TIMEOUT_S)
 
     def __del__(self) -> None:
         try:
