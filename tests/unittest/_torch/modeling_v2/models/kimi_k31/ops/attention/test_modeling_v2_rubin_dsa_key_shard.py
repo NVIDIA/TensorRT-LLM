@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests of the key-sharded decode Top-K entries rubin_dsa_key_shard_pack / _merge.
 
-GPU (sm_107): every rank of a group on one GPU over plain local buffers (``key_shard_workspace``),
+GPU (sm_103, sm_107): every rank of a group on one GPU over plain local buffers (``key_shard_workspace``),
 packed then merged in group order, as the multi-rank run does over MNNVL: each rank's rows, counts
 and mask against the merge reference, bit for bit; the exact fallback rows are counted in the
 state; a second step reuses the workspace (the epoch advances).
@@ -11,23 +11,23 @@ state; a second step reuses the workspace (the epoch advances).
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.kernels.attention.rubin_dsa_key_shard import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (  # noqa: E501
     KEY_SHARD_LOCAL_K,
     key_shard_bytes_needed,
     key_shard_workspace,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.ops.attention.rubin_dsa_key_shard import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (  # noqa: E501
     rubin_dsa_key_shard_merge as merge_op,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.ops.attention.rubin_dsa_key_shard import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (  # noqa: E501
     rubin_dsa_key_shard_pack as pack_op,
 )
 
-__extra_import_path__ = ["../../../../..", "../../.."]
+__extra_import_path__ = ["../../../..", ".", "../.."]
 from _k31_utils import on_sm, sample_cells
 from _validating import certifying  # noqa: E402,F401
 
-on_sm107 = on_sm(107)
+on_gpu = on_sm(103, 107)
 
 #: A boundary and a typical cell of ``merge_op.CELLS``, and a typical one of ``pack_op.CELLS``.
 _CELLS = (
@@ -109,7 +109,7 @@ def _group_workspaces(spec, width):
     ]
 
 
-@on_sm107
+@on_gpu
 @pytest.mark.parametrize("cell", _CELLS, ids=lambda c: c.why[:48])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(merge_op)
@@ -138,3 +138,15 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     assert stats[3] == 0, "a merge waited out its spin bound"
     if spec.get("skew"):
         assert stats[2] > 0, "the skewed rows take the exact fallback"
+
+
+@on_gpu
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_local_logits_rows_are_32_byte_aligned(world):
+    """The local Top-L kernel reads the workspace's logits rows 32-byte aligned: at every group size, with an odd
+    row count too (a group of two then ends its int32 cells 16 bytes short of that)."""
+    for ws in _group_workspaces(dict(world=world, rows=3, top_k=2048), 256):
+        first = ws.local_logits.data_ptr()
+        assert first % 32 == 0 and 4 * ws.local_logits.stride(0) % 32 == 0
+        own = ws.buffers[ws.rank]
+        assert first + 4 * ws.local_logits.numel() <= own.data_ptr() + own.numel()

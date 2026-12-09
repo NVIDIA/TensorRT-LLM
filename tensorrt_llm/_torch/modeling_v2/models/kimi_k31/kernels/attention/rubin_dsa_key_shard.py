@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Key-sharded DSA decode Top-K merge over the Helix CP group: Triton kernels, their launchers and the
-workspace layout. The helix8 target calls them through ``ops/attention/rubin_dsa_key_shard.py``.
+workspace layout. The helix8 target and the general targets' Helix path (``ops/attention/helix.py``) call them
+through ``ops/attention/rubin_dsa_key_shard.py``.
 
 Under Helix CP rank ``r`` of ``W`` holds only the 64-token pages ``g`` of a sequence with
 ``g % W == r``. It scores its own keys, takes its local best ``L`` keys by score (``L`` = 512, an
@@ -28,8 +29,9 @@ rank reuses a receive slot only after every peer has read it. The local scores h
 rank overwrites them in its next call, which it reaches only after the Helix exchange of this
 call's attention outputs, i.e. after every peer has finished this call's merge.
 
-The step metadata (``_key_shard_config`` of ``ops/attention/rubin_dsa_metadata.py``) sizes the merge
-workspace from the server's limits (max batch x (max draft + 1) rows); a step with more rows is an error. The
+The caller sizes the merge workspace from the server's limits (max batch x (max draft + 1) rows):
+``_key_shard_config`` of ``ops/attention/rubin_dsa_metadata.py`` for the helix8 target, ``_helix_key_shard`` of
+``ops/attention/helix.py`` for the general targets. A step with more rows does not fit it. The
 workspace (:class:`KeyShardWorkspace`) is built once, outside CUDA graph capture, and passed to every launch:
 the launchers keep no state of their own. The epoch and the merge counters live in its ``state``
 tensor on the device.
@@ -612,7 +614,7 @@ def key_shard_bytes_needed(
     """Bytes of one rank's workspace buffer."""
     local_width = -(-local_width // 256) * 256
     keys_i32 = 8 * 2 * rows_max * world * (local_k + 1) + 4 * 6 * rows_max * world
-    return -(-keys_i32 // 16) * 16 + 4 * rows_max * local_width
+    return -(-keys_i32 // 32) * 32 + 4 * rows_max * local_width
 
 
 def key_shard_workspace(
@@ -643,7 +645,7 @@ def key_shard_workspace(
     assert mine.numel() * mine.element_size() >= need
     base = mine.data_ptr()
     deltas = [b.data_ptr() - base for b in buffers]
-    assert all(d % 8 == 0 for d in deltas) and base % 16 == 0
+    assert all(d % 8 == 0 for d in deltas) and base % 32 == 0
     dev = mine.device
     byte_off = mine.storage_offset() * mine.element_size()
     n_keys = 2 * rows_max * world * (local_k + 1)
@@ -653,7 +655,9 @@ def key_shard_workspace(
     i32 = torch.empty(0, dtype=torch.int32, device=dev).set_(
         storage, (byte_off + 8 * n_keys) // 4, (n_i32,)
     )
-    f32_off = -(-(byte_off + 8 * n_keys + 4 * n_i32) // 16) * 16
+    # 32 bytes: the alignment the local Top-L kernel assumes of its logits rows (a group of two with an odd
+    # row count ends its int32 cells 16 bytes short of it).
+    f32_off = -(-(byte_off + 8 * n_keys + 4 * n_i32) // 32) * 32
     scores = torch.empty(0, dtype=torch.float32, device=dev).set_(
         storage, f32_off // 4, (rows_max * local_width,)
     )

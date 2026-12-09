@@ -2,18 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests of rubin_topk_decode_cute, the radix Top-K of the Helix key shard.
 
-GPU (sm_107): a sample of the cells against the reference by the multiset of selected values (its boundary
+GPU (sm_103, sm_107): a sample of the cells against the reference by the multiset of selected values (its boundary
 ties may go either way).
 """
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.ops.attention.rubin_topk_decode_cute import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_topk_decode_cute import (  # noqa: E501
     rubin_topk_decode_cute as cute_op,
 )
 
-__extra_import_path__ = ["../../../../..", "../../.."]
+__extra_import_path__ = ["../../../..", ".", "../.."]
 from _k31_utils import on_sm, sample_cells
 from _validating import certifying  # noqa: E402,F401
 
@@ -21,7 +21,7 @@ from _validating import certifying  # noqa: E402,F401
 _CELLS = sample_cells(cute_op.CELLS, size_key="rows")[:2]
 
 
-on_sm107 = on_sm(107)
+on_gpu = on_sm(103, 107, cutedsl=True)
 
 
 def _logits(rows, width, gen, ties=False, align=4):
@@ -34,7 +34,7 @@ def _logits(rows, width, gen, ties=False, align=4):
     return base[:, :width]
 
 
-@on_sm107
+@on_gpu
 @pytest.mark.parametrize("cell", _CELLS, ids=[c.why[:48] for c in _CELLS])
 def test_cute_certified_cells(cell, certifying):  # noqa: F811
     certifying(cute_op)
