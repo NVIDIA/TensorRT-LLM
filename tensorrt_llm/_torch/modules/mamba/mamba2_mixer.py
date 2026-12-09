@@ -51,7 +51,8 @@ from .selective_state_update import selective_state_update_mtp_ssm_cache_trtllm
 from .ssd_combined import mamba_chunk_scan_combined
 
 if TYPE_CHECKING:
-    from ...pyexecutor.kv_cache.mamba_cache_manager.common import BaseMambaCacheManager
+    from ...pyexecutor.kv_cache.mamba_cache_manager.common import \
+        BaseMambaCacheManager
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
