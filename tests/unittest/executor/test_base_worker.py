@@ -1075,6 +1075,8 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
         BaseWorker.supports_logical_context_cancellation, worker)
     worker._handle_background_error = MethodType(lambda self: None, worker)
     worker._get_logprob_params.return_value = None
+    worker._effective_cache_salt = MethodType(BaseWorker._effective_cache_salt,
+                                              worker)
     worker._enqueue_request = Mock(
         wraps=MethodType(BaseWorker._enqueue_request, worker))
     worker.mapping = SimpleNamespace(cp_size=1)
