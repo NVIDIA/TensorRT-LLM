@@ -53,6 +53,7 @@ from integration.defs.utils import periodic_junit
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
 from test_common import xdist_phase
+from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
 from test_common.waive import waive_candidates
 
 

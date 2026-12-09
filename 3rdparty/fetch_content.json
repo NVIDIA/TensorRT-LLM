@@ -42,7 +42,8 @@
       "name": "nccl_extensions_download",
       "display_name": "nccl_extensions",
       "git_repository": "${github_base_url}/NVIDIA/nccl-extensions",
-      "git_tag": "af42925a9cc6a818b04681eb8bdbedaed506aa30",
+      "git_tag": "73a6b820ff90d29a184e355c30dad79a38a14521",
+      "_comment": "release/0.3.0 (NCCL EP v0.3.1)",
       "use_url": true,
       "patch_file": "patches/nccl_ep_group_timeout.patch"
     },
