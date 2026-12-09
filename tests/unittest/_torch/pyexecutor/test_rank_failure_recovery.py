@@ -2056,19 +2056,26 @@ def test_no_rank_creates_a_process_group(fresh_startup_record, monkeypatch, repl
 # Rejoin. A replacement rank starts alone and the active ranks admit it.
 
 
-def test_replacement_waits_for_admission(monkeypatch):
+def test_replacement_joins_at_first_iteration(monkeypatch):
+    """Check that a replacement reports it is ready to join only from its first iteration."""
     _exit_raises(monkeypatch)
     r = _replacement(monkeypatch)
     _publish_rows(r.store, _joining_record(MembershipState.INSTALL), FAILED)
     created = []
-
-    def create():
-        try:
-            created.append(RankFailureRecovery.create(r.executor))
-        except SystemExit as error:  # The patched os._exit.
-            created.append(error)
-
-    joined = threading.Thread(target=create, daemon=True)
+    starting = threading.Thread(
+        target=lambda: created.append(RankFailureRecovery.create(r.executor)), daemon=True
+    )
+    starting.start()
+    starting.join(TIMEOUT_S)
+    assert not starting.is_alive()
+    (recovery,) = created
+    # The active ranks keep serving while its worker thread starts.
+    assert r.client.reports == []
+    finished = []
+    monkeypatch.setattr(
+        recovery, "_finish_install", lambda record: finished.append(record.state) or True
+    )
+    joined = threading.Thread(target=recovery.before_iteration, daemon=True)
     joined.start()
     # It reports only that it is ready to join. There is no EPLB here, so it sends no placement.
     _wait_until(lambda: r.client.reports)
@@ -2081,8 +2088,7 @@ def test_replacement_waits_for_admission(monkeypatch):
     r.client.deliver(_joining_record(MembershipState.INSTALL))
     joined.join(TIMEOUT_S)
     assert not joined.is_alive()
-    (recovery,) = created
-    assert isinstance(recovery, RankFailureRecovery)
+    assert finished == [MembershipState.INSTALL]
     # It maps its fresh row at INSTALL and replies INSTALLED only at the resume point.
     rows = [b"rows-0", b"rows-1", b"row-mine", b"rows-3"]
     assert r.exchange.installs == [(rows, SURVIVORS, JOIN_RESUME.epoch)]
@@ -2092,7 +2098,10 @@ def test_replacement_waits_for_admission(monkeypatch):
 
 
 def _admitting(monkeypatch, rank):
-    """Return ``rank`` after it installed the admission of rank 2, with request 7 handed over."""
+    """Return ``rank`` at the admission of rank 2, with request 7 handed over.
+
+    An active rank has installed it; the replacement installs it at its first iteration.
+    """
     install = _joining_record(MembershipState.INSTALL)
     if rank == FAILED:
         r = _replacement(monkeypatch)

@@ -266,12 +266,11 @@ class RankFailureRecovery:
         - publishes this rank's tuned tactics and, on rank 0, the startup record, for replacements;
         - on an original rank, reports it started and waits until every rank has;
         - binds the membership client's callbacks to the returned object (:meth:`start`), after
-          which the client thread calls ``_on_record``, ``_on_tick`` and ``_on_client_error``;
-        - on a replacement, runs the change that admits it, and resumes the executor at the
-          iteration where the active ranks resume.
+          which the client thread calls ``_on_record``, ``_on_tick`` and ``_on_client_error``.
 
-        An original rank returns once every rank has started, a replacement once the change that
-        adds it is installed.
+        An original rank returns once every rank has started. A replacement returns at once; its
+        worker thread runs the change that admits it at its first iteration
+        (:meth:`before_iteration`), so the active ranks keep serving while that thread starts.
         """
         dist = executor.dist
         replacement = Distributed.startup_record.replacement
@@ -329,8 +328,6 @@ class RankFailureRecovery:
         if not replacement:
             wait_for_every_rank()
         recovery.start()
-        if replacement:
-            recovery._join()
         logger.info(
             f"Rank {dist.rank} joined the fault-tolerance membership at {os.environ[RENDEZVOUS_ENV]}"
         )
@@ -681,11 +678,14 @@ class RankFailureRecovery:
     def before_iteration(self) -> None:
         """Finish installing the membership change at the first iteration past the resume point.
 
-        An original rank tries once. A joining rank whose admission a newer change replaced installs
-        that change and tries again.
+        A replacement first runs the change that admits it. An original rank tries once. A joining
+        rank whose admission a newer change replaced installs that change and tries again.
         """
         if self._memory.release_agreed:
             self._release_at_step_boundary()
+        if self._phase is _Phase.JOINING and self._installed is None:
+            with self._hang_detection_paused():
+                self._join()
         record = self._installed
         if (
             self._phase not in (_Phase.INSTALLING, _Phase.JOINING)
