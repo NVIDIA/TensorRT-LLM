@@ -1892,20 +1892,23 @@ def _create_py_executor(
             py_executor.shutdown()
             raise
 
-    _adjust_torch_mem_fraction(
+    torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
+        py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
 
     # Only the final executor advertises ready publishers.
     events = getattr(llm_args.kv_cache_config, "kv_events_config", None)
-    if (getattr(llm_args, "_openengine_discovery", None) is not None
-            and events is not None and events.enable_kv_cache_events
-            and events.publisher == "zmq"):
-        from tensorrt_llm.grpc.openengine.node import initialize_node_discovery
-        initialize_node_discovery(py_executor)
     try:
+        if (getattr(llm_args, "_openengine_discovery", None) is not None
+                and events is not None and events.enable_kv_cache_events
+                and events.publisher == "zmq"):
+            from tensorrt_llm.grpc.openengine.node import \
+                initialize_node_discovery
+            initialize_node_discovery(py_executor)
         from tensorrt_llm.executor.checkpoint import checkpoint_enabled
 
         from .checkpoint import NativeCheckpoint
@@ -1917,8 +1920,10 @@ def _create_py_executor(
                                       metric_name="worker_start_seconds"):
                 py_executor.start_worker()
     except BaseException:
-        if py_executor._openengine_node_server is not None:
+        if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
+        if isinstance(py_executor, PyExecutor):
+            py_executor._release_torch_mem_fraction()
         raise
 
     py_executor.metrics.update(initial_model_engine_metrics)

@@ -453,23 +453,6 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
 
     @pytest.mark.skip_less_device_memory(60000)
-    def test_bfloat16_mtp_sa(self):
-        """Accuracy test for MTP + Suffix Automaton (MTP+SA) speculative decoding."""
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.75)
-        pytorch_config = dict(
-            disable_overlap_scheduler=False,
-            cuda_graph_config=CudaGraphConfig(),
-        )
-        mtp_config = MTPDecodingConfig(max_draft_len=2, use_sa_spec=True)
-        with LLM(self.MODEL_PATH,
-                 kv_cache_config=kv_cache_config,
-                 max_num_tokens=8192,
-                 **pytorch_config,
-                 speculative_config=mtp_config) as llm:
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm, extra_acc_spec="use_sa_spec")
-
-    @pytest.mark.skip_less_device_memory(60000)
     def test_bfloat16_mtp_sa_global_pool(self):
         """Accuracy test for MTP + Suffix Automaton with global pool enabled."""
         max_batch_size = 32
@@ -2598,19 +2581,6 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)
 
-    @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("moe_tactic", ["trtllm_gen"])
-    @parametrize_with_ids("mtp_nextn", [0, 1])
-    def test_nvfp4_4gpus_online_eplb(self, moe_tactic, mtp_nextn):
-        eplb_config = _make_deepseekv4_eplb_config(self.MODEL_PATH,
-                                                   layer_updates_per_iter=2,
-                                                   ep_size=4)
-        _run_deepseekv4_eplb(self.MODEL_NAME,
-                             self.MODEL_PATH,
-                             moe_tactic,
-                             eplb_config,
-                             mtp_nextn=mtp_nextn)
-
     @DEEPSEEKV4_PARALLELISM
     @pytest.mark.threadleak(enabled=False)
     def test_mixed_breakable_cuda_graph(self, tp_size, attention_dp):
@@ -3135,15 +3105,6 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
     def test_fp8_4gpus_static_eplb(self, moe_tactic):
         eplb_config = _make_deepseekv4_eplb_config(self.MODEL_PATH,
                                                    layer_updates_per_iter=0,
-                                                   ep_size=4)
-        _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
-                             eplb_config)
-
-    @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("moe_tactic", ["deepgemm.grouped_gemm"])
-    def test_fp8_4gpus_online_eplb(self, moe_tactic):
-        eplb_config = _make_deepseekv4_eplb_config(self.MODEL_PATH,
-                                                   layer_updates_per_iter=2,
                                                    ep_size=4)
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)

@@ -45,8 +45,7 @@ from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.request import (DEFAULT_REQUEST_PRIORITY,
-                                           PostprocArgs, PostprocParams)
+from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -1295,6 +1294,48 @@ class OpenAIServer(_VideoRoutesMixin):
                 "hook or set DISABLE_HARMONY_ADAPTER=1 if the harmony path is "
                 "not needed.")
 
+    def _takes_request_data(self) -> bool:
+        """Whether the generator takes a thinking budget and logit_bias as data."""
+        return getattr(type(self.generator), "takes_request_data",
+                       False) is True
+
+    @staticmethod
+    def _priority_kwargs(request: object) -> Dict[str, object]:
+        """The request's priority for ``generate_async``, only when the request set one."""
+        model_fields = getattr(type(request), "model_fields", None)
+        if model_fields is not None and "priority" not in model_fields:
+            return {}
+        priority = getattr(request, "priority", None)
+        if priority is None:
+            return {}
+        return {"priority": priority}
+
+    def _request_data_kwargs(self,
+                             request: object,
+                             reasoning_parser: Optional[str] = None,
+                             tokenizer: object = None) -> Dict[str, object]:
+        """``generate_async`` arguments of a generator that takes request data."""
+        if not self._takes_request_data():
+            return {}
+        model_fields = getattr(type(request), "model_fields", None)
+        logit_bias = (getattr(request, "logit_bias", None) if model_fields
+                      is None or "logit_bias" in model_fields else None)
+        chat_template_kwargs = (getattr(request, "chat_template_kwargs", None)
+                                if model_fields is None
+                                or "chat_template_kwargs" in model_fields else
+                                None)
+        return {
+            "logit_bias":
+            logit_bias,
+            "reasoning_parser":
+            (getattr(self.generator.args, "reasoning_parser", None)
+             if reasoning_parser is None else reasoning_parser),
+            "tokenizer":
+            self.tokenizer if tokenizer is None else tokenizer,
+            "chat_template_kwargs":
+            chat_template_kwargs,
+        }
+
     def _logit_bias_vocab_size(self) -> int:
         for config in (self.model_config,
                        getattr(self.model_config, "text_config", None)):
@@ -2530,7 +2571,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
                 reasoning_parser=self.generator.args.reasoning_parser,
-                backend=self.generator.args.backend)
+                backend=self.generator.args.backend,
+                materialize_logit_bias=not self._takes_request_data())
+            # Rebuild response-format guidance once the prompt resolves thinking mode.
             response_format_guided = (request.response_format is not None
                                       and sampling_params.guided_decoding
                                       is not None)
@@ -2580,12 +2623,13 @@ class OpenAIServer(_VideoRoutesMixin):
             # Pre-render, so the mode may be unresolved. Safe because the
             # boundary lookup reads the parser class attributes, not the
             # branch `__init__` picked.
-            add_thinking_budget_logits_processor(
-                sampling_params,
-                reasoning_parser=self.generator.args.reasoning_parser,
-                tokenizer=self.tokenizer,
-                chat_template_kwargs=request.chat_template_kwargs,
-            )
+            if not self._takes_request_data():
+                add_thinking_budget_logits_processor(
+                    sampling_params,
+                    reasoning_parser=self.generator.args.reasoning_parser,
+                    tokenizer=self.tokenizer,
+                    chat_template_kwargs=request.chat_template_kwargs,
+                )
             # Resolve a named tool_choice (OpenAI spec / Azure compat):
             #   tool_choice = {"type": "function", "function": {"name": "X"}}
             # forces the model to call exactly function X. We honor this by
@@ -2984,8 +3028,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
-                priority=request.priority
-                if request.priority is not None else DEFAULT_REQUEST_PRIORITY,
+                **self._priority_kwargs(request),
+                **self._request_data_kwargs(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3619,12 +3663,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 vocab_size=self._logit_bias_vocab_size(),
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
-                backend=self.generator.args.backend)
-            add_thinking_budget_logits_processor(
-                sampling_params,
-                reasoning_parser=self.generator.args.reasoning_parser,
-                tokenizer=self.tokenizer,
-            )
+                backend=self.generator.args.backend,
+                materialize_logit_bias=not self._takes_request_data())
+            if not self._takes_request_data():
+                add_thinking_budget_logits_processor(
+                    sampling_params,
+                    reasoning_parser=self.generator.args.reasoning_parser,
+                    tokenizer=self.tokenizer,
+                )
             # TODO: better way to enable metrics
             if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
                 sampling_params.return_perf_metrics = True
@@ -3675,8 +3721,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     scheduling_params=scheduling_params,
                     trace_headers=trace_headers,
                     kv_hints=request.kv_hints,
-                    priority=request.priority if request.priority is not None
-                    else DEFAULT_REQUEST_PRIORITY)
+                    **self._priority_kwargs(request),
+                    **self._request_data_kwargs(request))
                 asyncio.create_task(
                     self.await_disconnected(raw_request, promise))
                 if not self.postproc_worker_enabled:
@@ -3801,7 +3847,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
             sampling_params = request.to_sampling_params(
                 vocab_size=self._logit_bias_vocab_size(),
-                reasoning_parser="gpt_oss")
+                reasoning_parser="gpt_oss",
+                materialize_logit_bias=not self._takes_request_data())
             if sampling_params.thinking_token_budget is not None:
                 raise ValueError(
                     "thinking_token_budget is not supported by the Harmony "
@@ -3852,8 +3899,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 conversation_params=conversation_params,
                 trace_headers=trace_headers,
                 kv_hints=request.kv_hints,
-                priority=request.priority
-                if request.priority is not None else DEFAULT_REQUEST_PRIORITY,
+                **self._priority_kwargs(request),
+                **self._request_data_kwargs(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4059,6 +4106,38 @@ class OpenAIServer(_VideoRoutesMixin):
                         return self._create_response_id_not_found_error(
                             prev_response_id)
 
+            if self._takes_request_data():
+                if request.thinking_token_budget is not None:
+                    return self.create_error_response(
+                        message=(
+                            "thinking_token_budget is not supported on this "
+                            "engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.top_logprobs is not None and request.top_logprobs > 0:
+                    return self.create_error_response(
+                        message=("top_logprobs > 0 is not supported by "
+                                 "/v1/responses on this engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.kv_hints is not None:
+                    return self.create_error_response(
+                        message=(
+                            "kv_hints is not supported on this engine gRPC "
+                            "client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.disaggregated_params is not None:
+                    return self.create_error_response(
+                        message=("disaggregated_params is not supported on the "
+                                 "aggregated engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+
             input_tokens, sampling_params = await responses_api_request_preprocess(
                 request=request,
                 prev_response=prev_response,
@@ -4076,6 +4155,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 multimodal_server_config=self.multimodal_server_config,
                 chat_template=self.chat_template
                 if not self.use_harmony else None,
+                thinking_budget_processor=not self._takes_request_data(),
             )
             if not self.use_harmony:
                 # Detokenize as chat completions does for these parsers: a
@@ -4139,6 +4219,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                **self._request_data_kwargs(request, tokenizer=self.tokenizer),
             )
             _record_input_processing("total", input_started)
             input_started = None

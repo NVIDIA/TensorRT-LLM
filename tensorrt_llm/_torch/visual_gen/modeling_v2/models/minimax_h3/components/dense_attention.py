@@ -152,7 +152,7 @@ class H3DenseAttention:
             assert isinstance(self.recipe, DeCoQuantAttentionConfig)
             from ....catalog.attention.deco_attention import deco_unavailable_reason
 
-            reason = deco_unavailable_reason(self.recipe.qk_dtype, self.recipe.v_dtype)
+            reason = deco_unavailable_reason(self.recipe)
             if reason is not None:
                 raise ValueError(reason)
         if backend == "CUDNN":
@@ -219,7 +219,7 @@ class H3DenseAttention:
             q,
             k,
             v,
-            v_dtype=self.recipe.v_dtype,
+            recipe=self.recipe,
             key_padding_mask=key_padding_mask,
             token_tags=token_tags,
         )

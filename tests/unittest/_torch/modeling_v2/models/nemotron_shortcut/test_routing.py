@@ -8,6 +8,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
@@ -184,6 +185,17 @@ def test_rejects_torch_compile_and_piecewise_prefill(
 def test_accepts_breakable_prefill() -> None:
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
+    config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    # The shared resolver warns about eager prefill instead of declining the target.
+    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
+    assert refusals == []
+    assert warnings == [
+        f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -263,7 +275,20 @@ def test_rejects_online_expert_placement():
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=online)
     static = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
     cls = _route(QuantAlgo.MIXED_PRECISION, 4, 2, moe_load_balancer=static)
-    assert cls.EPLB_MODES == frozenset({"static"})
+    config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(
+            architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
+        ),
+        mapping=Mapping(world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2),
+        moe_load_balancer=static,
+    )
+    args = TorchLlmArgs(model="/tmp/dummy_model")
+    # Feature admission must agree with the family's static-only placement policy.
+    assert MoeLoadBalancer.gap(cls, config, args) is None
+    config.moe_load_balancer = online
+    refusal = MoeLoadBalancer.gap(cls, config, args)
+    assert refusal is not None
+    assert "online EPLB" in refusal
     for strategy in ("UB", "LOWPRECISION"):
         with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)

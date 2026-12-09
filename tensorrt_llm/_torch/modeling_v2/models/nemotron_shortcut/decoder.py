@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
@@ -847,12 +848,16 @@ class _DecoderTarget:
         return out
 
 
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget(_DecoderTarget):
     """Context or mixed context/generation step on the core's loaded weights."""
 
     decode = False
 
 
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget(_DecoderTarget):
     """Generation or MTP verification step on the same loaded weights."""
 
@@ -860,7 +865,7 @@ class DecodeTarget(_DecoderTarget):
 
 
 class ShortcutForCausalLM(DecoderModelForCausalLM):
-    EPLB_MODES = frozenset({"static"})
+    step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
 
     @classmethod
