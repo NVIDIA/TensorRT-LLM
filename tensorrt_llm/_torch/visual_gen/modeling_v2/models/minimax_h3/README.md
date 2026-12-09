@@ -24,7 +24,7 @@ The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fast
 
 ## Attention and parallelism
 
-[components/attention/](components/attention/) wraps one [catalog/attention/](../../catalog/attention/) entry per adapter module, selected once at load in [dispatch.py](components/attention/dispatch.py), with model-facing capabilities declared on the adapter classes; [scheduled_sparse.py](components/attention/scheduled_sparse.py) composes dense and sparse adapters across layers and denoising steps.
+[components/attention.py](components/attention.py) owns projections, normalization, RoPE, and layer-boundary input validation; [components/attention_adapters/](components/attention_adapters/) wraps one [catalog/attention/](../../catalog/attention/) entry per adapter module, selected once at load in [dispatch.py](components/attention_adapters/dispatch.py), with model-facing capabilities declared on the adapter classes; [scheduled_sparse.py](components/attention_adapters/scheduled_sparse.py) composes dense and sparse adapters across layers and denoising steps.
 
 H3-specific deviations from catalog defaults:
 

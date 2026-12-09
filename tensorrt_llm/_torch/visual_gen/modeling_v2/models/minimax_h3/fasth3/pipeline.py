@@ -25,7 +25,8 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..checkpoint import load_fasth3_manifest
-from ..components.attention import MiniMaxH3VSAAttention, resolve_h3_attention_cls
+from ..components.attention import MiniMaxH3VSAAttention
+from ..components.attention_adapters import resolve_h3_attention_cls
 from ..components.transformer import MiniMaxH3Transformer3DModel
 from ..pipeline import H3PipelineBase
 from .schedule import set_dmd_timesteps

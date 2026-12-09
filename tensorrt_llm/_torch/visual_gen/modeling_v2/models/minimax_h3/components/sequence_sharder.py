@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from .attention import PADDED_ATTENTION, H3PaddingDelivery
+from .attention_adapters import PADDED_ATTENTION, H3PaddingDelivery
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping

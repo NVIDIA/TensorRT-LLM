@@ -33,20 +33,22 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
     deco_attention as deco_catalog,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    attention as attention_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     mlp as gated_mlp_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     transformer as h3,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    QKVMode,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3BlockSparseAttention,
     H3DeCoAttention,
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
-    QKVMode,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
-    layer as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,

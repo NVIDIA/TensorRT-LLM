@@ -6,11 +6,11 @@ from itertools import product
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3BlockSparseAttention,
     H3PrimsRoutedAttention,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.prims_routed import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.prims_routed import (
     _vsa_routes_to_prims,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vsa import (

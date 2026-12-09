@@ -7,15 +7,13 @@ from torch.nn import functional as F
 
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3PrimsDenseAttention,
     H3PrimsRoutedAttention,
     H3ScheduledSparseAttention,
+    H3SkipSoftmax,
     H3TrtllmContextAttention,
     create_h3_attention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
-    H3SkipSoftmax,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -257,7 +255,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_predictor import (
         sol_predictor,
     )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
         H3CuteFMHAAttention,
         H3SolAttention,
         create_h3_attention,

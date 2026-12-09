@@ -9,7 +9,7 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     PADDED_ATTENTION,
     H3BlockSparseAttention,
     H3CudnnAttention,
@@ -21,6 +21,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3PrimsDenseAttention,
     H3PrimsRoutedAttention,
     H3ScheduledSparseAttention,
+    H3SkipSoftmax,
     H3SolAttention,
     H3TrtllmContextAttention,
     H3VanillaAttention,
@@ -33,11 +34,8 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     resolve_h3_attention_cls,
     takes_token_tags,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     dispatch as dispatch_module,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
-    H3SkipSoftmax,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,

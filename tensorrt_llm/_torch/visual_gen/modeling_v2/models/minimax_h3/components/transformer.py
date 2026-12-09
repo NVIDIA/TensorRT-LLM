@@ -40,15 +40,12 @@ from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
-    H3PaddingDelivery,
     MiniMaxH3Attention,
     MiniMaxH3RotaryPosEmbed,
     MiniMaxH3VSAAttention,
-    key_padding,
-    padding_delivery,
-    takes_token_tags,
+    _dense_attention_model_config,
 )
-from .attention.layer import _dense_attention_model_config
+from .attention_adapters import H3PaddingDelivery, key_padding, padding_delivery, takes_token_tags
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm

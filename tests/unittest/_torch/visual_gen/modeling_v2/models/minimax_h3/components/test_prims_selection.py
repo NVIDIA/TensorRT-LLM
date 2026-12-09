@@ -5,15 +5,13 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3SkipSoftmax,
     prims_dense,
     prims_routed,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.fmha_registry import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fmha_registry import (
     H3FmhaRegistry,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention.skip_softmax_threshold import (
-    H3SkipSoftmax,
 )
 from tensorrt_llm.visual_gen.args import (
     QuantAttentionConfig,
