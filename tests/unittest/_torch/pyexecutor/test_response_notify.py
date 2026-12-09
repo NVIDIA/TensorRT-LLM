@@ -6,11 +6,13 @@ import contextlib
 import threading
 import time
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _RequestIdRetired
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 
 pytestmark = pytest.mark.cpu_only
@@ -144,6 +146,30 @@ def test_attention_dp_still_gathers_and_wakes_only_for_gathered_responses(
     executor._enqueue_responses([])
     assert executor.gathers == [[]]
     assert executor._response_channel.response_cv.notifies == notifies
+
+
+@pytest.mark.parametrize(
+    "respond", [False, True], ids=["retirement_only", "response_before_retirement"]
+)
+def test_attention_dp_retirement_releases_route_before_optional_delivery(respond):
+    response = LlmResponse(request_id=3, client_id=3, error_msg="done")
+    gathered_responses = [(3, response)] if respond else []
+    gathered_responses.append((3, _RequestIdRetired()))
+    executor = _executor(attention_dp=True, gathered=[[], gathered_responses, [], []])
+    route = Mock()
+    executor._response_channel.register([3], route)
+    executor.executor_request_queue.release_request_id = Mock()
+
+    executor._enqueue_responses([])
+
+    assert executor.gathers == [[]]
+    executor.executor_request_queue.release_request_id.assert_called_once_with(3, None)
+    assert 3 not in executor._response_channel.result_wait_queues
+    assert executor._response_channel.response_cv.notifies == int(respond)
+    if respond:
+        route.put_response.remote.assert_called_once_with(3, response)
+    else:
+        route.put_response.remote.assert_not_called()
 
 
 def test_an_empty_batch_stages_nothing_and_the_flush_wakes_once():

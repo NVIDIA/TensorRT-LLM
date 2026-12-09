@@ -15268,26 +15268,28 @@ class PyExecutor:
                 f'after gather, rank = {self.dist.rank}, responses = {responses}'
             )
 
-        # Every response waiter waits for a response or for shutdown, and
-        # shutdown wakes the waiters itself, so an empty batch is neither
-        # routed nor delivered: delivering it would only wake them.
-        if responses and (self.dist.rank == 0 or self.gather_all_responses):
+        if self.dist.rank == 0 or self.gather_all_responses:
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
-            routed = self._response_channel.route(responses)
+            routed = self._response_channel.route(
+                responses) if responses else []
             if self.enable_attention_dp and self.dist.world_size != 1:
                 for request_id, parent_id in retired:
                     self._response_channel.release(request_id)
                     if self.dist.rank == 0:
                         self.executor_request_queue.release_request_id(
                             request_id, parent_id)
-            if self._stage_responses:
-                if not self._staged_responses:
-                    self._staged_at = self._loop_iteration
-                self._staged_responses.extend(routed)
-                self._maybe_record_hang_diagnostic_phase("responses_staged")
-                return
-            self._response_channel.deliver(routed)
+            # Every response waiter waits for a response or for shutdown, and
+            # shutdown wakes the waiters itself, so an empty batch is neither
+            # routed nor delivered: delivering it would only wake them.
+            if routed:
+                if self._stage_responses:
+                    if not self._staged_responses:
+                        self._staged_at = self._loop_iteration
+                    self._staged_responses.extend(routed)
+                    self._maybe_record_hang_diagnostic_phase("responses_staged")
+                    return
+                self._response_channel.deliver(routed)
         self._maybe_record_hang_diagnostic_phase("responses_enqueued")
 
     def _flush_staged_responses(self):
