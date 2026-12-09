@@ -9,8 +9,10 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from transformers import BatchFeature
 
 from tensorrt_llm._torch.models import modeling_vila
+from tensorrt_llm._torch.models.modeling_gemma3vl import Gemma3InputProcessor
 from tensorrt_llm._torch.models.modeling_hyperclovax import HCXVisionInputProcessor
 from tensorrt_llm._torch.models.modeling_llama import Llama4InputProcessor
 from tensorrt_llm._torch.models.modeling_phi4mm import (
@@ -20,6 +22,7 @@ from tensorrt_llm._torch.models.modeling_phi4mm import (
 )
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -43,6 +46,37 @@ def test_llama4_rescales_decoded_png():
     metadata = get_multimodal_item_metadata(extra["multimodal_data"])
     assert metadata.item_refs == (("image", 0), ("image", 1))
     assert metadata.output_embedding_lengths == (2, 3)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_gemma3_places_its_in_vocabulary_image_token(count):
+    # The serving path mirrors text_config.vocab_size (262208) onto the config,
+    # so the image soft token (262144) is inside the vocabulary.
+    processor = Gemma3InputProcessor.__new__(Gemma3InputProcessor)
+    processor._config = SimpleNamespace(
+        image_token_index=262144, mm_tokens_per_image=256, vocab_size=262208
+    )
+    processor._dtype = torch.float32
+    image_ids = [255999] + [262144] * 256 + [256000]
+
+    def hf_processor(text, images, **kwargs):
+        return BatchFeature(
+            {
+                "input_ids": torch.tensor([[2] + image_ids * len(images) + [107]]),
+                "pixel_values": torch.zeros(len(images), 3, 4, 4),
+            }
+        )
+
+    hf_processor.image_processor = SimpleNamespace(do_rescale=True)
+    processor._processor = hf_processor
+    images = [Image.new("RGB", (4, 4), (index, 0, 0)) for index in range(count)]
+    _, extra = create_input_processor_with_hash(processor)(
+        {"prompt": "", "multi_modal_data": {"image": images}}, SamplingParams()
+    )
+    placed = extra["multimodal_input"]
+    assert placed.multimodal_positions == [2 + 258 * index for index in range(count)]
+    assert placed.multimodal_lengths == [256] * count
+    assert len(set(map(tuple, placed.multimodal_hashes))) == count
 
 
 def test_hyperclovax_preserves_rgba_tensor_pixels():
