@@ -162,6 +162,10 @@ MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-al
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 UBUNTU_26_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:26.04"
 
+// The public PyTorch index that requirements.txt adds, and its mirror on artifactory.nvidia.com.
+PYTORCH_INDEX_URL = "https://download.pytorch.org/whl/cu132"
+PYTORCH_INDEX_MIRROR_URL = "https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple"
+
 POD_TIMEOUT_SECONDS_TEST = env.podTimeoutSeconds ? env.podTimeoutSeconds : "21600"
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"
 POD_TIMEOUT_SECONDS_SLURM = env.podTimeoutSeconds ? env.podTimeoutSeconds : "79200"  // Use 22 hours to allow for 2 hour of buffer.
@@ -4911,6 +4915,28 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
 }
 
+// Runs pip3 install -r requirementsFile for the source tree in srcDir.
+// requirements.txt adds PYTORCH_INDEX_URL with --extra-index-url. When that index and PIP_INDEX_URL
+// list the same wheel, pip downloads it from the PyTorch index, which links numpy, pillow and other
+// PyPI wheels to files.pythonhosted.org, often slow from Blossom nodes. So pip reads copies of the
+// requirements files that use PYTORCH_INDEX_MIRROR_URL instead. The mirror lists only the wheels
+// that PyTorch hosts, so the other wheels come from PIP_INDEX_URL. The files in srcDir stay as they
+// are, because the wheel build writes the index of requirements.txt into the wheel metadata.
+def pipInstallRequirements(pipeline, String srcDir, String requirementsFile, String pipArgs = "")
+{
+    trtllm_utils.llmExecStepWithRetry(pipeline, script: """
+        reqDir=\$(mktemp -d)
+        trap 'rm -rf "\$reqDir"' EXIT
+        for f in ${srcDir}/requirements*.txt ${srcDir}/constraints.txt; do
+            sed 's#^--extra-index-url ${PYTORCH_INDEX_URL}\$#--extra-index-url ${PYTORCH_INDEX_MIRROR_URL}#' "\$f" > "\$reqDir/\${f##*/}"
+        done
+        if grep '^--extra-index-url https://download.pytorch.org/' "\$reqDir"/*.txt; then
+            echo "WARNING: PYTORCH_INDEX_URL does not match the PyTorch index above, so pip reads it from the public index."
+        fi
+        cd ${srcDir} && pip3 install -r "\$reqDir/${requirementsFile}" ${pipArgs}
+    """)
+}
+
 def runLLMDocBuild(pipeline, config, versionOverride="")
 {
     // Step 1: cloning source code
@@ -4936,7 +4962,7 @@ def runLLMDocBuild(pipeline, config, versionOverride="")
     fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/${tarName}", "${llmPath}/${tarName}")
     sh "cd ${llmPath} && tar -zxf ${tarName}"
     // install python package
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-dev.txt")
+    pipInstallRequirements(pipeline, llmSrc, "requirements-dev.txt")
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && pip3 install --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl")
 
     // Step 3: build doc
@@ -5961,7 +5987,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         //   pre-installs a platform-specific wheel) — install deps but skip the wheel.
         timeout(time: 60, unit: 'MINUTES') {
             if (!isFatSqsh) {
-                trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-dev.txt")
+                pipInstallRequirements(pipeline, llmSrc, "requirements-dev.txt")
                 // SMG's generated package remains an opt-in dependency. OpenEngine's
                 // private bindings and grpcio dependency are part of the base package.
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-grpc-smg.txt")
@@ -6622,7 +6648,7 @@ def runLLMBuild(
         sh "#!/bin/bash \n" + "yum remove -y libcudnn*"
     }
 
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && pip3 install -r requirements-dev.txt")
+    pipInstallRequirements(pipeline, "tensorrt_llm", "requirements-dev.txt")
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && pip3 install -r requirements-grpc-smg.txt")
     def buildArgs = "--clean --nixl_root /opt/nvidia/nvda_nixl"
     if (cpu_arch == AARCH64_TRIPLE) {
@@ -7833,7 +7859,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             // wheel under test is linked against that libtorch, and a mismatch fails
                             // the import with an undefined c10 symbol instead of a version error.
                             // The internal mirror proxies https://download.pytorch.org/whl/cu132.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
+                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url ${PYTORCH_INDEX_MIRROR_URL}")
                         }
 
                         // Read the wheel, the packaged build, and whatever else the sanity tests
@@ -8252,7 +8278,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
         CMAKE_POLICY_VERSION_MINIMUM="3.5"
