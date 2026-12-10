@@ -166,6 +166,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_attention_deco.py::test_deco_standalone_sample_rows_cpu
   - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
   - unittest/_torch/visual_gen/test_attention_integration.py
+  - unittest/_torch/visual_gen/test_benchmark_visual_gen.py
   - unittest/_torch/visual_gen/test_cache_dit.py
   - unittest/_torch/visual_gen/test_cosmos3_parameter_resolver.py
   - unittest/_torch/visual_gen/test_dynamic_batching.py

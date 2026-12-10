@@ -2584,6 +2584,36 @@ class ImageGenerationRequest(OpenAIBaseModel):
         return self
 
 
+class MediaReferenceItem(OpenAIBaseModel):
+    """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
+
+    ``format`` declares how to read ``content``; it is required, so no wire form
+    is ever guessed. The request field it sits in (``image_reference`` /
+    ``video_reference`` / ``audio_reference``) fixes the modality. ``role`` is
+    required only when it is ambiguous — a model with more than one required role
+    for that modality; a single role, or a single required role (e.g. i2v
+    first_frame), is inferred.
+    """
+
+    content: str = Field(
+        description="The reference payload, in the form declared by ``format``."
+    )
+    format: Literal["path", "url", "base64"] = Field(description=(
+        "Wire form of ``content``: ``path`` (a server-side file under the "
+        "directory named by ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``; a ``file://`` "
+        "URI is also accepted), ``url`` (``http(s)``, fetched "
+        "through the SSRF-guarded loader), or ``base64`` (a ``data:`` URI is "
+        "also accepted). Raw bytes reach the server as a multipart upload, "
+        "which carries no ``format`` of its own. Distinct from the top-level "
+        "``format``, which selects the *output* encoding."))
+    role: Optional[MediaRole] = Field(
+        default=None,
+        description="Which conditioning slot this reference fills. Required only "
+        "when the target model accepts this modality in more than one slot; omit "
+        "it when the model leaves no ambiguity.",
+    )
+
+
 class ImageEditRequest(OpenAIBaseModel):
     """OpenAI-compatible image editing request.
 
@@ -2594,8 +2624,19 @@ class ImageEditRequest(OpenAIBaseModel):
     """
 
     prompt: str
-    image: Union[str, UploadFile, List[Union[str, UploadFile]]] = Field(
-        description="Input image or images to edit.")
+    image: Optional[Union[str, UploadFile, List[Union[
+        str, UploadFile]]]] = Field(
+            default=None,
+            description=(
+                "Input image or images to edit, as base64 strings or "
+                "uploaded files; ``image_reference`` is the alternative."))
+    image_reference: Optional[Union[
+        MediaReferenceItem, List[MediaReferenceItem]]] = Field(
+            default=None,
+            description=(
+                "Input image or images to edit, as ``{content, format}`` "
+                "objects where ``format`` is ``path`` / ``url`` / "
+                "``base64``; ``image`` is the alternative."))
     mask: Optional[Union[str, UploadFile]] = Field(
         default=None,
         description=
@@ -2640,8 +2681,15 @@ class ImageEditRequest(OpenAIBaseModel):
 
     @model_validator(mode="after")
     def _check_paired_dimensions(self):
+        if (self.image is None) == (self.image_reference is None):
+            raise ValueError(
+                "send the input images in exactly one of 'image' or "
+                "'image_reference'")
         if isinstance(self.image, list) and not self.image:
             raise ValueError("image must contain at least one input image")
+        if isinstance(self.image_reference, list) and not self.image_reference:
+            raise ValueError(
+                "image_reference must contain at least one input image")
         if (self.width is None) != (self.height is None):
             raise ValueError(
                 "width and height must be sent together; got width="
@@ -2671,37 +2719,6 @@ class ImageGenerationResponse(OpenAIBaseModel):
     output_format: Literal["png", "webp", "jpeg", "safetensors", "pt"] = "png"
     quality: Literal["low", "medium", "high"] = "medium"
     size: Optional[str] = None
-
-
-class MediaReferenceItem(OpenAIBaseModel):
-    """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
-
-    ``format`` declares how to read ``content``; it is required, so no wire form
-    is ever guessed. The request field it sits in (``image_reference`` /
-    ``video_reference`` / ``audio_reference``) fixes the modality. ``role`` is
-    required only when it is ambiguous — a model with more than one required role
-    for that modality; a single role, or a single required role (e.g. i2v
-    first_frame), is inferred.
-    """
-
-    content: str = Field(
-        description="The reference payload, in the form declared by ``format``."
-    )
-    format: Literal["path", "url", "base64"] = Field(description=(
-        "Wire form of ``content``: ``path`` (a server-side file under the "
-        "directory named by ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``; a ``file://`` "
-        "URI is also accepted; at most 200 MiB per file and 512 MiB across "
-        "the ``path`` references of one request), ``url`` (``http(s)``, fetched "
-        "through the SSRF-guarded loader), or ``base64`` (a ``data:`` URI is "
-        "also accepted). Raw bytes reach the server as a multipart upload, "
-        "which carries no ``format`` of its own. Distinct from the top-level "
-        "``format``, which selects the *output* encoding."))
-    role: Optional[MediaRole] = Field(
-        default=None,
-        description="Which conditioning slot this reference fills. Required only "
-        "when the target model accepts this modality in more than one slot; omit "
-        "it when the model leaves no ambiguity.",
-    )
 
 
 class VideoGenerationRequest(OpenAIBaseModel):
