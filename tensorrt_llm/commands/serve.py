@@ -1181,7 +1181,8 @@ def launch_visual_gen_server(
         visual_gen_args: Optional validated VisualGenArgs for model configuration.
         metadata_server_cfg: Optional metadata server configuration.
         media_load_workers: Size of the pool that reads uploads and
-            ``format='path'`` references.
+            ``format='path'`` references and decodes base64 media in
+            ``extra_params``.
     """
     # Refuse a misconfigured path-response switch before the model loads.
     check_path_response_policy()
@@ -1414,7 +1415,8 @@ def launch_visual_gen_server(
                   help="Size of the dedicated thread pool that decodes media "
                   "payloads (image / video / audio) for multimodal "
                   "requests. A VisualGen server reads uploads and "
-                  "format='path' references on it.",
+                  "format='path' references and decodes base64 media in "
+                  "extra_params on it.",
                   status="prototype")
 @stability_option("--trust_remote_code",
                   is_flag=True,

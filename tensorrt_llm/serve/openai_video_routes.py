@@ -36,7 +36,7 @@ from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings,
     build_visual_gen_timing_headers,
 )
-from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
+from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE, params_for_log
 
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
@@ -131,14 +131,20 @@ def _path_json_video_response(
     return JSONResponse(content={"id": video_id, "output_path": str(path)}, headers=headers)
 
 
-def _release_references(params: VisualGenParams) -> None:
-    """Drop the route's reference payloads once the engine holds its own copy.
+def _release_references(params: VisualGenParams, request: VideoGenerationRequest) -> None:
+    """Clear the reference fields of ``params`` and the ``extra_params`` of both arguments.
 
-    ``generate_async`` snapshots ``params`` before it returns, so a job that
-    runs for minutes does not also keep the route's copy of its media.
+    Called after engine submission; ``generate_async`` snapshots ``params`` before it returns.
+    Sets ``params.image_reference``, ``params.video_reference``, ``params.audio_reference``,
+    ``params.extra_params`` and ``request.extra_params`` to ``None``, so these references,
+    including media decoded into ``extra_params`` (for example per-camera videos), are not
+    held by the route while the job runs. Other request fields are left as they are. Nothing
+    after the engine submission reads ``extra_params``.
     """
     for field in _REFERENCE_FIELDS:
         setattr(params, field, None)
+    params.extra_params = None
+    request.extra_params = None
 
 
 class _VideoRoutesMixin:
@@ -178,7 +184,8 @@ class _VideoRoutesMixin:
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 logger.info(
-                    f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating video: {video_id} with params: {params_for_log(params)} "
+                    f"and prompt: {request.prompt}"
                 )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
@@ -186,7 +193,7 @@ class _VideoRoutesMixin:
                 handle = await asyncio.to_thread(
                     self.generator.generate_async, request.prompt, params
                 )
-                _release_references(params)
+                _release_references(params, request)
                 output = await handle.aresult()
             except ValidationError as exc:
                 return render_visual_gen_validation_error(exc, self.create_error_response)
@@ -395,14 +402,17 @@ class _VideoRoutesMixin:
                 return path_error
 
             params = await self._parse_visual_gen_params(request)
-            # Synchronously validate the resolved params against the
-            # loaded pipeline's extra-param specs / declared defaults
-            # so unknown ``extra_params`` keys and similar engine-side
-            # rejections surface as HTTP 400 here instead of becoming
-            # a queued job whose background task later fails.
+            # Validate the resolved params against the loaded pipeline's
+            # extra-param specs / declared defaults before the job is
+            # queued, so unknown ``extra_params`` keys and similar
+            # engine-side rejections surface as HTTP 400 here instead of
+            # becoming a queued job whose background task later fails.
+            # Spec validators may inspect request media (for example
+            # demux camera videos), so this runs in a worker thread.
             from tensorrt_llm.visual_gen.params import validate_visual_gen_params
 
-            validate_visual_gen_params(
+            await asyncio.to_thread(
+                validate_visual_gen_params,
                 params,
                 declared_defaults=self.generator.executor.default_generation_params,
                 extra_param_specs=self.generator.executor.extra_param_specs,
@@ -413,13 +423,14 @@ class _VideoRoutesMixin:
             )
             _preflight_encoder_format(request_format)
             logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                f"Generating video: {video_id} with params: {params_for_log(params)} "
+                f"and prompt: {request.prompt}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
             handle = await asyncio.to_thread(self.generator.generate_async, request.prompt, params)
-            _release_references(params)
+            _release_references(params, request)
 
             # Persist the queued job before scheduling the background task so
             # that a fast-completing task can always look it up in VIDEO_STORE.

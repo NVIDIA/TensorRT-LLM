@@ -17,7 +17,7 @@ import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, ContextManager, Optional, Tuple
+from typing import Any, Callable, ContextManager, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import TimestepEmbedding
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.distributed import all_to_all_4d
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
@@ -32,8 +33,29 @@ from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.kernels.fused_qk_norm import (
+    cosmos3_qk_rms_norm,
+    cosmos3_qk_rms_norm_supported,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
     remap_cosmos3_checkpoint_key,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import (
+    Cosmos3MultiviewAttentionPolicy,
+    Cosmos3MultiviewRigConfig,
+    parse_multiview_rig_config,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
+    AttentionWithLse,
+    Cosmos3MultiviewAttentionPlan,
+    attention_with_lse,
+    build_multiview_attention_plan,
+    flatten_per_view_captions,
+    multiview_attention,
+    multiview_attention_local_heads,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
+    embed_multiview_vision_tokens,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
     StepPrecisionController,
@@ -96,12 +118,96 @@ def _resolve_cosmos3_cross_attention_backend(
     return backend
 
 
+def validate_multiview_parallelism(
+    visual_gen_mapping: Optional[Any], num_attention_heads: int, num_kv_heads: int
+) -> None:
+    """Reject the parallel layouts the multiview transformer does not run.
+
+    Supported: CFG parallelism of degree 1 or 2 (one caption branch per CFG rank) and
+    Ulysses sequence parallelism whose degree divides both head counts. A Ulysses degree
+    above 2 is experimental and logs a warning once.
+
+    Args:
+        visual_gen_mapping: the pipeline's ``VisualGenMapping``; ``None`` runs on one GPU.
+        num_attention_heads: the transformer's query head count.
+        num_kv_heads: the transformer's key/value head count.
+
+    Raises:
+        ValueError: on a CFG degree above 2 or head counts not divisible by the Ulysses degree.
+        NotImplementedError: on tensor parallelism or context parallelism (ring, Attention2D).
+    """
+    if visual_gen_mapping is None:
+        return
+    vgm = visual_gen_mapping
+    if vgm.cfg_size > 2:
+        raise ValueError(
+            f"Cosmos3 multiview supports cfg_size 1 or 2 (conditional and unconditional "
+            f"caption branch), got cfg_size={vgm.cfg_size}."
+        )
+    if vgm.tp_size > 1:
+        raise NotImplementedError(
+            f"Cosmos3 multiview does not support tensor parallelism (tp_size={vgm.tp_size}); "
+            "use Ulysses and/or CFG parallelism."
+        )
+    if vgm.cp_size > 1:
+        raise NotImplementedError(
+            "Cosmos3 multiview does not support context parallelism (ring_size="
+            f"{vgm.ring_size}, attn2d_size={vgm.attn2d_row_size}x{vgm.attn2d_col_size}); "
+            "use Ulysses and/or CFG parallelism."
+        )
+    ulysses_size = vgm.ulysses_size
+    if num_attention_heads % ulysses_size or num_kv_heads % ulysses_size:
+        raise ValueError(
+            f"Cosmos3 multiview Ulysses: num_attention_heads ({num_attention_heads}) and "
+            f"num_kv_heads ({num_kv_heads}) must be divisible by ulysses_size ({ulysses_size})."
+        )
+    if ulysses_size > 2:
+        logger.warning_once(
+            f"Cosmos3 multiview with ulysses_size={ulysses_size} is experimental; the validated "
+            "layouts are ulysses_size 1 or 2, each with cfg_size 1 or 2.",
+            key=("cosmos3_multiview_ulysses_size", ulysses_size),
+        )
+
+
+def multiview_attention_kernel(backend_name: str) -> AttentionWithLse:
+    """The attention that the decomposed multiview passes run on: ``attention_with_lse``.
+
+    The passes run on ATen SDPA for every attention backend, logged once for a backend
+    other than VANILLA. Only requests with two or more cameras run these passes; a one-camera
+    request runs the configured backend.
+
+    Args:
+        backend_name: the module's resolved attention backend (``Attention.attn_backend``).
+    """
+    if backend_name != "VANILLA":
+        logger.warning_once(
+            "Cosmos3 multiview attention of requests with two or more cameras runs on ATen "
+            f"SDPA instead of {backend_name}; one-camera requests run {backend_name}.",
+            key=("cosmos3_multiview_attention_kernel", backend_name),
+        )
+    return attention_with_lse
+
+
 def _noop_offload_context(_tower_name: str) -> ContextManager:
     """Default offload context: no staging, used when callers don't offload."""
     return nullcontext()
 
 
 COSMOS3_EDGE_BACKBONE_TYPE = "cosmos3_edge_nemotron_dense"
+COSMOS3_MULTIVIEW_BACKBONE_TYPE = "cosmos3_multiview"
+
+# Multiview checkpoint tensors that are intentionally not loaded, with the reason. Every
+# other tensor of a multiview checkpoint must map onto a constructed parameter.
+COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS = {
+    "lm_head.weight": "text-token head; generation never predicts text tokens",
+    "norm.weight": (
+        "und final norm; it only feeds lm_head, the generation path reads per-layer und K/V"
+    ),
+    "lidar_proj_in.weight": "LiDAR input projection; the LiDAR stream is not supported",
+    "lidar_proj_in.bias": "LiDAR input projection; the LiDAR stream is not supported",
+    "lidar_proj_out.weight": "LiDAR output projection; the LiDAR stream is not supported",
+    "lidar_proj_out.bias": "LiDAR output projection; the LiDAR stream is not supported",
+}
 
 
 def resolve_rope_axes_dim(pretrained_config) -> list:
@@ -147,6 +253,12 @@ class Cosmos3ArchRecipe:
     und_qk_norm: bool
     use_und_k_norm_for_gen: bool
     nemotron_norms: bool
+    # Camera-rig checkpoint: builds ``rig_view_embed`` and loads weights strictly.
+    multiview: bool = False
+    # Attention Q/K norms (und and gen) downcast the normalized activations to
+    # bf16 before the weight multiply (``Cosmos3FusedQKRMSNorm``) instead of
+    # multiplying by the weight in float32 (``NemotronRMSNorm``).
+    qk_norm_downcast_before_weight: bool = False
 
 
 QWEN3_RECIPE = Cosmos3ArchRecipe(
@@ -163,6 +275,17 @@ NEMOTRON_DENSE_RECIPE = Cosmos3ArchRecipe(
     und_qk_norm=False,
     use_und_k_norm_for_gen=True,
     nemotron_norms=True,
+)
+
+# Qwen3 trunk (gated SiLU MLP, und QK norms) plus the camera rig.
+MULTIVIEW_RECIPE = Cosmos3ArchRecipe(
+    name="cosmos3_multiview",
+    gated_mlp=True,
+    und_qk_norm=True,
+    use_und_k_norm_for_gen=False,
+    nemotron_norms=False,
+    multiview=True,
+    qk_norm_downcast_before_weight=True,
 )
 
 
@@ -209,10 +332,21 @@ def resolve_arch_recipe(pretrained_config: SimpleNamespace) -> Cosmos3ArchRecipe
             "attention_bias": (False,),
             "rms_norm_eps": (1e-5,),
         }
+    elif backbone_type == COSMOS3_MULTIVIEW_BACKBONE_TYPE:
+        recipe = MULTIVIEW_RECIPE
+        expected_flags = {
+            "hidden_act": ("silu",),
+            "qk_norm_for_text": (True,),
+            "use_und_k_norm_for_gen": (False,),
+            "sound_gen": (False,),
+            "action_gen": (False,),
+            "attention_bias": (False,),
+        }
     else:
         raise ValueError(
             f"Unsupported Cosmos3 transformer backbone_type={backbone_type!r}; "
-            f"supported: absent (Qwen3 family) or {COSMOS3_EDGE_BACKBONE_TYPE!r}."
+            f"supported: absent (Qwen3 family), {COSMOS3_EDGE_BACKBONE_TYPE!r} or "
+            f"{COSMOS3_MULTIVIEW_BACKBONE_TYPE!r}."
         )
 
     for key, allowed in expected_flags.items():
@@ -223,18 +357,19 @@ def resolve_arch_recipe(pretrained_config: SimpleNamespace) -> Cosmos3ArchRecipe
                 f"{key}={actual!r}, expected one of {allowed}."
             )
 
-    # Latent-geometry invariants are validated for the Edge recipe only: every
-    # published Edge checkpoint declares 48/2, so a different value means a
-    # wrong or corrupt config. The qwen3 recipe is left unchecked because
-    # long-standing reduced-dimension test fixtures build it with tiny latent
-    # channels; real qwen3 checkpoints are protected by weight-shape checks.
-    if recipe is NEMOTRON_DENSE_RECIPE:
+    # Latent-geometry invariants are validated for the Edge and multiview recipes:
+    # every published checkpoint of those families declares 48/2, so a different
+    # value means a wrong or corrupt config. The qwen3 recipe is left unchecked
+    # because long-standing reduced-dimension test fixtures build it with tiny
+    # latent channels; real qwen3 checkpoints are protected by weight-shape checks.
+    if recipe is NEMOTRON_DENSE_RECIPE or recipe is MULTIVIEW_RECIPE:
         invariants = {"latent_channel": 48, "latent_patch_size": 2}
+        family = "Edge" if recipe is NEMOTRON_DENSE_RECIPE else repr(recipe.name)
         for key, expected in invariants.items():
             actual = getattr(pretrained_config, key, None)
             if actual != expected:
                 raise ValueError(
-                    f"Unsupported Cosmos3 Edge transformer config: {key}={actual!r}, "
+                    f"Unsupported Cosmos3 {family} transformer config: {key}={actual!r}, "
                     f"expected {expected}."
                 )
 
@@ -293,6 +428,30 @@ class NemotronRMSNorm(Qwen3VLTextRMSNorm):
         )
 
 
+class Cosmos3FusedQKRMSNorm(Qwen3VLTextRMSNorm):
+    """``Qwen3VLTextRMSNorm`` rounding points in one fused kernel for CUDA bf16 inputs.
+
+    Runs ``trtllm::cosmos3_qk_rms_norm`` (reads strided Q/K views in place) when the
+    operands are supported and no autograd graph is needed; otherwise falls back to the
+    parent's op-for-op forward. For supported operands the kernel output is bitwise equal
+    to the parent's on CUDA because it matches torch's CUDA mean-reduction order for a
+    128-wide stride-1 row, an ATen implementation detail guarded by the GPU unit tests
+    of ``tensorrt_llm/_torch/visual_gen/kernels/fused_qk_norm.py``.
+    """
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        needs_grad = torch.is_grad_enabled() and (
+            hidden_states.requires_grad or self.weight.requires_grad
+        )
+        if not needs_grad and cosmos3_qk_rms_norm_supported(hidden_states, self.weight):
+            return cosmos3_qk_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+        return super().forward(hidden_states)
+
+
+def _attention_qk_norm_cls(recipe: Cosmos3ArchRecipe) -> type[Qwen3VLTextRMSNorm]:
+    return Cosmos3FusedQKRMSNorm if recipe.qk_norm_downcast_before_weight else NemotronRMSNorm
+
+
 @dataclass
 class TransformerOutput:
     """Velocity predictions from Cosmos3VFMTransformer.forward()."""
@@ -338,12 +497,17 @@ def compute_mrope_position_ids_vision(
     enable_fps_modulation: bool = False,
     start_frame_offset: int = 0,
     base_temporal_compression_factor: int | None = None,
+    temporal_position_period: int | None = None,
 ) -> tuple[torch.Tensor, int | float]:
     """Generate 3D mRoPE position IDs for vision tokens.
 
     Creates a (T, H, W) position grid. Spatial indices reset to 0
     per vision segment (Qwen3VL-style, reset_spatial_indices=True).
     Flattened in T-major order.
+
+    ``temporal_position_period`` wraps the latent frame index before it becomes a
+    position: a camera-major multiview grid of ``V`` cameras passes its frames per
+    camera, so every camera's frames take the same temporal positions.
 
     When ``enable_fps_modulation`` is ``True``, temporal positions are scaled
     to reflect real time so that videos at different frame rates get comparable
@@ -359,11 +523,17 @@ def compute_mrope_position_ids_vision(
     """
     if base_temporal_compression_factor is None:
         base_temporal_compression_factor = temporal_compression_factor
+    if temporal_position_period is not None and temporal_position_period <= 0:
+        raise ValueError(
+            f"temporal_position_period must be positive, got {temporal_position_period}."
+        )
 
     if enable_fps_modulation and fps is not None:
         tps = fps / temporal_compression_factor
         base_tps = base_fps / base_temporal_compression_factor
         frame_indices = torch.arange(grid_t, dtype=torch.float32)
+        if temporal_position_period is not None:
+            frame_indices = frame_indices.remainder(temporal_position_period)
         t_index = (
             ((frame_indices + start_frame_offset) / tps * base_tps + temporal_offset)
             .view(-1, 1)
@@ -371,8 +541,11 @@ def compute_mrope_position_ids_vision(
             .flatten()
         )
     else:
+        frame_indices = torch.arange(grid_t, dtype=torch.long)
+        if temporal_position_period is not None:
+            frame_indices = frame_indices.remainder(temporal_position_period)
         t_index = (
-            torch.arange(grid_t, dtype=torch.long).view(-1, 1).expand(-1, grid_h * grid_w).flatten()
+            frame_indices.view(-1, 1).expand(-1, grid_h * grid_w).flatten()
             + int(temporal_offset)
             + start_frame_offset
         )
@@ -585,13 +758,14 @@ class Cosmos3CausalAttention(Attention):
             module_name=module_name,
             enable_sequence_parallel=False,
         )
-        # Attention Q/K norms run the fp32-weight-multiply flavor in both
-        # recipes (this path has always been F.rms_norm); only the layernorms
-        # differ per recipe.
+        # Q/K norm rounding is selected by the recipe (see
+        # ``qk_norm_downcast_before_weight``); ``k_norm_und_for_gen`` always
+        # multiplies by its weight in float32.
         eps = model_config.pretrained_config.rms_norm_eps
         if recipe.und_qk_norm:
-            self.norm_q = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
-            self.norm_k = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
+            qk_norm_cls = _attention_qk_norm_cls(recipe)
+            self.norm_q = qk_norm_cls(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
+            self.norm_k = qk_norm_cls(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
         else:
             self.norm_q = None
             self.norm_k = None
@@ -712,16 +886,59 @@ class Cosmos3CrossAttention(Attention):
             model_config.attention.backend = original_backend
         vgm = model_config.visual_gen_mapping
         self._sequence_parallel = vgm is not None and vgm.seq_size > 1
+        self._visual_gen_mapping = vgm
+        self._multiview_attend = (
+            multiview_attention_kernel(self.attn_backend)
+            if recipe.multiview
+            else attention_with_lse
+        )
 
-        # Same flavor note as Cosmos3CausalAttention: attention Q/K norms are
-        # fp32-weight-multiply in both recipes.
+        # Q/K norm rounding is selected by the recipe (see
+        # ``qk_norm_downcast_before_weight``).
         eps = model_config.pretrained_config.rms_norm_eps
-        self.norm_q = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
-        self.norm_k = NemotronRMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
+        qk_norm_cls = _attention_qk_norm_cls(recipe)
+        self.norm_q = qk_norm_cls(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
+        self.norm_k = qk_norm_cls(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head RMSNorm on 4D tensors [B, S, H, D]."""
         return self.norm_q(q), self.norm_k(k)
+
+    def _multiview_ulysses_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        plan: Cosmos3MultiviewAttentionPlan,
+    ) -> torch.Tensor:
+        """Ulysses multiview attention: ``[1, S/P, H, D]`` local tokens -> ``[1, S/P, H*D]``.
+
+        The sequence all-to-all gives every rank all tokens of its block of heads; the
+        unchanged multiview attention runs there on the real tokens with the rank's slice of
+        the replicated caption K/V, and the inverse all-to-all returns the local tokens.
+        The sequence group is the Ulysses group (``validate_multiview_parallelism``).
+        """
+        group = self._visual_gen_mapping.ulysses_group
+        q, k, v = (
+            all_to_all_4d(x.contiguous(), scatter_dim=2, gather_dim=1, process_group=group)
+            for x in (q, k, v)
+        )
+        out = multiview_attention_local_heads(
+            q,
+            k,
+            v,
+            k_und,
+            v_und,
+            plan,
+            # The head block all_to_all_4d delivered: the rank within the process group.
+            rank=torch.distributed.get_rank(group=group),
+            world_size=torch.distributed.get_world_size(group=group),
+            attend=self._multiview_attend,
+        )
+        out = all_to_all_4d(out, scatter_dim=1, gather_dim=2, process_group=group)
+        return out.flatten(-2)
 
     def _forward_with_text_prefixes(
         self,
@@ -796,6 +1013,7 @@ class Cosmos3CrossAttention(Attention):
         timestep=None,
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
+        multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -804,6 +1022,9 @@ class Cosmos3CrossAttention(Attention):
             v_und: [B, S_und, H_kv, D] pre-computed und values
             freqs_cos: [B, S_gen, 1, D] cosine part of RoPE
             freqs_sin: [B, S_gen, 1, D] sine part of RoPE
+            multiview_plan: multi-camera samples only: the decomposed attention plan. Then
+                ``k_und``/``v_und`` are ``[1, N_captions, H_kv, D]``, every camera's caption
+                in camera order, and each query reads only the keys the plan gives it.
 
         Returns:
             [B, S_gen, hidden_size] cross-attention output
@@ -818,6 +1039,17 @@ class Cosmos3CrossAttention(Attention):
 
         q, k = self.apply_qk_norm(q, k)
         q, k = qwen3_apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
+
+        if multiview_plan is not None:
+            # The passes are merged by log-sum-exp, so they run on the LSE-returning kernel
+            # chosen at construction (multiview_attention_kernel).
+            if self._sequence_parallel:
+                out = self._multiview_ulysses_attention(q, k, v, k_und, v_und, multiview_plan)
+            else:
+                out = multiview_attention(
+                    q, k, v, k_und, v_und, multiview_plan, self._multiview_attend
+                )
+            return self.to_out[0](out)
 
         if self._sequence_parallel:
             if global_generated_seq_len is None:
@@ -1000,6 +1232,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         timestep=None,
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
+        multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1014,6 +1247,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             timestep=timestep,
             real_text_lens=real_text_lens,
             global_generated_seq_len=global_generated_seq_len,
+            multiview_plan=multiview_plan,
         )
         hidden_states = residual + hidden_states
 
@@ -1259,6 +1493,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             )
 
         vgm = model_config.visual_gen_mapping
+        if self.recipe.multiview:
+            validate_multiview_parallelism(vgm, self.num_attention_heads, self.num_kv_heads)
 
         self.sharder = SequenceSharder.from_vgm(
             vgm,
@@ -1304,6 +1540,17 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.vae2llm = nn.Linear(self.patch_latent_dim, self.hidden_size)
         self.llm2vae = nn.Linear(self.hidden_size, self.patch_latent_dim)
 
+        self.multiview_rig: Optional[Cosmos3MultiviewRigConfig] = None
+        # The checkpoint's root config.json declares the attention policy; the pipeline
+        # validates it and sets it here before any weights are loaded.
+        self.multiview_attention: Optional[Cosmos3MultiviewAttentionPolicy] = None
+        if self.recipe.multiview:
+            self.multiview_rig = parse_multiview_rig_config(
+                getattr(pretrained_config, "multiview", None)
+            )
+            # One row per physical camera id, plus the final row reserved for LiDAR.
+            self.rig_view_embed = nn.Embedding(self.multiview_rig.num_embeddings, self.hidden_size)
+
         if self.audio_gen:
             # Projections for audio modality (mirrors cosmos3-internal Cosmos3VFMNetwork)
             self.audio2llm = nn.Linear(self.audio_dim, self.hidden_size)
@@ -1331,6 +1578,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.cached_text_lengths_uniform = None
         self.cached_freqs_gen = None
         self.cached_freqs_gen_combined = None
+        self.cached_multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None
         self.domain_ids_validated = False
 
         self.__post_init__()
@@ -1630,7 +1878,196 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.cached_text_lengths_uniform = None
         self.cached_freqs_gen = None
         self.cached_freqs_gen_combined = None
+        self.cached_multiview_plan = None
         self.domain_ids_validated = False
+
+    def _check_multiview_forward(self, view_ids: Optional[torch.Tensor]) -> int:
+        """Refuse multiview inputs this forward does not run exactly; returns the camera count."""
+        if self.multiview_attention is None:
+            raise RuntimeError(
+                "Cosmos3 multiview transformer: the checkpoint's root config.json attention "
+                "policy must be validated (set multiview_attention) before running forward."
+            )
+        if view_ids is None:
+            raise ValueError(
+                "Cosmos3 multiview transformer forward requires view_ids, the physical rig "
+                "ids of the cameras."
+            )
+        num_views = torch.as_tensor(view_ids).numel()
+        if num_views < 1:
+            raise ValueError("Cosmos3 multiview transformer forward needs at least one camera.")
+        return num_views
+
+    def _compute_multiview_rope_freqs(
+        self,
+        text_mask: torch.Tensor,
+        num_views: int,
+        T: int,
+        Hp: int,
+        Wp: int,
+        fps: float | None,
+        device: torch.device,
+        dtype: torch.dtype,
+        num_vision_items: int,
+        caption_lens: Optional[Sequence[int]] = None,
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+        """mRoPE of one multi-camera sample: ``text_mask`` has one row per camera caption.
+
+        Every caption is its own sequence starting at temporal position 0; the vision stream
+        starts after the longest caption plus the modality margin. ``T`` is the camera-major
+        latent length; the frame index wraps every ``T // num_views`` frames, so every camera
+        takes the same temporal positions, and all vision items share one grid.
+        ``caption_lens`` are the host caption lengths (the row sums of ``text_mask``) when the
+        caller already holds them; otherwise they are read from ``text_mask``.
+        """
+        if text_mask.shape[0] != num_views:
+            raise ValueError(
+                f"Cosmos3 multiview expects one caption row per camera: {num_views} cameras, "
+                f"{text_mask.shape[0]} rows."
+            )
+        if T % num_views:
+            raise ValueError(
+                f"Cosmos3 multiview latent length {T} is not divisible by {num_views} cameras."
+            )
+        frames_per_view = T // num_views
+        if caption_lens is None:
+            caption_lens = text_mask.sum(dim=1).tolist()
+        lengths = [int(length) for length in caption_lens]
+        if len(lengths) != num_views:
+            raise ValueError(
+                f"Cosmos3 multiview expects one caption length per camera: {num_views} "
+                f"cameras, {len(lengths)} lengths."
+            )
+        S_text = text_mask.shape[1]
+        text_pos_list = []
+        for length in lengths:
+            t_pos, _ = compute_mrope_position_ids_text(length, temporal_offset=0)
+            if length < S_text:
+                padding = torch.zeros(3, S_text - length, dtype=t_pos.dtype)
+                t_pos = torch.cat([t_pos, padding], dim=1)
+            text_pos_list.append(t_pos)
+        v_pos, _ = compute_mrope_position_ids_vision(
+            T,
+            Hp,
+            Wp,
+            temporal_offset=max(lengths) + self.unified_3d_mrope_temporal_modality_margin,
+            fps=fps if fps is not None and frames_per_view > 1 else None,
+            base_fps=self.base_fps,
+            temporal_compression_factor=self.temporal_compression_factor,
+            enable_fps_modulation=self.enable_fps_modulation,
+            temporal_position_period=frames_per_view,
+        )
+        v_pos = torch.cat([v_pos] * num_vision_items, dim=1)
+
+        text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, V, S_text]
+        vis_pos_ids = v_pos.unsqueeze(1).to(device)  # [3, 1, S_vis]
+        rotary_emb = self.language_model.rotary_emb
+        _dummy = torch.tensor([], dtype=dtype, device=device)
+        cos_und, sin_und = rotary_emb(_dummy, position_ids=text_pos_ids)
+        cos_gen, sin_gen = rotary_emb(_dummy, position_ids=vis_pos_ids)
+        return (cos_und.unsqueeze(2), sin_und.unsqueeze(2)), (
+            cos_gen.unsqueeze(2),
+            sin_gen.unsqueeze(2),
+        )
+
+    def _cache_multiview_text(
+        self,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        *,
+        num_views: int,
+        T: int,
+        Hp: int,
+        Wp: int,
+        fps: float | None,
+        num_control_items: int,
+        share_vision_temporal_positions: bool,
+        hidden_states: torch.Tensor,
+        offload_context: Callable[[str], ContextManager],
+        timestep: torch.Tensor,
+    ) -> None:
+        """Run the text tower on every camera's caption and build the attention plan.
+
+        Each caption row is a separate causal sequence; the cached per-layer K/V are the real
+        caption tokens of all cameras concatenated in camera order, ``[1, N_captions, H, D]``.
+        """
+        if num_control_items > 0 and not share_vision_temporal_positions:
+            raise NotImplementedError(
+                "Cosmos3 multiview supports control and target items on one shared "
+                "temporal grid only."
+            )
+        if hidden_states.shape[0] != 1:
+            raise ValueError(
+                "Cosmos3 multiview generates one sample per forward, got batch "
+                f"{hidden_states.shape[0]}."
+            )
+        if text_ids.shape[0] != num_views or text_mask.shape != text_ids.shape:
+            raise ValueError(
+                f"Cosmos3 multiview expects [V={num_views}, S] caption ids and mask, got "
+                f"{tuple(text_ids.shape)} and {tuple(text_mask.shape)}."
+            )
+        if fps is None:
+            raise ValueError(
+                "Cosmos3 multiview attention needs the frame rate (cross-view window)."
+            )
+        policy = self.multiview_attention
+        lengths = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
+        caption_lens = [int(length) for length in lengths.tolist()]
+        max_len = max(caption_lens)
+        freqs_und, freqs_gen = self._compute_multiview_rope_freqs(
+            text_mask[:, :max_len],
+            num_views,
+            T,
+            Hp,
+            Wp,
+            fps,
+            hidden_states.device,
+            hidden_states.dtype,
+            num_vision_items=num_control_items + 1,
+            caption_lens=caption_lens,
+        )
+        with offload_context("reasoner"):
+            per_view_kv = self.language_model(
+                text_ids[:, :max_len], text_mask[:, :max_len], freqs_und, timestep=timestep
+            )
+        self.cached_kv = [
+            (
+                flatten_per_view_captions(k, caption_lens),
+                flatten_per_view_captions(v, caption_lens),
+            )
+            for k, v in per_view_kv
+        ]
+        total = sum(caption_lens)
+        self.cached_real_text_lens = torch.tensor([total], dtype=torch.int32)
+        self.cached_real_text_lens_host = [total]
+        self.cached_text_lengths_uniform = True
+        self.cached_freqs_gen = freqs_gen
+        self.cached_multiview_plan = build_multiview_attention_plan(
+            num_views=num_views,
+            frames_per_view=T // num_views,
+            tokens_per_frame=Hp * Wp,
+            num_control_items=num_control_items,
+            caption_lens=caption_lens,
+            # Capture time between two latent frames of one camera.
+            seconds_per_frame=self.temporal_compression_factor / float(fps),
+            cross_view_window_bounds=policy.cross_view_window_bounds,
+            control_attends_sensor=policy.control_attends_sensor,
+            device=hidden_states.device,
+        )
+
+    @staticmethod
+    def _multiview_noisy_frames(
+        noisy_frame_mask: Optional[torch.Tensor], num_frames: int, tokens: torch.Tensor
+    ) -> torch.Tensor:
+        """``[T]`` bool: the latent frames being denoised (all frames without a mask)."""
+        if noisy_frame_mask is None:
+            return torch.ones(num_frames, dtype=torch.bool, device=tokens.device)
+        if noisy_frame_mask.shape[0] != 1 or noisy_frame_mask.numel() != num_frames:
+            raise ValueError(
+                "Cosmos3 multiview noisy_frame_mask must be [1, 1, T, 1, 1] with "
+                f"T={num_frames}, got {tuple(noisy_frame_mask.shape)}."
+            )
+        return noisy_frame_mask.reshape(num_frames) != 0
 
     def _run_gen_stack(
         self,
@@ -1649,6 +2086,10 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         sharding and gathering happen inside, so input and output are always
         the full sequence. Step-caching accelerators replace this method on the
         instance to skip the stack.
+
+        A multi-camera sample runs the decomposed multiview attention plan that
+        ``_cache_multiview_text`` cached with the caption K/V
+        (``cached_multiview_plan``); every other sample has no plan.
         """
         S_gen = hidden_gen.shape[1]
         hidden_gen = self.sharder.shard(hidden_gen, dim=1, pad_to_multiple=True)
@@ -1668,6 +2109,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         sharded_freqs_gen,
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
+                        multiview_plan=self.cached_multiview_plan,
                     )
                 else:
                     hidden_gen = layer(
@@ -1678,6 +2120,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
                         global_generated_seq_len=S_gen,
+                        multiview_plan=self.cached_multiview_plan,
                     )
 
         hidden_gen = self.sharder.gather(hidden_gen, dim=1, unpad_to=S_gen)
@@ -1703,6 +2146,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         action_fps: float | None = None,
         control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
+        view_ids: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> "TransformerOutput":
         """
@@ -1740,6 +2184,14 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 coordinates, so a control patch sits at zero displacement from
                 the output patch it governs and the shared coordinate carries
                 the correspondence. When False they take their own positions.
+            view_ids: Multiview checkpoints only: ``[V]`` physical rig ids of the cameras, in
+                camera order (see ``multiview_inputs.rig_view_ids``). With one camera the
+                multiview attention is plain bidirectional attention over the camera's
+                caption, control and target tokens, which is the attention this forward runs
+                for transfer. With ``V > 1`` cameras ``hidden_states`` and every control are
+                camera-major ``[1, C, V*T, H, W]``, ``text_ids``/``text_mask`` hold one caption
+                row per camera, and the generation attention is the decomposed multiview
+                attention (``multiview_attention``).
 
         Returns:
             TransformerOutput with video (and image alias) always set.
@@ -1747,6 +2199,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             provided; otherwise None.  action is set when action_latents is provided.
         """
         del kwargs  # Kept for diffusers API compatibility.
+        num_views = 1
+        if self.recipe.multiview:
+            num_views = self._check_multiview_forward(view_ids)
+        elif view_ids is not None:
+            raise ValueError("Cosmos3 view_ids are only accepted by multiview checkpoints.")
         if timestep is None:
             raise ValueError("Cosmos3VFMTransformer.forward requires normalized timestep.")
         if raw_timestep is None:
@@ -1777,7 +2234,18 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         else:
             control_lantent_list = list(control_latents)
 
-        if noisy_frame_mask is not None:
+        if self.recipe.multiview:
+            # Input projection, then the camera's rig row, then the timestep embedding on
+            # the noisy frames only.
+            hidden_gen = embed_multiview_vision_tokens(
+                hidden_gen,
+                view_ids,
+                self.rig_view_embed,
+                tokens_per_frame=Hp * Wp,
+                timestep_embed=time_embed,
+                noisy_frames=self._multiview_noisy_frames(noisy_frame_mask, T, hidden_gen),
+            )
+        elif noisy_frame_mask is not None:
             # Build per-token mask from per-frame mask.
             # noisy_frame_mask: [B, 1, T, 1, 1] → token mask: [B, T*Hp*Wp, 1]
             noisy_frame_mask = noisy_frame_mask.expand(hidden_gen.shape[0], -1, -1, -1, -1)
@@ -1791,6 +2259,25 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         else:
             hidden_gen = hidden_gen + time_embed.unsqueeze(1)
 
+        if self.cached_kv is None and num_views > 1:
+            if audio_latents is not None or action_latents is not None:
+                raise ValueError(
+                    "Cosmos3 multiview transformer forward takes no audio or action latents."
+                )
+            self._cache_multiview_text(
+                text_ids,
+                text_mask,
+                num_views=num_views,
+                T=T,
+                Hp=Hp,
+                Wp=Wp,
+                fps=fps,
+                num_control_items=len(control_lantent_list),
+                share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                hidden_states=hidden_states,
+                offload_context=offload_context,
+                timestep=timestep,
+            )
         if self.cached_kv is None:
             self.cached_real_text_lens = text_mask.sum(dim=1).to(device="cpu", dtype=torch.int32)
             real_text_lens_host = [int(length) for length in self.cached_real_text_lens.tolist()]
@@ -1822,6 +2309,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                     timestep=timestep,
                 )
             self.cached_freqs_gen = freqs_gen
+            # One camera runs no multiview attention plan; never one of an earlier call.
+            self.cached_multiview_plan = None
 
         if self.cached_real_text_lens is None:
             raise RuntimeError("Cosmos3 text lengths are missing from the K/V cache.")
@@ -1947,6 +2436,14 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         control.to(device=hidden_gen.device, dtype=hidden_gen.dtype), T, H, W
                     )
                 )
+                if self.recipe.multiview:
+                    # Controls carry their camera's rig row and no timestep embedding.
+                    hidden_control = embed_multiview_vision_tokens(
+                        hidden_control,
+                        view_ids,
+                        self.rig_view_embed,
+                        tokens_per_frame=Hp * Wp,
+                    )
                 hidden_controls.append(hidden_control)
                 T_control += hidden_control.shape[1]
             hidden_gen = torch.cat([*hidden_controls, hidden_gen], dim=1)
@@ -2001,12 +2498,49 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         (e.g. ``layers.{i}.self_attn.to_q.weight``, ``proj_in.weight``). A missing
         required weight raises ``ValueError``. An unrecognized key is logged and
         left unloaded.
+
+        Multiview checkpoints load strictly: every tensor must either map onto a
+        constructed parameter with its exact shape or be named in
+        ``COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS``; anything else raises ``ValueError``.
         """
         remapped = {}
         skipped_keys = []
+        strict = self.recipe.multiview
+        if strict and self.multiview_attention is None:
+            raise RuntimeError(
+                "Cosmos3 multiview transformer: the checkpoint's root config.json attention "
+                "policy must be validated (set multiview_attention) before loading weights."
+            )
+        rejected_keys = []
+        # Destination name -> checkpoint key it was mapped from.
+        dest_sources = {}
+
+        def _map(dest: str, src_key: str, value: torch.Tensor) -> None:
+            # In strict mode two checkpoint tensors (e.g. "model.X" and "X") must
+            # never land on one destination; otherwise the later one wins.
+            if strict and dest in dest_sources:
+                raise ValueError(
+                    f"Cosmos3 multiview checkpoint: tensors {dest_sources[dest]!r} and "
+                    f"{src_key!r} both map to {dest!r}"
+                )
+            dest_sources[dest] = src_key
+            remapped[dest] = value
 
         for key, value in weights.items():
             action, mapped = remap_cosmos3_checkpoint_key(key)
+            if strict:
+                normalized = key[len("model.") :] if key.startswith("model.") else key
+                if normalized in COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS:
+                    skipped_keys.append(normalized)
+                elif normalized.startswith("rig_view_embed."):
+                    _map(normalized, key, value)
+                elif action == "remap":
+                    _map(mapped, key, value)
+                else:
+                    # Quantizer buffers, other "skip" tensors and unmatched names are
+                    # neither mapped nor allow-listed.
+                    rejected_keys.append(key)
+                continue
             if action == "quantizer":
                 continue
             if action == "skip":
@@ -2019,6 +2553,14 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                     logger.warning(f"Skipping unknown checkpoint key: {key}")
                 continue
             remapped[mapped] = value
+
+        if rejected_keys:
+            preview = ", ".join(rejected_keys[:10])
+            suffix = " ..." if len(rejected_keys) > 10 else ""
+            raise ValueError(
+                f"Cosmos3 multiview checkpoint has {len(rejected_keys)} unrecognized tensor(s) "
+                f"that are neither mapped nor allow-listed: {preview}{suffix}"
+            )
 
         # --- Load using DynamicLinearWeightLoader (handles QKV/gate_up fusion + quantization) ---
         params_map = {
@@ -2034,10 +2576,59 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         missing = []
         consumed = set()
 
+        def _check_shape(dest: str, expected: Tuple[int, ...], tensor: torch.Tensor) -> None:
+            # Tensor.copy_ broadcasts, so in strict mode a tensor must match its
+            # destination exactly (e.g. a [1, H] tensor must not fill a [12, H] table).
+            if strict and tuple(tensor.shape) != tuple(expected):
+                raise ValueError(
+                    f"Cosmos3 multiview checkpoint: tensor {dest_sources.get(dest, dest)!r} "
+                    f"(mapped to {dest!r}) has shape {tuple(tensor.shape)}, "
+                    f"expected {tuple(expected)}"
+                )
+
+        def _check_linear_shapes(module: Linear, prefixes: list) -> None:
+            # Checkpoint tensors are full-size; the expected per-source shape is
+            # known only for an unsharded Linear (Linear.out_features/in_features
+            # are per-rank sizes).
+            if module.tp_size > 1 and module.tp_mode is not None:
+                raise ValueError(
+                    f"Cosmos3 multiview checkpoint: strict shape verification supports "
+                    f"unsharded Linear modules only; {prefixes[0]!r} is tensor-parallel "
+                    f"(tp_size={module.tp_size})"
+                )
+            if len(prefixes) == 1:
+                out_sizes = [module.out_features]
+            else:
+                # Fused sources, in params_map order: q/k/v or gate/up.
+                shard_keys = ("q", "k", "v") if len(prefixes) == 3 else ("gate", "up")
+                mapping = module.fused_weight_shard_indices_mapping
+                if mapping is None or any(s not in mapping for s in shard_keys):
+                    raise ValueError(
+                        f"Cosmos3 multiview checkpoint: fused Linear for {prefixes} has no "
+                        f"per-source shard sizes to verify shapes against"
+                    )
+                out_sizes = [mapping[s][1] for s in shard_keys]
+            has_bias = getattr(module, "bias", None) is not None
+            leaves = ("weight", "bias") if has_bias else ("weight",)
+            absent = [prefix + leaf for prefix in prefixes for leaf in leaves]
+            absent = [key for key in absent if key not in remapped]
+            if absent:
+                raise ValueError(
+                    f"Cosmos3 multiview checkpoint is missing {absent} for the Linear loaded "
+                    f"from {[prefix.rstrip('.') for prefix in prefixes]}"
+                )
+            for prefix, out_size in zip(prefixes, out_sizes):
+                weight_key = prefix + "weight"
+                _check_shape(weight_key, (out_size, module.in_features), remapped[weight_key])
+                if has_bias:
+                    bias_key = prefix + "bias"
+                    _check_shape(bias_key, (out_size,), remapped[bias_key])
+
         for param_name, param in self._parameters.items():
             if param is None:
                 continue
             if param_name in remapped:
+                _check_shape(param_name, param.shape, remapped[param_name])
                 param.data.copy_(remapped[param_name].to(param.dtype))
                 consumed.add(param_name)
             else:
@@ -2062,9 +2653,24 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 # Fused sources yield one dict each; an empty dict means that
                 # source is absent, so a partially covered fusion also fails.
                 if weight_dicts and all(weight_dicts):
-                    loader.load_linear_weights(module, name, weight_dicts)
                     prefixes = _linear_source_prefixes(module, name)
-                    consumed.update(k for k in remapped if any(k.startswith(p) for p in prefixes))
+                    if strict:
+                        _check_linear_shapes(module, prefixes)
+                    loader.load_linear_weights(module, name, weight_dicts)
+                    if strict:
+                        # Only the tensors the Linear loader reads count as consumed:
+                        # the weight, and the bias when the module has one. Anything
+                        # else under the prefix (including pre-quantized scales, which
+                        # no multiview checkpoint carries) stays unconsumed and raises.
+                        has_bias = getattr(module, "bias", None) is not None
+                        leaves = ("weight", "bias") if has_bias else ("weight",)
+                        consumed.update(
+                            p + leaf for p in prefixes for leaf in leaves if p + leaf in remapped
+                        )
+                    else:
+                        consumed.update(
+                            k for k in remapped if any(k.startswith(p) for p in prefixes)
+                        )
                 else:
                     missing.append(f"{name}(Linear)")
             else:
@@ -2073,6 +2679,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                     if param is None:
                         continue
                     if param_name in module_weights:
+                        _check_shape(
+                            f"{name}.{param_name}", param.shape, module_weights[param_name]
+                        )
                         param.data.copy_(module_weights[param_name].to(param.dtype))
                         consumed.add(f"{name}.{param_name}")
                     else:
@@ -2089,11 +2698,20 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         if unconsumed:
             preview = ", ".join(unconsumed[:10])
             suffix = " ..." if len(unconsumed) > 10 else ""
-            logger.warning(
+            message = (
                 f"{len(unconsumed)} mapped checkpoint tensor(s) matched no constructed "
                 f"parameter: {preview}{suffix}"
             )
-        if skipped_keys:
+            if strict:
+                raise ValueError(f"Cosmos3 multiview checkpoint: {message}")
+            logger.warning(message)
+        if strict:
+            for k in sorted(set(skipped_keys)):
+                logger.info(
+                    f"Skipped intentionally unused checkpoint tensor {k}: "
+                    f"{COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS[k]}"
+                )
+        elif skipped_keys:
             logger.info(
                 f"Skipped {len(skipped_keys)} intentionally unused checkpoint tensors "
                 f"(lm_head / und final norm / action heads): "
@@ -2108,6 +2726,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.language_model.embed_tokens.to(target_dtype)
         self.vae2llm.to(target_dtype)
         self.llm2vae.to(target_dtype)
+        if self.recipe.multiview:
+            self.rig_view_embed.to(target_dtype)
 
         if self.audio_gen:
             self.audio2llm.to(target_dtype)

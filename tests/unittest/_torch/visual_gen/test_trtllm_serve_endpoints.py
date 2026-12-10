@@ -42,6 +42,7 @@ from pydantic import ValidationError
 from test_common.interface_checks import mock_target
 
 from tensorrt_llm._utils import AdjustedSteadyClock
+from tensorrt_llm.media.decoding import VideoStreamInfo
 from tensorrt_llm.serve.openai_protocol import ImageGenerationRequest, VideoJob
 from tensorrt_llm.serve.openai_server import OpenAIServer, _normalize_image_output
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
@@ -4220,6 +4221,40 @@ class TestPathReferenceRoutes:
         assert client.mock_gen.last_ref_bytes["image_reference"] == [path.read_bytes()]
         assert client.mock_gen.last_route_params.image_reference is None
 
+    @pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+    def test_the_route_drops_its_extra_params_once_the_engine_holds_them(
+        self, client, tmp_path, monkeypatch, route
+    ):
+        """Decoded media can sit in ``extra_params``; the route keeps no copy of them, on
+        its params or on its parsed request, after the engine took its snapshot."""
+        from tensorrt_llm.serve import openai_server
+
+        parsed = []
+        parse_request = openai_server.OpenAIServer._parse_video_generation_request
+
+        async def recording_parse(self, raw_request):
+            request = await parse_request(self, raw_request)
+            parsed.append(request)
+            return request
+
+        monkeypatch.setattr(
+            openai_server.OpenAIServer, "_parse_video_generation_request", recording_parse
+        )
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        path = _write_reference_png(tmp_path)
+        body = dict(_path_reference_video_body(path), extra_params={"stg_scale": 2.0})
+
+        resp = client.post(route, json=body)
+
+        assert resp.status_code in (200, 202), resp.text
+        # The engine's snapshot keeps the media and the extra params.
+        assert client.mock_gen.last_ref_bytes["image_reference"] == [path.read_bytes()]
+        assert client.mock_gen.last_params.extra_params["stg_scale"] == 2.0
+        # The route's own params and request hold neither.
+        assert client.mock_gen.last_route_params.image_reference is None
+        assert client.mock_gen.last_route_params.extra_params is None
+        assert len(parsed) == 1 and parsed[0].extra_params is None
+
 
 @pytest.mark.asyncio
 async def test_a_cancelled_request_keeps_its_parse_worker_until_the_parse_ends(
@@ -4296,6 +4331,373 @@ async def test_a_request_that_reads_no_file_is_parsed_inline(tmp_path, monkeypat
         resp = await client.post("/v1/images/generations", json=body)
     assert resp.status_code == 200, resp.text
     assert started == [threading.current_thread().name]
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_base64_camera_media_is_parsed_on_the_pool(tmp_path, monkeypatch):
+    """Base64 media inside a structured bytes-typed extra param are decoded while the
+    request is parsed, so that parse runs on the media-load pool, not on the event loop."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+    from tensorrt_llm.serve import openai_server
+
+    parse = openai_server.parse_visual_gen_params
+    started, decoded = [], []
+
+    def recording_parse(request, generator):
+        started.append(threading.current_thread().name)
+        params = parse(request, generator)
+        decoded.extend(
+            (view["camera_key"], view["control"], view["vision"])
+            for view in params.extra_params["multiview"]["views"]
+        )
+        return params
+
+    monkeypatch.setattr(openai_server, "parse_visual_gen_params", recording_parse)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs={"multiview": ExtraParamSchema(type="dict_with_bytes")},
+    )
+    # Every camera's control and vision payload is distinct.
+    media = {
+        "front": (b"front control", b"front vision"),
+        "left": (b"left control", b"left vision"),
+    }
+    views = [
+        {
+            "camera_key": camera,
+            "control": base64.b64encode(control).decode(),
+            "vision": base64.b64encode(vision).decode(),
+        }
+        for camera, (control, vision) in media.items()
+    ]
+    body = {"prompt": "a road", "extra_params": {"multiview": {"views": views}}}
+    server, client = _create_async_server(generator, media_load_workers=1)
+    async with server.app.router.lifespan_context(server.app), client:
+        resp = await client.post("/v1/videos", json=body)
+    assert resp.status_code == 202, resp.text
+    assert started == ["trtllm_media_load_0"]
+    assert decoded == [(camera, *payloads) for camera, payloads in media.items()]
+    # The lifespan teardown shut the media-load pool down before the test returns.
+    with pytest.raises(RuntimeError):
+        server._media_load_executor.submit(int)
+
+
+@pytest.mark.asyncio
+async def test_invalid_base64_camera_media_is_a_client_error(tmp_path, monkeypatch):
+    """An invalid base64 payload of a later camera fails the request with 400 before
+    anything is generated."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs={"multiview": ExtraParamSchema(type="dict_with_bytes")},
+    )
+    views = [
+        {"camera_key": "front", "control": base64.b64encode(b"front control").decode()},
+        {"camera_key": "left", "control": "not!base64"},
+    ]
+    body = {"prompt": "a road", "extra_params": {"multiview": {"views": views}}}
+    server, client = _create_async_server(generator, media_load_workers=1)
+    async with server.app.router.lifespan_context(server.app), client:
+        resp = await client.post("/v1/videos", json=body)
+    assert resp.status_code == 400, resp.text
+    assert "extra_params['multiview'].views[1].control" in resp.text
+    assert generator.last_inputs is None and generator.last_params is None
+    # The lifespan teardown shut the media-load pool down before the test returns.
+    with pytest.raises(RuntimeError):
+        server._media_load_executor.submit(int)
+
+
+@pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "status"), [("/v1/videos", 202), ("/v1/videos/sync", 200)])
+async def test_multiview_camera_media_is_logged_by_size(
+    route: str, status: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the Cosmos3 multiview pipeline's own extra-param specs, the request log line of
+    both video routes shows every camera's decoded media by its size, not its payload.
+
+    The trtllm logger does not propagate to the root logger, so caplog would not see the
+    line; the test records ``logger.info`` calls instead.
+    """
+    infos = []
+    monkeypatch.setattr("tensorrt_llm.serve.openai_video_routes.logger.info", infos.append)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    _stub_multiview_camera_video_probe(monkeypatch, VideoStreamInfo(2, 2, None))
+    specs = _cosmos3_multiview_specs()
+    generator = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
+    # MP4 container headers, so the pipeline's validator accepts them (its demux probe is
+    # stubbed to a valid header); each camera's control has its own size.
+    mp4_header = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+    sizes = {"camera_front_wide_120fov": 300, "camera_cross_left_120fov": 400}
+    controls = {camera: mp4_header + b"\x07" * size for camera, size in sizes.items()}
+    views = [
+        {
+            "camera_key": camera,
+            "caption": "a road",
+            "control": base64.b64encode(control).decode(),
+        }
+        for camera, control in controls.items()
+    ]
+    multiview = {"model_mode": "text2video", "views": views}
+    # Every camera brings its own caption, so the request prompt is empty.
+    body = {"prompt": "", "extra_params": {"multiview": multiview}}
+    async with _create_async_client(generator, media_load_workers=1) as client:
+        resp = await client.post(route, json=body)
+    assert resp.status_code == status, resp.text
+    lines = [line for line in infos if str(line).startswith("Generating video:")]
+    assert len(lines) == 1, infos
+    for view, control in zip(views, controls.values()):
+        assert f"<{len(control)} bytes>" in lines[0]
+        assert view["control"] not in lines[0]
+        assert view["control"][:32] not in lines[0]
+    sent = generator.last_params.extra_params["multiview"]["views"]
+    assert [view["control"] for view in sent] == list(controls.values())
+
+
+# A stand-in camera rig for the Cosmos3 multiview pipeline's specs.
+_COSMOS3_RIG_CAMERAS = (
+    "camera_front_wide_120fov",
+    "camera_cross_right_120fov",
+    "camera_rear_right_70fov",
+    "camera_rear_tele_30fov",
+    "camera_rear_left_70fov",
+    "camera_cross_left_120fov",
+    "camera_front_tele_30fov",
+)
+
+
+def _cosmos3_multiview_specs(tokenizer_checkpoint=None) -> dict:
+    """The Cosmos3 multiview pipeline's own extra-param specs for :data:`_COSMOS3_RIG_CAMERAS`,
+    without loading a checkpoint: the property reads only the transformer's rig camera keys and,
+    for the caption token check, the tokenizer checkpoint and ``vlm_use_system_prompt``."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+        Cosmos3MultiviewPipeline,
+    )
+
+    rig = SimpleNamespace(camera_ids={camera: i for i, camera in enumerate(_COSMOS3_RIG_CAMERAS)})
+    owner = SimpleNamespace(
+        transformer=SimpleNamespace(multiview_rig=rig),
+        tokenizer_checkpoint=tokenizer_checkpoint,
+        vlm_use_system_prompt=False,
+    )
+    return Cosmos3MultiviewPipeline.extra_param_specs.fget(owner)
+
+
+def _stub_multiview_camera_video_probe(monkeypatch, info) -> None:
+    """Make the Cosmos3 multiview validator's CPU demux probe report ``info`` (``None``: the
+    container cannot be demuxed) without depending on PyNvVideoCodec loading here."""
+    module = "tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_request"
+    monkeypatch.setattr(f"{module}._camera_video_probe_available", lambda: True)
+    monkeypatch.setattr(f"{module}.video_stream_info", lambda data: info)
+
+
+@pytest.mark.threadleak(enabled=False)  # the sync route submits on a worker thread
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    ("info", "message"),
+    [
+        (None, "views[0].control could not be demuxed"),
+        (VideoStreamInfo(height=2304, width=4096, frame_rate=30.0), "is 4096x2304"),
+    ],
+    ids=["undemuxable", "over-the-frame-budget"],
+)
+async def test_multiview_camera_video_failing_the_demux_probe_is_rejected_at_submit(
+    route: str, info, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A camera video the multiview validator cannot demux, or whose coded frame is over the
+    budget, is a 400 when the request is submitted on both routes; the async route does not
+    accept a job for it."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    _stub_multiview_camera_video_probe(monkeypatch, info)
+    specs = _cosmos3_multiview_specs()
+    generator = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
+    control = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x07" * 300
+    view = {
+        "camera_key": "camera_front_wide_120fov",
+        "caption": "a road",
+        "control": base64.b64encode(control).decode(),
+    }
+    multiview = {"model_mode": "text2video", "views": [view]}
+    body = {"prompt": "", "extra_params": {"multiview": multiview}}
+    async with _create_async_client(generator, media_load_workers=1) as client:
+        resp = await client.post(route, json=body)
+    assert resp.status_code == 400, resp.text
+    assert message in resp.text
+    if route == "/v1/videos":
+        # Rejected by the route's preflight, before a job is submitted.
+        assert generator.last_params is None
+
+
+@pytest.mark.threadleak(enabled=False)  # the sync route submits on a worker thread
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    ("cameras", "message"),
+    [
+        ([f"camera_{index}" for index in range(12)], "up to 7 camera view(s); got 12"),
+        (["camera_front_fisheye_200fov"], "are not in the checkpoint rig"),
+    ],
+    ids=["12-views", "unknown-camera"],
+)
+async def test_multiview_cameras_outside_the_rig_are_rejected_at_submit(
+    route: str, cameras: list, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More cameras than the rig holds, or a camera_key outside the rig, is a 400 when the
+    request is submitted on both routes, before any camera video is probed; the async route
+    does not accept a job for it."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    probed = []
+    _stub_multiview_camera_video_probe(monkeypatch, VideoStreamInfo(2, 2, None))
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_request.video_stream_info",
+        lambda data: probed.append(data) or VideoStreamInfo(2, 2, None),
+    )
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(), extra_param_specs=_cosmos3_multiview_specs()
+    )
+    control = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x07" * 300
+    views = [
+        {"camera_key": camera, "caption": "a road", "control": base64.b64encode(control).decode()}
+        for camera in cameras
+    ]
+    multiview = {"model_mode": "text2video", "views": views}
+    body = {"prompt": "", "extra_params": {"multiview": multiview}}
+    jobs_before = len(await VIDEO_STORE.list_values())
+    async with _create_async_client(generator, media_load_workers=1) as client:
+        resp = await client.post(route, json=body)
+    assert resp.status_code == 400, resp.text
+    assert message in resp.text
+    assert probed == []
+    assert len(await VIDEO_STORE.list_values()) == jobs_before
+    if route == "/v1/videos":
+        # Rejected by the route's preflight, before a job is submitted.
+        assert generator.last_params is None
+
+
+def _stub_multiview_caption_tokenizer(monkeypatch) -> tuple:
+    """Make the Cosmos3 multiview validator count one token per character of every turn's
+    content, with no byte bound; returns the token limit and a caption one token over it after
+    the transfer system prompt."""
+    from tensorrt_llm._torch.visual_gen.models.cosmos3 import multiview_request
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
+        SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
+    )
+
+    class CharTokenizer:
+        def apply_chat_template(self, conversation, **kwargs):
+            return [0] * sum(len(turn["content"]) for turn in conversation)
+
+    monkeypatch.setattr(
+        multiview_request, "_caption_tokenizer", lambda path: (CharTokenizer(), None)
+    )
+    limit = multiview_request.MAX_CAPTION_TOKENS
+    return limit, "x" * (limit + 1 - len(SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER))
+
+
+@pytest.mark.threadleak(enabled=False)  # the sync route submits on a worker thread
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+async def test_multiview_caption_over_the_token_limit_is_rejected_at_submit(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A camera caption over the Cosmos3 multiview caption token limit is a 400 when the
+    request is submitted on both routes; the async route does not accept a job for it."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    _stub_multiview_camera_video_probe(monkeypatch, VideoStreamInfo(2, 2, None))
+    limit, over = _stub_multiview_caption_tokenizer(monkeypatch)
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs=_cosmos3_multiview_specs(tokenizer_checkpoint="/checkpoints/mv"),
+    )
+    control = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x07" * 300
+    views = [
+        {"camera_key": camera, "caption": caption, "control": base64.b64encode(control).decode()}
+        for camera, caption in (
+            ("camera_front_wide_120fov", "a road"),
+            ("camera_cross_left_120fov", over),
+        )
+    ]
+    multiview = {"model_mode": "text2video", "views": views}
+    body = {"prompt": "", "extra_params": {"multiview": multiview}}
+    jobs_before = len(await VIDEO_STORE.list_values())
+    async with _create_async_client(generator, media_load_workers=1) as client:
+        resp = await client.post(route, json=body)
+    assert resp.status_code == 400, resp.text
+    message = (
+        f"views[1] (camera_cross_left_120fov) caption is {limit + 1} tokens; the limit is {limit}."
+    )
+    assert message in resp.text
+    assert len(await VIDEO_STORE.list_values()) == jobs_before
+    if route == "/v1/videos":
+        # Rejected by the route's preflight, before a job is submitted.
+        assert generator.last_params is None
+
+
+@pytest.mark.threadleak(enabled=False)  # the sync route submits on a worker thread
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+async def test_multiview_negative_prompt_over_the_token_limit_is_rejected_at_submit(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A per_view_negative_prompt over the Cosmos3 multiview caption token limit is a 400 when
+    the request is submitted on both routes; the async route does not accept a job for it."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    _stub_multiview_camera_video_probe(monkeypatch, VideoStreamInfo(2, 2, None))
+    limit, over = _stub_multiview_caption_tokenizer(monkeypatch)
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs=_cosmos3_multiview_specs(tokenizer_checkpoint="/checkpoints/mv"),
+    )
+    control = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x07" * 300
+    view = {
+        "camera_key": "camera_front_wide_120fov",
+        "caption": "a road",
+        "control": base64.b64encode(control).decode(),
+    }
+    multiview = {"model_mode": "text2video", "views": [view], "per_view_negative_prompt": over}
+    body = {"prompt": "", "extra_params": {"multiview": multiview}}
+    jobs_before = len(await VIDEO_STORE.list_values())
+    async with _create_async_client(generator, media_load_workers=1) as client:
+        resp = await client.post(route, json=body)
+    assert resp.status_code == 400, resp.text
+    assert f"per_view_negative_prompt is {limit + 1} tokens; the limit is {limit}." in resp.text
+    assert len(await VIDEO_STORE.list_values()) == jobs_before
+    if route == "/v1/videos":
+        # Rejected by the route's preflight, before a job is submitted.
+        assert generator.last_params is None
+
+
+@pytest.mark.asyncio
+async def test_async_video_preflight_validation_runs_off_the_event_loop(tmp_path, monkeypatch):
+    """The async route's extra-param preflight (spec validators may demux camera videos) runs
+    in a worker thread, not on the event loop thread."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def record_thread(value):
+        # The route's preflight is the call made before the job reaches the generator.
+        calls.append((threading.get_ident(), generator.last_params is None))
+
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        extra_param_specs={"probe": ExtraParamSchema(type="dict", validator=record_thread)},
+    )
+    body = {"prompt": "a road", "extra_params": {"probe": {"x": 1}}}
+    async with _create_async_client(generator) as client:
+        resp = await client.post("/v1/videos", json=body)
+    assert resp.status_code == 202, resp.text
+    preflight = [thread for thread, before_submit in calls if before_submit]
+    assert len(preflight) == 1
+    assert preflight[0] != loop_thread
 
 
 def test_server_shutdown_stops_the_media_load_pool(tmp_path, monkeypatch):

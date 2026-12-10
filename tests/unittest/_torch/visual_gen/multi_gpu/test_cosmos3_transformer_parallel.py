@@ -11,6 +11,7 @@ Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -v -s
 """
 
+import contextlib
 import os
 from types import SimpleNamespace
 from typing import Callable, Tuple
@@ -28,8 +29,15 @@ from tensorrt_llm._torch.visual_gen.config import (
     TorchCompileConfig,
 )
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.models.cosmos3 import transformer_cosmos3
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import parse_multiview_attention_policy
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+    Cosmos3MultiviewPipeline,
+    MultiviewTextInputs,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     COSMOS3_EDGE_BACKBONE_TYPE,
+    COSMOS3_MULTIVIEW_BACKBONE_TYPE,
     QWEN3_RECIPE,
     Cosmos3CrossAttention,
     Cosmos3VFMTransformer,
@@ -39,6 +47,13 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ._worker_pool import run_distributed
+
+# feature_parity_test_utils and cosmos3_multiview_test_weights are in
+# tests/unittest/_torch/visual_gen (spawned workers inherit pytest's sys.path entry for it).
+__extra_import_path__ = [".."]
+
+from cosmos3_multiview_test_weights import checkpoint_like_multiview_weights
+from feature_parity_test_utils import RELAXED, STRICT, ParityTolerance, assert_feature_parity
 
 # Attention2D (attn2d) wraps the compute backend in Attention2DAttention, which
 # requires (a) an LSE-capable inner backend — only FA4, VANILLA does not support
@@ -154,6 +169,96 @@ _COSMOS3_ACTION_CONFIG = dict(
     action_dim=_ACTION_DIM,
     num_embodiment_domains=32,
 )
+
+# Multiview (camera-rig) recipe, three cameras: 8 Q / 4 KV heads so Ulysses 2 and 4 divide
+# both. Latent 2 x 2 per frame -> one token per frame and camera; 5 frames per camera, control
+# + target -> 30 generation tokens, padded under Ulysses 4.
+_MV_CAMERA_IDS = {
+    "camera_front_wide_120fov": 0,
+    "camera_cross_right_120fov": 1,
+    "camera_cross_left_120fov": 5,
+}
+_COSMOS3_MULTIVIEW_CONFIG = dict(
+    action_dim=32,
+    action_gen=False,
+    attention_bias=False,
+    attention_dropout=0.0,
+    backbone_type=COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    base_fps=30,
+    enable_fps_modulation=True,
+    head_dim=8,
+    hidden_act="silu",
+    hidden_size=64,
+    intermediate_size=128,
+    latent_channel=48,
+    latent_patch_size=2,
+    multiview={
+        "cameras": list(_MV_CAMERA_IDS),
+        "cross_view_past_window_seconds": 0.4,
+        "lidar": {"latent_channels": 128},
+        "rig_view_embedding": {
+            "camera_ids": dict(_MV_CAMERA_IDS),
+            "lidar_id": 11,
+            "num_embeddings": 12,
+        },
+    },
+    num_attention_heads=8,
+    num_embodiment_domains=32,
+    num_hidden_layers=2,
+    num_key_value_heads=4,
+    patch_latent_dim=192,
+    qk_norm_for_text=True,
+    rms_norm_eps=1e-6,
+    rope_axes_dim=[2, 1, 1],
+    rope_scaling={"mrope_interleaved": True, "mrope_section": [2, 1, 1], "rope_type": "default"},
+    rope_theta=5000000,
+    sound_dim=None,
+    sound_gen=False,
+    sound_latent_fps=25,
+    timestep_scale=0.001,
+    unified_3d_mrope_reset_spatial_ids=True,
+    unified_3d_mrope_temporal_modality_margin=15000,
+    use_und_k_norm_for_gen=False,
+    vocab_size=64,
+)
+# Root config.json attention policy of the released checkpoint.
+_MV_ROOT_CONFIG = {
+    "per_view_captions": True,
+    "per_view_caption_task": "av_joint_camera_lidar_transfer",
+    "model": {
+        "config": {
+            "joint_attn_implementation": "multiview",
+            "diffusion_expert_config": {"num_view_embeddings": 12},
+            "multiview_attention": {
+                "backend": "maskless",
+                "geometry_position_encoding": "baseline",
+                "maskless_cross_view_band_keys": "other_views",
+                "maskless_cross_view_band_radius": 0,
+                "maskless_cross_view_include_frame_zero": False,
+                "mask": {
+                    "attention_scope": "decomposed",
+                    "control_attends_sensor": True,
+                    "lidar_attends_captions": True,
+                    "radar_attends_captions": True,
+                    "cross_view_temporal_window": {
+                        "bounds": [-0.4, 0.0],
+                        "includes_first_frame": False,
+                    },
+                    "same_view_temporal_window": {
+                        "control_to_control_bounds": None,
+                        "control_to_sensor_bounds": None,
+                        "sensor_to_control_bounds": None,
+                        "sensor_to_sensor_bounds": None,
+                    },
+                },
+            },
+        }
+    },
+}
+_MV_FRAMES_PER_VIEW = 5
+_MV_CAPTION_LENS = (9, 6, 7)
+_MV_VIEW_IDS = (1, 0, 5)
+_MV_GUIDANCE = 3.0
 
 SEED_WEIGHTS = 123
 SEED_INPUT = 456
@@ -663,6 +768,96 @@ def _build_fp8_ref_and_parallel(
     return ref_model, parallel_model, vgm, device
 
 
+def _build_multiview_model(
+    config: DiffusionModelConfig, device: torch.device
+) -> Cosmos3VFMTransformer:
+    """BF16 multiview transformer with float32 buffers (RoPE) and the validated policy."""
+    model = Cosmos3VFMTransformer(config)
+    fp32_buffers = {
+        (id(module), name): buf.clone()
+        for module in model.modules()
+        for name, buf in module._buffers.items()
+        if buf is not None and buf.is_floating_point()
+    }
+    model = model.to(device, torch.bfloat16).eval()
+    for module in model.modules():
+        for name in list(module._buffers):
+            key = (id(module), name)
+            if key in fp32_buffers:
+                module._buffers[name] = fp32_buffers[key].to(device)
+    model.multiview_attention = parse_multiview_attention_policy(
+        _MV_ROOT_CONFIG, model.multiview_rig
+    )
+    return model
+
+
+def _build_multiview_ref_and_parallel(
+    *,
+    cfg_size: int = 1,
+    ulysses_size: int = 1,
+) -> Tuple[Cosmos3VFMTransformer, Cosmos3VFMTransformer, torch.device]:
+    device = torch.device(f"cuda:{dist.get_rank() % torch.cuda.device_count()}")
+    pretrained_dict = _COSMOS3_MULTIVIEW_CONFIG
+    ref_model = _build_multiview_model(_make_model_config(pretrained_dict), device)
+    ref_model.load_weights(
+        checkpoint_like_multiview_weights(SimpleNamespace(**pretrained_dict), seed=SEED_WEIGHTS)
+    )
+    parallel_model = _build_multiview_model(
+        _make_model_config(pretrained_dict, cfg_size=cfg_size, ulysses_size=ulysses_size),
+        device,
+    )
+    parallel_model.load_state_dict(ref_model.state_dict())
+    ref_model.post_load_weights()
+    parallel_model.post_load_weights()
+    return ref_model, parallel_model, device
+
+
+def _multiview_inputs(device: torch.device, text_seed: int, *, with_control: bool = True) -> dict:
+    """Keyword arguments of a three-camera image2video forward.
+
+    With ``with_control`` the sample is a transfer sample (control item, then target);
+    without, the target is the only vision item (15 generation tokens, padded under Ulysses).
+    """
+    frames = 3 * _MV_FRAMES_PER_VIEW
+    torch.manual_seed(SEED_INPUT)
+    hs = torch.randn(1, 48, frames, 2, 2, device=device, dtype=torch.bfloat16)
+    control = torch.randn_like(hs)
+    mask = torch.ones(1, 1, frames, 1, 1, device=device, dtype=torch.bfloat16)
+    mask[:, :, [0, _MV_FRAMES_PER_VIEW, 2 * _MV_FRAMES_PER_VIEW]] = 0
+    torch.manual_seed(text_seed)
+    text_ids = torch.randint(1, 64, (3, max(_MV_CAPTION_LENS)), device=device)
+    text_mask = torch.zeros_like(text_ids)
+    for row, length in enumerate(_MV_CAPTION_LENS):
+        text_mask[row, :length] = 1
+    raw_timestep = torch.tensor([993.0], device=device)
+    return dict(
+        hidden_states=hs,
+        timestep=raw_timestep / 1000,
+        raw_timestep=raw_timestep,
+        text_ids=text_ids,
+        text_mask=text_mask,
+        video_shape=(frames, 2, 2),
+        fps=30.0,
+        noisy_frame_mask=mask,
+        control_latents=[control] if with_control else None,
+        view_ids=torch.tensor(_MV_VIEW_IDS, device=device),
+    )
+
+
+def _multiview_forward(
+    model: Cosmos3VFMTransformer, device: torch.device, text_seed: int, *, with_control: bool = True
+) -> torch.Tensor:
+    """Forward of :func:`_multiview_inputs`: ``[1, 48, 3 * T, 2, 2]`` velocity."""
+    inputs = _multiview_inputs(device, text_seed, with_control=with_control)
+    model.reset_cache()
+    with torch.inference_mode():
+        out = model(**inputs).video
+    plan = model.cached_multiview_plan
+    assert plan is not None, "the decomposed multiview path did not run"
+    assert plan.num_items == (2 if with_control else 1)
+    return out
+
+
 def _cfg_text_seed(rank: int, *, tp_size: int, ulysses_size: int, cfg_size: int) -> int:
     if cfg_size > 1:
         cfg_rank = rank // (tp_size * ulysses_size)
@@ -677,6 +872,148 @@ def _assert_parity(actual: torch.Tensor, expected: torch.Tensor, *, msg: str) ->
     assert not torch.isnan(actual_f).any(), msg
     assert not torch.isinf(actual_f).any(), msg
     torch.testing.assert_close(actual_f, expected_f, rtol=RTOL, atol=ATOL, msg=msg)
+
+
+def _assert_multiview_ulysses_parity(
+    rank: int, actual: torch.Tensor, expected: torch.Tensor, *, label: str
+) -> None:
+    """The RELAXED feature-parity gate of a multiview Ulysses output vs one GPU."""
+    metrics = assert_feature_parity(
+        actual, expected, RELAXED, msg=f"Rank {rank}: {label} vs single-GPU"
+    )
+    if rank == 0:
+        print(f"[{label}] {metrics}", flush=True)
+
+
+def _multiview_pipeline(
+    model: Cosmos3VFMTransformer, vgm: VisualGenMapping | None
+) -> Cosmos3MultiviewPipeline:
+    """A ``Cosmos3MultiviewPipeline`` around ``model`` without a checkpoint: the state that
+    ``guided_velocity`` and ``branch_velocity`` read."""
+    pipeline = object.__new__(Cosmos3MultiviewPipeline)
+    # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.bfloat16, visual_gen_mapping=vgm)
+    pipeline.offloader = SimpleNamespace(context_if_requested=lambda name: contextlib.nullcontext())
+    pipeline.transformer = model
+    pipeline.num_train_timesteps = 1000
+    return pipeline
+
+
+def _multiview_guided_inputs(
+    device: torch.device, *, with_control: bool = True
+) -> Tuple[torch.Tensor, list, dict]:
+    """``guided_velocity`` arguments of the :func:`_multiview_inputs` sample: the flat
+    ``[control | target]`` state (``[target]`` without ``with_control``), the conditional and
+    unconditional caption branches (different caption ids), and the per-call keyword arguments
+    the pipeline's denoising loop passes."""
+    cond = _multiview_inputs(device, SEED_COND_TEXT, with_control=with_control)
+    uncond = _multiview_inputs(device, SEED_UNCOND_TEXT, with_control=with_control)
+    target = cond["hidden_states"]
+    state = target.float().reshape(-1)
+    if with_control:
+        state = torch.cat([cond["control_latents"][0].float().reshape(-1), state])
+    branches = [
+        (name, MultiviewTextInputs(inputs["text_ids"], inputs["text_mask"], _MV_CAPTION_LENS))
+        for name, inputs in (("cond", cond), ("uncond", uncond))
+    ]
+    kwargs = dict(
+        timestep=cond["raw_timestep"].reshape(1, 1),
+        item_shape=tuple(target.shape),
+        has_control=with_control,
+        noisy_frame_mask=cond["noisy_frame_mask"],
+        view_ids=cond["view_ids"],
+        fps=cond["fps"],
+    )
+    return state, branches, kwargs
+
+
+def _guided_velocity(
+    pipeline: Cosmos3MultiviewPipeline, state: torch.Tensor, branches: list, kwargs: dict
+) -> Tuple[torch.Tensor, dict, int]:
+    """One CFG denoising call ``pipeline.guided_velocity(...)``.
+
+    Returns the guided velocity, the velocity of every branch this process ran (by name, in
+    call order) and the number of transformer calls.
+    """
+    ran = {}
+
+    def branch_velocity(*args, branch, **branch_kwargs):
+        velocity = Cosmos3MultiviewPipeline.branch_velocity(
+            pipeline, *args, branch=branch, **branch_kwargs
+        )
+        ran[branch] = velocity.clone()
+        return velocity
+
+    forwards = []
+    pipeline.branch_velocity = branch_velocity
+    hook = pipeline.transformer.register_forward_pre_hook(lambda *_: forwards.append(None))
+    try:
+        with torch.inference_mode():
+            out = pipeline.guided_velocity(
+                state, branches=branches, guidance=_MV_GUIDANCE, step_index=0, **kwargs
+            )
+    finally:
+        hook.remove()
+        del pipeline.branch_velocity
+    return out.clone(), ran, len(forwards)
+
+
+def _cfg_branch(rank: int, ulysses_size: int = 1) -> str:
+    """The caption branch of global rank ``rank`` under CFG-2 x Ulysses ``ulysses_size`` without
+    TP: Ulysses is the innermost mesh dimension, so the CFG rank is ``rank // ulysses_size``."""
+    return "cond" if rank // ulysses_size == 0 else "uncond"
+
+
+def _assert_multiview_ulysses_active(model: Cosmos3VFMTransformer, ulysses_size: int) -> None:
+    """Ulysses is on: the mapping has ``ulysses_size`` Ulysses ranks and every generation
+    layer's attention runs sequence-parallel."""
+    vgm = model.model_config.visual_gen_mapping
+    assert vgm.ulysses_size == ulysses_size, f"ulysses_size {vgm.ulysses_size} != {ulysses_size}"
+    assert all(layer.cross_attention._sequence_parallel for layer in model.gen_layers)
+
+
+def _assert_multiview_cfg_guided_velocity(
+    rank: int,
+    ref_model: Cosmos3VFMTransformer,
+    parallel_model: Cosmos3VFMTransformer,
+    device: torch.device,
+    tol: ParityTolerance,
+    *,
+    label: str,
+    ulysses_size: int = 1,
+    with_control: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """CFG-2 through ``Cosmos3MultiviewPipeline.guided_velocity`` with ``parallel_model`` (its own
+    mapping) vs the same call with ``ref_model`` on one GPU, which runs both caption branches.
+
+    Asserts that each CFG rank ran only its own branch with one transformer call, so a match
+    needs the other rank's velocity from the CFG gather, and gates the guided velocities with
+    ``tol``. Returns this rank's branch velocity and the reference velocity of that branch.
+    """
+    vgm = parallel_model.model_config.visual_gen_mapping
+    assert vgm.cfg_size == 2
+    state, branches, kwargs = _multiview_guided_inputs(device, with_control=with_control)
+
+    ref_out, ref_ran, ref_forwards = _guided_velocity(
+        _multiview_pipeline(ref_model, None), state, branches, kwargs
+    )
+    assert list(ref_ran) == ["cond", "uncond"] and ref_forwards == 2
+    # The combine needs both branches: neither branch velocity alone is the guided velocity.
+    assert not torch.allclose(ref_ran["cond"], ref_ran["uncond"], rtol=1e-3, atol=1e-3)
+
+    out, ran, forwards = _guided_velocity(
+        _multiview_pipeline(parallel_model, vgm), state, branches, kwargs
+    )
+    own = _cfg_branch(rank, ulysses_size)
+    assert list(ran) == [own] and forwards == 1, f"Rank {rank}: ran {list(ran)}, {forwards} calls"
+    assert parallel_model.cached_multiview_plan.num_items == (2 if with_control else 1)
+    metrics = assert_feature_parity(
+        out, ref_out, tol, msg=f"Rank {rank}: {label} guided velocity vs single-GPU"
+    )
+    if rank == 0:
+        print(f"[{label} guided velocity] {metrics}", flush=True)
+    return ran[own], ref_ran[own]
 
 
 # =============================================================================
@@ -950,6 +1287,192 @@ def _logic_cosmos3_cfg_ulysses_vs_single_gpu(rank, world_size):
     )
 
 
+def _logic_cosmos3_multiview_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(ulysses_size=world_size)
+    ref_out = _multiview_forward(ref_model, device, SEED_COND_TEXT)
+    parallel_out = _multiview_forward(parallel_model, device, SEED_COND_TEXT)
+
+    # Negative control: the caption K/V head slice of the next rank must break parity, so
+    # the tolerance can tell a wrong rank -> caption head block wiring from bf16 noise.
+    local_heads = transformer_cosmos3.multiview_attention_local_heads
+
+    def next_rank_heads(*args, rank, world_size, **kwargs):
+        return local_heads(*args, rank=(rank + 1) % world_size, world_size=world_size, **kwargs)
+
+    transformer_cosmos3.multiview_attention_local_heads = next_rank_heads
+    try:
+        wrong_out = _multiview_forward(parallel_model, device, SEED_COND_TEXT)
+    finally:
+        transformer_cosmos3.multiview_attention_local_heads = local_heads
+
+    diff = (parallel_out.float() - ref_out.float()).abs()
+    wrong_diff = (wrong_out.float() - ref_out.float()).abs()
+    if rank == 0:
+        print(
+            f"[multiview ulysses={world_size}] max_abs_diff={diff.max().item():.6e}, "
+            f"mean_abs_diff={diff.mean().item():.6e}, "
+            f"wrong_caption_heads_max_abs_diff={wrong_diff.max().item():.6e}",
+            flush=True,
+        )
+    _assert_parity(
+        parallel_out,
+        ref_out,
+        msg=f"Rank {rank}: multiview Ulysses output differs from single-GPU reference",
+    )
+    _assert_multiview_ulysses_parity(
+        rank, parallel_out, ref_out, label=f"multiview ulysses={world_size}"
+    )
+    # A non-finite wrong output would also fail allclose; the control needs a finite one.
+    assert torch.isfinite(wrong_out).all(), f"Rank {rank}: wrong-head output is not finite"
+    assert not torch.allclose(wrong_out.float(), ref_out.float(), rtol=RTOL, atol=ATOL), (
+        f"Rank {rank}: the parity tolerance does not detect a wrong caption head slice "
+        f"(max_abs_diff {wrong_diff.max().item():.6e})"
+    )
+
+
+def _logic_cosmos3_multiview_no_control_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(ulysses_size=world_size)
+    _assert_multiview_ulysses_active(parallel_model, world_size)
+    ref_out = _multiview_forward(ref_model, device, SEED_COND_TEXT, with_control=False)
+    parallel_out = _multiview_forward(parallel_model, device, SEED_COND_TEXT, with_control=False)
+    if rank == 0:
+        diff = (parallel_out.float() - ref_out.float()).abs()
+        print(
+            f"[multiview no control ulysses={world_size}] "
+            f"max_abs_diff={diff.max().item():.6e}, mean_abs_diff={diff.mean().item():.6e}",
+            flush=True,
+        )
+    _assert_parity(
+        parallel_out,
+        ref_out,
+        msg=f"Rank {rank}: multiview Ulysses output without control differs from single-GPU",
+    )
+    _assert_multiview_ulysses_parity(
+        rank, parallel_out, ref_out, label=f"multiview no control ulysses={world_size}"
+    )
+
+
+def _logic_cosmos3_multiview_no_control_cfg_ulysses_vs_single_gpu(
+    rank: int, world_size: int
+) -> None:
+    """CFG-2 x Ulysses without control: the transformer forward of this rank's caption branch,
+    then the CFG-2 ``guided_velocity`` (Ulysses inside each CFG group) vs one GPU."""
+    cfg_size = 2
+    ulysses_size = world_size // cfg_size
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
+        cfg_size=cfg_size, ulysses_size=ulysses_size
+    )
+    _assert_multiview_ulysses_active(parallel_model, ulysses_size)
+    text_seed = _cfg_text_seed(rank, tp_size=1, ulysses_size=ulysses_size, cfg_size=cfg_size)
+    ref_out = _multiview_forward(ref_model, device, text_seed, with_control=False)
+    parallel_out = _multiview_forward(parallel_model, device, text_seed, with_control=False)
+    _assert_parity(
+        parallel_out,
+        ref_out,
+        msg=f"Rank {rank}: multiview CFG+Ulysses output without control differs from single-GPU",
+    )
+    label = f"multiview no control cfg={cfg_size} ulysses={ulysses_size}"
+    _assert_multiview_ulysses_parity(rank, parallel_out, ref_out, label=label)
+    _assert_multiview_cfg_guided_velocity(
+        rank,
+        ref_model,
+        parallel_model,
+        device,
+        RELAXED,
+        label=label,
+        ulysses_size=ulysses_size,
+        with_control=False,
+    )
+
+
+def _logic_cosmos3_multiview_cfg_guided_velocity(rank: int, world_size: int) -> None:
+    """``guided_velocity`` over a real CFG group: CFG rank 0 runs ``cond``, rank 1 ``uncond``."""
+    assert world_size == 2
+    device = torch.device(f"cuda:{rank % torch.cuda.device_count()}")
+    guidance = 6.0
+    numel = 4099
+
+    def velocity(branch: str) -> torch.Tensor:
+        # Clearly different branches: an inverted combine or rank mapping cannot match.
+        gen = torch.Generator(device="cpu").manual_seed(11 if branch == "cond" else 22)
+        v = torch.randn(numel, generator=gen)
+        return (v if branch == "cond" else 3.0 * v + 5.0).to(device)
+
+    calls = []
+
+    def branch_velocity(state, timestep, text, *, branch, step_index, **kwargs):
+        calls.append((branch, text, step_index, kwargs))
+        return velocity(branch)
+
+    pipeline = object.__new__(Cosmos3MultiviewPipeline)
+    pipeline.branch_velocity = branch_velocity
+    branches = [("cond", "cond-captions"), ("uncond", "uncond-captions")]
+
+    def guided(vgm):
+        pipeline.pipeline_config = SimpleNamespace(visual_gen_mapping=vgm)
+        calls.clear()
+        out = pipeline.guided_velocity(
+            torch.zeros(numel, device=device),
+            torch.tensor([[500.0]], device=device),
+            branches,
+            guidance=guidance,
+            step_index=3,
+            item_shape=(1, 2, 3),
+        )
+        return out, list(calls)
+
+    single, single_calls = guided(None)
+    assert [call[0] for call in single_calls] == ["cond", "uncond"]
+
+    vgm = VisualGenMapping(world_size=world_size, rank=rank, cfg_size=2)
+    out, parallel_calls = guided(vgm)
+    # The rank -> branch convention of the base CFG gather (index 0 = conditional), checked
+    # against the global rank so that a wrong mapping cannot agree with itself.
+    name = "cond" if rank == 0 else "uncond"
+    assert len(parallel_calls) == 1, f"Rank {rank}: {parallel_calls}"
+    assert parallel_calls[0][:3] == (name, f"{name}-captions", 3), f"Rank {rank}"
+    assert parallel_calls[0][3] == {"item_shape": (1, 2, 3)}
+    cond, uncond = velocity("cond"), velocity("uncond")
+    assert torch.equal(out, uncond + guidance * (cond - uncond)), f"Rank {rank}: wrong CFG combine"
+    assert torch.equal(out, single), f"Rank {rank}: CFG-parallel differs from the single process"
+
+
+def _logic_cosmos3_multiview_cfg_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
+    """CFG-2 x Ulysses on the transfer sample: the transformer forward of this rank's caption
+    branch, then the CFG-2 ``guided_velocity`` (Ulysses inside each CFG group) vs one GPU."""
+    cfg_size = 2
+    ulysses_size = world_size // cfg_size
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
+        cfg_size=cfg_size, ulysses_size=ulysses_size
+    )
+    _assert_multiview_ulysses_active(parallel_model, ulysses_size)
+    text_seed = _cfg_text_seed(rank, tp_size=1, ulysses_size=ulysses_size, cfg_size=cfg_size)
+    ref_out = _multiview_forward(ref_model, device, text_seed)
+    parallel_out = _multiview_forward(parallel_model, device, text_seed)
+    _assert_parity(
+        parallel_out,
+        ref_out,
+        msg=f"Rank {rank}: multiview CFG+Ulysses output differs from single-GPU reference",
+    )
+    label = f"multiview cfg={cfg_size} ulysses={ulysses_size}"
+    _assert_multiview_ulysses_parity(rank, parallel_out, ref_out, label=label)
+    _assert_multiview_cfg_guided_velocity(
+        rank, ref_model, parallel_model, device, RELAXED, label=label, ulysses_size=ulysses_size
+    )
+
+
+def _logic_cosmos3_multiview_cfg_vs_single_gpu(rank: int, world_size: int) -> None:
+    """CFG-2 through ``Cosmos3MultiviewPipeline.guided_velocity`` on VANILLA (three-camera
+    transfer sample, control + target) vs the same call on one GPU, which runs both caption
+    branches itself."""
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(cfg_size=world_size)
+    vgm = parallel_model.model_config.visual_gen_mapping
+    assert (vgm.cfg_size, vgm.seq_size) == (2, 1)
+    _assert_multiview_cfg_guided_velocity(
+        rank, ref_model, parallel_model, device, STRICT, label=f"multiview cfg={world_size}"
+    )
+
+
 def _logic_cosmos3_fp8_tp_vs_single_gpu(rank, world_size):
     ref_model, tp_model, _, device = _build_fp8_ref_and_parallel(tp_size=world_size)
     text_seed = _cfg_text_seed(rank, tp_size=world_size, ulysses_size=1, cfg_size=1)
@@ -1211,6 +1734,52 @@ class TestCosmos3TransformerParallel:
     @pytest.mark.gpu4
     def test_cfg2_ulysses2_vs_single_gpu(self):
         run_test_in_distributed(world_size=4, test_fn=_logic_cosmos3_cfg_ulysses_vs_single_gpu)
+
+    def test_multiview_ulysses2_vs_single_gpu(self) -> None:
+        """Decomposed three-camera attention with heads exchanged by Ulysses."""
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_ulysses_vs_single_gpu
+        )
+
+    @pytest.mark.gpu4
+    def test_multiview_ulysses4_vs_single_gpu(self) -> None:
+        """30 generation tokens over 4 ranks: the padding rows are dropped before attention."""
+        run_test_in_distributed(
+            world_size=4, test_fn=_logic_cosmos3_multiview_ulysses_vs_single_gpu
+        )
+
+    def test_multiview_no_control_ulysses2_vs_single_gpu(self) -> None:
+        """Target-only sample: 15 generation tokens, padded to 16 across 2 ranks."""
+        run_test_in_distributed(
+            world_size=2, test_fn=_logic_cosmos3_multiview_no_control_ulysses_vs_single_gpu
+        )
+
+    @pytest.mark.gpu4
+    def test_multiview_no_control_ulysses4_vs_single_gpu(self) -> None:
+        run_test_in_distributed(
+            world_size=4, test_fn=_logic_cosmos3_multiview_no_control_ulysses_vs_single_gpu
+        )
+
+    @pytest.mark.gpu4
+    def test_multiview_no_control_cfg2_ulysses2_vs_single_gpu(self) -> None:
+        run_test_in_distributed(
+            world_size=4, test_fn=_logic_cosmos3_multiview_no_control_cfg_ulysses_vs_single_gpu
+        )
+
+    def test_multiview_cfg2_guided_velocity(self) -> None:
+        """CFG-parallel multiview denoise step over real NCCL: rank -> branch and gather order."""
+        run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_multiview_cfg_guided_velocity)
+
+    @pytest.mark.gpu4
+    def test_multiview_cfg2_ulysses2_vs_single_gpu(self) -> None:
+        run_test_in_distributed(
+            world_size=4, test_fn=_logic_cosmos3_multiview_cfg_ulysses_vs_single_gpu
+        )
+
+    def test_multiview_cfg2_vs_single_gpu(self) -> None:
+        """CFG-2 guided velocity of a transfer sample (control + target) on VANILLA through the
+        pipeline's CFG path vs both branches on one GPU, strict."""
+        run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_multiview_cfg_vs_single_gpu)
 
     def test_attn2d_2x1_vs_single_gpu(self):
         assert _ATTN2D_AVAILABLE, (
