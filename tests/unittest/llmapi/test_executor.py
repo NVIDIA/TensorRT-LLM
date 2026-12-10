@@ -634,17 +634,13 @@ def test_decode_binds_context_hashes_without_a_layout():
             llm.generate_async(inputs, sampling, disaggregated_params=params)
         call = llm._executor.generate_async.call_args
         assert call.kwargs["disaggregated_params"].multimodal_hashes is None
-        return call.kwargs["multimodal_params"].multimodal_input
+        media = call.kwargs["multimodal_params"]
+        return media.multimodal_input if media is not None else None
 
     # The worker gets the context hashes on the prepared spans and runs.
     bound = submit(handoff)
     assert bound is not None and bound.multimodal_hashes == context
     assert {name: getattr(bound, name) for name in spans} == spans
-    # Token ids alone have no spans, so the handoff's spans carry the hashes.
-    bound = submit(handoff, prepared=False)
-    assert bound.multimodal_hashes == context
-    assert bound.multimodal_positions == [1, 5]
-    assert bound.multimodal_run_positions is None
     # Without context spans the order of its hashes is unknown, so a random
     # digest keeps the media out of shared KV reuse.
     unverified = replace(handoff,
@@ -655,8 +651,23 @@ def test_decode_binds_context_hashes_without_a_layout():
     assert first.multimodal_hashes != second.multimodal_hashes
     assert not any(digest in local + context
                    for digest in first.multimodal_hashes)
+    # Token ids alone have no runs, and the first item's span would cover the
+    # text between its runs, so the handoff's spans carry a random digest too.
+    first, second = (submit(handoff, prepared=False) for _ in range(2))
+    assert first.multimodal_positions == [1, 5]
+    assert first.multimodal_run_positions is None
+    assert first.multimodal_hashes != second.multimodal_hashes
+    assert not any(digest in context for digest in first.multimodal_hashes)
+    # Without spans on either side nothing can be keyed.
+    assert submit(unverified, prepared=False) is None
+    # Spans that differ are rejected, with block reuse on or off.
+    differing = replace(handoff, multimodal_positions=[1, 4])
     with pytest.raises(ValueError, match="processed prompt"):
-        submit(replace(handoff, multimodal_positions=[1, 4]))
+        submit(differing)
+    llm.args.kv_cache_config.enable_block_reuse = False
+    assert submit(handoff) is None
+    with pytest.raises(ValueError, match="processed prompt"):
+        submit(differing)
 
 
 @pytest.mark.parametrize("decode_reuse", [False, True])
