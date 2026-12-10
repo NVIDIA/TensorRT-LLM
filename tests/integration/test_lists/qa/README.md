@@ -57,7 +57,7 @@ This directory contains various test configuration files:
 Test lists whose names start with `llm_function` belong in `functional/`.
 The pinned `trt-test-db` reader scans `qa/*.yml` without recursion and parses every
 file before selecting a context. Keep the functional launch YAML in `functional/`
-and the multi-node performance YAML in `perf_multinode/` so that only database
+and the multi-node performance YAML in `perf/` so that only database
 YAML files are visible to that scan.
 Both QA validators discover text and YAML lists under `functional/`.
 No compatibility links remain in `qa/`.
@@ -98,7 +98,7 @@ layout change. Consumers of the former text list must also parse the YAML launch
 parameters and generate temporary single-case text lists before invoking the runner.
 
 ### Performance Test Files
-- [`perf_multinode/llm_perf_multinode.yml`](perf_multinode/llm_perf_multinode.yml) lists multi-node performance cases.
+- [`perf/llm_perf_multinode.yml`](perf/llm_perf_multinode.yml) lists multi-node performance cases.
   The `trtllm-ci` runner reads the file directly and evaluates each block's optional `condition`.
 - `llm_perf_full.yml` - Main performance test configuration
 - `llm_perf_cluster.yml` - Cluster-based performance tests

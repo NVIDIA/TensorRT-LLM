@@ -361,7 +361,7 @@ reviews:
         existing L0, core, and Spark lists. Keep functional launch YAML
         (defaults and tests[].case) under qa/functional/ and multinode
         performance YAML (version 1, read by trtllm-ci) under
-        qa/perf_multinode/.
+        qa/perf/.
 
         If a change mixes incompatible list schemas in one directory, leave
         an inline correctness finding on the changed list. Identify the
