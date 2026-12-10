@@ -341,6 +341,7 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     # The eager decoder's failures stay alongside the capturable one.
     assert executor.dist.isend_object.call_args.args[0][2] == [(8, _ERROR), (7, _ERROR)]
     _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
+    _between(log, ("fail", (8,), False), after=("synchronize", 1), before=("responses", 1))
     assert decoder.completed_batch_ids == [1]
 
 

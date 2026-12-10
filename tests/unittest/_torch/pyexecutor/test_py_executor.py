@@ -1049,6 +1049,7 @@ def test_failed_parent_fails_its_child_sequences() -> None:
     executor._handle_errors.assert_called_once_with(
         "over budget", requests=[parent, child], charge_budget=False
     )
+    assert [call.args[0] for call in model.validate_request.call_args_list] == [parent, other]
 
 
 @pytest.mark.parametrize("child_first", [False, True])
@@ -1097,7 +1098,8 @@ def test_failed_sequence_group_gets_one_error_response(
     assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
 
 
-def test_sequence_group_drains_in_publication_order() -> None:
+@pytest.mark.parametrize("single", [False, True], ids=["await_any", "await_single"])
+def test_sequence_group_drains_in_publication_order(single: bool) -> None:
     """A child's error drains after the group's tokens, and nothing drains after it."""
     group = SequenceGroupState()
 
@@ -1142,7 +1144,11 @@ def test_sequence_group_drains_in_publication_order() -> None:
     PyExecutor._handle_errors(executor, "bad grammar", requests=[child], charge_budget=False)
     # The surviving parent's last token, published in the same pass.
     channel.publish([(1, token(parent))])
-    drained = channel.await_any(0, is_shutdown=lambda: False)
+    drained = (
+        channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)
+        if single
+        else channel.await_any(0, **_NO_SHUTDOWN)
+    )
 
     assert [(r.request_id, r.error_msg, getattr(r.result, "sequence", None)) for r in drained] == [
         (1, None, 1),
@@ -1251,7 +1257,7 @@ def test_ended_group_survivor_queued_in_another_microbatch_stays(pp: bool) -> No
 
     Under PP that includes one still in prefill, whose queued chunk carries no inflight id.
     """
-    group = SequenceGroupState(error_sent=True, size=4)
+    group = SequenceGroupState(error_sent=True, size=5)
 
     def survivor(request_id: int, prefilling: bool = False) -> types.SimpleNamespace:
         return types.SimpleNamespace(
@@ -1264,17 +1270,22 @@ def test_ended_group_survivor_queued_in_another_microbatch_stays(pp: bool) -> No
         )
 
     queued, handled, idle, prefilling = survivor(1), survivor(10), survivor(11), survivor(12, True)
-    executor = _make_stream_executor([queued, handled, idle, prefilling])
+    # Its context KV is still being sent: it stays until the transfer completes.
+    transmitting = survivor(13)
+    transmitting.is_disagg_context_transmission_state = True
+    transmitting.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+    executor = _make_stream_executor([queued, handled, idle, prefilling, transmitting])
     executor._ended_groups = {id(group): group}
     # Outside PP no microbatch is being handled: only request 1 has a step in flight.
     executor.inflight_req_ids = {1, 10} if pp else {1}
 
     survivors = PyExecutor._take_ended_group_survivors(executor, [10] if pp else None)
 
-    staying = [queued, prefilling] if pp else [queued]
+    staying = [queued, prefilling, transmitting] if pp else [queued, transmitting]
     assert survivors == [r for r in [handled, idle, prefilling] if r not in staying]
     assert executor.active_requests == staying
     assert queued.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert transmitting.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
 
 
 def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
