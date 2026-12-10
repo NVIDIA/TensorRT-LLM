@@ -5208,8 +5208,7 @@ class PyExecutor:
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
                     self.resource_manager.prepare_resources(scheduled_batch)
-                    # Track the chunks KV cache reuse just made last.
-                    self._add_inflight_ids(scheduled_batch)
+                    self._add_promoted_inflight_ids(scheduled_batch)
 
                     if self.kv_cache_transceiver:
                         # Return the first token to the client
@@ -5807,7 +5806,14 @@ class PyExecutor:
         sample_state = executed_batch.sample_state
         requests = sample_state.requests
 
-        if not self.dist.is_last_pp_rank:
+        if self.dist.is_last_pp_rank:
+            # The loop synchronized this batch's sampler before relaying it,
+            # so its capturable guided decoder failures are complete; they
+            # ride the relay with the others.
+            executed_batch.guided_decoder_failures = (
+                executed_batch.guided_decoder_failures +
+                self._take_capturable_guided_failures(executed_batch))
+        else:
             # Receive tokens from previous pp rank (w.r.t model forward direction)
             with nvtx_range("recv_sample_state"):
                 (sample_state.host, py_result_diffs,
@@ -5892,14 +5898,14 @@ class PyExecutor:
                     # terminate the request.
                     self._update_v2_context_resources(scheduled_requests)
                     self._update_v2_generation_resources(scheduled_requests)
+                # Fail before the KV send and the response flush, so a failed
+                # request sends no result and its error is flushed with them.
+                self._handle_guided_decoder_errors(
+                    scheduled_requests, executed_batch.guided_decoder_failures)
                 if self.kv_cache_transceiver:
                     finished_ctx_reqs = scheduled_requests.context_requests_last_chunk
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
-                self._handle_guided_decoder_errors(
-                    scheduled_requests, executed_batch.guided_decoder_failures)
-                self._handle_capturable_guided_decoder_errors(
-                    scheduled_requests, executed_batch.guided_batch_id)
                 self._handle_canceled_requests()
 
                 finished_requests = self._handle_responses(
@@ -15382,29 +15388,38 @@ class PyExecutor:
         ``ResourceManager.maybe_fit_token_budget`` at its end -- and that can
         shrink a context request out of ``context_requests_last_chunk``. By
         removal time the batch no longer agrees with what was inserted here.
-
-        The same step can promote a chunk to the last one through KV cache
-        reuse, so the loop calls this again after ``prepare_resources``; a
-        repeated call adds only ids the batch has not added yet.
         """
-        added = scheduled_requests.added_inflight_req_ids
-        already_added = set(added)
+        added: List[int] = []
         for req in scheduled_requests.context_requests_last_chunk:
-            if req.request_id in already_added:
-                continue
             logger.debug(
                 f"Context request with ID {req.request_id} added to DECODER model inflight set"
             )
             self.inflight_req_ids.insert(req.request_id)
             added.append(req.request_id)
         for req in scheduled_requests.generation_requests:
-            if req.request_id in already_added:
-                continue
             logger.debug(
                 f"Generation request with ID {req.request_id} added to DECODER model inflight set"
             )
             self.inflight_req_ids.insert(req.request_id)
             added.append(req.request_id)
+        scheduled_requests.added_inflight_req_ids = added
+
+    def _add_promoted_inflight_ids(
+            self, scheduled_requests: ScheduledRequests) -> None:
+        """Add the last context chunks ``prepare_resources`` promoted after ``_add_inflight_ids``.
+
+        KV cache reuse can make a chunk the last one in ``prepare_resources``,
+        after the batch's ids were added; such a request must stay inflight
+        until its microbatch is handled, like any other last chunk.
+        """
+        if not scheduled_requests.context_requests_last_chunk:
+            return
+        added = scheduled_requests.added_inflight_req_ids
+        already_added = set(added)
+        for req in scheduled_requests.context_requests_last_chunk:
+            if req.request_id not in already_added:
+                self.inflight_req_ids.insert(req.request_id)
+                added.append(req.request_id)
 
     def _remove_inflight_ids(self, scheduled_requests: ScheduledRequests):
         """Remove the request IDs this batch added to self.inflight_req_ids.

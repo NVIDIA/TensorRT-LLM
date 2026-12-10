@@ -1439,7 +1439,8 @@ def test_pp_chunk_made_last_by_kv_reuse_is_inflight(monkeypatch):
     del exe._add_inflight_ids
     exe.inflight_req_ids = _InflightIds()
     batch = exe._pp_schedule_and_propagate.return_value[0]
-    batch.context_requests_last_chunk = []
+    batch.context_requests_last_chunk = [MagicMock(request_id=2)]
+    batch.generation_requests = [MagicMock(request_id=1, py_batch_idx=0)]
     batch.added_inflight_req_ids = []
     promoted = MagicMock(request_id=7)
     exe.resource_manager.prepare_resources.side_effect = (
@@ -1449,5 +1450,44 @@ def test_pp_chunk_made_last_by_kv_reuse_is_inflight(monkeypatch):
     with pytest.raises(_ReachedForward):
         PyExecutor._executor_loop_pp(exe)
 
-    assert batch.added_inflight_req_ids == [7]
-    assert exe.inflight_req_ids == {7}
+    # Each id is added once, so the paired removal erases each once.
+    assert batch.added_inflight_req_ids == [2, 1, 7]
+    assert exe.inflight_req_ids == {1, 2, 7}
+
+
+def test_pp_last_rank_keeps_guided_failures_for_the_relay(monkeypatch):
+    """The last PP rank fails nothing at its forward: the microbatch keeps the failures for the relay."""
+
+    class _Queued(RuntimeError):
+        pass
+
+    class _MicroBatches(list):
+        def __setitem__(self, index, value):
+            if value is not None:
+                raise _Queued(value)
+            super().__setitem__(index, value)
+
+    exe = _make_pp_loop_executor(monkeypatch, agreement=(False,))
+    exe.dist.rank = exe.dist.pp_rank = 1
+    exe.dist.is_first_pp_rank = False
+    exe.dist.is_last_pp_rank = True
+    exe.micro_batches = _MicroBatches(exe.micro_batches)
+    exe.scheduler = MagicMock()
+    exe.kv_cache_manager = MagicMock()
+    exe.inflight_req_ids = _InflightIds()
+    exe.perf_manager = MagicMock()
+    exe.guided_decoder = MagicMock()
+    exe.guided_decoder.execute.return_value = [(7, "bad grammar")]
+    exe.capturable_guided_decoder = None
+    exe.disable_overlap_scheduler = True
+    exe._forward_step = MagicMock(return_value={"logits": torch.zeros(1)})
+    exe._sample_async = MagicMock()
+    exe._update_request_states = MagicMock()
+    exe._handle_guided_decoder_errors = MagicMock()
+    exe._take_pending_new_active_requests = MagicMock()
+
+    with pytest.raises(_Queued) as queued:
+        PyExecutor._executor_loop_pp(exe)
+
+    assert queued.value.args[0].guided_decoder_failures == [(7, "bad grammar")]
+    exe._handle_guided_decoder_errors.assert_not_called()
