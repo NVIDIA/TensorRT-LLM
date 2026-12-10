@@ -237,38 +237,20 @@ def find_role_mismatch_sides(
     return _group(self_roles - peer_roles), _group(peer_roles - self_roles)
 
 
-def find_role_mismatch(
-    self_page_table: KVCachePageTable | None,
-    peer_page_table: KVCachePageTable | None,
-    kind: CacheKind,
-    *,
-    mapper_kind: MapperKind | None = None,
-) -> list[tuple[list[str], int]]:
-    """Transferable roles that only one side declares on a layer both sides host.
-
-    When *mapper_kind* is given, only views with that mapper kind are compared.
-    Returns a sorted list of ``(sorted_role_names, global_layer_id)``; empty
-    when both sides agree on shared layers or either page table is missing.
-    """
-    local_only, peer_only = find_role_mismatch_sides(
-        self_page_table, peer_page_table, kind, mapper_kind=mapper_kind
-    )
-    return sorted(
-        (list(role), gid)
-        for side in (local_only, peer_only)
-        for role, gids in side.items()
-        for gid in gids
-    )
-
-
 def find_replicated_role_mismatch(
     self_page_table: KVCachePageTable | None,
     peer_page_table: KVCachePageTable | None,
     kind: CacheKind,
 ) -> list[tuple[list[str], int]]:
     """Replicated roles that only one side declares on a layer both sides host."""
-    return find_role_mismatch(
+    local_only, peer_only = find_role_mismatch_sides(
         self_page_table, peer_page_table, kind, mapper_kind=MapperKind.REPLICATED
+    )
+    return sorted(
+        (list(role), gid)
+        for side in (local_only, peer_only)
+        for role, gids in side.items()
+        for gid in gids
     )
 
 

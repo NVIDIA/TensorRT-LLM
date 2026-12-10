@@ -729,11 +729,16 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
             )
             assert tuple(manager.conv_section_dims) == conv.local_sections(num_shards)
         page_spec = manager.page_table_spec()
-        first_planes = spec.layers[recurrent_layers[0]].planes
-        for plane in first_planes:
-            assert page_spec.layout_of(str(plane.role)) == _expected_role_layout_from_state_plane(
-                plane, num_shards
-            )
+        checked_planes = set()
+        for layer_idx in recurrent_layers:
+            for plane in spec.layers[layer_idx].planes:
+                key = (plane.role, plane)
+                if key in checked_planes:
+                    continue
+                checked_planes.add(key)
+                assert page_spec.layout_of(
+                    str(plane.role)
+                ) == _expected_role_layout_from_state_plane(plane, num_shards)
         if family == "qwen4":
             assert isinstance(manager, Qwen4ExpHybridCacheManager)
             ple = {plane.role: plane for plane in spec.layers[0].planes[2:]}

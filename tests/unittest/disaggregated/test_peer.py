@@ -643,6 +643,8 @@ def _make_receiver_for_view_validation(
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint in sender_infos:
             messenger.receive.return_value = [sender_infos[endpoint].to_bytes()]
+        elif mode == "DEALER":
+            messenger.receive.return_value = [transfer_module.MessageType.REGISTER_RANK_INFO_ACK]
         messengers[endpoint] = messenger
         return messenger
 
@@ -763,6 +765,264 @@ def test_receiver_rejects_view_mismatch_before_registration(
         messengers[good_endpoint].receive.assert_called_once_with(timeout_ms=ANY)
         with pytest.raises(KeyError):
             registrar.get_peer_rank_info(good_ri.instance_name, good_ri.instance_rank)
+    finally:
+        receiver.shutdown()
+
+
+def _make_mamba_stage_page_table(
+    *,
+    attn_global_ids: list[int],
+    mamba_global_ids: list[int],
+    include_conv: bool = True,
+) -> KVCachePageTable:
+    """Build a minimal TP=1 hybrid attention + Mamba page table for one PP stage."""
+    attn_views = []
+    attn_pools = []
+    for lid in range(len(attn_global_ids)):
+        attn_views.append(
+            PoolView(
+                pool_idx=lid,
+                buffer_entries=np.array([(lid, 0, 16), (lid, 16, 16)], dtype=BUFFER_ENTRY_DTYPE),
+                mapper_kind=MapperKind.INDEXED,
+                num_kv_heads=2,
+            )
+        )
+        attn_pools.append(PhysicalPool(base_address=0x1000 * (lid + 1), slot_bytes=32, num_slots=8))
+    attn_lg = AttentionLayerGroup(
+        pool_group_idx=0,
+        kv_head_num_per_rank=2,
+        sliding_window_size=None,
+        local_layers=[
+            LocalLayer(local_layer_id=lid, global_layer_id=gid)
+            for lid, gid in enumerate(attn_global_ids)
+        ],
+        pool_views=attn_views,
+    )
+
+    mamba_local_layers = [
+        LocalLayer(local_layer_id=lid, global_layer_id=gid)
+        for lid, gid in enumerate(mamba_global_ids)
+    ]
+    mamba_views = []
+    mamba_pools = []
+    if include_conv:
+        mamba_views.append(
+            PoolView(
+                pool_idx=len(mamba_pools),
+                buffer_entries=np.array(
+                    [(lid, 0, 4096) for lid in range(len(mamba_global_ids))],
+                    dtype=BUFFER_ENTRY_DTYPE,
+                ),
+                pool_role=MAMBA_CONV_ROLE,
+                mapper_kind=MapperKind.SECTIONED,
+                bytes_per_layer=4096,
+                section_bytes=[1024, 512, 512],
+            )
+        )
+        mamba_pools.append(PhysicalPool(base_address=0xA000, slot_bytes=4096, num_slots=8))
+    mamba_views.append(
+        PoolView(
+            pool_idx=len(mamba_pools),
+            buffer_entries=np.array(
+                [(lid, 0, 8192) for lid in range(len(mamba_global_ids))],
+                dtype=BUFFER_ENTRY_DTYPE,
+            ),
+            pool_role=MAMBA_SSM_ROLE,
+            mapper_kind=MapperKind.INDEXED,
+            bytes_per_layer=8192,
+            bytes_per_head=64,
+        )
+    )
+    mamba_pools.append(PhysicalPool(base_address=0xB000, slot_bytes=8192, num_slots=8))
+    mamba_lg = MambaLayerGroup(
+        pool_group_idx=1,
+        local_layers=mamba_local_layers,
+        pool_views=mamba_views,
+    )
+    return KVCachePageTable(
+        tokens_per_block=2,
+        layer_groups=[attn_lg, mamba_lg],
+        pool_groups=[
+            PhysicalPoolGroup(pools=attn_pools),
+            PhysicalPoolGroup(pools=mamba_pools),
+        ],
+    )
+
+
+@pytest.mark.parametrize("enforce_physical_ownership", [False, True])
+def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_physical_ownership: bool,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        KVRecvTask,
+        PeerIncompatibleError,
+        RankInfoServer,
+        Receiver,
+        Sender,
+        TaskStatus,
+    )
+
+    monkeypatch.setattr(transfer_module.torch.cuda, "set_device", lambda _device_id: None)
+    monkeypatch.setattr(transfer_module.cudart, "cudaSetDevice", lambda _device_id: (0,))
+    monkeypatch.setattr(transfer_module, "CUASSERT", lambda _res: None)
+
+    # GEN PP1 owns layers 0, 1 (attention) and 100, 101 (Mamba, both conv+ssm).
+    # CTX PP2 stage 0 is compatible on layers (0, 100); stage 1 omits conv_state on layer 101.
+    gen_ri = make_rankinfo(
+        instance_name="gen",
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    ctx0_ri = make_rankinfo(
+        instance_name="ctx",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=2,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[1, 1],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0], mamba_global_ids=[100], include_conv=True
+        ),
+    )
+    ctx1_ri = make_rankinfo(
+        instance_name="ctx",
+        instance_rank=1,
+        tp_size=1,
+        pp_size=2,
+        pp_rank=1,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[1, 1],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[1], mamba_global_ids=[101], include_conv=False
+        ),
+    )
+
+    ctx0_reg = _make_peer_registrar(ctx0_ri)
+    ctx1_reg = _make_peer_registrar(ctx1_ri)
+    gen_reg = _make_peer_registrar(gen_ri)
+
+    ctx0_sender = Sender(ctx0_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
+    ctx1_sender = Sender(ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
+    ctx0_ri.self_endpoint = ctx0_sender.endpoint
+    ctx1_ri.self_endpoint = ctx1_sender.endpoint
+    ctx0_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
+    ctx1_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
+    info_server = RankInfoServer(ctx0_ri)
+    receiver = Receiver(
+        gen_reg,
+        Mock(),
+        enforce_physical_ownership=enforce_physical_ownership,
+        rank_info_timeout_s=5.0,
+    )
+    gen_ri.self_endpoint = receiver.endpoint
+    receiver._build_recv_req_info = Mock()
+    receiver._request_sender_data = Mock()
+
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=0),
+        is_last=True,
+    )
+    try:
+        for rid in (1, 2):
+            params = SimpleNamespace(ctx_info_endpoint=info_server.endpoint, ctx_dp_rank=0)
+            task = KVRecvTask(rid, chunk, slice_id=0, params=params, aux_slot=None)
+            task._enforce_physical_ownership = enforce_physical_ownership
+            if enforce_physical_ownership:
+                task.begin_publication()
+
+            receiver.dispatch_task(task)
+
+            assert task.status == TaskStatus.ERROR
+            assert task.is_done
+            assert isinstance(task._exception, PeerIncompatibleError)
+            assert "roles differ on overlapping layers" in str(task._exception)
+            assert "conv_state" in str(task._exception)
+            assert "[101]" in str(task._exception)
+            if enforce_physical_ownership:
+                assert task.resources_drained
+
+        assert info_server.endpoint in receiver._incompatible_peers
+        assert info_server.endpoint not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        receiver._request_sender_data.assert_not_called()
+        with pytest.raises(KeyError):
+            ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank)
+    finally:
+        receiver.shutdown()
+        info_server.shutdown()
+        ctx0_sender.shutdown()
+        ctx1_sender.shutdown()
+
+
+def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        RankInfoAuthenticationError,
+    )
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
+    registrar = _make_peer_registrar(local_ri)
+    receiver, messengers, _ = _make_receiver_for_view_validation(
+        monkeypatch, registrar, {"tcp://info": sender_ri}, enforce_physical_ownership=False
+    )
+
+    first_attempt = {"timed_out": False}
+
+    def make_dealer(*, mode: str, endpoint: str | None = None) -> Mock:
+        messenger = Mock()
+        messenger.endpoint = endpoint or "tcp://receiver"
+        if endpoint == "tcp://info":
+            messenger.receive.return_value = [sender_ri.to_bytes()]
+        elif endpoint == "tcp://sender-1" and not first_attempt["timed_out"]:
+            first_attempt["timed_out"] = True
+            messenger.receive.side_effect = TimeoutError("no reply")
+        elif mode == "DEALER":
+            messenger.receive.return_value = [MessageType.REGISTER_RANK_INFO_ACK]
+        messengers[endpoint] = messenger
+        return messenger
+
+    monkeypatch.setattr(transfer_module, "ZMQMessenger", Mock(side_effect=make_dealer))
+    try:
+        params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
+        with pytest.raises(RankInfoAuthenticationError, match="Peer registration timed out"):
+            receiver._get_sender_info(params)
+
+        assert "tcp://info" not in receiver._incompatible_peers
+        assert "tcp://info" not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        messengers["tcp://sender-0"].stop.assert_called_once_with()
+        messengers["tcp://sender-1"].stop.assert_called_once_with()
+
+        sender_info = receiver._get_sender_info(params)
+        assert sender_info.instance_name == sender_ri.instance_name
+        assert "tcp://info" in receiver._sender_ep_instance_map
     finally:
         receiver.shutdown()
 

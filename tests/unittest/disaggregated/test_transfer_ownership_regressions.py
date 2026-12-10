@@ -5409,7 +5409,11 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
             if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
-        return SimpleNamespace(send=send)
+        return SimpleNamespace(
+            send=send,
+            receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            stop=lambda: None,
+        )
 
     receiver._get_or_connect_dealer = dealer
     messenger = Mock()

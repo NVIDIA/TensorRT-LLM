@@ -409,6 +409,8 @@ class MessageType:
     AUTHENTICATION_CHALLENGE = b"AUTHENTICATION_CHALLENGE"
     AUTHENTICATION_ERROR = b"AUTHENTICATION_ERROR"
     REGISTER_RANK_INFO = b"REGISTER_RANK_INFO"
+    REGISTER_RANK_INFO_ACK = b"REGISTER_RANK_INFO_ACK"
+    REGISTER_RANK_INFO_ERROR = b"REGISTER_RANK_INFO_ERROR"
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
@@ -2974,12 +2976,25 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
-    def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
+    def _send_register_rank_reply(self, send_id: bytes, reply: list[bytes]) -> None:
+        if not send_id:
+            return
+        messenger = getattr(self, "_messenger", None)
+        if messenger is not None:
+            messenger.send([send_id, *reply])
+
+    def _register_peer_rank(self, send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
             return
         torch.cuda.set_device(self._device_id)
         CUASSERT(cudart.cudaSetDevice(self._device_id))
-        ri: RankInfo = RankInfo.from_bytes(message[1])
+        try:
+            ri: RankInfo = RankInfo.from_bytes(message[1])
+        except ValueError as e:
+            self._send_register_rank_reply(
+                send_id, [MessageType.REGISTER_RANK_INFO_ERROR, str(e).encode("utf-8")]
+            )
+            raise
         agent_name = ri.instance_name + str(ri.instance_rank)
         self._note_peer_heard(agent_name)
         logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
@@ -2989,7 +3004,13 @@ class Sender(SenderBase):
         with self._loaded_remote_agents_lock:
             if self._shutdown_requested:
                 return
-            self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+            try:
+                self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+            except ValueError as e:
+                self._send_register_rank_reply(
+                    send_id, [MessageType.REGISTER_RANK_INFO_ERROR, str(e).encode("utf-8")]
+                )
+                raise
             self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
             refresh_enabled = (
                 getattr(self, "_peer_refresh_enabled", False)
@@ -3005,6 +3026,7 @@ class Sender(SenderBase):
                 bounce_peer
                 and self._remote_agent_descriptors.get(agent_name) == ri.transfer_engine_info
             ):
+                self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
                 return
             if not refresh_enabled or bounce_peer:
                 self._agent.load_remote_agent(agent_name, ri.transfer_engine_info)
@@ -3037,6 +3059,7 @@ class Sender(SenderBase):
                                 ri.instance_name, None
                             )
                     self._load_deferred_peer_locked(agent_name)
+        self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
         logger.debug(
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
         )
@@ -4884,6 +4907,19 @@ class Receiver(ReceiverBase):
             self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return self._dealers[endpoint]
 
+    def _close_dealers(self, endpoints: Iterable[str]) -> None:
+        dealers = getattr(self, "_dealers", None)
+        if not dealers:
+            return
+        for endpoint in endpoints:
+            dealer = dealers.pop(endpoint, None)
+            if dealer is None:
+                continue
+            try:
+                dealer.stop()
+            except Exception as e:
+                logger.warning(f"Failed to stop dealer for endpoint '{endpoint}': {e}")
+
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
         info_endpoint = self._extract_info_endpoint(params)
         if info_endpoint in self._incompatible_peers:
@@ -4947,14 +4983,23 @@ class Receiver(ReceiverBase):
             finally:
                 messenger.stop()
 
-            # Peer compatibility gates on the receiver side.
-            # The sender-side check (PeerRegistrar.register) runs in the
-            # sender's listener thread, where exceptions are only logged, so
-            # reject here — before REGISTER_RANK_INFO is even sent, so no
-            # dealers are connected and no partial registration happens for
-            # the bad peer. The failure is converted to PeerIncompatibleError
-            # (handled in dispatch_task) so only requests targeting this peer
-            # fail, and cached so later requests fail fast.
+            # Peer compatibility gates: preflight CTX rank 0's RankInfo before
+            # opening dealers, then verify every CTX rank accepts
+            # REGISTER_RANK_INFO so an incompatible non-zero stage cannot slip
+            # into _sender_ep_instance_map. Incompatibilities are converted to
+            # PeerIncompatibleError (handled in dispatch_task) and cached so
+            # later requests targeting this peer fail fast.
+            def _record_incompatible(reason: object) -> PeerIncompatibleError:
+                msg = (
+                    f"context peer at '{info_endpoint}' is incompatible: {reason} "
+                    "(cached: all further requests to this context peer fail "
+                    "fast; restart this generation worker to re-validate, "
+                    "e.g. after redeploying a compatible server on the same "
+                    "endpoint)"
+                )
+                self._incompatible_peers[info_endpoint] = msg
+                return PeerIncompatibleError(msg)
+
             try:
                 # from_bytes rejects a peer on another protocol version.
                 sender_info = RankInfo.from_bytes(message[0])
@@ -4973,15 +5018,7 @@ class Receiver(ReceiverBase):
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
             except ValueError as e:
-                msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {e} "
-                    "(cached: all further requests to this context peer fail "
-                    "fast; restart this generation worker to re-validate, "
-                    "e.g. after redeploying a compatible server on the same "
-                    "endpoint)"
-                )
-                self._incompatible_peers[info_endpoint] = msg
-                raise PeerIncompatibleError(msg) from e
+                raise _record_incompatible(e) from e
 
             while True:
                 # Agent recovery replaces the local descriptor and clears this cache under
@@ -4989,9 +5026,36 @@ class Receiver(ReceiverBase):
                 with self._sessions_lock:
                     generation = self._local_agent_generation()
                     registration = self._registrar.self_rank_info.to_bytes()
-                for endpoint in sender_info.sender_endpoints:
-                    dealer = self._get_or_connect_dealer(endpoint)
-                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                pending_dealers: list[tuple[str, ZMQMessenger]] = []
+                try:
+                    for endpoint in sender_info.sender_endpoints:
+                        dealer = self._get_or_connect_dealer(endpoint)
+                        pending_dealers.append((endpoint, dealer))
+                        dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                    for endpoint, dealer in pending_dealers:
+                        try:
+                            reply = dealer.receive(
+                                timeout_ms=max(0, int((deadline - time.monotonic()) * 1000))
+                            )
+                        except TimeoutError as error:
+                            raise RankInfoAuthenticationError(
+                                f"Peer registration timed out for sender endpoint '{endpoint}'; "
+                                "retry the request and verify peer availability"
+                            ) from error
+                        if reply == [MessageType.REGISTER_RANK_INFO_ACK]:
+                            continue
+                        if len(reply) >= 2 and reply[0] == MessageType.REGISTER_RANK_INFO_ERROR:
+                            detail = reply[1].decode("utf-8", errors="replace")
+                            raise _record_incompatible(detail)
+                        raise RankInfoAuthenticationError(
+                            f"Unexpected REGISTER_RANK_INFO reply from sender endpoint '{endpoint}'"
+                        )
+                except Exception:
+                    # Drop the dealers opened for this failed handshake so a
+                    # rejected peer leaves no dangling connections and a retry
+                    # cannot read a stale reply from an earlier attempt.
+                    self._close_dealers(endpoint for endpoint, _ in pending_dealers)
+                    raise
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
                         self._sender_ep_instance_map[info_endpoint] = sender_info
