@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
+from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.linear import (
     Linear,
@@ -21,6 +22,35 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+
+@pytest.mark.cpu_only
+def test_auto_model_checks_ulysses_support(monkeypatch) -> None:
+    class Model(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+
+    class UlyssesModel(Model):
+        supports_cp_ulysses = True
+
+    arch = "TestUlyssesForCausalLM"
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(architectures=[arch]),
+        mapping=Mapping(
+            world_size=4,
+            tp_size=2,
+            cp_size=2,
+            cp_config={"cp_type": "ULYSSES"},
+            enable_attention_dp=True,
+        ),
+    )
+    monkeypatch.setitem(modeling_utils.MODEL_CLASS_MAPPING, arch, UlyssesModel)
+    assert isinstance(AutoModelForCausalLM.from_config(config), UlyssesModel)
+
+    monkeypatch.setitem(modeling_utils.MODEL_CLASS_MAPPING, arch, Model)
+    with pytest.raises(ValueError, match="does not support Ulysses context parallelism"):
+        AutoModelForCausalLM.from_config(config)
 
 
 @pytest.mark.cpu_only

@@ -677,6 +677,9 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Whether the model implements Ulysses context parallelism (Mapping.has_cp_ulysses):
+    # it splits the sequence over the CP ranks itself.
+    supports_cp_ulysses: ClassVar[bool] = False
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).
