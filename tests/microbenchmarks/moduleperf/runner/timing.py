@@ -23,6 +23,7 @@ that callable in eager mode or in an unrolled CUDA graph.
 from __future__ import annotations
 
 import ctypes
+import importlib
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -329,6 +330,14 @@ def _cuda_event_external_recorder(torch: Any) -> Callable[[Any], None]:
     return _record
 
 
+def _load_nccl_window_graph() -> Optional[Any]:
+    """Return TRT-LLM's NCCL-window graph-ownership module, if installed."""
+    try:
+        return importlib.import_module("tensorrt_llm._torch.nccl_window_graph")
+    except ImportError:
+        return None
+
+
 def _time_cuda_graph(
     fn: Callable[[], Any],
     *,
@@ -354,8 +363,18 @@ def _time_cuda_graph(
     _sync(torch)
 
     graph = torch.cuda.CUDAGraph()
+    # TRT-LLM collectives may request NCCL symmetric-window buffers during
+    # capture; those requests must be bound to the graph's memory pool, and the
+    # pool released only after the graph is gone.
+    nccl_window_graph = _load_nccl_window_graph()
+    graph_pool = torch.cuda.graph_pool_handle() if nccl_window_graph is not None else None
+    completed = False
     try:
-        with torch.cuda.graph(graph):
+        if nccl_window_graph is not None:
+            capture = nccl_window_graph.nccl_window_graph_capture(graph, graph_pool)
+        else:
+            capture = torch.cuda.graph(graph)
+        with capture:
             for iteration in range(iters):
                 if l2_buffer is not None:
                     l2_buffer.zero_()
@@ -376,10 +395,18 @@ def _time_cuda_graph(
         _sync(torch)
         profiler.stop()
         times = [starts[i].elapsed_time(ends[i]) for i in range(iters)]
+        completed = True
     finally:
         # ``reset`` is safe both after successful capture and while unwinding a
         # failed capture; it releases the graph-private memory pool reference.
         graph.reset()
+        if nccl_window_graph is not None:
+            if completed:
+                nccl_window_graph.release_nccl_window_graph_owner(graph_pool)
+            else:
+                # A local failure need not happen on every rank; keep its
+                # buffers unreusable until communicator teardown.
+                nccl_window_graph.abandon_nccl_window_graph_owner(graph_pool)
 
     # CUPTI kernel separation inside CUDA graphs requires a process-wide CUPTI
     # setup that is deliberately not initialized by this minimal core.  Keep the
