@@ -97,6 +97,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
 )
 
@@ -1675,33 +1676,44 @@ class StoreHostDonor:
             raise ValueError(f"{LOG_TAG}: late_size_per_node 'auto' cannot read {bound.unreadable}")
 
     def _register_late_now(self) -> None:
-        self._resolve_late_auto()
-        for share in self.shares:
-            if share.late_bytes <= 0 or self._stop.is_set():
-                continue
-            reg = _Registration("late", share, share.late_bytes)
-            base = self._late_base(share.numa_node)
-            # Only an AUTO size may shrink; a fixed size is refused when it does not fit.
-            fit = self.late_auto is not None
-            if base is not None:
-                self._mount_on(base, reg, fit=fit)
-            else:
-                self._open_client(reg, fit=fit)
-        self._retire_idle_clients()
+        # Sockets whose late registration did not finish: their clients may
+        # hold a registration we cannot account for, so they are kept.
+        unfinished = set()
+        try:
+            self._resolve_late_auto()
+            for share in self.shares:
+                if share.late_bytes <= 0 or self._stop.is_set():
+                    continue
+                reg = _Registration("late", share, share.late_bytes)
+                unfinished.add(share.numa_node)
+                base = self._late_base(share.numa_node)
+                # Only an AUTO size may shrink; a fixed size is refused when it does not fit.
+                fit = self.late_auto is not None
+                if base is not None:
+                    self._mount_on(base, reg, fit=fit)
+                else:
+                    self._open_client(reg, fit=fit)
+                unfinished.discard(share.numa_node)
+        finally:
+            # Also after another socket's error: the pass does not run again.
+            if not self._stop.is_set():
+                self._retire_idle_clients(keep=unfinished)
         self._late_done = True
 
-    def _retire_idle_clients(self) -> None:
+    def _retire_idle_clients(self, keep: Set[int]) -> None:
         """Close a startup client that lends nothing and holds no late segment.
 
         A client opened only for an AUTO late share keeps its transfer buffer
         even when the late pass found no room for that share. The pass runs
-        once, so release such a client when it ends.
+        once, so release such a client when it ends, except on the sockets in
+        ``keep``, whose late registration did not finish.
         """
         with self._lock:
             regs = list(self._registrations)
         for reg in regs:
             if (
-                reg.phase == "startup"
+                reg.share.numa_node not in keep
+                and reg.phase == "startup"
                 and reg.bytes == 0
                 and reg.own_client
                 and not any(other.store is reg.store and not other.own_client for other in regs)

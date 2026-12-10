@@ -1339,6 +1339,32 @@ def test_auto_late_retires_an_idle_startup_client(logs, late_mode, room_after_wa
     assert client.calls.count(("close",)) == 1
 
 
+@pytest.mark.parametrize("delayed", [False, True])
+def test_auto_late_error_still_retires_an_idle_client_on_another_socket(logs, delayed):
+    # One rank owns both sockets and opens a zero-byte startup client on each.
+    # The AUTO late share lands on socket 0 only, and its mount fails: the idle
+    # client on socket 1 is still released, while socket 0's client, whose
+    # registration did not finish, stays open until close().
+    donor = auto_donor(head=False)
+    donor.shares = [shd.DonorShare(0, 0, 0), shd.DonorShare(1, 0, 0)]
+    donor.late_delay_seconds = 0.0
+    donor.start_startup()
+    donor.wait_startup()
+    socket0, socket1 = FakeStore.instances
+    socket0.mount_result = {"ret": -1}
+    if delayed:
+        donor.schedule_late()
+        donor._late_thread.join(30)
+        assert isinstance(donor._late_error, RuntimeError)
+    else:
+        with pytest.raises(RuntimeError, match="allocate_and_mount_segment failed"):
+            donor.register_late()
+    assert socket1.closed and not socket0.closed
+    assert [(r["numa_node"], r["bytes"]) for r in records(logs, "RETIRED")] == [(1, 0)]
+    assert donor.close()
+    assert socket0.closed
+
+
 @pytest.mark.parametrize("late_mode", ["auto", "new_client"])
 def test_auto_late_final_check_keeps_the_socket_margin(logs, late_mode):
     # One local rank per socket: socket 0 keeps 1 GiB headroom plus the
