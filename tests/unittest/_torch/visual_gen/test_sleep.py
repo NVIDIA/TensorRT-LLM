@@ -921,7 +921,12 @@ def test_h3_sleep_controls_require_single_rank(
     pipeline._sleep_manager = MagicMock()
     if world_size == 1:
         getattr(pipeline, operation)()
-        getattr(pipeline._sleep_manager, operation).assert_called_once_with()
+        if operation == "sleep":
+            pipeline._sleep_manager.sleep.assert_called_once_with(
+                on_drained=pipeline._release_attention_runtimes
+            )
+        else:
+            pipeline._sleep_manager.wake_up.assert_called_once_with()
     else:
         with pytest.raises(ValueError, match="requires world_size=1"):
             getattr(pipeline, operation)()
