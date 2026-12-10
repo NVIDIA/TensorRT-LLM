@@ -1593,6 +1593,39 @@ def test_paced_wait_without_a_transfer_timeout_waits_for_a_ring(monkeypatch) -> 
     assert sleeps == [] and waits == [None]
 
 
+@pytest.mark.parametrize("on_progress", [False, True], ids=["fixed_sleep", "progress_park"])
+@pytest.mark.parametrize("reaped", [False, True], ids=["nothing_reaped", "one_send_reaped"])
+def test_a_send_reaped_after_the_scheduler_runs_the_next_pass_at_once(
+    monkeypatch, on_progress, reaped
+) -> None:
+    """Sends 1 and 2 hold KV, and context request 3 waits for capacity. The
+    scheduler runs before the idle reap (poll_progress_when_idle), so it could
+    not fit request 3 while send 1's KV was pinned. Once that reap releases
+    send 1, the next pass may fit request 3, so this pass does not pace, though
+    send 2 is still pending. The pass after it, with nothing released, paces
+    again; a pass that released nothing paces as before."""
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    h.coordinator._paces_on_progress = on_progress
+    paced = ([None], []) if on_progress else ([], [0.001])
+    first, second = _Request(1), _Request(2)
+    h.active.extend([first, second, _Request(3)])
+    h.send(first, second)
+
+    h.coordinator.handle_errors_synced()
+    if reaped:
+        h.transceiver.finish_send(first)
+    h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+    h.coordinator.pace_idle()
+
+    assert h.in_transfer(first) is not reaped and h.in_transfer(second)
+    assert (waits, sleeps) == (([], []) if reaped else paced)
+    if reaped:
+        h.coordinator.handle_errors_synced()
+        h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        h.coordinator.pace_idle()
+        assert (waits, sleeps) == paced
+
+
 @pytest.mark.parametrize("peer", ["waiting", "ready"])
 def test_paced_wait_follows_a_sends_peer(monkeypatch, peer) -> None:
     """A send still waiting for its peer is exempt until the peer-wait cap; once
