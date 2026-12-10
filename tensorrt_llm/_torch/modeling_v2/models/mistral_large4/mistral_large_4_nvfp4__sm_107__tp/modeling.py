@@ -28,7 +28,7 @@ import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -193,6 +193,9 @@ _TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
 _LOGITS_GATHER_ROWS = 64
 _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
 # Maximum decode tokens per step served by the persistent CuTe DSL MoE engine.
 _ML4_MOE_ENGINE_MAX_TOKENS = 8
 
@@ -481,17 +484,10 @@ class MistralLarge4TpModelingV2(DecoderModel):
             if param.dtype == torch.int32:
                 param.data.fill_(0x7F7F7F7F)
 
-    def _allreduce_add_rmsnorm(
-        self,
-        partial: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor,
-        out: torch.Tensor,
-    ) -> torch.Tensor:
-        return cute_dsl_allreduce_add_rmsnorm(partial, residual, weight, out, self._lamport)
-
     def post_load_weights(self) -> None:
         """Build kernels, collectives, ISS workspace, and Targets once at load."""
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         self._lamport = build_lamport_workspace(
@@ -553,7 +549,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
     def _derive_first_step(self, md) -> None:
         """Fix engine-owned KV layout and max_seq_len-dependent selectors once."""
         # MV2-EXCEPTION(modelcore): max_seq_len and KV cache manager layout are finalized by the
-        # engine on the first eager step; fixed once here and never re-derived on subsequent steps.
+        # engine on the first eager step; derived once per KV cache manager instance.
         if md.kv_cache_manager is self._derived_for:
             return
         dev = torch.cuda.current_device()
@@ -869,7 +865,38 @@ def _dspark_block(
     return x
 
 
-class PrefillTarget:
+class _TpTargetBase:
+    """Shared DSpark draft-block entry point for SM107 TP Prefill/Decode targets."""
+
+    core: MistralLarge4TpModelingV2
+
+    def dspark_forward(
+        self,
+        draft,
+        noise_embedding,
+        query_positions,
+        num_ctx_per_req,
+        ctx_k_cache,
+        ctx_v_cache,
+        ctx_cache_batch_idx,
+        ctx_kv_cache=None,
+        ctx_page_table=None,
+        block_placement=None,
+    ):
+        del ctx_k_cache, ctx_v_cache, block_placement
+        return _dspark_block(
+            self.core,
+            draft,
+            noise_embedding,
+            query_positions,
+            num_ctx_per_req,
+            ctx_cache_batch_idx,
+            ctx_kv_cache,
+            ctx_page_table,
+        )
+
+
+class PrefillTarget(_TpTargetBase):
     """Context-bearing and mixed steps."""
 
     _ws_buf: torch.Tensor | None = None
@@ -1228,33 +1255,8 @@ class PrefillTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def dspark_forward(
-        self,
-        draft,
-        noise_embedding,
-        query_positions,
-        num_ctx_per_req,
-        ctx_k_cache,
-        ctx_v_cache,
-        ctx_cache_batch_idx,
-        ctx_kv_cache=None,
-        ctx_page_table=None,
-        block_placement=None,
-    ):
-        del ctx_k_cache, ctx_v_cache, block_placement
-        return _dspark_block(
-            self.core,
-            draft,
-            noise_embedding,
-            query_positions,
-            num_ctx_per_req,
-            ctx_cache_batch_idx,
-            ctx_kv_cache,
-            ctx_page_table,
-        )
 
-
-class DecodeTarget:
+class DecodeTarget(_TpTargetBase):
     """Generation-only steps (TP4/TP8/TP16, including DSpark verification); CUDA-graph captured."""
 
     def __init__(self, core: MistralLarge4TpModelingV2) -> None:
@@ -1584,33 +1586,8 @@ class DecodeTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def dspark_forward(
-        self,
-        draft,
-        noise_embedding,
-        query_positions,
-        num_ctx_per_req,
-        ctx_k_cache,
-        ctx_v_cache,
-        ctx_cache_batch_idx,
-        ctx_kv_cache=None,
-        ctx_page_table=None,
-        block_placement=None,
-    ):
-        del ctx_k_cache, ctx_v_cache, block_placement
-        return _dspark_block(
-            self.core,
-            draft,
-            noise_embedding,
-            query_positions,
-            num_ctx_per_req,
-            ctx_cache_batch_idx,
-            ctx_kv_cache,
-            ctx_page_table,
-        )
 
-
-class LowMDecodeTarget:
+class LowMDecodeTarget(_TpTargetBase):
     """Dedicated low-row (1..8 tokens) decode Target using persistent ``ml4_moe_engine``."""
 
     def __init__(self, core: MistralLarge4TpModelingV2, decode: DecodeTarget) -> None:
@@ -1677,31 +1654,6 @@ class LowMDecodeTarget:
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
-
-    def dspark_forward(
-        self,
-        draft,
-        noise_embedding,
-        query_positions,
-        num_ctx_per_req,
-        ctx_k_cache,
-        ctx_v_cache,
-        ctx_cache_batch_idx,
-        ctx_kv_cache=None,
-        ctx_page_table=None,
-        block_placement=None,
-    ):
-        del ctx_k_cache, ctx_v_cache, block_placement
-        return _dspark_block(
-            self.core,
-            draft,
-            noise_embedding,
-            query_positions,
-            num_ctx_per_req,
-            ctx_cache_batch_idx,
-            ctx_kv_cache,
-            ctx_page_table,
-        )
 
 
 class DraftModel(_BaseDraftModel):
@@ -1946,7 +1898,12 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
 
     @classmethod
-    def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
         _check_deployment(
             "mistral_large_4_nvfp4__sm_107__tp", model_config, llm_args, compute_capability
         )

@@ -28,6 +28,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed import AllReduceStrategy, allgather
+from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.speculative.dflash import (
     VocabParallelDraftTokens,
     VocabParallelSelection,
@@ -97,8 +98,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         if (
             self.guided_decoder is not None
             or self.spec_config.enable_penalty
-            or type(logits_processor).__name__ != "LogitsProcessor"
-            or type(logits_processor).__module__ != "tensorrt_llm._torch.modules.logits_processor"
+            or type(logits_processor) is not LogitsProcessor
             or not VocabParallelHead.supports(lm_head)
         ):
             self._vocab_parallel = None
@@ -214,6 +214,10 @@ class MistralLarge4DSparkWorker(DSparkWorker):
     def _lazy_init_ctx_buffers(
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
+        rebinding = self._ctx_buf_inited and self._ctx_kv_manager is not draft_kv_cache_manager
+        if rebinding:
+            self._ctx_kv_ptrs = None
+            self._ctx_batch_arange = None
         super()._lazy_init_ctx_buffers(
             draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager
         )

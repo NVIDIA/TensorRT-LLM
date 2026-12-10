@@ -61,6 +61,7 @@ from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeC
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
     copy_batch_block_offsets_to_device,
 )
+from tensorrt_llm.llmapi.utils import parse_cpu_list
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
@@ -139,28 +140,13 @@ def _load_memcmp():
 _MEMCMP = _load_memcmp()
 
 
-def _parse_cpu_list(text: str) -> set[int]:
-    """Parse a Linux sysfs CPU list (e.g. ``"0-87,176-263"`` or ``"4,68"``) into a set."""
-    cpus: set[int] = set()
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            cpus.update(range(int(start_s), int(end_s) + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
-
-
 def smt_siblings(cpu: int) -> set[int]:
     """Return ``cpu`` and its SMT siblings (just ``{cpu}`` when sysfs does not report them)."""
     path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
     try:
         with open(path) as f:
             text = f.read().strip()
-        return _parse_cpu_list(text) | {cpu}
+        return parse_cpu_list(text) | {cpu}
     except (OSError, ValueError):
         return {cpu}
 
@@ -701,7 +687,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         num_contexts: int,
         num_seqs: int,
         max_blocks: Optional[int] = None,
-    ):
+    ) -> None:
         assert beam_width <= self.max_copy_beam_width
         copy_idx = self.index_mapper.get_copy_index(
             request_ids,
@@ -796,7 +782,10 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
     @property
     def supports_steady_decode_step(self) -> bool:
         """Whether ``prepare_steady_decode_step`` may stand in for this metadata's ``prepare()``."""
-        return getattr(self, "_ml4_steady_dsa_snapshot", None) is not None
+        return (
+            getattr(self, "_ml4_steady_dsa_snapshot", None) is not None
+            and self._steady_decode_config_supported()
+        )
 
     def _can_snapshot_steady_dsa(self) -> bool:
         cache_mgr = self.kv_cache_manager

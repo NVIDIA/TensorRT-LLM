@@ -176,9 +176,9 @@ class CuteDslFp8MqaLogits(OpWrapper):
     )
 
     note = """
-    Persistent CuTe DSL tcgen05 FP8 MQA prefill scorer on SM107 (`_fp8_mqa_logits_prefill_kernel`).
-    Replaces Triton prefill scoring across SM107 dep/tep/tp targets. Returns a `[rows, n_k]` view
-    of a 16-byte-row-padded FP32 buffer suitable for `cute_dsl_gvr_topk_prefill`.
+    Persistent CuTe DSL tcgen05 FP8 MQA prefill scorer on SM107 (`_fp8_mqa_logits_prefill_kernel`),
+    used across SM107 dep/tep/tp targets. Returns a `[rows, n_k]` view of a 16-byte-row-padded FP32
+    buffer suitable for `cute_dsl_gvr_topk_prefill`.
     """
 
     def __call__(

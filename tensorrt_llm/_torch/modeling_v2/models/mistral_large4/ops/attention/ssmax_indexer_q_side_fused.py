@@ -306,12 +306,9 @@ class SSMaxIndexerQSideFused(OpWrapper):
     (44 per step), decode and prefill, right after the `wq_b` GEMM. Fuses `ssmax_scaling`,
     the head weights' fp32 widening, interleaved RoPE, and UE8M0 FP8 quantization into one launch.
 
-    Numerics: the same operations as the composition it replaces, in the same order, at the
-    same types, rounded at the same points; codes and weights are bitwise that composition's
-    over every cell, on tensors captured from a served decode step, and over the NVFP4
-    checkpoint's 44 indexer layers (their s and b, the 1048576-row table or the identity) at
-    every position 0..1048575 (the test runs all three), and bitwise the composed references
-    of the two entries. Stage by stage (the unfused op, then this kernel):
+    Numerics: the same operations as the unfused composition, in the same order, at the
+    same types, rounded at the same points; codes and weights match the composed reference
+    bitwise across every cell. Stage by stage (the unfused op, then this kernel):
       ssmax_scaling              its seven ops (`ssmax_scaling_fused_q`'s note), bf16 output:
                                  the same stages, the same roundings
       .float().contiguous()      bf16 head weight widened to fp32 (exact): the same widening,

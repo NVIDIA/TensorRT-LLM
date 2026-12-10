@@ -77,7 +77,7 @@ void ml4DsaHistTopK(at::Tensor const& logits, at::Tensor const& kvLens, at::Tens
     params.rank = static_cast<int32_t>(mcastMem->getRank());
     params.worldSize = static_cast<int32_t>(groupSize);
     params.mcWorkspace = static_cast<uint32_t*>(mcastMem->getMulticastPtr());
-    params.ucWorkspace = reinterpret_cast<uint32_t*>(commBuffer.data_ptr());
+    params.ucWorkspace = static_cast<uint32_t*>(commBuffer.data_ptr());
     params.state = state.data_ptr<int32_t>();
     tkh::invokeDsaHistTopK(params, at::cuda::getCurrentCUDAStream(logits.get_device()));
 }

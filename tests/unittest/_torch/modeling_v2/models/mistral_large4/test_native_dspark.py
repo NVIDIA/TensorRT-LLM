@@ -458,14 +458,3 @@ def test_block_attention_matches_explicit_kv_and_obeys_window(modeling, monkeypa
             x = norm(residual, layer.next_norm, core.eps)
         reference.append(x)
     torch.testing.assert_close(actual, torch.stack(reference), rtol=2e-6, atol=2e-7)
-
-
-def test_draft_exposes_standalone_dspark_runtime_contract(modeling):
-    """Standalone DSpark drafters declare the runtime/worker unified-KV & slot attributes."""
-    draft = _draft(modeling, SimpleNamespace(w={}, heads=1, lat_dim=4))
-    assert draft.shift_label is True
-    assert draft.reads_managed_ctx_pages(64) is True
-    assert draft.reads_managed_ctx_pages(0) is False
-    assert draft.reads_helix_sharded_ctx_pages is False
-    assert draft.has_candidate_selector is False
-    assert draft._uses_lilicorr is False

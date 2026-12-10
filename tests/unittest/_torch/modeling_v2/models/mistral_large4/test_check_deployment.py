@@ -25,7 +25,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     build_tp_runtime_hooks,
     fused_spec_offsets_op,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -98,41 +98,8 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
 @pytest.mark.parametrize(
     "core_key, sm, mapping_spec, llm_kw, spec_cfg, match",
     [
-        # Accepted deployments across all 6 ModelCores (including SM107 TP16).
-        ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, None),
-        ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
-        ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
-        ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, None),
-        ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
-        ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
-        ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),
-        ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, None),
-        ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, None),
-        ("sm107_dep", (10, 7), ("dep", 8, {}), {}, None, None),
-        ("sm107_tp", (10, 7), ("tp", 4, {}), {}, None, None),
-        ("sm107_tp", (10, 7), ("tp", 8, {}), {}, None, None),
-        ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, None),
-        # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec.
-        ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, "sm_107"),
-        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, r"world_size=16"),
+        # Coverage not duplicated in test_modeling_v2_routing.py: dep16, KV cache V2, bf16 KV.
         ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, r"world_size=16"),
-        ("sm107_tep", (10, 7), ("tep", 16, {}), {}, None, r"world_size=16"),
-        (
-            "sm107_dep",
-            (10, 7),
-            ("dep", 4, {"enable_lm_head_tp_in_adp": True}),
-            {},
-            None,
-            "lm_head_tp_in_adp",
-        ),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 4, {"pp_size": 2, "world_size": 8, "tp_size": 4, "moe_tp_size": 4}),
-            {},
-            None,
-            "pp=2",
-        ),
         (
             "sm107_dep",
             (10, 7),
@@ -142,28 +109,17 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
             "use_kv_cache_manager_v2",
         ),
         ("sm107_tp", (10, 7), ("tp", 4, {}), {"kv_dtype": "bfloat16"}, None, "fp8_ds_mla"),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 4, {}),
-            {},
-            MTPDecodingConfig(max_draft_len=1),
-            "speculative decoding MTP",
-        ),
     ],
 )
 def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, match) -> None:
-    """Every ModelCore's `check_deployment` accepts its supported matrix and refuses near-misses."""
+    """`check_deployment` rejects unsupported world/KV-cache settings before weight loading."""
     cls = _core_cls(core_key)
     layout, world, extra = mapping_spec
     m = _mapping(layout, world, **extra)
     mc = _model_cfg(m, spec_config=spec_cfg)
     args = _llm_args(**llm_kw)
-    if match is None:
-        assert cls.check_deployment(mc, args, sm) is None
-    else:
-        with pytest.raises(NoTarget, match=match):
-            cls.check_deployment(mc, args, sm)
+    with pytest.raises(NoTarget, match=match):
+        cls.check_deployment(mc, args, sm)
 
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
@@ -818,3 +774,77 @@ def test_a2a_workspace_nvfp4_sizing_and_timeout_proxy(monkeypatch) -> None:
     ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(1800)
     ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(None)
     assert timeouts == [1800, 0]
+
+
+def test_single_radix_topk_requires_eight_aligned_width_and_stride() -> None:
+    """`dsa_indexer_topk_decode` falls back off single-token radix on unaligned widths/strides."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        dsa_indexer_topk_decode as topk_mod,
+    )
+
+    sel = topk_mod.CompiledDecodeTopkSelector(top_k=2048, single_compiled=object())
+    aligned = torch.empty((2, 32768), dtype=torch.float32)
+    unaligned_width = torch.empty((2, 32769), dtype=torch.float32)
+    unaligned_stride = torch.empty((2, 32770), dtype=torch.float32)[:, :32768]
+    assert topk_mod._uses_single_radix(aligned, 1, sel) is (aligned.data_ptr() % 32 == 0)
+    assert topk_mod._uses_single_radix(unaligned_width, 1, sel) is False
+    assert topk_mod._uses_single_radix(unaligned_stride, 1, sel) is False
+    assert topk_mod._uses_single_radix(aligned, 4, sel) is False
+
+
+def test_steady_dsa_metadata_checks_base_config_gate() -> None:
+    """`MistralLarge4SteadyDSAMetadata.supports_steady_decode_step` honors base config support."""
+    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
+    md._ml4_steady_dsa_snapshot = object()
+    md._steady_decode_config_supported = lambda: False
+    assert md.supports_steady_decode_step is False
+    md._steady_decode_config_supported = lambda: True
+    assert md.supports_steady_decode_step is True
+    md._ml4_steady_dsa_snapshot = None
+    assert md.supports_steady_decode_step is False
+
+
+def test_dspark_worker_clears_ctx_kv_ptrs_on_manager_rebind(monkeypatch) -> None:
+    """Rebinding the draft KV cache manager clears cached `_ctx_kv_ptrs` and `_ctx_batch_arange`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
+
+    worker = object.__new__(wmod.MistralLarge4DSparkWorker)
+    mgr_old = object()
+    mgr_new = object()
+    worker._ctx_buf_inited = True
+    worker._ctx_kv_manager = mgr_old
+    worker._ctx_kv_ptrs = torch.tensor([123], dtype=torch.int64)
+    worker._ctx_batch_arange = torch.arange(4)
+    worker._ctx_len = None
+
+    seen: list[object] = []
+
+    def fake_super_init(
+        self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
+    ):
+        seen.append(self._ctx_kv_ptrs)
+        self._ctx_kv_manager = draft_kv_cache_manager
+
+    monkeypatch.setattr(wmod.DSparkWorker, "_lazy_init_ctx_buffers", fake_super_init)
+    worker._lazy_init_ctx_buffers(None, None, None, draft_kv_cache_manager=mgr_new)
+    assert seen == [None]
+    assert worker._ctx_kv_ptrs is None
+    assert worker._ctx_batch_arange is None
+
+
+def test_sm107_modelcore_post_load_weights_is_idempotent(monkeypatch) -> None:
+    """Calling `post_load_weights()` twice builds kernels/workspaces/targets only once."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    core = object.__new__(tp_mod.MistralLarge4TpModelingV2)
+    core._prefill = object()
+    calls: list[int] = []
+    monkeypatch.setattr(
+        tp_mod.torch.cuda,
+        "current_device",
+        lambda: calls.append(1) or 0,
+    )
+    core.post_load_weights()
+    assert calls == []

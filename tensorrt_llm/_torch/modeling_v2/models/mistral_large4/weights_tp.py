@@ -47,14 +47,15 @@ Load-time layouts, each the one its consumer reads:
 * the indexer's `wk` and `weights_proj` stacked into one `[128 + 32, hidden]` bf16 GEMM operand;
   its `k_norm` and `lerope.alpha` widened to fp32;
 * the routed experts, this rank's width slice of every expert, in the NVFP4 MoE runner's layout
-  (see `weight_table`), with `E` 128 and `I` this rank's 1536 (4 ranks) or 768 (8 ranks).
+  (see `weight_table`), with `E` 128 and `I` this rank's 1536 (4 ranks), 768 (8 ranks), or 384
+  (16 ranks on SM107).
 
 The layout is a function of the slice's shape, so it runs on the slice and never on a whole
-expert: the swizzle's byte order depends on the scale column count (FC2's 96 or 48 here, not
-the stored 384), and the interleave pairs this rank's up and gate rows. At either per-rank width
-every rule is met without padding: FC1's 2 x 1536 = 3072 or 2 x 768 = 1536 rows and FC2's 6144
-are multiples of the 32-row shuffle block and of the swizzle's 128 rows, and FC1's 384 and FC2's
-96 or 48 scale columns of its 4.
+expert: the swizzle's byte order depends on the scale column count (FC2's 96, 48, or 24 here, not
+the stored 384), and the interleave pairs this rank's up and gate rows. At every supported per-rank
+width every rule is met without padding: FC1's 2 x 1536 = 3072, 2 x 768 = 1536, or 2 x 384 = 768
+rows and FC2's 6144 are multiples of the 32-row shuffle block and of the swizzle's 128 rows, and
+FC1's 384 and FC2's 96, 48, or 24 scale columns are multiples of its 4.
 
 The four per-tensor scalars are handed over as stored, unsliced: a per-tensor scale holds for
 every slice of its tensor, so each rank's slice dequantizes with the whole expert's scalars.

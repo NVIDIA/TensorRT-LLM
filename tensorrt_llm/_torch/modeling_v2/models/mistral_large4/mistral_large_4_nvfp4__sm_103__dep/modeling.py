@@ -59,10 +59,12 @@ step (every SM busy whatever the tile's row count) and selected with the self-sa
 top-k (`_select_ctx`), and the expert path's calls take the world's `_EXPERT_CALL_TOKENS`, or
 `_EXPERT_CALL_TOKENS_CHUNKED` under chunked prefill."""
 
+from __future__ import annotations
+
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -161,6 +163,9 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from ..common import (
     _CTX_DECODE_ROWS,
@@ -1555,7 +1560,12 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
 
     @classmethod
-    def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
         _check_deployment(
             "mistral_large_4_nvfp4__sm_103__dep", model_config, llm_args, compute_capability
         )

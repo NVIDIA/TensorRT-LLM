@@ -37,8 +37,7 @@ rank's 16 (tep4) or 8 (tep8) heads at every max_seq_len: cute_dsl_ds_mla_sparse_
 FlashMLA's sparse decode arithmetic without the head padding. The prefill kernel, and the
 sparse decode a context row past the held workspace runs (FlashMLA's), take 64 heads: this
 rank's go first in a 64-head query whose other heads are zero; heads do not interact, so the
-zero heads change nothing the live ones compute. `_GEN_ATTN_FLASH_MLA` (for A/B verification)
-runs the generation rows on FlashMLA's 64-head decode too, the same padding.
+zero heads change nothing the live ones compute.
 
 No path is selected by the serving configuration: each step chooses from its own sizes, and
 every buffer is sized from the engine's quantities (the attention metadata's max_num_tokens,
@@ -60,10 +59,12 @@ from `q_split_threshold` rows on: each rank selects for its share, and the
 shares are all-gathered into every rank's selection buffer before a layer reads it.
 """
 
+from __future__ import annotations
+
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -173,6 +174,9 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from ..common import (
     _CTX_DECODE_ROWS,
@@ -371,6 +375,8 @@ class MistralLarge4TepModelingV2(DecoderModel):
         Named for the shell hook that drives it. Everything compiles here or on the first
         (eager) step: a first compile inside a CUDA-graph capture breaks the graph.
         """
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         # Collective: every rank builds it with the same arguments. The peer buffers hold
@@ -1420,7 +1426,12 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tep(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
 
     @classmethod
-    def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
         _check_deployment(
             "mistral_large_4_nvfp4__sm_107__tep", model_config, llm_args, compute_capability
         )

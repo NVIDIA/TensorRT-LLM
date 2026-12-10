@@ -2616,7 +2616,9 @@ def test_mistral_large4_nvfp4_sm107_tp16_routes_and_sm103_refuses(monkeypatch, m
     )
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match=r"world_size=16"):
+    with pytest.raises(
+        ValueError, match=r"compute capability \(10, 3\).*world_size=16.*on sm107 tp also serves 16"
+    ):
         modeling_v2_resolve(config, _llm_args("require"))
 
 

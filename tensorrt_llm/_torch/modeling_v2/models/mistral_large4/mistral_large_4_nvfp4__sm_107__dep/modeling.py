@@ -32,7 +32,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -131,6 +131,9 @@ from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
 from ..common import (
     _CTX_DECODE_ROWS,
     _CTX_WORKSPACE_ROWS,
@@ -184,7 +187,7 @@ def _prefill_logits_budget(max_num_tokens: int, max_seq_len: int) -> int:
     return _shared_prefill_logits_budget(max_num_tokens, max_seq_len, _PREFILL_LOGITS_CEILING)
 
 
-def _ctx_workspace_rows(md) -> int:
+def _dep_ctx_workspace_rows(md) -> int:
     """Context workspace rows: up to max_seq_len clamped to [2**19, 2**20]."""
     ceiling = min(max(md.max_seq_len, _CTX_WORKSPACE_ROWS), _CTX_WORKSPACE_MAX_ROWS)
     return min(_most_ctx_kv(md), ceiling)
@@ -224,7 +227,7 @@ def _own_expert_inputs(core: "MistralLarge4DepModelingV2", m, o: torch.Tensor) -
 
 
 def _routed_experts(
-    core: "MistralLarge4DepModelingV2", m, gathered, out=None, finalize: bool = False
+    core: "MistralLarge4DepModelingV2", m, gathered, out=None, use_triton_finalize: bool = False
 ) -> torch.Tensor:
     """Run this rank's NVFP4 expert window over dispatched rows in bounded chunks."""
     codes, scales, ids, weights = gathered
@@ -232,7 +235,7 @@ def _routed_experts(
     sf_row = scales.numel() // total
     call = core.expert_call_tokens
     routed_all = out
-    if out is None and (total > call or finalize):
+    if out is None and (total > call or use_triton_finalize):
         routed_all = codes.new_empty((total, core.hidden), dtype=torch.bfloat16)
     for lo in range(0, total, call):
         hi = min(lo + call, total)
@@ -240,12 +243,12 @@ def _routed_experts(
             None, None, codes[lo:hi], scales[lo * sf_row : hi * sf_row].view(torch.float8_e4m3fn),
             m.fc1_w, m.fc1_s, None, None, None, None, m.fc2_w, m.fc2_s, None, m.out1, m.out1_gate,
             m.out2, core.num_experts, core.topk, None, None, core.moe_inter, core.expert_offset,
-            core.local_experts, None, _MOE_ROUTING_METHOD, not finalize, _MOE_ACT_SWIGLU,
+            core.local_experts, None, _MOE_ROUTING_METHOD, not use_triton_finalize, _MOE_ACT_SWIGLU,
             topk_weights=weights[lo:hi], topk_ids=ids[lo:hi],
             tune_max_num_tokens=core.expert_tune_tokens,
-            output=None if out is None or finalize else out[lo:hi],
+            output=None if out is None or use_triton_finalize else out[lo:hi],
         )  # fmt: skip
-        if finalize:
+        if use_triton_finalize:
             permuted, _, idx = part
             moe_finalize(permuted, idx, weights[lo:hi], routed_all[lo:hi])
             continue
@@ -417,6 +420,8 @@ class MistralLarge4DepModelingV2(DecoderModel):
 
     def post_load_weights(self) -> None:
         """Build kernels, side stream, MoE communication handle, and Targets once at load."""
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         self._side_stream = torch.cuda.Stream(device=dev)
@@ -453,7 +458,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
     def _derive_first_step(self, md) -> None:
         """Derive engine-owned KV pool geometry and max_seq_len-dependent selectors once."""
         # MV2-EXCEPTION(modelcore): max_seq_len and KV cache manager layout are finalized by the
-        # engine on the first eager step; fixed once here and never re-derived on subsequent steps.
+        # engine on the first eager step; derived once per KV cache manager instance.
         if md.kv_cache_manager is self._derived_for:
             return
         dev = torch.cuda.current_device()
@@ -484,7 +489,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.prefill_logits_budget = _prefill_logits_budget(md.max_num_tokens, md.max_seq_len)
         sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
         self.topk_wave_rows = sm_count
-        self.ctx_workspace_rows = _ctx_workspace_rows(md)
+        self.ctx_workspace_rows = _dep_ctx_workspace_rows(md)
         calls = (
             _EXPERT_CALL_TOKENS_CHUNKED
             if md.runtime_features.chunked_prefill
@@ -1200,7 +1205,7 @@ class DecodeTarget:
         self._codes_ready.wait()
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
         routed_all = _routed_experts(
-            core, m, gathered, moe_combine_payload(counts, core.moe_comm), finalize=True
+            core, m, gathered, moe_combine_payload(counts, core.moe_comm), use_triton_finalize=True
         )
         main.wait_stream(side)
         x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
@@ -1494,7 +1499,12 @@ class ModelingV2MistralLarge4Nvfp4Sm107Dep(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
 
     @classmethod
-    def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
         _check_deployment(
             "mistral_large_4_nvfp4__sm_107__dep", model_config, llm_args, compute_capability
         )

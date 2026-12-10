@@ -141,7 +141,13 @@ def hist_topk_supported(mapping: "Mapping") -> bool:
 
     try:
         native_ops = load_dsa_native_ops()
-    except NoTarget:
+    except NoTarget as exc:
+        from tensorrt_llm.logger import logger
+
+        logger.warning(
+            f"[ML4-ISS] native hist-topk library unavailable ({exc}); "
+            "falling back to local decode indexer top-k"
+        )
         return False
     return (
         hasattr(native_ops, "ml4_dsa_hist_topk")

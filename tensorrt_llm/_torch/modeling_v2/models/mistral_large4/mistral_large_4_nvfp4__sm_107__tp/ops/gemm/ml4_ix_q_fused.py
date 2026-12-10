@@ -43,7 +43,6 @@ __all__ = [
     "ROPE_DIM",
     "IxQFusedConfig",
     "Ml4IxQFused",
-    "exact_log_bf16_host",
     "get_config",
     "ml4_ix_q_fused",
     "precompile",
@@ -102,8 +101,8 @@ DEFAULT_CONFIG = IxQFusedConfig("cluster", 4, 11, False, True, True)
 
 _LOCK = threading.Lock()
 _COMPILED: dict[tuple, object] = {}
-_WORKSPACES: dict[tuple, tuple] = {}
-_PLACEHOLDERS: dict[tuple, object] = {}
+_WORKSPACES: dict[tuple, tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]] = {}
+_PLACEHOLDERS: dict[tuple, "torch.Tensor"] = {}
 
 
 # =============================================================================
@@ -197,33 +196,6 @@ def serves(m: int, *, cfg: Optional[IxQFusedConfig] = None) -> bool:
     return get_config(cfg) is not None
 
 
-def exact_log_bf16_host(pos: int) -> float:
-    """Host mirror of the kernel's Cody-Waite FP32 ``log(pos + 1.0)`` helper."""
-    import struct
-
-    x = float(pos) + 1.0
-    bits = struct.unpack("<i", struct.pack("<f", x))[0]
-    adj = bits + 0x004AFB0D
-    exp_i = (adj >> 23) - 127
-    m_bits = (adj & 0x007FFFFF) + 0x3F3504F3
-    m = struct.unpack("<f", struct.pack("<i", m_bits))[0]
-
-    def f32(v: float) -> float:
-        return struct.unpack("<f", struct.pack("<f", v))[0]
-
-    u = f32(f32(m - 1.0) / f32(m + 1.0))
-    s = f32(u * u)
-    poly = f32(1.0 / 9.0)
-    poly = f32(f32(s * poly) + f32(1.0 / 7.0))
-    poly = f32(f32(s * poly) + f32(1.0 / 5.0))
-    poly = f32(f32(s * poly) + f32(1.0 / 3.0))
-    ef = f32(float(exp_i))
-    ln2_hi = f32(0.693145751953125)
-    ln2_lo = f32(1.428606765330187e-6)
-    rem = f32(f32(f32(2.0 * u) * f32(s * poly)) + f32(ef * ln2_lo))
-    return f32(f32(ef * ln2_hi) + f32(f32(2.0 * u) + rem))
-
-
 # =============================================================================
 # Runtime dispatch, workspace management, and OpWrapper.
 # =============================================================================
@@ -240,7 +212,7 @@ def _placeholder_i32(device) -> "torch.Tensor":
     t = _PLACEHOLDERS.get(key)
     if t is None:
         t = _PLACEHOLDERS[key] = torch.zeros(16, dtype=torch.int32, device=device)
-    return t  # type: ignore[return-value]
+    return t
 
 
 def _placeholder_bf16(device) -> "torch.Tensor":
@@ -248,7 +220,7 @@ def _placeholder_bf16(device) -> "torch.Tensor":
     t = _PLACEHOLDERS.get(key)
     if t is None:
         t = _PLACEHOLDERS[key] = torch.zeros(64, dtype=torch.bfloat16, device=device)
-    return t  # type: ignore[return-value]
+    return t
 
 
 def _placeholder_f32(device) -> "torch.Tensor":
@@ -256,7 +228,7 @@ def _placeholder_f32(device) -> "torch.Tensor":
     t = _PLACEHOLDERS.get(key)
     if t is None:
         t = _PLACEHOLDERS[key] = torch.zeros(16, dtype=torch.float32, device=device)
-    return t  # type: ignore[return-value]
+    return t
 
 
 def _get_l2_workspace(device, split: int) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
@@ -272,7 +244,7 @@ def _get_l2_workspace(device, split: int) -> tuple["torch.Tensor", "torch.Tensor
                 wp_partials = torch.empty(N_TILES * split * 8, dtype=torch.float32, device=device)
                 counters = torch.zeros(N_TILES, dtype=torch.int32, device=device)
                 ws = _WORKSPACES[key] = (partials, wp_partials, counters)
-    return ws  # type: ignore[return-value]
+    return ws
 
 
 def _get_enable_pdl() -> bool:

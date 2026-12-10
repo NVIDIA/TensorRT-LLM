@@ -324,24 +324,28 @@ def resolve_moe_locality_mode(
                 )
         return mode, reason
 
-    if requested_mode not in ("none", "n_split", "expert_half"):
-        raise ValueError(f"ml4_moe: unknown locality_mode={requested_mode!r}")
-
-    if requested_mode == "n_split" and (moe_inter // 2) % 128 != 0:
-        raise ValueError(
-            f"ml4_moe: explicit locality_mode='n_split' requires (moe_inter // 2) % 128 == 0, "
-            f"got moe_inter={moe_inter}"
-        )
-    if (
-        requested_mode != "none"
-        and sms_per_domain is not None
-        and sms_per_domain < required_per_domain
-    ):
-        raise ValueError(
-            f"ml4_moe: explicit locality_mode={requested_mode!r} requires "
-            f"{required_per_domain} CTAs/domain, but device has sms_per_domain={sms_per_domain}"
-        )
-    return requested_mode, None  # type: ignore[return-value]
+    if requested_mode == "none":
+        return "none", None
+    if requested_mode == "n_split":
+        if (moe_inter // 2) % 128 != 0:
+            raise ValueError(
+                f"ml4_moe: explicit locality_mode='n_split' requires (moe_inter // 2) % 128 == 0, "
+                f"got moe_inter={moe_inter}"
+            )
+        if sms_per_domain is not None and sms_per_domain < required_per_domain:
+            raise ValueError(
+                f"ml4_moe: explicit locality_mode='n_split' requires "
+                f"{required_per_domain} CTAs/domain, but device has sms_per_domain={sms_per_domain}"
+            )
+        return "n_split", None
+    if requested_mode == "expert_half":
+        if sms_per_domain is not None and sms_per_domain < required_per_domain:
+            raise ValueError(
+                f"ml4_moe: explicit locality_mode='expert_half' requires "
+                f"{required_per_domain} CTAs/domain, but device has sms_per_domain={sms_per_domain}"
+            )
+        return "expert_half", None
+    raise ValueError(f"ml4_moe: unknown locality_mode={requested_mode!r}")
 
 
 # -----------------------------------------------------------------------------

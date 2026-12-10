@@ -42,8 +42,7 @@ rank's 16 (tp4) or 8 (tp8) heads at every max_seq_len: cute_dsl_ds_mla_sparse_de
 FlashMLA's sparse decode arithmetic without the head padding. The prefill kernel, and the
 sparse decode a context row past the held workspace runs (FlashMLA's), take 64 heads: this
 rank's go first in a 64-head query whose other heads are zero; heads do not interact, so the
-zero heads change nothing the live ones compute. `_GEN_ATTN_FLASH_MLA` (for A/B verification)
-runs the generation rows on FlashMLA's 64-head decode too, the same padding.
+zero heads change nothing the live ones compute.
 
 No path is selected by the serving configuration: each step chooses from its own sizes, and
 every buffer is sized from the engine's quantities (the attention metadata's max_num_tokens,
@@ -61,10 +60,12 @@ and max_seq_len (`_prefill_logits_budget`), each tile scored with a split-KV sch
 per step (every SM busy whatever the tile's row count) and selected with the self-sampling GVR
 top-k (`_select_ctx`)."""
 
+from __future__ import annotations
+
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -174,6 +175,9 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from ..common import (
     _CTX_DECODE_ROWS,
@@ -1436,7 +1440,12 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
 
     @classmethod
-    def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
         _check_deployment(
             "mistral_large_4_nvfp4__sm_103__tp", model_config, llm_args, compute_capability
         )

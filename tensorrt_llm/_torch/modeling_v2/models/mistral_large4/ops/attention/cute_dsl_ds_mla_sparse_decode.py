@@ -745,9 +745,10 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
     On SM107, rows 1 to 8 whose 16 CTAs per row fit in one wave of the SMs instead
     run 16 independent split CTAs per row and one combine launch. The FP32 partial
     workspace has 516 elements per (row, split, head), including the 512-wide
-    normalized output and LSE. Each invocation allocates its own workspace through
-    PyTorch, preserving stream and graph-pool lifetimes; other shapes and devices use
-    the original cluster path.
+    normalized output and LSE. When the compiled workspace pool holds a per-stream
+    buffer large enough for the launch, it is reused; otherwise a workspace tensor
+    is allocated via PyTorch, preserving stream and graph-pool lifetimes. Other
+    shapes and devices use the original cluster path.
     It replaces flash_mla_sparse_decode's head64 kernel on these targets, which needs the
     query padded to 64 heads, a scheduler kernel and a combine kernel.
 
