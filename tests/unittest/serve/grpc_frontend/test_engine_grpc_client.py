@@ -3964,6 +3964,49 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         "dns:///gpu-node-7:50051",
     )
     assert (
+        redact_addresses("connect dns://10.0.0.1:53/GPU-NODE-DNS:50051 failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "dial dns://10.0.0.1:53/gpu-node-IPV6:50051/secret-tenant failed",
+            "dns://10.0.0.1:53",
+        )
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "connect dns://10.0.0.1:53/coredns: Connection refused", "dns://10.0.0.1:53"
+        )
+        == "connect <engine>: Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "connect dns://10.0.0.1:53/gpu-node-ipv6:50051 failed", "dns://10.0.0.1:53"
+        )
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect unix:///run/engine-unix: refused", "unix:///run/engine")
+        == "connect <engine>: refused"
+    )
+    assert (
+        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6")
+        == "GET http://<engine>:8000/metrics failed"
+    )
+    assert (
+        redact_addresses("peer-unix:/workspace/peer.sock refused", "peer-unix:50051")
+        == "peer-<engine> refused"
+    )
+    assert (
+        redact_addresses("peer-dns:///kv-peer:8001 failed", "peer-dns:50051")
+        == "peer-<engine> failed"
+    )
+    assert (
+        redact_addresses("dial kv-node.a-ipv6:53 failed", "dns://a-ipv6:53/kv-node.a-ipv6:50051")
+        == "dial <engine>:53 failed"
+    )
+    assert (
         redact_addresses(
             "DNS resolution failed for gpu-node-dns:50051: timeout",
             "dns:///gpu-node-dns:50051",

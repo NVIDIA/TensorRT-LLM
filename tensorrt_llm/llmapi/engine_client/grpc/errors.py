@@ -43,17 +43,22 @@ _UNBRACKETED_IPV6_ENTRY_PAT = (
     rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?(?!%){_IPV_ENTRY_END_PAT}"
 )
 _SCHEME_CHAR_CLASS = r"[^\s\"'<>()\[\]{},;]"
-_SCHEME_WORD_STOP = r"(?!(?:ipv4|ipv6|dns|unix-abstract|unix|vsock):)"
-_SCHEME_SUFFIX_CONT_PAT = rf"(?:{_SCHEME_WORD_STOP}[^\s\"'<>()\[\]{{}},;`:|&?])*"
 _HOST_SUFFIX_GUARD = (
     r"(?!(?<=[.-])(?:ipv4|ipv6|dns|unix|vsock):\d+"
     r"(?![0-9A-Za-z_\[%/]|[-.][0-9A-Za-z_]|::|:\d|:[0-9a-fA-F]{1,4}(?![0-9A-Za-z_])|:[/\[]))"
 )
+_SCHEME_WORD_STOP = (
+    rf"(?!(?<![A-Za-z0-9_]){_HOST_SUFFIX_GUARD}"
+    rf"(?-i:ipv4|ipv6|dns|unix-abstract|unix|vsock):{_SCHEME_CHAR_CLASS})"
+)
+_SCHEME_SUFFIX_CHAR_PAT = rf"{_SCHEME_WORD_STOP}[^\s\"'<>()\[\]{{}},;`:|&?]"
+_SCHEME_SUFFIX_CONT_PAT = rf"(?:{_SCHEME_SUFFIX_CHAR_PAT})*"
 _SCHEME_SUFFIX_HOST_RE = re.compile(
     r"[.-](?:ipv4|ipv6|dns|unix-abstract|unix|vsock)$",
     flags=re.IGNORECASE,
 )
-_SHIELD_PREFIX = "\ue000"
+_SHIELD_START = "\ue000"
+_SHIELD_END = "\ue001"
 _IPV4_ENTRY_PAT = r"(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"
 _IPV6_ENTRY_PAT = (
     rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?"
@@ -143,7 +148,7 @@ def _make_shield_token(text: str, index: int) -> str:
     """Create a collision-free temporary placeholder accepted by ``_SCHEME_CHAR_CLASS``."""
     pad = ""
     while True:
-        tok = f"{_SHIELD_PREFIX}{pad}{index}{_SHIELD_PREFIX}"
+        tok = f"{_SHIELD_START}{pad}{index}{_SHIELD_END}"
         if tok not in text:
             return tok
         pad += "x"
@@ -668,10 +673,7 @@ def redact_addresses(text: str, target: str = "") -> str:
                     scheme_pat += rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?"
                 scheme_pat += _IPV6_LIST_TAIL_RE + _IPV_ENTRY_END_PAT + r"(?!:\d|[-.][0-9A-Za-z_])"
             elif target.startswith("dns:"):
-                scheme_pat += (
-                    rf"(?:{_SCHEME_WORD_STOP}[^\s\"'<>()\[\]{{}},;`:|&?]"
-                    rf"|\[{_IPV6_LITERAL_PAT}\]|:\d+)*"
-                )
+                scheme_pat += rf"(?:{_SCHEME_SUFFIX_CHAR_PAT}|\[{_IPV6_LITERAL_PAT}\]|:\d+)*"
             else:
                 scheme_pat += _SCHEME_SUFFIX_CONT_PAT
             text = re.sub(scheme_pat, "<engine>", text, flags=re.IGNORECASE)
@@ -696,17 +698,19 @@ def redact_addresses(text: str, target: str = "") -> str:
         # still collapse to a single "<engine>", while other ports/suffixes (e.g.
         # "http://gpu-node-ipv6:8000/metrics", "gpu-node-ipv6:50051.bak") cannot split the host.
         shielded: dict[str, str] = {}
-        scheme_hp_candidates = [
-            candidate_hp
-            for candidate_hp in sorted(set(exact_variants), key=len, reverse=True)
-            if not (candidate_hp.startswith("/") or "://" in candidate_hp)
-            and ":" in candidate_hp
-            and candidate_hp.rpartition(":")[2].isdigit()
-            and ":" not in candidate_hp.rpartition(":")[0]
-            and _SCHEME_SUFFIX_HOST_RE.search(candidate_hp.rpartition(":")[0])
-        ]
-        for candidate_hp in scheme_hp_candidates:
-            hp_host = candidate_hp.rpartition(":")[0]
+        scheme_hp_pairs: list[tuple[str, str]] = []
+        for candidate_hp in sorted(set(exact_variants), key=len, reverse=True):
+            if candidate_hp.startswith("/") or "://" in candidate_hp:
+                continue
+            hp_host, hp_sep, hp_port = candidate_hp.rpartition(":")
+            if (
+                hp_sep
+                and hp_port.isdigit()
+                and ":" not in hp_host
+                and _SCHEME_SUFFIX_HOST_RE.search(hp_host)
+            ):
+                scheme_hp_pairs.append((candidate_hp, hp_host))
+        for candidate_hp, hp_host in scheme_hp_pairs:
             host_key = hp_host.lower()
             token = shielded.get(host_key)
             if token is None:
@@ -714,29 +718,43 @@ def redact_addresses(text: str, target: str = "") -> str:
                 shielded[host_key] = token
             text = _sub_outside_placeholders(
                 re.compile(
-                    rf"(?<![A-Za-z0-9_-]){re.escape(candidate_hp)}(?![0-9])",
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(candidate_hp)}(?![0-9])",
                     flags=re.IGNORECASE,
                 ),
                 token,
                 text,
             )
-        for hp_host in sorted(set(anchored_variants), key=len, reverse=True):
+        bare_scheme_hosts = list(anchored_variants)
+        if (
+            not is_scheme_target
+            and not is_bare_ipv6_target
+            and ":" not in target
+            and not target.startswith("/")
+            and _SCHEME_SUFFIX_HOST_RE.search(target)
+        ):
+            bare_scheme_hosts.append(target)
+        for hp_host in sorted(set(bare_scheme_hosts), key=len, reverse=True):
             if ":" not in hp_host and _SCHEME_SUFFIX_HOST_RE.search(hp_host):
                 host_key = hp_host.lower()
                 if host_key not in shielded:
                     shielded[host_key] = _make_shield_token(text, len(shielded))
         for host_key, token in sorted(shielded.items(), key=lambda kv: len(kv[0]), reverse=True):
+            # Do not shield a bare scheme-suffixed host when followed by ":" and a non-port
+            # gRPC URI payload (e.g. "peer-unix:/workspace/peer.sock", "peer-dns:///kv:8001",
+            # "kv-vsock:3:50051"), while still shielding HTTP/gRPC ports like ":8000/metrics".
             text = _sub_outside_placeholders(
                 re.compile(
-                    rf"(?<![A-Za-z0-9_-]){re.escape(host_key)}(?![A-Za-z0-9_-])",
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(host_key)}"
+                    rf"(?![A-Za-z0-9_-])(?!:(?:/|\[|[0-9a-fA-F:.]*:|\d+:\d+))",
                     flags=re.IGNORECASE,
                 ),
                 token,
                 text,
             )
         text = _sub_grpc_addresses(text)
-        for token in shielded.values():
-            text = text.replace(token, "<engine>")
+        if shielded:
+            unshield_re = re.compile("|".join(re.escape(tok) for tok in shielded.values()))
+            text = unshield_re.sub("<engine>", text)
         if not is_bare_ipv6_target and not is_scheme_target:
             text = _sub_outside_placeholders(
                 re.compile(re.escape(target), flags=re.IGNORECASE),
