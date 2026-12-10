@@ -66,16 +66,6 @@ def supported_qk_dtypes() -> tuple[str, ...]:
         return ()
 
 
-def supports_qk_smoothing() -> bool:
-    """Return whether fused Q/K smoothing is supported on the current GPU."""
-    if deco_attention is None:
-        return False
-    try:
-        return deco_attention.supports_qk_smoothing()
-    except NotImplementedError:
-        return False
-
-
 def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
     """Keep aligned contiguous tensors and strided views into fused QKV projections."""
     assert deco_attention is not None
@@ -127,8 +117,6 @@ class DeCoAttention(AttentionBackend):
                 f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r} on this GPU, whose "
                 f"kernels take qk_dtype in {qk_dtypes}."
             )
-        if quant_attention_config.qk_smoothing and not supports_qk_smoothing():
-            raise ValueError("DeCo-Attention qk_smoothing is not supported on this GPU.")
         self.layer_idx = layer_idx
         self.num_heads = num_heads
         self.head_dim = head_dim

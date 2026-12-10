@@ -88,11 +88,6 @@ def qk_formats() -> tuple[str, ...]:
     return target.family().qk_formats()
 
 
-def supports_qk_smoothing() -> bool:
-    """Return whether fused K-smoothing + RMS Q/K equalization is supported on the current target."""
-    return target.family().supports_qk_smoothing()
-
-
 def max_comp_channels(qk: str | None = None) -> int:
     """Return the most compensation channels r_q + r_k of the current target for QK format `qk` (None: default)."""
     resolved = target.resolve_qk(qk)
@@ -275,8 +270,6 @@ def workspace_size(
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
         raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
-    if qk_smoothing and not family.supports_qk_smoothing():
-        raise ValueError("qk_smoothing is not supported on this GPU")
     rank, bases, _ = _terms(rank, bases, qk)
     _check_seq_len(family, pv, seq_len)
     return family.workspace_size(
@@ -329,8 +322,8 @@ def prepare(
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
         qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
-        qk_smoothing: when True (supported on SM100/SM103/SM107), applies fused K-smoothing (channel mean subtraction)
-            followed by per-channel RMS Q/K equalization clamped to [1/32, 32] before rotation and quantization.
+        qk_smoothing: when True, applies fused K-smoothing (channel mean subtraction) followed by per-channel RMS Q/K
+            equalization clamped to [1/32, 32] before rotation and quantization.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
@@ -348,8 +341,6 @@ def prepare(
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
         raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
-    if qk_smoothing and not family.supports_qk_smoothing():
-        raise ValueError("qk_smoothing is not supported on this GPU")
     rank, bases, q_weight = _terms(rank, bases, qk)
     shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
     _check_seq_len(family, pv, shape[1])

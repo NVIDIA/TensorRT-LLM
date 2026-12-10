@@ -24,7 +24,6 @@ from .api import (
     pv_formats,
     qk_formats,
     rescale_thresholds,
-    supports_qk_smoothing,
     token_rows,
     workspace_size,
 )
@@ -56,7 +55,6 @@ __all__ = [
     "rescale_thresholds",
     "sample_count",
     "sample_rows",
-    "supports_qk_smoothing",
     "token_rows",
     "workspace_size",
 ]

@@ -44,7 +44,7 @@ import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint32
 
 from ...common.dsl import Tcgen05Fence, Tcgen05Wait, tcgen05_fence, tcgen05_wait
-from ...common.expmath import RN, f2u, hash01, rcp_or_zero, u2f, warp_sum
+from ...common.expmath import RN, f2u, hash01, rcp_or_zero, smoothing_factors, u2f, warp_sum
 from ...common.mem import (
     cp_async16,
     gptr,
@@ -58,8 +58,10 @@ from ...common.state import State
 from ...constants import (
     INV_SQRT_HEAD_DIM,
     MIN_GRAM_TRACE,
-    QK_SMOOTHING_MAX_FACTOR,
-    QK_SMOOTHING_MIN_RMS,
+    TRANSFORM_BYTES,
+    TRANSFORM_CENTER,
+    TRANSFORM_D,
+    TRANSFORM_INV_D,
 )
 from ..ptx import idesc_bf16, smem_desc_mn_sw128
 from ..tmem import ld_tmem_f32_x32_wait, st_tmem_f32, tc_commit, tc_mma
@@ -71,9 +73,6 @@ EIG_DIRECTIONS = (32, 64, 128)
 # Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum, the V scan's piece count
 GMAX_WORDS = 8
 GMAX_Q, GMAX_K, GMAX_V, GMAX_PIECE = 0, 3, 6, 7
-# Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128]
-TRANSFORM_BYTES = 1024
-TRANSFORM_D, TRANSFORM_INV_D, TRANSFORM_CENTER = 0, 256, 512
 
 
 @functools.cache
@@ -191,25 +190,9 @@ def _reduce_k_sum(st, row_sum):
 
 @cute.jit
 def _store_smoothing_factors(st, ga_diag, gk_diag, m, sa, nq_f, nk_f, live, record, write_record):
-    """Thread tidx < 128: form K-smoothing mean m and RMS equalization factors d_q, d_k = clamp(sqrt(rms(K-m)/rms(Q)),
-    1/MAX, MAX) in BF16, publish them into shared arrays (sTau, sD, sE, sE2, sLam) and write the record."""
-    one = Float32(1.0)
-    zero = Float32(0.0)
-    rms_q = cute.math.sqrt(cute.arch.fmax(ga_diag / nq_f, zero))
-    rms_k = cute.math.sqrt(
-        cute.arch.fmax((gk_diag - (sa + sa) * m + nk_f * m * m) / nk_f, zero)
-    )
-    min_rms = Float32(QK_SMOOTHING_MIN_RMS)
-    max_f = Float32(QK_SMOOTHING_MAX_FACTOR)
-    inv_max_f = Float32(1.0 / QK_SMOOTHING_MAX_FACTOR)
-    active = (live != 0) & ((rms_q >= min_rms) | (rms_k >= min_rms))
-    ratio = rms_k / cute.arch.fmax(rms_q, Float32(1.0e-30))
-    d_raw = cute.arch.fmin(cute.arch.fmax(cute.math.sqrt(ratio), inv_max_f), max_f)
-    d = Float32(cutlass.select_(active & (d_raw - d_raw == zero), d_raw, one))
-    d_bits = d.to(BFloat16).bitcast(Uint16)
-    d_q = u2f(d_bits.to(Uint32) << Uint32(16))
-    inv_bits = (one / d_q).to(BFloat16).bitcast(Uint16)
-    d_k = u2f(inv_bits.to(Uint32) << Uint32(16))
+    """Thread tidx < 128: compute smoothing factors via common.expmath.smoothing_factors, publish them into shared
+    arrays (sTau, sD, sE, sE2, sLam) and write the record."""
+    d_bits, d_q, inv_bits, d_k = smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live)
     st.sTau[st.tidx] = d_q
     st.sD[st.tidx] = d_k
     st.sE[st.tidx] = m

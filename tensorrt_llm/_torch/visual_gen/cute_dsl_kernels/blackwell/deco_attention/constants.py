@@ -50,6 +50,9 @@ MXFP8_COMP_CHANNELS = 64
 # MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
 QK_SMOOTHING_MIN_RMS = 1.0e-6
 QK_SMOOTHING_MAX_FACTOR = 32.0
+# Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128].
+TRANSFORM_BYTES = 1024
+TRANSFORM_D, TRANSFORM_INV_D, TRANSFORM_CENTER = 0, 256, 512
 QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 codes
 # The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
 # matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix

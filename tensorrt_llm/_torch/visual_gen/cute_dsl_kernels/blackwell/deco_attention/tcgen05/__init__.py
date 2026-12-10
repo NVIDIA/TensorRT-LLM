@@ -72,11 +72,6 @@ def qk_formats() -> tuple[str, ...]:
     return QK_FORMATS
 
 
-def supports_qk_smoothing() -> bool:
-    """Return whether this family supports fused K-smoothing + RMS Q/K equalization."""
-    return True
-
-
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one token."""
     return 1

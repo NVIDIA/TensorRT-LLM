@@ -1848,9 +1848,8 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
 
     device = require_deco_kernels("fp8")
     if torch.cuda.get_device_capability(device) not in {(10, 0), (10, 3), (10, 7)}:
-        pytest.skip("MXFP8 QK, 256-channel NVFP4, and qk_smoothing require SM100/SM103/SM107.")
+        pytest.skip("MXFP8 QK and 256-channel NVFP4 require SM100/SM103/SM107.")
     assert "mxfp8" in deco_backend.supported_qk_dtypes()
-    assert deco_backend.supports_qk_smoothing()
     for qk_fmt in deco_attention.qk_formats():
         assert _DECO_MAX_COMPENSATION_CHANNELS[qk_fmt] == deco_attention.max_comp_channels(qk_fmt)
     assert deco_attention.max_comp_channels(None) == deco_attention.max_comp_channels("nvfp4")
@@ -2110,3 +2109,49 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             err_off = float((out_ut_off[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             err_on = float((out_ut_on[b : b + 1, :n].float() - refs_out[b]).norm() / refs_out[b].norm())
             assert err_on < 0.5 * err_off, f"untagged b={b} rank={rank}: {err_off} -> {err_on}"
+
+
+def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> None:
+    """Fused qk_smoothing and separate bases work on every supported DeCo GPU family (SM100/103/107
+    and SM120) across all offered PV formats, rank (0, 0) and compensated, tagged and untagged."""
+    device = require_deco_kernels("fp8")
+    num_heads = 2
+    q, k, v = _random_qkv(2, 1032, num_heads, device, q_scale=2.0)
+    q[..., 51] *= 0.02
+    k[..., 51] = k[..., 51] * 8.0 + 120.0
+    lens = (800, 960)
+    mask = torch.arange(q.shape[1], device=device)[None] < torch.tensor(lens, device=device)[:, None]
+    tags = torch.zeros(q.shape[1], dtype=torch.int64, device=device)
+    tags[-128:] = 1
+    refs = [
+        torch.nn.functional.scaled_dot_product_attention(
+            q[b : b + 1, :n].transpose(1, 2).float(),
+            k[b : b + 1, :n].transpose(1, 2).float(),
+            v[b : b + 1, :n].transpose(1, 2).float(),
+        ).transpose(1, 2)
+        for b, n in enumerate(lens)
+    ]
+    for v_dtype in deco_backend.supported_v_dtypes():
+        for rank, basis_kind, use_tags in (
+            ((0, 0), "shared", False),
+            ((32, 32), "separate", True),
+            ((32, 32), "separate", False),
+        ):
+            cfg_off = DeCoQuantAttentionConfig(
+                v_dtype=v_dtype, q_channels=rank[0], k_channels=rank[1], basis=basis_kind
+            )
+            cfg_on = DeCoQuantAttentionConfig(
+                v_dtype=v_dtype,
+                q_channels=rank[0],
+                k_channels=rank[1],
+                basis=basis_kind,
+                qk_smoothing=True,
+            )
+            kw = dict(key_padding_mask=mask, token_tags=tags if use_tags else None)
+            out_off = _backend(num_heads, cfg_off).forward(q, k, v, **kw)
+            out_on = _backend(num_heads, cfg_on).forward(q, k, v, **kw)
+            for b, n in enumerate(lens):
+                assert torch.equal(out_on[b, n:], torch.zeros_like(out_on[b, n:]))
+                err_off = float((out_off[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
+                err_on = float((out_on[b : b + 1, :n].float() - refs[b]).norm() / refs[b].norm())
+                assert err_on < 0.5 * err_off, f"{v_dtype} {rank} {basis_kind} tags={use_tags}: {err_off}->{err_on}"

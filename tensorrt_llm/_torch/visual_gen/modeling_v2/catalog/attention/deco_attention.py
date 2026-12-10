@@ -45,8 +45,6 @@ def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
             f"GPU, whose kernels take qk_dtype in {qk_formats} with v_dtype in {pv_formats}."
         )
-    if recipe.qk_smoothing and not kernels.supports_qk_smoothing():
-        return "DeCo-Attention qk_smoothing is not supported on this GPU."
     try:
         kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=qk_dtype)
     except ValueError as error:

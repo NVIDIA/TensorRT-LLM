@@ -46,7 +46,6 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 |---|---|
 | `pv_formats()` | The PV formats of the current GPU; `NotImplementedError` on a GPU without kernels. |
 | `qk_formats()` | The QK formats of the current GPU (`("nvfp4", "mxfp8")` on `tcgen05`, `("nvfp4",)` on `sm120`). |
-| `supports_qk_smoothing()` | Whether fused K-smoothing + RMS Q/K equalization is supported on the current GPU (`tcgen05`). |
 | `default_rank(qk=None)` | Compensation channels for each of Q and K when `rank=None` on the current GPU and QK format. |
 | `max_comp_channels(qk=None)` | The most compensation channels r_q + r_k of the current GPU for `qk` (NVFP4: 128 on `tcgen05`, 64 on `sm120`; MXFP8: 64 on `tcgen05`). |
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |

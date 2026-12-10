@@ -329,7 +329,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description=(
             "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by "
             "per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation "
-            "and quantization on B200/GB300/Rubin (SM100, SM103, SM107)."
+            "and quantization."
         ),
     )
     q_sample_rate: DeCoSampleRate = Field(

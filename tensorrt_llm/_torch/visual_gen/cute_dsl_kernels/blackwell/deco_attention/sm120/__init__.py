@@ -80,11 +80,6 @@ def qk_formats() -> tuple[str, ...]:
     return (DEFAULT_QK,)
 
 
-def supports_qk_smoothing() -> bool:
-    """Return whether this family supports fused K-smoothing + RMS Q/K equalization."""
-    return False
-
-
 def min_seq_len(pv: str) -> int:
     """Return the shortest sequence of the kernel of PV format pv: one key tile for "fp8", one token for "nvfp4"."""
     return {"fp8": KEY_TILE, "nvfp4": 1}[pv]
@@ -96,11 +91,18 @@ def max_comp_channels(qk: str = DEFAULT_QK) -> int:
 
 
 def _layout(
-    pv: str, b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str
+    pv: str,
+    b: int,
+    s: int,
+    h: int,
+    nsm: int,
+    rank: tuple[int, int],
+    bases: str,
+    qk_smoothing: bool = False,
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
     their bytes."""
-    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases)
+    layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases, qk_smoothing)
     return layout, workspace_bytes(layout)
 
 
@@ -117,9 +119,7 @@ def workspace_size(
 ) -> int:
     """Return the bytes of the workspace of one call of this shape, rank and bases kind with the kernel of PV format
     pv on `device`."""
-    if qk_smoothing:
-        raise ValueError("qk_smoothing is not supported on this GPU family")
-    return _layout(pv, b, s, h, num_sms(device), rank, bases)[1]
+    return _layout(pv, b, s, h, num_sms(device), rank, bases, qk_smoothing)[1]
 
 
 def prepare(
@@ -135,7 +135,7 @@ def prepare(
     """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases)
+    layout, _ = _layout(pv, b, s, h, num_sms(q.device), comp.rank, comp.bases, comp.qk_smoothing)
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
