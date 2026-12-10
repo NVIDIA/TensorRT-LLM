@@ -6,6 +6,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3AttentionRuntime,
     H3SkipSoftmax,
     prims_dense,
     prims_routed,
@@ -229,9 +230,6 @@ def test_vc_denoising_schedule_prefers_runtime_step_over_legacy_metadata(
 ):
     from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import (
         quantization as provider,
-    )
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3AttentionRuntime,
     )
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")

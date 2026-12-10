@@ -20,7 +20,6 @@ _VISUAL_GEN_SERVICES = {
     "checkpoints.WeightLoader",
     "config.DiffusionModelConfig",
     "config.DiffusionPipelineConfig",
-    "config.create_attention_metadata_state",
     "cuda_graph_runner.resolved_extra_key",
     "mapping.VisualGenMapping",
     "models.modeling.BaseDiffusionModel",

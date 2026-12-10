@@ -14,7 +14,9 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    MAX_THOP_WORKSPACES,
     PADDED_ATTENTION,
+    H3AttentionRuntime,
     H3BlockSparseAttention,
     H3CudnnAttention,
     H3CuteFMHAAttention,
@@ -417,10 +419,6 @@ def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(m
         assert resolved == H3SkipSoftmax(6.0, 0.5)
 
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3AttentionRuntime,
-    )
-
     bf16_runtime = H3AttentionRuntime()
     bf16_sol = create_h3_attention(
         _cpu_model_config(
@@ -609,10 +607,6 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
         FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
     )
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts,-prims_ts_block_sparse")
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3AttentionRuntime,
-    )
-
     dense_only_runtime = H3AttentionRuntime()
     dense_only_sol = create_h3_attention(
         _cpu_model_config(
@@ -777,13 +771,6 @@ def test_h3_dense_attention_padding(backend):
 def test_h3_attention_runtime_owns_caches_without_mutating_config_and_cleans_up():
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        MAX_THOP_WORKSPACES,
-        H3AttentionRuntime,
-        H3CudnnAttention,
-        H3FlashInferAttention,
-        H3TrtllmContextAttention,
-    )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
         MiniMaxH3Transformer3DModel,
     )
@@ -880,15 +867,91 @@ def test_h3_attention_runtime_owns_caches_without_mutating_config_and_cleans_up(
     assert not model.attention_runtime.flashinfer_plans
     assert model.attention_runtime.denoise_step is None
 
+    events: list[str] = []
+    orig_runtime_cleanup = model.attention_runtime.cleanup
+
+    def _record_runtime_cleanup() -> None:
+        events.append("attention_runtime")
+        orig_runtime_cleanup()
+
+    model.attention_runtime.cleanup = _record_runtime_cleanup
     w_tmp = model.attention_runtime.get_thop_workspace(torch.device("cpu"), 1, 32)
     w_tmp.scratch = torch.zeros(4)
-    pipeline._profiler = SimpleNamespace(close_window=lambda: None)
-    pipeline.offloader = SimpleNamespace(cleanup=lambda: None)
+    pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
     pipeline._nccl_window_tensor_scope_hooks = []
-    pipeline._cuda_graph_runners = {}
+    pipeline._cuda_graph_runners = {
+        "transformer": SimpleNamespace(
+            _get_pool=lambda: None, clear=lambda: events.append("cuda_graphs")
+        )
+    }
     pipeline.cleanup()
     assert w_tmp.scratch is None
     assert not model.attention_runtime.thop_workspaces
+    assert events == ["profiler", "offloader", "cuda_graphs", "attention_runtime"]
+
+
+@pytest.mark.cpu_only
+def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanup(monkeypatch):
+    import weakref
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        ulysses_attention,
+    )
+
+    class _DummyStream:
+        def __init__(self, device: int) -> None:
+            self.device = device
+
+    created: list[_DummyStream] = []
+
+    def _make_stream(*, device: int) -> _DummyStream:
+        stream = _DummyStream(device)
+        created.append(stream)
+        return stream
+
+    monkeypatch.setattr(ulysses_attention.dist, "get_world_size", lambda _group: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", _make_stream)
+
+    boxed = object()
+    group = SimpleNamespace(boxed=lambda: boxed)
+    vgm = SimpleNamespace(ulysses_size=2, ulysses_group=group)
+    inner = SimpleNamespace(heads_first=False)
+    runtime = H3AttentionRuntime()
+
+    wrapped = ulysses_attention.wrap_parallel_attention(
+        inner, visual_gen_mapping=vgm, async_ulysses=True, runtime=runtime
+    )
+    assert isinstance(wrapped, ulysses_attention.H3UlyssesAttention)
+    assert wrapped._boxed_group is boxed
+    assert wrapped._stream is None
+    assert not runtime.ulysses_streams
+    assert created == []
+
+    stream = wrapped._get_stream()
+    assert stream is runtime.ulysses_streams[0]
+    assert wrapped._get_stream() is stream
+    assert len(created) == 1
+
+    stream_ref = weakref.ref(stream)
+    del stream
+    created.clear()
+    runtime.cleanup()
+    assert not runtime.ulysses_streams
+    assert stream_ref() is None
+
+    recreated = wrapped._get_stream()
+    assert recreated is runtime.ulysses_streams[0]
+    assert len(created) == 1
+
+    standalone = ulysses_attention.wrap_parallel_attention(
+        inner, visual_gen_mapping=vgm, async_ulysses=True, runtime=None
+    )
+    assert isinstance(standalone, ulysses_attention.H3UlyssesAttention)
+    assert standalone._stream is created[-1]
+    assert standalone._get_stream() is created[-1]
 
 
 @pytest.mark.cpu_only
@@ -898,9 +961,6 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(mo
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.visual_gen import sleep as sleep_mod
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-        H3AttentionRuntime,
-    )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
         MiniMaxH3Pipeline,
     )

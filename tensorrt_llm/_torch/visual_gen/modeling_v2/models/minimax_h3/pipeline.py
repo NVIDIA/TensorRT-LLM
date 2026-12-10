@@ -758,6 +758,13 @@ class H3PipelineBase(BasePipeline):
         transformer = getattr(self, "transformer", None)
         return (transformer,) if transformer is not None else ()
 
+    def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
+        super()._publish_denoise_step(denoise_step)
+        for model in self._transformer_variants():
+            runtime = getattr(model, "attention_runtime", None)
+            if runtime is not None:
+                runtime.denoise_step = denoise_step
+
     def _release_attention_runtimes(self) -> None:
         for model in self._transformer_variants():
             cleanup = getattr(model, "cleanup", None)
@@ -765,6 +772,10 @@ class H3PipelineBase(BasePipeline):
                 cleanup()
 
     def cleanup(self) -> None:
+        super().cleanup()
+        device = getattr(self, "_device", None)
+        if device is not None and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
         self._audio_decode_stream = None
         self._release_attention_runtimes()
         vae = getattr(self, "vae", None)
@@ -774,7 +785,6 @@ class H3PipelineBase(BasePipeline):
                 cache = getattr(decoder, attr, None)
                 if isinstance(cache, dict):
                     cache.clear()
-        super().cleanup()
 
     def decode_latents(
         self,
@@ -1032,8 +1042,6 @@ class H3PipelineBase(BasePipeline):
 
         step_check_tensors: list[tuple[int, torch.Tensor]] = []
 
-        total_denoise_steps = len(self.scheduler.timesteps)
-
         def forward_fn(
             video_latents: torch.Tensor,
             extra_stream_latents: dict[str, torch.Tensor],
@@ -1043,9 +1051,6 @@ class H3PipelineBase(BasePipeline):
             extra_tensors: dict[str, torch.Tensor],
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
             del timestep, encoder_hidden_states, extra_tensors
-            runtime = getattr(self.transformer, "attention_runtime", None)
-            if runtime is not None:
-                runtime.denoise_step = (index, total_denoise_steps)
             unique_timesteps, timestep_indices = row_timestep_plan[index]
             transformer_kwargs = dict(
                 hidden_states=(
@@ -1115,10 +1120,6 @@ class H3PipelineBase(BasePipeline):
                     extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
                 )
         finally:
-            for model in self._transformer_variants():
-                runtime = getattr(model, "attention_runtime", None)
-                if runtime is not None:
-                    runtime.denoise_step = None
             adaln_plan = None
             static_context = None
         if step_check_tensors:

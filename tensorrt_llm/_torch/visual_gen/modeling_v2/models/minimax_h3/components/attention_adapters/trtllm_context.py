@@ -80,7 +80,6 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             quant_config=config.quant_config,
             attention_config=config.attention,
             runtime=runtime,
-            attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
 

@@ -61,6 +61,7 @@ def test_importing_flash_attention_4_has_no_env_or_loader_side_effects(monkeypat
     from tensorrt_llm._torch import cute_dsl_utils
 
     calls: list[int] = []
+    compat_calls: list[int] = []
     orig_loader = cute_dsl_utils.load_flash_attn_cute_forward
     orig_fwd = fa4._flash_attn_fwd
     orig_err = fa4._flash_attn_fwd_import_error
@@ -73,14 +74,21 @@ def test_importing_flash_attention_4_has_no_env_or_loader_side_effects(monkeypat
     )
     try:
         reloaded = importlib.reload(fa4)
+        monkeypatch.setattr(
+            reloaded,
+            "_install_flash_attn_tile_scheduler_compatibility",
+            lambda: compat_calls.append(1),
+        )
         assert "FA_DISABLE_2CTA" not in os.environ
         assert reloaded._flash_attn_initialized is False
         assert calls == []
+        assert compat_calls == []
 
         reloaded._ensure_flash_attn_fwd()
         assert os.environ.get("FA_DISABLE_2CTA") == "1"
         assert reloaded._flash_attn_initialized is True
         assert calls == [1]
+        assert compat_calls == [1]
     finally:
         monkeypatch.setattr(cute_dsl_utils, "load_flash_attn_cute_forward", orig_loader)
         fa4.load_flash_attn_cute_forward = orig_loader
@@ -111,3 +119,126 @@ def test_flash_attention_4_caches_lazy_loader_failure(monkeypatch):
             fa4._run_fa4(q, q, q, 0.125, False, None)
         assert exc_info.value.__cause__ is boom
     assert calls == [1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_stage", ["loader", "compat"])
+def test_flash_attention_4_transient_error_does_not_latch_or_publish(monkeypatch, fail_stage):
+    loader_calls: list[int] = []
+    compat_calls: list[int] = []
+    expected_lse = torch.zeros(1, 1, 4)
+
+    def fake_fwd(q, k, v, **kwargs):
+        return q, expected_lse
+
+    def loader():
+        loader_calls.append(1)
+        if fail_stage == "loader" and len(loader_calls) == 1:
+            raise RuntimeError("transient loader failure")
+        return fake_fwd
+
+    def compat():
+        compat_calls.append(1)
+        if fail_stage == "compat" and len(compat_calls) == 1:
+            raise RuntimeError("transient compat failure")
+
+    monkeypatch.setattr(fa4, "load_flash_attn_cute_forward", loader)
+    monkeypatch.setattr(fa4, "_install_flash_attn_tile_scheduler_compatibility", compat)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", None)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd_import_error", None)
+    monkeypatch.setattr(fa4, "_flash_attn_initialized", False)
+
+    q = torch.zeros(1, 4, 1, 64, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match=f"transient {fail_stage} failure"):
+        fa4._run_fa4(q, q, q, 0.125, False, None)
+    assert fa4._flash_attn_fwd is None
+    assert fa4._flash_attn_fwd_import_error is None
+    assert fa4._flash_attn_initialized is False
+
+    out, lse = fa4._run_fa4(q, q, q, 0.125, False, None)
+    assert out is q
+    assert lse is expected_lse
+    assert fa4._flash_attn_fwd is fake_fwd
+    assert fa4._flash_attn_initialized is True
+    assert loader_calls == [1, 1]
+    assert compat_calls == ([1] if fail_stage == "loader" else [1, 1])
+
+
+@pytest.mark.cpu_only
+def test_flash_attention_4_concurrent_first_calls_serialize(monkeypatch):
+    import threading
+
+    loader_calls: list[int] = []
+    compat_calls: list[int] = []
+    loader_entered = threading.Event()
+    release_loader = threading.Event()
+    expected_lse = torch.zeros(1, 1, 4)
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._count_lock = threading.Lock()
+            self._arrivals = 0
+            self.second_waiting = threading.Event()
+
+        def __enter__(self) -> "_TrackingLock":
+            with self._count_lock:
+                self._arrivals += 1
+                if self._arrivals == 2:
+                    self.second_waiting.set()
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            self._lock.release()
+
+    def fake_fwd(q, k, v, **kwargs):
+        return q, expected_lse
+
+    def slow_loader():
+        loader_calls.append(1)
+        loader_entered.set()
+        assert release_loader.wait(timeout=5.0)
+        return fake_fwd
+
+    tracking_lock = _TrackingLock()
+    monkeypatch.setattr(fa4, "_flash_attn_init_lock", tracking_lock)
+    monkeypatch.setattr(fa4, "load_flash_attn_cute_forward", slow_loader)
+    monkeypatch.setattr(
+        fa4,
+        "_install_flash_attn_tile_scheduler_compatibility",
+        lambda: compat_calls.append(1),
+    )
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", None)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd_import_error", None)
+    monkeypatch.setattr(fa4, "_flash_attn_initialized", False)
+
+    q = torch.zeros(1, 4, 1, 64, dtype=torch.bfloat16)
+    results: list[tuple[torch.Tensor, torch.Tensor]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            results.append(fa4._run_fa4(q, q, q, 0.125, False, None))
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    try:
+        t1.start()
+        assert loader_entered.wait(timeout=5.0)
+        t2.start()
+        assert tracking_lock.second_waiting.wait(timeout=5.0)
+    finally:
+        release_loader.set()
+        if t1.is_alive():
+            t1.join(timeout=5.0)
+        if t2.is_alive():
+            t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+    assert len(results) == 2
+    assert all(out is q and lse is expected_lse for out, lse in results)
+    assert loader_calls == [1]
+    assert compat_calls == [1]

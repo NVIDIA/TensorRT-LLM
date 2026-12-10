@@ -34,7 +34,6 @@ class H3AttentionAdapter(Protocol):
 
     heads_first: bool
     accepted_inputs: frozenset[str]
-    needs_metadata_state: bool
     padded_config_description: str | None
 
     @staticmethod
@@ -72,7 +71,6 @@ class H3AdapterBase:
 
     heads_first: ClassVar[bool] = False
     accepted_inputs: ClassVar[frozenset[str]] = frozenset()
-    needs_metadata_state: ClassVar[bool] = False
     padded_config_description: ClassVar[str | None] = None
 
     @staticmethod

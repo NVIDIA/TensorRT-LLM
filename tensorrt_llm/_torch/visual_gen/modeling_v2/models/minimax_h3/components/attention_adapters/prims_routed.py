@@ -128,7 +128,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             head_dim=head_dim,
             recipe=config.attention.quant_attention_config,
             runtime=runtime,
-            attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
             sol_params=sol_params,
         )

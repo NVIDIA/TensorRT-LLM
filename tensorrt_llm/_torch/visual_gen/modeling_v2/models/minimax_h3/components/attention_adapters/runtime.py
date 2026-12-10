@@ -18,8 +18,7 @@ MAX_THOP_WORKSPACES = 4
 class H3AttentionRuntime:
     """Typed runtime caches and streams owned by ``MiniMaxH3Transformer3DModel``.
 
-    Replaces untyped keys previously stored on ``DiffusionModelConfig.attention_metadata_state``
-    and releases all retained GPU scratch buffers, plan caches, cuDNN graphs, and CUDA streams in
+    Releases retained GPU scratch buffers, plan caches, cuDNN graphs, and CUDA streams in
     ``cleanup()``.
     """
 

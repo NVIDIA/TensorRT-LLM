@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import threading
 
 import torch
 
@@ -52,25 +53,37 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
 _flash_attn_fwd = None
 _flash_attn_fwd_import_error = None
 _flash_attn_initialized = False
+_flash_attn_init_lock = threading.Lock()
 
 
 def _ensure_flash_attn_fwd():
     """Load FA4 and install CUTLASS tile-scheduler compatibility lazily on first call."""
     global _flash_attn_fwd, _flash_attn_fwd_import_error, _flash_attn_initialized
-    if _flash_attn_fwd is not None or _flash_attn_fwd_import_error is not None:
+    if (
+        _flash_attn_fwd is not None
+        or _flash_attn_fwd_import_error is not None
+        or _flash_attn_initialized
+    ):
         return _flash_attn_fwd
-    if _flash_attn_initialized:
+    with _flash_attn_init_lock:
+        if (
+            _flash_attn_fwd is not None
+            or _flash_attn_fwd_import_error is not None
+            or _flash_attn_initialized
+        ):
+            return _flash_attn_fwd
+        # FA4 reads this setting when its CuTe interface is first imported.
+        os.environ.setdefault("FA_DISABLE_2CTA", "1")
+        try:
+            fwd = load_flash_attn_cute_forward()
+            _install_flash_attn_tile_scheduler_compatibility()
+        except (AttributeError, ImportError, OSError) as e:
+            _flash_attn_fwd = None
+            _flash_attn_fwd_import_error = e
+        else:
+            _flash_attn_fwd = fwd
+        _flash_attn_initialized = True
         return _flash_attn_fwd
-    _flash_attn_initialized = True
-    # FA4 reads this setting when its CuTe interface is first imported.
-    os.environ.setdefault("FA_DISABLE_2CTA", "1")
-    try:
-        _flash_attn_fwd = load_flash_attn_cute_forward()
-        _install_flash_attn_tile_scheduler_compatibility()
-    except (AttributeError, ImportError, OSError) as e:
-        _flash_attn_fwd = None
-        _flash_attn_fwd_import_error = e
-    return _flash_attn_fwd
 
 
 @torch.compiler.disable
