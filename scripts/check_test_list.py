@@ -1232,12 +1232,14 @@ def verify_qa_test_lists(llm_src):
         os.remove(f"{llm_src}/qa_test.txt")
     except OSError:
         pass
-    # Remove dynamically generated perf tests
-    subprocess.run(f"rm -f {test_qa_path}/*perf*", shell=True, check=True)
+    # Skip top-level performance lists, whose tests are generated dynamically.
+    top_level_lists = glob.glob(f"{test_qa_path}/*.txt") + glob.glob(
+        f"{test_qa_path}/*.yml")
     test_def_files = sorted(
-        glob.glob(f"{test_qa_path}/*.txt") +
-        glob.glob(f"{test_qa_path}/*.yml") +
-        glob.glob(f"{test_qa_path}/functional/**/*.txt", recursive=True) +
+        [
+            path
+            for path in top_level_lists if "perf" not in os.path.basename(path)
+        ] + glob.glob(f"{test_qa_path}/functional/**/*.txt", recursive=True) +
         glob.glob(f"{test_qa_path}/functional/**/*.yml", recursive=True))
     with tempfile.TemporaryDirectory(
             prefix="trtllm-qa-lists-") as text_lists_dir:
