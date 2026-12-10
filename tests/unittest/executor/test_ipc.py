@@ -425,6 +425,60 @@ class TestIpcBasics:
         """A LINGER chosen by the caller is not replaced by the close default."""
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
+    def test_socket_options_hold_for_a_peer_accepted_after_the_bind(self):
+        """socket_options hold for every peer that the server accepts after its bind.
+
+        The queue sets them after its unlimited high-water marks and before it binds: a frame
+        within MAXMSGSIZE is queued, and a peer that sends a larger one is disconnected before
+        the frame is queued.
+        """
+        from queue import Empty
+
+        from zmq.utils.monitor import recv_monitor_message
+
+        limit = 64
+        server = ZeroMqQueue(
+            is_server=True,
+            name="test_options_server",
+            socket_options={zmq.RCVHWM: 1, zmq.MAXMSGSIZE: limit},
+        )
+        monitor = server.socket.get_monitor_socket(zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
+        client = ZeroMqQueue(address=server.address, is_server=False, name="test_options_client")
+        peer_context = zmq.Context()
+        peer = peer_context.socket(zmq.PAIR)
+
+        def wait_for(event: int) -> None:
+            while monitor.poll(timeout=5000):
+                if recv_monitor_message(monitor)["event"] == event:
+                    return
+            pytest.fail(f"no socket event {event} within 5 s")
+
+        try:
+            assert server.socket.getsockopt(zmq.RCVHWM) == 1
+            assert server.socket.getsockopt(zmq.MAXMSGSIZE) == limit
+            client.put(1)  # a few pickled bytes and the 32-byte HMAC
+            assert server.get(timeout=5) == 1
+            client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            wait_for(zmq.EVENT_DISCONNECTED)
+            # A peer the server accepts only now, with a frame one byte over the limit.
+            peer.connect(server.address[0])
+            wait_for(zmq.EVENT_ACCEPTED)
+            peer.send(b"\0" * (limit + 1))
+            wait_for(zmq.EVENT_DISCONNECTED)
+            with pytest.raises(Empty):
+                server.get(timeout=0)
+        finally:
+            peer.close(linger=0)
+            peer_context.term()
+            if client.socket is not None:
+                client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            server.socket.disable_monitor()
+            monitor.close(linger=0)
+            server.socket.setsockopt(zmq.LINGER, 0)
+            server.close()
+
 
 class TestIpcAsyncBasics:
     """Test asynchronous IPC operations."""
