@@ -1,10 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
 import torch
 import torch.distributed as dist
 
 from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
+
+if TYPE_CHECKING:
+    from .attention_adapters.runtime import H3AttentionRuntime
+
+
+class _UlyssesMapping(Protocol):
+    @property
+    def ulysses_size(self) -> int: ...
+
+    @property
+    def ulysses_group(self) -> Any: ...
+
+
+_TInner = TypeVar("_TInner")
 
 
 class H3UlyssesAttention:
@@ -12,11 +31,29 @@ class H3UlyssesAttention:
 
     heads_first = False
 
-    def __init__(self, inner, group, stream=None, *, runtime=None, async_ulysses=False):
+    def __init__(
+        self,
+        inner: Any,
+        group: Any,
+        stream: torch.cuda.Stream | None = None,
+        *,
+        runtime: H3AttentionRuntime | None = None,
+        async_ulysses: bool = False,
+    ) -> None:
+        """Initialize Ulysses sequence-to-head wrapper around an H3 attention adapter.
+
+        Args:
+            inner: Underlying local-head attention adapter.
+            group: Ulysses process group for sequence/head all-to-all collectives.
+            stream: Optional dedicated CUDA stream for async Ulysses transfers.
+            runtime: Optional shared ``H3AttentionRuntime`` providing reusable async-Ulysses
+                streams released on ``cleanup()``.
+            async_ulysses: Whether to overlap Q/K/V all-to-all transfers asynchronously.
+        """
         self.inner = inner
         self.group = group
         self.size = dist.get_world_size(group)
-        self.inner_heads_first = inner.heads_first
+        self.inner_heads_first: bool = inner.heads_first
         self._runtime = runtime
         self._stream = stream
         if async_ulysses or stream is not None:
@@ -29,17 +66,31 @@ class H3UlyssesAttention:
             raise RuntimeError("Async Ulysses attention requires a CUDA stream or runtime.")
         return self._runtime.get_ulysses_stream()
 
-    def _output(self, out, batch, seq):
+    def _output(self, out: torch.Tensor, batch: int, seq: int) -> torch.Tensor:
         if self.inner_heads_first:
             out = out.transpose(1, 2)
         out = out.reshape(batch, seq, self.inner.num_heads, self.inner.head_dim).contiguous()
         return exchange_shards(out, self.group, scatter_dim=1, gather_dim=2)
 
-    def _run(self, q, k, v, batch, seq, kwargs):
+    def _run(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        batch: int,
+        seq: int,
+        kwargs: dict[str, Any],
+    ) -> torch.Tensor:
         kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
         return self._output(self.inner.forward(q=q, k=k, v=v, **kwargs), batch, seq)
 
-    def forward(self, q, k, v, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         batch, local_rows = q.shape[:2]
         seq = local_rows * self.size
         if self.inner.support_fused_qkv():
@@ -69,7 +120,13 @@ class H3UlyssesAttention:
             done.record()
         torch.cuda.current_stream().wait_event(done)
 
-    def forward_async(self, compute_q, compute_k, compute_v, **kwargs):
+    def forward_async(
+        self,
+        compute_q: Callable[[], torch.Tensor],
+        compute_k: Callable[[], torch.Tensor],
+        compute_v: Callable[[], torch.Tensor],
+        **kwargs: Any,
+    ) -> torch.Tensor:
         v = self._push(compute_v())
         q = self._push(compute_q())
         k = self._push(compute_k())
@@ -80,7 +137,22 @@ class H3UlyssesAttention:
         return self._run(q, k, v, batch, self.size * rows, kwargs)
 
 
-def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, runtime=None):
+def wrap_parallel_attention(
+    inner: _TInner,
+    *,
+    visual_gen_mapping: _UlyssesMapping | None,
+    async_ulysses: bool,
+    runtime: H3AttentionRuntime | None = None,
+) -> _TInner | H3UlyssesAttention:
+    """Wrap an H3 attention adapter with Ulysses parallelism when ``ulysses_size > 1``.
+
+    Args:
+        inner: Local-head H3 attention adapter to wrap.
+        visual_gen_mapping: Optional parallel mapping providing ``ulysses_size`` and
+            ``ulysses_group``.
+        async_ulysses: Whether to enable overlapped async-Ulysses all-to-all transfers.
+        runtime: Optional shared ``H3AttentionRuntime`` owning the async-Ulysses CUDA stream.
+    """
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
     if async_ulysses:

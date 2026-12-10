@@ -63,7 +63,7 @@ class H3FlashInferAttention(H3AdapterBase):
         head_dim: int,
         runtime: H3AttentionRuntime | None = None,
     ) -> None:
-        """Initialize FlashInfer prefill attention and its model-owned plan cache."""
+        """Initialize FlashInfer prefill attention and its shared FlashInfer state."""
         from .....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
@@ -77,7 +77,7 @@ class H3FlashInferAttention(H3AdapterBase):
         self.runner = FlashInferPrefillRunner(
             num_heads=num_heads,
             head_dim=head_dim,
-            plan_cache=self.runtime.flashinfer_plans,
+            plan_cache=self.runtime.flashinfer_state,
         )
 
     def forward(

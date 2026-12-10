@@ -720,6 +720,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
     Args:
         model_config: VisualGen configuration containing the checkpoint
             architecture, dtype, distributed mapping, and loading settings.
+        attention_cls: Optional trunk attention class overriding ``MiniMaxH3Attention``.
+        attention_runtime: Optional pipeline-owned ``H3AttentionRuntime`` shared across
+            transformer blocks and variants; creates a local runtime when omitted.
     """
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
@@ -733,6 +736,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         model_config: DiffusionModelConfig,
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__(model_config)
         padding = key_padding(model_config.attention)
@@ -861,7 +865,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
         self.rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim, rope_theta)
 
-        self.attention_runtime = H3AttentionRuntime()
+        self.attention_runtime = (
+            attention_runtime if attention_runtime is not None else H3AttentionRuntime()
+        )
         self.token_refiner = MiniMaxH3TokenRefiner(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
@@ -908,7 +914,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self.apply_quant_config_exclude_modules()
 
     def cleanup(self) -> None:
-        """Release model-owned attention workspaces, plan caches, graphs, and CUDA streams."""
+        """Release attention workspaces, plan caches, cuDNN graphs, and CUDA streams."""
         self.attention_runtime.cleanup()
 
     # Family Linears that fuse several checkpoint Linears, and the checkpoint names the

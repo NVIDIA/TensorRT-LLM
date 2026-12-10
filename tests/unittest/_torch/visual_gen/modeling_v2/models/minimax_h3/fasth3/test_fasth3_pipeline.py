@@ -208,6 +208,7 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert config.attention.sparse_attention_config.vsa_sparsity == expected_sparsity
     assert config.primary_model_config.attention == config.attention
     assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
     assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
 
     assert "fastvideo_inference" not in config.extra_attrs
@@ -297,4 +298,5 @@ def test_fasth3_configure_checkpoint_accepts_quantized_trtllm_vsa(
     assert type(config.attention.quant_attention_config).__name__ == expected_type
     assert resolve_h3_attention_cls(config.attention) is H3PrimsRoutedAttention
     assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
     assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")

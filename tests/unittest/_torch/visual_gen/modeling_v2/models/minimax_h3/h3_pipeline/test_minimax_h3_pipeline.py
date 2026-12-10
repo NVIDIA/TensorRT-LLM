@@ -254,10 +254,12 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
     )
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
+    shared_runtime = H3AttentionRuntime()
+    pipeline.attention_runtime = shared_runtime
     quantized = pipeline.transformer
     bf16 = _FakeMiniMaxH3Transformer()
-    quantized.attention_runtime = H3AttentionRuntime()
-    bf16.attention_runtime = H3AttentionRuntime()
+    quantized.attention_runtime = shared_runtime
+    bf16.attention_runtime = shared_runtime
 
     observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
     observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
@@ -295,6 +297,7 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
             num_inference_steps=4,
         )
         assert pipeline.transformer is quantized
+        assert pipeline.attention_runtime.denoise_step is None
         assert quantized.attention_runtime.denoise_step is None
         assert bf16.attention_runtime.denoise_step is None
 

@@ -119,7 +119,7 @@ def trim_host_prefix(
 
 
 class H3TrtllmAttentionBase(H3AdapterBase):
-    """Shared head geometry, owned runtime resources, and host-prefix padding delivery for TRTLLM adapters."""
+    """Shared head geometry, runtime resource handle, and host-prefix padding delivery for TRTLLM adapters."""
 
     @classmethod
     def padding_delivery(cls, attention_config: AttentionConfig) -> H3PaddingDelivery:
@@ -153,9 +153,9 @@ class H3TrtllmAttentionBase(H3AdapterBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            runtime: Model-owned ``H3AttentionRuntime`` holding workspaces and plan caches.
-            attention_metadata_state: Optional legacy state dict used only as a read-only
-                ``denoise_step`` fallback when direct callers do not pass a runtime step.
+            runtime: Shared ``H3AttentionRuntime`` holding workspaces and plan caches.
+            attention_metadata_state: Optional metadata dict stored on ``self.metadata_state``
+                for subclass compatibility (e.g. ``H3PrimsDenseAttention``).
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
         """

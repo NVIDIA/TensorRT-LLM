@@ -119,8 +119,8 @@ def create_h3_attention(
         head_dim: Per-head channel width.
         layer_idx: Transformer block index.
         module_name: Layer path relative to the transformer component.
-        runtime: Model-owned ``H3AttentionRuntime`` holding shared GPU workspaces, plans, and
-            cuDNN graphs; when omitted, a local runtime instance is created.
+        runtime: Shared ``H3AttentionRuntime`` holding GPU workspaces, plans, and cuDNN graphs;
+            when omitted, a local runtime instance is created.
     """
     attention = config.attention
     recipe = attention.quant_attention_config
@@ -137,7 +137,7 @@ def create_h3_attention(
             f"quant={type(recipe).__name__ if recipe is not None else None}, "
             f"sparse={sparse.algorithm if sparse is not None else None!r}"
         )
-    owned_runtime = runtime if runtime is not None else H3AttentionRuntime()
+    runtime = runtime if runtime is not None else H3AttentionRuntime()
     schedule = _scheduled_sparse_spec(attention.sparse_attention_config)
     if schedule is not None:
         dense_layers, disabled_until = schedule
@@ -155,7 +155,7 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
-                runtime=owned_runtime,
+                runtime=runtime,
             )
             if dense_only:
                 return dense_child
@@ -166,7 +166,7 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
-                runtime=owned_runtime,
+                runtime=runtime,
             )
             return H3ScheduledSparseAttention(
                 dense=dense_child,
@@ -179,5 +179,5 @@ def create_h3_attention(
         head_dim=head_dim,
         layer_idx=layer_idx,
         module_name=module_name,
-        runtime=owned_runtime,
+        runtime=runtime,
     )

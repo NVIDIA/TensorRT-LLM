@@ -113,9 +113,9 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             recipe: Per-tensor FP8 or VC quantization configuration.
-            runtime: Model-owned ``H3AttentionRuntime`` holding dense plans and ``denoise_step``.
-            attention_metadata_state: Optional legacy state dict used only as a read-only
-                ``denoise_step`` fallback when ``runtime.denoise_step`` is unset.
+            runtime: Shared ``H3AttentionRuntime`` holding dense plans and ``denoise_step``.
+            attention_metadata_state: Optional metadata dict used as a read-only ``denoise_step``
+                fallback when ``runtime.denoise_step`` is ``None``.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             sparse_params: Optional resolved skip-softmax schedule; rejected because dense PrimTS

@@ -32,7 +32,7 @@ from .attention_adapters.dispatch import create_h3_attention
 from .attention_adapters.runtime import H3AttentionRuntime
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
-from .ulysses_attention import wrap_parallel_attention
+from .ulysses_attention import H3UlyssesAttention, wrap_parallel_attention
 
 
 class QKVMode(str, Enum):
@@ -378,6 +378,7 @@ class MiniMaxH3Attention(nn.Module):
                 "token_tags": token_tags,
             },
         )
+        assert isinstance(self.attn, H3UlyssesAttention)
         out_4d = self.attn.forward_async(
             compute_q,
             compute_k,

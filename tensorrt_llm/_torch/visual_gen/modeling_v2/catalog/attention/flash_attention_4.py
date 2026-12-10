@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-import threading
 
 import torch
 
@@ -50,50 +49,24 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
     work_tile_info.is_valid_tile = property(is_valid_tile)
 
 
-_flash_attn_fwd = None
+# FA4 reads this setting when its CuTe interface is first imported.
+os.environ.setdefault("FA_DISABLE_2CTA", "1")
 _flash_attn_fwd_import_error = None
-_flash_attn_initialized = False
-_flash_attn_init_lock = threading.Lock()
-
-
-def _ensure_flash_attn_fwd():
-    """Load FA4 and install CUTLASS tile-scheduler compatibility lazily on first call."""
-    global _flash_attn_fwd, _flash_attn_fwd_import_error, _flash_attn_initialized
-    if (
-        _flash_attn_fwd is not None
-        or _flash_attn_fwd_import_error is not None
-        or _flash_attn_initialized
-    ):
-        return _flash_attn_fwd
-    with _flash_attn_init_lock:
-        if (
-            _flash_attn_fwd is not None
-            or _flash_attn_fwd_import_error is not None
-            or _flash_attn_initialized
-        ):
-            return _flash_attn_fwd
-        # FA4 reads this setting when its CuTe interface is first imported.
-        os.environ.setdefault("FA_DISABLE_2CTA", "1")
-        try:
-            fwd = load_flash_attn_cute_forward()
-            _install_flash_attn_tile_scheduler_compatibility()
-        except (AttributeError, ImportError, OSError) as e:
-            _flash_attn_fwd = None
-            _flash_attn_fwd_import_error = e
-        else:
-            _flash_attn_fwd = fwd
-        _flash_attn_initialized = True
-        return _flash_attn_fwd
+try:
+    _flash_attn_fwd = load_flash_attn_cute_forward()
+    _install_flash_attn_tile_scheduler_compatibility()
+except (AttributeError, ImportError, OSError) as e:
+    _flash_attn_fwd = None
+    _flash_attn_fwd_import_error = e
 
 
 @torch.compiler.disable
 def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
-    fwd = _ensure_flash_attn_fwd()
-    if fwd is None:
+    if _flash_attn_fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
-    output, lse, *_ = fwd(
+    output, lse, *_ = _flash_attn_fwd(
         q,
         k,
         v,

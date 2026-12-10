@@ -38,6 +38,7 @@ from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
 from .components.attention_adapters import resolve_h3_attention_cls
+from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -149,6 +150,7 @@ class H3PipelineBase(BasePipeline):
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
+        self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -751,25 +753,27 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
-    def _transformer_variants(self) -> tuple[object, ...]:
-        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
-        if "transformer" in dispatchers:
-            return tuple(dispatchers["transformer"].variants.values())
-        transformer = getattr(self, "transformer", None)
-        return (transformer,) if transformer is not None else ()
+    def _iter_attention_runtimes(self) -> Iterator[H3AttentionRuntime]:
+        seen: set[int] = set()
+        runtime = getattr(self, "attention_runtime", None)
+        if runtime is not None:
+            seen.add(id(runtime))
+            yield runtime
+        if getattr(self, "transformer", None) is not None:
+            for _, model in self.transformer_quant_models():
+                model_runtime = getattr(model, "attention_runtime", None)
+                if model_runtime is not None and id(model_runtime) not in seen:
+                    seen.add(id(model_runtime))
+                    yield model_runtime
 
     def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
         super()._publish_denoise_step(denoise_step)
-        for model in self._transformer_variants():
-            runtime = getattr(model, "attention_runtime", None)
-            if runtime is not None:
-                runtime.denoise_step = denoise_step
+        for runtime in self._iter_attention_runtimes():
+            runtime.denoise_step = denoise_step
 
     def _release_attention_runtimes(self) -> None:
-        for model in self._transformer_variants():
-            cleanup = getattr(model, "cleanup", None)
-            if callable(cleanup):
-                cleanup()
+        for runtime in self._iter_attention_runtimes():
+            runtime.cleanup()
 
     def cleanup(self) -> None:
         super().cleanup()

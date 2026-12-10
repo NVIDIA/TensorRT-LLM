@@ -57,7 +57,7 @@ class H3CudnnAttention(H3AdapterBase):
         head_dim: int,
         runtime: H3AttentionRuntime | None = None,
     ) -> None:
-        """Initialize cuDNN dense SDPA attention and its model-owned graph cache."""
+        """Initialize cuDNN dense SDPA attention and its shared graph cache."""
         from .....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)

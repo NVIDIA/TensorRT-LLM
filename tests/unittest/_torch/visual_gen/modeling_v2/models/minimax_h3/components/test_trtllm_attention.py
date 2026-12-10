@@ -410,8 +410,23 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     assert not torch.equal(cute_sparse_out, cute_dense_out)
 
 
-def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up():
+def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
     """Bounded workspace LRU keeps GPU allocation steady across sequence lengths and releases on cleanup."""
+
+    def _retained_scratch_bytes(rt: H3AttentionRuntime) -> int:
+        return sum(
+            ws.scratch.numel() * ws.scratch.element_size()
+            for ws in rt.thop_workspaces.values()
+            if ws.scratch is not None
+        )
+
+    def _make_qkv(seq_len: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        q = torch.randn(1, seq_len, 32, 128, device=device, dtype=torch.bfloat16, generator=gen)
+        k = torch.randn(1, seq_len, 32, 128, device=device, dtype=torch.bfloat16, generator=gen)
+        v = torch.randn(1, seq_len, 32, 128, device=device, dtype=torch.bfloat16, generator=gen)
+        return q, k, v
+
     device = torch.device("cuda", torch.cuda.current_device())
     recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
@@ -425,9 +440,7 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up():
     attn = H3TrtllmContextAttention(
         num_heads=32, head_dim=128, runtime=warmup_runtime, attention_config=attn_config
     )
-    q_warm = torch.randn(1, 256, 32, 128, device=device, dtype=torch.bfloat16)
-    k_warm = torch.randn_like(q_warm)
-    v_warm = torch.randn_like(q_warm)
+    q_warm, k_warm, v_warm = _make_qkv(256, seed=0)
     out_warm = attn.forward(q_warm, k_warm, v_warm, batch_size=1, seq_len=256)
     assert torch.isfinite(out_warm).all()
     del q_warm, k_warm, v_warm, out_warm
@@ -441,28 +454,79 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up():
 
     lengths = [3072 + 16 * i for i in range(MAX_THOP_WORKSPACES + 4)]
     first_ws = None
+    second_ws = None
+    first_out_cpu: torch.Tensor | None = None
     retained_after_cap = 0
+    retained_scratch_after_cap = 0
+
     for idx, seq_len in enumerate(lengths):
-        q = torch.randn(1, seq_len, 32, 128, device=device, dtype=torch.bfloat16)
-        k = torch.randn_like(q)
-        v = torch.randn_like(q)
+        q, k, v = _make_qkv(seq_len, seed=100 + idx)
         out = attn.forward(q, k, v, batch_size=1, seq_len=seq_len)
         assert torch.isfinite(out).all()
+        if idx == 0:
+            first_out_cpu = out.cpu()
         del q, k, v, out
         torch.cuda.synchronize()
         assert len(runtime.thop_workspaces) <= MAX_THOP_WORKSPACES
         if idx == 0:
             first_ws = runtime.thop_workspaces[(device, 1, lengths[0])]
+        elif idx == 1:
+            second_ws = runtime.thop_workspaces[(device, 1, lengths[1])]
         if idx == MAX_THOP_WORKSPACES - 1:
             retained_after_cap = torch.cuda.memory_allocated()
+            retained_scratch_after_cap = _retained_scratch_bytes(runtime)
+            # Revisit lengths[0] so move_to_end makes lengths[1] the LRU entry.
+            q0, k0, v0 = _make_qkv(lengths[0], seed=100)
+            out0 = attn.forward(q0, k0, v0, batch_size=1, seq_len=lengths[0])
+            assert first_out_cpu is not None
+            torch.testing.assert_close(out0.cpu(), first_out_cpu, rtol=0, atol=0)
+            del q0, k0, v0, out0
+            torch.cuda.synchronize()
+            assert list(runtime.thop_workspaces.keys())[-1] == (device, 1, lengths[0])
+            assert runtime.thop_workspaces[(device, 1, lengths[0])] is first_ws
+        elif idx == MAX_THOP_WORKSPACES:
+            assert second_ws is not None and second_ws.scratch is None
+            assert (device, 1, lengths[1]) not in runtime.thop_workspaces
+            assert first_ws is not None and first_ws.scratch is not None
+            assert (device, 1, lengths[0]) in runtime.thop_workspaces
 
     steady_bytes = torch.cuda.memory_allocated()
+    steady_scratch_bytes = _retained_scratch_bytes(runtime)
     assert len(runtime.thop_workspaces) == MAX_THOP_WORKSPACES
     assert retained_after_cap - baseline_bytes > 50 * 1024 * 1024
+    assert retained_scratch_after_cap > 50 * 1024 * 1024
     assert first_ws is not None and first_ws.scratch is None
+    assert (device, 1, lengths[0]) not in runtime.thop_workspaces
+    assert steady_scratch_bytes <= int(retained_scratch_after_cap * 1.25)
     assert steady_bytes <= baseline_bytes + int((retained_after_cap - baseline_bytes) * 1.25)
+
+    # Revisiting an evicted length reallocates cleanly and matches both the prior run and SDPA.
+    q_revisit, k_revisit, v_revisit = _make_qkv(lengths[0], seed=100)
+    revisited_out = attn.forward(q_revisit, k_revisit, v_revisit, batch_size=1, seq_len=lengths[0])
+    assert first_out_cpu is not None
+    torch.testing.assert_close(revisited_out.cpu(), first_out_cpu, rtol=0, atol=0)
+    expected = (
+        F.scaled_dot_product_attention(
+            q_revisit.transpose(1, 2).float(),
+            k_revisit.transpose(1, 2).float(),
+            v_revisit.transpose(1, 2).float(),
+        )
+        .transpose(1, 2)
+        .flatten(2)
+    )
+    cos_sim = F.cosine_similarity(
+        revisited_out.float().reshape(-1), expected.reshape(-1), dim=0
+    ).item()
+    assert cos_sim > 0.99
+    revisited_ws = runtime.thop_workspaces[(device, 1, lengths[0])]
+    assert revisited_ws is not first_ws and revisited_ws.scratch is not None
+    assert len(runtime.thop_workspaces) == MAX_THOP_WORKSPACES
+    del q_revisit, k_revisit, v_revisit, revisited_out, expected
+    torch.cuda.synchronize()
 
     runtime.cleanup()
     torch.cuda.synchronize()
     assert len(runtime.thop_workspaces) == 0
+    assert _retained_scratch_bytes(runtime) == 0
+    assert revisited_ws.scratch is None
     assert torch.cuda.memory_allocated() <= baseline_bytes + 1 * 1024 * 1024

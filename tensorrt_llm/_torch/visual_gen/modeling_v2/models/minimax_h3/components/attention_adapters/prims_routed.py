@@ -150,8 +150,8 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            runtime: Model-owned ``H3AttentionRuntime`` holding block-sparse plans.
-            attention_metadata_state: Optional legacy state dict (not mutated).
+            runtime: Shared ``H3AttentionRuntime`` holding block-sparse plans.
+            attention_metadata_state: Optional compatibility metadata dict (unused).
             recipe: Optional per-tensor FP8 or Sage quantization configuration.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.

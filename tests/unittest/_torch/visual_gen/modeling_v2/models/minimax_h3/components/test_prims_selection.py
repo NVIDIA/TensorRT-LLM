@@ -226,8 +226,8 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
 
 
 def test_vc_denoising_schedule_prefers_runtime_step_over_legacy_metadata(
-    monkeypatch, prims_available
-):
+    monkeypatch: pytest.MonkeyPatch, prims_available: None
+) -> None:
     from tensorrt_llm._torch.attention.backends.prims_ts.vc_attention import (
         quantization as provider,
     )
