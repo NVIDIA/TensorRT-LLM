@@ -1983,10 +1983,73 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         min_phase_two = proxy.requests[-1]
         assert isinstance(min_phase_two, GenerationRequest)
         assert min_phase_two.prompt_token_ids == [1, 28, 11, 12, 13]
-        proxy.respond(min_phase_two.id, [20], FinishReason.END_ID)
-        assert min_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20]
+        assert min_phase_two.sampling_params.min_tokens == 1
+        proxy.respond(min_phase_two.id, [20], FinishReason.NOT_FINISHED)
+        proxy.respond(min_phase_two.id, [2], FinishReason.END_ID)
+        assert min_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20, 2]
 
-        # 4. Multi-token stop sequence spanning prompt boundary matches on synthesized token
+        # 4. Synthesized EOS (end_id=2) stops immediately with zero phase-two submissions.
+        eos_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [2, 13]),
+            ),
+        )
+        eos_res = proxy.submit(eos_req)
+        before_eos = len(proxy.requests)
+        proxy.respond(eos_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(eos_req.id, [99], FinishReason.CANCELLED)
+        assert len(proxy.requests) == before_eos + 1  # cancel only, no phase 2
+        eos_done = eos_res.result(timeout=2)
+        assert eos_done.outputs[0].finish_reason == "stop"
+        assert eos_done.outputs[0].token_ids == [11, 2]
+
+        # 5. ignore_eos=True disables synthesized stop sequences just like the worker.
+        ig_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                ignore_eos=True,
+                stop_token_ids=[12],
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        ig_res = proxy.submit(ig_req)
+        proxy.respond(ig_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(ig_req.id, [99], FinishReason.CANCELLED)
+        ig_phase_two = proxy.requests[-1]
+        assert isinstance(ig_phase_two, GenerationRequest)
+        assert ig_phase_two.prompt_token_ids == [1, 28, 11, 12, 13]
+        proxy.respond(ig_phase_two.id, [20, 21], FinishReason.LENGTH)
+        assert ig_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20, 21]
+
+        # 6. Below min_tokens, single-token stop_token_ids=[12] is skipped while multi-token
+        # stop [11, 12] still triggers and trims both tokens.
+        mt_sp = SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            min_tokens=4,
+            stop_token_ids=[12],
+            include_stop_str_in_output=False,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+        )
+        mt_sp._stop_word_ids = [[11, 12]]
+        mt_sp.stop = ["pair_stop"]
+        mt_req = GenerationRequest([1, 28], sampling_params=mt_sp)
+        mt_res = proxy.submit(mt_req)
+        before_mt = len(proxy.requests)
+        proxy.respond(mt_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(mt_req.id, [99], FinishReason.CANCELLED)
+        assert len(proxy.requests) == before_mt + 1  # cancel only, no phase 2
+        mt_done = mt_res.result(timeout=2)
+        assert mt_done.outputs[0].finish_reason == "stop"
+        assert mt_done.outputs[0].stop_reason == "pair_stop"
+        assert mt_done.outputs[0].token_ids == []
+
+        # 7. Multi-token stop sequence spanning prompt boundary matches on synthesized token
         # for both include_stop_str_in_output=False and True.
         for span_include_stop in (False, True):
             span_sp = SamplingParams(

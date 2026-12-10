@@ -131,7 +131,7 @@ class ZmqControlClient:
             try:
                 callback()
             except BaseException as exc:  # noqa: BLE001 - isolate caller callbacks
-                logger.error(f"Control completion callback failed: {exc}")
+                logger.error("Control completion callback failed (%s)", type(exc).__name__)
 
     def _ensure_completion_thread_locked(self) -> None:
         if self._completion_thread is None:

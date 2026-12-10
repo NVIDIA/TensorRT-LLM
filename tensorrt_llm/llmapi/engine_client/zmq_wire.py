@@ -103,13 +103,15 @@ def _match_synthesized_stop(
     prefix_len: int = 0,
     available_tokens: int | None = None,
 ) -> tuple[list[int], object | None]:
-    end_id = None if getattr(sp, "ignore_eos", False) else getattr(sp, "end_id", None)
+    ignore_eos = bool(getattr(sp, "ignore_eos", False))
+    end_id = None if ignore_eos else getattr(sp, "end_id", None)
     stop_words: list[list[int]] = []
-    if getattr(sp, "stop_token_ids", None):
-        stop_words.extend([[int(t)] for t in sp.stop_token_ids])
-    stop_word_ids = getattr(sp, "_stop_word_ids", None)
-    if stop_word_ids:
-        stop_words.extend([list(seq) for seq in stop_word_ids if seq])
+    if not ignore_eos:
+        if getattr(sp, "stop_token_ids", None):
+            stop_words.extend([[int(t)] for t in sp.stop_token_ids])
+        stop_word_ids = getattr(sp, "_stop_word_ids", None)
+        if stop_word_ids:
+            stop_words.extend([list(seq) for seq in stop_word_ids if seq])
     min_tokens = getattr(sp, "min_tokens", None) or 0
     max_stop_len = max((len(seq) for seq in stop_words), default=1)
     prompt_tail = list(prompt_token_ids[-(max_stop_len - 1) :]) if max_stop_len > 1 else []

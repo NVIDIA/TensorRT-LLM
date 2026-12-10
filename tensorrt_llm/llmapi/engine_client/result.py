@@ -566,9 +566,12 @@ class GenerationResultBase:
             elif finish_reasons[src_idx] == tllm.FinishReason.STOP_WORDS:
                 output.finish_reason = 'stop'
                 prompt_ids = getattr(self, "prompt_token_ids", None)
+                min_tokens = self.sampling_params.min_tokens or 0
                 for stop_reason, stop_ids in self.sampling_params._get_stop_reasons_and_words(
                 ):
                     if not stop_ids:
+                        continue
+                    if len(stop_ids) == 1 and output.length - 1 < min_tokens:
                         continue
                     trim_len = 0
                     if output.length >= len(stop_ids) and output.token_ids[

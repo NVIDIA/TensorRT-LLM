@@ -1570,6 +1570,10 @@ def test_control_completion_thread_survives_base_exception_callback(
     live_control: tuple[_Worker, str, bytes, ZmqControlClient],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    class _UnprintableExit(BaseException):
+        def __str__(self) -> str:
+            raise ValueError("broken __str__")
+
     worker, addr, key, _ = live_control
     started, release = threading.Event(), threading.Event()
 
@@ -1581,17 +1585,20 @@ def test_control_completion_thread_survives_base_exception_callback(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        (first,) = proxy.collective_rpc(
-            "sleep", kwargs={"sleep_tags": ["kv_cache"]}, non_block=True
-        )
-        assert started.wait(2)
-        first.add_done_callback(lambda _: (_ for _ in ()).throw(SystemExit(1)))
-        release.set()
-        assert first.result(timeout=2) is None
-        (second,) = proxy.collective_rpc(
-            "wakeup", kwargs={"wakeup_tags": ["kv_cache"]}, non_block=True
-        )
-        assert second.result(timeout=2) is None
+        for exc_cls in (SystemExit, _UnprintableExit):
+            started.clear()
+            release.clear()
+            (first,) = proxy.collective_rpc(
+                "sleep", kwargs={"sleep_tags": ["kv_cache"]}, non_block=True
+            )
+            assert started.wait(2)
+            first.add_done_callback(lambda _, cls=exc_cls: (_ for _ in ()).throw(cls(1)))
+            release.set()
+            assert first.result(timeout=2) is None
+            (second,) = proxy.collective_rpc(
+                "wakeup", kwargs={"wakeup_tags": ["kv_cache"]}, non_block=True
+            )
+            assert second.result(timeout=2) is None
     finally:
         release.set()
         proxy.shutdown()
@@ -1621,6 +1628,7 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
 ) -> None:
     from copy import copy
 
+    from tensorrt_llm.executor.logprobs import Logprob
     from tensorrt_llm.llmapi.engine_client import postproc_worker
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
@@ -1633,10 +1641,14 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
         )
         stream_res = proxy.submit(stream_req)
         public_stream = RequestOutput._from_generation_result(stream_res)
+        lp1 = {97: Logprob(logprob=-0.1, rank=1)}
+        lp2 = {98: Logprob(logprob=-0.2, rank=2)}
+        lp3 = {99: Logprob(logprob=-0.3, rank=3)}
+        lp4 = {100: Logprob(logprob=-0.4, rank=1)}
         for tokens, lps, final in (
-            ([97], [{97: -0.1}], False),
-            ([98, 99], [{98: -0.2}, {99: -0.3}], False),
-            ([100], [{100: -0.4}], True),
+            ([97], [lp1], False),
+            ([98, 99], [lp2, lp3], False),
+            ([100], [lp4], True),
         ):
             proxy.result_queue.put(
                 ZmqStepResponse(
@@ -1661,6 +1673,14 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
             out.text = out.text[::-1]
             return out
 
+        def reverse_multi_formatter(record, _args):
+            outs = []
+            for item in record.outputs:
+                copied = copy(item)
+                copied.text = copied.text[::-1]
+                outs.append(copied)
+            return PostprocWorker.SequenceOutputs(tuple(outs))
+
         fmt_req = GenerationRequest(
             [1],
             SamplingParams(max_tokens=8),
@@ -1675,6 +1695,37 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
         _dispatch(proxy, fmt_req.id, "a")
         _dispatch(proxy, fmt_req.id, "b")
         _dispatch(proxy, fmt_req.id, "c", final=True)
+
+        mfmt_req = GenerationRequest(
+            [1],
+            SamplingParams(max_tokens=8, n=2, best_of=2, use_beam_search=True),
+            streaming=True,
+            postproc_params=PostprocParams(
+                post_processor=reverse_multi_formatter,
+                postproc_args=PostprocArgs(num_prompt_tokens=1),
+            ),
+        )
+        mfmt_res = proxy.submit(mfmt_req)
+        public_mfmt = RequestOutput._from_generation_result(mfmt_res)
+        for tokens, final in (
+            ([[ord("a")], [ord("x")]], False),
+            ([[ord("a"), ord("b")], [ord("x"), ord("y")]], False),
+            ([[ord("a"), ord("b"), ord("c")], [ord("x"), ord("y"), ord("z")]], True),
+        ):
+            proxy.result_queue.put(
+                ZmqStepResponse(
+                    mfmt_req.id,
+                    mfmt_req.id,
+                    ZmqStepResult(
+                        output_token_ids=tokens,
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[FinishReason.LENGTH if final else FinishReason.NOT_FINISHED]
+                        * 2,
+                    ),
+                )
+            )
+            assert proxy.dispatch_result_task()
 
         beam_req = GenerationRequest(
             [1, 2],
@@ -1722,18 +1773,13 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
         public_stream._handle_response(step1)
         public_stream._handle_response(step2)
         assert public_stream.outputs[0].token_ids == [97, 98, 99]
-        assert public_stream.outputs[0].logprobs == [{97: -0.1}, {98: -0.2}, {99: -0.3}]
-        assert public_stream.outputs[0].logprobs_diff == [{98: -0.2}, {99: -0.3}]
+        assert public_stream.outputs[0].logprobs == [lp1, lp2, lp3]
+        assert public_stream.outputs[0].logprobs_diff == [lp2, lp3]
         public_stream._handle_response(step3)
         assert public_stream.outputs[0].token_ids == [97, 98, 99, 100]
-        assert public_stream.outputs[0].logprobs == [
-            {97: -0.1},
-            {98: -0.2},
-            {99: -0.3},
-            {100: -0.4},
-        ]
+        assert public_stream.outputs[0].logprobs == [lp1, lp2, lp3, lp4]
 
-        # Custom formatter output stays on snapshot path so reversed text is preserved.
+        # Custom single- and multi-sequence formatters stay on snapshot path so reversed text holds.
         f1 = fmt_res.queue.get(timeout=2)
         f2 = fmt_res.queue.get(timeout=2)
         f3 = fmt_res.queue.get(timeout=2)
@@ -1743,6 +1789,10 @@ def test_frontend_postproc_streaming_deltas_and_beam_replacement(
         assert public_fmt.outputs[0].text == "ba"
         public_fmt._handle_response(f3)
         assert public_fmt.outputs[0].text == "cba"
+
+        for expected in (("a", "x"), ("ba", "yx"), ("cba", "zyx")):
+            public_mfmt._handle_response(mfmt_res.queue.get(timeout=2))
+            assert (public_mfmt.outputs[0].text, public_mfmt.outputs[1].text) == expected
 
         # Beam search with prompt echo excludes unchanged prefix on extension and exposes
         # rewritten suffixes on both distinct beams.
@@ -1830,14 +1880,26 @@ def test_frontend_postproc_unexpected_shard_exit_fails_and_drains(
         _dispatch(proxy, fatal_req.id, "a", final=True)
         assert entered.wait(2)
         _dispatch(proxy, queued_req.id, "b", final=True)
+        shard_thread = proxy._frontend_postproc_pool._shards[0].thread
+        orig_excepthook = threading.excepthook
+        caught_excs: list[threading.ExceptHookArgs] = []
+
+        def capture_shard_exit(args: threading.ExceptHookArgs) -> None:
+            if args.thread is shard_thread:
+                caught_excs.append(args)
+            else:
+                orig_excepthook(args)
+
+        monkeypatch.setattr(threading, "excepthook", capture_shard_exit)
         release_exit.set()
-        proxy._frontend_postproc_pool._shards[0].thread.join(timeout=2)
+        shard_thread.join(timeout=2)
+        assert len(caught_excs) == 1 and caught_excs[0].exc_type is SystemExit
 
         with pytest.raises(EngineDeadError, match="exited unexpectedly"):
             fatal_res.result(timeout=2)
         with pytest.raises(EngineDeadError, match="exited unexpectedly"):
             queued_res.result(timeout=2)
-        assert len(released) == 1
+        assert [r.client_id for r in released] == [queued_req.id]
 
         # Later submission to the dead shard fails immediately without hanging.
         late_req = GenerationRequest([1], SamplingParams(max_tokens=8, detokenize=False))
@@ -1845,7 +1907,7 @@ def test_frontend_postproc_unexpected_shard_exit_fails_and_drains(
         _dispatch(proxy, late_req.id, "c", final=True)
         with pytest.raises(EngineDeadError, match="exited unexpectedly"):
             late_res.result(timeout=2)
-        assert len(released) == 2
+        assert [r.client_id for r in released] == [queued_req.id, late_req.id]
     finally:
         release_exit.set()
         proxy.shutdown()
@@ -1960,7 +2022,9 @@ def test_frontend_postproc_non_incremental_prefix_rewrite_uses_snapshot(
                 return "a\ufffd"
             if ids == [10, 11]:
                 return "a\u00e9!"
-            return "a\u00e9!."
+            if ids == [10, 11, 12]:
+                return "a\u00e9!."
+            raise AssertionError(f"Unexpected token sequence: {ids}")
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _RewritingTokenizer())
