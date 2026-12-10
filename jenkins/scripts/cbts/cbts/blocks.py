@@ -13,7 +13,7 @@
 # limitations under the License.
 """YAML test-db loading and block/stage matching for CBTS.
 
-- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as provided by Groovy.
+- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as expanded from jenkins/scripts/test_stage_configs.json.
 - `Block` is a condition-block within a test-db YAML.
 - `YAMLIndex` loads all test-db YAMLs and provides a test_id -> blocks lookup.
 - `block_matches_stage` implements the trt-test-db matching semantics:
