@@ -16,7 +16,7 @@ from queue import Queue
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest import mock
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 import torch
@@ -2461,7 +2461,8 @@ def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
         setattr(layer, backend_name, backend)
     owner = _fmha_prewarm_owner([remote_layer, *local_layers], pp_size=4)
 
-    with patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm:
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    with patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_called_once_with()
@@ -2492,7 +2493,8 @@ def test_fmha_prewarm_is_noop(case: str) -> None:
         assert not hasattr(layer, "_weights_removed")
     owner = _fmha_prewarm_owner([layer], pp_size=1 if case == "no_pipeline_parallelism" else 2)
 
-    with patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm:
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    with patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_not_called()
@@ -2521,9 +2523,11 @@ def test_fmha_prewarm_checks_later_layers_after_ineligible_layer() -> None:
     first.attn._fmha_manager.fmha_libs[0].can_prewarm.return_value = False
     first.attn._fmha_manager.fmha_libs.insert(0, object.__new__(FallbackFmha))
     owner = _fmha_prewarm_owner([first, second], pp_size=4)
+    prewarm = create_autospec(TrtllmGenFmha.prewarm)
+    fallback_prewarm = create_autospec(FallbackFmha.prewarm)
     with (
-        patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm,
-        patch.object(FallbackFmha, "prewarm", autospec=True) as fallback_prewarm,
+        patch.object(TrtllmGenFmha, "prewarm", staticmethod(prewarm)),
+        patch.object(FallbackFmha, "prewarm", staticmethod(fallback_prewarm)),
     ):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
     prewarm.assert_called_once_with()

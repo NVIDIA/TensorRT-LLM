@@ -329,10 +329,12 @@ public:
         {
             return true;
         }
-        // The cubin table does not carry every dense context or generation variant the selector
-        // can pick (e.g. FP8-KV spec-decoding generation with tileSizeQ=64, or non-cubin NVFP4-KV
-        // variants). Generate the missing ones; NVFP4 KV keeps its precompiled cubins where present.
-        if (!isTokenSparse(options.mSparseType) && !hasCubinKernel(options))
+        // The cubin table does not carry every dense paged-KV context or generation variant the
+        // selector can pick (e.g. FP8-KV spec-decoding generation with tileSizeQ=64, or non-cubin
+        // NVFP4-KV variants). Generate the missing ones; NVFP4 KV keeps its precompiled cubins
+        // where present, and non-paged callers (e.g. fmha_dense_fp8, PackedQkv variable-window)
+        // stay on precompiled cubins so unsupported shapes fail fast as before.
+        if (!isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout) && !hasCubinKernel(options))
         {
             return true;
         }
