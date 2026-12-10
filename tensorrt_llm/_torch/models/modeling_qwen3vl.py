@@ -569,7 +569,8 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         target = _frame_sampling_kwargs(list(items), mm_processor_kwargs)
         if not target["do_sample_frames"]:
             return settings
-        sampler = self.processor.video_processor
+        processor: Any = self.processor  # The class comes from the checkpoint.
+        sampler = processor.video_processor
         for entry, video in zip(settings, items):
             count = len(video.frames)
             # The call that `_preprocess` causes: the decoded frame count, the
