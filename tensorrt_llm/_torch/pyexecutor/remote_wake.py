@@ -1601,13 +1601,15 @@ class Channel:
                 _check(result, "niql_remote_recv")
 
     def flush(self, deadline: float) -> bool:
-        """Wait until every earlier send has reached the peer, by ``deadline``.
+        """Wait until every earlier send has left this end, by ``deadline``.
 
-        A TCP channel only finishes a frame the kernel took in part: its close
-        hands the queued bytes to the kernel, which delivers them.
+        On RDMA, each send has reached the peer. On TCP, each frame has reached
+        this host's kernel, which delivers it: the flush only finishes a frame
+        the kernel took in part, and says nothing of the peer's receipt.
 
         Returns:
-            Whether everything was delivered; ``False`` on a timeout or failure.
+            Whether every send got that far: on RDMA, to the peer; on TCP, to
+            the kernel. ``False`` on a timeout or failure.
         """
         return self._lib.flush(self._ep, _deadline_ns(deadline)) == 0
 
