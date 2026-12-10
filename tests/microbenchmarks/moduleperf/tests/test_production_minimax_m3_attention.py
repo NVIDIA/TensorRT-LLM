@@ -86,9 +86,7 @@ def test_csv_header_and_shapes_match_the_subgraph_row():
     with SUBGRAPH_CSV.open(newline="") as handle:
         base = next(r for r in csv.DictReader(handle) if r["recipe"] == "minimax_m3_sparse_decode")
     row = _row()
-    assert row["case_id"] == base["case_id"].replace("v2_subgraph", "v2_module").replace(
-        "minimax_m3_sparse_decode", "minimax_m3_attention_module"
-    )
+    assert row["case_id"] == base["case_id"].replace("v2_subgraph", "v2_module")
     assert (row["impl"], row["recipe"], row["world_size"]) == (
         "v2_module",
         m3.RECIPE.name,
