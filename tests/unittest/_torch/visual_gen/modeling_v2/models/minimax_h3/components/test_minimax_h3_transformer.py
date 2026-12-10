@@ -2392,6 +2392,7 @@ def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
             reduce_calls.append(x)
             return x
 
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
     monkeypatch.setattr(h3_linear_mod, "TensorParallelSum", _FakeReducer)
     monkeypatch.setattr(linear_strategies, "mpi_disabled", lambda: False)
     monkeypatch.setattr(linear_strategies, "get_sm_version", lambda: 100)
