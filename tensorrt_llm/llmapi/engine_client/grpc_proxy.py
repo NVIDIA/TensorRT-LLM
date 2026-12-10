@@ -2522,12 +2522,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     close_task.add_done_callback(_stop_after_close)
 
         if not reentrant:
-            close_timeout = min(self._control_timeout + 5.0, 10.0)
             if close_started and thread is not None and threading.current_thread() is not thread:
                 # Another shutdown() is already closing; give it the same close budget to
                 # stop the loop, then stop it here if that caller never got to.
                 if thread.is_alive():
-                    thread.join(timeout=close_timeout + 5.0)
+                    thread.join(timeout=min(self._control_timeout + 5.0, 10.0) + 5.0)
                 if thread.is_alive() and loop is not None and not loop.is_closed():
                     try:
                         loop.call_soon_threadsafe(loop.stop)
@@ -2537,7 +2536,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             elif loop is not None and not loop.is_closed():
                 try:
                     fut = asyncio.run_coroutine_threadsafe(self._ensure_async_close(), loop)
-                    fut.result(timeout=close_timeout)
+                    fut.result(timeout=min(self._control_timeout + 5.0, 10.0))
                 except Exception as exc:
                     logger.debug(f"gRPC proxy async close error during shutdown (ignored): {exc!r}")
                 finally:
