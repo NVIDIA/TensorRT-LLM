@@ -474,6 +474,21 @@ class ZmqControlServer:
             caps.kv.events.mode = capabilities_pb2.KV_EVENTS_MODE_PULL
         caps.metrics.iteration_stats = bool(getattr(engine, "enable_iter_perf_stats", False))
         caps.metrics.iteration_stats_max = self._stats.maxlen or 0
+        mapping = getattr(worker, "mapping", None)
+        parallel = getattr(args, "parallel_config", None)
+        caps.parallel.tp = getattr(mapping, "tp_size", None) or getattr(parallel, "tp_size", 0) or 0
+        caps.parallel.pp = getattr(mapping, "pp_size", None) or getattr(parallel, "pp_size", 0) or 0
+        caps.parallel.cp = getattr(mapping, "cp_size", None) or getattr(parallel, "cp_size", 0) or 0
+        caps.parallel.ep = (
+            getattr(mapping, "moe_ep_size", None)
+            or getattr(parallel, "moe_ep_size", None)
+            or getattr(parallel, "moe_expert_parallel_size", 0)
+            or 0
+        )
+        caps.parallel.attention_dp_enabled = bool(
+            getattr(mapping, "enable_attention_dp", False)
+            or getattr(parallel, "enable_attention_dp", False)
+        )
         caps.admin.profile = True
         caps.admin.sleep_wakeup = bool(getattr(args, "sleep_config", None))
         return control_pb2.GetInfoResponse(

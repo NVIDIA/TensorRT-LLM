@@ -390,6 +390,8 @@ class GenerationExecutorProxy(GenerationExecutor):
     _proto_admin_client: Optional["ZmqControlClient"] = None
     peer_protocol_minor: Optional[int] = None
     _engine_max_seq_len: Optional[int] = None
+    _engine_cp_size: int = 1
+    _engine_max_seq_len_counts_whole_sequence: bool = False
     _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 5.0
 
     def __init__(
@@ -425,6 +427,21 @@ class GenerationExecutorProxy(GenerationExecutor):
         prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
             _llm_args, TorchLlmArgs) else None)
         self._engine_max_seq_len = getattr(_llm_args, "max_seq_len", None)
+        _parallel_config = getattr(_llm_args, "parallel_config", None)
+        self._engine_cp_size = (getattr(_parallel_config, "cp_size", None)
+                                or getattr(_llm_args, "context_parallel_size",
+                                           None) or 1)
+        _cp_config = (getattr(_parallel_config, "cp_config", None)
+                      or getattr(_llm_args, "cp_config", None))
+        _cp_type = (_cp_config.get("cp_type") if isinstance(_cp_config, dict)
+                    else getattr(_cp_config, "cp_type", None))
+        _is_helix = self._engine_cp_size > 1 and (
+            getattr(_cp_type, "name", None) == "HELIX"
+            or str(_cp_type).lower() == "helix")
+        _kv_cache_config = getattr(_llm_args, "kv_cache_config", None)
+        self._engine_max_seq_len_counts_whole_sequence = bool(
+            _is_helix and getattr(_kv_cache_config, "use_kv_cache_manager_v2",
+                                  None) is True)
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -641,6 +658,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         self.peer_protocol_minor = info.server.version.minor
         if info.capabilities.model.max_seq_len:
             self._engine_max_seq_len = info.capabilities.model.max_seq_len
+        if info.capabilities.parallel.cp:
+            self._engine_cp_size = info.capabilities.parallel.cp
 
     def _close_frontend_services(self,
                                  error: Optional[EngineDeadError] = None
@@ -2001,8 +2020,15 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if effective_max_tokens is not None:
                     effective_max_tokens -= len(sp._decoder_output_token_prefix)
                 if self._engine_max_seq_len:
-                    available = self._engine_max_seq_len - len(
-                        request.prompt_token_ids)
+                    cp_size = getattr(self, "_engine_cp_size", 1) or 1
+                    prompt_len = len(request.prompt_token_ids)
+                    if getattr(self,
+                               "_engine_max_seq_len_counts_whole_sequence",
+                               False):
+                        budgeted_prompt_len = prompt_len
+                    else:
+                        budgeted_prompt_len = int(prompt_len / cp_size)
+                    available = self._engine_max_seq_len - budgeted_prompt_len
                     effective_max_tokens = (
                         available if effective_max_tokens is None else min(
                             effective_max_tokens, available))

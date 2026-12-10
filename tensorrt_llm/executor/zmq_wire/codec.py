@@ -3605,6 +3605,7 @@ def _build_frame_rows(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
     from tensorrt_llm.executor.utils import ErrorResponse
@@ -3613,6 +3614,7 @@ def _build_frame_rows(
 
     frame_rows: list[wc.FrameRow] = []
     emitted_ctx_chunks_by_handle: dict[int, tuple[int, int, int]] = {}
+    emitted_eff_max_handles: set[int] = set()
     batch_token_counts: dict[tuple[int, int], int] = {}
 
     for rsp in responses:
@@ -3804,8 +3806,15 @@ def _build_frame_rows(
                 ctx_stats_triple is not None
                 and emitted_ctx_chunks_by_handle.get(handle) != ctx_stats_triple
             )
+            client_eff_max = (
+                effective_max_tokens_by_client.get(handle)
+                if effective_max_tokens_by_client is not None
+                and handle not in emitted_eff_max_handles
+                else None
+            )
             has_prompt_info = s_idx == 0 and (
                 (flags & wc.ROW_FLAG_FIRST_ROW) != 0
+                or client_eff_max is not None
                 or wrapper_prompt_lp is not None
                 or getattr(res, "prompt_logprobs", None) is not None
                 or getattr(res, "context_logits", None) is not None
@@ -3822,7 +3831,10 @@ def _build_frame_rows(
                 exp_pt = getattr(res, "expanded_prompt_tokens", None)
                 if exp_pt:
                     pi.expanded_prompt_tokens.extend(int(t) for t in exp_pt)
-                pi.max_tokens = int(getattr(res, "effective_max_tokens", 0) or 0)
+                eff_max = getattr(res, "effective_max_tokens", None) or client_eff_max
+                pi.max_tokens = int(eff_max or 0)
+                if client_eff_max is not None:
+                    emitted_eff_max_handles.add(handle)
                 pi.max_tokens_clamped = bool(getattr(res, "max_tokens_clamped", False))
                 if ctx_usage is not None and is_non_final_row:
                     pi.prefill_usage.CopyFrom(disagg_codec.encode_prefill_usage(ctx_usage))
@@ -4347,6 +4359,7 @@ def encode_step_responses_bytes(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     backend: str | None = None,
 ) -> bytes:
@@ -4357,7 +4370,13 @@ def encode_step_responses_bytes(
     bytes without a Frame.FromString / ServerMessage.SerializeToString round-trip.
     """
     ts = emit_time_ns or time.monotonic_ns()
-    if not acks and not iteration_stats and not lora_set_changed and not beam_cids:
+    if (
+        not acks
+        and not iteration_stats
+        and not lora_set_changed
+        and not beam_cids
+        and not effective_max_tokens_by_client
+    ):
         native = _native.resolve(backend)
         encode_step_fast = getattr(native, "encode_step_fast", None) if native is not None else None
         if callable(encode_step_fast):
@@ -4407,6 +4426,7 @@ def encode_step_responses_bytes(
             beam_cids=beam_cids,
             streaming_cids=streaming_cids,
             prompt_len_by_client=prompt_len_by_client,
+            effective_max_tokens_by_client=effective_max_tokens_by_client,
             prior_token_counts=prior_token_counts,
         )
         out = wc.encode_frame_bytes(

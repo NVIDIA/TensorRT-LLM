@@ -91,6 +91,8 @@ class _ClientStreamState:
     is_beam: bool = False
     is_streaming: bool = False
     prompt_len: int = 0
+    effective_max_tokens: int = 0
+    max_tokens_emitted: bool = False
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
 
 
@@ -1454,6 +1456,7 @@ def _get_or_init_stream_state(
     is_beam = False
     is_streaming = False
     prompt_len = 0
+    effective_max_tokens = 0
     gen_res = _lookup_worker_result(worker, cid)
     if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
@@ -1462,6 +1465,9 @@ def _get_or_init_stream_state(
         is_streaming = bool(getattr(gen_res, "_streaming", False))
         gen_req = getattr(gen_res, "_generation_request", None)
         if gen_req is not None:
+            eff_max = getattr(gen_req, "_wire_effective_max_tokens", None)
+            if isinstance(eff_max, int) and not isinstance(eff_max, bool) and eff_max > 0:
+                effective_max_tokens = eff_max
             p_len = getattr(gen_req, "prompt_len", None)
             if isinstance(p_len, int) and not isinstance(p_len, bool):
                 prompt_len = p_len
@@ -1479,6 +1485,7 @@ def _get_or_init_stream_state(
         is_beam=is_beam,
         is_streaming=is_streaming,
         prompt_len=prompt_len,
+        effective_max_tokens=effective_max_tokens,
     )
     with _GLOBAL_LOCK:
         existing = _CLIENT_STREAM_STATE.get((worker_key, cid))
@@ -1586,6 +1593,7 @@ def _encode_lane_bytes(
     beam_cids: Optional[set[int]],
     streaming_cids: Optional[set[int]],
     prompt_len_by_client: Optional[Mapping[int, int]],
+    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
     max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
@@ -1607,6 +1615,7 @@ def _encode_lane_bytes(
             beam_cids=beam_cids or None,
             streaming_cids=streaming_cids or None,
             prompt_len_by_client=prompt_len_by_client or None,
+            effective_max_tokens_by_client=effective_max_tokens_by_client or None,
             prior_token_counts=prior_token_counts or None,
             **extra_kwargs,
         )
@@ -1850,6 +1859,7 @@ def worker_publish_responses(
     beam_cids_by_lane: dict[int, set[int]] = {}
     streaming_cids_by_lane: dict[int, set[int]] = {}
     prompt_len_by_lane: dict[int, dict[int, int]] = {}
+    effective_max_tokens_by_lane: dict[int, dict[int, int]] = {}
     prior_tokens_by_lane: dict[int, dict[tuple[int, int], int]] = {}
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
@@ -1900,6 +1910,10 @@ def worker_publish_responses(
             streaming_cids_by_lane.setdefault(fid, set()).add(cid)
         if stream_state.prompt_len > 0:
             prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
+        if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
+            effective_max_tokens_by_lane.setdefault(fid, {})[cid] = (
+                stream_state.effective_max_tokens
+            )
 
         if has_wrapper_prompt_lp or has_direct_prompt_lp:
             looked_up = _lookup_worker_result(worker, cid)
@@ -2156,6 +2170,7 @@ def worker_publish_responses(
             lane_beam = beam_cids_by_lane.get(fid)
             lane_streaming = streaming_cids_by_lane.get(fid)
             lane_prompt_len = prompt_len_by_lane.get(fid)
+            lane_eff_max = effective_max_tokens_by_lane.get(fid)
             lane_prior = prior_tokens_by_lane.get(fid)
             try:
                 smsg_bytes, written_shm = _encode_lane_bytes(
@@ -2169,6 +2184,7 @@ def worker_publish_responses(
                     beam_cids=lane_beam,
                     streaming_cids=lane_streaming,
                     prompt_len_by_client=lane_prompt_len,
+                    effective_max_tokens_by_client=lane_eff_max,
                     prior_token_counts=lane_prior,
                 )
             except _RECOVERABLE_ENCODE_ERRORS as enc_exc:
@@ -2205,6 +2221,7 @@ def worker_publish_responses(
                             beam_cids=lane_beam,
                             streaming_cids=lane_streaming,
                             prompt_len_by_client=lane_prompt_len,
+                            effective_max_tokens_by_client=lane_eff_max,
                             prior_token_counts=lane_prior,
                             max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                         )
@@ -2282,6 +2299,7 @@ def worker_publish_responses(
                                 beam_cids=lane_beam,
                                 streaming_cids=lane_streaming,
                                 prompt_len_by_client=lane_prompt_len,
+                                effective_max_tokens_by_client=lane_eff_max,
                                 prior_token_counts=lane_prior,
                                 max_inline_bytes=probe_inline_cap,
                             )
@@ -2352,6 +2370,7 @@ def worker_publish_responses(
                                     beam_cids=lane_beam,
                                     streaming_cids=lane_streaming,
                                     prompt_len_by_client=lane_prompt_len,
+                                    effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                                 )
@@ -2390,6 +2409,7 @@ def worker_publish_responses(
                                     beam_cids=lane_beam,
                                     streaming_cids=lane_streaming,
                                     prompt_len_by_client=lane_prompt_len,
+                                    effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                 )
                                 break
@@ -2413,6 +2433,7 @@ def worker_publish_responses(
                                 beam_cids=lane_beam,
                                 streaming_cids=lane_streaming,
                                 prompt_len_by_client=lane_prompt_len,
+                                effective_max_tokens_by_client=lane_eff_max,
                                 prior_token_counts=lane_prior,
                             )
                         except OSError as repaired_os_exc:
@@ -2434,6 +2455,7 @@ def worker_publish_responses(
                                     beam_cids=lane_beam,
                                     streaming_cids=lane_streaming,
                                     prompt_len_by_client=lane_prompt_len,
+                                    effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                                 )
@@ -2473,6 +2495,7 @@ def worker_publish_responses(
                                     beam_cids=lane_beam,
                                     streaming_cids=lane_streaming,
                                     prompt_len_by_client=lane_prompt_len,
+                                    effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                 )
             deferred_cids = deferred_tok_cids_by_lane.get(fid)
@@ -2560,8 +2583,9 @@ def worker_publish_responses(
         sent_lp_keys = prompt_lp_sent_by_lane.get(fid, ())
         sent_ctx_chunks = ctx_chunks_sent_by_lane.get(fid, ())
         sent_tok_updates = token_updates_by_lane.get(fid, ())
+        sent_eff_max = effective_max_tokens_by_lane.get(fid, ())
         done_cids = done_cids_by_lane.get(fid, ())
-        if sent_lp_keys or sent_ctx_chunks or sent_tok_updates or done_cids:
+        if sent_lp_keys or sent_ctx_chunks or sent_tok_updates or sent_eff_max or done_cids:
             with _GLOBAL_LOCK:
                 for lp_cid, lp_seq_idx in sent_lp_keys:
                     _CLIENT_PROMPT_LP_SENT.add((worker_key, lp_cid, lp_seq_idx))
@@ -2571,6 +2595,10 @@ def worker_publish_responses(
                     st = _CLIENT_STREAM_STATE.get((worker_key, tok_cid))
                     if st is not None:
                         st.emitted_tokens[tok_seq] = new_total
+                for eff_cid in sent_eff_max:
+                    st = _CLIENT_STREAM_STATE.get((worker_key, eff_cid))
+                    if st is not None:
+                        st.max_tokens_emitted = True
                 for cid in done_cids:
                     _clear_client_prompt_lp_state_locked(worker_key, cid)
         for cid in done_cids:

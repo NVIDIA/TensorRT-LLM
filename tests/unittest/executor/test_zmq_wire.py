@@ -2072,6 +2072,205 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
             assert span_done.outputs[0].token_ids == ([12] if span_include_stop else [])
 
 
+@pytest.mark.parametrize(
+    ("counts_whole", "worker_effective_max", "expect_truncated"),
+    [
+        (False, None, False),  # Helix + KVCacheManagerV1: int(8/2)=4, avail=6, max_tokens=5
+        (True, None, True),  # Helix + KVCacheManagerV2: whole seq 8, avail=2, truncates tag
+        (False, 2, True),  # Worker-reported effective_max_tokens=2 overrides fallback (auto->V2)
+        (True, 6, False),  # Worker-reported effective_max_tokens=6 overrides stale cap & Phase 2
+    ],
+)
+def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
+    counts_whole: bool,
+    worker_effective_max: int | None,
+    expect_truncated: bool,
+) -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        _engine_max_seq_len = 10
+        _engine_cp_size = 2
+        _engine_max_seq_len_counts_whole_sequence = counts_whole
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._get_next_client_id = iter(range(301, 310)).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            self.requests.append(_send_real_request(request, mode="strict"))
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(
+            self,
+            cid: int,
+            tokens: list[int],
+            finish: FinishReason,
+            *,
+            effective_max_tokens: int | None = None,
+        ) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                        effective_max_tokens=effective_max_tokens,
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    # Prompt length 8 with cp_size=2, max_seq_len=10, max_tokens=5, 1-token budget,
+    # and 2-token closing tag [30, 31].
+    req = GenerationRequest(
+        [1, 2, 3, 4, 5, 6, 7, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=6 if worker_effective_max == 6 else 5,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+        ),
+    )
+    res = proxy.submit(req)
+    proxy.respond(
+        req.id, [10, 12], FinishReason.NOT_FINISHED, effective_max_tokens=worker_effective_max
+    )
+    assert isinstance(proxy.requests[1], CancellingRequest)
+    proxy.respond(req.id, [12], FinishReason.CANCELLED)
+    if expect_truncated:
+        assert len(proxy.requests) == 2
+        done = res.result(timeout=2)
+        assert done.outputs[0].finish_reason == "length"
+        assert done.outputs[0].token_ids == [10, 30]
+    else:
+        assert len(proxy.requests) == 3
+        phase_two = proxy.requests[2]
+        assert isinstance(phase_two, GenerationRequest)
+        assert phase_two.prompt_token_ids == [1, 2, 3, 4, 5, 6, 7, 28, 10, 30, 31]
+        if worker_effective_max == 6:
+            assert phase_two.sampling_params.max_tokens == 3
+            # Second cutoff on Phase 2 without worker_effective_max must honor remaining=3
+            # and synthesize closing token 30 (stale fallback _max_tokens=2 would emit 0).
+            proxy.respond(phase_two.id, [28, 11, 12], FinishReason.NOT_FINISHED)
+            assert isinstance(proxy.requests[3], CancellingRequest)
+            proxy.respond(phase_two.id, [12], FinishReason.CANCELLED)
+            assert len(proxy.requests) == 4
+            done = res.result(timeout=2)
+            assert done.outputs[0].finish_reason == "length"
+            assert done.outputs[0].token_ids == [10, 30, 31, 28, 11, 30]
+        else:
+            assert phase_two.sampling_params.max_tokens == 2
+            proxy.respond(phase_two.id, [20, 21], FinishReason.LENGTH)
+            done = res.result(timeout=2)
+            assert done.outputs[0].finish_reason == "length"
+            assert done.outputs[0].token_ids == [10, 30, 31, 20, 21]
+
+
+def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        reset_worker_wire_state,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    q = _CapQueue(key)
+    req = GenerationRequest([1, 2, 3, 4], sampling_params=SamplingParams(max_tokens=5)).set_id(77)
+    req._wire_effective_max_tokens = 2
+    res_obj = SimpleNamespace(
+        sampling_params=req.sampling_params,
+        _streaming=True,
+        _generation_request=req,
+        _logprob_params=None,
+        clear_logprob_params=lambda: None,
+    )
+    worker = _fake_worker(_results={77: res_obj}, result_queue=q)
+    try:
+        step1 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[10]],
+                is_final=False,
+                is_request_done=False,
+                finish_reasons=[FinishReason.NOT_FINISHED],
+            ),
+        )
+        step2 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[11]],
+                is_final=False,
+                is_request_done=False,
+                finish_reasons=[FinishReason.NOT_FINISHED],
+            ),
+        )
+        step3 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[12]],
+                is_final=True,
+                is_request_done=True,
+                finish_reasons=[FinishReason.LENGTH],
+            ),
+        )
+        # Same-batch [step1, step2] emits effective_max_tokens on row 1 only; next batch omits it.
+        assert worker_publish_responses(worker, [step1, step2], mode="strict")
+        assert worker_publish_responses(worker, [step3], mode="strict")
+        decoded1, decoded2 = proxy_decode_raw_frame(q.sent[0], key)
+        (decoded3,) = proxy_decode_raw_frame(q.sent[1], key)
+        assert decoded1.result.effective_max_tokens == 2
+        assert not decoded2.result.effective_max_tokens
+        assert not decoded3.result.effective_max_tokens
+    finally:
+        reset_worker_wire_state(worker)
+
+
 @pytest.mark.parametrize("watermarking", [None, True, False])
 def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -> None:
     from tensorrt_llm.executor.request import GenerationRequest
