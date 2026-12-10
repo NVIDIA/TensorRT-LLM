@@ -1639,6 +1639,64 @@ def test_calibrator_stop_resets_started_on_write_failure(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_iterations_exit_saves_calibration_normally_and_aborts_on_exception(
+    monkeypatch, mock_runtime_profiler
+):
+    from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Calibrator, Mode
+
+    saved_iterations = []
+
+    def make_calibrator():
+        cal = Calibrator()
+        cal.mode = Mode.COLLECT
+        cal._collected_iterations = []
+
+        def fake_start():
+            assert not cal._started
+            cal._started = True
+
+        def fake_save():
+            saved_iterations.append(list(cal._collected_iterations))
+
+        def fake_post_step(step):
+            if cal._started:
+                cal._collected_iterations.append(step)
+
+        monkeypatch.setattr(cal, "start", fake_start)
+        monkeypatch.setattr(cal, "post_step", fake_post_step)
+        monkeypatch.setattr(cal, "_save_collected_data", fake_save)
+        return cal
+
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "1-20")
+    monkeypatch.delenv("TLLM_TORCH_PROFILE_TRACE", raising=False)
+    profiling.load_iteration_indexes.cache_clear()
+    try:
+        cal_normal = make_calibrator()
+        monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=cal_normal))
+        controller, loop = _controller(rank=0)
+        with controller.iterations():
+            for it in (1, 2, 3):
+                loop.iter_counter = it
+                controller.begin_iteration()
+                controller.end_iteration()
+        assert saved_iterations == [[0, 1, 2]]
+        assert not cal_normal._started
+
+        cal_exc = make_calibrator()
+        monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=cal_exc))
+        controller_exc, loop_exc = _controller(rank=0)
+        with pytest.raises(RuntimeError, match="boom"):
+            with controller_exc.iterations():
+                loop_exc.iter_counter = 1
+                controller_exc.begin_iteration()
+                raise RuntimeError("boom")
+        assert len(saved_iterations) == 1
+        assert not cal_exc._started
+    finally:
+        profiling.load_iteration_indexes.cache_clear()
+
+
+@pytest.mark.cpu_only
 def test_nonzero_cuda_profiler_start_warns_for_env_window_without_torch_trace(
     monkeypatch, mock_runtime_profiler
 ) -> None:

@@ -892,8 +892,12 @@ class ProfileController:
         with self._profile_state_lock:
             self._profile_enabled = False
 
+        exiting_on_exception = False
         try:
             yield
+        except BaseException:
+            exiting_on_exception = True
+            raise
         finally:
             try:
                 if self._window_open:
@@ -903,7 +907,10 @@ class ProfileController:
                         completion = self._env_completion if is_env else self._runtime_completion
                     failure = None
                     try:
-                        self._stop_window(sync_ranks=False, abort_calibrator=True)
+                        self._stop_window(
+                            sync_ranks=False,
+                            abort_calibrator=exiting_on_exception,
+                        )
                     except Exception as error:
                         failure = error
                         raise
