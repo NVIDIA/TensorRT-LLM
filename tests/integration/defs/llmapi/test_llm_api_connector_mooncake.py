@@ -841,8 +841,10 @@ def test_mooncake_e2e_speculative_prefill_reuse(
 
     Both engines run in this process, so the generation server pulls each
     context request's KV and the context engine shuts down with nothing in
-    flight. The pool keys these pages under the module's model key, inside a
-    namespace of this test's own.
+    flight. The generation server keeps no local prefix between the passes, so
+    each continuation reads only the KV its own context pass handed over. The
+    pool keys these pages under the module's model key, inside a namespace of
+    this test's own.
     """
     target, draft = SPECULATIVE_PREFILL_MODELS[drafter]
 
@@ -865,7 +867,21 @@ def test_mooncake_e2e_speculative_prefill_reuse(
             # Two blocks per chunk, shorter than every prompt.
             settings.update(enable_chunked_prefill=True, max_num_tokens=64)
             return llm_kwargs(mooncake_pool, **settings)
-        return llm_kwargs(mooncake_pool, kv_connector_config=None, **settings)
+        # The cold and warm passes share this engine and its prompts. With local
+        # block reuse it would keep the cold pass's prefix pages, and the
+        # receiver would skip those on the warm pass, so the warm continuation
+        # could read the cold prefix rather than the one the warm context
+        # engine restored from the pool.
+        return llm_kwargs(
+            mooncake_pool,
+            kv_connector_config=None,
+            kv_cache_config=KvCacheConfig(
+                free_gpu_memory_fraction=0.2,
+                use_kv_cache_manager_v2=True,
+                enable_block_reuse=False,
+            ),
+            **settings,
+        )
 
     # Distinct from their first token, so no prompt reuses another's blocks.
     prompts = [f"{index}. {PROMPT}" for index in range(3)]
