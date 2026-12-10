@@ -14,9 +14,7 @@ l0_cpu:
       backend: generic
       orchestrator: mpi
   tests:
-  - unittest/_torch/sampler/test_beam_search.py
-  - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
-  - unittest/_torch/sampler/test_logits_logprobs.py
+  - unittest/_torch/sampler
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
@@ -90,8 +88,6 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
-  - unittest/_torch/sampler/test_greedy_tokens.py
-  - unittest/_torch/sampler/test_stop_criteria.py
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
   - unittest/_torch/executor/test_profile_window_filenames.py
