@@ -1909,9 +1909,21 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         # Pass these newly finished requests into get_finished, and get
         # the list of requests that have finished saving and loading.
-        (finished_saving, finished_loading) = self.worker.get_finished(
-            finished_gen_req_ids, started_loading_req_ids
-        )
+        local_error: Optional[Exception] = None
+        try:
+            (finished_saving, finished_loading) = self.worker.get_finished(
+                finished_gen_req_ids, started_loading_req_ids
+            )
+        except Exception as error:
+            if self.enable_attention_dp:
+                # No collective follows: each owner answers for itself, and the
+                # executor's failure vote handles the error.
+                raise
+            # Every rank joins the allgather below whatever its worker says, so a
+            # rank that failed alone does not leave the others waiting there. The
+            # error is raised once every rank has its peers' status.
+            local_error = error
+            finished_saving, finished_loading = [], []
 
         # Remove the requests from our pending list that have finished locally.
         new_local_finished_async_requests = self.pending_async_requests.extract_by_id(
@@ -1927,10 +1939,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         finished_loading = list(self.local_finished_async_requests.loading_ids)
 
         all_results = (
-            [(finished_saving, finished_loading)]
+            [(finished_saving, finished_loading, False)]
             if self.enable_attention_dp
-            else mpi_allgather((finished_saving, finished_loading))
+            else mpi_allgather((finished_saving, finished_loading, local_error is not None))
         )
+        failed_ranks = [rank for rank, result in enumerate(all_results) if result[2]]
+        if failed_ranks:
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                f"KV cache connector: get_finished failed on rank(s) {failed_ranks}, so "
+                f"rank {mpi_rank()} stops with them rather than waiting on transfers "
+                "those ranks will no longer report."
+            )
 
         # Find only the requests that have been reported complete by all workers.
         intersect_finished_saving = set.intersection(*[set(res[0]) for res in all_results])

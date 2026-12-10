@@ -283,13 +283,13 @@ def test_legacy_load_cancellation_retains_locally_finished_ownership(manager, re
     req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     assert manager.defer_load_termination(req)
     manager.worker.legacy_finished = ([], [req.request_id])
-    remote_finished = ([], [])
+    remote_finished = ([], [], False)
     monkeypatch.setattr(connector, "mpi_allgather", lambda value: [value, remote_finished])
     manager.get_finished()
     assert req.request_id in manager.local_finished_async_requests.loading
     assert manager.has_pending_load(req)
     assert manager.take_finished_load_terminations() == []
-    remote_finished = ([], [req.request_id])
+    remote_finished = ([], [req.request_id], False)
     manager.get_finished()
     assert manager.take_finished_load_terminations() == [req]
     assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -468,3 +468,32 @@ def test_shutdown_reports_a_worker_that_may_still_write_the_pools(
     """Only an explicit False keeps the pools; the base worker's None releases them."""
     monkeypatch.setattr(manager.worker, "shutdown", lambda: reported)
     assert manager.shutdown() is released
+
+
+@pytest.mark.parametrize("own_fails", [True, False], ids=["this_rank", "peer_rank"])
+def test_get_finished_joins_the_allgather_before_raising(manager, monkeypatch, own_fails):
+    """A worker error is raised only after every rank exchanged its status.
+
+    A tensor-parallel rank whose shard failed would otherwise raise before the
+    allgather, while its peers waited there for it. Every rank raises instead:
+    the one that failed with its own error, the others naming it.
+    """
+    gathered = []
+
+    def gather(value):
+        gathered.append(value)
+        return [value, ([], [], not own_fails)]
+
+    monkeypatch.setattr(connector, "mpi_allgather", gather)
+    if own_fails:
+
+        def lost_shard(*_args):
+            raise RuntimeError("lost a shard")
+
+        monkeypatch.setattr(manager.worker, "get_finished", lost_shard)
+        expected = "lost a shard"
+    else:
+        expected = r"get_finished failed on rank\(s\) \[1\]"
+    with pytest.raises(RuntimeError, match=expected):
+        manager.get_finished()
+    assert [failed for _, _, failed in gathered] == [own_fails]
