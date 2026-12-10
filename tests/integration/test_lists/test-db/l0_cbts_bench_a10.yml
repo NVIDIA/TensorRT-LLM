@@ -1,0 +1,24 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+version: 0.0.1
+l0_cbts_bench_a10:
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+      - '*a10*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: pytorch
+  tests:
+  - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v2-True]
+  - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v2-False]
+  - disaggregated/test_disaggregated.py::test_disaggregated_diff_max_tokens
+  - unittest/_torch/pyexecutor/test_resource_manager.py
+  - unittest/_torch/sampler/test_in_graph_sampling.py
+  - unittest/disaggregated/test_extractor.py

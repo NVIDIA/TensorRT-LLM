@@ -20,5 +20,11 @@ source =
     %(repository_root)s/
 # fnmatch patterns on repository-relative paths; * also matches directory separators.
 include =
-    *.py
+    tensorrt_llm/*.py
+    examples/*.py
+    scripts/*.py
+    tests/test_common/*.py
+    conftest.py
+    tests/conftest.py
+    tests/*/conftest.py
 data_file = @JOB_WORKSPACE@/.coverage.@STAGE_NAME@
