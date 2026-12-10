@@ -37,10 +37,22 @@ class TransferRequest(SimpleNamespace):
             is_finished_due_to_cancellation=False,
             is_disagg_generation_init_state=False,
             is_disagg_generation_transmission_in_progress=False,
+            is_attention_dp_dummy=False,
+            is_finished=False,
+            py_decoding_iter=1,
+            py_draft_tokens=[],
+            py_gen_first_emitted=True,
+            is_disagg_context_complete_state=False,
+            is_disagg_context_transmission_state=False,
             py_kv_transfer_start_time=None,
             py_kv_transfer_timed_out=False,
+            py_multimodal_params=None,
             py_disaggregated_params=None,
             cached_tokens=0,
+            py_per_pos_drafted=[],
+            py_per_pos_accepted=[],
+            py_total_draft_tokens=0,
+            py_total_accepted_draft_tokens=0,
             response=None,
         )
         defaults.update(overrides)
@@ -54,6 +66,10 @@ class TransferRequest(SimpleNamespace):
     @property
     def is_generation_only_request(self) -> bool:
         return not self.is_context_only_request
+
+    @property
+    def is_disagg_generation_transmission_complete(self) -> bool:
+        return self.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
 
 
 class CoordinatorHarness:
@@ -75,7 +91,6 @@ class CoordinatorHarness:
         world_size=1,
         tp_size=1,
         pp_size=1,
-        force_terminate_ctx_for_partial_reuse=False,
         draft_kv_cache_manager=None,
         admission_controller=None,
         is_kv_manager_v2=False,
@@ -110,11 +125,11 @@ class CoordinatorHarness:
             effects=self.effects,
             registry=self.registry,
             enable_attention_dp=enable_attention_dp,
-            force_terminate_ctx_for_partial_reuse=force_terminate_ctx_for_partial_reuse,
             draft_kv_cache_manager=draft_kv_cache_manager,
             admission_controller=admission_controller,
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
+            enable_transfer_metrics=True,
         )
 
     def send(self, *requests: TransferRequest) -> None:

@@ -438,8 +438,8 @@ class VisualGen:
             resolved_params.seed = secrets.randbits(63)
 
         # Resolve references to bytes here, on the coordinator, before the
-        # request is broadcast — the single choke point shared by serve and the
-        # standalone Python API. Runs synchronously so bad-media ``ValueError``
+        # request is broadcast. Serve has already read ``path`` references to
+        # bytes. Runs synchronously so bad-media ``ValueError``
         # reaches the caller before dispatch (serve keeps its 400).
         prepare_reference_slots(resolved_params)
 
@@ -474,6 +474,38 @@ class VisualGen:
         logger.info("VisualGen: Shutting down")
         self.executor.shutdown()
         self.executor = None
+
+    @set_api_status("prototype")
+    def get_memory_report(self, timeout: float = 30.0) -> List[Dict[str, Any]]:
+        """Explain where the GPU workers' memory is going, as JSON-compatible records.
+
+        Mirrors :meth:`tensorrt_llm.LLM.get_memory_report`: returns one
+        JSON-compatible dictionary per worker rank, rank 0 first, splitting
+        each worker's GPU memory by purpose (weights, runtime buffers, CUDA
+        graphs, communication buffers, library overhead). In the monitor's full
+        mode (``TLLM_MEM_MONITOR=1``), each record also carries
+        ``baseline_bytes``, the sizes after load and warmup.
+
+        Args:
+            timeout: Maximum seconds to wait for every worker rank to reply.
+
+        Returns:
+            list[dict]: One record per rank, rank 0 first, with ``status``,
+            byte counts, or a ``reason`` when unavailable.
+        """
+        from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer
+
+        timeout = MemoryReportGatherer.validate_timeout(timeout)
+        executor = getattr(self, "executor", None)
+        if executor is None:
+            from tensorrt_llm._torch.memory.monitor.triggers import unavailable_report
+
+            n_workers = self.args.parallel_config.n_workers
+            return [
+                unavailable_report(rank, MemoryReportGatherer.SHUTTING_DOWN)
+                for rank in range(n_workers)
+            ]
+        return executor.get_memory_report(timeout=timeout)
 
     @set_api_status("prototype")
     async def get_stats_async(self, timeout: Optional[float] = None) -> AsyncIterator[Dict]:

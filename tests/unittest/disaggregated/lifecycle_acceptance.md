@@ -116,7 +116,7 @@ has passed. Track those results separately for each exact revision/configuration
 | A-ADMISSION | Cancel before publication; retain partial publication | Ownership: `test_pre_cancelled_rx_session_never_publishes_destination`, `test_aborted_publication_cannot_complete_during_failure_unwind`, `test_fp4_mla_bridge_roots_send_and_receive_requests_before_admission` | Actual executor/allocator lifetime and publication-race qualification |
 | A-CANCEL-REUSE | Repeated cancellation/status polling cannot release active destinations | Acceptance: `test_cancelled_receive_retains_destinations_until_all_accessors_settle` (4 cases); default-off companion has 2 strict xfails | Real allocator reuse under delayed remote writes and actual executor cancellation/timeout cleanup |
 | A-SOURCE | Exact backend completion protects the source | Ownership: `test_sender_physical_operation_rejects_unproven_retirement`, `test_sender_retires_only_after_backend_done`, `test_ambiguous_sender_result_retains_source_and_reports_in_doubt` | Backend conformance and real source-page retention |
-| A-COHORT | All writers and independent holds must settle | Ownership: `test_gen_first_no_retry_adp_count_seal_waits_for_one_writer_group`, `test_gen_first_aux_owner_uses_anonymous_no_retry_writer_count`, `test_failed_receive_consensus_waits_for_every_rank_to_drain` | Multi-rank cohort, local CUDA completion, and manager-hold composition |
+| A-COHORT | All writers and independent holds must settle | Ownership: `test_gen_first_no_retry_adp_count_seal_waits_for_one_writer_group`, `test_gen_first_aux_owner_uses_anonymous_no_retry_writer_count`, `test_failed_receive_consensus_waits_for_every_rank_to_drain` | Multi-rank cohort and manager-hold composition |
 | B-OUTCOME | Stable event-time logical outcomes | Outcome: `test_receive_outcome_does_not_depend_on_polling_before_late_completion`, `test_receive_cancel_keeps_its_outcome_when_a_writer_later_fails`, `test_sender_cancel_survives_late_kv_and_aux_exceptions` | Same semantics through native executor/backend paths |
 | B-LATE-DONE | Exact retained-handle settlement, idempotence, no revival/reopening | Merged [PR #19378](https://github.com/NVIDIA/TensorRT-LLM/pull/19378); Late settlement: `test_late_settlement_requires_positive_retained_status`, `test_concurrent_late_done_retires_once_without_changing_failure`, `test_late_done_does_not_retire_active_sibling` | Qualify retained-handle completion and actual source/destination reuse with the real backend |
 | B-DEADLINE | Non-resettable quiescence clock, independent progress, sticky fatal expiry | Merged [PR #19673](https://github.com/NVIDIA/TensorRT-LLM/pull/19673); Deadline: `test_first_drain_trigger_cannot_be_extended`, `test_blocked_backend_cannot_delay_fatal_deadline`, `test_receiver_deadline_retains_kv_aux_and_registration` | Real outstanding GPU/NIXL access through deadline expiry; coordinator request timeout alone does not test the drain clock |
@@ -178,9 +178,11 @@ GPU result completes deployment acceptance.
 
 [test_transfer_lifecycle_gpu.py](test_transfer_lifecycle_gpu.py) exercises the
 bridge with real GPU allocations, the C++ NIXL agent, and separate MPI CTX/GEN
-worlds. Each world has an active attention-DP rank and an idle peer. The tests
-use generic `KVCacheManagerV2` NVFP4/`SELFKONLY` allocations with explicit key and
-block-scale coverage and real KV/AUX transfers, without loading a model or
+worlds. The generation-first profile has an active attention-DP rank and an idle
+peer in each world; the context-first BF16 profile has two active TP ranks per
+world. The generation-first tests use generic `KVCacheManagerV2`
+NVFP4/`SELFKONLY` allocations with explicit key and block-scale coverage
+and real KV/AUX transfers, without loading a model or
 introducing production fault-injection hooks. This deliberately excludes the
 dense FP4 MLA manager's high-precision tail, local-only V-scale/packed-V roles,
 and replicated-role mapping, which are not qualified here under the bridge;
@@ -195,8 +197,27 @@ Before publication, a real native filler cache pins the allocator's measured
 spare slots; the nominal token quota is not assumed to equal physical capacity.
 The protected slot must stay unavailable until retirement and then be reused
 with unchanged sentinels after duplicate reports. Readiness gates establish
-native DONE and allocation pressure before cancellation or timeout; the real
-120-second request/grace clocks are never reset by the fixture.
+native DONE and allocation pressure before cancellation or timeout. Cases that
+exercise request timeout or fatal grace expiry use real 60-second clocks;
+baseline and cancellation cases use 120-second clocks. In fatal cases the
+target uses 60 seconds and the independent peer uses 360 seconds. The
+supervisor stops the peer after observing the target's exit; it does not wait
+for the peer's clock to expire. The fixture never resets these clocks.
+The supervisor requires more than half the case clock to remain after
+preparation. For late AUX after timeout it also checks the window between
+the last request deadline and the earliest grace expiry. These margins are
+separate from the observation limits: ordinary phase waits are 30 seconds,
+and waits spanning expiry are 150–180 seconds, based on the 120-second
+observation budget. The shared startup deadline is 600 seconds and the
+outer pytest timeout is 1080 seconds.
+
+For clock calibration, run the full module explicitly on four B200s. The
+supervisor logs `prep_slack_s` (seconds until the earliest request deadline)
+and `reserve_s` at the transition. For late AUX after timeout it also logs
+`settlement_window_s` (time from the last request deadline to the earliest
+grace expiry) and `gate_slack_s` (time still left before that expiry when
+the supervisor releases completion evidence). A passing case alone does not
+tell how close it came to its deadline.
 
 The fault control masks completion evidence **after the real backend reports
 DONE**. This deterministically tests the software's behavior while completion is
@@ -207,26 +228,44 @@ abort/release semantics. A fatal test must establish its fault preconditions and
 retention assertions before process death; an arbitrary MPI failure is not a pass.
 The fatal-world exit check observes both recorded PID/create-time identities
 before cleanup, with a bounded wait and state diagnostics. Absent, exited/zombie,
-or reused identities mean the original process no longer executes; a live or
-unobservable rank fails. This process observation is not GPU/RDMA fencing proof.
+or reused identities mean the original target process no longer executes;
+a live or unobservable target rank fails. The independent peer job must still
+be running after that observation completes and before test cleanup.
+This process observation is not GPU/RDMA fencing proof.
 The [exit-observer tests](test_transfer_lifecycle_process_exit.py) exercise all
 nine scenarios on each rank. The [startup tests](test_transfer_lifecycle_startup.py)
-check that both workers and the supervisor share one 600-second startup deadline,
-reject readiness observed at or after expiry, and leave relative transfer waits
-unchanged; startup failures print bounded worker logs and missing readiness
-markers before cleanup.
+check case-specific clocks, strict transition margins, phase and startup limits,
+outer pytest timeouts, and peer survival through target-exit observation. Both workers and the
+supervisor share one 600-second startup deadline and reject readiness observed
+at or after expiry; startup failures print bounded
+worker logs and missing readiness markers before cleanup.
 
-The seven cases cover normal delivery, cancellation before publication,
-cancellation with KV or AUX completing late, timeout with AUX completing late,
-and fatal expiry on the source or destination. Fatal cases deliberately give the
+The eight generation-first cases cover normal delivery, cancellation before publication,
+cancellation with KV or AUX completing late, peer-first cancellation, timeout with AUX
+completing late, and fatal expiry on the source or destination. Five context-first BF16
+cases cover normal delivery, cancellation with KV completing late, peer-first
+cancellation, and source/destination fatal expiry. Fatal cases deliberately give the
 other endpoint a longer timeout to observe the affected endpoint's containment
 without simultaneously losing its peer. This is fault isolation, not a claim to
-qualify arbitrary mixed configurations. The suite is included in the four-GPU
-B200 pre-merge list, [l0_dgx_b200.yml](../../integration/test_lists/test-db/l0_dgx_b200.yml).
+qualify arbitrary mixed configurations.
+
+[B200 pre-merge CI](../../integration/test_lists/test-db/l0_dgx_b200.yml)
+selects each of the 13 scenarios once. Both `cancel_late_kv` profiles
+(generation-first FP4 and context-first BF16) run on [two GPUs](test_transfer_lifecycle_tp1_gpu.py):
+CTX and GEN each launch a single-rank MPI job on a separate B200. These cases
+check late completion, retention and reuse, but do not exercise an idle sibling
+or TP2 consensus. The other 11 scenarios, including both `cancel_peer_first`
+profiles and all fatal cases, stay on four B200s.
+
+For targeted multi-rank verification, run just the two four-GPU variants:
 
 ```bash
-python -m pytest tests/unittest/disaggregated/test_transfer_lifecycle_gpu.py -q
+python -m pytest -q tests/unittest/disaggregated/test_transfer_lifecycle_gpu.py -k '[cancel_late_kv]'
 ```
+
+For cost comparisons, pair each two-GPU case with its four-GPU counterpart.
+Report GPU count × case duration separately from the full allocation, which
+can include setup and unrelated tests.
 
 Record results at three distinct levels:
 

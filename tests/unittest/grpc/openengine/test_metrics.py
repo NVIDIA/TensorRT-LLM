@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
+import grpc
 import pytest
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -476,10 +477,10 @@ async def _rpc_shutdown() -> None:
     """An unanswered stats RPC must time out or release its caller on close."""
     import threading
 
-    from tensorrt_llm.executor.proxy import GenerationExecutorProxy
     from tensorrt_llm.executor.rpc import RPCCancelled, RPCClient, RPCServer, RPCTimeout
     from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
-    from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 
     for mode in (
         "deadline",
@@ -660,3 +661,44 @@ if __name__ == "__main__":
     if mode != "attached":
         assert not owned_path.exists()
         assert os.environ.get("PROMETHEUS_MULTIPROC_DIR") == previous
+
+
+@pytest.mark.cpu_only
+def test_collect_once_exposes_iteration_and_rank():
+    import threading
+    from unittest.mock import Mock
+
+    from tensorrt_llm.grpc.openengine.metrics import OpenEngineMetrics
+
+    owner = SimpleNamespace(
+        _llm=SimpleNamespace(get_stats=Mock(return_value=[{"iter": 7, "attentionDpRank": 2}])),
+        _stopping=threading.Event(),
+        collector=Mock(),
+        _record_error=Mock(),
+    )
+    OpenEngineMetrics._collect_once(owner)
+    owner.collector.emit.assert_called_once()
+    record = owner.collector.emit.call_args.args[0]
+    assert record.per_iter["iter"] == 7
+    assert record.per_iter["attentionDpRank"] == 2
+    owner._record_error.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (grpc.StatusCode.OK, "engine_error"),
+        (grpc.StatusCode.CANCELLED, "cancelled"),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "timeout"),
+    ],
+)
+def test_rpc_status_preserves_engine_error_or_overrides_with_cancellation_once(status, expected):
+    from tensorrt_llm.grpc.openengine.metrics import RequestMetrics
+
+    outcomes = []
+    metrics = RequestMetrics(SimpleNamespace(record_outcome=lambda *value: outcomes.append(value)))
+    metrics.accepted()
+    metrics.engine_failed()
+    metrics.finish(status)
+    metrics.finish(status)
+    assert outcomes == [("aggregated", expected)]

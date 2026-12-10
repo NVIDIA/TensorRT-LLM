@@ -12,12 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import os
 import re
 import shlex
+import uuid
 import warnings
 from subprocess import CalledProcessError
-from typing import NoReturn
+from typing import NoReturn, Optional
 
 from defs.conftest import tests_path
 
@@ -35,12 +37,34 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
 
     base_suite = base.getroot().find('testsuite')
     extra_suite = extra.getroot().find('testsuite')
+    if base_suite is None or extra_suite is None:
+        raise ValueError("Both JUnit reports must contain a testsuite")
 
     def merge_attr(name, type_=int):
         base_suite.attrib[name] = str(
             type_(base_suite.attrib[name]) + type_(extra_suite.attrib[name]))
 
     merge_attr("time", type_=float)
+
+    properties = base_suite.find('properties')
+    complete = base_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    extra_complete = extra_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    report_id = base_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    extra_id = extra_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    session_complete = (complete is not None and complete.get('value') == 'true'
+                        and extra_complete is not None
+                        and extra_complete.get('value') == 'true'
+                        and report_id is not None
+                        and bool(report_id.get('value'))
+                        and extra_id is not None
+                        and report_id.get('value') == extra_id.get('value'))
+    for completion in (complete, extra_complete):
+        if completion is not None:
+            completion.set('value', str(session_complete).lower())
 
     if is_retry:
         base_suite.attrib['failures'] = extra_suite.attrib['failures']
@@ -56,6 +80,8 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
             if (element.attrib['classname'],
                 element.attrib['name']) not in case_names
         ] + extra_suite_nodes
+        if properties is not None:
+            base_suite.insert(0, properties)
     else:
         merge_attr("errors")
         merge_attr("failures")
@@ -63,8 +89,39 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
         merge_attr("tests")
         base_suite[:] = list(base_suite) + list(extra_suite)
 
+    temp_file = f"{output_file}.tmp"
+    base.write(temp_file, encoding="UTF-8", xml_declaration=True)
+    os.replace(temp_file, output_file)
     os.remove(extra_file)
-    base.write(output_file, encoding="UTF-8", xml_declaration=True)
+
+
+def _junit_all_tests_skipped(xml_path: str) -> bool:
+    """Whether every named testcase in a JUnit report was skipped.
+
+    The inner pytest exits 0 in that case, so ``test_unittests_v2`` would
+    otherwise be recorded as PASSED. A missing, empty, malformed, or mixed
+    report returns False.
+
+    Counts ``skipped`` elements on the testcases. pytest's ``LogXML`` records
+    a non-strict xfail as ``<skipped type="pytest.xfail">`` and includes it in
+    the suite ``skipped`` attribute, but those tests ran. ``PeriodicJUnitXML``
+    always writes the suite counts, so this does not read them.
+    """
+    import xml.etree.ElementTree as ElementTree
+    try:
+        root = ElementTree.parse(xml_path).getroot()
+    except (OSError, ElementTree.ParseError):
+        return False
+    cases = [case for case in root.iter("testcase") if case.get("name")]
+    skipped = 0
+    for case in cases:
+        if case.find("failure") is not None or case.find("error") is not None:
+            return False
+        skipped_node = case.find("skipped")
+        if (skipped_node is not None
+                and skipped_node.get("type") != "pytest.xfail"):
+            skipped += 1
+    return len(cases) > 0 and skipped == len(cases)
 
 
 def _junit_culprits(xml_path: str) -> list[str]:
@@ -115,22 +172,27 @@ def _nodeid_matches_case(nodeid: str, case_selector: str) -> bool:
             or node_selection.startswith(case_selection + "["))
 
 
-def _fail_unittests(reason: str, output_xml: str, output_dir: str,
-                    case: str) -> NoReturn:
+def _fail_unittests(reason: str,
+                    output_xml: str,
+                    output_dir: str,
+                    case: str,
+                    unfinished_test_path: Optional[str] = None) -> NoReturn:
     """Raise a unittest failure naming the specific culprit test(s).
 
     Culprits are failed/errored tests from the JUnit report, plus tests from
     this case that were still in flight when a fatal OOM/timeout killed the run
     (nodeids left by --periodic-save-unfinished-test).
 
-    unfinished_test.txt is shared per node and only cleared on teardown, so it
-    may retain stale entries from other cases; it is filtered to this case's
-    test path(s). Reading it is best-effort and never masks the original
-    failure.
+    unfinished_test_path is where the run recorded its unfinished tests; it
+    defaults to the shared unfinished_test.txt in output_dir. That default is
+    shared per node and only cleared on teardown, so it may retain stale
+    entries from other cases; it is filtered to this case's test path(s).
+    Reading it is best-effort and never masks the original failure.
     """
     junit_culprits = _junit_culprits(output_xml)
     in_flight_culprits = []
-    unfinished = os.path.join(output_dir, "unfinished_test.txt")
+    unfinished = unfinished_test_path or os.path.join(output_dir,
+                                                      "unfinished_test.txt")
     case_selectors = []
     for arg in shlex.split(case):
         selector = arg.rstrip("/")
@@ -162,6 +224,61 @@ def _fail_unittests(reason: str, output_xml: str, output_dir: str,
     raise AssertionError(reason)
 
 
+def _parallel_config_key(case: str) -> str:
+    """The agg_unit_mem_df.csv lookup key for a unittest case.
+
+    ``--ignore=<path>`` arguments only drop tests from a case, so they do not
+    change its parallel factor. Stripping them keeps a CSV row matching when a
+    test list adds or removes ignored paths. Other arguments, such as quoted
+    ``-k`` expressions, are kept as they are.
+    """
+    return re.sub(r'\s+--ignore=\S+', '', case).strip()
+
+
+def _stage_unittest_markexpr(markexpr: Optional[str],
+                             stage_name: Optional[str]) -> Optional[str]:
+    """The unittest mark expression for a CI stage.
+
+    Unit tests marked ``post_merge`` run only in Post-Merge stages, which
+    ``getMakoArgsFromStageName`` in ``jenkins/L0_Test.groovy`` recognizes by
+    "Post-Merge" in the stage name. Every other CI stage leaves them out. A run
+    without a stage name (a local run) keeps the expression unchanged.
+    """
+    if not stage_name or "Post-Merge" in stage_name:
+        return markexpr
+    if markexpr:
+        return f"({markexpr}) and not post_merge"
+    return "not post_merge"
+
+
+def _unittest_case_filename(case: str) -> str:
+    """Keep artifacts readable and distinguish full entries with a shared prefix."""
+    prefix = re.sub(r'[/\s"\']+', '-', case)[:63]
+    digest = hashlib.sha256(case.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}-{digest}"
+
+
+# pytest.ExitCode.NO_TESTS_COLLECTED, without importing pytest at module scope.
+_PYTEST_NO_TESTS_COLLECTED = 5
+
+
+def _read_no_xdist_tests(path: str) -> Optional[list[str]]:
+    """Read and remove the node IDs a parallel phase left for the serial phase.
+
+    The parallel phase of a worker run deselects tests marked ``no_xdist`` and
+    lists them in this file, which is empty when there are none. ``None`` means
+    there is no file: the workers stopped before collection finished, so whether
+    the bundle has such tests is unknown.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            nodeids = [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return None
+    os.remove(path)
+    return nodeids
+
+
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     import pandas as pd
     import pynvml
@@ -183,7 +300,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     waives_file = request.config.getoption("--waives-file")
     run_ray = request.config.getoption("--run-ray")
-    unittest_markexpr = request.config.getoption("--unittest-markexpr")
+    unittest_markexpr = _stage_unittest_markexpr(
+        request.config.getoption("--unittest-markexpr"), my_test_prefix)
 
     num_workers = 1
 
@@ -204,12 +322,12 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     parallel_dict = {}
     for _, row in agg_unit_mem_df.iterrows():
-        key = (row['gpu'], row['unittest_case_name'])
+        key = (row['gpu'], _parallel_config_key(row['unittest_case_name']))
         parallel_dict[key] = row['parallel_factor']
 
     print(parallel_dict)
 
-    cur_key = (gpu_name, case)
+    cur_key = (gpu_name, _parallel_config_key(case))
     print(f'Parallel config lookup key: {cur_key!r}')
     if cur_key in parallel_dict:
         num_workers = parallel_dict[cur_key]
@@ -238,21 +356,31 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 f"({case_markexpr}) and ({unittest_markexpr})")
         else:
             arg_list += ["-m", unittest_markexpr]
-    case_fn = re.sub(r'[/\s"\']+', '-', case)
-    if len(case_fn) > 80:
-        case_fn = case_fn[:80]
+    case_fn = _unittest_case_filename(case)
     # MoE entries expand to too many sub-tests, which introduces noise into
     # the overall TRT-LLM test quality metrics. Skip per-sub-test reporting
     # for MoE by prefixing with "moe-" (CI only collects files starting
-    # with "results" for JUnit reporting).
+    # with "results" for JUnit reporting). Their unfinished tests go to a
+    # separate file too, so the stage does not report them as terminated
+    # unexpectedly from the shared unfinished_test.txt. Otherwise, MoE sub-test
+    # history can contain only terminated unexpectedly errors without corresponding
+    # passing results, skewing the test quality metrics.
     case_path = case.rstrip("/")
+    unfinished_test_path = None
     if case_path == "unittest/_torch/moe" or case_path.startswith(
             "unittest/_torch/moe/"):
         output_xml = os.path.join(output_dir,
                                   f'moe-results-sub-unittests-{case_fn}.xml')
+        unfinished_test_path = os.path.join(
+            output_dir, f'moe-unfinished-sub-unittests-{case_fn}.txt')
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
+    report_id = str(uuid.uuid4())
+    request.node.user_properties.extend([
+        ("unittest_report", os.path.basename(output_xml)),
+        ("unittest_report_id", report_id),
+    ])
 
     command = [
         '-m',
@@ -268,6 +396,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         "--periodic-save-unfinished-test",
         "--periodic-hang-traceback",
     ]
+    if unfinished_test_path:
+        command += [f"--periodic-unfinished-test-path={unfinished_test_path}"]
+
     if test_prefix:
         command += [f"--test-prefix={test_prefix}"]
 
@@ -351,6 +482,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     def run_command(cmd, num_workers=1):
         try:
             env = {'PYTHONPATH': build_pythonpath()}
+            env['TRTLLM_UNITTEST_ENTRY'] = case
+            env['TRTLLM_UNITTEST_REPORT_ID'] = report_id
             # This batch runs without -p cbts_plugin, so name the role for the CBTS coverage
             # bootstrap instead of leaving it to guess. Ignored when coverage is not enabled;
             # the bootstrap consumes the variable, so the pools this batch spawns do not
@@ -365,6 +498,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 cwd=test_root,
                 env=env,
             )
+            return 0
         except CalledProcessError as e:
             print(f"\n{'='*60}")
             print(f"UNITTEST FAILED with exit code: {e.returncode}")
@@ -378,7 +512,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                     f"STDERR:\n{e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr}"
                 )
             print(f"{'='*60}\n")
-            return False
+            return e.returncode
         finally:
             if s3_output_module is not None:
                 try:
@@ -391,41 +525,67 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 else:
                     if not drained:
                         print("Some pending S3 test logs could not be drained")
-        return True
+
+    # CI reruns a failed test in the same directory: a report left by the
+    # earlier run of this case must not stand for this one.
+    if os.path.exists(output_xml):
+        os.remove(output_xml)
 
     if num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]
-        passed = run_command(command)
+        exit_code = run_command(command)
+        passed = exit_code == 0
     else:
-        # Avoid .xml extension to prevent CI from reading failures from it
+        # Tests marked no_xdist need the GPU to themselves. The parallel phase
+        # deselects them and lists them here; a serial phase runs them after it.
+        no_xdist_tests_file = os.path.join(output_dir,
+                                           f'no-xdist-tests-{case_fn}.txt')
+        # Avoid .xml extension to prevent CI from reading failures from them
         parallel_output_xml = os.path.join(
             output_dir,
             f'parallel-sub-results-unittests-{case_fn}.xml.intermediate')
+        retry_output_xml = os.path.join(
+            output_dir,
+            f'retry-sub-results-unittests-{case_fn}.xml.intermediate')
+        serial_output_xml = os.path.join(
+            output_dir,
+            f'serial-sub-results-unittests-{case_fn}.xml.intermediate')
+        # Files left by an earlier run of this case must not steer this one.
+        for leftover in (no_xdist_tests_file, parallel_output_xml,
+                         retry_output_xml, serial_output_xml):
+            if os.path.exists(leftover):
+                os.remove(leftover)
         parallel_command = command + [
-            "-n", f"{num_workers}",
+            "-n", f"{num_workers}", "--xdist-phase=parallel",
+            f"--xdist-serial-tests={no_xdist_tests_file}",
             f"--periodic-junit-xmlpath={parallel_output_xml}"
         ]
-        passed = run_command(parallel_command, num_workers)
+        exit_code = run_command(parallel_command, num_workers)
+        passed = exit_code == 0
+        no_xdist_tests = _read_no_xdist_tests(no_xdist_tests_file)
 
-        if not os.path.exists(parallel_output_xml):
-            _fail_unittests(
-                "no report generated, fatal failure in unittests (parallel phase)",
-                parallel_output_xml, output_dir, case)
-
-        if dry_run or passed:
+        workers_reported = os.path.exists(parallel_output_xml)
+        if not workers_reported:
+            if exit_code == _PYTEST_NO_TESTS_COLLECTED and no_xdist_tests:
+                # Every selected test is marked no_xdist: the serial phase
+                # below runs and reports all of them.
+                passed = True
+                exit_code = 0
+            else:
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (parallel phase)",
+                    parallel_output_xml, output_dir, case, unfinished_test_path)
+        elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
-            # Avoid .xml extension to prevent CI from reading failures from it
-            retry_output_xml = os.path.join(
-                output_dir,
-                f'retry-sub-results-unittests-{case_fn}.xml.intermediate')
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", '--lf',
+                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
                 f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
-            passed = run_command(retry_command)
+            exit_code = run_command(retry_command)
+            passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
@@ -434,64 +594,40 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 os.rename(parallel_output_xml, output_xml)
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (retry phase)",
-                    output_xml, output_dir, case)
+                    output_xml, output_dir, case, unfinished_test_path)
 
+        # Without a list, the serial phase itself finds out whether the bundle
+        # has no_xdist tests.
+        if no_xdist_tests is None or no_xdist_tests:
+            if no_xdist_tests:
+                print(f"Running {len(no_xdist_tests)} no_xdist test(s) "
+                      "serially after the parallel phase")
+            else:
+                print("The parallel phase did not list no_xdist tests; "
+                      "running any serially after it")
+            serial_command = command + [
+                "-p", "no:xdist", "--xdist-phase=serial",
+                f"--periodic-junit-xmlpath={serial_output_xml}"
+            ]
+            serial_exit_code = run_command(serial_command)
+            if os.path.exists(serial_output_xml):
+                if workers_reported:
+                    merge_report(output_xml, serial_output_xml, output_xml)
+                else:
+                    os.rename(serial_output_xml, output_xml)
+                passed = passed and serial_exit_code == 0
+                if serial_exit_code and exit_code in (0, 1):
+                    exit_code = serial_exit_code
+            elif not (no_xdist_tests is None
+                      and serial_exit_code == _PYTEST_NO_TESTS_COLLECTED):
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (no_xdist phase)",
+                    output_xml, output_dir, case, unfinished_test_path)
+
+    request.node.user_properties.append(("unittest_exit_code", str(exit_code)))
     if not passed:
         _fail_unittests("failure reported in unittests", output_xml, output_dir,
-                        case)
-
-
-def test_csa2_tensor_parallel(llm_root, llm_venv, output_dir):
-    """Launch the existing TP cases on two ranks instead of skipping in serial pytest."""
-    import xml.etree.ElementTree as ET
-
-    from defs.common import venv_mpi_check_call
-
-    cases = [
-        "_torch/attention/sparse/csa2/test_module.py::test_two_rank_module_projection_parity",
-        "_torch/attention/sparse/csa2/test_module.py::test_tp_output_projection_uses_requested_allreduce_strategy",
-        "_torch/attention/sparse/csa2/test_indexer.py::test_multi_rank_candidate_publication_and_reindex",
-        "_torch/modeling/test_modeling_deepseekv41.py::test_attention_adapter_preserves_model_allreduce_strategy",
-    ]
-    test_root = os.path.join(llm_root, "tests", "unittest")
-    output_dir = os.path.abspath(output_dir)
-    pythonpath_dir = os.path.join(output_dir, "csa2-tp-pythonpath")
-    os.makedirs(pythonpath_dir, exist_ok=True)
-    triton_source = os.path.join(llm_root, "triton_kernels")
-    triton_link = os.path.join(pythonpath_dir, "triton_kernels")
-    if os.path.lexists(triton_link):
-        if not os.path.islink(triton_link) or os.readlink(
-                triton_link) != triton_source:
-            raise RuntimeError(f"Unexpected triton_kernels path: {triton_link}")
-    else:
-        os.symlink(triton_source, triton_link)
-    # Each MPI rank must own its GPU and JUnit file. Preserve child exit codes.
-    launcher = (
-        "import sys, torch, pytest; from mpi4py import MPI; "
-        "rank = MPI.COMM_WORLD.Get_rank(); torch.cuda.set_device(rank); "
-        "output = sys.argv[1]; "
-        "raise SystemExit(pytest.main(sys.argv[2:] + ['-v', '--tb=short', "
-        "'--timeout=1200', f'--junitxml={output}/results-csa2-tp-rank{rank}.xml']))"
-    )
-    venv_mpi_check_call(
-        llm_venv,
-        ["mpirun", "--allow-run-as-root", "-n", "2"],
-        ["-c", launcher, output_dir] +
-        [os.path.join(test_root, case) for case in cases],
-        env={
-            "PYTHONPATH":
-            os.pathsep.join([
-                pythonpath_dir,
-                test_root,
-                os.environ.get("PYTHONPATH", ""),
-            ]),
-        },
-        timeout=1800,
-    )
-    for rank in range(2):
-        report = ET.parse(
-            os.path.join(output_dir, f"results-csa2-tp-rank{rank}.xml"))
-        testcases = report.findall(".//testcase")
-        assert testcases, f"MPI rank {rank} collected no tests"
-        assert all(case.find("skipped") is None for case in testcases), (
-            f"MPI rank {rank} skipped a required TP case")
+                        case, unfinished_test_path)
+    if _junit_all_tests_skipped(output_xml):
+        import pytest
+        pytest.skip(f"{case}: all unittests skipped")

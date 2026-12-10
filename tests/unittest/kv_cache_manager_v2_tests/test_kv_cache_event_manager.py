@@ -19,18 +19,25 @@ import pickle
 import sys
 import threading
 import time
+import uuid
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import msgspec
 import pytest
+import zmq
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _augment_tokens_with_prompt_embeds,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
     KVEventBatch,
     StreamingKVCacheEventManager,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.runtime.kv_cache_hash import (
     KV_CACHE_HASH_ALGO_V1,
@@ -349,6 +356,441 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    "failure_stage", [None, "native_clear", "conversation_clear", "sharing_reset"]
+)
+def test_buffered_cache_reset_does_not_start_event_gather(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    gather = Mock(return_value=[[], []])
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.event_manager = KVCacheEventManager(
+        max_kv_event_entries=128,
+        window_size=128,
+        attention_dp_rank=1,
+        attention_dp_gather=gather,
+    )
+    wrapper.impl = SimpleNamespace(clear_reusable_blocks=Mock())
+    wrapper.conversation_manager = SimpleNamespace(clear=Mock())
+    wrapper._sharing = SimpleNamespace(_on_reset=Mock())
+    stages = {
+        "native_clear": wrapper.impl.clear_reusable_blocks,
+        "conversation_clear": wrapper.conversation_manager.clear,
+        "sharing_reset": wrapper._sharing._on_reset,
+    }
+    error = RuntimeError("reset failed on this rank")
+    if failure_stage is not None:
+        stages[failure_stage].side_effect = error
+        with pytest.raises(RuntimeError) as exc_info:
+            wrapper.reset_reuse_state()
+        assert exc_info.value is error
+    else:
+        wrapper.reset_reuse_state()
+
+    # Buffered ADP publication must not introduce a reset-time collective.
+    gather.assert_not_called()
+    assert wrapper.event_manager.get_latest_events(0) == []
+    wrapper.flush_iteration_events()
+    gather.assert_called_once()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
+def test_reset_route_state_follows_native_cache_clear(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.route_capture import RouteCapture
+
+    init_cuda_once()
+    native = _create_test_manager(None)
+    stream_holder = CachedCudaStream()
+    tokens = _token_ids(1, 9)
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), tokens)
+    assert native.probe_reuse(input_tokens=tokens) == len(tokens)
+    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = None
+    wrapper.conversation_manager = Mock()
+    wrapper._sharing = None
+    if failure_stage == "conversation_clear":
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    route_capture = RouteCapture(rank=0)
+    route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
+    executor = object.__new__(PyExecutor)
+    executor.kv_cache_manager = wrapper
+    executor.enable_joint_kv_cache_reuse = False
+    executor.model_engine = SimpleNamespace(route_capture=route_capture)
+
+    try:
+        expected_error = (
+            r"KV cache\(s\) still open"
+            if failure_stage == "native_clear"
+            else "conversation clear failed"
+        )
+        with pytest.raises(RuntimeError, match=expected_error):
+            PyExecutor.reset_prefix_cache(executor)
+        if failure_stage == "native_clear":
+            assert native.probe_reuse(input_tokens=tokens) == len(tokens)
+            assert 1 in route_capture._shared
+        else:
+            assert native.probe_reuse(input_tokens=tokens) == 0
+            assert not route_capture._shared
+    finally:
+        if held is not None:
+            held.close()
+        native.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
+def test_streaming_reset_failure_flushes_pending_events(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    init_cuda_once()
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    published = []
+    events._publisher.publish = lambda batch: published.append(batch) or True
+    native = _create_test_manager(events.event_sink)
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = events
+    wrapper.conversation_manager = Mock()
+    wrapper._sharing = None
+    stream_holder = CachedCudaStream()
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
+    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    if failure_stage == "conversation_clear":
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    try:
+        with pytest.raises(RuntimeError):
+            wrapper.reset_reuse_state()
+        assert len(published) == 1
+        wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
+        assert wire_events[0]["type"] == "BlockStored"
+        assert (wire_events[-1]["type"] == "AllBlocksCleared") == (
+            failure_stage == "conversation_clear"
+        )
+    finally:
+        if held is not None:
+            held.close()
+        native.shutdown()
+        events.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("operation", ["reset", "release"])
+def test_streaming_cache_clear_is_published_while_idle_and_replayed(populated, operation):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    init_cuda_once()
+    endpoint = f"inproc://kv-reset-{uuid.uuid4().hex}"
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(
+            enable_kv_cache_events=True,
+            publisher="zmq",
+            endpoint=endpoint,
+            replay_endpoint=f"{endpoint}-replay",
+        ),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=1,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    manager = _create_test_manager(events.event_sink)
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = manager
+    wrapper.event_manager = events
+    wrapper.conversation_manager = None
+    wrapper._sharing = None
+    if operation == "release":
+        wrapper = _make_sleep_event_wrapper(manager, events)
+    stream_holder = CachedCudaStream()
+    stream = cast(CudaStream, stream_holder.handle)
+    replay = zmq.Context.instance().socket(zmq.DEALER)
+    replay.setsockopt(zmq.RCVTIMEO, 5000)
+    replay.setsockopt(zmq.SNDTIMEO, 5000)
+    subscriber = zmq.Context.instance().socket(zmq.SUB)
+    subscriber.setsockopt(zmq.SUBSCRIBE, b"")
+    subscriber.setsockopt(zmq.RCVTIMEO, 5000)
+    events.start()
+    replay.connect(f"{endpoint}-replay")
+    subscriber.connect(endpoint)
+
+    def replay_through(expected_batches, start_seq):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            replay.send_multipart((b"", start_seq.to_bytes(8, "big")))
+            batches = []
+            while True:
+                _, _, seq, payload = replay.recv_multipart()
+                if seq == events._publisher.END_SEQ:
+                    break
+                batches.append((int.from_bytes(seq, "big"), msgspec.msgpack.decode(payload)))
+            if len(batches) >= expected_batches:
+                return batches
+        pytest.fail("Cache clear was not published without another inference iteration")
+
+    def clear_cache():
+        if operation == "reset":
+            wrapper.reset_reuse_state()
+        else:
+            wrapper.release_memory(RestoreMode.NONE)
+            enqueued = events.enqueued_batches
+            wrapper.release_memory(RestoreMode.NONE)
+            assert events.enqueued_batches == enqueued
+            wrapper.materialize_memory()
+
+    try:
+        # Establish the SUB subscription using real clears, without relying on a
+        # sleep or on future inference traffic to make the connection usable.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            clear_cache()
+            if subscriber.poll(100):
+                _, seq, payload = subscriber.recv_multipart()
+                # A subscription may become ready after an earlier reset was
+                # queued. Consume through this attempt before fixing the cursor.
+                while int.from_bytes(seq, "big") < events.enqueued_batches - 1:
+                    _, seq, payload = subscriber.recv_multipart()
+                assert msgspec.msgpack.decode(payload)[1][-1] == {"type": "AllBlocksCleared"}
+                start_seq = int.from_bytes(seq, "big") + 1
+                break
+        else:
+            pytest.fail("Idle cache clear did not reach the live subscriber")
+
+        if populated:
+            _commit_and_close(manager, stream, _token_ids(1, 5))
+        # Flush pending cache changes and the clear without an executor iteration
+        # or explicit flush between the operation and replay.
+        clear_cache()
+        _, seq, payload = subscriber.recv_multipart()
+        assert int.from_bytes(seq, "big") == start_seq
+        assert msgspec.msgpack.decode(payload)[1][-1] == {"type": "AllBlocksCleared"}
+        batches = replay_through(1, start_seq)
+        first_events = batches[0][1][1]
+        assert first_events[-1] == {"type": "AllBlocksCleared"}
+        if populated:
+            assert first_events[0]["type"] == "BlockStored"
+            assert first_events[0]["token_ids"] == [1, 2, 3, 4]
+
+        # Reusing the same tokens after reset must emit fresh stored data.
+        _commit_and_close(manager, stream, _token_ids(1, 5))
+        events.flush_iteration_events()
+        clear_cache()
+        batches = replay_through(3, start_seq)
+        assert [seq for seq, _ in batches] == list(range(start_seq, start_seq + 3))
+        assert batches[1][1][1][0]["type"] == "BlockStored"
+        assert batches[1][1][1][0]["token_ids"] == [1, 2, 3, 4]
+        assert batches[2][1][1][-1] == {"type": "AllBlocksCleared"}
+        assert events.dropped_events == 0
+    finally:
+        replay.close(linger=0)
+        subscriber.close(linger=0)
+        manager.shutdown()
+        events.shutdown()
+
+
+def _make_sleep_event_wrapper(native, events):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = events
+    wrapper._sleep_restore_mode = None
+    wrapper.kv_cache_map = {}
+    wrapper._fresh_pages_filled = {}
+    wrapper.conversation_manager = None
+    wrapper._sharing = None
+    wrapper.validate_sleep_config = Mock()
+    wrapper._restore_memory_bindings = Mock()
+    return wrapper
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed"])
+def test_buffered_sleep_does_not_start_event_gather(outcome):
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    gather = Mock(return_value=[[], []])
+    events = KVCacheEventManager(
+        max_kv_event_entries=128,
+        window_size=128,
+        attention_dp_rank=1,
+        attention_dp_gather=gather,
+    )
+    native = Mock()
+    native.is_memory_ready.return_value = outcome == "recovered"
+    wrapper = _make_sleep_event_wrapper(native, events)
+    if outcome == "released":
+        wrapper.release_memory(RestoreMode.CPU)
+    else:
+        native.release_gpu_memory.side_effect = MemoryError("release failed")
+        error = MemoryReleaseAbortedError if outcome == "recovered" else MemoryError
+        with pytest.raises(error):
+            wrapper.release_memory(RestoreMode.CPU)
+    gather.assert_not_called()
+    wrapper.flush_iteration_events()
+    gather.assert_called_once()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode_name", ["NONE", "MEMSET", "CPU", "PINNED"])
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed", "bindings", "cleanup"])
+def test_streaming_sleep_flushes_events_after_native_release(mode_name, outcome):
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    init_cuda_once()
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    published = []
+    events._publisher.publish = lambda batch: published.append(batch) or True
+    native = _create_test_manager(events.event_sink, host_quota=16 << 20)
+    wrapper = _make_sleep_event_wrapper(native, events)
+    stream_holder = CachedCudaStream()
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
+    mode = getattr(RestoreMode, mode_name)
+    discard = mode_name in ("NONE", "MEMSET")
+    error = MemoryError("release failed after native cache changes")
+
+    def fail_release(*, discard):
+        native.release_gpu_memory(discard=discard)
+        if outcome != "failed":
+            native.materialize_gpu_memory()
+        raise error
+
+    if outcome in ("recovered", "failed", "bindings"):
+        # Inject the failure boundary around real native state changes and events.
+        wrapper.impl = SimpleNamespace(
+            release_gpu_memory=fail_release,
+            is_memory_ready=native.is_memory_ready,
+            get_reuse_state_version=native.get_reuse_state_version,
+        )
+    if outcome == "bindings":
+        wrapper._restore_memory_bindings.side_effect = RuntimeError("binding restore failed")
+    if outcome == "cleanup":
+        wrapper.conversation_manager = Mock()
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    try:
+        if outcome == "released" or (outcome == "cleanup" and not discard):
+            wrapper.release_memory(mode)
+            assert wrapper._sleep_restore_mode == mode
+        else:
+            expected_error = {
+                "recovered": MemoryReleaseAbortedError,
+                "failed": MemoryError,
+                "bindings": RuntimeError,
+                "cleanup": RuntimeError,
+            }[outcome]
+            with pytest.raises(expected_error) as caught:
+                wrapper.release_memory(mode)
+            assert isinstance(caught.value, MemoryReleaseAbortedError) == (outcome == "recovered")
+            assert wrapper._sleep_restore_mode == (mode if outcome == "cleanup" else None)
+        assert len(published) == 1
+        wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
+        assert wire_events[0]["type"] == "BlockStored"
+        assert (wire_events[-1]["type"] == "AllBlocksCleared") == discard
+        events.flush_iteration_events()
+        assert len(published) == 1
+    finally:
+        native.materialize_gpu_memory()
+        native.shutdown()
+        events.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed"])
+@pytest.mark.parametrize("publish_failure", ["reject", "raise"])
+def test_sleep_event_enqueue_failure_preserves_release_outcome(outcome, publish_failure):
+    from tensorrt_llm._torch.pyexecutor.kv_cache_events import AllBlocksCleared
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events._event_source = Mock()
+    events._event_source.drain_events.side_effect = [[AllBlocksCleared()], []]
+    events._publisher.publish = Mock(return_value=False)
+    if publish_failure == "raise":
+        events._publisher.publish.side_effect = RuntimeError("publisher failed")
+    native = Mock()
+    native.is_memory_ready.return_value = outcome == "recovered"
+    if outcome != "released":
+        native.release_gpu_memory.side_effect = MemoryError("release failed")
+    wrapper = _make_sleep_event_wrapper(native, events)
+    try:
+        if outcome == "released":
+            wrapper.release_memory(RestoreMode.NONE)
+        else:
+            error = MemoryReleaseAbortedError if outcome == "recovered" else MemoryError
+            with pytest.raises(error):
+                wrapper.release_memory(RestoreMode.NONE)
+        assert wrapper._sleep_restore_mode == (RestoreMode.NONE if outcome == "released" else None)
+        assert events.dropped_batches == 1
+        assert events.enqueued_batches == 0
+    finally:
+        events.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_dropped_sleep_events_do_not_skip_other_manager_rollback(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache_events import AllBlocksCleared
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events._event_source = Mock()
+    events._event_source.drain_events.side_effect = [[AllBlocksCleared()], []]
+    events._publisher.publish = Mock(return_value=False)
+    native = Mock()
+    native.is_memory_ready.return_value = True
+    native.release_gpu_memory.side_effect = MemoryError("release failed")
+    wrapper = _make_sleep_event_wrapper(native, events)
+    earlier = Mock(spec=KVCacheManagerV2)
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor._sleeping_memory_tags = {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+    executor.llm_args = SimpleNamespace(sleep_config=SleepConfig())
+    executor.resource_manager = SimpleNamespace(
+        resource_managers={"main": earlier, "draft": wrapper}
+    )
+    try:
+        with pytest.raises(MemoryReleaseAbortedError):
+            executor.release_memory((ExecutorMemoryType.KV_CACHE,))
+        earlier.materialize_memory.assert_called_once_with()
+        wrapper._restore_memory_bindings.assert_called_once_with()
+        assert wrapper._sleep_restore_mode is None
+        assert executor._sleeping_memory_tags == {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+        assert events.dropped_batches == 1
+    finally:
+        events.shutdown()
+
+
 def test_native_streaming_sink_separates_lora_scopes(real_block_factory):
     manager = StreamingKVCacheEventManager(
         KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
@@ -459,6 +901,85 @@ def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factor
                 for key in expected_keys
             ]
         assert manager.stored_blocks == 4
+        assert stored.trtllm_image_routing.version == 1
+        assert stored.trtllm_image_routing.token_id_offset == 1000
+        assert [[key.uuid for key in keys] for keys in stored.mm_keys] == [
+            [uuid_a],
+            [],
+            [uuid_a] * 2,
+            [uuid_a, uuid_b],
+        ]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("vlm", [False, True], ids=["text", "vlm"])
+def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
+    real_block_factory, vlm: bool
+) -> None:
+    """Prompt-embedding row keys hash like digests but are text in KV cache events."""
+    manager = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=8,
+        mm_token_id_offset=1000,
+    )
+    event_sink = manager.event_sink
+    manager.start()
+    try:
+        manager.set_layer_group_window_sizes({0: 128})
+        published = []
+        manager._publisher.publish = lambda batch: published.append(batch) or True
+        make_block = real_block_factory(event_sink, tokens_per_block=4)
+        video = bytes(range(32))
+        # vlm: a video item whose frame runs (ids above 1000) are split by rows on timestamp text.
+        ids = [1, 50, 1001, 60, 1002, 1003, 61, 1004] if vlm else [1, 60, 2, 3, 4, 61, 5, 6]
+        mask = [token in (60, 61) for token in ids]
+        _, prompt_embeds = build_prompt_embeds(ids, torch.rand(sum(mask), 8), mask)
+        tokens = list(ids)
+        if vlm:
+            tokens[1] = MmItemContext(video)
+        tokens = _augment_tokens_with_prompt_embeds(
+            tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
+        )
+        rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
+        assert all(row.prompt_embed and row.uuid is None for row in rows)
+        assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
+
+        first = make_block(tokens[:4], [4])
+        second = make_block(tokens[4:], [4], parent=first)
+        for block in (first, second):
+            _add_streaming_stored_block(event_sink, block)
+        manager.flush_iteration_events()
+
+        stored = published[0].events[0]
+        assert stored.token_ids == [
+            token.digest.hex() if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        # The flag does not reach the block key: hashing the bare digests gives the same chain.
+        raw_tokens = [
+            token.digest if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        assert stored.block_hashes == [
+            int.from_bytes(key[:8], byteorder="big", signed=True)
+            for key in _blockchain_keys(4, raw_tokens)
+        ]
+        # Token lists handed back to Python keep the flag.
+        returned = [block for block, _ in sequence_to_blockchain_keys(4, ReuseScope(), tokens)]
+        assert [t for block in returned for t in block if getattr(t, "prompt_embed", False)] == rows
+        mm_keys = [[(key.hash, key.start_offset) for key in keys] for keys in stored.mm_keys]
+        if vlm:
+            # Each frame run after a row still belongs to the video, across the block boundary too.
+            assert mm_keys == [
+                [(video.hex(), 0)],
+                [(video.hex(), 2), (video.hex(), 4)],
+            ]
+            assert stored.trtllm_image_routing.token_id_offset == 1000
+        else:
+            assert mm_keys == [[], []]
+            assert stored.trtllm_image_routing is None
     finally:
         manager.shutdown()
 
@@ -672,6 +1193,7 @@ def test_event_manager_disabled_queue_and_blocking_read():
 
 def test_updated_data_requires_a_cache_level_diff():
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         KVCacheUpdatedData("block")
 
 

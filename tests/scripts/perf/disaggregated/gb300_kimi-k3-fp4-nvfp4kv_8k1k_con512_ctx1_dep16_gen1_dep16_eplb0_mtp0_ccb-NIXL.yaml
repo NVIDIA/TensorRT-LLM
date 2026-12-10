@@ -9,6 +9,12 @@ metadata:
   - GB300
   script_file: disaggr_torch.slurm
   benchmark_type: 8k1k
+  accuracy:
+    datasets:
+    - dataset_name: gsm8k_local
+      expected_value: 93
+      threshold_type: hypothesis_test
+      filter_type: flexible-extract
 slurm:
   script_file: disaggr_torch.slurm
   partition: <partition>
@@ -103,7 +109,6 @@ worker_config:
       transceiver_runtime: PYTHON
       # Shared C++ agent arena for chunked gather/write/scatter transfers.
       kv_cache_bounce_size_mb: 1024
-      agent_bounce_buffer_enable: true
     disable_overlap_scheduler: false
     trust_remote_code: true
   ctx:
@@ -129,6 +134,5 @@ worker_config:
       backend: NIXL
       transceiver_runtime: PYTHON
       kv_cache_bounce_size_mb: 1024
-      agent_bounce_buffer_enable: true
     disable_overlap_scheduler: true
     trust_remote_code: true

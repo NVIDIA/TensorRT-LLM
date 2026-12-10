@@ -54,9 +54,14 @@ def _reset_inflight_cancel_env_cache(monkeypatch):
     monkeypatch.setattr(transceiver_module, "_disagg_inflight_cancel_enabled_cache", None)
 
 
-def _make_timeout_request(request_id=7, in_progress=False):
+def _make_timeout_request(
+    request_id: int = 7, in_progress: bool = False, *, context: bool = False
+) -> SimpleNamespace:
+    """Model the request role independently of its transfer progress."""
     return SimpleNamespace(
         is_attention_dp_dummy=False,
+        is_generation_only_request=not context,
+        is_context_only_request=context,
         py_kv_transfer_timed_out=True,
         py_request_id=request_id,
         is_disagg_generation_transmission_in_progress=in_progress,
@@ -64,11 +69,14 @@ def _make_timeout_request(request_id=7, in_progress=False):
     )
 
 
-def _make_response_handler_stub(active_requests, tp_allgather_result):
+def _make_response_handler_stub(
+    active_requests: list[SimpleNamespace], tp_allgather_result: list[bool]
+) -> PyExecutor:
     """Executor with a real coordinator and real adapter wiring; only the
     transceiver, dist and the executor's own error/response primitives are
     mocked."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.active_requests = list(active_requests)
     executor.canceled_req_ids = []
     executor.perf_manager = Mock()
@@ -121,7 +129,6 @@ def _make_reap_coordinator(*, requests_in_transfer, inflight_cancel_supported=Tr
         effects=effects,
         registry=_registry_over([]),
         enable_attention_dp=False,
-        force_terminate_ctx_for_partial_reuse=False,
     )
     return coordinator, transceiver, effects
 
@@ -243,7 +250,7 @@ def test_enabled_generation_timeout_fails_transfer_that_completed_late(monkeypat
 
 
 def test_flag_unset_context_timeout_preserves_legacy_cleanup():
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -262,7 +269,7 @@ def test_flag_unset_context_timeout_preserves_legacy_cleanup():
 
 
 def test_enabled_context_timeout_defers_cleanup_until_cpp_terminal_state(monkeypatch):
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -304,11 +311,13 @@ def test_user_cancel_waits_for_context_transfer_owners(monkeypatch: pytest.Monke
         py_request_id=7,
         is_child=False,
         is_context_only_request=True,
+        is_generation_only_request=False,
         py_kv_transfer_timed_out=True,
         py_decoding_iter=3,
         finish_by_reason=Mock(),
     )
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.enable_attention_dp = False
     executor.active_requests = [request]
     executor.canceled_req_ids = [request.py_request_id]
@@ -351,8 +360,9 @@ def test_flag_unset_generation_driver_skips_cancel_pipeline():
     effects.fail_requests.assert_not_called()
 
 
-def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned():
+def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned() -> None:
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor._fatal_error = RuntimeError("already fatal")
     executor._error_budget = Mock()
     executor.is_shutdown = False

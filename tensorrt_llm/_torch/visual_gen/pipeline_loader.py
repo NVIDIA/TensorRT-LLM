@@ -199,6 +199,15 @@ class PipelineLoader:
                 f"Unknown pipeline_config keys for {class_name} ({checkpoint_dir}): "
                 f"{sorted(unknown)}. Valid keys: {sorted(entry.defaults)}"
             )
+        wrong_type = sorted(
+            key
+            for key, value in user_pipeline_config.items()
+            if isinstance(entry.defaults[key], bool) and not isinstance(value, bool)
+        )
+        if wrong_type:
+            raise ValueError(
+                f"pipeline_config keys for {class_name} must be true or false: {wrong_type}"
+            )
         return {**entry.defaults, **user_pipeline_config}
 
     def _setup_visual_gen_mapping(self, config: DiffusionPipelineConfig) -> None:
@@ -230,6 +239,7 @@ class PipelineLoader:
         skip_components: Optional[List[Union[str, PipelineComponent]]] = None,
         *,
         sleep_restore_mode: "SleepRestoreMode | None" = None,
+        sleep_release_host_backup: bool = False,
     ) -> "BasePipeline":
         """Load a pipeline, optionally backing its persistent GPU state in host RAM.
 
@@ -237,8 +247,12 @@ class PipelineLoader:
         Its loading context captures persistent allocations before weights are
         materialized; warmup runs after that context exits. Ordinary loading
         does not enter the sleep loading context.
+        ``sleep_release_host_backup=True`` frees host backups before wake returns.
+        This makes wake slower, and each subsequent sleep allocates a fresh backup.
         """
         if sleep_restore_mode is None:
+            if sleep_release_host_backup:
+                raise ValueError("sleep_release_host_backup requires sleep_restore_mode")
             return self._load(checkpoint_dir, skip_warmup, skip_components)
 
         with ExitStack() as loading_stack:
@@ -249,6 +263,7 @@ class PipelineLoader:
                 True,
                 skip_components,
                 sleep_restore_mode=sleep_restore_mode,
+                sleep_release_host_backup=sleep_release_host_backup,
                 loading_stack=loading_stack,
             )
         if not skip_warmup:
@@ -262,6 +277,7 @@ class PipelineLoader:
         skip_components: Optional[List[Union[str, PipelineComponent]]],
         *,
         sleep_restore_mode: "SleepRestoreMode | None" = None,
+        sleep_release_host_backup: bool = False,
         loading_stack: ExitStack | None = None,
     ) -> "BasePipeline":
         """
@@ -362,7 +378,11 @@ class PipelineLoader:
             if loading_stack is None:
                 raise RuntimeError("Sleep loading requires a loading context stack")
             loading_stack.enter_context(
-                pipeline._sleep_loading_context(sleep_restore_mode, device=self.device)
+                pipeline._sleep_loading_context(
+                    sleep_restore_mode,
+                    device=self.device,
+                    release_host_backup=sleep_release_host_backup,
+                )
             )
 
         # Convert meta tensors to their runtime devices. Offloaded submodules
@@ -381,8 +401,10 @@ class PipelineLoader:
         #   - Copied into model's quantized buffers
         # =====================================================================
         weights = pipeline.load_transformer_weights(checkpoint_dir)
-        pipeline.load_weights(weights)
+        pipeline.load_transformer_quant_weights(weights)
         del weights
+        if getattr(pipeline, "_transformer_quant_dispatchers", None):
+            pipeline._setup_runtime_lora()
 
         # =====================================================================
         # STEP 4: Load Standard Components (VAE, TextEncoder, etc.)
@@ -418,7 +440,7 @@ class PipelineLoader:
         else:
             logger.info("torch.compile disabled by config")
 
-        # Cache acceleration (TeaCache / Cache-DiT) is enabled AFTER torch.compile
+        # Cache acceleration (TeaCache / Cache-DiT / SeaCache) is enabled AFTER torch.compile
         # on purpose: Cache-DiT captures references to the transformer block
         # modules at enable time, while torch_compile() replaces the block lists
         # with compiled copies. If Cache-DiT were enabled first, it would keep
@@ -438,9 +460,9 @@ class PipelineLoader:
 
             marker = LayerwiseNvtxMarker()
             module_prefix = pipeline.__class__.__name__
-            for transformer_component in pipeline.transformer_components:
+            for transformer_component, transformer in pipeline.transformer_quant_models():
                 logger.info(f"Registering layerwise NVTX markers for {transformer_component}")
-                marker.register_hooks(getattr(pipeline, transformer_component), module_prefix)
+                marker.register_hooks(transformer, module_prefix)
 
         logger.info(
             f"Pipeline loaded: {pipeline.__class__.__name__} "
@@ -456,7 +478,7 @@ class PipelineLoader:
         helper mirrors the pipeline's configured stages so offloaded towers never
         need to materialize on GPU first.
         """
-        available_components = pipeline.offload_pipeline_components()
+        available_components = pipeline.all_offload_pipeline_components()
         modules: list[torch.nn.Module] = []
         seen: set[int] = set()
 

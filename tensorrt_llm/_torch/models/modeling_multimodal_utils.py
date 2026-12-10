@@ -19,18 +19,149 @@
 import functools
 import math
 import os
-from typing import (Any, Callable, Dict, List, Optional, Tuple, TypedDict,
-                    Union, cast)
+from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Tuple,
+                    TypedDict, Union, cast)
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from einops import rearrange
 from PIL import Image
 from torchvision.transforms import Normalize, Resize, ToTensor
+from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.logger import logger
+
+
+class VisionNormalization(NamedTuple):
+    """Processor statistics shared with vision encoder input preparation."""
+
+    rescale_factor: float | None
+    image_mean: tuple[float, ...] | None
+    image_std: tuple[float, ...] | None
+    out_dtype: torch.dtype
+    compute_dtype: torch.dtype | None = None
+
+
+def vision_normalization_from_processor(
+        frames: list[Any], processor: Any,
+        out_dtype: torch.dtype) -> VisionNormalization | None:
+    """Describe elementwise normalization for RGB PIL or uint8 HWC frames."""
+    # Workers reconstruct the table, so the processor must use the shared backend.
+    uses_shared_backend = all(
+        getattr(getattr(processor, name, None), "__func__", None) is getattr(
+            TorchvisionBackend, name)
+        for name in ("rescale_and_normalize", "rescale", "normalize"))
+    if not uses_shared_backend:
+        return None
+    if not (processor.do_rescale or processor.do_normalize):
+        return None
+    rgb_frames = frames and all(
+        (isinstance(frame, Image.Image) and frame.mode == "RGB") or
+        (isinstance(frame, np.ndarray) and frame.dtype == np.uint8
+         and frame.ndim == 3 and frame.shape[-1] == 3) for frame in frames)
+    if not rgb_frames:
+        return None
+    return VisionNormalization(
+        rescale_factor=processor.rescale_factor
+        if processor.do_rescale else None,
+        image_mean=((processor.image_mean, ) * 3 if np.isscalar(
+            processor.image_mean) else tuple(processor.image_mean))
+        if processor.do_normalize else None,
+        image_std=((processor.image_std, ) * 3 if np.isscalar(
+            processor.image_std) else tuple(processor.image_std))
+        if processor.do_normalize else None,
+        out_dtype=out_dtype,
+        compute_dtype=torch.get_default_dtype(),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _vision_pixel_lookup_table(
+    normalization: VisionNormalization,
+    device: torch.device,
+    channels: int,
+    default_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Precompute processor outputs for every uint8 value of each channel."""
+    values = torch.arange(256, dtype=default_dtype,
+                          device="cpu").expand(channels, 1, -1)
+    image_mean, image_std = normalization.image_mean, normalization.image_std
+    if normalization.rescale_factor is not None and image_mean is not None:
+        image_mean = torch.tensor(image_mean, dtype=default_dtype,
+                                  device="cpu").unbind()
+        image_std = torch.tensor(image_std, dtype=default_dtype,
+                                 device="cpu").unbind()
+    values = TorchvisionBackend().rescale_and_normalize(
+        values,
+        do_rescale=normalization.rescale_factor is not None,
+        rescale_factor=normalization.rescale_factor,
+        do_normalize=normalization.image_mean is not None,
+        image_mean=image_mean,
+        image_std=image_std,
+    )
+    return values.to(dtype=normalization.out_dtype,
+                     device=device).reshape(channels, 256).contiguous()
+
+
+@triton.jit(do_not_specialize=["count", "channel_stride", "channels"])
+def _lookup_vision_pixels_kernel(source, table, target, count, channel_stride,
+                                 channels, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    pixels = tl.load(source + offsets, offsets < count, other=0).to(tl.int32)
+    channel = (offsets // channel_stride) % channels
+    values = tl.load(table + channel * 256 + pixels)
+    tl.store(target + offsets, values, offsets < count)
+
+
+def normalize_vision_pixels(
+    pixel_values: torch.Tensor,
+    normalization: VisionNormalization,
+) -> torch.Tensor:
+    """Apply processor normalization in the tensor's device.
+
+    Models reshape uint8 pixels to [..., channels, values_per_channel]. The
+    processor's shared elementwise step evaluates all 256 values on the CPU,
+    then casts once to the vision dtype. Models restore any padding inserted
+    after CPU normalization.
+    """
+    if pixel_values.dtype != torch.uint8:
+        raise ValueError("Device normalization requires uint8 pixels")
+    if pixel_values.ndim < 2:
+        raise ValueError("Vision pixels must include channel and value axes")
+    channels, channel_stride = pixel_values.shape[-2:]
+    if not channels or not channel_stride:
+        return pixel_values.to(normalization.out_dtype)
+    # Match the producer's intermediate precision when rebuilding the table.
+    table = _vision_pixel_lookup_table(
+        normalization, pixel_values.device, channels,
+        normalization.compute_dtype or torch.get_default_dtype())
+    if not pixel_values.is_cuda:
+        offsets = torch.arange(pixel_values.numel(), device=pixel_values.device)
+        channel = (offsets // channel_stride) % channels
+        return table[channel, pixel_values.reshape(-1).long()].reshape(
+            pixel_values.shape)
+    output = torch.empty_like(pixel_values,
+                              dtype=normalization.out_dtype,
+                              memory_format=torch.contiguous_format)
+    if pixel_values.numel():
+        grid = (triton.cdiv(pixel_values.numel(), 1024), )
+        _lookup_vision_pixels_kernel[grid](
+            pixel_values.contiguous(),
+            table,
+            output,
+            pixel_values.numel(),
+            channel_stride,
+            channels,
+            BLOCK=1024,
+            num_warps=4,
+        )
+    return output
+
 
 _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"
 
@@ -177,6 +308,12 @@ def _get_uncached_multimodal_params(
     return params_to_run
 
 
+def needs_multimodal_encoder(
+        multimodal_params: Optional[List[MultimodalParams]]) -> bool:
+    """Return True if any param has multimodal content but no embedding."""
+    return bool(_get_uncached_multimodal_params(multimodal_params or []))
+
+
 def _store_chunked_prefill_embeddings(
     multimodal_params: List[MultimodalParams],
     embeddings: List[torch.Tensor],
@@ -238,15 +375,15 @@ def _normalize_encoder_embeddings(
     return encoder_embeddings
 
 
-def _join_embeddings(embeddings: List[torch.Tensor],
-                     *,
-                     start: int = 0,
-                     end: Optional[int] = None) -> torch.Tensor:
-    """Join per-item/per-request embeddings along dim 0 without a needless copy.
+def _concat_embeddings(embeddings: List[torch.Tensor],
+                       *,
+                       start: int = 0,
+                       end: Optional[int] = None) -> torch.Tensor:
+    """Concatenate per-item/per-request embeddings along dim 0 without a needless copy.
 
     ``torch.cat`` always allocates, so calling it on a one-element list
     duplicates the whole embedding. That matters here because the same rows
-    are joined several times on the way to the LLM input (per request, per
+    are concatenated several times on the way to the LLM input (per request, per
     batch, and again in ``fuse_input_embeds``), and each redundant copy is a
     full extra allocation live at the prefill peak. Multimodal embeddings are
     read-only downstream -- they are sliced and scattered into the input
@@ -373,7 +510,7 @@ def get_attached_multimodal_embeddings(
     Use this on E/P prefill workers and cached-only paths. The encoder already ran somewhere else.
     Normally `find_input_mm_embeds` selects active rows afterwards. If item
     scheduling attached current-chunk embeddings, select the same chunk from
-    any full-request embeddings before joining the batch. This keeps mixed
+    any full-request embeddings before concatenating the batch. This keeps mixed
     batches in one row layout without copying unrelated future chunks.
 
     Side-stream-prefetched requests must use `get_multimodal_embeddings`, which waits on
@@ -397,12 +534,12 @@ def get_attached_multimodal_embeddings(
             start = runtime.num_cached_mm_tokens
             end = start + runtime.num_mm_tokens_in_chunk
             if isinstance(embeds, list):
-                embeds = _join_embeddings(embeds, start=start, end=end)
+                embeds = _concat_embeddings(embeds, start=start, end=end)
             else:
                 embeds = embeds[start:end]
         elif isinstance(embeds, list):
             # Legacy paths can attach a list of full-request output pieces.
-            embeds = _join_embeddings(embeds)
+            embeds = _concat_embeddings(embeds)
             param.multimodal_data["multimodal_embedding"] = embeds
         if not isinstance(embeds, torch.Tensor):
             raise TypeError("multimodal_embedding must be a torch.Tensor")
@@ -411,7 +548,7 @@ def get_attached_multimodal_embeddings(
     if not attached_embeddings:
         return []
     # Match get_multimodal_embeddings output: one concatenated tensor.
-    return [_join_embeddings(attached_embeddings)]
+    return [_concat_embeddings(attached_embeddings)]
 
 
 def find_input_mm_embeds(
@@ -498,7 +635,7 @@ def find_input_mm_embeds(
 
     if len(mm_embeds) == 1:
         sliced = [mm_embeds[0][start:end] for start, end in slices]
-        return [_join_embeddings(sliced)]
+        return [_concat_embeddings(sliced)]
     return [mm_embeds[i][start:end] for i, (start, end) in enumerate(slices)]
 
 
@@ -552,6 +689,23 @@ def _as_copy_index(index: torch.Tensor,
                     non_blocking=True)
 
 
+def apply_prompt_embeds_overlay(
+    embedding_layer: Embedding,
+    input_ids: torch.Tensor,
+    inputs_embeds: Optional[torch.Tensor],
+    prompt_embeds_overlay: Tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Write ``(dst_rows [K], src_rows [K, H])`` into ``inputs_embeds`` ([N, H], in place).
+
+    ``inputs_embeds`` is None for a text-only pass; it is then looked up from ``input_ids``.
+    """
+    dst_rows, src_rows = prompt_embeds_overlay
+    if inputs_embeds is None:
+        inputs_embeds = embedding_layer(input_ids)
+    inputs_embeds.index_copy_(0, dst_rows, src_rows.to(inputs_embeds.dtype))
+    return inputs_embeds
+
+
 def fuse_input_embeds(
     embedding_layer: Embedding,
     input_ids: torch.IntTensor,
@@ -584,8 +738,7 @@ def fuse_input_embeds(
           explicit indices for the active MM token positions.
         - Sync-free contract: passing both ``text_token_indices`` and
           ``mm_token_indices`` skips the GPU ``torch.where`` host sync. The
-          executor (``DecoderInputPreparer.prepare_inputs`` /
-          ``NoKVCacheRunner._prepare_inputs``) precomputes them on a CPU
+          executor (``DecoderInputPreparer.prepare_inputs``) precomputes them on a CPU
           ``input_ids`` copy via ``runners.prepare_multimodal_indices`` (which uses
           ``filter_mm_token_from_input_ids`` against ``self.model.mm_token_ids``
           when present, else the OOV fallback ``>= vocab_size``) and ships
@@ -608,7 +761,7 @@ def fuse_input_embeds(
             return input_ids, None, extra_embeds
         return input_ids, None
 
-    mm_embed = _join_embeddings(mm_embeds)
+    mm_embed = _concat_embeddings(mm_embeds)
 
     # TODO: support the case where only one index tensor is provided, the other is derived as the complement (try to avoid implicit host-device synchronization)
     if text_token_indices is None or mm_token_indices is None:

@@ -9,6 +9,7 @@ import ipaddress
 import os
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import uuid
@@ -18,10 +19,13 @@ from typing import Any
 
 import click
 import grpc
+import torch
 import uvloop
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm import LLM as PyTorchLLM
+from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm.commands.serve_cli._net import _listener_address_family
 from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
 from tensorrt_llm.inputs.media_io import _close_aiohttp_session
 from tensorrt_llm.logger import logger
@@ -35,9 +39,12 @@ from tensorrt_llm.serve._frontend_processes import (
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
-from .bindings import openengine_pb2_grpc
+from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
+from .encoder_nixl import NixlEncoderCache
+from .encoder_transfer import EncoderTransferServicer
+from .encoding import OpenEngineEncoderServicer
 from .kv_events import KvEventsUnavailableError, _format_host_port, events_config
 from .metrics import MetricsDirectory, OpenEngineMetrics
 from .servicer import OpenEngineInferenceServicer
@@ -102,6 +109,8 @@ class OpenEngineServer:
         llm: Initialized TensorRT-LLM LLM instance.
         model: Model name accepted by Generate requests.
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
+        max_media_preparations: Concurrent media preparation requests. Defaults to
+            TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT, or four when unset.
     """
 
     def __init__(
@@ -114,8 +123,15 @@ class OpenEngineServer:
         frontend: FrontendClient | None = None,
         instance_id: str | None = None,
         subagent_affinity_auth_key: str | None = None,
+        max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
     ) -> None:
+        if max_media_preparations is None:
+            max_media_preparations = int(
+                os.getenv("TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT", "4")
+            )
+        if type(max_media_preparations) is not int or max_media_preparations < 1:
+            raise ValueError("max_media_preparations must be a positive integer")
         self.host = host
         self.port = port
         self._llm = llm
@@ -149,10 +165,16 @@ class OpenEngineServer:
             metrics=metrics,
             input_executor=self._input_executor,
             media_executor=self._media_executor,
+            max_media_preparations=max_media_preparations,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
+        self._inference = inference
+        if inference.encoder_role == "encode":
+            openengine_pb2_grpc.add_EncoderServicer_to_server(
+                OpenEngineEncoderServicer(inference), self._server
+            )
         # Control shares the inference servicer's in-flight request table so
-        # Abort and GetLoad see the same requests Generate is serving.
+        # Abort and GetLoad see active Generate and Encode requests.
         self._control = OpenEngineControlServicer(
             llm,
             model,
@@ -162,6 +184,9 @@ class OpenEngineServer:
             instance_id=instance_id,
         )
         openengine_pb2_grpc.add_ControlServicer_to_server(self._control, self._server)
+        encoder_transfer_pb2_grpc.add_EncoderTransferServicer_to_server(
+            EncoderTransferServicer(inference), self._server
+        )
         bind_address = _format_bind_address(host, port)
         # Plaintext h2c with no authentication: any client that can reach this
         # port can run inference and call Control.Abort. It is meant to be
@@ -254,6 +279,15 @@ class OpenEngineServer:
         self._engine_health_task = None
         return task.result()
 
+    def _needs_encoder_ipc_collection(self) -> bool:
+        cache = self._inference._encoder_cache
+        return (
+            self._inference.encoder_role == "consume"
+            and isinstance(cache, NixlEncoderCache)
+            and cache.device.type == "cuda"
+            and not cache.failed
+        )
+
     @staticmethod
     def _consume_engine_health_result(task: asyncio.Task[bool]) -> None:
         if not task.cancelled():
@@ -282,7 +316,10 @@ class OpenEngineServer:
             if self._health_task is not None:
                 self._health_task.cancel()
                 await asyncio.gather(self._health_task, return_exceptions=True)
-            await self._server.stop(grace=grace)
+            try:
+                await self._server.stop(grace=grace)
+            finally:
+                await self._inference.drain_encoder_cleanup()
         finally:
             try:
                 if self._metrics is not None:
@@ -342,6 +379,9 @@ def launch_server(
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
     """
+    # Never write into the caller's mapping; the nested serve() below edits
+    # this copy.
+    llm_args = dict(llm_args)
     _warn_if_python_protobuf()
 
     async def serve() -> None:
@@ -369,7 +409,7 @@ def launch_server(
         if mode.num_frontends > 1 and port == 0:
             raise click.UsageError("Multiple OpenEngine frontends require a fixed --port")
         if mode.is_launcher:
-            family = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][0]
+            family = _listener_address_family("OpenEngine server", host, port, policy="first")
             try:
                 with socket.create_server((host, port), family=family):
                     pass
@@ -383,6 +423,7 @@ def launch_server(
         children = []
         failure = None
         serving = False
+        collect_encoder_ipc = False
         parent_pid = os.getppid()
 
         def fail(reason: str) -> None:
@@ -467,7 +508,12 @@ def launch_server(
                 "host": host,
                 "port": port,
             }
-            llm = PyTorchLLM(**llm_args)
+            if llm_args.get("mm_encoder_only"):
+                if mode.num_frontends != 1:
+                    raise ValueError("OpenEngine encoder-only serving requires one frontend")
+                llm = MultimodalEncoder(**llm_args)
+            else:
+                llm = PyTorchLLM(**llm_args)
             if stop_event.is_set():
                 if failure is not None:
                     raise RuntimeError(failure)
@@ -565,6 +611,7 @@ def launch_server(
                 await asyncio.gather(monitor, return_exceptions=True)
             try:
                 if server is not None:
+                    collect_encoder_ipc = server._needs_encoder_ipc_collection()
                     await server.stop()
             finally:
                 try:
@@ -578,6 +625,24 @@ def launch_server(
                     try:
                         if llm is not None:
                             await asyncio.to_thread(llm.shutdown)
+                            if (
+                                collect_encoder_ipc
+                                and server._needs_encoder_ipc_collection()
+                                and torch.cuda.is_initialized()
+                            ):
+                                preserve_failure = (
+                                    failure is not None or sys.exc_info()[0] is not None
+                                )
+                                try:
+                                    await asyncio.to_thread(torch.cuda.ipc_collect)
+                                except Exception as error:
+                                    if not preserve_failure:
+                                        raise
+                                    logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
+                                else:
+                                    logger.info(
+                                        "Encoder CUDA IPC collection completed after LLM shutdown"
+                                    )
                     finally:
                         if metrics is not None:
                             await metrics.wait_for_collection()

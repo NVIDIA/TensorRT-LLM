@@ -32,6 +32,7 @@ from tensorrt_llm.serve.responses_utils import (
     ResponsesStreamingProcessor,
     StreamedItem,
     _create_output_content,
+    _parse_output_message_harmony,
     _whole_text_tool_calls,
     create_response_non_store,
 )
@@ -340,6 +341,58 @@ def test_a_non_streamed_dsml_generation_stopped_after_its_first_call_reports_tha
     assert response["status"] == "completed"
 
 
+# What a Kimi K3 generation ended by parallel_tool_calls=false leaves: the
+# reasoning, the response text, then the first call, closed by the kept stop,
+# in a tools section never closed.
+_K3_STOPPED_CHUNKS = [
+    "Plan it.",
+    "<|close|>think<|sep|>",
+    "<|open|>response<|sep|>Running it.<|close|>response<|sep|>",
+    "<|open|>tools<|sep|>",
+    '<|open|>call tool="exec" index="1"<|sep|>',
+    '<|open|>argument key="input" type="string"<|sep|>ls<|close|>argument<|sep|>',
+    "<|close|>call<|sep|>",
+]
+
+
+def test_a_kimi_k3_generation_stopped_after_its_first_call_reports_exactly_that_call():
+    """The stream and its snapshot both report the call, and nothing after it."""
+    processor = _processor(tools=[_tool()], reasoning_parser="kimi_k3", tool_parser="kimi_k3")
+    frames, result = _stream(processor, _K3_STOPPED_CHUNKS)
+
+    streamed = _done_items(frames, "function_call")
+    assert [(c["name"], json.loads(c["arguments"])) for c in streamed] == [
+        ("exec", {"input": "ls"})
+    ]
+    final = _final_output(processor, result)
+    assert [item for item in final if item["type"] == "function_call"] == streamed
+    assert _message_texts(final) == _message_texts(_done_items(frames, "message"))
+    assert "".join(_message_texts(final)).strip() == "Running it."
+
+
+def test_a_non_streamed_kimi_k3_generation_stopped_after_its_first_call_reports_that_call():
+    text = "".join(_K3_STOPPED_CHUNKS)
+    request = ResponsesRequest(model="test-model", input="hi", tools=[_tool()])
+    response = create_response_non_store(
+        generation_result=_generation_chunk(text, text, True),
+        request=request,
+        sampling_params=request.to_sampling_params(),
+        model_name="test-model",
+        use_harmony=False,
+        reasoning_parser="kimi_k3",
+        tool_parser="kimi_k3",
+        num_prompt_tokens=2,
+    ).model_dump()
+
+    assert [(item["type"], item.get("name")) for item in response["output"]] == [
+        ("reasoning", None),
+        ("message", None),
+        ("function_call", "exec"),
+    ]
+    assert _message_texts(response["output"]) == ["Running it."]
+    assert response["status"] == "completed"
+
+
 def test_tool_choice_none_keeps_the_markup_as_text_in_both_views():
     processor = _processor(
         tools=[_tool()], reasoning_parser="glm47", tool_parser="glm47", tool_choice="none"
@@ -432,3 +485,67 @@ def test_the_stream_releases_what_the_whole_text_parse_reads_beyond_it(
             SimpleNamespace(index=0, text=whole), request, helper, None, "qwen3", []
         )
     assert (released, calls, logger.warning.called) == (owed, [], warned)
+
+
+# ---------------------------------------------------------------------------
+# Item status: the snapshot reports what the stream closed each item with
+# ---------------------------------------------------------------------------
+
+
+def test_final_items_report_the_status_the_stream_closed_them_with():
+    """Reasoning and function-call items stay `completed` in the snapshot.
+
+    Their done events say `completed`; a snapshot that built them without a
+    status read `null` for the same items, so a consumer that filters items by
+    status reconstructed a different turn from each view.
+    """
+    processor = _processor(tools=[_tool()], reasoning_parser="glm47", tool_parser="glm47")
+    frames, result = _stream(processor, ["Plan it.", "</think>Calling: ", _EXEC_CALL])
+
+    streamed = {item["type"]: item.get("status") for item in _done_items(frames)}
+    final = {item["type"]: item.get("status") for item in _final_output(processor, result)}
+
+    assert streamed == {
+        "reasoning": "completed",
+        "message": "completed",
+        "function_call": "completed",
+    }
+    assert final == streamed
+
+
+def test_non_streaming_items_are_completed_too():
+    """No stream ran; the body is the only account, and it says completed."""
+    items, _messages, _reasoning = _create_output_content(
+        SimpleNamespace(outputs=[SimpleNamespace(index=0, text="Plan it.</think>" + _EXEC_CALL)]),
+        reasoning_parser="glm47",
+        tool_parser="glm47",
+        tools=[_tool()],
+        streamed_item_ids=None,
+    )
+    assert [(item.type, item.status) for item in items] == [
+        ("reasoning", "completed"),
+        ("function_call", "completed"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "channel, recipient, item_type",
+    [
+        ("analysis", None, "reasoning"),
+        ("commentary", "functions.get_weather", "function_call"),
+        ("commentary", "python", "reasoning"),
+    ],
+    ids=["analysis", "function_call", "python_commentary"],
+)
+def test_harmony_reasoning_and_function_call_items_are_completed(channel, recipient, item_type):
+    openai_harmony = pytest.importorskip("openai_harmony")
+    message = openai_harmony.Message.from_role_and_content(
+        openai_harmony.Role.ASSISTANT, '{"city": "Rome"}'
+    ).with_channel(channel)
+    if recipient is not None:
+        message = message.with_recipient(recipient)
+
+    (item,) = _parse_output_message_harmony(message)
+
+    assert item.type == item_type
+    assert item.status == "completed"

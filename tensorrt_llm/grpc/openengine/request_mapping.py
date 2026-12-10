@@ -22,11 +22,12 @@ from tensorrt_llm.inputs.media_io import (
     VideoMediaIO,
     _decoded_video_bytes,
 )
+from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import AudioData
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
-from .bindings import generation_pb2
+from .bindings import encoding_pb2, generation_pb2
 from .capabilities import MediaCapabilities, resolve_media_capabilities, supported_guides
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
@@ -403,7 +404,7 @@ def _metadata_from_context(
 
 
 def _base_input_from_request(
-    request: generation_pb2.GenerateRequest, llm: Any
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest, llm: Any
 ) -> str | dict[str, list[int]]:
     input_kind = request.WhichOneof("input")
     if input_kind == "prompt":
@@ -427,6 +428,7 @@ def _media_io_for_model(
     defaults = None
     if isinstance(input_processor, BaseMultimodalInputProcessor):
         preferences = input_processor.get_preferred_media_io_kwargs() or {}
+        _validate_media_io_kwargs(preferences)
         defaults = preferences.get(modality)
     return media_io_type.create(defaults, runtime_kwargs)
 
@@ -595,10 +597,11 @@ _MEDIA_HANDLERS: dict[int, _MediaHandler] = {
 }
 
 
-def media_capabilities_for_model(llm: Any) -> MediaCapabilities:
+def media_capabilities_for_model(llm: Any, *, encoder_handoff: bool = False) -> MediaCapabilities:
     return resolve_media_capabilities(
         llm,
         {handler.name for handler in _MEDIA_HANDLERS.values() if handler.runtime_available()},
+        encoder_handoff=encoder_handoff,
     )
 
 
@@ -610,11 +613,15 @@ def _modality_name(modality: int) -> str:
 
 
 def _prepare_input_from_request(
-    request: generation_pb2.GenerateRequest,
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest,
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
 ) -> _PreparedInput:
     """Validate request media without starting any fetch or decode work."""
+    if isinstance(request, generation_pb2.GenerateRequest):
+        media_io_kwargs = request.extra.fields.get("media_io_kwargs")
+        if media_io_kwargs is not None:
+            _validate_media_io_kwargs(media_io_kwargs.struct_value)
     inputs = _base_input_from_request(request, llm)
     if not request.media:
         return _PreparedInput(inputs, (), None)
@@ -676,34 +683,61 @@ def _count_token_sequences(
     return counts
 
 
-def _validate_media_placeholders(prepared: _PreparedInput, llm: Any) -> None:
+def _validate_media_placeholders(
+    prepared: _PreparedInput, llm: Any, *, add_special_tokens: bool = False
+) -> list[int] | None:
     """Reject placeholder mismatches before probing the stateful MM processor."""
     if not prepared.media or prepared.capabilities is None:
         return
     processor = llm.input_processor
     if not isinstance(processor, BaseMultimodalInputProcessor):
         return
-    if not processor.requires_input_placeholders(tokenized=not isinstance(prepared.inputs, str)):
+    is_tokenized = not isinstance(prepared.inputs, str)
+    if not processor.requires_input_placeholders(tokenized=is_tokenized):
         return
     tokenizer = llm.tokenizer
     prompt_ids = (
-        tokenizer.encode(prepared.inputs, add_special_tokens=False)
-        if isinstance(prepared.inputs, str)
+        tokenizer.encode(prepared.inputs, add_special_tokens=add_special_tokens)
+        if not is_tokenized
         else prepared.inputs["prompt_token_ids"]
     )
+    selected_alt_sequence: dict[str, tuple[int, ...]] = {}
+    precounted_sequences: dict[tuple[int, ...], int] = {}
+    if is_tokenized:
+        for modality in {handler.name for _, handler in prepared.media}:
+            alt_sequences = tuple(
+                tuple(sequence)
+                for sequence in processor.get_alternative_placeholder_token_ids(modality)
+                if sequence
+            )
+            if not alt_sequences:
+                continue
+            alt_counts = _count_token_sequences(prompt_ids, alt_sequences)
+            present_alts = [sequence for sequence in alt_sequences if alt_counts[sequence] > 0]
+            if len(present_alts) > 1:
+                raise ValueError(f"mixed {modality} placeholder token sequences in prompt")
+            if len(present_alts) == 1:
+                selected_alt_sequence[modality] = present_alts[0]
+                precounted_sequences[present_alts[0]] = alt_counts[present_alts[0]]
+
     item_counts: Counter[str] = Counter()
     expected_sequences: Counter[tuple[int, ...]] = Counter()
     for _, handler in prepared.media:
         item_counts[handler.name] += 1
-        placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
-        sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
-        if not sequence:
-            raise ValueError(f"{handler.name} placeholder must encode to at least one token")
+        sequence = selected_alt_sequence.get(handler.name)
+        if sequence is None:
+            placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
+            sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
+            if not sequence:
+                raise ValueError(f"{handler.name} placeholder must encode to at least one token")
         expected_sequences[sequence] += 1
 
-    actual_sequences = _count_token_sequences(prompt_ids, expected_sequences)
+    missing_sequences = [seq for seq in expected_sequences if seq not in precounted_sequences]
+    actual_sequences = (
+        _count_token_sequences(prompt_ids, missing_sequences) if missing_sequences else {}
+    )
     for sequence, expected in expected_sequences.items():
-        actual = actual_sequences[sequence]
+        actual = precounted_sequences.get(sequence, actual_sequences.get(sequence, 0))
         if actual != expected:
             raise ValueError(
                 f"media placeholder count does not match media items: expected {expected}, "
@@ -724,6 +758,7 @@ def _validate_media_placeholders(prepared: _PreparedInput, llm: Any) -> None:
         actual_tokens = Counter(token_id for token_id in prompt_ids if token_id in content_ids)
         if actual_tokens != expected_tokens:
             raise ValueError("multimodal placeholder token counts do not match media items")
+    return prompt_ids
 
 
 async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict[str, Any]:

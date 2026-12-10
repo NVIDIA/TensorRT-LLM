@@ -40,7 +40,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
-from ..attention.backends.fmha.fallback import FallbackFmha
+from ..attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from ..attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from ..attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from ..attention.backends.fmha.registry import get_enabled_fmha_lib_classes
@@ -56,6 +56,7 @@ from ..attention.backends.sparse.minimax_m3 import (
     _write_main_kv_slots_to_pool,
 )
 from ..attention.backends.sparse.minimax_m3.common import get_sparse_layer_ids, index_head_range
+from ..attention.backends.sparse.minimax_m3.kernels.offload import prepare_write_slots
 from ..attention.backends.sparse.params import SparseBackendForwardArgs
 from ..attention.backends.trtllm import TrtllmAttention
 from ..distributed import AllReduce, AllReduceFusionOp, AllReduceParams, MiniMaxAllReduceRMS
@@ -348,10 +349,28 @@ def get_text_model_config(
     return cfg
 
 
+# Bound on MiniMaxM3Attention._fused_producer_plans; see _fused_producer_plan.
+_MAX_FUSED_PRODUCER_PLANS = 8
+
+
+def _tensor_view_key(
+    tensor: Optional[torch.Tensor],
+) -> Optional[Tuple[int, Tuple[int, ...], Tuple[int, ...], torch.dtype, torch.device]]:
+    """Address and layout of a tensor view, for caching what was validated on it."""
+    if tensor is None:
+        return None
+    return (tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device)
+
+
 def _nvfp4_cache_supports_fused_write(
-    data: torch.Tensor, scales: torch.Tensor, num_heads: int
+    data: torch.Tensor, scales: torch.Tensor, num_heads: int, *, arena: bool = False
 ) -> bool:
-    """Reject invalid HND pools; select fusion only for its packed layout."""
+    """Reject invalid HND pools; select fusion only for its packed layout.
+
+    With ``arena``, the caches may instead be an offloaded layer's sparse cache
+    arenas: one K cell per page index, with each V cell a whole number of cells
+    after its K cell.
+    """
     if (
         data.dim() != 5
         or scales.dim() != 5
@@ -364,12 +383,18 @@ def _nvfp4_cache_supports_fused_write(
     ):
         raise ValueError("MiniMax-M3 NVFP4 data and scale caches must have matching HND geometry")
     for cache in (data, scales):
+        cell_arena = (
+            arena
+            and cache.stride(0) > 0
+            and cache.stride(0) == num_heads * cache.stride(2)
+            and cache.stride(1) % cache.stride(0) == 0
+        )
         if (
             cache.stride(4) != 1
             or cache.stride(3) != cache.shape[4]
             or cache.stride(2) < 128 * cache.stride(3)
             or cache.stride(1) < num_heads * cache.stride(2)
-            or cache.stride(0) < 2 * cache.stride(1)
+            or (cache.stride(0) < 2 * cache.stride(1) and not cell_arena)
         ):
             raise ValueError(
                 "MiniMax-M3 NVFP4 cache rows must be packed and heads/planes/pages must not overlap"
@@ -1066,9 +1091,11 @@ def minimax_m3_attn_custom_op_inplace(
     """Run MiniMax-M3 cache and attention work behind a compile boundary.
 
     The captured horizontal producer can populate both caches before this
-    boundary. The packed-projection fallback runs that producer here instead,
-    while separate projections leave their cache writes here. Slice padded
-    inputs to live tokens before request-dependent cache and MSA work.
+    boundary. A packed projection runs that producer here instead, while
+    separate projections leave their cache writes here. A resident layer
+    requires the producer; an offloaded layer it declines runs the unfused
+    norm, RoPE and cache writes. Slice padded inputs to live tokens before
+    request-dependent cache and MSA work.
     """
     attn_metadata, attn_layer = _extract_minimax_m3_attention_extra_attrs(layer_idx)
     num_tokens = attn_metadata.num_tokens
@@ -1079,13 +1106,39 @@ def minimax_m3_attn_custom_op_inplace(
             attn_metadata,
         )
         if horizontal is None:
-            raise RuntimeError(
-                "MiniMax-M3 fused horizontal producer is required inside the "
-                f"piecewise attention boundary for layer {layer_idx}, but its "
-                "runtime geometry or cache layout was unsupported."
+            manager = attn_metadata.kv_cache_manager
+            if (
+                getattr(attn_metadata, "sparse_offload_state", None) is None
+                or manager is None
+                or not manager.offloads_layer(attn_layer.layer_idx)
+            ):
+                raise RuntimeError(
+                    "MiniMax-M3 fused horizontal producer is required inside the "
+                    f"piecewise attention boundary for layer {layer_idx}, but its "
+                    "runtime geometry or cache layout was unsupported."
+                )
+            # Only an offloaded layer may decline; the unfused cache writes below
+            # also write its sparse cache arena.
+            logger.warning_once(
+                f"MiniMax-M3 layer {layer_idx}: the fused QKV producer declined this "
+                "offloaded layer's KV cache, so its packed projection runs the unfused "
+                "norm, RoPE and cache writes.",
+                key=f"minimax_m3_offload_producer_fallback_{layer_idx}",
             )
-        q, idx_q = horizontal
-        k = v = idx_k = None
+            main_size = attn_layer.q_size + 2 * attn_layer.kv_size
+            packed_qkv, packed_idx_qk = packed_qkv_index[:num_tokens].split(
+                [main_size, attn_layer.index_q_size + attn_layer.index_k_size], dim=-1
+            )
+            q, k, v, idx_q, idx_k = attn_layer._sparse_projection_norm_rope(
+                position_ids[..., :num_tokens] if position_ids is not None else None,
+                None,
+                attn_metadata,
+                packed_qkv,
+                packed_idx_qk,
+            )
+        else:
+            q, idx_q = horizontal
+            k = v = idx_k = None
     if q is None:
         raise RuntimeError(f"MiniMax-M3 attention layer {layer_idx} received no query tensor.")
     # The live token count is a host value, so the compiled graph above must
@@ -1245,6 +1298,8 @@ class MiniMaxM3Attention(Attention):
                     dtype=config.torch_dtype,
                     mapping=self.qkv_proj.mapping,
                     tensor_parallel_mode=TensorParallelMode.COLUMN,
+                    # Unquantized unless the checkpoint declares per-layer
+                    # entries for the fused names below.
                     quant_config=None,
                     weights_loading_config=WeightsLoadingConfig(
                         weight_mode=WeightMode.FUSED_GATE_UP_LINEAR
@@ -1258,6 +1313,10 @@ class MiniMaxM3Attention(Attention):
                     },
                     skip_create_weights_in_init=model_config.skip_create_weights_in_init,
                 )
+                # The checkpoint's index_q_proj / index_k_proj load into this
+                # projection; the model's quantization passes match their
+                # per-layer entries and exclusions by these names.
+                self.index_qk_proj.fused_checkpoint_names = ("index_q_proj", "index_k_proj")
 
             self.index_q_size = self.sparse_num_index_heads * self.sparse_index_dim
             self.index_k_size = self.sparse_index_dim
@@ -1286,9 +1345,10 @@ class MiniMaxM3Attention(Attention):
         enabled_libs = get_enabled_fmha_lib_classes()
         if FlashInferTrtllmGenFmha not in enabled_libs:
             return
-        if FallbackFmha in enabled_libs and enabled_libs.index(FallbackFmha) < enabled_libs.index(
-            FlashInferTrtllmGenFmha
-        ):
+        first_native = next(
+            (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
+        )
+        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
             # A fallback-first policy cannot serve P128 cached prefill safely.
             return
         if not FlashInferTrtllmGenFmha.is_environment_available():
@@ -1555,27 +1615,179 @@ class MiniMaxM3Attention(Attention):
         positions and cache slots cover pure prefill, mixed aggregate batches,
         and CUDA-graph decode.  FP8 caches receive FP8 K/V directly.  NVFP4
         caches receive packed E2M1 K/V plus their E4M3 SF16 scale bytes while
-        Q, index-Q, and index-K remain FP8.
+        Q, index-Q, and index-K remain FP8.  An offloaded layer's K/V, and its
+        NVFP4 scales, go to its sparse cache arenas; Q is the same either way.
         """
+        offload_state = getattr(attn_metadata, "sparse_offload_state", None)
         if (
             not self.enable_fused_qkv_index_projection
             or not isinstance(self.attn, MiniMaxM3MsaSparseAttention)
             or not (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
             or self.attn.indexer_kv_dtype != "fp8"
+            or packed.dtype != torch.bfloat16
+            or position_ids is None
         ):
             return None
+        kv_cache_manager = attn_metadata.kv_cache_manager
+        offload = (
+            offload_state is not None
+            and kv_cache_manager is not None
+            and kv_cache_manager.offloads_layer(self.layer_idx)
+        )
+        if cache_tensors is None:
+            if kv_cache_manager is None:
+                return None
+            if offload:
+                # An offloaded layer writes its new tokens into sparse cache arena cells.
+                buffers = kv_cache_manager.get_sparse_arena_buffers(self.layer_idx, "HND")
+                scale_buffers = (
+                    kv_cache_manager.get_sparse_arena_buffers(self.layer_idx, "HND", scales=True)
+                    if kv_cache_manager.is_nvfp4_layer(self.layer_idx)
+                    else None
+                )
+            else:
+                buffers = kv_cache_manager.get_buffers(self.layer_idx, kv_layout="HND")
+                scale_buffers = (
+                    kv_cache_manager.get_block_scale_buffers(self.layer_idx, kv_layout="HND")
+                    if kv_cache_manager.is_nvfp4_layer(self.layer_idx)
+                    else None
+                )
+            index_k_cache = attn_metadata.msa_idx_k_cache(self.layer_idx)
+            out_cache_loc = getattr(attn_metadata, "msa_out_cache_loc", None)
+        else:
+            buffers, index_k_cache, scale_buffers, out_cache_loc = cache_tensors
+        if out_cache_loc is None:
+            return None
+        plan = self._fused_producer_plan(
+            buffers, index_k_cache, scale_buffers, out_cache_loc, offload=offload
+        )
+        if plan is None:
+            return None
+        num_tokens = int(packed.shape[0])
+        if out_cache_loc.numel() < num_tokens:
+            return None
+        kv_quant_scale, static_args = plan
+        positions = position_ids.reshape(-1).contiguous().to(torch.int32)
+        index_out_cache_loc = None
+        if offload:
+            index_out_cache_loc = out_cache_loc[:num_tokens]
+            kv_cache_manager.prepare_sparse_write_indices(offload_state, self.layer_idx)
+            prepare_write_slots(offload_state, self.layer_idx, attn_metadata.msa_sparse_write_slots)
+            out_cache_loc = attn_metadata.msa_sparse_write_slots
+        if scale_buffers is not None:
+            q, index_q = torch.ops.trtllm.minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert(
+                packed.contiguous(),
+                buffers.view(torch.uint8),
+                scale_buffers,
+                index_k_cache,
+                out_cache_loc[:num_tokens],
+                kv_quant_scale,
+                *static_args,
+                positions,
+                index_out_cache_loc=index_out_cache_loc,
+                kv_cache_is_arena=offload,
+            )
+        else:
+            q, index_q = torch.ops.trtllm.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert(
+                packed.contiguous(),
+                buffers,
+                index_k_cache,
+                out_cache_loc[:num_tokens],
+                *static_args,
+                positions,
+                index_out_cache_loc=index_out_cache_loc,
+                kv_cache_is_arena=offload,
+            )
+        return q.flatten(1), index_q.flatten(1)
+
+    def _fused_producer_plan(
+        self,
+        buffers: Optional[torch.Tensor],
+        index_k_cache: torch.Tensor,
+        scale_buffers: Optional[torch.Tensor],
+        out_cache_loc: torch.Tensor,
+        *,
+        offload: bool = False,
+    ) -> Optional[Tuple[Optional[torch.Tensor], tuple]]:
+        """Resolve the horizontal producer's per-layer-invariant inputs once.
+
+        Everything the producer validates besides the step's tokens (the
+        geometry and strides of the paged caches, the RoPE table, the norm
+        weights and epsilons) is fixed for a given set of cache views and
+        parameters, so the checks run once per distinct set and the resolved
+        arguments are reused. The key is the address and layout (shape, strides,
+        dtype, device) of every tensor involved plus the norm epsilons and
+        whether the main cache is an offload arena: a reloaded parameter or a
+        new cache manager starts a fresh entry, even when it reuses freed memory.
+        The plan holds the kernel's static arguments only; the cache views
+        themselves are passed per call. Returns ``None`` when the fused producer
+        does not apply.
+
+        Plans live in ``_fused_producer_plans`` for the layer's lifetime. An
+        entry references the norm weights, the RoPE table and the KV quant
+        scales, never the cache views, and a serving process sees only a handful
+        of distinct cache views and parameter sets per layer. A miss that would
+        exceed ``_MAX_FUSED_PRODUCER_PLANS`` entries clears the dict first, so
+        repeated buffer or parameter replacement cannot retain stale tensors.
+        """
+        rotary_cos_sin = self.rotary_emb.rotary_cos_sin if self.rotary_emb is not None else None
+        kv_quant_scale = (
+            getattr(self.qkv_proj, "inv_kv_scales", None) if scale_buffers is not None else None
+        )
+        key = (
+            offload,
+            _tensor_view_key(buffers),
+            _tensor_view_key(index_k_cache),
+            _tensor_view_key(scale_buffers),
+            _tensor_view_key(kv_quant_scale),
+            _tensor_view_key(out_cache_loc),
+            _tensor_view_key(rotary_cos_sin),
+            tuple(
+                (_tensor_view_key(module.weight), module.variance_epsilon)
+                for module in (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm)
+            ),
+        )
+        cache = self.__dict__.get("_fused_producer_plans")
+        if cache is None:
+            cache = self.__dict__["_fused_producer_plans"] = {}
+        if key in cache:
+            return cache[key]
+        if len(cache) >= _MAX_FUSED_PRODUCER_PLANS:
+            cache.clear()
+        plan = self._resolve_fused_producer_plan(
+            buffers,
+            index_k_cache,
+            scale_buffers,
+            out_cache_loc,
+            rotary_cos_sin,
+            kv_quant_scale,
+            offload=offload,
+        )
+        cache[key] = plan
+        return plan
+
+    def _resolve_fused_producer_plan(
+        self,
+        buffers: Optional[torch.Tensor],
+        index_k_cache: torch.Tensor,
+        scale_buffers: Optional[torch.Tensor],
+        out_cache_loc: torch.Tensor,
+        rotary_cos_sin: Optional[torch.Tensor],
+        kv_quant_scale: Optional[torch.Tensor],
+        *,
+        offload: bool = False,
+    ) -> Optional[Tuple[Optional[torch.Tensor], tuple]]:
+        """Validate the producer's static inputs; see :meth:`_fused_producer_plan`."""
         rope = self.pos_embd_params.rope if self.pos_embd_params is not None else None
         rotary_dim = int(rope.dim) if rope is not None else 0
         if (
-            packed.dtype != torch.bfloat16
-            or position_ids is None
-            or self.head_dim != 128
+            self.head_dim != 128
             or self.sparse_index_dim != 128
             or self.sparse_num_index_heads != self.num_key_value_heads
             or not self.use_gemma_norm
             or self.pos_embd_params is None
             or not self.pos_embd_params.is_neox
-            or self.rotary_emb is None
+            or rotary_cos_sin is None
             or rope is None
             or rotary_dim != 64
         ):
@@ -1595,26 +1807,10 @@ class MiniMaxM3Attention(Attention):
         if any(weight.dtype != torch.bfloat16 or not weight.is_cuda for weight in norm_weights):
             return None
 
-        kv_cache_manager = attn_metadata.kv_cache_manager
-        if cache_tensors is None:
-            if kv_cache_manager is None:
-                return None
-            buffers = kv_cache_manager.get_buffers(self.layer_idx, kv_layout="HND")
-            index_k_cache = attn_metadata.msa_idx_k_cache(self.layer_idx)
-            scale_buffers = (
-                kv_cache_manager.get_block_scale_buffers(self.layer_idx, kv_layout="HND")
-                if kv_cache_manager.is_nvfp4_layer(self.layer_idx)
-                else None
-            )
-            out_cache_loc = getattr(attn_metadata, "msa_out_cache_loc", None)
-        else:
-            buffers, index_k_cache, scale_buffers, out_cache_loc = cache_tensors
-        num_tokens = int(packed.shape[0])
         layer_uses_nvfp4 = scale_buffers is not None
-        kv_quant_scale = getattr(self.qkv_proj, "inv_kv_scales", None) if layer_uses_nvfp4 else None
         if layer_uses_nvfp4:
             supports_fused_layout = buffers is not None and _nvfp4_cache_supports_fused_write(
-                buffers, scale_buffers, self.num_key_value_heads
+                buffers, scale_buffers, self.num_key_value_heads, arena=offload
             )
             supported_main_cache = (
                 supports_fused_layout
@@ -1638,7 +1834,14 @@ class MiniMaxM3Attention(Attention):
                 and buffers.stride(3) == 128
                 and buffers.stride(2) == 128 * 128
                 and buffers.stride(1) >= self.num_key_value_heads * buffers.stride(2)
-                and buffers.stride(0) >= 2 * buffers.stride(1)
+                and (
+                    buffers.stride(0) >= 2 * buffers.stride(1)
+                    or (
+                        offload
+                        and buffers.stride(0) == self.num_key_value_heads * buffers.stride(2)
+                        and buffers.stride(1) % buffers.stride(0) == 0
+                    )
+                )
                 and buffers.stride(0) % 4 == 0
                 and buffers.stride(1) % 4 == 0
             )
@@ -1654,9 +1857,8 @@ class MiniMaxM3Attention(Attention):
             and index_k_cache.stride(0) % 4 == 0
             and index_k_cache.stride(1) % 4 == 0
             and buffers is not None
-            and index_k_cache.shape[0] == buffers.shape[0]
+            and (offload or index_k_cache.shape[0] == buffers.shape[0])
         )
-        rotary_cos_sin = self.rotary_emb.rotary_cos_sin
         supported_rope_cache = (
             rotary_cos_sin.is_cuda
             and rotary_cos_sin.dtype == torch.float32
@@ -1668,16 +1870,12 @@ class MiniMaxM3Attention(Attention):
             not supported_main_cache
             or not supported_index_cache
             or not supported_rope_cache
-            or out_cache_loc is None
             or not out_cache_loc.is_cuda
             or out_cache_loc.dtype != torch.int32
             or not out_cache_loc.is_contiguous()
-            or out_cache_loc.numel() < num_tokens
         ):
             return None
-
-        common_args = (
-            out_cache_loc[:num_tokens],
+        static_args = (
             self.num_heads,
             self.num_key_value_heads,
             self.sparse_num_index_heads,
@@ -1689,26 +1887,8 @@ class MiniMaxM3Attention(Attention):
             self.index_q_norm.weight,
             self.index_k_norm.weight,
             rotary_cos_sin,
-            position_ids.reshape(-1).contiguous().to(torch.int32),
         )
-        if layer_uses_nvfp4:
-            q, index_q = torch.ops.trtllm.minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert(
-                packed.contiguous(),
-                buffers.view(torch.uint8),
-                scale_buffers,
-                index_k_cache,
-                common_args[0],
-                kv_quant_scale,
-                *common_args[1:],
-            )
-        else:
-            q, index_q = torch.ops.trtllm.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert(
-                packed.contiguous(),
-                buffers,
-                index_k_cache,
-                *common_args,
-            )
-        return q.flatten(1), index_q.flatten(1)
+        return kv_quant_scale, static_args
 
     def _expect_fused_qk_norm_rope(self, position_ids: Optional[torch.Tensor]) -> bool:
         """Whether the fused kernel is expected to run instead of the fallback.
@@ -1922,8 +2102,8 @@ class MiniMaxM3Attention(Attention):
             v_cache_view, m3_meta.req_to_token, m3_meta.slot_ids, max_k
         )
 
-        # SDPA expands KV heads to query heads for prefill. Decode processes
-        # one KV head at a time to bound the temporary GQA expansion.
+        # SDPA expands KV heads to query heads for prefill. Decode folds each
+        # GQA group into the query axis and reads K/V unexpanded.
         if self.num_heads % max(self.num_key_value_heads, 1) != 0:
             raise RuntimeError(
                 f"Dense GQA expects num_heads ({self.num_heads}) divisible "
@@ -1988,30 +2168,31 @@ class MiniMaxM3Attention(Attention):
         else:
             # Decode: one query token per request at position seq_lens - 1.
             valid = kv_positions < seq_lens_dev.unsqueeze(-1)  # [batch, max_k]
-            q_b = q_view.view(batch, 1, self.num_heads, self.head_dim).transpose(
-                1, 2
-            )  # [batch, H, 1, d]
             mask_b = valid.unsqueeze(1).unsqueeze(1)  # [batch, 1, 1, k]
-            # Expand K/V one KV head at a time: all heads at once needs an
-            # O(batch * max_k * num_heads) temporary that overflows the CUDA-graph
-            # pool under attention DP.
-            out_b = q.new_empty(batch, self.num_heads, 1, self.head_dim)
+            # Fold the GQA group into SDPA's query-length axis: the ``group`` Q
+            # heads sharing KV head h become ``group`` query rows of one SDPA
+            # head that reads KV head h unexpanded. Exact for decode (every
+            # query row sits at seq_lens - 1, so one key mask serves them all),
+            # and it needs neither an O(batch * max_k * num_heads)
+            # repeat_interleave temporary in the CUDA-graph pool nor one SDPA
+            # launch per KV head.
+            num_kv_heads = max(self.num_key_value_heads, 1)
+            q_b = q_view.view(batch, num_kv_heads, group, self.head_dim)  # [batch, KV, group, d]
+            k_b = k_padded.transpose(1, 2)  # [batch, KV, k, d]
+            v_b = v_padded.transpose(1, 2)  # [batch, KV, k, d]
             with sdpa_kernel(_DENSE_SDPA_BACKENDS):
-                for h in range(max(self.num_key_value_heads, 1)):
-                    qh = slice(h * group, (h + 1) * group)
-                    k_h = k_padded[:, :, h : h + 1].repeat_interleave(group, dim=2)
-                    v_h = v_padded[:, :, h : h + 1].repeat_interleave(group, dim=2)
-                    out_b[:, qh] = torch.nn.functional.scaled_dot_product_attention(
-                        q_b[:, qh].to(q.dtype),
-                        k_h.transpose(1, 2).to(q.dtype),
-                        v_h.transpose(1, 2).to(q.dtype),
-                        attn_mask=mask_b,
-                        dropout_p=0.0,
-                        is_causal=False,
-                    )  # [batch, group, 1, d]
-            # Drop the singleton query axis; a transpose(1, 2).reshape would
-            # scramble (head, head_dim) when H != head_dim.
-            output.view(batch, self.num_heads, self.head_dim).copy_(out_b.squeeze(2))
+                out_b = torch.nn.functional.scaled_dot_product_attention(
+                    q_b.to(q.dtype),
+                    k_b.to(q.dtype),
+                    v_b.to(q.dtype),
+                    attn_mask=mask_b,
+                    dropout_p=0.0,
+                    is_causal=False,
+                )  # [batch, KV, group, d]
+            # Q head h * group + g is query row g of SDPA head h, so viewing the
+            # output as [batch, KV, group, d] keeps (head, head_dim) ordering; a
+            # transpose(1, 2).reshape would scramble it when H != head_dim.
+            output.view(batch, num_kv_heads, group, self.head_dim).copy_(out_b)
 
         return output
 
@@ -2163,127 +2344,16 @@ class MiniMaxM3Attention(Attention):
         self.attn.forward(q, None, None, attn_metadata, forward_args=forward_args)
         return output
 
-    def _sparse_forward(
+    def _sparse_projection_norm_rope(
         self,
-        position_ids: torch.IntTensor,
-        hidden_states: torch.Tensor,
+        position_ids: Optional[torch.Tensor],
+        hidden_states: Optional[torch.Tensor],
         attn_metadata: AttentionMetadata,
-        all_reduce_params: Optional[AllReduceParams] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Run a MiniMax-M3 sparse attention forward end-to-end.
+        packed_qkv: Optional[torch.Tensor] = None,
+        packed_idx_qk: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Normalize the main and index projections without requiring resident main KV."""
 
-        Steps:
-          1. Project ``hidden_states`` to Q/K/V (fused ``qkv_proj``)
-             plus index Q (per-head) and index K (single replicated).
-          2-3. Apply per-head Gemma RMSNorm and partial RoPE to the main and
-             index branches, each fused into one kernel by
-             :meth:`_fused_qk_norm_rope` when it applies. The index branch
-             passes num_heads_v=0 because it carries no value heads.
-          4. Pull paged main K/V cache (reshaped to flat-slot view) and
-             paged side index-K cache from the
-             :class:`MiniMaxM3KVCacheManagerV2`.
-          5. Build a :class:`MiniMaxM3TritonSparseAttentionMetadata` from the
-             standard :class:`AttentionMetadata` (using ``request_ids``
-             + ``seq_lens`` + ``num_cached_tokens_per_seq``).
-          6. Write the new token's K/V/idx_K to the slots named by the
-             per-token ``out_cache_loc`` derived from
-             ``req_to_token``.
-          7. Dispatch to :meth:`MiniMaxM3SparseRuntimeBackend.forward`
-             which runs the sparse path end-to-end.
-          8. Apply ``o_proj`` and return.
-
-        Production callers (the LLM API path) drive
-        :meth:`MiniMaxM3AttentionMetadata.prepare` outside any
-        CUDA-graph capture window; that method attaches a pre-built
-        :class:`MiniMaxM3TritonSparseAttentionMetadata` and an
-        ``out_cache_loc`` tensor as ``attn_metadata.minimax_m3``. Test
-        callers attach the same dict manually.  This forward path
-        always reads the pre-built attachment and never builds metadata
-        itself — both would trigger
-        ``cudaErrorStreamCaptureUnsupported`` for the
-        ``cuda_graph=True`` hard path because the build does
-        CPU->GPU copies.
-        """
-        if attn_metadata is None:
-            raise RuntimeError(
-                f"MiniMax-M3 sparse forward (layer {self.layer_idx}) requires "
-                "attn_metadata; received None."
-            )
-
-        # The opt-in projection emits [Q|K|V|index-Q|index-K] with one GEMM.
-        # Its horizontal producer writes both paged caches directly and returns
-        # only compact Q/index-Q. Unsupported compile/geometry/layout cases
-        # split the packed output and retain the existing producer paths.
-        packed_qkv = None
-        packed_idx_qk = None
-        if self.enable_fused_qkv_index_projection:
-            if (
-                self.register_to_config
-                and is_torch_compiling()
-                and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-                and (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-                and self.attn.indexer_kv_dtype == "fp8"
-            ):
-                # Metadata stages these zero-copy views before compilation;
-                # tracing the cache manager's native pointer access is unsafe.
-                kv_cache, index_k_cache, kv_scale_cache = attn_metadata.msa_layer_cache_tensors[
-                    self.layer_idx
-                ]
-                q, idx_q = torch.ops.trtllm.minimax_m3_fused_sparse_qkv_producer(
-                    hidden_states,
-                    position_ids,
-                    kv_cache,
-                    index_k_cache,
-                    kv_scale_cache,
-                    attn_metadata.msa_out_cache_loc,
-                    self.layer_idx_str,
-                )
-                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                return self.o_proj(o, all_reduce_params=all_reduce_params)
-            if self.register_to_config and (is_torch_compiling() or is_in_breakable_cuda_graph()):
-                # Keep the projection in the captured segment while hiding
-                # its shape-specializing MXFP8 internals behind a symbolic
-                # fake implementation. Cache insertion and MSA remain in the
-                # existing eager attention boundary below.
-                packed = torch.ops.trtllm.minimax_m3_qkv_index_proj(
-                    hidden_states, position_ids, self.layer_idx_str
-                )
-                num_tokens = (
-                    position_ids.shape[-1] if position_ids is not None else hidden_states.shape[0]
-                )
-                output = packed.new_empty(
-                    (num_tokens, self.num_heads * self.head_dim),
-                    dtype=self.attn_activation_dtype,
-                )
-                maybe_bcg_minimax_m3_attn_custom_op_inplace(
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    packed,
-                    position_ids,
-                    self.layer_idx_str,
-                    output,
-                )
-                return self.o_proj(output, all_reduce_params=all_reduce_params)
-            packed = self.qkv_proj(hidden_states)
-            horizontal = self._fused_fp8_qkv_indexer_norm_rope_kv_insert(
-                packed, position_ids, attn_metadata
-            )
-            if horizontal is not None:
-                q, idx_q = horizontal
-                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                return self.o_proj(o, all_reduce_params=all_reduce_params)
-            main_size = self.q_size + 2 * self.kv_size
-            packed_qkv, packed_idx_qk = packed.split(
-                [main_size, self.index_q_size + self.index_k_size], dim=-1
-            )
-
-        # Project, norm, and apply RoPE for the compatibility/fallback main and
-        # index branches. Both read only hidden_states and write disjoint
-        # outputs, so they overlap on the aux stream and join before attention.
         def _main_norm_rope():
             qkv = packed_qkv if packed_qkv is not None else self.qkv_proj(hidden_states)
             fused_qkv = self._fused_qk_norm_rope(
@@ -2361,6 +2431,131 @@ class MiniMaxM3Attention(Attention):
             self.ln_events[1],
             self.aux_stream,
             disable_on_compile=True,
+        )
+
+        return q, k, v, idx_q, idx_k
+
+    def _sparse_forward(
+        self,
+        position_ids: torch.IntTensor,
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        all_reduce_params: Optional[AllReduceParams] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run a MiniMax-M3 sparse attention forward end-to-end.
+
+        Steps:
+          1. Project ``hidden_states`` to Q/K/V (fused ``qkv_proj``)
+             plus index Q (per-head) and index K (single replicated).
+          2-3. Apply per-head Gemma RMSNorm and partial RoPE to the main and
+             index branches, each fused into one kernel by
+             :meth:`_fused_qk_norm_rope` when it applies. The index branch
+             passes num_heads_v=0 because it carries no value heads.
+          4. Pull paged main K/V cache (reshaped to flat-slot view) and
+             paged side index-K cache from the
+             :class:`MiniMaxM3KVCacheManagerV2`.
+          5. Build a :class:`MiniMaxM3TritonSparseAttentionMetadata` from the
+             standard :class:`AttentionMetadata` (using ``request_ids``
+             + ``seq_lens`` + ``num_cached_tokens_per_seq``).
+          6. Write the new token's K/V/idx_K to the slots named by the
+             per-token ``out_cache_loc`` derived from
+             ``req_to_token``.
+          7. Dispatch to :meth:`MiniMaxM3SparseRuntimeBackend.forward`
+             which runs the sparse path end-to-end.
+          8. Apply ``o_proj`` and return.
+
+        Production callers (the LLM API path) drive
+        :meth:`MiniMaxM3AttentionMetadata.prepare` outside any
+        CUDA-graph capture window; that method attaches a pre-built
+        :class:`MiniMaxM3TritonSparseAttentionMetadata` and an
+        ``out_cache_loc`` tensor as ``attn_metadata.minimax_m3``. Test
+        callers attach the same dict manually.  This forward path
+        always reads the pre-built attachment and never builds metadata
+        itself — both would trigger
+        ``cudaErrorStreamCaptureUnsupported`` for the
+        ``cuda_graph=True`` hard path because the build does
+        CPU->GPU copies.
+        """
+        if attn_metadata is None:
+            raise RuntimeError(
+                f"MiniMax-M3 sparse forward (layer {self.layer_idx}) requires "
+                "attn_metadata; received None."
+            )
+
+        # The opt-in projection emits [Q|K|V|index-Q|index-K] with one GEMM.
+        # Its horizontal producer writes both paged caches directly and returns
+        # only compact Q/index-Q. Unsupported compile/geometry/layout cases
+        # split the packed output and retain the existing producer paths.
+        packed_qkv = None
+        packed_idx_qk = None
+        if self.enable_fused_qkv_index_projection:
+            if (
+                self.register_to_config
+                and is_torch_compiling()
+                and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
+                and (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
+                and self.attn.indexer_kv_dtype == "fp8"
+                and attn_metadata.sparse_offload_state is None
+            ):
+                # Metadata stages these zero-copy views before compilation;
+                # tracing the cache manager's native pointer access is unsafe.
+                kv_cache, index_k_cache, kv_scale_cache = attn_metadata.msa_layer_cache_tensors[
+                    self.layer_idx
+                ]
+                q, idx_q = torch.ops.trtllm.minimax_m3_fused_sparse_qkv_producer(
+                    hidden_states,
+                    position_ids,
+                    kv_cache,
+                    index_k_cache,
+                    kv_scale_cache,
+                    attn_metadata.msa_out_cache_loc,
+                    self.layer_idx_str,
+                )
+                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
+                return self.o_proj(o, all_reduce_params=all_reduce_params)
+            if self.register_to_config and (is_torch_compiling() or is_in_breakable_cuda_graph()):
+                # Keep the projection in the captured segment while hiding
+                # its shape-specializing MXFP8 internals behind a symbolic
+                # fake implementation. Cache insertion and MSA remain in the
+                # existing eager attention boundary below.
+                packed = torch.ops.trtllm.minimax_m3_qkv_index_proj(
+                    hidden_states, position_ids, self.layer_idx_str
+                )
+                num_tokens = (
+                    position_ids.shape[-1] if position_ids is not None else hidden_states.shape[0]
+                )
+                output = packed.new_empty(
+                    (num_tokens, self.num_heads * self.head_dim),
+                    dtype=self.attn_activation_dtype,
+                )
+                maybe_bcg_minimax_m3_attn_custom_op_inplace(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    packed,
+                    position_ids,
+                    self.layer_idx_str,
+                    output,
+                )
+                return self.o_proj(output, all_reduce_params=all_reduce_params)
+            packed = self.qkv_proj(hidden_states)
+            horizontal = self._fused_fp8_qkv_indexer_norm_rope_kv_insert(
+                packed, position_ids, attn_metadata
+            )
+            if horizontal is not None:
+                q, idx_q = horizontal
+                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
+                return self.o_proj(o, all_reduce_params=all_reduce_params)
+            main_size = self.q_size + 2 * self.kv_size
+            packed_qkv, packed_idx_qk = packed.split(
+                [main_size, self.index_q_size + self.index_k_size], dim=-1
+            )
+
+        q, k, v, idx_q, idx_k = self._sparse_projection_norm_rope(
+            position_ids, hidden_states, attn_metadata, packed_qkv, packed_idx_qk
         )
 
         o = self._forward_attention_core(q, k, v, idx_q, idx_k, attn_metadata)
@@ -2930,6 +3125,8 @@ def _fold_gemma_boundary_norm_weights(weights):
 class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, PretrainedConfig]):
     """Text-only M3 model."""
 
+    supports_prompt_embeds = True
+
     # Preserve M3's hand-fused eager decode and above-ceiling prefill paths,
     # including MXFP8 decode-graph backend tuning, instead of the FX fallback.
     use_fx_for_pcg_fallback = False
@@ -3101,6 +3298,12 @@ class MiniMaxM3VLForConditionalGeneration(MiniMaxM3ForCausalLM):
     ``multi_modal_projector.*`` and ``patch_merge_mlp.*`` checkpoint
     blobs under that namespace.
     """
+
+    # forward fuses images only when inputs_embeds is None.
+    supports_prompt_embeds = False
+
+    # The vision encoder calls SDPA directly.
+    supported_encoder_attention_backends = {"vision": frozenset()}
 
     lora_owner = DecoderLoraOwner(module_path="model")
 

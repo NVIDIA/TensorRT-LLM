@@ -30,8 +30,7 @@ Synthetic loopback coverage of the KDA recurrent-state transfer path:
       replica under attention-DP.
 
 * ``test_kda_layer_group_descriptors`` checks that the V2 page table
-  describes BOTH slots with exact byte sizes and that the matched-TP
-  ``MambaPolicy`` descriptors tile each layer's slot bytes exactly.
+  describes BOTH slots with exact byte sizes.
 
 * ``test_kda_transfer`` performs a real single-node NIXL loopback transfer
   and bitwise-compares both dtypes on the gen side: matched and
@@ -55,10 +54,7 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 import tensorrt_llm.tensorrt_llm_transfer_agent_binding  # noqa: F401
 from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import (
-    MambaPolicy,
-    mamba_receiver_payload_bytes,
-)
+from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
@@ -110,6 +106,7 @@ def _kimi_linear_config():
     kda_layers = [i + 1 for i, m in enumerate(_KDA_MASK) if m]
     full_attn_layers = [i + 1 for i, m in enumerate(_KDA_MASK) if not m]
     return SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         linear_attn_config={
             "head_dim": KDA_HEAD_DIM,
@@ -151,15 +148,7 @@ def _create_kda_managers(
             enable_attention_dp=enable_attention_dp,
         )
         mgr = KimiK3HybridCacheManager(
-            mamba_d_state=params.state_size,
-            mamba_d_conv=params.conv_kernel,
-            mamba_num_heads=params.num_heads,
-            mamba_n_groups=params.n_groups,
-            mamba_head_dim=params.head_dim,
-            mamba_num_layers=params.num_mamba_layers,
-            mamba_layer_mask=params.mamba_layer_mask,
-            mamba_cache_dtype=params.dtype,
-            mamba_ssm_cache_dtype=params.mamba_ssm_cache_dtype,
+            mamba_params=params,
             # dummy attention layer (page table scaffolding)
             kv_cache_config=KvCacheConfig(
                 max_tokens=256 * max_batch_size,
@@ -168,7 +157,6 @@ def _create_kda_managers(
                 use_kv_cache_manager_v2=True,
             ),
             kv_cache_type=CacheTypeCpp.SELF,
-            num_layers=1,
             layer_mask=_ATTN_MASK,
             num_kv_heads=4,
             head_dim=64,
@@ -233,15 +221,6 @@ def test_kda_layer_group_descriptors(enable_attention_dp):
         assert sorted(ll.global_layer_id for ll in mlg.local_layers) == [
             i for i, m in enumerate(_KDA_MASK) if m
         ]
-
-        # Matched-parallelism payload: receiver_payload_bytes must equal
-        # NUM_KDA_LAYERS * (conv + ssm) for matched TP.
-        payload = mamba_receiver_payload_bytes(
-            sender_page_table=pt,
-            receiver_page_table=pt,
-            dst_slot=1,
-        )
-        assert payload == NUM_KDA_LAYERS * (CONV_SLOT_BYTES + SSM_SLOT_BYTES)
     finally:
         mgr.shutdown()
 

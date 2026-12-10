@@ -4,8 +4,9 @@
 """OpenEngine Inference service adapter for the TensorRT-LLM LLM API."""
 
 import asyncio
+import os
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import Executor
 from contextlib import aclosing
 from contextvars import copy_context
@@ -22,6 +23,7 @@ from tensorrt_llm.scheduling_params import SchedulingParams
 
 from .affinity import validate_parent_affinity
 from .bindings import error_pb2, generation_pb2, openengine_pb2_grpc
+from .capabilities import MediaCapabilities
 from .coordinator import (
     CoordinationError,
     DuplicateRequestError,
@@ -30,9 +32,24 @@ from .coordinator import (
     Reservation,
 )
 from .disagg import disaggregated_params_from_request
-from .errors import AbortFailedError, MediaUnavailableError, UnsupportedFeatureError
+from .encoder import (
+    EncoderCache,
+    PrefillResultExports,
+    encoder_input,
+    encoder_role,
+    native_reference,
+    validate_encoder,
+)
+from .errors import (
+    AbortFailedError,
+    EncoderCapacityError,
+    EncoderUnavailableError,
+    MediaUnavailableError,
+    UnsupportedFeatureError,
+)
 from .formatting import _engine_error_response, _stop_texts
 from .metrics import OpenEngineMetrics, RequestMetrics
+from .preparation import _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
     _load_prepared_input,
     _metadata_from_context,
@@ -55,7 +72,8 @@ from .streaming import (
 class _PreprocessingWork:
     """Own exports until submission, including results from abandoned worker threads."""
 
-    def __init__(self) -> None:
+    def __init__(self, release: Callable[[Any], None] | None = None) -> None:
+        self._release_result = release or self._release
         self._lock = threading.Lock()
         self._abandoned = False
         self._result = None
@@ -75,7 +93,7 @@ class _PreprocessingWork:
             if not self._abandoned:
                 self._result = result
                 return result
-        self._release(result)
+        self._release_result(result)
         return None
 
     def transfer(self) -> None:
@@ -86,7 +104,41 @@ class _PreprocessingWork:
         with self._lock:
             self._abandoned = True
             result, self._result = self._result, None
-        self._release(result)
+        self._release_result(result)
+
+
+class _PreparationLease:
+    """Retain admission until cancelled executor work actually completes."""
+
+    def __init__(self, admission: asyncio.Semaphore) -> None:
+        self._admission = admission
+        self._pending = 0
+        self._closed = False
+        self._released = False
+
+    def track(self, future: asyncio.Future) -> None:
+        self._pending += 1
+        future.add_done_callback(self._completed)
+
+    def _completed(self, future: asyncio.Future) -> None:
+        if not future.cancelled():
+            future.exception()
+        self._pending -= 1
+        self._release_if_idle()
+
+    def close(self) -> None:
+        self._closed = True
+        self._release_if_idle()
+
+    def _release_if_idle(self) -> None:
+        if self._closed and not self._released and self._pending == 0:
+            self._released = True
+            self._admission.release()
+
+    async def run(self, executor: Executor | None, fn: Callable, *args: Any) -> Any:
+        future = asyncio.get_running_loop().run_in_executor(executor, copy_context().run, fn, *args)
+        self.track(future)
+        return await asyncio.shield(future)
 
 
 class _LocalRequest:
@@ -97,6 +149,7 @@ class _LocalRequest:
         self.engine_handle: Any = None
         self.aborted = False
         self.preprocessing: _PreprocessingWork | None = None
+        self.decode_preparation: str | None = None
 
     def bind_mapping(self, task: asyncio.Task[Any]) -> None:
         self.mapping_task = task
@@ -135,21 +188,66 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         metrics: OpenEngineMetrics | None = None,
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
+        max_media_preparations: int = 4,
     ) -> None:
+        if type(max_media_preparations) is not int or max_media_preparations < 1:
+            raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self._input_executor = input_executor
         self._media_executor = media_executor
+        self._media_admission = asyncio.Semaphore(max_media_preparations)
         self._llm = llm
+        cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
+        self._encoder_cache = None
+        native_cache = None
+        encoder_transport = os.environ.get("TRTLLM_OPENENGINE_ENCODER_TRANSFER", "")
+        if encoder_transport not in ("", "nixl"):
+            raise ValueError("unsupported encoder transfer backend")
+        if encoder_transport == "nixl":
+            from .encoder_nixl import NixlEncoderCache, request_transfer
+
+            native_cache = NixlEncoderCache(
+                os.environ.get("TRTLLM_OPENENGINE_ENCODER_ENDPOINT", ""),
+                os.environ.get("TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION", ""),
+                request_transfer=request_transfer,
+                agent_pool_capacity=min(max_media_preparations, 8),
+            )
+            self._encoder_cache = native_cache
+        elif cache_directory:
+            self._encoder_cache = EncoderCache(cache_directory)
+        self.encoder_role = encoder_role(llm, self._encoder_cache)
+        if native_cache is not None and (
+            not self.encoder_role or (self.encoder_role == "encode" and not native_cache.endpoint)
+        ):
+            native_cache.close()
+            raise ValueError(
+                "NIXL encoder serving requires a supported role and a producer endpoint"
+            )
+        if getattr(llm.args, "mm_encoder_only", False) and self.encoder_role != "encode":
+            if self._encoder_cache is not None:
+                self._encoder_cache.close()
+            raise ValueError(
+                "encoder-only serving requires a shared cache, native MM disaggregation, and TP1"
+            )
         self._model = model
         # Informational label placed in the KvSessionRef of PrefillReady events so
         # a generation worker/orchestrator can see which KV transfer backend the
         # context worker uses. The actual transfer is driven by opaque_state.
         self._kv_transfer_backend = kv_transfer_backend
         self._guided_backend = llm.args.guided_decoding_backend
-        self._media_capabilities = media_capabilities_for_model(llm)
+        capabilities = media_capabilities_for_model(llm, encoder_handoff=bool(self.encoder_role))
+        self._media_capabilities = MediaCapabilities(
+            {
+                name: template
+                for name, template in capabilities.placeholder_templates.items()
+                if not self.encoder_role or name == "image"
+            }
+        )
         self.subagent_affinity_auth_key = subagent_affinity_auth_key
         self._active_requests: dict[str, Any] = {}
         self._metrics = metrics
+        self._encoder_cleanup_tasks: set[asyncio.Task] = set()
+        self._encoder_cleanup_failed = False
 
     @property
     def supported_media_modalities(self) -> frozenset[str]:
@@ -159,6 +257,20 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
     def active_request_count(self) -> int:
         """Requests accepted and not yet completed."""
         return len(self._active_requests)
+
+    async def _run_encoder_cleanup(self, operation: Coroutine[Any, Any, None]) -> None:
+        cleanup = asyncio.create_task(operation)
+        self._encoder_cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(self._encoder_cleanup_tasks.discard)
+        await asyncio.shield(cleanup)
+
+    async def drain_encoder_cleanup(self) -> None:
+        """Finish detached encoder cleanup before stopping the engine executors."""
+        while self._encoder_cleanup_tasks:
+            await asyncio.gather(*tuple(self._encoder_cleanup_tasks), return_exceptions=True)
+        close = getattr(self._encoder_cache, "close", None)
+        if close is not None:
+            await asyncio.to_thread(close)
 
     def track_request(self, request_id: str, handle: Any) -> bool:
         """Register an in-flight request. False when the id is already active.
@@ -292,6 +404,10 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         """Run a server-streaming OpenEngine generation request."""
         request_id = request.request_id
         try:
+            if self._encoder_cleanup_failed:
+                await context.abort(
+                    grpc.StatusCode.UNAVAILABLE, "encoder cleanup failed; restart the engine"
+                )
             if not request.model:
                 raise ValueError("model must be non-empty")
             # Like the HTTP /v1/completions single-model server, any non-empty
@@ -303,6 +419,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 if request.kv.HasField("bypass_prefix_cache") and request.kv.bypass_prefix_cache:
                     raise UnsupportedFeatureError("prefix cache bypass is not supported")
 
+            encoder_action = validate_encoder(request, self.encoder_role)
             prepared_input = _prepare_input_from_request(
                 request, self._llm, self._media_capabilities
             )
@@ -310,6 +427,20 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(request)
+            if encoder_action and disaggregated_params is not None:
+                if encoder_action != "consume" or disaggregated_params.request_type not in (
+                    "context_only",
+                    "context_and_generation",
+                ):
+                    raise UnsupportedFeatureError(
+                        "encoder handoffs require a prefill or aggregated request"
+                    )
+                if disaggregated_params.request_type == "context_only" and not callable(
+                    getattr(self._llm.input_processor, "capture_decode_state", None)
+                ):
+                    raise UnsupportedFeatureError(
+                        "encoder prefill requires portable decode preparation"
+                    )
             if request_metrics is not None:
                 request_metrics.begin(disaggregated_params)
             parent_affinity_id = validate_parent_affinity(
@@ -360,29 +491,110 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 else None
             )
 
+            def prepare_with_decode_state(prepare: Callable[[], Any]) -> Any:
+                capture_decode_state = getattr(
+                    self._llm.input_processor, "capture_decode_state", None
+                )
+                if (
+                    disaggregated_params is not None
+                    and disaggregated_params.request_type == "context_only"
+                    and callable(capture_decode_state)
+                ):
+                    with capture_decode_state() as capture:
+                        result = prepare()
+                    try:
+                        local_request.decode_preparation = _decode_preparation(
+                            request, self._llm, capture, result
+                        )
+                        if encoder_action == "consume" and local_request.decode_preparation is None:
+                            raise UnsupportedFeatureError(
+                                "encoder prefill requires portable decode preparation"
+                            )
+                    except Exception:
+                        _PreprocessingWork._release(result)
+                        raise
+                    return result
+                return prepare()
+
             async def prepare_inputs() -> Any:
-                loop = asyncio.get_running_loop()
-                if prepared_input.media:
-                    await loop.run_in_executor(
+                nonlocal disaggregated_params
+                if not prepared_input.media:
+                    return await _load_prepared_input(prepared_input, self._llm)
+                await self._media_admission.acquire()
+                lease = _PreparationLease(self._media_admission)
+                try:
+                    if encoder_action == "consume":
+                        cache = self._encoder_cache
+                        assert cache is not None
+                        work = local_request.preprocessing = _PreprocessingWork()
+
+                        def prepare_encoder_input() -> Any:
+                            nonlocal disaggregated_params
+                            inputs, disaggregated_params = cache.prepare(
+                                native_reference(request.encoded_media),
+                                encoder_input(request),
+                                self._llm,
+                                sampling_params,
+                                disaggregated_params,
+                            )
+                            return inputs
+
+                        return await lease.run(
+                            self._input_executor,
+                            work.run,
+                            partial(prepare_with_decode_state, prepare_encoder_input),
+                        )
+                    if (
+                        disaggregated_params is not None
+                        and disaggregated_params.request_type == "generation_only"
+                    ):
+                        work = local_request.preprocessing = _PreprocessingWork()
+                        reused = await lease.run(
+                            self._input_executor,
+                            work.run,
+                            partial(_prepared_decode_from_request, request, self._llm),
+                        )
+                        if reused is not None:
+                            return reused
+                    supports_token_id_mm_expansion = getattr(
+                        self._llm.input_processor, "supports_token_id_mm_expansion", False
+                    )
+                    validated_ids = await lease.run(
                         self._input_executor,
-                        copy_context().run,
-                        _validate_media_placeholders,
+                        partial(
+                            _validate_media_placeholders,
+                            add_special_tokens=(
+                                sampling_params.add_special_tokens
+                                and supports_token_id_mm_expansion
+                            ),
+                        ),
                         prepared_input,
                         self._llm,
                     )
-                with BaseMediaIO.use_executor(self._media_executor):
-                    inputs = await _load_prepared_input(prepared_input, self._llm)
-                if prepared_input.media:
+                    with BaseMediaIO.use_executor(self._media_executor, on_submit=lease.track):
+                        inputs = await _load_prepared_input(prepared_input, self._llm)
+                    if (
+                        validated_ids is not None
+                        and isinstance(prepared_input.inputs, str)
+                        and supports_token_id_mm_expansion
+                    ):
+                        assert isinstance(inputs, dict)
+                        inputs.pop("prompt")
+                        inputs["prompt_token_ids"] = validated_ids
                     work = local_request.preprocessing = _PreprocessingWork()
-                    return await loop.run_in_executor(
+
+                    return await lease.run(
                         self._input_executor,
-                        copy_context().run,
                         work.run,
                         partial(
-                            self._llm.preprocess, inputs, sampling_params, disaggregated_params
+                            prepare_with_decode_state,
+                            partial(
+                                self._llm.preprocess, inputs, sampling_params, disaggregated_params
+                            ),
                         ),
                     )
-                return inputs
+                finally:
+                    lease.close()
 
             mapping_task = asyncio.create_task(prepare_inputs())
             local_request.bind_mapping(mapping_task)
@@ -397,7 +609,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     return
                 try:
                     inputs = mapping_task.result()
-                except (UnsupportedFeatureError, MediaUnavailableError, ValueError):
+                except (
+                    UnsupportedFeatureError,
+                    EncoderCapacityError,
+                    EncoderUnavailableError,
+                    MediaUnavailableError,
+                    ValueError,
+                ):
                     raise
                 except Exception as error:
                     # Unexpected preparation failures are worker errors, not bad inputs.
@@ -414,6 +632,12 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 local_request.clear_mapping(mapping_task)
         except UnsupportedFeatureError as error:
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(error))
+            return
+        except EncoderCapacityError as error:
+            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(error))
+            return
+        except EncoderUnavailableError as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             return
         except MediaUnavailableError as error:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
@@ -433,7 +657,23 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             stop_texts=_stop_texts(sampling_params),
             exclude_stop=not sampling_params.include_stop_str_in_output,
             tokenizer=self._llm.tokenizer,
+            decode_preparation=local_request.decode_preparation,
         )
+        prefill_exports = (
+            PrefillResultExports(disaggregated_params) if format_state.is_context_only else None
+        )
+        prefill_may_export = format_state.is_context_only and (
+            bool(prepared_input.media)
+            or encoder_action == "consume"
+            or getattr(inputs, "multimodal_params", None) is not None
+        )
+
+        async def release_prefill_result(result: Any) -> None:
+            if prefill_exports is not None and prefill_exports.has_exports(result):
+                if not await asyncio.to_thread(prefill_exports.release, result):
+                    logger.error("Failed to release native prefill exports")
+                    if self.encoder_role:
+                        self._encoder_cleanup_failed = True
 
         if local_request.aborted or (reservation is not None and reservation.aborted):
             await context.abort(grpc.StatusCode.CANCELLED, "Request aborted before submission")
@@ -444,11 +684,11 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 sampling_params=sampling_params,
                 streaming=True,
                 trace_headers=trace_headers,
-                scheduling_params=scheduling_params,
                 conversation_params=conversation_params,
+                disaggregated_params=disaggregated_params,
+                scheduling_params=scheduling_params,
                 cache_salt=cache_salt,
                 priority=DEFAULT_REQUEST_PRIORITY,
-                disaggregated_params=disaggregated_params,
             )
         except ValueError as error:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
@@ -486,6 +726,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 return
             abort_requested = True
             try:
+                assert result_handle is not None
                 result_handle.abort()
             # Broad by design: aborting is best-effort cleanup and must never
             # propagate out of this callback.
@@ -527,6 +768,8 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         try:
             watchdog.start()
             async for result in result_handle:
+                if prefill_exports is not None and prefill_exports.has_exports(result):
+                    await self._run_encoder_cleanup(release_prefill_result(result))
                 if context.cancelled():
                     abort_request("RPC cancelled")
                     return
@@ -591,6 +834,27 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             watchdog.close()
             if not engine_terminal:
                 abort_request("response stream closed")
+            if prefill_exports is not None and (
+                (abort_requested and prefill_may_export)
+                or prefill_exports.has_exports(result_handle)
+            ):
+
+                async def reclaim_encoder(handle: Any) -> None:
+                    try:
+                        complete = getattr(handle, "aresult", None)
+                        if abort_requested and complete is not None and prefill_may_export:
+                            await asyncio.wait_for(complete(), timeout=30)
+                    except asyncio.TimeoutError:
+                        logger.error("Native export cleanup timed out")
+                        if self.encoder_role:
+                            self._encoder_cleanup_failed = True
+                    except Exception:
+                        # Native abort completion may raise after updating the result.
+                        pass
+                    finally:
+                        await release_prefill_result(handle)
+
+                await self._run_encoder_cleanup(reclaim_encoder(result_handle))
             registration.release()
             # A task callback already scheduled on the event loop can still
             # hold this cell. abort_request is a no-op after this cleanup.

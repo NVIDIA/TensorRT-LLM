@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import copy
+import inspect
 import os
 import random
 import threading
@@ -140,10 +141,15 @@ def _msgpack_response(status, body):
     return context
 
 
-def _delegating_router():
-    local_router = RoundRobinRouter(server_role=None, servers=["server1"])
-    return CoordinatorDelegatingRouter("http://coordinator", local_router,
-                                       "generation")
+def _delegating_router(
+        content_required: bool = False) -> CoordinatorDelegatingRouter:
+    """Build a delegated stateful router with an optional content-key roundtrip."""
+    # Only stateful routers implement the coordinator's routing-key contract.
+    router_type = ConversationRouter if content_required else LoadBalancingRouter
+    local_router = router_type(server_role=None, servers=["server1"])
+    return CoordinatorDelegatingRouter(
+        "http://coordinator", local_router,
+        "context" if content_required else "generation")
 
 
 @pytest.mark.asyncio
@@ -212,6 +218,111 @@ async def test_coordinator_select_does_not_retry_error_status():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection_error",
+                         [None, asyncio.TimeoutError, ValueError])
+@pytest.mark.parametrize("content_required", [False, True])
+async def test_cancelled_selection_finishes_once_after_settlement(
+        selection_error: type[Exception] | None,
+        content_required: bool) -> None:
+    """Repeated cancellation cannot orphan selection or replace its routing ID."""
+    router = _delegating_router(content_required)
+    entered, release = asyncio.Event(), asyncio.Event()
+    selection_tasks = []
+
+    async def select(payload: dict) -> dict:
+        if content_required and not isinstance(payload["routing_key"], dict):
+            return {"server": None, "info": {ROUTING_CONTENT_REQUIRED: True}}
+        selection_tasks.append(asyncio.current_task())
+        entered.set()
+        await release.wait()
+        if selection_error is not None:
+            raise selection_error("selection failed during cleanup")
+        return {"server": "server1", "info": {}}
+
+    router._post_select = mock.AsyncMock(side_effect=select)
+    router.finish_request = mock.AsyncMock()
+    request = CompletionRequest(
+        model="m",
+        prompt="hi",
+        conversation_params=ConversationParams(conversation_id="conv-a"),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only"
+            if content_required else "generation_only",
+            disagg_request_id=123,
+            ctx_request_id=123))
+    pending = asyncio.create_task(router.get_next_server(request))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        pending.cancel("original cancellation")
+        await asyncio.sleep(0)
+        pending.cancel("second cancellation")
+        await asyncio.sleep(0)
+        assert not pending.done()
+        assert not selection_tasks[0].done()
+        router.finish_request.assert_not_awaited()
+        # Cleanup must use the ID sent to /select, not mutable request state.
+        request.disaggregated_params.ctx_request_id = 456
+        request.disaggregated_params.disagg_request_id = 456
+        release.set()
+        done, _ = await asyncio.wait([pending], timeout=1)
+        assert pending in done
+        with pytest.raises(asyncio.CancelledError,
+                           match="original cancellation"):
+            await pending
+        assert selection_tasks[0].done()
+        assert not selection_tasks[0].cancelled()
+        assert router._post_select.await_count == (2 if content_required else 1)
+        router.finish_request.assert_awaited_once_with(request,
+                                                       success=False,
+                                                       req_id=123)
+    finally:
+        release.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_on_completion", [False, True])
+@pytest.mark.parametrize("content_required", [False, True])
+async def test_coordinator_selection_hands_off_or_cleans_up(
+        cancel_on_completion: bool, content_required: bool) -> None:
+    """Cancellation at completion releases placement; success hands it off."""
+    router = _delegating_router(content_required)
+    router.finish_request = mock.AsyncMock()
+
+    async def select(payload: dict) -> dict:
+        if content_required and not isinstance(payload["routing_key"], dict):
+            return {"server": None, "info": {ROUTING_CONTENT_REQUIRED: True}}
+        if cancel_on_completion:
+            pending.cancel("cancel at completion")
+        return {"server": "server1", "info": {}}
+
+    router._post_select = mock.AsyncMock(side_effect=select)
+    request = CompletionRequest(
+        model="m",
+        prompt="hi",
+        conversation_params=ConversationParams(conversation_id="conv-a"))
+    pending = asyncio.create_task(router.get_next_server(request, req_id=123))
+    try:
+        done, _ = await asyncio.wait([pending], timeout=1)
+        assert pending in done
+        assert router._post_select.await_count == (2 if content_required else 1)
+        if cancel_on_completion:
+            with pytest.raises(asyncio.CancelledError,
+                               match="cancel at completion"):
+                await pending
+            router.finish_request.assert_awaited_once_with(request,
+                                                           success=False,
+                                                           req_id=123)
+        else:
+            assert await pending == ("server1", {})
+            router.finish_request.assert_not_awaited()
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_coordinator_renew_posts_existing_request_id():
     router = _delegating_router()
     session = mock.MagicMock()
@@ -248,6 +359,98 @@ async def test_coordinator_finish_queue_is_bounded():
 
     assert router._finish_queue.qsize() == 1
     assert router._dropped_finishes == 1
+
+
+@pytest.mark.asyncio
+async def test_mirror_servers_replaces_the_list_without_preparing():
+    router = LoadBalancingRouter(server_role=None, servers=["a:1", "b:2"])
+    router._fetch_server_info = mock.AsyncMock(
+        side_effect=lambda server, timeout: {"name": server})
+    await router.prepare_servers()
+
+    new_list = ["b:2", "c:3"]
+    await router.mirror_servers(new_list)
+
+    assert router.servers == ["b:2", "c:3"]
+    # The router must copy the list, not alias the caller's: mutating the
+    # argument after the call must not leak into the router.
+    assert router.servers is not new_list
+    new_list.append("d:4")
+    assert router.servers == ["b:2", "c:3"]
+    assert router.prepared_servers == {"b:2"}
+    # Server info of departed servers is dropped; survivors keep theirs.
+    assert router._server_info == {"b:2": {"name": "b:2"}}
+    fetched = [
+        call.args[0] for call in router._fetch_server_info.await_args_list
+    ]
+    assert sorted(fetched) == ["a:1", "b:2"], \
+        "mirror_servers must not prepare servers; the coordinator prepares them"
+    # _on_servers_updated ran: the load-balancing state follows the new list.
+    assert set(router._server_state) == {"b:2", "c:3"}
+
+
+@pytest.mark.asyncio
+async def test_mirror_servers_runs_the_update_callback_under_the_lock():
+    router = LoadBalancingRouter(server_role=None, servers=["a:1"])
+    locked_during_update = []
+
+    def record_lock_state(old_servers, new_servers):
+        locked_during_update.append(router._lock.locked())
+
+    with mock.patch.object(router,
+                           "_on_servers_updated",
+                           side_effect=record_lock_state):
+        await router.mirror_servers(["b:2"])
+
+    assert locked_during_update == [True], \
+        "mirror_servers must hold the router lock while it updates the list"
+
+
+@pytest.mark.asyncio
+async def test_mirror_servers_with_the_same_list_changes_nothing():
+    router = LoadBalancingRouter(server_role=None, servers=["a:1", "b:2"])
+    router._fetch_server_info = mock.AsyncMock(return_value={})
+    await router.prepare_servers()
+    prepared_before = router.prepared_servers
+
+    with mock.patch.object(router, "_on_servers_updated") as on_updated:
+        await router.mirror_servers(["a:1", "b:2"])
+
+    on_updated.assert_not_called()
+    assert router.prepared_servers == prepared_before
+
+
+@pytest.mark.asyncio
+async def test_delegating_router_sync_servers_uses_the_public_method():
+    local = RoundRobinRouter(server_role=None, servers=["server1"])
+    local.mirror_servers = mock.AsyncMock()
+    router = CoordinatorDelegatingRouter("http://coordinator", local,
+                                         "generation")
+
+    await router.sync_servers(["x:1"])
+
+    local.mirror_servers.assert_awaited_once_with(["x:1"])
+
+
+@pytest.mark.asyncio
+async def test_delegating_router_mirror_servers_reaches_the_wrapped_router():
+    local = RoundRobinRouter(server_role=None, servers=["server1"])
+    local.mirror_servers = mock.AsyncMock()
+    router = CoordinatorDelegatingRouter("http://coordinator", local,
+                                         "generation")
+
+    await router.mirror_servers(["x:1"])
+
+    local.mirror_servers.assert_awaited_once_with(["x:1"])
+    # The wrapper must not grow a server list of its own.
+    assert "_servers" not in vars(router)
+
+
+def test_delegating_router_does_not_reach_into_the_wrapped_router():
+    assert "._local._" not in inspect.getsource(CoordinatorDelegatingRouter), (
+        "CoordinatorDelegatingRouter must use the wrapped router's public "
+        "methods; add a public method on Router instead of reading or "
+        "writing self._local._<private>")
 
 
 @pytest.fixture(autouse=True)
@@ -3128,3 +3331,1294 @@ async def test_responses_request_relayed_prompt_token_ids(relay):
     # A base64 relay is decoded for routing, not expanded onto the request.
     assert request.prompt_token_ids == (token_ids if relay == "prompt_token_ids"
                                         else None)
+
+
+# new_conversation_follow="always": every match is followed and a server's
+# load is its backlog of estimated uncached prompt tokens.
+_FOLLOW_ALWAYS_ARGS = dict(_NEW_CONV_ARGS, new_conversation_follow="always")
+
+
+def test_conversation_router_rejects_unknown_follow_mode():
+    with pytest.raises(ValueError, match="new_conversation_follow"):
+        ConversationRouter(server_role=None,
+                           servers=["server1"],
+                           new_conversation_follow="sometimes")
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_follow_always_follows_a_shared_preamble():
+    """A new conversation follows its match however busy that server is.
+
+    That holds also when the match is a preamble every conversation shares.
+    """
+    servers = ["server1", "server2", "server3", "server4"]
+    router = ConversationRouter(server_role=None,
+                                servers=servers,
+                                **_FOLLOW_ALWAYS_ARGS)
+    requests = [
+        _conv_token_request(f"conv-{index}", _SHARED_PREFIX + [index] * 40)
+        for index in range(16)
+    ]
+    placed = [(await router.get_next_server(request))[0]
+              for request in requests]
+    assert set(placed) == {placed[0]}
+    for request in requests:
+        await router.finish_request(request)
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_follow_always_load_is_the_uncached_backlog():
+    """Load counts the estimated uncached prompt tokens.
+
+    A followed conversation adds its prompt past the matched prefix, a known
+    conversation the growth of its prompt (at least one block).
+    """
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                **_FOLLOW_ALWAYS_ARGS)
+    root = _conv_token_request("root", _SHARED_PREFIX + [1] * 40)
+    server, _ = await router.get_next_server(root)
+    assert router._get_content_load(server) == 296
+
+    sibling = _conv_token_request("root::sub", _SHARED_PREFIX + [2] * 40)
+    assert (await router.get_next_server(sibling))[0] == server
+    assert router._get_content_load(server) == 296 + 40
+
+    turn = _conv_token_request("root", _SHARED_PREFIX + [1] * 40 + [5] * 100)
+    assert (await router.get_next_server(turn))[0] == server
+    tiny_turn = _conv_token_request("root",
+                                    _SHARED_PREFIX + [1] * 40 + [5] * 101)
+    assert (await router.get_next_server(tiny_turn))[0] == server
+    assert router._get_content_load(server) == 296 + 40 + 100 + 16
+
+    # An unmatched new conversation goes to the server with less backlog.
+    other = _conv_token_request("other", list(range(5000, 5300)))
+    assert (await router.get_next_server(other))[0] != server
+    for request in (root, sibling, turn, tiny_turn, other):
+        await router.finish_request(request)
+    assert sum(router._server_content_load.values()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow", ["specific", "always"])
+async def test_conversation_router_logs_follow_counts(monkeypatch, follow):
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                new_conversation_follow=follow,
+                                **_NEW_CONV_ARGS)
+    lines = []
+    monkeypatch.setattr("tensorrt_llm.serve.router.logger.info", lines.append)
+    for index in range(256):
+        tokens = (_SHARED_PREFIX if index % 2 else list(
+            range(10_000 * (index + 1), 10_000 * (index + 1) + 256)))
+        request = _conv_token_request(f"conv-{index}", tokens + [index] * 8)
+        await router.get_next_server(request)
+        await router.finish_request(request)
+    counts = [line for line in lines if line.startswith("ConversationRouter")]
+    assert len(counts) == 1
+    assert counts[0].endswith(
+        "/256 new conversations followed a matching earlier conversation")
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_follow_always_keys_carry_token_counts():
+    """Coordinator path: the routing key carries the token estimate.
+
+    The coordinator adds it to the server's load and /finish subtracts it.
+    """
+    servers = ["server1", "server2", "server3"]
+    router = ConversationRouter(server_role=None,
+                                servers=servers,
+                                **_FOLLOW_ALWAYS_ARGS)
+    sibling_a = _conv_token_request("t::sa:a", _SHARED_PREFIX + [1] * 40)
+    sibling_b = _conv_token_request("t::sa:b", _SHARED_PREFIX + [2] * 40)
+
+    key = router.routing_key(sibling_a)
+    assert key == {"conversation_id": "t::sa:a", "num_tokens": 296}
+    server, info, _ = await router.get_next_server_by_key(key, req_id=1)
+    assert server is None and info == {ROUTING_CONTENT_REQUIRED: True}
+
+    content_key = router.content_routing_key(sibling_a)
+    assert content_key["num_tokens"] == 296
+    server_a, _, _ = await router.get_next_server_by_key(content_key, req_id=1)
+    assert router._server_content_load[server_a] == 296
+    server_b, _, _ = await router.get_next_server_by_key(
+        router.content_routing_key(sibling_b), req_id=2)
+    assert server_b == server_a
+    assert router._server_content_load[server_a] == 296 + 40
+
+    await router.finish_request_by_id(1)
+    await router.finish_request_by_id(2)
+    assert sum(router._server_content_load.values()) == 0
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_follow_always_keys_without_id_count_tokens():
+    """Coordinator path: a request without a conversation_id counts tokens.
+
+    Its estimated prompt tokens are its load, so loads of requests with and
+    without a conversation_id add up in the same unit.
+    """
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                **_FOLLOW_ALWAYS_ARGS)
+    anonymous = CompletionRequest(
+        model="TinyLlama",
+        prompt=list(range(7000, 7300)),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"))
+    key = router.routing_key(anonymous)
+    assert key == {"conversation_id": None, "num_tokens": 300}
+    server, _, _ = await router.get_next_server_by_key(key, req_id=1)
+    assert router._server_content_load[server] == 300
+
+    # A conversation goes to the other server, which has no backlog.
+    conv = _conv_token_request("conv", list(range(9000, 9100)))
+    other, _, _ = await router.get_next_server_by_key(
+        router.content_routing_key(conv), req_id=2)
+    assert other != server
+    assert router._server_content_load[other] == 100
+
+    await router.finish_request_by_id(1)
+    await router.finish_request_by_id(2)
+    assert sum(router._server_content_load.values()) == 0
+
+
+_LONG_PROMPT = list(range(20_000, 50_000))  # 30000 tokens
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_follow_always_retry_after_failure_counts_whole_prompt(
+):
+    """A failed request leaves no prompt behind for the backlog of its retry.
+
+    Its retry is loaded with the whole prompt; a request that succeeds leaves
+    its prompt, and a failure puts back no entry a later request has set.
+    """
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                **_FOLLOW_ALWAYS_ARGS)
+    first = _conv_token_request("conv", _LONG_PROMPT)
+    server, _ = await router.get_next_server(first)
+    await router.finish_request(first, success=False)
+
+    retry = _conv_token_request("conv", _LONG_PROMPT)
+    assert (await router.get_next_server(retry))[0] == server
+    assert router._get_content_load(server) == 30_000
+    await router.finish_request(retry)
+
+    # Succeeded: the next turn adds only its growth.
+    turn = _conv_token_request("conv", _LONG_PROMPT + [7] * 100)
+    assert (await router.get_next_server(turn))[0] == server
+    assert router._get_content_load(server) == 100
+
+    # The turn fails after a later turn was routed: the later turn's entry stays.
+    later = _conv_token_request("conv", _LONG_PROMPT + [7] * 200)
+    assert (await router.get_next_server(later))[0] == server
+    await router.finish_request(turn, success=False)
+    await router.finish_request(later)
+    last = _conv_token_request("conv", _LONG_PROMPT + [7] * 300)
+    await router.get_next_server(last)
+    assert router._get_content_load(server) == 100
+    await router.finish_request(last)
+    assert sum(router._server_content_load.values()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_key", [False, True], ids=["request", "req_id"])
+async def test_conversation_router_follow_always_two_failed_requests_leave_no_entry(
+        by_key):
+    """Two requests of a conversation in flight both fail.
+
+    The one that finishes first releases nothing the other still holds: the
+    retry counts its whole prompt.
+    """
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                **_FOLLOW_ALWAYS_ARGS)
+    earlier = _conv_token_request("conv", _LONG_PROMPT)
+    later = _conv_token_request("conv", _LONG_PROMPT + [7] * 100)
+    retry = _conv_token_request("conv", _LONG_PROMPT + [7] * 100)
+
+    async def route(request, req_id, content=False):
+        if not by_key:
+            return (await router.get_next_server(request))[0]
+        key = (router.content_routing_key(request)
+               if content else router.routing_key(request))
+        return (await router.get_next_server_by_key(key, req_id=req_id))[0]
+
+    async def finish(request, req_id, success):
+        if by_key:
+            await router.finish_request_by_id(req_id, success=success)
+        else:
+            await router.finish_request(request, success=success)
+
+    server = await route(earlier, 1, content=True)
+    assert await route(later, 2) == server
+    for request, req_id in [(earlier, 1), (later, 2)]:
+        await finish(request, req_id, success=False)
+
+    assert await route(retry, 3) == server
+    load = (router._server_content_load[server]
+            if by_key else router._get_content_load(server))
+    assert load == 30_100
+    await finish(retry, 3, success=True)
+    assert not router._conv_tokens_undo and not router._conv_tokens_setter
+
+
+@pytest.mark.asyncio
+async def test_delegating_router_inline_routing_key_and_batched_finish(
+        monkeypatch):
+    """Inline O(1) routing keys, batched POST /finish retries, and HTTP 400 fallback."""
+    from tensorrt_llm.serve import router as router_mod
+
+    lb_router = LoadBalancingRouter(server_role=None, servers=["s1", "s2"])
+    lb_tokens_router = LoadBalancingRouter(server_role=None,
+                                           servers=["s1", "s2"],
+                                           use_tokens=True)
+    conv_router = ConversationRouter(server_role=None,
+                                     servers=["s1", "s2"],
+                                     new_conversation_min_match_blocks=0)
+    conv_always_router = ConversationRouter(server_role=None,
+                                            servers=["s1", "s2"],
+                                            new_conversation_follow="always",
+                                            new_conversation_min_match_blocks=1)
+    kv_router = KvCacheAwareRouter(server_role=None, servers=["s1", "s2"])
+    assert not lb_router.routing_key_is_cpu_bound
+    assert lb_tokens_router.routing_key_is_cpu_bound
+    assert not conv_router.routing_key_is_cpu_bound
+    assert conv_always_router.routing_key_is_cpu_bound
+    assert kv_router.routing_key_is_cpu_bound
+
+    # Inline routing_key avoids asyncio.to_thread for O(1) routers.
+    delegating = CoordinatorDelegatingRouter("http://coordinator", lb_router,
+                                             "generation")
+    delegating._post_select = mock.AsyncMock(return_value={
+        "server": "s1",
+        "info": {}
+    })
+    req = CompletionRequest(model="m",
+                            prompt="hi",
+                            disaggregated_params=DisaggregatedParams(
+                                request_type="generation_only",
+                                ctx_request_id=7))
+    with mock.patch("tensorrt_llm.serve.router.asyncio.to_thread",
+                    side_effect=AssertionError("unexpected to_thread")):
+        server, _ = await delegating.get_next_server(req)
+    assert server == "s1"
+
+    # Transient errors retry until 200, and exhaustion stops cleanly without raising.
+    monkeypatch.setattr(router_mod, "COORDINATOR_FINISH_RETRY_DELAY_S", 0.0)
+    retry_session = mock.MagicMock()
+    retry_session.post = mock.MagicMock(side_effect=[
+        _msgpack_response(500, {"error": "temporary"}),
+        aiohttp.ClientError("reset"),
+        _msgpack_response(200, {}),
+    ])
+    retry_session.close = mock.AsyncMock()
+    delegating._session = retry_session
+    await delegating._finish_batch_async([(1, True), (2, True)])
+    assert delegating._batch_finish_supported
+    assert retry_session.post.call_count == 3
+
+    exhaust_session = mock.MagicMock()
+    exhaust_session.post = mock.MagicMock(
+        side_effect=[_msgpack_response(503, {"error": "busy"})] *
+        router_mod.COORDINATOR_FINISH_MAX_ATTEMPTS)
+    exhaust_session.close = mock.AsyncMock()
+    delegating._session = exhaust_session
+    await delegating._finish_batch_async([(3, True), (4, True)])
+    assert delegating._batch_finish_supported
+    assert exhaust_session.post.call_count == router_mod.COORDINATOR_FINISH_MAX_ATTEMPTS
+
+    # Legacy 400 fallback releases the 400 response before replaying single items.
+    in_flight_posts = 0
+    max_concurrent_posts = 0
+    responses = iter([
+        _msgpack_response(400,
+                          {"error": "body must include 'role' and 'req_id'"}),
+        _msgpack_response(200, {}),
+        _msgpack_response(200, {}),
+    ])
+
+    class _TrackedPostCtx:
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def __aenter__(self):
+            nonlocal in_flight_posts, max_concurrent_posts
+            in_flight_posts += 1
+            max_concurrent_posts = max(max_concurrent_posts, in_flight_posts)
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            nonlocal in_flight_posts
+            try:
+                return await self._inner.__aexit__(exc_type, exc, tb)
+            finally:
+                in_flight_posts -= 1
+
+    session = mock.MagicMock()
+    session.post = mock.MagicMock(
+        side_effect=lambda *_a, **_kw: _TrackedPostCtx(next(responses)))
+    session.close = mock.AsyncMock()
+    delegating._session = session
+    await delegating._finish_batch_async([(10, True), (11, False)])
+    assert not delegating._batch_finish_supported
+    assert max_concurrent_posts == 1
+    posted = [
+        msgpack.unpackb(call.kwargs["data"], raw=False)
+        for call in session.post.call_args_list
+    ]
+    assert posted == [
+        {
+            "role": "generation",
+            "items": [[10, True], [11, False]]
+        },
+        {
+            "role": "generation",
+            "req_id": 10,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 11,
+            "success": False
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_items",
+    [
+        [[10, True], [11]],
+        [[10, True], [True, True]],
+        [[10, True], [11, "yes"]],
+        "oversized",
+    ],
+)
+async def test_coordinator_finish_batch_rejects_invalid_before_dispatch(
+        bad_items):
+    """Malformed or oversized finish batches fail 400 before releasing any ID."""
+    from tensorrt_llm.serve.coordinator_server import (
+        COORDINATOR_FINISH_BATCH_MAX, CoordinatorServer)
+
+    if bad_items == "oversized":
+        bad_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX + 1)]
+    coord = SimpleNamespace(
+        cluster_storage=None,
+        finish=mock.AsyncMock(),
+        finish_batch=mock.AsyncMock(),
+        ctx_router=SimpleNamespace(pooled=False),
+        gen_router=SimpleNamespace(pooled=False),
+    )
+    server = CoordinatorServer(coord)
+    raw_req = mock.AsyncMock()
+    raw_req.body = mock.AsyncMock(return_value=msgpack.packb(
+        {
+            "role": "generation",
+            "items": bad_items
+        }, use_bin_type=True))
+    resp = await server.finish(raw_req)
+    assert resp.status_code == 400
+    coord.finish_batch.assert_not_awaited()
+    coord.finish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
+    """Empty and max-size batches dispatch via finish_batch; pooled roles reject."""
+    from tensorrt_llm.serve.coordinator_server import (
+        COORDINATOR_FINISH_BATCH_MAX, CoordinatorServer)
+    from tensorrt_llm.serve.router import COORDINATOR_FINISH_BATCH_SIZE
+
+    assert COORDINATOR_FINISH_BATCH_SIZE <= COORDINATOR_FINISH_BATCH_MAX
+
+    coord = SimpleNamespace(
+        cluster_storage=None,
+        finish=mock.AsyncMock(),
+        finish_batch=mock.AsyncMock(),
+        ctx_router=SimpleNamespace(pooled=False),
+        gen_router=SimpleNamespace(pooled=False),
+    )
+    server = CoordinatorServer(coord)
+
+    def _raw(payload):
+        req = mock.AsyncMock()
+        req.body = mock.AsyncMock(
+            return_value=msgpack.packb(payload, use_bin_type=True))
+        return req
+
+    assert (await server.finish(_raw({
+        "role": "generation",
+        "items": [],
+    }))).status_code == 200
+    coord.finish_batch.assert_not_awaited()
+    coord.finish.assert_not_awaited()
+
+    max_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX)]
+    assert (await
+            server.finish(_raw({
+                "role": "generation",
+                "items": max_items,
+            }))).status_code == 200
+    coord.finish_batch.assert_awaited_once_with(
+        "generation", [(i, True) for i in range(COORDINATOR_FINISH_BATCH_MAX)])
+    coord.finish.assert_not_awaited()
+
+    coord.finish_batch.reset_mock()
+    assert (await server.finish(
+        _raw({
+            "role": "generation",
+            "items": [[10, True], [11, False]],
+        }))).status_code == 200
+    coord.finish_batch.assert_awaited_once_with("generation", [(10, True),
+                                                               (11, False)])
+    coord.finish.assert_not_awaited()
+
+    coord.finish_batch.reset_mock()
+    coord.gen_router.pooled = True
+    assert (await
+            server.finish(_raw({
+                "role": "generation",
+                "items": [[10, True]],
+            }))).status_code == 400
+    coord.finish_batch.assert_not_awaited()
+    coord.finish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delegating_router_finish_worker_batches_and_respects_bypass():
+    """Finish worker caps batches at COORDINATOR_FINISH_BATCH_SIZE and keeps pooled/disabled single."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+    from tensorrt_llm.serve.router import (COORDINATOR_FINISH_BATCH_SIZE,
+                                           PooledLoadBalancingRouter)
+
+    async def _run_worker(local_router, count, batch_enabled=True):
+        router = CoordinatorDelegatingRouter("http://coordinator", local_router,
+                                             "generation")
+        router._batch_finish_supported = batch_enabled
+        posted = []
+
+        def _post(_url, *, data, **_kwargs):
+            posted.append(msgpack.unpackb(data, raw=False))
+            return _msgpack_response(200, {})
+
+        session = mock.MagicMock()
+        session.post = mock.MagicMock(side_effect=_post)
+        session.close = mock.AsyncMock()
+        router._session = session
+        for rid in range(count):
+            router._finish_queue.put_nowait((rid, True))
+        worker = asyncio.create_task(router._finish_worker())
+        router._finish_workers.add(worker)
+        try:
+            await asyncio.wait_for(router._finish_queue.join(), timeout=2.0)
+        finally:
+            await router.close()
+        return posted
+
+    lb = LoadBalancingRouter(server_role=None, servers=["s1"])
+    batched = await _run_worker(lb,
+                                COORDINATOR_FINISH_BATCH_SIZE + 1,
+                                batch_enabled=True)
+    assert batched == [
+        {
+            "role": "generation",
+            "items":
+            [[rid, True] for rid in range(COORDINATOR_FINISH_BATCH_SIZE)],
+        },
+        {
+            "role": "generation",
+            "req_id": COORDINATOR_FINISH_BATCH_SIZE,
+            "success": True,
+        },
+    ]
+
+    disabled = await _run_worker(lb, 2, batch_enabled=False)
+    assert disabled == [
+        {
+            "role": "generation",
+            "req_id": 0,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 1,
+            "success": True
+        },
+    ]
+
+    pooled_lb = PooledLoadBalancingRouter(
+        server_role=ServerRole.GENERATION,
+        servers=["s1"],
+        max_requests_per_server=4,
+    )
+    pooled_posts = await _run_worker(pooled_lb, 2, batch_enabled=True)
+    assert pooled_posts == [
+        {
+            "role": "generation",
+            "req_id": 0,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 1,
+            "success": True
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
+    """Single reaper expires stale reservations deterministically and supports finish_batch."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import (
+        COORDINATOR_RESERVATION_TIMEOUT_ENV, DisaggCoordinatorService,
+        reservation_timeout)
+
+    for bad_env in ("nan", "inf", "-inf"):
+        monkeypatch.setenv(COORDINATOR_RESERVATION_TIMEOUT_ENV, bad_env)
+        with pytest.raises(ValueError, match="finite"):
+            reservation_timeout()
+    monkeypatch.delenv(COORDINATOR_RESERVATION_TIMEOUT_ENV, raising=False)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            reservation_timeout(bad_val)
+        with pytest.raises(ValueError, match="finite"):
+            reservation_timeout(1.0, bad_val)
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9102),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=60.0,
+    )
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    try:
+        for rid in range(50):
+            await coordinator.select("generation", {}, rid, None)
+        reaper = coordinator._reaper_task
+        assert reaper is not None and not reaper.done()
+        assert len(coordinator._reservation_tasks) == 50
+
+        # Batch-finish 48 items through DisaggCoordinatorService.finish_batch
+        # while the long setup TTL prevents runner pauses from expiring early.
+        await coordinator.finish_batch("generation",
+                                       [(rid, True) for rid in range(48)])
+        assert len(coordinator._reservation_tasks) == 2
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 2)
+
+        # Shorten rid=49's deadline while keeping rid=48 renewed to a long TTL.
+        expired_49 = asyncio.Event()
+        orig_gen_finish = coordinator.gen_router.finish_request_by_id
+
+        async def _track_gen_finish(req_id, success=True):
+            await orig_gen_finish(req_id, success)
+            if req_id == 49 and not success:
+                expired_49.set()
+
+        coordinator.gen_router.finish_request_by_id = _track_gen_finish
+        coordinator._reservation_timeout_secs = 0.02
+        await coordinator.renew("generation", 49)
+        coordinator._reservation_timeout_secs = 60.0
+        await coordinator.renew("generation", 48)
+        await asyncio.wait_for(expired_49.wait(), timeout=2.0)
+        assert ("generation", 49) not in coordinator._reservation_tasks
+        assert ("generation", 48) in coordinator._reservation_tasks
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 1)
+
+        # Finishing the last reservation wakes the reaper and lets it exit cleanly.
+        await coordinator.finish("generation", 48, True)
+        assert coordinator._reservation_tasks == {}
+        await asyncio.wait_for(reaper, timeout=2.0)
+        assert coordinator._reaper_task is None
+    finally:
+        await coordinator.stop()
+
+    # Earlier deadline wakes a reaper already waiting on a much longer lease.
+    pooled_cfg = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(
+            type="load_balancing",
+            server_role=ServerRole.GENERATION,
+            args={"max_requests_per_server": 2},
+        ),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    pooled_coord = DisaggCoordinatorService(
+        pooled_cfg,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.05,
+    )
+    try:
+        assert isinstance(pooled_coord.ctx_router, LoadBalancingRouter)
+        ctx_expired = asyncio.Event()
+        orig_ctx_finish = pooled_coord.ctx_router.finish_request_by_id
+
+        async def _track_ctx_finish(req_id, success=True):
+            await orig_ctx_finish(req_id, success)
+            if req_id == 2 and not success:
+                ctx_expired.set()
+
+        pooled_coord.ctx_router.finish_request_by_id = _track_ctx_finish
+
+        # Arm the long pooled generation reservation first and yield so the
+        # reaper enters wakeup.wait() on the long lease before context arrives.
+        await pooled_coord.select("generation", {}, 1, None)
+        await asyncio.sleep(0)
+        assert pooled_coord._reaper_wakeup is not None
+        assert not pooled_coord._reaper_wakeup.is_set()
+        await pooled_coord.select("context", {}, 2, None)
+        await asyncio.wait_for(ctx_expired.wait(), timeout=2.0)
+        assert ("context", 2) not in pooled_coord._reservation_tasks
+        assert ("generation", 1) in pooled_coord._reservation_tasks
+        with pytest.raises(ValueError, match="pooled"):
+            await pooled_coord.finish_batch("generation", [(1, True)])
+    finally:
+        await pooled_coord.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_heap_compaction_preserves_live_expiry(
+        monkeypatch):
+    """Compacting >1024 stale heap entries preserves live expiry and avoids duplicate dispatches."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve import disagg_coordinator as coord_mod
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    clock = [1000.0]
+    monkeypatch.setattr(coord_mod, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=10.0,
+    )
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    try:
+        expired_ids = set()
+        all_expired = asyncio.Event()
+        orig_finish = coordinator.gen_router.finish_request_by_id
+
+        async def _track_finish(req_id, success=True):
+            await orig_finish(req_id, success)
+            if not success:
+                expired_ids.add(req_id)
+                if {1024, 1025}.issubset(expired_ids):
+                    all_expired.set()
+
+        coordinator.gen_router.finish_request_by_id = _track_finish
+
+        # Arm 1025 reservations, finish 1024 so stale entries remain, then arm
+        # one more (>1024 heap entries vs 2 live) to trigger compaction while
+        # the controlled clock stays fixed.
+        for rid in range(1025):
+            await coordinator.select("generation", {}, rid, None)
+        await coordinator.finish_batch("generation",
+                                       [(rid, True) for rid in range(1024)])
+        await coordinator.select("generation", {}, 1025, None)
+        assert len(coordinator._reservation_deadlines) == 2
+        assert len(coordinator._reservation_heap) == 2
+
+        clock[0] = 1011.0
+        assert coordinator._reaper_wakeup is not None
+        coordinator._reaper_wakeup.set()
+        await asyncio.wait_for(all_expired.wait(), timeout=2.0)
+        assert coordinator._reservation_tasks == {}
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 0)
+
+        # Repeated compactions while an expiry release waits on a stripe lock
+        # must not spawn duplicate tasks, while a renewed sequence still expires.
+        num_stripes = len(coordinator._reservation_locks)
+        held_id = 5000
+        held_stripe_idx = hash(("generation", held_id)) % num_stripes
+        renewed_id = next(i for i in range(5001, 6000)
+                          if hash(("generation", i)) %
+                          num_stripes != held_stripe_idx)
+        held_expired = asyncio.Event()
+        renewed_expired = asyncio.Event()
+
+        async def _track_dedup(req_id, success=True):
+            await orig_finish(req_id, success)
+            if req_id == held_id and not success:
+                held_expired.set()
+            if req_id == renewed_id and not success:
+                renewed_expired.set()
+
+        coordinator.gen_router.finish_request_by_id = _track_dedup
+        await coordinator.select("generation", {}, held_id, None)
+        await coordinator.select("generation", {}, renewed_id, None)
+        await asyncio.sleep(0)
+
+        held_stripe = coordinator._reservation_locks[held_stripe_idx]
+        await held_stripe.acquire()
+        try:
+            clock[0] = 1022.0
+            assert coordinator._reaper_wakeup is not None
+            coordinator._reaper_wakeup.set()
+
+            # Wait until held_id's single expiry task is dispatched and waiting.
+            async def _wait_release_dispatched():
+                while len(coordinator._reaper_release_tasks) < 1:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(_wait_release_dispatched(), timeout=2.0)
+            await asyncio.wait_for(renewed_expired.wait(), timeout=2.0)
+            # Let renewed_id's finished task run its done_callback discard.
+            await asyncio.sleep(0)
+            assert len(coordinator._reaper_release_tasks) == 1
+
+            # Trigger multiple compactions while held_id's release waits on the stripe.
+            next_rid = 6000
+            for _ in range(3):
+                batch_ids: list[int] = []
+                while len(batch_ids) < 1050:
+                    if hash(("generation",
+                             next_rid)) % num_stripes != held_stripe_idx:
+                        batch_ids.append(next_rid)
+                    next_rid += 1
+                for rid in batch_ids:
+                    await coordinator.select("generation", {}, rid, None)
+                await coordinator.finish_batch("generation",
+                                               [(rid, True)
+                                                for rid in batch_ids])
+                while hash(
+                    ("generation", next_rid)) % num_stripes == held_stripe_idx:
+                    next_rid += 1
+                trigger_rid = next_rid
+                next_rid += 1
+                await coordinator.select("generation", {}, trigger_rid, None)
+                await coordinator.finish("generation", trigger_rid, True)
+                assert len(coordinator._reaper_release_tasks) == 1
+
+            # Arm and renew a fresh reservation; compaction must preserve its
+            # new sequence so it still expires after advancing the clock.
+            renewed_expired.clear()
+            await coordinator.select("generation", {}, renewed_id, None)
+            clock[0] = 1025.0
+            await coordinator.renew("generation", renewed_id)
+            coordinator._compact_reservation_heap()
+            clock[0] = 1036.0
+            assert coordinator._reaper_wakeup is not None
+            coordinator._reaper_wakeup.set()
+            await asyncio.wait_for(renewed_expired.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert len(coordinator._reaper_release_tasks) == 1
+        finally:
+            held_stripe.release()
+
+        await asyncio.wait_for(held_expired.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        assert coordinator._reaper_release_tasks == set()
+        assert coordinator._dispatched_expiry_seqs == set()
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_yields_during_large_stale_heap_drain(
+        monkeypatch):
+    """Draining >1024 stale entries (all-stale or live-head due scan) yields mid-drain."""
+    import heapq as stdlib_heapq
+    import time
+
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve import disagg_coordinator as coord_mod
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+
+    # Case 1: all-stale heap head drains with yields; probe is enqueued on the
+    # first stale pop so it cannot run before the drain begins (even on Py 3.10).
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=60.0,
+    )
+    orig_heappop = stdlib_heapq.heappop
+    try:
+        stale_count = 2100
+        for rid in range(stale_count):
+            await coordinator.select("generation", {}, rid, None)
+        reaper = coordinator._reaper_task
+        assert reaper is not None
+        await asyncio.sleep(0)
+
+        heap_len_at_select: list[int] = []
+        select_done = asyncio.Event()
+        armed_probe = False
+
+        async def _concurrent_select():
+            heap_len_at_select.append(len(coordinator._reservation_heap))
+            await coordinator.select("generation", {}, 9999, None)
+            select_done.set()
+
+        def _hooked_heappop(heap):
+            nonlocal armed_probe
+            item = orig_heappop(heap)
+            if heap is coordinator._reservation_heap and not armed_probe:
+                armed_probe = True
+                asyncio.get_running_loop().create_task(_concurrent_select())
+            return item
+
+        monkeypatch.setattr(coord_mod.heapq, "heappop", _hooked_heappop)
+        await coordinator.finish_batch("generation",
+                                       [(rid, True)
+                                        for rid in range(stale_count)])
+        await asyncio.wait_for(select_done.wait(), timeout=2.0)
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        assert len(heap_len_at_select) == 1
+        assert 0 < heap_len_at_select[0] < stale_count
+
+        await coordinator.finish("generation", 9999, True)
+        await asyncio.wait_for(reaper, timeout=2.0)
+        assert coordinator._reaper_task is None
+    finally:
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        await coordinator.stop()
+
+    # Case 2: live due entry at the heap head followed by >1024 stale due entries
+    # must also yield during the due scan so another callback observes progress.
+    mixed_coord = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=60.0,
+    )
+    assert isinstance(mixed_coord.gen_router, LoadBalancingRouter)
+    try:
+        live_expired = asyncio.Event()
+        orig_finish = mixed_coord.gen_router.finish_request_by_id
+
+        async def _track_live_expire(req_id, success=True):
+            await orig_finish(req_id, success)
+            if req_id == 0 and not success:
+                live_expired.set()
+
+        mixed_coord.gen_router.finish_request_by_id = _track_live_expire
+
+        total = 2101
+        for rid in range(total):
+            await mixed_coord.select("generation", {}, rid, None)
+        await asyncio.sleep(0)
+        await mixed_coord.finish_batch("generation",
+                                       [(rid, True) for rid in range(1, total)])
+        assert len(mixed_coord._reservation_heap) == total
+        assert ("generation", 0) in mixed_coord._reservation_deadlines
+
+        # Make every heap entry simultaneously due with live rid=0 at the front.
+        due_dl = time.monotonic() - 1.0
+        _, live_seq, live_router = mixed_coord._reservation_deadlines[(
+            "generation", 0)]
+        mixed_coord._reservation_deadlines[("generation", 0)] = (
+            due_dl,
+            live_seq,
+            live_router,
+        )
+        mixed_coord._reservation_heap[:] = [
+            (due_dl, seq, key)
+            for _dl, seq, key in mixed_coord._reservation_heap
+        ]
+        stdlib_heapq.heapify(mixed_coord._reservation_heap)
+
+        seen_during_due_scan: list[int] = []
+        callback_ran = asyncio.Event()
+        armed_due_probe = False
+
+        def _observe_due_scan():
+            seen_during_due_scan.append(len(mixed_coord._reservation_heap))
+            callback_ran.set()
+
+        def _hooked_due_heappop(heap):
+            nonlocal armed_due_probe
+            item = orig_heappop(heap)
+            if heap is mixed_coord._reservation_heap and not armed_due_probe:
+                armed_due_probe = True
+                asyncio.get_running_loop().call_soon(_observe_due_scan)
+            return item
+
+        monkeypatch.setattr(coord_mod.heapq, "heappop", _hooked_due_heappop)
+        assert mixed_coord._reaper_wakeup is not None
+        mixed_coord._reaper_wakeup.set()
+        await asyncio.wait_for(callback_ran.wait(), timeout=2.0)
+        await asyncio.wait_for(live_expired.wait(), timeout=2.0)
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        assert len(seen_during_due_scan) == 1
+        assert 0 < seen_during_due_scan[0] < total
+        assert ("generation", 0) not in mixed_coord._reservation_deadlines
+    finally:
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        await mixed_coord.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_releases_later_role_while_earlier_release_waits(
+):
+    """A blocked context release must not delay a later generation reservation's expiry."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.03,
+    )
+    assert isinstance(coordinator.ctx_router, LoadBalancingRouter)
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    num_stripes = len(coordinator._reservation_locks)
+    ctx_id = 1
+    ctx_stripe = hash(("context", ctx_id)) % num_stripes
+    gen_id = next(i for i in range(1, 10000)
+                  if hash(("generation", i)) % num_stripes != ctx_stripe)
+
+    ctx_gate = asyncio.Event()
+    ctx_lock_held = asyncio.Event()
+    ctx_release_entered = asyncio.Event()
+    ctx_release_done = asyncio.Event()
+    gen_release_done = asyncio.Event()
+
+    orig_ctx_finish = coordinator.ctx_router.finish_request_by_id
+    orig_gen_finish = coordinator.gen_router.finish_request_by_id
+
+    async def _track_ctx_finish(req_id, success=True):
+        if req_id == ctx_id and not success:
+            ctx_release_entered.set()
+        await orig_ctx_finish(req_id, success)
+        if req_id == ctx_id and not success:
+            ctx_release_done.set()
+
+    async def _track_gen_finish(req_id, success=True):
+        await orig_gen_finish(req_id, success)
+        if req_id == gen_id and not success:
+            gen_release_done.set()
+
+    coordinator.ctx_router.finish_request_by_id = _track_ctx_finish
+    coordinator.gen_router.finish_request_by_id = _track_gen_finish
+
+    async def _hold_ctx_router_lock():
+        async with coordinator.ctx_router._lock:
+            ctx_lock_held.set()
+            await ctx_gate.wait()
+
+    lock_holder = None
+    try:
+        await coordinator.select("context", {}, ctx_id, None)
+        lock_holder = asyncio.create_task(_hold_ctx_router_lock())
+        await asyncio.wait_for(ctx_lock_held.wait(), timeout=2.0)
+
+        # Wait until the context expiry task has entered its blocked release
+        # before arming generation on a distinct reservation lock stripe.
+        await asyncio.wait_for(ctx_release_entered.wait(), timeout=2.0)
+        assert not ctx_release_done.is_set()
+
+        await coordinator.select("generation", {}, gen_id, None)
+        await asyncio.wait_for(gen_release_done.wait(), timeout=2.0)
+        assert not ctx_release_done.is_set()
+        assert ("generation", gen_id) not in coordinator._reservation_deadlines
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 0)
+
+        ctx_gate.set()
+        await asyncio.wait_for(lock_holder, timeout=2.0)
+        await asyncio.wait_for(ctx_release_done.wait(), timeout=2.0)
+        assert ("context", ctx_id) not in coordinator._reservation_deadlines
+    finally:
+        ctx_gate.set()
+        if lock_holder is not None and not lock_holder.done():
+            await asyncio.gather(lock_holder, return_exceptions=True)
+        await coordinator.stop()
+        assert coordinator._reaper_release_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_finish_batch_settles_independent_stripes_concurrently(
+        monkeypatch):
+    """finish_batch settles free stripes concurrently while preserving same-stripe order."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve import disagg_coordinator as coord_mod
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    clock = [1000.0]
+    monkeypatch.setattr(coord_mod, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(
+            type="conversation",
+            server_role=ServerRole.CONTEXT,
+            args={
+                "new_conversation_min_match_blocks": 1,
+                "new_conversation_follow": "always",
+            },
+        ),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=10.0,
+    )
+    assert isinstance(coordinator.ctx_router, ConversationRouter)
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+
+    num_stripes = len(coordinator._reservation_locks)
+    req_g = 100
+    gen_stripe = hash(("generation", req_g)) % num_stripes
+    req_a = next(i for i in range(1, 10000)
+                 if hash(("context", i)) % num_stripes == gen_stripe)
+    req_b = next(i for i in range(1, 10000)
+                 if hash(("context", i)) % num_stripes != gen_stripe)
+    req_a2 = next(i for i in range(req_a + 1, 20000)
+                  if hash(("context", i)) % num_stripes == gen_stripe)
+
+    gen_gate = asyncio.Event()
+    gen_lock_held = asyncio.Event()
+    b_committed = asyncio.Event()
+
+    orig_ctx_finish = coordinator.ctx_router.finish_request_by_id
+    observed_ctx_finishes: list[tuple[int, bool]] = []
+
+    async def _track_ctx_finish(req_id, success=True):
+        observed_ctx_finishes.append((req_id, success))
+        await orig_ctx_finish(req_id, success)
+        if req_id == req_b and success:
+            b_committed.set()
+
+    coordinator.ctx_router.finish_request_by_id = _track_ctx_finish
+
+    async def _hold_gen_router_lock():
+        async with coordinator.gen_router._lock:
+            gen_lock_held.set()
+            await gen_gate.wait()
+
+    lock_holder = None
+    gen_finish_task = None
+    batch_task = None
+    try:
+        # Establish baseline conv_b token count of 20.
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_b",
+                "block_hashes": [],
+                "num_tokens": 20,
+            },
+            999,
+            None,
+        )
+        await coordinator.finish("context", 999, True)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 20
+
+        # Place req_a (colliding stripe with req_g), req_b (free stripe, count 75), and req_g.
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_a",
+                "block_hashes": [],
+                "num_tokens": 10,
+            },
+            req_a,
+            None,
+        )
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_b",
+                "num_tokens": 75,
+            },
+            req_b,
+            None,
+        )
+        await coordinator.select("generation", {}, req_g, None)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+
+        # Block generation finish on gen_router._lock while it holds req_a's stripe lock.
+        lock_holder = asyncio.create_task(_hold_gen_router_lock())
+        await asyncio.wait_for(gen_lock_held.wait(), timeout=2.0)
+        gen_finish_task = asyncio.create_task(
+            coordinator.finish("generation", req_g, True))
+        while not coordinator._reservation_locks[gen_stripe].locked():
+            await asyncio.sleep(0)
+
+        # Start context batch [(req_a, True), (req_b, True)]: req_b must commit
+        # before expiry while req_a remains blocked behind gen_gate.
+        batch_task = asyncio.create_task(
+            coordinator.finish_batch("context", [(req_a, True), (req_b, True)]))
+        await asyncio.wait_for(b_committed.wait(), timeout=2.0)
+        assert not batch_task.done()
+        assert ("context", req_b) not in coordinator._reservation_deadlines
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+        assert ("req_id", req_b) not in coordinator.ctx_router._conv_tokens_undo
+
+        gen_gate.set()
+        await asyncio.wait_for(lock_holder, timeout=2.0)
+        await asyncio.wait_for(gen_finish_task, timeout=2.0)
+        await asyncio.wait_for(batch_task, timeout=2.0)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+
+        # Verify contended same-stripe ordering against expiry: when req_a and
+        # req_a2 share one stripe and ctx_router._lock is held past req_a2's
+        # lease deadline, holding the stripe lock across the ordered group keeps
+        # req_a2's expiry from rolling conv_same back from 75 to 20.
+        observed_ctx_finishes.clear()
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_same",
+                "block_hashes": [],
+                "num_tokens": 20,
+            },
+            998,
+            None,
+        )
+        await coordinator.finish("context", 998, True)
+        assert coordinator.ctx_router._conv_num_tokens["conv_same"] == 20
+
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_s1",
+                "block_hashes": [],
+                "num_tokens": 10,
+            },
+            req_a,
+            None,
+        )
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_same",
+                "num_tokens": 75,
+            },
+            req_a2,
+            None,
+        )
+        req_a2_seq = coordinator._reservation_deadlines[("context", req_a2)][1]
+        observed_ctx_finishes.clear()
+
+        ctx_gate = asyncio.Event()
+        ctx_lock_held = asyncio.Event()
+        a_entered_ctx_finish = asyncio.Event()
+
+        async def _track_same_stripe(req_id, success=True):
+            observed_ctx_finishes.append((req_id, success))
+            if req_id == req_a and success:
+                a_entered_ctx_finish.set()
+            await orig_ctx_finish(req_id, success)
+
+        coordinator.ctx_router.finish_request_by_id = _track_same_stripe
+
+        async def _hold_ctx_router_lock():
+            async with coordinator.ctx_router._lock:
+                ctx_lock_held.set()
+                await ctx_gate.wait()
+
+        ctx_lock_holder = asyncio.create_task(_hold_ctx_router_lock())
+        same_batch_task = None
+        try:
+            await asyncio.wait_for(ctx_lock_held.wait(), timeout=2.0)
+            same_batch_task = asyncio.create_task(
+                coordinator.finish_batch("context", [(req_a, True),
+                                                     (req_a2, True)]))
+            await asyncio.wait_for(a_entered_ctx_finish.wait(), timeout=2.0)
+
+            # Only after req_a holds the shared stripe lock, advance the
+            # coordinator-local clock past req_a2's deadline and wake the reaper
+            # so req_a2's expiry queues behind req_a while ctx_gate stays closed.
+            clock[0] = 1011.0
+            assert coordinator._reaper_wakeup is not None
+            coordinator._reaper_wakeup.set()
+
+            async def _wait_expiry_queued():
+                while req_a2_seq not in coordinator._dispatched_expiry_seqs:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(_wait_expiry_queued(), timeout=2.0)
+            ctx_gate.set()
+            await asyncio.wait_for(ctx_lock_holder, timeout=2.0)
+            await asyncio.wait_for(same_batch_task, timeout=2.0)
+            # Let the queued expiry task wake up and verify it is a no-op.
+            if coordinator._reaper_release_tasks:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(coordinator._reaper_release_tasks)),
+                    timeout=2.0,
+                )
+            assert coordinator.ctx_router._conv_num_tokens["conv_same"] == 75
+            assert ("req_id",
+                    req_a2) not in coordinator.ctx_router._conv_tokens_undo
+            assert observed_ctx_finishes == [(req_a, True), (req_a2, True)]
+        finally:
+            ctx_gate.set()
+            for task in (ctx_lock_holder, same_batch_task):
+                if task is not None and not task.done():
+                    await asyncio.gather(task, return_exceptions=True)
+    finally:
+        gen_gate.set()
+        for task in (lock_holder, gen_finish_task, batch_task):
+            if task is not None and not task.done():
+                await asyncio.gather(task, return_exceptions=True)
+        await coordinator.stop()

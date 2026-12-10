@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -12,17 +13,30 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.qsa.indexer import (
     QSAIndexer,
+    QSASpeculativeRecord,
     _position_coordinates,
     average_pool_qsa_keys,
 )
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
+    QSA_GENERATION_MAPPING_MAX_SEQS,
     _expand_launch,
+    _expand_qsa_block_indices_kernel,
+    _qsa_decode_token_mapping_kernel,
+    _qsa_generation_token_mapping_kernel,
     _qsa_index_scores_query_tile,
+    _qsa_merge_splitk_kernel,
+    _qsa_paged_index_scores_kernel,
+    _qsa_paged_index_scores_qtile_kernel,
+    _qsa_paged_kv_store_kernel,
+    _qsa_paged_sparse_gqa_splitk_kernel,
+    _qsa_unscale_block_table_kernel,
     triton_qsa_decode_pre_indexer,
     triton_qsa_decode_token_mapping,
+    triton_qsa_generation_token_mapping,
     triton_qsa_mtp_reuse_topk,
     triton_qsa_paged_index_scores,
     triton_qsa_paged_kv_store,
+    triton_qsa_paged_sparse_gqa,
     triton_qsa_prefill_compress,
     triton_qsa_unscale_block_table,
 )
@@ -45,6 +59,7 @@ from tensorrt_llm._torch.speculative.interface import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
 )
+from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, MTPDecodingConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
 
 
@@ -534,6 +549,309 @@ def test_qsa_decode_token_mapping_matches_reference(rows: int) -> None:
     torch.testing.assert_close(visible_blocks, ((kv_lens - seq_lens + 1) // 4))
 
 
+def _general_token_mapping(kv_lens, seq_lens, num_tokens, compress_ratio):
+    """The cumulative-sum and search mapping used for batches with context rows."""
+    num_seqs = seq_lens.numel()
+    cu_seq_lens = torch.zeros(num_seqs + 1, dtype=torch.int64, device=seq_lens.device)
+    torch.cumsum(seq_lens, dim=0, dtype=torch.int64, out=cu_seq_lens[1:])
+    token_ids = torch.arange(num_tokens, dtype=torch.int64, device=seq_lens.device)
+    req_idx = torch.searchsorted(cu_seq_lens[1:], token_ids, right=True)
+    cached_lens = kv_lens.to(torch.int64) - seq_lens.to(torch.int64)
+    logical = cached_lens[req_idx] + token_ids - cu_seq_lens[:num_seqs][req_idx]
+    return (
+        req_idx.to(torch.int32),
+        logical,
+        kv_lens[req_idx],
+        ((logical + 1) // compress_ratio).to(torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [4],
+        [4] * QSA_GENERATION_MAPPING_MAX_SEQS,
+        [1, 4, 2, 0, 3, 4, 1],
+        [0, 5],
+    ],
+    ids=["one", "batch-max", "ragged", "leading-empty"],
+)
+@pytest.mark.parametrize("cached", [3, 1029])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_generation_token_mapping_matches_general_mapping(
+    seq_lens: list[int], cached: int
+) -> None:
+    seq_lens_cuda = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    kv_lens = seq_lens_cuda + cached + torch.arange(len(seq_lens), dtype=torch.int32, device="cuda")
+    num_tokens = sum(seq_lens)
+    outputs = (
+        torch.full((num_tokens + 3,), -7, dtype=torch.int32, device="cuda"),
+        torch.full((num_tokens + 3,), -7, dtype=torch.int64, device="cuda"),
+        torch.full((num_tokens + 3,), -7, dtype=torch.int32, device="cuda"),
+        torch.full((num_tokens + 3,), -7, dtype=torch.int32, device="cuda"),
+    )
+
+    triton_qsa_generation_token_mapping(
+        kv_lens=kv_lens,
+        seq_lens=seq_lens_cuda,
+        request_indices=outputs[0],
+        logical_positions=outputs[1],
+        sequence_lengths=outputs[2],
+        visible_blocks=outputs[3],
+        num_rows=num_tokens,
+        compress_ratio=4,
+    )
+
+    expected = _general_token_mapping(kv_lens, seq_lens_cuda, num_tokens, 4)
+    for actual, reference in zip(outputs, expected):
+        torch.testing.assert_close(actual[:num_tokens], reference, rtol=0, atol=0)
+        # Rows past the batch are left untouched.
+        assert (actual[num_tokens:] == -7).all()
+
+
+def _at_offset(values: torch.Tensor, offset: int) -> torch.Tensor:
+    """``values`` as a view ``offset`` elements into a larger vector (unaligned for odd offsets)."""
+    view = torch.empty(offset + values.numel(), dtype=values.dtype, device=values.device)[offset:]
+    return view.copy_(values)
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_token_mapping_compiles_once(decode: bool) -> None:
+    """Every batch size and verify width reuses one compiled kernel."""
+    kernel = _qsa_decode_token_mapping_kernel if decode else _qsa_generation_token_mapping_kernel
+    compiled = []
+    for num_seqs, width in ((1, 1), (1, 3), (16, 3), (17, 4), (64, 1), (256, 3)):
+        width = 1 if decode else width
+        seq_lens = torch.full((num_seqs,), width, dtype=torch.int32, device="cuda")
+        kv_lens = seq_lens + 1029 + torch.arange(num_seqs, dtype=torch.int32, device="cuda")
+        num_tokens = num_seqs * width
+        outputs = (
+            torch.empty(num_tokens, dtype=torch.int32, device="cuda"),
+            torch.empty(num_tokens, dtype=torch.int64, device="cuda"),
+            torch.empty(num_tokens, dtype=torch.int32, device="cuda"),
+            torch.empty(num_tokens, dtype=torch.int32, device="cuda"),
+        )
+        mapping = dict(
+            kv_lens=kv_lens,
+            seq_lens=seq_lens,
+            request_indices=outputs[0],
+            logical_positions=outputs[1],
+            sequence_lengths=outputs[2],
+            visible_blocks=outputs[3],
+            compress_ratio=4,
+        )
+        if decode:
+            triton_qsa_decode_token_mapping(**mapping)
+        else:
+            triton_qsa_generation_token_mapping(**mapping, num_rows=num_tokens)
+        expected = _general_token_mapping(kv_lens, seq_lens, num_tokens, 4)
+        for actual, reference in zip(outputs, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        compiled.append(len(kernel.device_caches[torch.cuda.current_device()][0]))
+    assert len(set(compiled)) == 1, compiled
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_row_metadata_kernels_compile_once() -> None:
+    """Block-index expansion, paged index scores (row-wise and query tile) and block-table unscale:
+    one compiled kernel per launch class for every row count and metadata offset, with the
+    results of aligned copies."""
+    torch.manual_seed(3)
+    device = torch.cuda.current_device()
+    kernels = (
+        _expand_qsa_block_indices_kernel,
+        _qsa_paged_index_scores_kernel,
+        _qsa_paged_index_scores_qtile_kernel,
+        _qsa_unscale_block_table_kernel,
+    )
+    tokens_per_block, ratio, pages, heads, head_dim = 8, 4, 40, 4, 16
+    block_table = torch.arange(4 * pages, dtype=torch.int32, device="cuda").view(4, pages)
+    index_cache = torch.randn(4 * pages, tokens_per_block, 1, head_dim, device="cuda").bfloat16()
+
+    def run(rows: int, offset: int) -> list:
+        positions = torch.randint(100, pages * tokens_per_block, (rows,), device="cuda").int()
+        requests = torch.randint(0, 4, (rows,), dtype=torch.int32, device="cuda")
+        blocks = torch.randint(0, 25, (rows, 128), dtype=torch.int32, device="cuda")
+        q = torch.randn(rows, heads, head_dim, device="cuda").bfloat16()
+        scaled = torch.where(block_table < 0, block_table, block_table * 48).repeat(rows, 1)
+        out = [
+            expand_qsa_block_indices(
+                blocks, _at_offset(positions, offset), _at_offset(positions + 1, offset),
+                compress_ratio=ratio, token_topk=512,
+            ),
+            triton_qsa_paged_index_scores(
+                q=q, index_cache=index_cache, block_table=block_table,
+                query_positions=_at_offset(positions, offset),
+                request_indices=_at_offset(requests, offset), tokens_per_block=tokens_per_block,
+                compress_ratio=ratio, context_rows=rows > 256,
+            ),
+            torch.empty_like(scaled),
+        ]  # fmt: skip
+        triton_qsa_unscale_block_table(
+            scaled_block_table=scaled, block_table=out[2], page_index_scale=48
+        )
+        return out
+
+    run(8, 0)
+    run(300, 0)
+    compiled = [len(k.device_caches[device][0]) for k in kernels]
+    for rows in (5, 64, 272, 513):
+        for offset in (1, 3):
+            state = torch.random.get_rng_state(), torch.cuda.get_rng_state()
+            actual = run(rows, offset)
+            torch.random.set_rng_state(state[0])
+            torch.cuda.set_rng_state(state[1])
+            for a, e in zip(actual, run(rows, 0)):
+                torch.testing.assert_close(a, e, rtol=0, atol=0, equal_nan=True)
+    assert [len(k.device_caches[device][0]) for k in kernels] == compiled
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
+    """K/V store, split-K sparse GQA and its merge: one compiled kernel per launch class for every
+    row count in the class (the split count and PDL follow the row bucket)."""
+    torch.manual_seed(5)
+    device = torch.cuda.current_device()
+    kernels = (
+        _qsa_paged_kv_store_kernel,
+        _qsa_paged_sparse_gqa_splitk_kernel,
+        _qsa_merge_splitk_kernel,
+    )
+    pages, tokens_per_block, head_dim, q_heads = 16, 8, 64, 4
+    k_cache = torch.zeros(pages, 1, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda")
+    v_cache = torch.zeros_like(k_cache)
+    block_table = torch.arange(pages, dtype=torch.int32, device="cuda").view(2, pages // 2)
+
+    def run(rows: int) -> None:
+        requests = torch.randint(0, 2, (rows,), dtype=torch.int32, device="cuda")
+        positions = torch.randint(0, pages // 2 * tokens_per_block, (rows,), device="cuda")
+        kv = torch.randn(rows, 1, head_dim, dtype=torch.bfloat16, device="cuda")
+        triton_qsa_paged_kv_store(
+            k=kv,
+            v=kv,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            request_indices=requests,
+            logical_positions=positions,
+            block_table=block_table,
+            tokens_per_block=tokens_per_block,
+        )
+        triton_qsa_paged_sparse_gqa(
+            q=torch.randn(rows, q_heads, head_dim, dtype=torch.bfloat16, device="cuda"),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_table=block_table,
+            selected_tokens=torch.randint(0, 64, (rows, 512), dtype=torch.int32, device="cuda"),
+            request_indices=requests,
+            tokens_per_block=tokens_per_block,
+            softmax_scale=head_dim**-0.5,
+        )
+
+    for first, others in ((2, (1, 3, 4)), (33, (32, 48, 100))):
+        run(first)
+        compiled = [len(k.device_caches[device][0]) for k in kernels]
+        for rows in others:
+            run(rows)
+        assert [len(k.device_caches[device][0]) for k in kernels] == compiled, first
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_generation_token_mapping_floors_negative_positions() -> None:
+    """Visible blocks floor like the general mapping even below position zero."""
+    seq_lens = torch.tensor([4, 4], dtype=torch.int32, device="cuda")
+    kv_lens = torch.tensor([1, 6], dtype=torch.int32, device="cuda")
+    outputs = (
+        torch.empty(8, dtype=torch.int32, device="cuda"),
+        torch.empty(8, dtype=torch.int64, device="cuda"),
+        torch.empty(8, dtype=torch.int32, device="cuda"),
+        torch.empty(8, dtype=torch.int32, device="cuda"),
+    )
+
+    triton_qsa_generation_token_mapping(
+        kv_lens=kv_lens,
+        seq_lens=seq_lens,
+        request_indices=outputs[0],
+        logical_positions=outputs[1],
+        sequence_lengths=outputs[2],
+        visible_blocks=outputs[3],
+        num_rows=8,
+        compress_ratio=4,
+    )
+
+    expected = _general_token_mapping(kv_lens, seq_lens, 8, 4)
+    assert expected[1].min() < -1
+    for actual, reference in zip(outputs, expected):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_generation_token_mapping_rejects_batches_past_one_tile() -> None:
+    num_seqs = QSA_GENERATION_MAPPING_MAX_SEQS + 1
+    lengths = torch.ones(num_seqs, dtype=torch.int32, device="cuda")
+    outputs = [
+        torch.empty(num_seqs, dtype=dtype, device="cuda")
+        for dtype in (torch.int32, torch.int64, torch.int32, torch.int32)
+    ]
+    with pytest.raises(ValueError, match="at most"):
+        triton_qsa_generation_token_mapping(
+            kv_lens=lengths,
+            seq_lens=lengths,
+            request_indices=outputs[0],
+            logical_positions=outputs[1],
+            sequence_lengths=outputs[2],
+            visible_blocks=outputs[3],
+            num_rows=num_seqs,
+            compress_ratio=4,
+        )
+
+
+def _generation_mapping_arguments() -> dict:
+    """Valid arguments: two requests of two rows each."""
+    lengths = torch.full((2,), 2, dtype=torch.int32, device="cuda")
+    return dict(
+        kv_lens=lengths + 8,
+        seq_lens=lengths,
+        request_indices=torch.empty(4, dtype=torch.int32, device="cuda"),
+        logical_positions=torch.empty(4, dtype=torch.int64, device="cuda"),
+        sequence_lengths=torch.empty(4, dtype=torch.int32, device="cuda"),
+        visible_blocks=torch.empty(4, dtype=torch.int32, device="cuda"),
+        num_rows=4,
+        compress_ratio=4,
+    )
+
+
+@pytest.mark.parametrize(
+    ("argument", "invalid", "match"),
+    [
+        pytest.param("seq_lens", lambda t: t.view(1, -1), "one-dimensional", id="2d-lengths"),
+        pytest.param("seq_lens", lambda t: t[:1], "matching shapes", id="length-count"),
+        pytest.param("visible_blocks", lambda t: t[:3], "too small", id="short-output"),
+        pytest.param("kv_lens", lambda t: t.long(), "int32 storage", id="int64-lengths"),
+        pytest.param(
+            "logical_positions", lambda t: t.int(), "incompatible dtypes", id="int32-positions"
+        ),
+        pytest.param("sequence_lengths", lambda t: t.cpu(), "CUDA tensors", id="host-output"),
+        pytest.param("compress_ratio", lambda ratio: 0, "must be positive", id="zero-ratio"),
+        pytest.param("compress_ratio", lambda ratio: -4, "must be positive", id="negative-ratio"),
+    ],
+)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_generation_token_mapping_rejects_invalid_arguments(argument, invalid, match) -> None:
+    arguments = _generation_mapping_arguments()
+    arguments[argument] = invalid(arguments[argument])
+    with pytest.raises(ValueError, match=match):
+        triton_qsa_generation_token_mapping(**arguments)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_qsa_generation_token_mapping_rejects_outputs_on_another_device() -> None:
+    arguments = _generation_mapping_arguments()
+    arguments["visible_blocks"] = arguments["visible_blocks"].to("cuda:1")
+    with pytest.raises(ValueError, match="same CUDA device"):
+        triton_qsa_generation_token_mapping(**arguments)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_qsa_spec_dec_remaps_rows_after_the_draft_loop_packs_one_row_per_request() -> None:
     """The first draft step repacks the batch, so the row mapping must follow it."""
@@ -572,11 +890,71 @@ def test_qsa_spec_dec_remaps_rows_after_the_draft_loop_packs_one_row_per_request
     )
 
 
+@pytest.mark.parametrize(
+    ("num_seqs", "one_launch"),
+    [
+        pytest.param(QSA_GENERATION_MAPPING_MAX_SEQS, True, id="at-max"),
+        pytest.param(QSA_GENERATION_MAPPING_MAX_SEQS + 1, False, id="past-max"),
+    ],
+)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_metadata_maps_generation_rows_in_one_launch_up_to_the_max(
+    monkeypatch, num_seqs: int, one_launch: bool
+) -> None:
+    """A generation-only step of verify groups maps its rows in one launch up to the maximum
+    request count and with the general mapping past it; all four buffers match either way."""
+    seq_lens = [1 + i % 4 for i in range(num_seqs)]
+    num_tokens = sum(seq_lens)
+    metadata = object.__new__(QSAAttentionMetadata)
+    metadata._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+    metadata._seq_lens_cuda = metadata._seq_lens.cuda()
+    metadata._num_contexts = 0
+    metadata._num_tokens = num_tokens
+    metadata.kv_lens_cuda_runtime = (
+        metadata._seq_lens_cuda + 1029 + torch.arange(num_seqs, dtype=torch.int32, device="cuda")
+    )
+    metadata.sparse_metadata_params = SimpleNamespace(compress_ratio=4)
+    buffers = (
+        torch.full((num_tokens,), -7, dtype=torch.int32, device="cuda"),
+        torch.full((num_tokens,), -7, dtype=torch.int64, device="cuda"),
+        torch.full((num_tokens,), -7, dtype=torch.int32, device="cuda"),
+        torch.full((num_tokens,), -7, dtype=torch.int32, device="cuda"),
+    )
+    (
+        metadata.qsa_req_idx_per_token,
+        metadata.qsa_logical_positions,
+        metadata.qsa_sequence_lengths,
+        metadata.qsa_visible_blocks,
+    ) = buffers
+    metadata._qsa_cu_seq_lens = torch.zeros(num_seqs + 1, dtype=torch.int64, device="cuda")
+    metadata._qsa_token_arange = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    launches = []
+
+    def recording_mapping(**kwargs) -> None:
+        launches.append(kwargs["num_rows"])
+        triton_qsa_generation_token_mapping(**kwargs)
+
+    monkeypatch.setattr(
+        sys.modules[QSAAttentionMetadata.__module__],
+        "triton_qsa_generation_token_mapping",
+        recording_mapping,
+    )
+
+    metadata._refresh_qsa_token_mapping()
+
+    assert launches == ([num_tokens] if one_launch else [])
+    expected = _general_token_mapping(
+        metadata.kv_lens_cuda_runtime, metadata._seq_lens_cuda, num_tokens, 4
+    )
+    for actual, reference in zip(buffers, expected):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) -> None:
+def test_qsa_paged_kv_store_matches_reference_for_packed_rows(cache_dtype: torch.dtype) -> None:
     torch.manual_seed(42)
-    rows = 4
+    rows = 8
     num_pages = 8
     num_kv_heads = 2
     tokens_per_block = 8
@@ -595,8 +973,10 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
         dtype=torch.int32,
         device="cuda",
     )
-    request_indices = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device="cuda")
-    logical_positions = torch.tensor([0, 5, 9, 15], dtype=torch.int64, device="cuda")
+    # A cached context chunk crosses a page boundary. The verify group follows
+    # it, with one padding row beyond the table's valid requests.
+    request_indices = torch.tensor([0, 0, 0, 1, 1, 1, 1, 2], dtype=torch.int32, device="cuda")
+    logical_positions = torch.tensor([6, 7, 8, 12, 13, 14, 15, 0], dtype=torch.int64, device="cuda")
     kv_cache = torch.full(
         (num_pages, 2, num_kv_heads, tokens_per_block, head_dim),
         -2.0,
@@ -606,13 +986,16 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
     k_cache = kv_cache[:, 0]
     v_cache = kv_cache[:, 1]
     expected_cache = kv_cache.clone()
-    expected_k = expected_cache[:, 0]
-    expected_v = expected_cache[:, 1]
-    page_columns = logical_positions // tokens_per_block
-    pages = block_table[request_indices.to(torch.long), page_columns]
-    within = logical_positions % tokens_per_block
-    expected_k[pages, :, within, :] = k.to(cache_dtype)
-    expected_v[pages, :, within, :] = v.to(cache_dtype)
+    _store_paged_kv_reference(
+        k,
+        v,
+        expected_cache[:, 0],
+        expected_cache[:, 1],
+        request_indices,
+        logical_positions,
+        block_table,
+        tokens_per_block,
+    )
 
     triton_qsa_paged_kv_store(
         k=k,
@@ -625,8 +1008,7 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
         tokens_per_block=tokens_per_block,
     )
 
-    torch.testing.assert_close(k_cache.float(), expected_k.float(), rtol=0, atol=0)
-    torch.testing.assert_close(v_cache.float(), expected_v.float(), rtol=0, atol=0)
+    torch.testing.assert_close(kv_cache.view(torch.uint8), expected_cache.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -1555,39 +1937,48 @@ def test_qsa_position_buffer_keeps_shared_index_mode_outside_dynamo() -> None:
     assert calls[0][2] is PageIndexMode.SHARED
 
 
+def _qsa_record_manager(
+    records: dict[int, object] | None = None,
+    spec_config: MTPDecodingConfig | Eagle3DecodingConfig | None = None,
+) -> Qwen4ExpHybridCacheManager:
+    """A V2 QSA manager reduced to the speculative records it holds for the indexers of a
+    one-layer target, under one-model MTP unless `spec_config` says otherwise."""
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._qsa_speculative_records = dict(records or {})
+    manager.qsa_position_layer_id = 0
+    manager.spec_config = spec_config or MTPDecodingConfig(max_draft_len=3)
+    manager._pretrained_config = SimpleNamespace(num_hidden_layers=1)
+    return manager
+
+
 def test_qsa_speculative_commit_restores_rejected_side_cache_entries() -> None:
-    indexer = object.__new__(QSAIndexer)
-    torch.nn.Module.__init__(indexer)
     index_cache = torch.arange(24, dtype=torch.float32).reshape(3, 2, 1, 4)
     position_cache = torch.arange(18, dtype=torch.int32).reshape(3, 2, 3)
     pages = torch.tensor([0, 0, 1, 1], dtype=torch.long)
     within = torch.tensor([0, 1, 0, 1], dtype=torch.long)
-    indexer._pending_speculative_cache = {
-        "request_indices": torch.zeros(4, dtype=torch.long),
-        "token_ordinals": torch.arange(4),
-        "pages": pages,
-        "within": within,
-        "index_values": index_cache[pages, within].clone(),
-        "index_cache": index_cache,
-        "position_values": position_cache[pages, within].clone(),
-        "position_cache": position_cache,
-    }
+    record = QSASpeculativeRecord(
+        request_indices=torch.zeros(4, dtype=torch.long),
+        token_ordinals=torch.arange(4),
+        pages=pages,
+        within=within,
+        index_values=index_cache[pages, within].clone(),
+        index_cache=index_cache,
+        position_values=position_cache[pages, within].clone(),
+        position_cache=position_cache,
+    )
+    rejected_index = index_cache[pages[2:], within[2:]].clone()
+    rejected_positions = position_cache[pages[2:], within[2:]].clone()
     index_cache[pages, within] = -1
     position_cache[pages, within] = -1
 
-    indexer.commit_speculative_states(
-        num_accepted_tokens=torch.tensor([2]),
-        state_indices=torch.tensor([0]),
-        num_contexts=0,
-    )
+    record.commit(num_accepted_tokens=torch.tensor([2]))
 
     # Two accepted verification tokens retain their new values; later proposal
     # entries are restored to the snapshot.
-    assert torch.all(index_cache[pages[:2], within[:2], 0] == -1)
+    assert torch.all(index_cache[pages[:2], within[:2]] == -1)
     assert torch.all(position_cache[pages[:2], within[:2]] == -1)
-    assert torch.all(index_cache[pages[2:], within[2:], 0] != -1)
-    assert torch.all(position_cache[pages[2:], within[2:]] != -1)
-    assert indexer._pending_speculative_cache is None
+    assert torch.equal(index_cache[pages[2:], within[2:]], rejected_index)
+    assert torch.equal(position_cache[pages[2:], within[2:]], rejected_positions)
 
 
 @pytest.mark.parametrize(
@@ -1616,13 +2007,14 @@ def test_qsa_speculative_snapshot_state_uses_host_lengths(
 def test_qsa_ordinary_mixed_batch_skips_speculative_cache_snapshot() -> None:
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
-    indexer._pending_speculative_cache = object()
+    manager = _qsa_record_manager({0: object()})
     metadata = SimpleNamespace(
         num_contexts=1,
         num_seqs=2,
         num_tokens=2,
         is_cuda_graph=False,
         qsa_needs_speculative_snapshot=False,
+        kv_cache_manager=manager,
     )
     empty = torch.empty(0, dtype=torch.long)
 
@@ -1636,43 +2028,225 @@ def test_qsa_ordinary_mixed_batch_skips_speculative_cache_snapshot() -> None:
         metadata=metadata,
     )
 
-    assert indexer._pending_speculative_cache is None
+    assert manager._qsa_speculative_records == {}
 
 
-def test_qsa_multi_token_generation_captures_speculative_cache_snapshot() -> None:
+def _capture_four_token_verification(
+    manager: Qwen4ExpHybridCacheManager, layer_idx: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Have a layer's indexer see one request verify four tokens. Returns the side caches and
+    the entries of the four tokens in them."""
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
-    indexer._pending_speculative_cache = None
     metadata = SimpleNamespace(
         num_contexts=0,
         num_seqs=1,
         num_tokens=4,
+        num_ctx_tokens=0,
         is_cuda_graph=False,
         qsa_needs_speculative_snapshot=True,
         seq_lens_cuda=torch.tensor([4], dtype=torch.int32),
-        kv_cache_manager=SimpleNamespace(qsa_position_layer_id=0),
+        kv_cache_manager=manager,
     )
-    request_indices = torch.zeros(4, dtype=torch.long)
     pages = torch.tensor([0, 0, 1, 1], dtype=torch.long)
     within = torch.tensor([0, 1, 0, 1], dtype=torch.long)
     index_cache = torch.arange(24, dtype=torch.float32).reshape(3, 2, 1, 4)
     position_cache = torch.arange(18, dtype=torch.int32).reshape(3, 2, 3)
 
     indexer._capture_speculative_cache_state(
-        layer_idx=0,
-        request_indices=request_indices,
+        layer_idx=layer_idx,
+        request_indices=torch.zeros(4, dtype=torch.long),
         pages=pages,
         within=within,
         index_cache=index_cache,
         position_cache=position_cache,
         metadata=metadata,
     )
+    return index_cache, position_cache, pages, within
 
-    pending = indexer._pending_speculative_cache
-    assert pending is not None
-    assert pending["token_ordinals"].tolist() == [0, 1, 2, 3]
-    torch.testing.assert_close(pending["index_values"], index_cache[pages, within])
-    torch.testing.assert_close(pending["position_values"], position_cache[pages, within])
+
+_MTP_EAGLE_TREE = dict(
+    max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2, max_total_draft_tokens=6
+)
+
+
+@pytest.mark.parametrize(
+    "spec_config",
+    [None, MTPDecodingConfig(use_mtp_vanilla=True, **_MTP_EAGLE_TREE)],
+    ids=["mtp_eagle", "mtp_vanilla_with_the_tree_option"],
+)
+def test_qsa_multi_token_generation_captures_speculative_cache_snapshot(
+    spec_config: MTPDecodingConfig | None,
+) -> None:
+    """MTPWorker serves vanilla MTP whatever the tree option says, and has the entries restored."""
+    manager = _qsa_record_manager(spec_config=spec_config)
+
+    index_cache, position_cache, pages, within = _capture_four_token_verification(manager, 0)
+
+    record = manager._qsa_speculative_records[0]
+    assert record.token_ordinals.tolist() == [0, 1, 2, 3]
+    torch.testing.assert_close(record.index_values, index_cache[pages, within])
+    torch.testing.assert_close(record.position_values, position_cache[pages, within])
+
+
+def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
+    """A context request and two generation requests have three tokens each in two target
+    layers. Each layer gets back the entries of its own rejected tokens, the positions come
+    back from the layer that owns them, and the context request's entries stay as written."""
+    manager = _qsa_record_manager()
+    manager._pretrained_config = SimpleNamespace(num_hidden_layers=2)
+    indexer = object.__new__(QSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    metadata = SimpleNamespace(
+        num_contexts=1,
+        num_seqs=3,
+        num_tokens=9,
+        num_ctx_tokens=3,
+        is_cuda_graph=False,
+        qsa_needs_speculative_snapshot=True,
+        seq_lens_cuda=torch.tensor([3, 3, 3], dtype=torch.int32),
+        kv_cache_manager=manager,
+    )
+    # Each request has a page of its own: token t of request r is entry [r, t].
+    requests = torch.arange(3).repeat_interleave(3)
+    ordinals = torch.arange(3).repeat(3)
+    position_cache = torch.arange(27, dtype=torch.int32).reshape(3, 3, 3)
+    index_caches = [
+        torch.arange(36, dtype=torch.float32).reshape(3, 3, 1, 4) + 100 * layer_idx
+        for layer_idx in range(2)
+    ]
+    caches = (*index_caches, position_cache)
+    before = [cache.clone() for cache in caches]
+
+    for layer_idx, index_cache in enumerate(index_caches):
+        indexer._capture_speculative_cache_state(
+            layer_idx=layer_idx,
+            request_indices=requests,
+            pages=requests,
+            within=ordinals,
+            index_cache=index_cache,
+            position_cache=position_cache,
+            metadata=metadata,
+        )
+        # The layer's forward then writes its entries; the first layer's also writes the positions.
+        index_cache.fill_(-1)
+        position_cache.fill_(-1)
+    for record in manager._qsa_speculative_records.values():
+        record.commit(num_accepted_tokens=torch.tensor([1, 1, 2]))
+
+    # The first generation request accepts one token, the second two.
+    restored = torch.tensor([[False, False, False], [False, True, True], [False, False, True]])
+    for cache, was in zip(caches, before):
+        assert torch.equal(cache[restored], was[restored])
+        assert torch.all(cache[~restored] == -1)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "num_contexts", "use_graph"),
+    [
+        ([2, 3, 1, 4], 2, False),
+        ([4, 4], 0, True),
+    ],
+    ids=["mixed", "generation-graph"],
+)
+def test_qsa_speculative_snapshot_takes_the_generation_suffix(
+    seq_lens: list[int], num_contexts: int, use_graph: bool
+) -> None:
+    """The snapshot covers exactly the generation rows, without a host sync in a mixed batch
+    and with fresh values on CUDA-graph replay."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    device = "cuda"
+    manager = _qsa_record_manager()
+    indexer = object.__new__(QSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    num_tokens = sum(seq_lens)
+    metadata = SimpleNamespace(
+        num_contexts=num_contexts,
+        num_seqs=len(seq_lens),
+        num_tokens=num_tokens,
+        num_ctx_tokens=sum(seq_lens[:num_contexts]),
+        is_cuda_graph=use_graph,
+        qsa_needs_speculative_snapshot=True,
+        seq_lens_cuda=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        kv_cache_manager=manager,
+    )
+    request_indices = torch.tensor(
+        [request for request, length in enumerate(seq_lens) for _ in range(length)],
+        dtype=torch.int32,
+        device=device,
+    )
+    tokens = torch.arange(num_tokens, device=device)
+    pages, within = tokens // 2, tokens % 2
+    num_pages = (num_tokens + 1) // 2
+    index_cache = torch.arange(num_pages * 8, dtype=torch.float32, device=device).reshape(
+        num_pages, 2, 1, 4
+    )
+    position_cache = torch.arange(num_pages * 6, dtype=torch.int32, device=device).reshape(
+        num_pages, 2, 3
+    )
+
+    def capture_snapshot() -> None:
+        indexer._capture_speculative_cache_state(
+            layer_idx=0,
+            request_indices=request_indices,
+            pages=pages,
+            within=within,
+            index_cache=index_cache,
+            position_cache=position_cache,
+            metadata=metadata,
+        )
+
+    capture_snapshot()
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            capture_snapshot()
+        index_cache.add_(1)
+        position_cache.add_(1)
+        graph.replay()
+    else:
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            capture_snapshot()
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)
+
+    record = manager._qsa_speculative_records[0]
+    generation_rows = request_indices >= num_contexts
+    expected_pages, expected_within = pages[generation_rows], within[generation_rows]
+    torch.testing.assert_close(record.request_indices, request_indices[generation_rows].long())
+    assert record.token_ordinals.tolist() == [
+        ordinal for length in seq_lens[num_contexts:] for ordinal in range(length)
+    ]
+    torch.testing.assert_close(record.pages, expected_pages)
+    torch.testing.assert_close(record.within, expected_within)
+    torch.testing.assert_close(record.index_values, index_cache[expected_pages, expected_within])
+    torch.testing.assert_close(
+        record.position_values, position_cache[expected_pages, expected_within]
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec_config", "layer_idx"),
+    [
+        (None, 1),
+        (Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft"), 0),
+        (MTPDecodingConfig(**_MTP_EAGLE_TREE), 0),
+    ],
+    ids=["mtp_draft_layer", "eagle3_target_layer", "mtp_eagle_tree_target_layer"],
+)
+def test_qsa_layer_whose_entries_no_acceptance_restores_takes_no_snapshot(
+    spec_config: MTPDecodingConfig | Eagle3DecodingConfig | None, layer_idx: int
+) -> None:
+    """Acceptance restores rejected entries in the target's layers, under MTPWorker and
+    MTPEagleWorker. A verification anywhere else drops the layer's earlier record and holds none."""
+    manager = _qsa_record_manager({layer_idx: object()}, spec_config)
+
+    _capture_four_token_verification(manager, layer_idx)
+
+    assert manager._qsa_speculative_records == {}
 
 
 class _QsaPageConverter:

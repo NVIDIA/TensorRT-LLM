@@ -1,5 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # ============================================================================
-# PRECEDENCE: last matching pattern wins — fallback first, module rules next, governance last.
+# PRECEDENCE: last matching pattern wins. In order: fallback, module rules,
+# file-level exceptions, disagg co-owns, governance/legal gates, then scoped
+# exceptions.
 #
 #   Domain (in file order)   Handle
 #   Engineering baseline/ fallback / untriaged     @NVIDIA/trt-llm-devs   (global `*`, declared FIRST; incl. deprecating TRT backend)
@@ -17,12 +21,16 @@
 #   Attention                			  @NVIDIA/trt-llm-torch-attention-devs
 #   MoE                      			  @NVIDIA/trt-llm-moe-devs
 #   Top-K                     			  @NVIDIA/trt-llm-topk-devs
-#   VisualGen (AIGV)         			  @NVIDIA/trt-llm-torch-visual-gen-devs
+#   VisualGen (AIGV)         			  @NVIDIA/trt-llm-visualgen-devs
 #   Scaffolding              			  @WeiHaocheng @dc3671
 #   Self-managed: Triton backend, Dynamo.  Governance/legal: unchanged.
 #
 # New handles (trt-llm-devs / doc / agent / runtime / models / perf / moe / kernels / multi-gpu-ci-review)
 # must be created & populated before activation (unknown owner blocks merge).
+#
+# Modeling V2 per-model fallback: @NVIDIA/trt-llm-modeling-fallback is listed as a
+# secondary review group on Modeling V2 per-model rules. Only ping this group for
+# review when the primary owner(s) are OOTO.
 # ============================================================================
 
 # ===== FALLBACK (trt-llm-devs) =====
@@ -70,7 +78,6 @@
 /docker @NVIDIA/trt-llm-infra-devs
 /enroot @NVIDIA/trt-llm-infra-devs
 /jenkins @NVIDIA/trt-llm-infra-devs
-/jenkins/config/maintenance_stages.txt @chzblych @yiqingy0 @tburt-nv @hanjingtian
 /jenkins/scripts/cbts @NVIDIA/trt-llm-devs
 /ruff-legacy-baseline.json @NVIDIA/trt-llm-infra-devs
 /ruff-legacy.toml @NVIDIA/trt-llm-infra-devs
@@ -80,6 +87,7 @@
 # ===== AGENT =====
 /.claude @NVIDIA/trt-llm-agent-devs
 /.codex @NVIDIA/trt-llm-agent-devs
+/skills @NVIDIA/trt-llm-agent-devs
 /AGENTS.md @NVIDIA/trt-llm-agent-devs
 /CLAUDE.md @NVIDIA/trt-llm-agent-devs
 /agent-flow @NVIDIA/trt-llm-agent-devs
@@ -97,13 +105,16 @@
 /tests/unittest/docs @NVIDIA/trt-llm-doc-owners
 
 # ===== QA =====
-/tests/integration/defs @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-function @NVIDIA/trt-llm-infra-devs
-/tests/integration/defs/perf @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-perf @NVIDIA/trt-llm-infra-devs
+/tests/qa_selection/ @NVIDIA/trt-llm-qa-function
+/tests/integration/defs @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-function
+/tests/integration/defs/perf @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-perf
 /tests/integration/test_lists/qa @NVIDIA/trt-llm-qa
 /tests/integration/test_lists/qa/llm_perf_* @NVIDIA/trt-llm-qa-perf
-/tests/integration/test_lists/qa/llm_function_* @NVIDIA/trt-llm-qa-function
+/tests/integration/test_lists/qa/functional/ @NVIDIA/trt-llm-qa-function
+/tests/test_common/disagg_timeout.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-function @NVIDIA/trt-llm-disagg-devs
 
 # ===== RUNTIME =====
+/contracts/engine/v1 @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/batch_manager @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/common @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/executor @NVIDIA/trt-llm-runtime-devs
@@ -120,6 +131,8 @@
 /tensorrt_llm/commands/__init__.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/commands/serve.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/commands/utils.py @NVIDIA/trt-llm-runtime-devs
+/tensorrt_llm/commands/serve_cli @NVIDIA/trt-llm-runtime-devs
+/tensorrt_llm/contracts/engine/v1 @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/executor @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/grpc @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
@@ -138,7 +151,6 @@
 # Matches nothing today -- PR #17968 moved these tests out -- but kept so a recreated custom_ops/ lands here instead of on the global fallback.
 /tests/unittest/_torch/custom_ops @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/distributed @NVIDIA/trt-llm-runtime-devs
-/tests/unittest/_torch/executor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/peft @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/misc/test_autotuner.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/modules @NVIDIA/trt-llm-runtime-devs
@@ -148,12 +160,14 @@
 /tests/unittest/_torch/sampler @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative_hw_agnostic @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/contracts @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/executor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
 /tests/unittest/inputs @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi/apps/*multimodal* @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs
 /tests/unittest/pyexecutor @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/serve @NVIDIA/trt-llm-runtime-devs
 
 # ===== KERNELS - MISC =====
 /cpp/include/tensorrt_llm/deep_gemm @NVIDIA/trt-llm-kernels-devs
@@ -179,7 +193,7 @@
 /tensorrt_llm/_torch/modules/linear.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/modules/mamba @NVIDIA/trt-llm-models-devs
 /tensorrt_llm/quantization @NVIDIA/trt-llm-models-devs
-/tests/integration/defs/accuracy/test_llm_api_pytorch_multimodal.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-qa-function
+/tests/integration/defs/accuracy/ @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-qa-function
 /tests/unittest/_torch/modeling @NVIDIA/trt-llm-models-devs
 /tests/unittest/_torch/models @NVIDIA/trt-llm-models-devs
 /tests/unittest/_torch/modules/mamba @NVIDIA/trt-llm-models-devs
@@ -195,7 +209,8 @@
 /scripts/check_pinned_memory_usage.py @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/bench @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/commands/bench.py @NVIDIA/trt-llm-perf-devs
-/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs
+/examples/layer_wise_benchmarks @NVIDIA/trt-llm-doc-owners @dc3671
+/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs @dc3671
 /tensorrt_llm/tools/profiler @NVIDIA/trt-llm-perf-devs
 /tests/microbenchmarks @NVIDIA/trt-llm-perf-devs
 # Last-match-wins: this rule must stay BELOW /tests/microbenchmarks above, or the
@@ -228,11 +243,12 @@
 /tensorrt_llm/_torch/pyexecutor/kv_cache @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/pyexecutor/resource_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/runtime/kv_cache_manager_v2 @NVIDIA/trt-llm-kv-cache-manager-devs
-/tests/unittest/_torch/executor/kv_cache @NVIDIA/trt-llm-kv-cache-manager-devs
-/tests/unittest/_torch/executor/test_kvcache_aware_router.py @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/test_kvcache_aware_router.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tests/unittest/kv_cache_manager_v2_tests @NVIDIA/trt-llm-kv-cache-manager-devs
 
 # ===== DISAGGREGATED SERVING =====
+/contracts/engine/v1/disagg.proto @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /cpp/include/tensorrt_llm/batch_manager/*Formatter* @NVIDIA/trt-llm-disagg-devs
 /cpp/include/tensorrt_llm/batch_manager/*TransBuffer* @NVIDIA/trt-llm-disagg-devs
 /cpp/include/tensorrt_llm/batch_manager/*Transceiver* @NVIDIA/trt-llm-disagg-devs
@@ -244,20 +260,23 @@
 /cpp/tensorrt_llm/batch_manager/cacheTransferLayer* @NVIDIA/trt-llm-disagg-devs
 /cpp/tensorrt_llm/batch_manager/disagg* @NVIDIA/trt-llm-disagg-devs
 /examples/disaggregated @NVIDIA/trt-llm-disagg-devs @NVIDIA/trt-llm-doc-owners
-/examples/disaggregated/slurm/benchmark @NVIDIA/trt-llm-disagg-devs @NVIDIA/trt-llm-perf-devs
+/examples/disaggregated/slurm/benchmark @NVIDIA/trt-llm-disagg-devs @NVIDIA/trtllm-bench-reviewers
 /tensorrt_llm/_torch/disaggregation @NVIDIA/trt-llm-disagg-devs
 /tensorrt_llm/disaggregated_params.py @NVIDIA/trt-llm-disagg-devs
+/tensorrt_llm/executor/zmq_wire/disagg_codec.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /tensorrt_llm/serve/openai_disagg_server.py @NVIDIA/trt-llm-disagg-devs
 # Disagg tests: sole-owned. Owners on one line are OR, so co-owning made the disagg
 # review advisory -- any co-owner approval satisfied the gate on its own.
 /tests/integration/defs/accuracy/*disagg* @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/stress_test/disagg_cancel @NVIDIA/trt-llm-disagg-devs
+/tests/integration/defs/stress_test/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf-sanity/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/disaggregation @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/multimodal/*disagg* @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/disaggregated @NVIDIA/trt-llm-disagg-devs
+/tests/unittest/executor/test_zmq_wire_disagg.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/llmapi/*disagg* @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/llmapi/apps/*disagg* @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 
@@ -273,11 +292,13 @@
 /cpp/tensorrt_llm/kernels/compressorKernels @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/convertReqIndexToGlobal* @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/kernels/csa2Indexer @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/kernels/csa2SparseContext @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/kernels/csa2SparseDecode @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/deepseekV4QNormKernel* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/flashMLA @NVIDIA/trt-llm-torch-attention-devs
-/cpp/tensorrt_llm/kernels/fmhaDispatcher* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/fusedCatFp4* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/fusedCatFp8* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/fusedQKNormRopeKernel* @NVIDIA/trt-llm-torch-attention-devs
@@ -292,13 +313,13 @@
 /cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/unfusedAttentionKernels @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/unfusedAttentionKernels* @NVIDIA/trt-llm-torch-attention-devs
-/cpp/tensorrt_llm/kernels/xqaDispatcher* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/nanobind/thop @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/IndexerKCache* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/IndexerTopK* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/attention* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/compressorOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/convertReqIndexToGlobalOp.cpp @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/thop/csa2* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/deepseekV4QNormOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/dsv3RopeOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/fmhaPackMaskOp.cpp @NVIDIA/trt-llm-torch-attention-devs
@@ -308,6 +329,7 @@
 /cpp/tensorrt_llm/thop/helixPostProcessOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/inverseRopeFp8QuantOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/mla* @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/thop/phasedFmha* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/relativeAttentionBiasOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/trtllmGenQKVProcessOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tests/unit_tests/common/attentionWorkspaceTest.cpp @NVIDIA/trt-llm-torch-attention-devs
@@ -316,18 +338,26 @@
 /cpp/tests/unit_tests/kernels/ropeTest.cu @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tests/unit_tests/kernels/sparseAttentionKernelsTest.cpp @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/attention @NVIDIA/trt-llm-torch-attention-devs
+# The sparse-attention cache managers belong to the KV cache manager team. This
+# rule must stay below the directory rule above, so it cannot live in the KV
+# CACHE MANAGER section.
+/tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
+/scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/attention @NVIDIA/trt-llm-torch-attention-devs
-# Exercises the sliding-block-table op that the sparse cache manager owns,
-# so a change to either side routes to that team as well.
-/tests/unittest/_torch/attention/kernels/test_deepseek_v4_block_table.py @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-kv-cache-manager-devs
 # The kernel-ownership question this test was waiting on is settled: the top-k
 # kernel has two production consumers (Attention and KV-cache compression), so it
 # landed in the architecture-neutral tree at /tensorrt_llm/_torch/kernels/blackwell/
 # top_k (still topk-devs, below), and the test followed it out of thop/. Attention
 # keeps the test because Attention is its primary consumer. See PR #19275.
 /tests/unittest/_torch/kernels/parallel/test_indexer_topk.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/parallel/test_kda_decode.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_horizontal_producer.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_indexer.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_main_kv_insert.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_nvfp4_horizontal_producer.py @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/kernels/serial/test_sparse_kv_cache_compact.py @NVIDIA/trt-llm-torch-attention-devs
 
 # ===== MoE =====
 /cpp/tensorrt_llm/deep_ep @NVIDIA/trt-llm-moe-devs
@@ -346,12 +376,15 @@
 /cpp/tensorrt_llm/nanobind/runtime/moe* @NVIDIA/trt-llm-moe-devs
 /cpp/tensorrt_llm/runtime/moeLoadBalancer @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/_torch/moe @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/kernels/blackwell/moe_* @NVIDIA/trt-llm-kernels-devs @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/modules/expert_l2_prefetch.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/deep_ep @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/bench_moe @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/bench_moe_comm.py @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/compare_moe_comm.py @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/cute_dsl_kernels/moe_as_dense_gemm @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/cute_dsl_kernels/moe_workload_generator.py @NVIDIA/trt-llm-moe-devs
+/tests/test_common/moe_tactics.py @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/moe @NVIDIA/trt-llm-moe-devs
 /tests/unittest/bindings/test_bindings_moe.py @NVIDIA/trt-llm-moe-devs
 
@@ -363,83 +396,27 @@
 /tests/unittest/_torch/modules/test_top_k.py @NVIDIA/trt-llm-topk-devs
 
 # ===== VisualGen / AIGV =====
-/cpp/tensorrt_llm/thop/fusedDiT* @NVIDIA/trt-llm-torch-visual-gen-devs
-/examples/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/scripts/visualgen_eval @NVIDIA/trt-llm-torch-visual-gen-devs
-/tensorrt_llm/_torch/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/tensorrt_llm/_torch/visual_gen/attention @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-torch-visual-gen-devs
-/cpp/tensorrt_llm/thop/*lysses* @NVIDIA/trt-llm-torch-visual-gen-devs
-/cpp/tensorrt_llm/kernels/ulysses* @NVIDIA/trt-llm-torch-visual-gen-devs
-/tensorrt_llm/media @NVIDIA/trt-llm-torch-visual-gen-devs
-/tensorrt_llm/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs @NVIDIA/trt-llm-runtime-devs
-/tests/integration/defs/examples/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/tests/integration/defs/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/tests/scripts/perf-sanity/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/tests/unittest/_torch/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
-/tests/unittest/visual_gen @NVIDIA/trt-llm-torch-visual-gen-devs
+/tests/unittest/scripts/*visual_gen*.py @NVIDIA/trt-llm-visualgen-devs
+/cpp/tensorrt_llm/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
+/cpp/tensorrt_llm/thop/fusedDiT* @NVIDIA/trt-llm-visualgen-devs
+/examples/visual_gen @NVIDIA/trt-llm-visualgen-devs
+/scripts/visualgen_eval @NVIDIA/trt-llm-visualgen-devs
+/tensorrt_llm/_torch/visual_gen @NVIDIA/trt-llm-visualgen-devs
+/tensorrt_llm/_torch/visual_gen/attention @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-visualgen-devs
+/cpp/tensorrt_llm/thop/*lysses* @NVIDIA/trt-llm-visualgen-devs
+/cpp/tensorrt_llm/kernels/ulysses* @NVIDIA/trt-llm-visualgen-devs
+/tensorrt_llm/media @NVIDIA/trt-llm-visualgen-devs
+/tensorrt_llm/visual_gen @NVIDIA/trt-llm-visualgen-api-devs
+/tests/integration/defs/**/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
+/tests/scripts/perf-sanity/visual_gen @NVIDIA/trt-llm-visualgen-devs
+/tests/unittest/_torch/visual_gen @NVIDIA/trt-llm-visualgen-devs
+/tests/unittest/serve/api/visual_gen @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-visualgen-devs
+/tests/*/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
+/jenkins/scripts/cbts/cbts/rules/visual_gen.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-visualgen-devs
 
 # ===== SCAFFOLDING =====
 /tensorrt_llm/scaffolding @WeiHaocheng @dc3671
 /tests/unittest/scaffolding @WeiHaocheng @dc3671
-
-# ===== MODELING_V2 =====
-# Overrides the /tensorrt_llm/_torch runtime-devs rule above for this subtree.
-# Individual handles rather than a team, like SCAFFOLDING: this is one bounded
-# experiment with named owners, not a standing domain.
-/tensorrt_llm/_torch/_experimental/modeling_v2 @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju
-# What every modeling_v2 family library shares (the discovery and the common/
-# macros): the modeling_v2 owners, and the kernels owners because it is CUDA and
-# links against the stock libraries.
-/cpp/tensorrt_llm/modeling_v2 @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @NVIDIA/trt-llm-kernels-devs
-/cpp/cmake/modules/modeling_v2.cmake @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @NVIDIA/trt-llm-kernels-devs
-/tests/unittest/_torch/modeling_v2 @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju
-/tests/integration/defs/accuracy/modeling_v2 @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju
-# The two catalog categories whose contracts state kernel behaviour the
-# attention and MoE owners are the authority on; co-owned rather than reassigned.
-/tensorrt_llm/_torch/_experimental/modeling_v2/catalog/attention @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @xxi-nv @yuxianq
-/tensorrt_llm/_torch/_experimental/modeling_v2/catalog/moe @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @xxi-nv @yuxianq
-# The GlmMoeDsa (GLM-5) model and its GLM-only kernels and ops: the GLM owners
-# co-own them with each parent path's owners.
-/tensorrt_llm/_torch/_experimental/modeling_v2/models/glm_moe_dsa @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @dongfengy @Tabrizian @xwang233
-/tests/unittest/_torch/modeling_v2/models/glm_moe_dsa @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @dongfengy @Tabrizian @xwang233
-/cpp/tensorrt_llm/kernels/glmMoeDsa @NVIDIA/trt-llm-kernels-devs @dongfengy @Tabrizian @xwang233
-/cpp/tensorrt_llm/thop/glmMoeDsa/ @NVIDIA/trt-llm-kernels-devs @dongfengy @Tabrizian @xwang233
-# A family's native code lives in its csrc/ directories: the kernels owners
-# co-own it. Last, so it applies under the family rules above; a family with its
-# own owners adds them here.
-/tensorrt_llm/_torch/_experimental/modeling_v2/models/**/csrc/ @tianyuxbear @Wanli-Jiang @WeiHaocheng @litaotju @NVIDIA/trt-llm-kernels-devs
-
-## TensorRT-LLM LLM Disaggregated
-/examples/disaggregated @NVIDIA/trt-llm-disagg-devs @NVIDIA/trt-llm-doc-owners
-/examples/disaggregated/slurm/benchmark @NVIDIA/trt-llm-disagg-devs @NVIDIA/trtllm-bench-reviewers
-/tensorrt_llm/disaggregated_params.py @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/cacheFormatter.cpp @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/cacheFormatter.h @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/cacheTransBuffer.cpp @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/cacheTransBuffer.h @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/cacheTransceiver.cpp @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/dataTransceiver.cpp @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/dataTransceiver.h @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/dataTransceiverImpl.cpp @NVIDIA/trt-llm-disagg-devs
-/cpp/tensorrt_llm/batch_manager/dataTransceiverImpl.h @NVIDIA/trt-llm-disagg-devs
-/tensorrt_llm/serve/openai_disagg_server.py @NVIDIA/trt-llm-disagg-devs
-
-## TensorRT-LLM - KV Cache Manager
-/cpp/tensorrt_llm/batch_manager/kvCacheManager.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tensorrt_llm/batch_manager/kvCacheEventManager.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tensorrt_llm/batch_manager/kvCacheTransferManager.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tensorrt_llm/batch_manager/evictionPolicy.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/include/tensorrt_llm/batch_manager/kvCacheManager.h @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/include/tensorrt_llm/batch_manager/kvCacheEventManager.h @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/include/tensorrt_llm/batch_manager/kvCacheTransferManager.h @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/include/tensorrt_llm/batch_manager/evictionPolicy.h @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/batch_manager/kvCacheManagerTest.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tests/unit_tests/batch_manager/kvCacheUtilsTest.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
-/tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
-/tensorrt_llm/_torch/pyexecutor/kv_cache @NVIDIA/trt-llm-kv-cache-manager-devs
-/tensorrt_llm/_torch/pyexecutor/resource_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManager.h @NVIDIA/trt-llm-kv-cache-manager-devs
-/cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManager.cpp @NVIDIA/trt-llm-kv-cache-manager-devs
 
 # The rule below requires that any PR modifying public APIs must be approved by at least one member
 # of the NVIDIA/trt-llm-committed-api-review-committee or NVIDIA/trt-llm-noncommitted-api-review-committee team.
@@ -450,6 +427,23 @@
 /tests/unittest/dynamo/ @NVIDIA/trt-llm-dynamo-devs
 /triton_backend @NVIDIA/trt-llm-triton-backend-devs
 
+# ===== FILE-LEVEL OWNERSHIP EXCEPTIONS =====
+# File-specific overrides of the directory rules above.
+# Domain-local overrides and co-ownership rules also live in the module sections.
+# Later sections can override these entries; keep intentional precedence explicit.
+# New files use directory rules unless another matching rule overrides them.
+/tests/unittest/_torch/disaggregation/test_kv_cache_transceiver_creation.py @NVIDIA/trt-llm-kv-cache-manager-devs @NVIDIA/trt-llm-disagg-devs
+/tests/unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_residual_add.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/moe/test_ep_group_health.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_kv_block_offset_overlap_race.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_kv_cache_manager_v2_device_page_table.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_kv_connector_v2_prefix.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_kv_connector_v2_prefix_real_manager.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_kvv2_host_tier_sizing.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+/tests/unittest/_torch/pyexecutor/kv_cache/test_per_layer_head_dim.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kv-cache-manager-devs
+
 # ===== DISAGG BLAST-RADIUS CO-OWNS (Tier-1) =====
 # Last-match cross-cutting: adds disagg-devs to shared files that can silently break disagg e2e.
 /tensorrt_llm/_torch/pyexecutor/resource_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs @NVIDIA/trt-llm-disagg-devs
@@ -458,38 +452,30 @@
 /tensorrt_llm/_torch/pyexecutor/model_engine.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 /tensorrt_llm/_torch/pyexecutor/engine/ @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
 
-# ===== COMPATIBILITY FORWARDING MODULES =====
-# Definition-free re-export modules left at a retired import path so external
-# callers keep working through the migration window (Epic TRTLLM-14558).  Each
-# one keeps the owner its pre-move path had -- without these lines the paths
-# fall through to the repository default, which would be an ownership change
-# nobody asked for.  Removed together with the modules themselves.
-/tensorrt_llm/lora_helper.py @NVIDIA/trt-llm-runtime-devs
-/tensorrt_llm/lora_manager.py @NVIDIA/trt-llm-runtime-devs
-/tensorrt_llm/prompt_adapter_manager.py @NVIDIA/trt-llm-runtime-devs
-
 # ===== GOVERNANCE / LEGAL GATES =====
 /.github/CODEOWNERS @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /.github/tava_architecture_diagram.md @NVIDIA/trt-llm-TAVA-design-change
 /3rdparty/** @NVIDIA/trt-llm-oss-compliance
-/3rdparty/vendor_patches/** @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /3rdparty/vendor_patches/flashinfer-prims-ts.patch @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-oss-compliance
-/3rdparty/vendor_sources.lock.yaml @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
+/3rdparty/vendor_sources.lock.yaml @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-oss-compliance
 /ATTRIBUTIONS-*.md @NVIDIA/trt-llm-oss-compliance
 /LICENSE @NVIDIA/trt-llm-oss-compliance
 /constraints.txt @NVIDIA/trt-llm-oss-compliance
 /cpp/CMakeLists.txt @NVIDIA/trt-llm-oss-compliance
 /cpp/cmake/** @NVIDIA/trt-llm-oss-compliance
+/cpp/cmake/modules/visual_gen.cmake @NVIDIA/trt-llm-visualgen-devs @NVIDIA/trt-llm-oss-compliance
 /docker/common/** @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /jenkins/license_cpp.json @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
+/scripts/check_cpp_licenses.py @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /pyproject.toml @NVIDIA/trt-llm-oss-compliance
+/requirements-build-openengine.txt @NVIDIA/trt-llm-oss-compliance
 /requirements-dev.txt @NVIDIA/trt-llm-oss-compliance
 /requirements-grpc-smg.txt @NVIDIA/trt-llm-oss-compliance
-/requirements-openengine.txt @NVIDIA/trt-llm-oss-compliance
 /requirements.txt @NVIDIA/trt-llm-oss-compliance
-/scripts/vendor/ @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
+/scripts/vendor/ @NVIDIA/trt-llm-oss-compliance
 /setup.py @NVIDIA/trt-llm-oss-compliance
 /tensorrt_llm/_torch/attention/backends/prims_ts/** @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-oss-compliance
+/tensorrt_llm/_torch/attention/backends/_cute_dsl_compat.py @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-oss-compliance
 /tests/unittest/api_stability/ @NVIDIA/trt-llm-noncommitted-api-review-committee
 /tests/unittest/api_stability/references_committed/ @NVIDIA/trt-llm-committed-api-review-committee
 /triton_kernels/** @NVIDIA/trt-llm-oss-compliance
@@ -498,6 +484,80 @@
 /tensorrt_llm/usage/ @NVIDIA/trt-llm-usage-telemetry-devs
 /tests/unittest/usage/ @NVIDIA/trt-llm-usage-telemetry-devs
 /tensorrt_llm/usage/llm_args_golden_manifest.json @NVIDIA/trt-llm-usage-telemetry-devs
+
+# ===== MODELING_V2 =====
+# Scoped ownership follows broad runtime, test, and CMake rules.
+
+# General / shared infrastructure
+/tensorrt_llm/_torch/modeling_v2 @NVIDIA/trt-llm-modeling_v2-dev
+/cpp/tensorrt_llm/modeling_v2 @NVIDIA/trt-llm-modeling_v2-dev
+/cpp/cmake/modules/modeling_v2.cmake @NVIDIA/trt-llm-modeling_v2-dev
+/tests/unittest/_torch/modeling_v2 @NVIDIA/trt-llm-modeling_v2-dev
+/tests/integration/defs/accuracy/modeling_v2 @NVIDIA/trt-llm-modeling_v2-dev
+/jenkins/scripts/cbts/cbts/rules/modeling_v2.py @NVIDIA/trt-llm-modeling_v2-dev
+/tests/unittest/scripts/cbts/test_modeling_v2.py @NVIDIA/trt-llm-modeling_v2-dev
+/tests/unittest/scripts/cbts/test_modeling_v2_rule.py @NVIDIA/trt-llm-modeling_v2-dev
+/tests/unittest/scripts/test_build_wheel_modeling_v2.py @NVIDIA/trt-llm-modeling_v2-dev
+
+# Shared attention and MoE catalogs and tests are co-owned with their domain teams.
+/tensorrt_llm/_torch/modeling_v2/catalog/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
+/tensorrt_llm/_torch/modeling_v2/catalog/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/modeling_v2/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/modeling_v2/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+
+# Model families / targets
+# DeepSeek and GPT-OSS examples retain the Modeling V2 team ownership above.
+# Other model implementations and their tests belong to their submitting authors,
+# with @NVIDIA/trt-llm-modeling-fallback as a secondary fallback group (only ping
+# this group for review when the primary owner(s) are OOTO).
+
+# Qwen3.5 (Qwen3.8-27B), including its native code in csrc/
+/tensorrt_llm/_torch/modeling_v2/models/qwen3_5 @nvchenghaoz @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/qwen3_5 @nvchenghaoz @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/qwen3_5 @nvchenghaoz @NVIDIA/trt-llm-modeling-fallback
+
+# Qwen4
+/tensorrt_llm/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/qwen4_exp @Wanli-Jiang @NVIDIA/trt-llm-modeling-fallback
+
+# Kimi K3
+/tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/kimi_k3_vl @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
+
+# MiniMax M3
+/tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+
+# GLM family routing and accuracy tests are shared by its target owners.
+/tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa @dongfengy @Tabrizian @xwang233 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/glm_moe_dsa @dongfengy @Tabrizian @xwang233 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/glm_moe_dsa @dongfengy @Tabrizian @xwang233 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
+
+# GLM SM103 target: source, ops, kernels, native code, and tests.
+/tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
+
+# GLM SM107 target and its native kernels/bindings
+/tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency @dongfengy @Tabrizian @xwang233 @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency @dongfengy @Tabrizian @xwang233 @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ @dongfengy @Tabrizian @xwang233 @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ @dongfengy @Tabrizian @xwang233 @NVIDIA/trt-llm-modeling-fallback
+
+# GLM-5.3-Flash (glm5_next): routing, targets with their native code, and tests
+/tensorrt_llm/_torch/modeling_v2/models/glm5_next @zhaoyangwang-nvidia @kaiyux @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/glm5_next @zhaoyangwang-nvidia @kaiyux @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/glm5_next/ @zhaoyangwang-nvidia @kaiyux @NVIDIA/trt-llm-modeling-fallback
+
+# Mistral Large 4
+/tensorrt_llm/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

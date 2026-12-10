@@ -22,10 +22,10 @@
 #include "tensorrt_llm/runtime/utils/multiDeviceUtils.h"
 
 #if ENABLE_MULTI_DEVICE
-#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime_api.h>
+#include <mpi.h>
 #include <nccl.h>
-#include <torch/extension.h>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #endif
 
 #include <algorithm>
@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #if ENABLE_MULTI_DEVICE
@@ -72,6 +73,19 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace common::nccl_util
 {
+
+// Associate comm with ranks in an existing host communicator without taking ownership.
+// The caller must keep hostComm valid until comm is destroyed.
+void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks);
+
+// Associate comm with a weak reference to hostComm. Empty ranks selects the entire group.
+// Consensus fails if hostComm has expired.
+void registerHostCommunicator(
+    ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm, std::vector<int> ranks = {});
+
+// Blocking host consensus: returns true only if every participating rank votes true.
+// Votes on overlapping groups sharing a host communicator must run in matching order across ranks.
+bool hostAllTrue(ncclComm_t comm, bool localOk);
 
 //==============================================================================
 // NCCL Resource Management
@@ -113,6 +127,27 @@ public:
 private:
     NcclCommResourceManager() = default;
     ~NcclCommResourceManager();
+
+    friend void registerHostCommunicator(ncclComm_t, MPI_Comm, std::vector<int> const&);
+    friend void registerHostCommunicator(ncclComm_t, c10::intrusive_ptr<c10d::ProcessGroup> const&, std::vector<int>);
+    friend bool hostAllTrue(ncclComm_t, bool);
+
+    struct MpiHostGroup
+    {
+        MPI_Comm comm;
+        std::vector<int> ranks;
+    };
+
+    struct PgHostGroup
+    {
+        c10::weak_intrusive_ptr<c10d::ProcessGroup> comm;
+        std::vector<int> ranks;
+    };
+
+    using HostCommunicator = std::variant<MpiHostGroup, PgHostGroup>;
+    void registerHostCommunicator(ncclComm_t comm, HostCommunicator hostComm, int size, int rank);
+    HostCommunicator lookupHostCommunicator(ncclComm_t comm) const;
+    std::unordered_map<ncclComm_t, HostCommunicator> mHostCommunicators;
 
     using ResourceEntry = std::pair<ResourceCleanupFunc, std::string>;
 
@@ -182,6 +217,9 @@ bool isNcclWindowSupportedForPlatform(int smVersion, bool isIntegrated, int nccl
 // and the current CUDA device is not in a known-unsupported platform/version set.
 bool isNcclWindowSupported();
 
+// NCCL 2.30.7 is the first public release supporting window registration during capture.
+bool isNcclWindowRegistrationCaptureSupported();
+
 //==============================================================================
 // NCCL Window Buffer Allocation
 //==============================================================================
@@ -234,9 +272,12 @@ public:
     // Eager requests only reuse unowned buffers. A request made during CUDA graph capture first
     // reuses buffers owned by that PyTorch graph memory pool, then may claim an unowned buffer for it.
     // Uses best-fit strategy: selects the smallest eligible buffer that meets the size requirement.
-    // New allocation/registration is prohibited during capture.
-    // Uses the supplied stream for capture detection, stream-scoped reuse eligibility, and allocation
-    // synchronization. Callers using a non-default stream must pass it explicitly.
+    // New allocation/registration during capture requires NCCL runtime 2.30.7+ and a graph-pool owner.
+    // Uses the supplied stream for capture detection and stream-scoped reuse eligibility.
+    // Callers using a non-default stream must pass it explicitly.
+    // Every rank of comm makes each request at the same point: a new allocation is collective, and
+    // the first request also changes hasRequestedBuffers(). A request that only some ranks make must
+    // run with allocation suppressed (setWindowAllocationSuppressed).
     NCCLWindowBuffer requestBuffer(ncclComm_t comm, size_t size, cudaStream_t stream = nullptr);
 
     // Select the allocation domain on this host thread. owner == -1 explicitly selects eager;
@@ -246,6 +287,11 @@ public:
     // therefore must be called at the same explicit lifecycle boundary on every rank. Buffers
     // still in use are returned when their deterministic tensor scope ends.
     void releaseGraphPoolOwner(int64_t owner);
+
+    // While set on this host thread, requestBuffer returns an invalid buffer without touching the
+    // pool, so callers fall back to plain memory. Used where ranks are not SPMD, such as PARALLEL
+    // autotuning. Returns the previous setting.
+    bool setWindowAllocationSuppressed(bool suppressed);
 
     // Search for a buffer by pointer. Returns an invalid buffer if not found.
     // This matches the UBManager.search_buffer() interface.
@@ -285,6 +331,13 @@ public:
     void endTensorLeaseScope(std::vector<c10::StorageImpl const*> const& outputStorages, int device,
         cudaStream_t stream, bool failed, std::optional<size_t> entryDepth = std::nullopt);
 
+    //! Release the leases of the calling thread's innermost scope on \p device on \p stream, as a
+    //! successful exit of that scope would, except those of \p keptStorages, which stay with the
+    //! scope. The scope stays open. Without an open scope, this releases nothing and logs a warning
+    //! the first time.
+    void releaseTensorLeaseScopeLeases(
+        std::vector<c10::StorageImpl const*> const& keptStorages, int device, cudaStream_t stream);
+
     // Destructor fallback. The lease ID prevents a late tensor destructor from releasing a newer
     // checkout of the same allocation. Fallback-released buffers are quarantined until communicator
     // teardown because destructor timing and stream identity are not rank-deterministic.
@@ -302,8 +355,30 @@ public:
     // Get the number of buffers allocated for a communicator
     size_t getBufferCount(ncclComm_t comm) const;
 
+    //! Whether this process has made a window request while NCCL windows are supported and allocation
+    //! is not suppressed on the calling thread, whatever the request's outcome. No tensor can hold a
+    //! window lease before the first such request. Every rank makes its requests at the same points
+    //! (see requestBuffer), so the answer changes at the same point on every rank. It never reverts.
+    bool hasRequestedBuffers() const noexcept;
+
     // Get the number of buffers in use for a communicator
     size_t getBufferInUseCount(ncclComm_t comm) const;
+
+    //! \brief Window buffers held on one device across all communicators.
+    //!
+    //! Sizes are as requested; ncclMemAlloc rounds each allocation up to its granularity.
+    struct DeviceUsage
+    {
+        size_t bufferCount{0}; //!< Buffers pooled on the device, checked out or not.
+        size_t totalBytes{0};  //!< Requested bytes of those buffers.
+        size_t inUseBytes{0};  //!< Requested bytes of the buffers currently checked out.
+    };
+
+    //! \brief Usage on `device`; all zero for a device with no buffers.
+    //!
+    //! Reads totals kept under their own lock, so it never waits for a window allocation or
+    //! registration in progress, which hold mMutex across collectives with other ranks.
+    DeviceUsage getDeviceUsage(int device) const;
 
     // Check if a communicator is valid (non-null)
     // Note: We don't track cleaned-up comms because NCCL can reuse memory addresses.
@@ -318,7 +393,11 @@ public:
 private:
     friend class NCCLWindowAllocatorTestAccess;
 
-    NCCLWindowAllocator() = default;
+    NCCLWindowAllocator()
+        : mCaptureRegistrationSupported(isNcclWindowRegistrationCaptureSupported())
+    {
+    }
+
     ~NCCLWindowAllocator() = default;
 
     // Allocate a new buffer and register it with NCCL as a window
@@ -348,7 +427,7 @@ private:
 
     // Drain the sticky CUDA error left by a failed symmetric allocation.
     static cudaError_t clearCudaErrorIfSymmetricAllocationFailed(
-        int localAllocOk, CudaGetLastErrorFunc getLastError = cudaGetLastError) noexcept;
+        bool localAllocOk, CudaGetLastErrorFunc getLastError = cudaGetLastError) noexcept;
 
     // Search for a buffer by pointer (assumes mMutex is already locked)
     NCCLWindowBuffer searchBufferLocked(ncclComm_t comm, void* ptr) const;
@@ -376,6 +455,11 @@ private:
         uint64_t releaseEpoch{0};
     };
 
+    // Keep mDeviceUsage in step with mBufferPool. Each assumes mMutex is already locked and takes mUsageMutex.
+    void addEntryUsageLocked(BufferEntry const& entry);
+    void removeEntryUsageLocked(BufferEntry const& entry);
+    void setInUseLocked(BufferEntry& entry, bool inUse);
+
     struct TensorLeaseScope;
 
     struct TensorLease
@@ -401,9 +485,14 @@ private:
     void quarantineTensorLeaseLocked(TensorLease const& tensorLease);
     void assertLifecycleWarning() const noexcept;
 
+    bool const mCaptureRegistrationSupported;
     mutable std::mutex mMutex;
     std::atomic_bool mSuppressLifecycleWarningAssertionsForTest{false};
+    std::atomic_bool mBufferRequested{false};
     std::unordered_map<ncclComm_t, std::vector<BufferEntry>> mBufferPool;
+    // Per-device totals of mBufferPool, guarded by mUsageMutex (taken after mMutex, never before it).
+    mutable std::mutex mUsageMutex;
+    std::unordered_map<int, DeviceUsage> mDeviceUsage;
     std::unordered_set<ncclComm_t> mRegisteredComms;
     // Smallest request size that is known to fail collectively for each communicator.
     // Requests below the recorded size may still succeed and already-pooled buffers are always
@@ -469,61 +558,6 @@ private:
     std::shared_ptr<ncclComm_t> mComm;
     NCCLWindowBuffer mBuffer;
 };
-
-// Creates a PyTorch tensor backed by an NCCL window buffer.
-// The tensor will automatically release the buffer back to the pool when destroyed.
-// This is analogous to torch_ext::create_userbuffers_tensor() but for NCCLWindowAllocator.
-inline std::pair<torch::Tensor, NCCLWindowBuffer> createNCCLWindowTensor(
-    std::shared_ptr<ncclComm_t> comm, at::IntArrayRef shape, torch::ScalarType dtype)
-{
-    // Calculate buffer size
-    int64_t buffer_size
-        = std::accumulate(shape.begin(), shape.end(), 1LL, std::multiplies<int64_t>()) * torch::elementSize(dtype);
-
-    // Calculate strides
-    std::vector<int64_t> strides_vec(shape.size());
-    if (!shape.empty())
-    {
-        strides_vec[shape.size() - 1] = 1;
-        for (int64_t i = static_cast<int64_t>(shape.size()) - 1; i >= 1; --i)
-        {
-            strides_vec[i - 1] = strides_vec[i] * shape[i];
-        }
-    }
-
-    // Request buffer from allocator
-    auto& allocator = NCCLWindowAllocator::getInstance();
-    NCCLWindowBuffer buffer;
-
-    if (!comm || !*comm)
-    {
-        TLLM_LOG_DEBUG("[createNCCLWindowTensor] null comm; returning invalid buffer");
-        return std::make_pair(torch::Tensor(), NCCLWindowBuffer());
-    }
-
-    // Expected resource failures, unknown capture state, and captures without a graph-pool owner
-    // return an invalid buffer so callers can use their existing unregistered fallback. Other
-    // programming errors must propagate instead of silently changing the collective implementation.
-    buffer = allocator.requestBuffer(*comm, buffer_size, at::cuda::getCurrentCUDAStream().stream());
-
-    // Defensive validation: ensure buffer is valid before proceeding
-    if (!buffer.isValid())
-    {
-        TLLM_LOG_DEBUG("[createNCCLWindowTensor] invalid buffer returned from requestBuffer; returning invalid buffer");
-        return std::make_pair(torch::Tensor(), NCCLWindowBuffer());
-    }
-
-    // Create custom deleter that releases the buffer
-    auto deleter = [comm, ptr = buffer.ptr, leaseId = buffer.leaseId](void*)
-    { NCCLWindowAllocator::getInstance().releaseBufferFromDestructor(*comm, ptr, leaseId); };
-
-    // Create tensor from the buffer
-    auto tensor = torch::from_blob(buffer.ptr, shape, strides_vec, deleter, torch::dtype(dtype).device(torch::kCUDA));
-    auto const device = tensor.get_device();
-    allocator.registerTensorLease(*comm, tensor.storage().unsafeGetStorageImpl(), buffer.ptr, buffer.leaseId, device);
-
-    return std::make_pair(tensor, buffer);
-}
 
 #endif // NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 0)
 

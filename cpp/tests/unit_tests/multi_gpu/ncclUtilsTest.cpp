@@ -23,7 +23,9 @@
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <gtest/gtest.h>
 #include <mutex>
 #include <nccl.h>
@@ -32,6 +34,7 @@
 #include <vector>
 
 #if ENABLE_MULTI_DEVICE && BUILD_PYT
+#include "tensorrt_llm/common/ncclTorchUtils.h"
 #include <torch/extension.h>
 #endif
 
@@ -52,6 +55,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(allocator.mMutex);
         allocator.recordSymmetricFailureLocked(comm, size);
+    }
+
+    static bool exchangeBufferRequested(NCCLWindowAllocator& allocator, bool requested)
+    {
+        return allocator.mBufferRequested.exchange(requested);
     }
 
     static cudaError_t clearCudaErrorIfSymmetricAllocationFailed(
@@ -98,6 +106,12 @@ public:
     {
         std::lock_guard<std::mutex> lock(allocator.mMutex);
         allocator.mLoggedFallbackWarnings.erase(comm);
+    }
+
+    //! Holds the allocator's main lock, as a window allocation or registration in progress does.
+    static std::unique_lock<std::mutex> holdAllocatorLock(NCCLWindowAllocator& allocator)
+    {
+        return std::unique_lock<std::mutex>(allocator.mMutex);
     }
 
     static void suppressLifecycleWarningAssertions(NCCLWindowAllocator& allocator, bool suppress)
@@ -188,6 +202,16 @@ TEST(NCCLWindowLifecycleAssertionTest, UnexpectedWarningIsFatal)
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
     ASSERT_DEATH(nccl_util::NCCLWindowAllocatorTestAccess::assertLifecycleWarning(allocator), "");
 }
+
+TEST(NCCLWindowLifecycleAssertionTest, UnscopedLeaseReleaseIsFatal)
+{
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    {
+        ExpectedLifecycleWarning const expectedWarning{allocator};
+        allocator.releaseTensorLeaseScopeLeases({}, 0, nullptr);
+    }
+    ASSERT_DEATH(allocator.releaseTensorLeaseScopeLeases({}, 0, nullptr), "");
+}
 #endif
 
 TEST(NCCLWindowAllocatorWarningTest, FallbackWarningsAreLatchedIndependentlyPerCommunicator)
@@ -214,19 +238,18 @@ TEST(NCCLWindowAllocatorWarningTest, FallbackWarningsAreLatchedIndependentlyPerC
 #endif
 }
 
-TEST(NCCLWindowSupportTest, RuntimeVersionAndGB10Gate)
+TEST(NCCLWindowAllocatorUsageTest, UsageIsReadWithoutWaitingForAnAllocationInProgress)
 {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 0)
-    EXPECT_FALSE(nccl_util::isNcclWindowSupportedForPlatform(121, true, NCCL_VERSION(2, 27, 9)));
-    EXPECT_FALSE(nccl_util::isNcclWindowSupportedForPlatform(121, true, NCCL_VERSION(2, 29, 2)));
-    EXPECT_FALSE(nccl_util::isNcclWindowSupportedForPlatform(121, true, NCCL_VERSION(2, 30, 3)));
-
-    EXPECT_TRUE(nccl_util::isNcclWindowSupportedForPlatform(121, true, NCCL_VERSION(2, 30, 4)));
-    EXPECT_TRUE(nccl_util::isNcclWindowSupportedForPlatform(121, false, NCCL_VERSION(2, 29, 2)));
-    EXPECT_TRUE(nccl_util::isNcclWindowSupportedForPlatform(120, true, NCCL_VERSION(2, 29, 2)));
-    EXPECT_TRUE(nccl_util::isNcclWindowSupportedForPlatform(100, false, NCCL_VERSION(2, 29, 2)));
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    auto lock = nccl_util::NCCLWindowAllocatorTestAccess::holdAllocatorLock(allocator);
+    auto reading = std::async(std::launch::async, [&allocator] { return allocator.getDeviceUsage(0); });
+    bool const returned = reading.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    lock.unlock();
+    reading.wait();
+    EXPECT_TRUE(returned) << "getDeviceUsage waited for the allocator lock";
 #else
-    GTEST_SKIP() << "NCCL window buffers are not compiled in";
+    GTEST_SKIP() << "NCCL window buffers need NCCL 2.28";
 #endif
 }
 
@@ -394,6 +417,17 @@ TEST_F(NcclCommResourceManagerTest, ResourceCount)
 // NCCLWindowAllocator Tests
 //==============================================================================
 
+// Allocator tests need the same membership and rank order for host consensus.
+std::shared_ptr<ncclComm_t> createWindowComm(ncclComm_t parentComm, int color, int key)
+{
+    auto comm = createSplitComm(parentComm, color, key);
+    // These fixtures split all world ranks with the same color and preserve rank order.
+    std::vector<int> ranks(mpi::MpiComm::world().getSize());
+    std::iota(ranks.begin(), ranks.end(), 0);
+    nccl_util::registerHostCommunicator(*comm, mpi::MpiComm::world(), ranks);
+    return comm;
+}
+
 class NCCLWindowAllocatorTest : public ::testing::Test
 {
 protected:
@@ -445,6 +479,28 @@ protected:
     std::shared_ptr<ncclComm_t> mComm;
 };
 
+TEST_F(NCCLWindowAllocatorTest, HostConsensusBorrowsCommunicators)
+{
+    auto comm = createSplitComm(*mComm, 0, mRank);
+    EXPECT_ANY_THROW(nccl_util::hostAllTrue(*comm, true));
+    auto host = mpi::MpiComm::world().split(0, mRank);
+    std::vector<int> ranks(mWorldSize);
+    std::iota(ranks.begin(), ranks.end(), 0);
+    nccl_util::registerHostCommunicator(*comm, host, ranks);
+    EXPECT_EQ(comm.use_count(), 1);
+    EXPECT_TRUE(nccl_util::hostAllTrue(*comm, true));
+    EXPECT_FALSE(nccl_util::hostAllTrue(*comm, mRank != 0));
+    nccl_util::NcclCommResourceManager::getInstance().cleanupResources(*comm);
+    EXPECT_ANY_THROW(nccl_util::hostAllTrue(*comm, true));
+    EXPECT_EQ(host.getSize(), mWorldSize);
+    nccl_util::registerHostCommunicator(*comm, host, ranks);
+    EXPECT_TRUE(nccl_util::hostAllTrue(*comm, true));
+    std::weak_ptr<ncclComm_t> weakComm = comm;
+    comm.reset();
+    EXPECT_TRUE(weakComm.expired());
+    EXPECT_EQ(host.getRank(), mRank);
+}
+
 TEST_F(NCCLWindowAllocatorTest, BasicAllocation)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
@@ -467,10 +523,48 @@ TEST_F(NCCLWindowAllocatorTest, BasicAllocation)
     allocator.releaseBuffer(*mComm, buffer.ptr);
 }
 
+TEST_F(NCCLWindowAllocatorTest, RequestedBuffersFollowUnsuppressedRequests)
+{
+    using Access = nccl_util::NCCLWindowAllocatorTestAccess;
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    auto const testComm = createWindowComm(*mComm, 0, mRank);
+    size_t constexpr kBufferSize = 4 * 1024;
+
+    // The flag is process-wide: start from an unrequested state and restore it on every exit.
+    struct RestoreRequested
+    {
+        nccl_util::NCCLWindowAllocator& allocator;
+        bool requested;
+
+        ~RestoreRequested()
+        {
+            Access::exchangeBufferRequested(allocator, requested);
+        }
+    } const restore{allocator, Access::exchangeBufferRequested(allocator, false)};
+
+    // Suppressed sections are not SPMD, so their requests are not recorded.
+    bool const previouslySuppressed = allocator.setWindowAllocationSuppressed(true);
+    EXPECT_FALSE(allocator.requestBuffer(*testComm, kBufferSize).isValid());
+    allocator.setWindowAllocationSuppressed(previouslySuppressed);
+    EXPECT_FALSE(allocator.hasRequestedBuffers());
+
+    auto const buffer = allocator.requestBuffer(*testComm, kBufferSize);
+    ASSERT_TRUE(buffer.isValid());
+    EXPECT_TRUE(allocator.hasRequestedBuffers());
+    allocator.releaseBuffer(*testComm, buffer.ptr);
+    EXPECT_TRUE(allocator.hasRequestedBuffers());
+
+    // A request that gets no buffer is recorded too: every rank makes it.
+    Access::exchangeBufferRequested(allocator, false);
+    Access::recordSymmetricFailure(allocator, *testComm, 2 * kBufferSize);
+    EXPECT_FALSE(allocator.requestBuffer(*testComm, 2 * kBufferSize).isValid());
+    EXPECT_TRUE(allocator.hasRequestedBuffers());
+}
+
 TEST_F(NCCLWindowAllocatorTest, ExplicitStreamAllocationAndCapture)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
-    auto const testComm = createSplitComm(*mComm, 0, mRank);
+    auto const testComm = createWindowComm(*mComm, 0, mRank);
     tr::CudaStream const stream;
     size_t constexpr kBufferSize = 4 * 1024;
     int64_t constexpr kOwner = 505;
@@ -485,9 +579,15 @@ TEST_F(NCCLWindowAllocatorTest, ExplicitStreamAllocationAndCapture)
     nccl_util::NCCLWindowBuffer newBuffer;
     EXPECT_NO_THROW(reusedBuffer = allocator.requestBuffer(*testComm, kBufferSize, stream.get()));
     {
-        // Registration is prohibited during capture, so the larger request uses the unregistered fallback.
-        ExpectedLifecycleWarning const expectedWarning{allocator};
-        EXPECT_NO_THROW(newBuffer = allocator.requestBuffer(*testComm, kBufferSize * 2, stream.get()));
+        if (nccl_util::isNcclWindowRegistrationCaptureSupported())
+        {
+            EXPECT_NO_THROW(newBuffer = allocator.requestBuffer(*testComm, kBufferSize * 2, stream.get()));
+        }
+        else
+        {
+            ExpectedLifecycleWarning const expectedWarning{allocator};
+            EXPECT_NO_THROW(newBuffer = allocator.requestBuffer(*testComm, kBufferSize * 2, stream.get()));
+        }
     }
     allocator.setGraphPoolOwner(-1);
     cudaGraph_t graph = nullptr;
@@ -499,13 +599,44 @@ TEST_F(NCCLWindowAllocatorTest, ExplicitStreamAllocationAndCapture)
 
     EXPECT_TRUE(reusedBuffer.isValid());
     EXPECT_EQ(reusedBuffer.ptr, buffer.ptr);
-    EXPECT_FALSE(newBuffer.isValid());
-    EXPECT_EQ(allocator.getBufferCount(*testComm), 1);
+    bool const captureSupported = nccl_util::isNcclWindowRegistrationCaptureSupported();
+    EXPECT_EQ(newBuffer.isValid(), captureSupported);
+    EXPECT_EQ(allocator.getBufferCount(*testComm), captureSupported ? 2 : 1);
     allocator.releaseBuffer(*testComm, reusedBuffer.ptr);
+    allocator.releaseBuffer(*testComm, newBuffer.ptr);
     allocator.releaseGraphPoolOwner(kOwner);
 
     nccl_util::ScopedNCCLWindowBuffer const scopedBuffer(testComm, kBufferSize * 2, stream.get());
     EXPECT_TRUE(scopedBuffer.getBuffer().isValid());
+}
+
+TEST_F(NCCLWindowAllocatorTest, DeviceUsageFollowsTheBufferPool)
+{
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    int device = 0;
+    TLLM_CUDA_CHECK(cudaGetDevice(&device));
+    auto const before = allocator.getDeviceUsage(device);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
+    size_t constexpr kBufferSize = 256 * 1024;
+
+    auto buffer = allocator.requestBuffer(*testComm, kBufferSize);
+    ASSERT_TRUE(buffer.isValid());
+    auto const held = allocator.getDeviceUsage(device);
+    EXPECT_EQ(held.bufferCount, before.bufferCount + 1);
+    EXPECT_EQ(held.totalBytes, before.totalBytes + kBufferSize);
+    EXPECT_EQ(held.inUseBytes, before.inUseBytes + kBufferSize);
+
+    allocator.releaseBuffer(*testComm, buffer.ptr);
+    auto const pooled = allocator.getDeviceUsage(device);
+    EXPECT_EQ(pooled.bufferCount, before.bufferCount + 1);
+    EXPECT_EQ(pooled.totalBytes, before.totalBytes + kBufferSize);
+    EXPECT_EQ(pooled.inUseBytes, before.inUseBytes);
+
+    testComm.reset();
+    auto const after = allocator.getDeviceUsage(device);
+    EXPECT_EQ(after.bufferCount, before.bufferCount);
+    EXPECT_EQ(after.totalBytes, before.totalBytes);
+    EXPECT_EQ(after.inUseBytes, before.inUseBytes);
 }
 
 TEST_F(NCCLWindowAllocatorTest, BufferReuse)
@@ -655,7 +786,7 @@ TEST_F(NCCLWindowAllocatorTest, BestFitReuse)
 TEST_F(NCCLWindowAllocatorTest, FailureCacheIsSizeAwareForNewAllocations)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
-    auto testComm = createSplitComm(*mComm, 0, mRank);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
 
     constexpr size_t failureSize = 1024 * 1024;
     nccl_util::NCCLWindowAllocatorTestAccess::recordSymmetricFailure(allocator, *testComm, failureSize);
@@ -675,7 +806,7 @@ TEST_F(NCCLWindowAllocatorTest, FailureCacheIsSizeAwareForNewAllocations)
 TEST_F(NCCLWindowAllocatorTest, FailureCacheDoesNotDisableReusableBuffers)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
-    auto testComm = createSplitComm(*mComm, 0, mRank);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
 
     auto buffer1MB = allocator.requestBuffer(*testComm, 1024 * 1024);
     ASSERT_TRUE(buffer1MB.isValid());
@@ -700,7 +831,7 @@ TEST_F(NCCLWindowAllocatorTest, FailureCacheDoesNotDisableReusableBuffers)
 TEST_F(NCCLWindowAllocatorTest, FailureCachePreservesCaptureFallbackAndReuse)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
-    auto testComm = createSplitComm(*mComm, 0, mRank);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
     constexpr size_t kBufferSize = 512 * 1024;
     constexpr int64_t kOwner = 404;
     auto const captureStream = at::cuda::getStreamFromPool();
@@ -750,7 +881,7 @@ TEST_F(NCCLWindowAllocatorTest, FailureCachePreservesCaptureFallbackAndReuse)
 TEST_F(NCCLWindowAllocatorTest, FailureCacheKeepsSmallestFailureSize)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
-    auto testComm = createSplitComm(*mComm, 0, mRank);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
 
     nccl_util::NCCLWindowAllocatorTestAccess::recordSymmetricFailure(allocator, *testComm, 2 * 1024 * 1024);
     nccl_util::NCCLWindowAllocatorTestAccess::recordSymmetricFailure(allocator, *testComm, 1024 * 1024);
@@ -942,7 +1073,7 @@ TEST_F(NCCLWindowAllocatorTest, CleanupOnCommDestroy)
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
     // Create a separate comm using split for this test
-    auto testComm = createSplitComm(*mComm, 0, mRank);
+    auto testComm = createWindowComm(*mComm, 0, mRank);
 
     // Store the raw comm value before destruction
     ncclComm_t rawComm = *testComm;
@@ -999,8 +1130,8 @@ TEST_F(NCCLWindowAllocatorTest, MultipleComms)
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
     // Create two different communicators using split (different colors)
-    auto comm1 = createSplitComm(*mComm, 0, mRank);
-    auto comm2 = createSplitComm(*mComm, 1, mRank);
+    auto comm1 = createWindowComm(*mComm, 0, mRank);
+    auto comm2 = createWindowComm(*mComm, 1, mRank);
 
     const size_t bufferSize = 4 * 1024;
 
@@ -1121,7 +1252,7 @@ TEST_F(CreateNCCLWindowTensorTest, CurrentStreamCapture)
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
     ExpectedLifecycleWarning const expectedWarning{allocator};
     allocator.setGraphPoolOwner(-1);
-    auto const testComm = createSplitComm(*mComm, 0, mRank);
+    auto const testComm = createWindowComm(*mComm, 0, mRank);
     auto const stream = at::cuda::getStreamFromPool();
     c10::cuda::CUDAStreamGuard const streamGuard(stream);
 
@@ -1344,6 +1475,62 @@ TEST_F(CreateNCCLWindowTensorTest, TensorLeaseScopeReleasesTemporariesAndEscapes
     EXPECT_TRUE(
         nccl_util::NCCLWindowAllocatorTestAccess::isReusableOnStream(allocator, *mComm, temporaryBuffer.ptr, stream));
     EXPECT_TRUE(allocator.releaseTensorBuffer(output.storage().unsafeGetStorageImpl(), stream));
+}
+
+TEST_F(CreateNCCLWindowTensorTest, ScopeLeaseReleaseKeepsScopeAndKeptStorages)
+{
+    using nccl_util::createNCCLWindowTensor;
+
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    int const device = at::cuda::current_device();
+    cudaStream_t const stream = at::cuda::getCurrentCUDAStream();
+    std::vector<int64_t> shape = {16, 16};
+
+    allocator.beginTensorLeaseScope({}, device);
+    nccl_util::NCCLWindowBuffer temporaryBuffer;
+    {
+        auto [temporary, buffer] = createNCCLWindowTensor(mComm, shape, torch::kFloat32);
+        temporaryBuffer = buffer;
+        ASSERT_TRUE(temporaryBuffer.isValid());
+    }
+    auto [live, liveBuffer] = createNCCLWindowTensor(mComm, shape, torch::kFloat32);
+    auto [output, outputBuffer] = createNCCLWindowTensor(mComm, shape, torch::kFloat32);
+    ASSERT_TRUE(liveBuffer.isValid());
+    ASSERT_TRUE(outputBuffer.isValid());
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 3);
+
+    // As at a successful scope exit, the dead temporary and the live tensor that is not kept become
+    // reusable on the stream. The kept output stays with the scope, which stays open.
+    allocator.releaseTensorLeaseScopeLeases({output.storage().unsafeGetStorageImpl()}, device, stream);
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 1);
+    EXPECT_TRUE(
+        nccl_util::NCCLWindowAllocatorTestAccess::isReusableOnStream(allocator, *mComm, temporaryBuffer.ptr, stream));
+    EXPECT_TRUE(
+        nccl_util::NCCLWindowAllocatorTestAccess::isReusableOnStream(allocator, *mComm, liveBuffer.ptr, stream));
+
+    allocator.endTensorLeaseScope({}, device, stream, false);
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 0);
+    EXPECT_TRUE(
+        nccl_util::NCCLWindowAllocatorTestAccess::isReusableOnStream(allocator, *mComm, outputBuffer.ptr, stream));
+}
+
+TEST_F(CreateNCCLWindowTensorTest, ScopeLeaseReleaseWithoutScopeReleasesNothing)
+{
+    using nccl_util::createNCCLWindowTensor;
+
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    ExpectedLifecycleWarning const expectedWarning{allocator};
+    int const device = at::cuda::current_device();
+    cudaStream_t const stream = at::cuda::getCurrentCUDAStream();
+    auto [tensor, buffer] = createNCCLWindowTensor(mComm, {16, 16}, torch::kFloat32);
+    ASSERT_TRUE(buffer.isValid());
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 1);
+
+    // No scope is open, so the unscoped lease stays in use.
+    allocator.releaseTensorLeaseScopeLeases({}, device, stream);
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 1);
+    releaseTensor(tensor);
+    EXPECT_EQ(allocator.getBufferInUseCount(*mComm), 0);
 }
 
 TEST_F(CreateNCCLWindowTensorTest, AuxiliaryStreamTensorJoinsCurrentThreadScope)

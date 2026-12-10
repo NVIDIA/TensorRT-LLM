@@ -41,6 +41,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LogprobMode, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import UNSEEDED_OFFSET_BASE
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
@@ -54,7 +55,7 @@ FAST_PARAMS = dict(temperature=0.8, top_k=50, top_p=0.9)
 
 @dataclass
 class _Request:
-    """Exposes exactly what the tier predicates and admission read."""
+    """Exposes exactly what the tier predicates, admission and seeding read."""
 
     sampling_config: SamplingConfig
     py_request_id: int = 0
@@ -71,9 +72,14 @@ class _Request:
     py_logits_post_processors: Any = None
     py_guided_decoding_params: Any = None
     py_embedding_bias: Any = None
+    py_draft_tokens: Any = None
+    num_tokens: int = 1
 
     def get_beam_width_by_iter(self, for_next_iteration: bool = False) -> int:
         return self.sampling_config.beam_width
+
+    def get_num_tokens(self, beam: int) -> int:
+        return self.num_tokens
 
 
 def make_request(sampling: dict[str, Any] | None = None, **attrs: Any) -> LlmRequest:
@@ -104,6 +110,7 @@ class _Sampler(TorchSampler):
         self._in_graph_request_ids = []
         self._current_sample_type = SampleType.FULL
         self._fast_params = None
+        self._staged_batch = None
 
     def admit(self, *requests: LlmRequest) -> None:
         """Resolve the live requests' params into their slots, as admission does."""
@@ -158,6 +165,53 @@ class TestTierSelection:
         # the least capable request's.
         batch = [make_request(), make_request(py_min_length=50), make_request()]
         assert sample_type(sampler, batch) is SampleType.FULL
+
+    def test_per_request_verdict_is_computed_once(self, sampler):
+        # Whether a request fits the fast tier depends on parameters fixed at
+        # admission, so the batch loop must not redo the checks every step.
+        request = make_request()
+        assert sample_type(sampler, [request]) is SampleType.FAST
+        assert request.py_fast_path_ok is True
+
+        def fail(req):
+            raise AssertionError("verdict recomputed")
+
+        sampler._request_fast_path_ok = fail
+        assert sampler.get_sample_type([request]) is SampleType.FAST
+
+    def test_disqualified_request_keeps_its_verdict(self, sampler):
+        request = make_request(py_min_length=50)
+        assert sample_type(sampler, [request]) is SampleType.FULL
+        assert request.py_fast_path_ok is False
+
+    def test_real_request_with_min_tokens_starts_unjudged_and_is_full(self, sampler):
+        # A real request carries no verdict until the sampler decides, so min_tokens (which bans
+        # EOS until the request is long enough) keeps it off the fast tier from its first step.
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=8,
+            input_tokens=[1, 2, 3],
+            sampling_config=SamplingConfig(
+                SamplingParams(**FAST_PARAMS, min_tokens=4)._get_sampling_config()
+            ),
+            seq_slot=0,
+            is_streaming=False,
+        )
+        assert request.py_fast_path_ok is None
+        assert request.py_min_length
+        assert sample_type(sampler, [request]) is SampleType.FULL
+        assert request.py_fast_path_ok is False
+
+    def test_live_request_after_padding_dummy_is_full(self, sampler):
+        # Dummies must be a trailing run: the live rows are read back as the
+        # leading prefix of the batch.
+        live = make_request(py_request_id=1, py_seq_slot=1)
+        dummy = make_request(py_request_id=2, py_seq_slot=None, is_dummy=True)
+        sampler.admit(live)
+        scheduled = SimpleNamespace(generation_requests=[dummy, live], num_context_requests=0)
+        assert sampler.resolve_in_graph_sample_type(scheduled) is SampleType.FULL
+        scheduled = SimpleNamespace(generation_requests=[live, dummy], num_context_requests=0)
+        assert sampler.resolve_in_graph_sample_type(scheduled) is SampleType.FAST
 
     def test_stop_words_stay_fast(self, sampler):
         # Stop words only decide when a request finishes, which still runs after
@@ -251,6 +305,100 @@ class TestStaging:
         assert sampler._in_graph_dest_indices[:2].tolist() == [6, 1]
         assert sampler._in_graph_request_ids == [7, 8]
 
+    def test_repeated_batch_is_not_restaged_but_seeds_advance(self, sampler):
+        # A steady decode batch restages the same requests every step; only the
+        # Philox offsets move.
+        batch = self._batch(
+            make_request(py_request_id=1, py_seq_slot=3),
+            make_request(py_request_id=2, py_seq_slot=5),
+        )
+        self._stage(sampler, batch, SampleType.FAST)
+        first_offsets = sampler._fast_params.offset[:2].tolist()
+        calls = []
+        original = sampler.stage_fast_sampling_params
+        sampler.stage_fast_sampling_params = lambda *a, **k: (calls.append(1), original(*a, **k))
+
+        self._stage(sampler, batch, SampleType.FAST)
+
+        assert calls == []
+        assert sampler._in_graph_staged
+        assert sampler._in_graph_request_ids == [1, 2]
+        assert sampler._in_graph_dest_indices[:2].tolist() == [3, 5]
+        assert sampler._fast_params.offset[:2].tolist() == [o + 2 for o in first_offsets]
+
+    def test_staged_batch_records_what_the_readback_needs(self, sampler):
+        live = [
+            make_request(py_request_id=1, py_seq_slot=3),
+            make_request(py_request_id=2, py_seq_slot=5),
+        ]
+        dummy = make_request(py_request_id=99, py_seq_slot=None, is_dummy=True)
+        self._stage(sampler, self._batch(*live, dummy), SampleType.FAST)
+
+        staged = sampler._staged_batch
+        assert staged.requests == [*live, dummy]
+        assert staged.live_requests == live
+        assert staged.live_request_ids == [1, 2]
+        assert staged.live_seq_slots_host.tolist() == [3, 5]
+        assert staged.live_seq_slots_host.dtype == torch.int32
+        assert staged.single_step_greedy
+
+    def test_releasing_a_staged_request_drops_the_staged_batch(self, sampler):
+        """A finished request of the staged batch is released: the batch can never be reused, and
+        keeping it would keep the request alive. Releasing any other request keeps it."""
+        sampler._finish_reasons_handler = SimpleNamespace(release_request=lambda request: None)
+        live = [
+            make_request(py_request_id=1, py_seq_slot=3),
+            make_request(py_request_id=2, py_seq_slot=5),
+        ]
+        self._stage(sampler, self._batch(*live), SampleType.FAST)
+
+        sampler.release_request(make_request(py_request_id=7, py_seq_slot=6))
+        assert sampler._staged_batch is not None
+        sampler.release_request(live[1])
+        assert sampler._staged_batch is None
+
+    def test_multi_token_stop_words_need_the_finish_reason_kernel(self, sampler):
+        batch = self._batch(
+            make_request(py_request_id=1, py_seq_slot=3),
+            make_request(py_request_id=2, py_seq_slot=5, py_stop_words_list=[[13, 14]]),
+        )
+        self._stage(sampler, batch, SampleType.FAST)
+        assert not sampler._staged_batch.single_step_greedy
+
+    @pytest.mark.parametrize(
+        "second",
+        [
+            pytest.param([(1, 3), (9, 5)], id="new_request_same_slot"),
+            pytest.param([(1, 3), (2, 6)], id="request_moved_slot"),
+            pytest.param([(1, 3)], id="request_left"),
+        ],
+    )
+    def test_changed_batch_is_restaged(self, sampler, second):
+        first = self._batch(
+            make_request(py_request_id=1, py_seq_slot=3),
+            make_request(py_request_id=2, py_seq_slot=5),
+        )
+        self._stage(sampler, first, SampleType.FAST)
+        batch = self._batch(*[make_request(py_request_id=i, py_seq_slot=s) for i, s in second])
+        self._stage(sampler, batch, SampleType.FAST)
+
+        assert sampler._in_graph_rows == len(second)
+        assert sampler._in_graph_request_ids == [i for i, _ in second]
+        assert sampler._in_graph_dest_indices[: len(second)].tolist() == [s for _, s in second]
+
+    def test_direct_param_staging_invalidates_the_repeat_shortcut(self, sampler):
+        # stage_fast_sampling_params overwrites the buffers, so a later identical
+        # batch has to write them again.
+        batch = self._batch(make_request(py_request_id=1, py_seq_slot=3))
+        self._stage(sampler, batch, SampleType.FAST)
+        other = make_request(dict(temperature=0.5, top_p=0.7), py_request_id=4, py_seq_slot=6)
+        sampler.admit(other)
+        sampler.stage_fast_sampling_params([other], slots_per_row=[6], live_rows=1)
+        assert sampler._fast_params.temperature[:1].tolist() == pytest.approx([0.5])
+
+        self._stage(sampler, batch, SampleType.FAST)
+        assert sampler._fast_params.temperature[:1].tolist() == pytest.approx([0.8])
+
     def test_staging_a_full_batch_clears_previous_state(self, sampler):
         # Otherwise a FULL step would be sampled against the previous batch's
         # destinations, writing its tokens into another request's slot.
@@ -320,3 +468,21 @@ class TestStaging:
         after = sampler._seed_manager._offsets
         moved = [s for s in range(self.MAX_SEQUENCES) if after[s] != before[s]]
         assert moved == [0], f"only the live slot may advance, but {moved} did"
+
+    def test_seeded_stream_starts_at_the_sequence_position(self, sampler):
+        # The row samples the token at index get_num_tokens(0), so a request
+        # resumed from a prefix with the same seed draws what the uninterrupted
+        # request drew at each position.
+        seeded = make_request(
+            sampling={**FAST_PARAMS, "seed": 7}, py_request_id=1, py_seq_slot=0, num_tokens=20
+        )
+        unseeded = make_request(py_request_id=2, py_seq_slot=1, num_tokens=20)
+        batch = self._batch(seeded, unseeded)
+
+        self._stage(sampler, batch, SampleType.FAST)
+        first = sampler._fast_params.offset[:2].tolist()
+        self._stage(sampler, batch, SampleType.FAST)
+        second = sampler._fast_params.offset[:2].tolist()
+
+        assert [first[0], second[0]] == [20, 21]
+        assert [first[1], second[1]] == [UNSEEDED_OFFSET_BASE, UNSEEDED_OFFSET_BASE + 1]

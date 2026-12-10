@@ -99,8 +99,8 @@ def stages_by_yaml_stem(stages: dict[str, Stage]) -> dict[str, list[tuple[str, S
 
 
 def is_perf_stem(stem: str) -> bool:
-    """Return whether a test-db stem belongs to perf or perf-sanity."""
-    return stem == "l0_perf" or "perf_sanity" in stem
+    """Return whether a test-db stem belongs to perf-sanity."""
+    return "perf_sanity" in stem
 
 
 def iter_diff_changes(diff: str) -> Iterator[tuple[str, str]]:
@@ -279,8 +279,10 @@ def iter_diff_pre_image(diff: str) -> Iterator[tuple[str, str]]:
 def lookup_ids_into_block_filters(
     yaml_index: YAMLIndex,
     test_ids: Iterable[str],
+    *,
+    per_context: bool = False,
 ) -> tuple[dict[tuple[str, int], dict[str, set[str]]], list[str]]:
-    """Resolve test ids via `find_match_for_waive`; return (block_filters, misses).
+    """Resolve test ids via `find_matches_for_waive`; return (block_filters, misses).
 
     Each id is added to its matched level's identifier set per affected
     block, so `write_filtered_test_db`'s `-k` keyword guard re-checks
@@ -289,12 +291,10 @@ def lookup_ids_into_block_filters(
     block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
     misses: list[str] = []
     for tid in test_ids:
-        match = yaml_index.find_match_for_waive(tid)
-        if match is None:
+        matches = yaml_index.find_matches_for_waive(tid, per_context=per_context)
+        if not matches:
             misses.append(tid)
-            continue
-        level, blocks = match
-        for block in blocks:
+        for block, level in matches:
             key = (block.yaml_stem, block.block_index)
             block_filters.setdefault(key, {}).setdefault(level, set()).add(tid)
     return block_filters, misses

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,13 +24,19 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from functools import wraps
+from typing import Any
 
+import aiohttp
 import openai
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
+from defs.common import single_host_ucx_env
+from defs.trt_test_alternative import cleanup_process_tree
+from test_common.disagg_timeout import ReadinessBudget
 
 from tensorrt_llm.logger import logger
 
@@ -39,6 +45,27 @@ HEARTBEAT_INTERVAL = 1
 INACTIVE_TIMEOUT = 2
 # Check cluster status with a larger interval than inactive timeout to avoid flaky tests
 CHECK_STATUS_INTERVAL = 3
+
+# Default readiness budget for disaggregated test clusters when the caller does
+# not pass an explicit timeout. Co-located workers use isolated FlashInfer JIT
+# workspaces and can compile `sampling`, `fmha_gen`, and CuTe DSL kernels from
+# cold caches; callers pass `processes` to `wait_for_disagg_server_ready` so
+# crashed workers still fail fast instead of waiting out the full budget.
+DEFAULT_SERVER_START_TIMEOUT = 900
+
+
+def resolve_server_start_timeout(
+    config: dict, server_start_timeout: int | None, sm_version: int | None = None
+) -> int:
+    """Return the readiness budget for a disagg config.
+
+    An explicit ``server_start_timeout`` wins; otherwise returns
+    ``DEFAULT_SERVER_START_TIMEOUT``.
+    """
+    del config, sm_version
+    if server_start_timeout is not None:
+        return server_start_timeout
+    return DEFAULT_SERVER_START_TIMEOUT
 
 
 class ProcessWrapper:
@@ -94,6 +121,8 @@ def _run_worker(
     save_log=False,
     env=None,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Run a worker process (context or generation).
 
@@ -105,9 +134,11 @@ def _run_worker(
         work_dir: Working directory for config files
         device: CUDA device ID (-1 for default)
         save_log: Whether to save logs to file
-        env: Environment variables for the subprocess
+        env: Environment variables for the subprocess. single_host_ucx_env()
+            replaces its UCX_TLS and UCX_NET_DEVICES.
         worker_index: Index used for log/config filenames (avoids collisions when
             multiple workers share port=0)
+        startup_budget: Loading deadline for the optional worker startup probe.
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -140,6 +171,13 @@ def _run_worker(
         # (nvbugs/6888251). Tests only need the tier to exist, so use 4 KiB
         # pages unless the caller asks for THP.
         env.setdefault("TLLM_KV_CACHE_MANAGER_V2_THP", "0")
+        # Every worker started here serves on localhost, so its UCX peers all
+        # run on this host.
+        env.update(single_host_ucx_env())
+        if device != -1:
+            env["CUDA_VISIBLE_DEVICES"] = str(device)
+        if startup_budget is not None:
+            startup_budget.require_worker_startup_events(env)
         log_file = None
         log_path = None
         # WAR for QA env (pytest --capture=tee-sys): sys.stdout/sys.stderr lack
@@ -152,10 +190,8 @@ def _run_worker(
             log_file = open(log_path, "w+")
             stdout = log_file
             stderr = log_file
-        if device != -1:
-            env["CUDA_VISIBLE_DEVICES"] = str(device)
         return ProcessWrapper(
-            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr),
+            subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
             log_file=log_file,
             log_path=log_path,
             port=port,
@@ -171,6 +207,8 @@ def run_ctx_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a context worker with service discovery.
 
@@ -186,6 +224,7 @@ def run_ctx_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -198,6 +237,8 @@ def run_gen_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a generation worker with service discovery.
 
@@ -213,10 +254,13 @@ def run_gen_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
-def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, env=None, cwd=None):
+def run_disagg_server(
+    disagg_cluster_config, work_dir, port=0, save_log=False, env=None, cwd=None, report_addr=None
+):
     """Launch the disaggregated server.
 
     Args:
@@ -225,6 +269,8 @@ def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, e
         port: Port number
         save_log: Whether to save logs to file
         env: Environment variables for the subprocess
+        report_addr: If set, passed as --report_addr: the server writes the
+            host:port it bound to this file (read it with wait_for_reported_addr)
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -234,6 +280,8 @@ def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, e
     with open(disagg_server_config_path, "w+") as f:
         yaml.dump(disagg_cluster_config, f)
     cmds = ["trtllm-serve", "disaggregated", "-c", disagg_server_config_path]
+    if report_addr:
+        cmds += ["--report_addr", report_addr]
     log_file = None
     log_path = None
     # See WAR rationale in _run_worker above (nvbugs/5821433).
@@ -244,11 +292,15 @@ def run_disagg_server(disagg_cluster_config, work_dir, port=0, save_log=False, e
         log_file = open(log_path, "w+")
         stdout = log_file
         stderr = log_file
-    p = subprocess.Popen(cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd)
+    p = subprocess.Popen(
+        cmds, env=env, stdout=stdout, stderr=stderr, cwd=cwd, start_new_session=True
+    )
     return ProcessWrapper(p, log_file=log_file, log_path=log_path, port=port)
 
 
-async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_gen_workers=-1):
+async def _wait_for_disagg_server_status(
+    port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout: float = 5
+):
     """Check disagg server status via /cluster_info endpoint.
 
     Args:
@@ -256,15 +308,18 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         ready: Whether to check is_ready flag
         min_ctx_workers: Minimum context workers (-1 to skip check)
         min_gen_workers: Minimum generation workers (-1 to skip check)
+        request_timeout: HTTP request timeout in seconds
 
     Returns:
         bool: True if all conditions are met
     """
     try:
-        info_resp = requests.get(f"http://localhost:{port}/cluster_info", timeout=5)
-        if info_resp.status_code != 200:
-            return False
-        info = info_resp.json()
+        client_timeout = aiohttp.ClientTimeout(total=request_timeout)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.get(f"http://localhost:{port}/cluster_info") as info_resp:
+                if info_resp.status != 200:
+                    return False
+                info = await info_resp.json()
 
         if ready and not info.get("is_ready", False):
             return False
@@ -285,20 +340,67 @@ async def _wait_for_disagg_server_status(port, ready, min_ctx_workers=-1, min_ge
         return False
 
 
-async def wait_for_disagg_server_ready(port, timeout=300):
-    """Wait for disagg server to be ready."""
+async def _poll_disagg_server(
+    port: int,
+    *,
+    ready: bool,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        for proc_wrapper in processes or ():
+            proc = (
+                proc_wrapper.process if isinstance(proc_wrapper, ProcessWrapper) else proc_wrapper
+            )
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"Process {proc.pid} exited early with code {proc.returncode} "
+                    f"while waiting for disagg server on port {port}"
+                )
+        if await _wait_for_disagg_server_status(
+            port,
+            ready,
+            min_ctx_workers=min_ctx_workers,
+            min_gen_workers=min_gen_workers,
+            request_timeout=min(5.0, remaining),
+        ):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
-    @periodic_check(timeout=timeout, interval=3)
-    async def _check():
-        return await _wait_for_disagg_server_status(port, True)
 
-    return await _check()
+async def wait_for_disagg_server_ready(
+    port: int,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
+    """Wait for disagg server to be ready, failing fast if any child exits."""
+    return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_disagg_server_status(port, min_ctx_workers=-1, min_gen_workers=-1):
+async def wait_for_disagg_server_status(
+    port: int,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Wait for disagg server to have minimum number of workers."""
-    return await _wait_for_disagg_server_status(port, False, min_ctx_workers, min_gen_workers)
+    return await _poll_disagg_server(
+        port,
+        ready=False,
+        min_ctx_workers=min_ctx_workers,
+        min_gen_workers=min_gen_workers,
+        timeout=timeout,
+        processes=processes,
+    )
 
 
 @periodic_check(timeout=300, interval=3)
@@ -312,8 +414,7 @@ async def wait_for_worker_ready(port):
         return False
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_port_released(port):
+async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
@@ -321,13 +422,20 @@ async def wait_for_port_released(port):
     """
     import socket
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("localhost", port))
-            print(f"Port {port} is released")
-            return True
-    except OSError:
-        return False
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("localhost", port))
+                print(f"Port {port} is released")
+                return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
 def get_registered_worker_urls(port: int) -> tuple[list[str], list[str]]:
@@ -418,16 +526,21 @@ def terminate(*args, show_log_lines=30):
                 print(f"Failed to tail {arg.log_path}: {e}")
 
             if arg.process:
-                print(f"Killing process {arg.process.pid}")
+                pid = arg.process.pid
+                print(f"Killing process {pid}")
                 try:
+                    # Stop the session leader first so healthy teardowns do not
+                    # hit cleanup_process_tree's leftover-process grace sleep,
+                    # then reap any remaining descendants in its session.
                     arg.process.kill()
                     arg.process.wait(timeout=10)
+                    cleanup_process_tree(arg.process, has_session=True)
                     arg.process = None
                     if arg.log_file:
                         arg.log_file.close()
                         arg.log_file = None
                 except Exception as e:
-                    print(f"Failed to terminate process {arg.process.pid}: {e}")
+                    print(f"Failed to terminate process {pid}: {e}")
             else:
                 print(f"Process is None on port {arg.port}")
 
@@ -474,6 +587,106 @@ def router(request):
     return request.param
 
 
+ETCD_START_ATTEMPTS = 3
+ETCD_READY_TIMEOUT_S = 30
+ETCD_STOP_TIMEOUT_S = 10
+
+
+def _stop_etcd(proc: subprocess.Popen, data_dir: str) -> None:
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=ETCD_STOP_TIMEOUT_S)
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+
+def _wait_for_etcd_ready(proc: subprocess.Popen, client_url: str, peer_url: str) -> bool:
+    deadline = time.monotonic() + ETCD_READY_TIMEOUT_S
+    with requests.Session() as session:
+        # Avoid proxies and redirects so health reflects the local etcd endpoint.
+        session.trust_env = False
+        while True:
+            if proc.poll() is not None:
+                return False
+            try:
+                response = session.get(
+                    f"{client_url}/health",
+                    timeout=min(1.0, max(0.1, deadline - time.monotonic())),
+                    allow_redirects=False,
+                )
+                if response.status_code == 200:
+                    members_response = session.post(
+                        f"{client_url}/v3/cluster/member/list",
+                        json={},
+                        timeout=min(1.0, max(0.1, deadline - time.monotonic())),
+                        allow_redirects=False,
+                    )
+                    if members_response.status_code == 200:
+                        members = members_response.json().get("members", [])
+                        if any(peer_url in member.get("peerURLs", []) for member in members):
+                            return proc.poll() is None
+            except requests.RequestException:
+                pass
+            if time.monotonic() >= deadline:
+                if proc.poll() is not None:
+                    return False
+                raise TimeoutError(
+                    f"Timed out after {ETCD_READY_TIMEOUT_S}s waiting for etcd to become healthy"
+                )
+            time.sleep(0.1)
+
+
+def _start_etcd(work_dir: str) -> tuple[subprocess.Popen, str, str]:
+    """Start healthy etcd, retrying bind-race exits with fresh ports and data.
+
+    Port selection releases each probe socket before etcd can bind it, so another
+    process can claim the selected port and make etcd exit during startup.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        data_dir = f"{work_dir}/disagg_test-etcd-{uuid.uuid4()}"
+        client_port = get_free_port()
+        peer_port = get_free_port()
+        client_url = f"http://127.0.0.1:{client_port}"
+        peer_url = f"http://127.0.0.1:{peer_port}"
+        proc = subprocess.Popen(
+            [
+                "etcd",
+                "--data-dir",
+                data_dir,
+                "--listen-client-urls",
+                client_url,
+                "--advertise-client-urls",
+                client_url,
+                "--listen-peer-urls",
+                peer_url,
+                "--initial-advertise-peer-urls",
+                peer_url,
+                "--initial-cluster",
+                f"default={peer_url}",
+            ]
+        )
+        try:
+            ready = _wait_for_etcd_ready(proc, client_url, peer_url)
+        except BaseException:
+            _stop_etcd(proc, data_dir)
+            raise
+        if ready:
+            return proc, f"etcd://127.0.0.1:{client_port}", data_dir
+        exit_code = proc.returncode
+        _stop_etcd(proc, data_dir)
+        if attempt < ETCD_START_ATTEMPTS:
+            logger.warning(
+                f"etcd exited before becoming healthy on client={client_port} "
+                f"peer={peer_port} (attempt {attempt}/{ETCD_START_ATTEMPTS}); "
+                "retrying with fresh ports."
+            )
+            continue
+        raise RuntimeError(f"etcd exited during startup with code {exit_code}")
+
+
 @pytest.fixture
 def service_discovery(request, disagg_port, work_dir):
     """Setup service discovery (etcd or http).
@@ -485,15 +698,11 @@ def service_discovery(request, disagg_port, work_dir):
         tuple: (process or None, uri string)
     """
     if request.param == "etcd":
-        data_dir = f"{work_dir}/disagg_test-etcd-{uuid.uuid4()}"
-        etcd = subprocess.Popen(["etcd", "--data-dir", data_dir])
-        yield etcd, "etcd://localhost:2379"
+        etcd, uri, data_dir = _start_etcd(work_dir)
         try:
-            etcd.kill()
-            etcd.wait(timeout=10)
-            shutil.rmtree(data_dir)
-        except Exception:
-            print(f"Failed to kill etcd: {traceback.format_exc()}")
+            yield etcd, uri
+        finally:
+            _stop_etcd(etcd, data_dir)
     else:
         yield None, f"http://localhost:{disagg_port}"
 

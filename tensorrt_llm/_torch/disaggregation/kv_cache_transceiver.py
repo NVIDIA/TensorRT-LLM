@@ -3,7 +3,10 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+
+if TYPE_CHECKING:
+    import torch
 
 import tensorrt_llm
 from tensorrt_llm import logger
@@ -20,6 +23,7 @@ from ..pyexecutor.kv_cache.mamba_cache_manager import (
     MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
+from .orchestration.cancellation import ReceiveCancellation
 
 CacheTransceiverCpp = tensorrt_llm.bindings.internal.batch_manager.CacheTransceiver
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
@@ -27,12 +31,18 @@ CacheTransBufferManagerCpp = tensorrt_llm.bindings.internal.batch_manager.CacheT
 BackendTypeCpp = tensorrt_llm.bindings.executor.CacheTransceiverBackendType
 
 _DISAGG_INFLIGHT_CANCEL_ENABLED_ENV = "TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL"
+_KV_LIFECYCLE_ENFORCEMENT_ENV = "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT"
 _NIXL_KVCACHE_BACKEND_ENV = "TRTLLM_NIXL_KVCACHE_BACKEND"
 _DISABLE_KV_CACHE_TRANSFER_OVERLAP_ENV = "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP"
 _DISAGG_LAYERWISE_ENV = "TRTLLM_DISAGG_LAYERWISE"
 _TRY_ZCOPY_FOR_KV_CACHE_TRANSFER_ENV = "TRTLLM_TRY_ZCOPY_FOR_KVCACHE_TRANSFER"
 _SUPPORTED_INFLIGHT_CANCEL_NIXL_BACKEND = "UCX"
 _disagg_inflight_cancel_enabled_cache: Optional[bool] = None
+
+
+def is_gen_only_no_context_benchmark() -> bool:
+    """Whether the ``gen_only_no_context`` benchmark skips KV transfer."""
+    return getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
 
 
 def is_disagg_inflight_cancel_enabled() -> bool:
@@ -121,6 +131,19 @@ def create_kv_cache_transceiver(
     mamba_cache_manager: Optional[BaseMambaCacheManager] = None
 ) -> Optional["KvCacheTransceiver"]:
     resolve_cache_transceiver_config(cache_transceiver_config)
+    lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
+    bypasses_python = (cache_transceiver_config is None
+                       or cache_transceiver_config.backend is None or
+                       cache_transceiver_config.transceiver_runtime != "PYTHON")
+    # Python ranks report policy errors through their startup collective.
+    if bypasses_python:
+        if lifecycle_policy not in (None, "0", "1"):
+            raise ValueError(f"{_KV_LIFECYCLE_ENFORCEMENT_ENV} must be 0 or 1")
+        if lifecycle_policy == "1":
+            raise ValueError(
+                f"{_KV_LIFECYCLE_ENFORCEMENT_ENV}=1 requires an enabled Python/NIXL "
+                "transceiver; disabled and C++ transceivers do not support this policy"
+            )
     if cache_transceiver_config is None or cache_transceiver_config.backend is None:
         logger.info("cache_transceiver is disabled")
         return None
@@ -216,19 +239,37 @@ def create_kv_cache_transceiver(
                                   mamba_cache_manager)
 
 
-class CtxTransferStatus(NamedTuple):
-    """Typed result of ``KvCacheTransceiver.check_context_transfer_status``.
-
-    Unpacks positionally as ``(completed_request_ids, error_request_ids)``
-    for backward compatibility; prefer named field access in new code.
-    """
-    # Requests whose KV send settled successfully during this call.
+class _CtxTransferStatusFields(NamedTuple):
     completed_request_ids: List[int]
-    # Requests whose KV send failed during this call.
     error_request_ids: List[int]
 
 
-class GenTransferStatus(NamedTuple):
+class CtxTransferStatus(_CtxTransferStatusFields):
+    """Settled context transfers with the legacy two-item tuple layout.
+
+    Physically settled cancellations carry separate metadata. Owned sends
+    can also appear in the error IDs for existing cleanup callers.
+    """
+
+    cancelled_request_ids: tuple[int, ...] = ()
+    backend_failed_request_ids: tuple[int, ...] = ()
+
+    def __new__(
+        cls,
+        completed_request_ids: List[int],
+        error_request_ids: List[int],
+        cancelled_request_ids: tuple[int, ...] = (),
+        backend_failed_request_ids: tuple[int, ...] = (),
+    ) -> "CtxTransferStatus":
+        status = super().__new__(cls, completed_request_ids, error_request_ids)
+        if cancelled_request_ids:
+            status.cancelled_request_ids = cancelled_request_ids
+        if backend_failed_request_ids:
+            status.backend_failed_request_ids = backend_failed_request_ids
+        return status
+
+
+class _GenTransferStatusFields(NamedTuple):
     """Typed result of ``KvCacheTransceiver.check_gen_transfer_status``.
 
     Unpacks positionally as ``(completed_request_ids, error_request_ids,
@@ -248,6 +289,25 @@ class GenTransferStatus(NamedTuple):
     # closed; the caller decides the final request state, distinguishing
     # user cancellation from remote-initiated cancellation.
     cancelled_requests: List[LlmRequest]
+
+
+class GenTransferStatus(_GenTransferStatusFields):
+    """Settled generation transfers with independent backend failure evidence."""
+
+    backend_failed_request_ids: tuple[int, ...] = ()
+
+    def __new__(
+        cls,
+        completed_request_ids: List[int],
+        error_request_ids: List[int],
+        cancelled_requests: List[LlmRequest],
+        backend_failed_request_ids: tuple[int, ...] = (),
+    ) -> "GenTransferStatus":
+        status = super().__new__(cls, completed_request_ids, error_request_ids,
+                                 cancelled_requests)
+        if backend_failed_request_ids:
+            status.backend_failed_request_ids = backend_failed_request_ids
+        return status
 
 
 class KvCacheTransceiver(ABC):
@@ -293,9 +353,18 @@ class KvCacheTransceiver(ABC):
         """Whether the send session closed before its final slice."""
         return False
 
+    def has_cancelling_gen_pages(self) -> bool:
+        """Whether a receive cancellation still holds a rank-local KV allocation."""
+        return False
+
     @property
     def consumes_transfer_buffer(self) -> bool:
         """Return whether this runtime consumes the C++ CacheTransBuffer budget."""
+        return True
+
+    @property
+    def reads_unique_tokens(self) -> bool:
+        """Return whether this runtime reads a request's unique tokens (its block-reuse key)."""
         return True
 
     @abstractmethod
@@ -318,6 +387,10 @@ class KvCacheTransceiver(ABC):
         ``DISAGG_TRANS_ERROR`` on failure.
         """
         raise NotImplementedError
+
+    def reap_sync_receives(self) -> bool:
+        """Retire deferred synchronous receives locally and report any progress."""
+        return False
 
     @abstractmethod
     def request_and_receive_async(self, req: LlmRequest) -> None:
@@ -415,8 +488,102 @@ class KvCacheTransceiver(ABC):
         """
         raise NotImplementedError
 
+    def cancel_gen_logically(
+            self,
+            req: LlmRequest,
+            ready: Optional["torch.cuda.Event"] = None,
+            *,
+            prior_failure: bool = False) -> ReceiveCancellation:
+        """Close GEN publication and return its logical cancellation disposition.
+
+        Args:
+            req: Model-idle generation request to cancel.
+            ready: Unpublished destination's outstanding admission fence, if any.
+            prior_failure: An executor failure that preceded cancellation.
+
+        Returns:
+            NOT_HANDLED leaves ready with the caller. PENDING, CANCELLED and
+            FAILED retain it under the runtime's physical-retirement policy.
+            Repeated calls preserve a committed result, including prior failure.
+            The caller must use cancel_request separately for release permission.
+            The receive owner alone writes py_kv_receive_cancel_outcome, once
+            after successful owner closure, as a duplicate-call tombstone. That
+            field is not independent access-end evidence. Only the executor
+            applies this disposition to LlmRequest.state.
+        """
+        return ReceiveCancellation.NOT_HANDLED
+
+    def supports_group_receive_cancellation(self) -> bool:
+        """Whether this runtime binds owned access, immutable IDs and shared progress.
+
+        This rank-uniform capability permits cancellation agreement in the
+        existing receive-progress collective. It does not qualify a new profile.
+        """
+        return False
+
+    def supports_no_context_gen_cancellation(self, req: LlmRequest) -> bool:
+        """Whether this GEN request can cancel without a receive-progress poll."""
+        return False
+
+    def take_receive_cancellation_intents(self) -> dict[int, bool]:
+        """Take peer intent observed by the existing receive-progress exchange.
+
+        Returns:
+            Immutable transfer IDs mapped to prior failure, not release evidence.
+            The coordinator must close local publication and supply a real local
+            cancellation vote, including any unpublished readiness fence it owns.
+        """
+        return {}
+
+    def wake_gen_cancellation_poll(self) -> None:
+        """Resume receive-status polling on every rank after a shared cancellation vote."""
+
+    def has_pending_gen_cancellation_vote(self) -> bool:
+        """Whether this rank must enter the shared receive poll, even without a client abort."""
+        return False
+
+    def closed_gen_admission_ids(self) -> frozenset[int]:
+        """Wire IDs whose cancellation the GEN ranks saw in their latest progress vote."""
+        return frozenset()
+
     def supports_inflight_request_cancellation(self) -> bool:
         """Return True when in-flight transfers can be cancelled safely."""
+        return False
+
+    def context_transfer_is_waiting_for_peer(self, req: LlmRequest) -> bool:
+        """Whether a context send is still waiting for its peer to ask for the data.
+
+        ``respond_and_send_async`` only posts the send; nothing is written until
+        the generation peer requests it, which can be long after the context
+        finished when the peer's request queues behind a full generation batch.
+        Runtimes that can observe that boundary report it here so the transfer
+        timeout measures the transfer rather than the peer's queueing delay.
+        The default keeps the timeout unchanged for runtimes that cannot.
+        """
+        return False
+
+    def context_transfer_peer_ready_time(self,
+                                         req: LlmRequest) -> Optional[float]:
+        """``time.monotonic()`` at which every peer rank had asked for this send.
+
+        The transfer timeout is measured from this moment when it is later than
+        the send itself. None when unknown, which keeps the timeout unchanged.
+        """
+        return None
+
+    def supports_idle_request_cancellation(self,
+                                           req: Optional[LlmRequest] = None
+                                           ) -> bool:
+        """Whether cancellation may progress before a model batch.
+
+        Args:
+            req: An executor-selected model-idle request, or None to query
+                support for removing queued, not-yet-activated requests.
+
+        Returns:
+            Eligibility only, not retirement proof. For activated requests,
+            cancel_request must still confirm that resources can be released.
+        """
         return False
 
     def has_poisoned_transfer_buffer(self) -> bool:
@@ -444,6 +611,9 @@ class KvCacheTransceiver(ABC):
     def commit_blocks_for_reuse(self, req: LlmRequest) -> None:
         """Commit received KV blocks to the radix tree for prefix reuse. No-op by default."""
 
+    def set_gen_deferred_receives(self, count: int) -> None:
+        """Report how many admitted receives the caller has not started yet. No-op by default."""
+
     def get_data_transceiver_state(self) -> bytes:
         """Get the serialized DataTransceiverState (CacheState + CommState)."""
         return b""
@@ -452,8 +622,21 @@ class KvCacheTransceiver(ABC):
         """Return a human-readable dump of transceiver state for debugging hangs."""
         return ""
 
+    def prepare_shutdown(self) -> None:
+        """Stop transfers before cache release; keep registrations when supported.
+
+        Backends without separate drain and deregistration phases shut down
+        completely here. Raise if transfers may still access the cache; the caller
+        retains the cache and may retry.
+        """
+        self.shutdown()
+
     def shutdown(self) -> None:
-        """Shut down the transceiver and release registered resources."""
+        """Idempotently stop the transceiver and release registered resources.
+
+        May follow prepare_shutdown() after cache release, so completed
+        preparation must prevent further cache-memory access during shutdown.
+        """
 
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
@@ -465,6 +648,18 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                  attention_type: AttentionTypeCpp,
                  cache_transceiver_config: CacheTransceiverConfig,
                  mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+        logger.warning_once(
+            "The C++ cache transceiver "
+            "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
+            "deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed "
+            "after the 3-month migration period; it keeps working until then. "
+            "Use the Python transceiver (transceiver_runtime='PYTHON', the "
+            "default) with backend='NIXL' and KV cache manager V2. "
+            "Experimental in-flight cancellation "
+            "(TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1) still requires a "
+            "supported C++ configuration until Python support is available. See "
+            "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
+            key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
         world_config = mapping_to_world_config(mapping)
         # Filter out mamba/recurrent state layers (kv_heads == 0) so that
@@ -524,11 +719,11 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                     f"RNN state transfer enabled: rnn_layer_num_per_pp={rnn_layer_num_per_pp_rank}"
                 )
 
-        if (cache_transceiver_config.kv_cache_bounce_size_mb > 0
-                or cache_transceiver_config.agent_bounce_buffer_enable):
+        if cache_transceiver_config.kv_cache_bounce_size_mb > 0:
             logger.warning(
-                "bounce is only supported by the Python (v2) transceiver; "
-                "ignored on the C++ transceiver path")
+                "kv_cache_bounce_size_mb (the transfer-agent bounce buffer) is only supported by "
+                "the Python (v2) transceiver; ignored on the C++ transceiver path"
+            )
 
         self.impl = CacheTransceiverCpp(
             kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,

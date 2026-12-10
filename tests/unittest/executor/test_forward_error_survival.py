@@ -24,12 +24,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import torch
 
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -40,7 +45,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _AcceptingModel(MultimodalModelMixin):
-    """Model that relies on the mixin's default (accept-everything) hook."""
+    """Model that relies on the mixin's default admission hook."""
 
 
 class _RejectingModel(MultimodalModelMixin):
@@ -54,6 +59,7 @@ def _request(mm_data=None):
         py_disaggregated_params=None,
         sampling_config=None,
         py_multimodal_data=mm_data,
+        raise_if_validation_failed=Mock(),
     )
 
 
@@ -67,6 +73,8 @@ def _validating_executor(model):
     executor.sampler = Mock()
     executor._validate_token_id_range = Mock()
     executor._validate_request_budget = Mock()
+    executor._validate_embedding_bias = Mock()
+    executor._num_embeddings = 1234
     return executor
 
 
@@ -108,8 +116,10 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
     executor.guided_decoder = None
+    executor.capturable_guided_decoder = None
     executor.drafter = None
     executor.dwdp_manager = None
+    executor.dense_dwdp_manager = None
     executor.speculation_gate = None
     executor.model_engine = SimpleNamespace(
         attn_metadata=None, kv_cache_dtype_byte_size=None, spec_metadata=None
@@ -125,10 +135,11 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor.dist = Mock(tp_size=1, world_size=1)
 
     executor._disagg_coordinator = MagicMock()
+    executor._disagg_coordinator.handle_errors_synced.return_value = False
     executor.resource_manager = MagicMock()
 
     batches = iter([(_scheduled_batch(), None), (None, None)])
-    executor._prepare_and_schedule_batch = lambda: next(batches)
+    executor._prepare_and_schedule_batch = lambda defer_gen_receives=False: next(batches)
     executor._can_queue = Mock(return_value=(True, True))
     executor._kv_connector_start_batch = Mock(return_value=(True, True))
     executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
@@ -156,7 +167,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
         "_maybe_prefetch_next_iter_mm_encoders",
         "_submit_encoder_step",
         "_run_encoder_step",
-        "_revert_gen_alloc",
+        "_revert_unexecuted_alloc",
     ):
         setattr(executor, name, Mock())
     return executor
@@ -167,7 +178,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
 # ---------------------------------------------------------------------------
 
 
-def test_mixin_hook_accepts_everything_by_default():
+def test_mixin_hook_accepts_full_request_encoders():
     assert _AcceptingModel().validate_multimodal_request_data({"image": object()}) is None
 
 
@@ -202,6 +213,48 @@ def test_validate_request_skips_hook_for_text_only_requests():
 def test_validate_request_accepts_models_without_the_hook():
     executor = _validating_executor(object())
     PyExecutor._validate_request(executor, _request(mm_data={"image": object()}))
+
+
+@pytest.mark.parametrize("groups", ["declared", "gemma4-unified"])
+def test_grouped_admission_rejects_only_the_request_missing_lengths(groups):
+    payload = {"audio": {"audio_features": torch.ones(1, 1, 2)}}
+    refs = [("audio", 0)]
+    if groups == "declared":
+        model = _AcceptingModel()
+        model.mm_encoder_groups = (EncoderGroup(("audio",), Mock()),)
+        bad = _request(payload)
+    else:
+        pytest.importorskip("transformers", minversion="5.5.0")
+        from tensorrt_llm._torch.models.modeling_gemma4_unified import (
+            Gemma4UnifiedForConditionalGeneration,
+        )
+
+        model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
+        bad = _request(
+            {**payload, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(refs)}
+        )
+    valid = _request(
+        {
+            **payload,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                refs, output_embedding_lengths=[1]
+            ),
+        }
+    )
+    executor = _validating_executor(model)
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor.waiting_queue = []
+    executor.active_requests = []
+    executor._fetch_new_requests = Mock(return_value=[bad, valid])
+    executor._handle_errors = Mock()
+
+    assert executor._fetch_and_activate_new_requests() == [valid]
+    assert executor.active_requests == [valid]
+    executor._handle_errors.assert_called_once_with(
+        "The input processor did not return an item record with per-item output lengths",
+        requests=[bad],
+        charge_budget=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -325,9 +378,10 @@ def test_executor_loop_failed_forward_keeps_response_gather_parity(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _error_executor():
+def _error_executor() -> PyExecutor:
     """Executor shell exposing only what the non-ADP _handle_errors path touches."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor._error_budget = Mock()
     executor._fatal_error = None
     executor.enable_attention_dp = False
