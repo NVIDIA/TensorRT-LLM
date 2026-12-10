@@ -19,7 +19,7 @@ The main numerical path uses an fp32 epilogue and bf16 output across every
 supported epilogue subtile count.
 """
 
-from itertools import product
+from itertools import combinations, product
 
 import pytest
 import torch
@@ -166,28 +166,67 @@ ELEM_TOL = {
 # ---------------------------------------------------------------------------
 
 
-def _rotate_cases(
-    static_cases: tuple[tuple[object, ...], ...],
-    dynamic_cases: tuple[tuple[object, ...], ...],
-) -> tuple[tuple[object, ...], ...]:
-    """Pair every static case with one entry from a repeating dynamic rotation."""
-    return tuple(
-        static_case + dynamic_cases[index % len(dynamic_cases)]
-        for index, static_case in enumerate(static_cases)
-    )
+def _case_axis(case: tuple[object, ...], indices: tuple[int, ...]) -> object:
+    if len(indices) == 1:
+        return case[indices[0]]
+    return tuple(case[index] for index in indices)
+
+
+def _assert_case_coverage(
+    name: str,
+    cases: tuple[tuple[object, ...], ...],
+    expected_static_cases: tuple[tuple[object, ...], ...],
+    dimensions: tuple[tuple[str, tuple[int, ...], tuple[object, ...]], ...],
+) -> None:
+    """Validate exact static keys and every pair among the listed dimensions."""
+    static_width = len(expected_static_cases[0])
+    actual_static_cases = tuple(case[:static_width] for case in cases)
+    if len(actual_static_cases) != len(expected_static_cases) or set(actual_static_cases) != set(
+        expected_static_cases
+    ):
+        raise AssertionError(f"{name}: static keys must each occur exactly once")
+
+    for left, right in combinations(dimensions, 2):
+        left_name, left_indices, left_values = left
+        right_name, right_indices, right_values = right
+        expected = set(product(left_values, right_values))
+        actual = {
+            (_case_axis(case, left_indices), _case_axis(case, right_indices)) for case in cases
+        }
+        if actual != expected:
+            missing = expected - actual
+            extra = actual - expected
+            raise AssertionError(
+                f"{name}: {left_name} x {right_name} coverage mismatch; "
+                f"missing={missing}, extra={extra}"
+            )
 
 
 # Each tuple below enumerates compile-time dimensions. Runtime-only dimensions
-# are assigned by the deterministic rotations.
-_MAIN_STATIC_CASES = tuple(product((1, 2, 3), (32, 64, 128), (1, 2, 4)))
-_MAIN_DYNAMIC_CASES = tuple(
-    (batch_size, avg_ctx, (batch_index + ctx_index) % 2 == 0)
-    for ctx_index, avg_ctx in enumerate((256, 4096, 8192, 16384, 32768))
-    for batch_index, batch_size in enumerate((1, 4, 16))
+# are assigned by deterministic mixed-level permutations.
+_MAIN_NEXT_NS = (1, 2, 3)
+_MAIN_PHYS_BLOCK_KVS = (32, 64, 128)
+_MAIN_NUM_EPI_SUBTILES = (1, 2, 4)
+_MAIN_BATCH_SIZES = (1, 4, 16)
+_MAIN_AVG_CONTEXTS = (256, 4096, 8192, 16384, 32768)
+_MAIN_FIX_LENGTHS = (False, True)
+_MAIN_STATIC_CASES = tuple(product(_MAIN_NEXT_NS, _MAIN_PHYS_BLOCK_KVS, _MAIN_NUM_EPI_SUBTILES))
+_MAIN_CORE_CASES = tuple(
+    (
+        next_n,
+        phys_block_kv,
+        num_epi_subtiles,
+        _MAIN_BATCH_SIZES[(next_index + block_index + subtile_index) % len(_MAIN_BATCH_SIZES)],
+        _MAIN_AVG_CONTEXTS[
+            (next_index + 2 * block_index + 3 * subtile_index) % len(_MAIN_AVG_CONTEXTS)
+        ],
+        _MAIN_FIX_LENGTHS[(next_index + block_index + subtile_index) % len(_MAIN_FIX_LENGTHS)],
+    )
+    for next_index, next_n in enumerate(_MAIN_NEXT_NS)
+    for block_index, phys_block_kv in enumerate(_MAIN_PHYS_BLOCK_KVS)
+    for subtile_index, num_epi_subtiles in enumerate(_MAIN_NUM_EPI_SUBTILES)
 )
-# The rotation covers every batch/context pair. Every batch and context value
-# also occurs with both fixed and variable lengths.
-_MAIN_CASES = _rotate_cases(_MAIN_STATIC_CASES, _MAIN_DYNAMIC_CASES) + (
+_MAIN_CASES = _MAIN_CORE_CASES + (
     pytest.param(
         3,
         128,
@@ -210,28 +249,135 @@ _KERNEL_SPLIT_STATIC_CASES = tuple(
     for split_shape in _KERNEL_SPLIT_SHAPES
     for phys_block_kv in (64, 128)
 )
-_KERNEL_SPLIT_CASES = _rotate_cases(_KERNEL_SPLIT_STATIC_CASES, ((1,), (8,)))
-
-# These four entries cover every pair among batch size, average context, and
-# fixed/variable length while rotating over each emission kernel key.
-_EMISSION_DYNAMIC_CASES = (
-    (1, 4096, True),
-    (4, 4224, True),
-    (4, 4096, False),
-    (1, 4224, False),
+_KERNEL_SPLIT_CASES = tuple(
+    split_shape
+    + (
+        phys_block_kv,
+        (1, 8)[(split_index + block_index) % 2],
+    )
+    for split_index, split_shape in enumerate(_KERNEL_SPLIT_SHAPES)
+    for block_index, phys_block_kv in enumerate((64, 128))
 )
+
+_EMISSION_NEXT_NS = (1, 2, 3)
+_EMISSION_PHYS_BLOCK_KVS = (64, 128)
+_EMISSION_BATCH_SIZES = (1, 4)
+_EMISSION_AVG_CONTEXTS = (4096, 4224)
+_EMISSION_FIX_LENGTHS = (False, True)
+
+
+def _make_emission_cases(feature_values: tuple[object, ...]) -> tuple[tuple[object, ...], ...]:
+    """Mix binary runtime dimensions across every emission static key."""
+    return tuple(
+        (
+            next_n,
+            phys_block_kv,
+            feature,
+            _EMISSION_BATCH_SIZES[(next_index + block_index + feature_index) % 2],
+            _EMISSION_AVG_CONTEXTS[(next_index + block_index) % 2],
+            _EMISSION_FIX_LENGTHS[(next_index + feature_index) % 2],
+        )
+        for next_index, next_n in enumerate(_EMISSION_NEXT_NS)
+        for block_index, phys_block_kv in enumerate(_EMISSION_PHYS_BLOCK_KVS)
+        for feature_index, feature in enumerate(feature_values)
+    )
+
+
 _BLOCK_META_STATIC_CASES = tuple(product((1, 2, 3), (64, 128), (True, False)))
-_BLOCK_META_CASES = _rotate_cases(_BLOCK_META_STATIC_CASES, _EMISSION_DYNAMIC_CASES)
+_BLOCK_META_CASES = _make_emission_cases((True, False))
 _SEED_COUNTS_STATIC_CASES = tuple(product((1, 2, 3), (64, 128), (False, True)))
-_SEED_COUNTS_CASES = _rotate_cases(_SEED_COUNTS_STATIC_CASES, _EMISSION_DYNAMIC_CASES)
+_SEED_COUNTS_CASES = _make_emission_cases((False, True))
 
-_CAND_DYNAMIC_CASES = tuple(
-    (batch_size, avg_ctx) for batch_size, avg_ctx, _ in _EMISSION_DYNAMIC_CASES
-)
 _CAND_STATIC_CASES = tuple(product((1, 3), (64, 128), ("roomy", "tight")))
-_CAND_CASES = _rotate_cases(_CAND_STATIC_CASES, _CAND_DYNAMIC_CASES)
 _CAND_BUCKETED_STATIC_CASES = tuple(product((1, 2), (64, 128), ("roomy", "tight")))
-_CAND_BUCKETED_CASES = _rotate_cases(_CAND_BUCKETED_STATIC_CASES, _CAND_DYNAMIC_CASES)
+
+
+def _make_candidate_cases(next_ns: tuple[int, ...]) -> tuple[tuple[object, ...], ...]:
+    """Mix batch and context values across every candidate static key."""
+    return tuple(
+        (
+            next_n,
+            phys_block_kv,
+            cap_mode,
+            (1, 4)[(next_index + block_index + cap_index) % 2],
+            (4096, 4224)[(next_index + block_index) % 2],
+        )
+        for next_index, next_n in enumerate(next_ns)
+        for block_index, phys_block_kv in enumerate((64, 128))
+        for cap_index, cap_mode in enumerate(("roomy", "tight"))
+    )
+
+
+_CAND_CASES = _make_candidate_cases((1, 3))
+_CAND_BUCKETED_CASES = _make_candidate_cases((1, 2))
+
+_assert_case_coverage(
+    "main",
+    _MAIN_CORE_CASES,
+    _MAIN_STATIC_CASES,
+    (
+        ("next_n", (0,), _MAIN_NEXT_NS),
+        ("phys_block_kv", (1,), _MAIN_PHYS_BLOCK_KVS),
+        ("num_epi_subtiles", (2,), _MAIN_NUM_EPI_SUBTILES),
+        ("batch_size", (3,), _MAIN_BATCH_SIZES),
+        ("avg_ctx", (4,), _MAIN_AVG_CONTEXTS),
+        ("fix_length", (5,), _MAIN_FIX_LENGTHS),
+    ),
+)
+_assert_case_coverage(
+    "kernel_split",
+    _KERNEL_SPLIT_CASES,
+    _KERNEL_SPLIT_STATIC_CASES,
+    (
+        ("split_shape", (0, 1, 2, 3), _KERNEL_SPLIT_SHAPES),
+        ("phys_block_kv", (4,), (64, 128)),
+        ("batch_size", (5,), (1, 8)),
+    ),
+)
+
+_EMISSION_DIMENSIONS = (
+    ("next_n", (0,), _EMISSION_NEXT_NS),
+    ("phys_block_kv", (1,), _EMISSION_PHYS_BLOCK_KVS),
+    ("feature", (2,), (False, True)),
+    ("batch_size", (3,), _EMISSION_BATCH_SIZES),
+    ("avg_ctx", (4,), _EMISSION_AVG_CONTEXTS),
+    ("fix_length", (5,), _EMISSION_FIX_LENGTHS),
+)
+_assert_case_coverage(
+    "block_meta",
+    _BLOCK_META_CASES,
+    _BLOCK_META_STATIC_CASES,
+    _EMISSION_DIMENSIONS,
+)
+_assert_case_coverage(
+    "seed_counts",
+    _SEED_COUNTS_CASES,
+    _SEED_COUNTS_STATIC_CASES,
+    _EMISSION_DIMENSIONS,
+)
+
+_CANDIDATE_DIMENSIONS = (
+    ("next_n", (0,), (1, 3)),
+    ("phys_block_kv", (1,), (64, 128)),
+    ("cap_mode", (2,), ("roomy", "tight")),
+    ("batch_size", (3,), (1, 4)),
+    ("avg_ctx", (4,), (4096, 4224)),
+)
+_assert_case_coverage(
+    "cand",
+    _CAND_CASES,
+    _CAND_STATIC_CASES,
+    _CANDIDATE_DIMENSIONS,
+)
+_assert_case_coverage(
+    "cand_bucketed",
+    _CAND_BUCKETED_CASES,
+    _CAND_BUCKETED_STATIC_CASES,
+    (
+        ("next_n", (0,), (1, 2)),
+        *_CANDIDATE_DIMENSIONS[1:],
+    ),
+)
 
 
 @skip_not_sm100
