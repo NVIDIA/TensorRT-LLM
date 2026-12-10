@@ -271,7 +271,9 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
     )
     req_a = _spec_req(0)
     req_a.py_end_id = type("AliasEndId", (int,), {"__eq__": lambda _s, o: o == 7})(5)
+    calls_a = spec_host.counters()["fused_update_calls"]
     sampler.update_requests(_state([req_a], [[[3]], [[7]], [[5]], [[9]]], [4]))
+    assert spec_host.counters()["fused_update_calls"] == calls_a + 1
     assert req_a.get_tokens(0) == [1, 2, 3, 7]
     assert req_a.state == LlmRequestState.GENERATION_COMPLETE
     bk = (
@@ -293,11 +295,18 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
         )
         for val, rs in (("0", py_r), ("1", cpp_r)):
             monkeypatch.setenv(fu, val)
+            c_before = spec_host.counters()["fused_update_calls"]
             sampler.update_requests(_state(rs, nt2, lens, runtime_draft_len=rlen, draft_lens=dl))
+            assert spec_host.counters()["fused_update_calls"] == c_before + (1 if val == "1" else 0)
         assert _snap(cpp_r) == _snap(py_r)
         if rlen == 3:
             assert [r.py_num_draft_tokens_verified for r in cpp_r] == [1, 3]
-    for mode, expected_reason in (("int64", "non-int32"), ("noncontig", "non-contiguous")):
+    for mode, expected_reason in (
+        ("new_tokens", "non-int32"),
+        ("new_tokens_lens", "non-int32"),
+        ("next_draft_tokens", "non-int32"),
+        ("noncontig", "non-contiguous"),
+    ):
         py_r, cpp_r = (
             [_spec_req(0, slot=1), _spec_req(1, slot=0)],
             [
@@ -308,12 +317,12 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
         st_py, st_cpp = _state(py_r, nt2, [2, 1]), _state(cpp_r, nt2, [2, 1])
         for st in (st_py, st_cpp):
             h = st.host
-            if mode == "int64":
-                h.new_tokens, h.new_tokens_lens = h.new_tokens.long(), h.new_tokens_lens.long()
-                h.next_draft_tokens = h.next_draft_tokens.long()
-            else:
+            if mode == "noncontig":
                 h.new_tokens = torch.cat([h.new_tokens] * 2, dim=1)[:, ::2, :]
                 assert not h.new_tokens.is_contiguous()
+            else:
+                setattr(h, mode, getattr(h, mode).long())
+        monkeypatch.setattr(logger, "_appeared_keys", set())
         monkeypatch.setenv(fu, "0")
         sampler.update_requests(st_py)
         calls_u = spec_host.counters()["fused_update_calls"]
@@ -401,7 +410,8 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
     reqs = [_spec_req(i, slot=4 - i) for i in range(4)] + [_spec_req(4, slot=0, cls=_RecordingReq)]
     reqs[0].py_draft_tokens, reqs[0].py_draft_tokens_effective_len = [1, 2, 3], 2
     reqs[1].py_draft_tokens, reqs[1].py_draft_tokens_effective_len = [4, 5], None
-    reqs[2].py_draft_tokens, reqs[2].py_verify_len, reqs[3].py_draft_tokens = [], 3, None
+    reqs[2].py_draft_tokens, reqs[2].py_draft_tokens_effective_len = [], 3
+    reqs[2].py_verify_len, reqs[3].py_draft_tokens = 3, None
     reqs[4].py_draft_tokens, reqs[4].py_draft_tokens_effective_len = [9, 8, 7], 1
     gen0 = spec_host.counters()["scan2_generic_types"]
     lens, slots, any_v = mod.scan_sample2(reqs, check_verify_len=True)
@@ -416,6 +426,13 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
         SpecSampler.__new__(SpecSampler).sample_async(
             sched, {"native_uniform_verify": torch.tensor([1, 2])}, []
         )
+    sched_ragged = SimpleNamespace(
+        context_requests_chunking=[], context_requests_last_chunk=[], generation_requests=[reqs[2]]
+    )
+    scan_rag0 = spec_host.counters()["scan2_calls"]
+    with pytest.raises(ValueError, match="ragged producers must publish"):
+        SpecSampler.__new__(SpecSampler).sample_async(sched_ragged, {}, [])
+    assert spec_host.counters()["scan2_calls"] == scan_rag0 + 1
 
     # Exercise production SpecSampler.Store.allocate layout through sample_async + update_requests.
     orig_to = torch.Tensor.to
@@ -498,8 +515,11 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
             ],
         )
 
+    c_pre = spec_host.counters()
     off_res = _run_store_step(False)
     c0 = spec_host.counters()
+    assert c0["scan2_calls"] == c_pre["scan2_calls"]
+    assert c0["fused_update_calls"] == c_pre["fused_update_calls"]
     on_res = _run_store_step(True)
     c1 = spec_host.counters()
     assert on_res == off_res and on_res[0] == [0, 2, 1] and on_res[1] == [3, 1, 0]
@@ -516,9 +536,11 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
 
     ex, py_b, cpp_b = PyExecutor.__new__(PyExecutor), _acc_batch(), _acc_batch()
     ex.max_draft_len = 3
+    acc_pre = spec_host.counters()["accumulate_calls"]
     monkeypatch.setenv(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR, "0")
     ex._accumulate_spec_dec_stats(SimpleNamespace(requests=py_b))
     acc0 = spec_host.counters()["accumulate_calls"]
+    assert acc0 == acc_pre
     cpp_b[2]._writes.clear()
     monkeypatch.setenv(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR, "1")
     ex._accumulate_spec_dec_stats(SimpleNamespace(requests=cpp_b))
@@ -527,10 +549,13 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
         " py_total_accepted_draft_tokens py_per_pos_drafted py_per_pos_accepted"
     ).split()
     assert spec_host.counters()["accumulate_calls"] == acc0 + 1
-    assert [[getattr(r, f) for f in af] for r in cpp_b] == [
-        [getattr(r, f) for f in af] for r in py_b
-    ]
+    want_acc = [[getattr(r, f) for f in af] for r in py_b]
+    assert [[getattr(r, f) for f in af] for r in cpp_b] == want_acc
     assert "py_total_draft_tokens" in cpp_b[2]._writes
+    # Re-running accumulation without a new sampler step must be a no-op despite nonzero accepted counts.
+    ex._accumulate_spec_dec_stats(SimpleNamespace(requests=cpp_b))
+    assert spec_host.counters()["accumulate_calls"] == acc0 + 2
+    assert [[getattr(r, f) for f in af] for r in cpp_b] == want_acc
     mut_int = type("MutInt", (int,), {"__iadd__": lambda s, o: (target.pop(), int(s) + o)[1]})
     r_mut = _spec_req(0)
     for ml, ppd in (([r_mut, _spec_req(1)], [mut_int(1), 2]), ([r_mut], [mut_int(1), 2])):
