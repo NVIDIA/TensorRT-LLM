@@ -1491,14 +1491,17 @@ def test_native_send_keeps_idle_and_shutdown_polling_until_sampler_release(
 @pytest.mark.parametrize("paces", [False, True], ids=["fixed_sleep", "paces_on_progress"])
 def test_the_fetch_registers_the_waiting_queues_next_reordering(monkeypatch, paces) -> None:
     """The production fetch, once its new requests are in, registers the waiting queue's next
-    reordering as a deadline of the pacing's wait, where the pacing may wait; with the fixed
-    sleep there is nothing to register. Fail-before: a registration under a branch that never
-    ran passed the source check alone."""
+    reordering as a deadline of the pacing's wait, where the pacing may wait, counted from this
+    rank's time of the queue's clock observation (the broadcaster's ``rank0_local``); with the
+    fixed sleep there is nothing to register. Fail-before: a registration under a branch that
+    never ran passed the source check alone, and the delay counted from the registration."""
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     registered = []
     monkeypatch.setattr(
-        py_executor, "_wake_on_clock_due", lambda executor, delay: registered.append(delay)
+        py_executor,
+        "_wake_on_clock_due",
+        lambda executor, delay, observed_at=None: registered.append((delay, observed_at)),
     )
     executor = object.__new__(PyExecutor)
     executor.active_requests = []
@@ -1515,7 +1518,10 @@ def test_the_fetch_registers_the_waiting_queues_next_reordering(monkeypatch, pac
     executor.request_accumulated = []
     executor.canceled_req_ids = []
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
-    executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+    executor.request_broadcaster = RequestBroadcaster(
+        executor.dist, executor.hang_detector, sync_clock=True
+    )
+    executor._waiting_queue_needs_clock = True
     executor.executor_request_queue = Mock()
     executor.executor_request_queue.get_from_request_queue.return_value = []
     executor._paces_on_transfer_progress = paces
@@ -1528,7 +1534,10 @@ def test_the_fetch_registers_the_waiting_queues_next_reordering(monkeypatch, pac
     executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
 
     executor.waiting_queue.add_requests.assert_called_once_with([])
-    assert registered == ([4.0] if paces else [])
+    broadcaster = executor.request_broadcaster
+    executor.waiting_queue.set_now.assert_called_once_with(broadcaster.rank0_now)
+    assert broadcaster.rank0_local is not None
+    assert registered == ([(4.0, broadcaster.rank0_local)] if paces else [])
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["queue_empty", "request_queued"])

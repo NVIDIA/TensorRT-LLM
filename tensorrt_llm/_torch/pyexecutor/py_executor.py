@@ -368,8 +368,10 @@ def _pacing_waits_on_clock(executor) -> bool:
             or getattr(executor, "_pace_group_eligible", False))
 
 
-def _wake_on_clock_due(executor, delay: Optional[float]) -> None:
-    """End ``executor``'s idle pacing waits ``delay`` seconds from now; None: no clock event.
+def _wake_on_clock_due(executor,
+                       delay: Optional[float],
+                       observed_at: Optional[float] = None) -> None:
+    """End ``executor``'s idle pacing waits ``delay`` seconds after ``observed_at``; None: no event.
 
     Timed generation admission and the wait cap reorder the waiting queue as
     time passes (``seconds_until_reorder``), and GEN slot preemption resumes a
@@ -379,11 +381,18 @@ def _wake_on_clock_due(executor, delay: Optional[float]) -> None:
     after the wake acts on it. A deadline registered earlier for an instant no
     later than this one, and not yet passed, stands; the pass it ends
     registers the next. The doorbell takes no deadline until it starts.
+
+    ``observed_at`` is this rank's ``time.monotonic()`` at the clock
+    observation the delay counts from (``RequestBroadcaster.rank0_local``:
+    rank 0's own read, the broadcast's receipt elsewhere), so the deadline
+    does not move later by the time the pass took to get here; None counts
+    from now. A deadline that has already passed ends the next wait at once.
     """
     if delay is None:
         return
     now = time.monotonic()
-    due = now + delay + _CLOCK_WAKE_MARGIN_S
+    start = now if observed_at is None else observed_at
+    due = start + delay + _CLOCK_WAKE_MARGIN_S
     registered = getattr(executor, "_clock_wake", None)
     if registered is not None and now < registered <= due:
         return
@@ -11343,21 +11352,28 @@ class PyExecutor:
                 broadcast_kwargs["idle_take"] = idle_take
         new_requests = self.request_broadcaster.broadcast(
             new_requests, **broadcast_kwargs)
+        # This rank's local time of the queue's clock observation, which its
+        # next reordering's delay counts from (_wake_on_clock_due).
+        observed_at = None
         if isinstance(waiting_queue, GenAdmissionWaitingQueue):
             if self._gen_admission.needs_clock:
                 waiting_queue.set_now(self.request_broadcaster.rank0_now,
                                       self.request_broadcaster.rank0_aux)
+                observed_at = self.request_broadcaster.rank0_local
             else:
-                waiting_queue.set_now(time.monotonic())
+                observed_at = time.monotonic()
+                waiting_queue.set_now(observed_at)
         elif self._waiting_queue_needs_clock:
             waiting_queue.set_now(self.request_broadcaster.rank0_now)
+            observed_at = self.request_broadcaster.rank0_local
 
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
 
         waiting_queue.add_requests(new_requests)
         if _pacing_waits_on_clock(self):
-            _wake_on_clock_due(self, waiting_queue.seconds_until_reorder())
+            _wake_on_clock_due(self, waiting_queue.seconds_until_reorder(),
+                               observed_at)
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
             pending_stats_work = (self._stats_has_pending_work
@@ -12126,7 +12142,8 @@ class PyExecutor:
             self.scheduler.set_gen_paused_ids(preemption.paused_ids,
                                               preemption.resumed_ids)
             if _pacing_waits_on_clock(self):
-                _wake_on_clock_due(self, preemption.seconds_until_resume())
+                _wake_on_clock_due(self, preemption.seconds_until_resume(),
+                                   self.request_broadcaster.rank0_local)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 

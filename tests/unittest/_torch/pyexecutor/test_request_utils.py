@@ -2004,6 +2004,31 @@ class TestBroadcasterClock:
         assert list(values) == [0, 0, -1]
         assert b.rank0_aux == pytest.approx(0.17) and b.rank0_now == pytest.approx(1.0)
 
+    def test_sync_clock_records_this_ranks_time_of_rank0s_read(self, monkeypatch):
+        """``rank0_local`` is this rank's time.monotonic() when it took ``rank0_now``: rank 0's own
+        read, and the receipt elsewhere, on the count's header and on the single round alike."""
+        from tensorrt_llm._torch.pyexecutor import request_utils
+
+        root = self._dist(rank=0)
+        root.broadcast_int64 = Mock(side_effect=lambda header, root, prefer_cpu: header)
+        b = RequestBroadcaster(root, self._hang_detector(), sync_clock=True)
+        b.broadcast([])
+        assert b.rank0_now is not None and b.rank0_local == b.rank0_now
+
+        monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: 77.0))
+        other = self._dist(rank=1)
+        other.broadcast_int64 = Mock(return_value=[0, 1_000_000, -1])
+        b = RequestBroadcaster(other, self._hang_detector(), sync_clock=True)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(1.0), 77.0)
+
+        single = self._dist(rank=1)
+        single.supports_single_round_broadcast = True
+        single.broadcast_or_none_with_header = Mock(return_value=((5_000_000, -1), None))
+        b = RequestBroadcaster(single, self._hang_detector(), sync_clock=True)
+        assert b.broadcast([]) == []
+        assert (b.rank0_now, b.rank0_local) == (pytest.approx(5.0), 77.0)
+
 
 @pytest.mark.parametrize("route", ["local", "pickle", "cloudpickle", "ipc"])
 def test_typed_request_inputs_transport_and_child_policy(route: str) -> None:

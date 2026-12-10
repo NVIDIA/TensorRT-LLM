@@ -860,6 +860,30 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
     assert len(registered) == 3 and registered[2] > registered[0]
 
 
+def test_a_clock_event_deadline_counts_from_its_observation(monkeypatch):
+    """A clock event's delay counts from the clock observation it was measured at (``observed_at``,
+    this rank's time of it), not from when the pass registers it, so the deadline does not move
+    later by the pass's own time; an event already due registers a passed deadline, which ends the
+    next wait at once; without an observation the delay counts from now. Fail-before: every
+    deadline counted from the registration, 0.3 s late here."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    registered = []
+    monkeypatch.setattr(
+        py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=registered.append)
+    )
+    monkeypatch.setattr(py_executor, "time", SimpleNamespace(monotonic=lambda: 100.3))
+    margin = py_executor._CLOCK_WAKE_MARGIN_S
+    py_executor._wake_on_clock_due(_clock_paced_executor(), 0.5, 100.0)
+    py_executor._wake_on_clock_due(_clock_paced_executor(), 0.1, 100.0)  # already due
+    py_executor._wake_on_clock_due(_clock_paced_executor(), 0.5)
+    assert registered == [
+        pytest.approx(100.0 + 0.5 + margin),
+        pytest.approx(100.0 + 0.1 + margin),
+        pytest.approx(100.3 + 0.5 + margin),
+    ]
+
+
 def test_the_fetch_and_the_preemption_step_register_their_clock_events():
     """Each pass's fetch registers the waiting queue's next reordering once the new requests are in,
     and the GEN preemption step its next forced resume, wherever the pacing may wait. Each
@@ -874,12 +898,12 @@ def test_the_fetch_and_the_preemption_step_register_their_clock_events():
     tree = ast.parse(source.read_text())
     (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PyExecutor"]
     wanted = {
-        "_wake_on_clock_due(self, waiting_queue.seconds_until_reorder())": (
+        "_wake_on_clock_due(self, waiting_queue.seconds_until_reorder(), observed_at)": (
             "_fetch_and_enqueue_requests",
             (),
             "waiting_queue.add_requests(new_requests)",
         ),
-        "_wake_on_clock_due(self, preemption.seconds_until_resume())": (
+        "_wake_on_clock_due(self, preemption.seconds_until_resume(), self.request_broadcaster.rank0_local)": (
             "_fetch_new_requests",
             ("if preemption is not None",),
             "self.scheduler.set_gen_paused_ids(preemption.paused_ids, preemption.resumed_ids)",
