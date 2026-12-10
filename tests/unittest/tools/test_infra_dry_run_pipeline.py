@@ -81,18 +81,24 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertRegex(
             on_slurm, r"if \(isModelExpressStage\(stageName\) && !runWithSbatch\) \{[^}]*\berror "
         )
-        # The script and the registry credentials go up with the other job files, and the local
-        # copy of the credentials is removed with the other secrets.
+        # The script goes up with the other job files. Every credentials file that reaches the
+        # node is the Artifactory credential, and the service images get it only when one of them
+        # is on its host: a registry that rejects the credentials it is sent fails the pull.
         self.assertIn(
             "jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode,",
             sbatch,
         )
-        self.assertIn(
-            'jobFiles += [[local: mxCredsPathLocal, remote: "${mxEnrootConfigDirNode}/.credentials", '
-            'mode: "600"]]',
-            sbatch,
+        self.assertEqual(
+            set(
+                re.findall(r'jobFiles \+= \[\[local: (\w+), remote: "[^"]*/\.credentials"', sbatch)
+            ),
+            {"credsLocal"},
         )
-        self.assertRegex(sbatch, r"rm -f [^\n]*'\$\{mxCredsPathLocal\}'")
+        self.assertRegex(
+            sbatch,
+            r"if \(modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts\) \{\n\s*"
+            r'jobFiles \+= \[\[local: credsLocal, remote: "\$\{mxEnrootConfigDirNode\}/\.credentials"',
+        )
         # Only the service steps overlap: the test step stays a normal step, so it gets every
         # GPU of the job. No code from the test step's argument list to its srun line adds the
         # option.

@@ -3091,7 +3091,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def fatNetrcResendPathLocal = "${pipeline.pwd(tmp: true)}/fat-artifactory-netrc-${UUID.randomUUID().toString()}"
                 // Unique per stage so parallel stages do not share one @tmp path.
                 def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials-${stageName}")
-                def mxCredsPathLocal = "${pipeline.pwd(tmp: true)}/mx-enroot-credentials-${UUID.randomUUID().toString()}"
                 try {
                     // Every job gets the helper's netrc: the read helper on the node reads the
                     // package from artifactory.nvidia.com.
@@ -3133,35 +3132,20 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             }
                         }
                         jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
-                    }
-                    if (modelExpress && cluster.containerRuntime.toString() == "ENROOT") {
-                        withCredentials([usernamePassword(
-                            credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                            usernameVariable: 'ARTIFACTORY_USER',
-                            passwordVariable: 'ARTIFACTORY_PASSWORD'
-                        )]) {
-                            def mxRegistryHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE]
-                                .collect { it.toString().tokenize("/")[0] }.unique().join(" ")
-                            withEnv([
-                                "ENROOT_CREDS_PATH=${mxCredsPathLocal}",
-                                "MX_REGISTRY_HOSTS=${mxRegistryHosts}",
-                            ]) {
-                                Utils.exec(pipeline, script: '''
-                                    set +x
-                                    umask 077
-                                    for host in $MX_REGISTRY_HOSTS; do
-                                        printf 'machine %s login %s password %s\\n' "$host" "$ARTIFACTORY_USER" "$ARTIFACTORY_PASSWORD"
-                                    done > "$ENROOT_CREDS_PATH"
-                                '''.replaceAll("\\n\\s*", "\n"))
-                            }
+                        // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
+                        // rejects the credentials it is sent fails the pull, even one that allows
+                        // anonymous pulls. So the ModelExpress service images get it only when one of
+                        // them is on that host; enroot pulls the others anonymously.
+                        def mxImageHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE].collect { it.toString().tokenize("/")[0] }
+                        if (modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts) {
+                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
                         }
-                        jobFiles += [[local: mxCredsPathLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
                     }
                     uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)
                 } finally {
                     sh(
                         label: "Remove local secrets",
-                        script: "rm -f '${artifactoryNetrcPathLocal}' '${fatNetrcResendPathLocal}' '${s3SecretKeyPathLocal}' '${credsLocal}' '${mxCredsPathLocal}'"
+                        script: "rm -f '${artifactoryNetrcPathLocal}' '${fatNetrcResendPathLocal}' '${s3SecretKeyPathLocal}' '${credsLocal}'"
                     )
                 }
             }
