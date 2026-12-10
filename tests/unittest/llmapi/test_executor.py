@@ -590,6 +590,8 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
 def test_decode_binds_context_hashes_without_a_layout():
     from dataclasses import replace
 
+    import numpy as np
+
     from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
                                          RequestOutput)
 
@@ -646,7 +648,11 @@ def test_decode_binds_context_hashes_without_a_layout():
     unverified = replace(handoff,
                          multimodal_positions=None,
                          multimodal_lengths=None)
-    first, second = submit(unverified), submit(unverified)
+    # An application that seeds NumPy does not repeat the digest.
+    np.random.seed(0)
+    first = submit(unverified)
+    np.random.seed(0)
+    second = submit(unverified)
     assert first.multimodal_run_positions == [1, 3, 5]
     assert first.multimodal_hashes != second.multimodal_hashes
     assert not any(digest in local + context
