@@ -1629,6 +1629,10 @@ bool KvCache::_hasReuseSource(BlockPage const& page)
 
 void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
 {
+    // Uncommitted blocks release straight back to the pool without touching the radix tree or eviction controller,
+    // so only prefetch committed blocks.
+    size_t const committedEnd = mNumCommittedBlocks > 0 ? static_cast<size_t>(mNumCommittedBlocks) : 0;
+    end = std::min(end, committedEnd);
     if (end <= beg + 2)
     {
         return;
@@ -1652,10 +1656,7 @@ void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
             }
         }
     }
-    int const numStages = (beg < static_cast<size_t>(mNumCommittedBlocks))
-        ? SharedPageLock::kReleasePrefetchStages
-        : (SharedPageLock::kReleasePrefetchStages - 1);
-    for (int stage = 0; stage < numStages; ++stage)
+    for (int stage = 0; stage < SharedPageLock::kReleasePrefetchStages; ++stage)
     {
         for (size_t i = beg; i < end; ++i)
         {
