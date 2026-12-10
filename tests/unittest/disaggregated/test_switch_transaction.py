@@ -194,7 +194,16 @@ def test_bootstrap_switch_reverse_and_recover_lost_wake(old_source_exited):
         assert (await dep.tx.status("G"))["confirmed"]["wake"] == ["B0", "B2", "B3"]
         dep.failure = None
         dep.connect()
-        assert (await dep.tx.resume("G"))["phase"] == "COMMITTED"
+        committed = await dep.tx.resume("G")
+        assert committed["phase"] == "COMMITTED"
+        timings = committed["command_timings"]
+        assert set(timings["activate"]) == set(dep.standbys)
+        assert (
+            max(ack["confirmed_at"] for ack in timings["activate"].values())
+            <= committed["committed_at"]
+        )
+        assert timings["sleep"]["A"]["rpc_seconds"] >= 0
+        assert timings["wake"]["B1"]["confirmed_at"] <= timings["activate"]["B1"]["confirmed_at"]
         assert dep.published[-1] == set(dep.standbys)
         assert sum(event == ("B1", "wake") for event in dep.trace) == 2
         rev = await dep.plan(dep.standbys, ("A",))

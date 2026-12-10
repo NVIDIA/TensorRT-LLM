@@ -321,6 +321,7 @@ class SwitchTransactionCoordinator:
                 plan=None,
                 confirmed={},
                 results={},
+                command_timings={},
                 routes=dict.fromkeys(cfg.initial_active, "open"),
                 route_revision=cfg.initial_revision,
                 launch=None,
@@ -385,6 +386,7 @@ class SwitchTransactionCoordinator:
                     rejected={},
                     exited={},
                     results={},
+                    command_timings={},
                     last_error=None,
                 )
                 state.pop("cancel_sources", None)
@@ -478,8 +480,18 @@ class SwitchTransactionCoordinator:
         """Submit concurrent Job-local commands, journaling each reply before the next phase."""
 
         async def issue(name: str) -> tuple[str, dict | None, Exception | None]:
+            started = time.monotonic()
             try:
-                return name, await self._issue(group, state, name, action), None
+                reply = await self._issue(group, state, name, action)
+                return (
+                    name,
+                    {
+                        **reply,
+                        "confirmed_at": time.time(),
+                        "rpc_seconds": time.monotonic() - started,
+                    },
+                    None,
+                )
             except (aiohttp.ClientError, TimeoutError, SwitchConflict) as exc:
                 return name, None, exc
 
@@ -500,11 +512,15 @@ class SwitchTransactionCoordinator:
                     confirmed = current["confirmed"].setdefault(action, [])
                     if name not in confirmed:
                         confirmed.append(name)
-                    current["results"][name] = {
-                        **result,
-                        "confirmed_at": time.time(),
-                        "action": action,
-                    }
+                    current["results"][name] = {**result, "action": action}
+                    timings = current.setdefault("command_timings", {}).setdefault(action, {})
+                    timings.setdefault(
+                        name,
+                        {
+                            "confirmed_at": result["confirmed_at"],
+                            "rpc_seconds": result["rpc_seconds"],
+                        },
+                    )
                 await self._save(group, current, version)
         finally:
             for task in tasks:
@@ -592,6 +608,7 @@ class SwitchTransactionCoordinator:
                     revision=state["revision"] + 1,
                     confirmed={},
                     results={},
+                    command_timings={},
                     rejected={},
                 )
             elif phase in {"RELEASE", "RELEASE_ALL"}:
@@ -767,6 +784,7 @@ class SwitchTransactionCoordinator:
                     ).model_dump(mode="json"),
                     confirmed={},
                     results={},
+                    command_timings={},
                     rejected={},
                     exited={},
                     phase="REBIND",
