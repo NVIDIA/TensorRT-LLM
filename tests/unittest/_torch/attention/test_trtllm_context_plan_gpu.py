@@ -22,10 +22,18 @@ from tensorrt_llm.mapping import Mapping
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("cached_tokens", [0, 17], ids=["fresh", "cached_prefix"])
+@pytest.mark.parametrize(
+    "batch_size,cached_tokens,paged",
+    [
+        pytest.param(1, 0, True, id="fresh-batch1"),
+        pytest.param(4, 0, True, id="fresh-batch4"),
+        pytest.param(1, 17, True, id="cached-prefix-batch1"),
+        pytest.param(4, 17, True, id="cached-prefix-batch4"),
+        pytest.param(1, 0, False, id="packed-qkv-batch1"),
+    ],
+)
 def test_fallback_context_plan_matches_output_and_kv_pages(
-    monkeypatch: pytest.MonkeyPatch, batch_size: int, cached_tokens: int
+    monkeypatch: pytest.MonkeyPatch, batch_size: int, cached_tokens: int, paged: bool
 ) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
     num_heads, num_kv_heads, head_dim, page_size = 4, 2, 128, 32
@@ -81,7 +89,7 @@ def test_fallback_context_plan_matches_output_and_kv_pages(
                 max_num_requests=batch_size,
                 max_num_tokens=sum(lengths),
                 kv_cache_manager=manager,
-                runtime_features=AttentionRuntimeFeatures(chunked_prefill=True),
+                runtime_features=AttentionRuntimeFeatures(chunked_prefill=paged),
                 num_contexts=batch_size,
                 seq_lens=torch.tensor(lengths, dtype=torch.int32),
                 request_ids=request_ids,
@@ -91,14 +99,22 @@ def test_fallback_context_plan_matches_output_and_kv_pages(
                 ),
             )
             metadata.prepare()
+            assert metadata.use_paged_context_fmha == paged
             outputs = []
             shared_plan = None
+
+            def reject_regular_dispatch(*args: object) -> None:
+                pytest.fail("Planned context fell through to regular attention dispatch")
+
             for layer, qkv in zip(layers, qkvs):
                 layer.cache_context_plan = planned
                 fwd = AttentionForwardArgs(
                     attention_input_type=AttentionInputType.context_only, output_gate=gate
                 )
-                output = layer.forward(qkv.clone(), None, None, metadata, fwd)
+                with monkeypatch.context() as dispatch:
+                    if planned:
+                        dispatch.setattr(layer, "_attention_partitions", reject_regular_dispatch)
+                    output = layer.forward(qkv.clone(), None, None, metadata, fwd)
                 assert isinstance(output, torch.Tensor)
                 assert torch.isfinite(output).all()
                 assert not fwd.output_gate_applied

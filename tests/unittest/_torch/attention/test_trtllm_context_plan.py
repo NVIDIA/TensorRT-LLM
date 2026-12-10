@@ -60,6 +60,7 @@ class Layer:
     local_layer_idx: int
 
     _set_layer_quant_config = A._set_layer_quant_config
+    _rebuild_fmha_manager = A._rebuild_fmha_manager
 
     def out_head_size(self, is_gen_only: bool) -> int:
         return self.head_dim
@@ -339,6 +340,8 @@ class TestContextPlan(unittest.TestCase):
         a.attention_chunk_size = None
         a.q_scaling = 1.0
         a.kv_cache_dtype = "auto"
+        a._fmha_libs = None
+        a._use_fmha_libs_env = True
         for config, eligible in [
             (QuantConfig(), True),
             (QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8), False),
