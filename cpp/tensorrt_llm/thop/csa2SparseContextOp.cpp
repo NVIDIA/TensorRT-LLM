@@ -71,6 +71,8 @@ bool rangesOverlap(ByteRange a, ByteRange b)
 void checkNoOutputAlias(at::Tensor const& out, std::optional<at::Tensor> const& outScale,
     std::initializer_list<at::Tensor const*> inputs, char const* opName)
 {
+    TORCH_CHECK(!out.is_neg() && (!outScale.has_value() || !outScale->is_neg()), opName,
+        ": lazy-negated output tensors are unsupported");
     ByteRange const outRange = tensorByteRange(out);
     ByteRange const scaleRange = outScale.has_value() ? tensorByteRange(*outScale) : ByteRange{0, 0};
     TORCH_CHECK(!rangesOverlap(outRange, scaleRange), opName, ": output and output_scale must not overlap");
@@ -78,6 +80,7 @@ void checkNoOutputAlias(at::Tensor const& out, std::optional<at::Tensor> const& 
     {
         if (in != nullptr)
         {
+            TORCH_CHECK(!in->is_neg(), opName, ": lazy-negated input tensors are unsupported");
             ByteRange const inRange = tensorByteRange(*in);
             TORCH_CHECK(!rangesOverlap(outRange, inRange) && !rangesOverlap(scaleRange, inRange), opName,
                 ": writable output tensors must not alias inputs");

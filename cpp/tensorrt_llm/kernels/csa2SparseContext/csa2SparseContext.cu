@@ -151,21 +151,41 @@ void checkParams(Csa2SparseContextParams const& p, OutputMode mode)
     }
 }
 
-// The kernel needs more than the default 48 KB of dynamic shared memory; the attribute is set once per device.
+// Returns the unique generation ID of the current CUDA context, initializing a primary context lazily on a cold query.
+uint64_t currentContextId(int& device)
+{
+    CUcontext ctx = nullptr;
+    CUresult err = cuCtxGetCurrent(&ctx);
+    if (err == CUDA_ERROR_NOT_INITIALIZED || ctx == nullptr)
+    {
+        TLLM_CUDA_CHECK(cudaFree(nullptr));
+        err = cuCtxGetCurrent(&ctx);
+    }
+    TLLM_CHECK_WITH_INFO(err == CUDA_SUCCESS && ctx != nullptr, "cuCtxGetCurrent failed with error %d", err);
+    unsigned long long ctxId = 0;
+    err = cuCtxGetId(ctx, &ctxId);
+    TLLM_CHECK_WITH_INFO(err == CUDA_SUCCESS && ctxId != 0, "cuCtxGetId failed with error %d", err);
+    TLLM_CUDA_CHECK(cudaGetDevice(&device));
+    return static_cast<uint64_t>(ctxId);
+}
+
+// The kernel needs more than the default 48 KB of dynamic shared memory; renewed automatically if the CUDA context
+// generation changes on this device.
 template <auto KernelFn>
 void ensureDynamicSmemAttribute(size_t smemBytes)
 {
-    static std::array<std::atomic<bool>, kMaxDevices> configured{};
-    int const device = common::getDevice();
-    if (device < kMaxDevices && configured[device].load(std::memory_order_acquire))
+    static std::array<std::atomic<uint64_t>, kMaxDevices> configuredCtx{};
+    int device = 0;
+    uint64_t const ctxId = currentContextId(device);
+    if (device >= 0 && device < kMaxDevices && configuredCtx[device].load(std::memory_order_acquire) == ctxId)
     {
         return;
     }
     TLLM_CUDA_CHECK(
         cudaFuncSetAttribute(KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes)));
-    if (device < kMaxDevices)
+    if (device >= 0 && device < kMaxDevices)
     {
-        configured[device].store(true, std::memory_order_release);
+        configuredCtx[device].store(ctxId, std::memory_order_release);
     }
 }
 
@@ -289,20 +309,47 @@ bool isSupported()
 #if defined(PLACEHOLDER_KERNELS)
     return false;
 #else
-    if (!common::isSM100Family())
+    static std::array<std::atomic<uint64_t>, kMaxDevices> supportedCtx{};
+    static std::array<std::atomic<uint64_t>, kMaxDevices> unsupportedCtx{};
+    int device = 0;
+    uint64_t const ctxId = currentContextId(device);
+    if (device >= 0 && device < kMaxDevices)
     {
-        return false;
+        if (supportedCtx[device].load(std::memory_order_acquire) == ctxId)
+        {
+            return true;
+        }
+        if (unsupportedCtx[device].load(std::memory_order_acquire) == ctxId)
+        {
+            return false;
+        }
     }
-    // The family builds carry no image for some members; ask the runtime for one.
-    cudaFuncAttributes attributes{};
-    cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, false>);
-    if (status != cudaSuccess)
+    bool supported = false;
+    if (common::isSM100Family())
     {
-        static_cast<void>(cudaGetLastError());
-        return false;
+        cudaFuncAttributes attributes{};
+        cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, false>);
+        if (status == cudaSuccess)
+        {
+            supported = attributes.sharedSizeBytes + detail::kSmemBytes
+                <= static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
+        }
+        else if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
+        {
+            static_cast<void>(cudaGetLastError());
+            supported = false;
+        }
+        else
+        {
+            // Propagate transient driver/runtime errors instead of caching false.
+            TLLM_CUDA_CHECK(status);
+        }
     }
-    return attributes.sharedSizeBytes + detail::kSmemBytes
-        <= static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
+    if (device >= 0 && device < kMaxDevices)
+    {
+        (supported ? supportedCtx : unsupportedCtx)[device].store(ctxId, std::memory_order_release);
+    }
+    return supported;
 #endif
 }
 
@@ -311,29 +358,56 @@ bool isSm103EngineSupported()
 #if defined(PLACEHOLDER_KERNELS) || !defined(CSA2_SPARSE_MLA_HAS_SM103_IMAGE)
     return false;
 #else
-    if (common::getSMVersion() != 103)
+    static std::array<std::atomic<uint64_t>, kMaxDevices> supportedCtx{};
+    static std::array<std::atomic<uint64_t>, kMaxDevices> unsupportedCtx{};
+    int device = 0;
+    uint64_t const ctxId = currentContextId(device);
+    if (device >= 0 && device < kMaxDevices)
     {
-        return false;
-    }
-    size_t const maxSmem = static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
-    auto checkVariant = [&](auto kernelFn, size_t dynSmem) -> bool
-    {
-        cudaFuncAttributes attr{};
-        if (cudaFuncGetAttributes(&attr, kernelFn) != cudaSuccess)
+        if (supportedCtx[device].load(std::memory_order_acquire) == ctxId)
         {
-            static_cast<void>(cudaGetLastError());
+            return true;
+        }
+        if (unsupportedCtx[device].load(std::memory_order_acquire) == ctxId)
+        {
             return false;
         }
-        // Require a real sm_103a image (not an sm_100f family fallback whose SM103 body traps).
-        return attr.binaryVersion == 103 && attr.sharedSizeBytes + dynSmem <= maxSmem;
-    };
-    return checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
-        && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
-        && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
-        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
-        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesHalfRing)
-        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesHalfRing)
-        && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesHalfRing);
+    }
+    bool supported = false;
+    if (common::getSMVersion() == 103)
+    {
+        size_t const maxSmem = static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
+        auto checkVariant = [&](auto kernelFn, size_t dynSmem) -> bool
+        {
+            cudaFuncAttributes attr{};
+            cudaError_t const status = cudaFuncGetAttributes(&attr, kernelFn);
+            if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
+            {
+                static_cast<void>(cudaGetLastError());
+                return false;
+            }
+            if (status != cudaSuccess)
+            {
+                // Propagate transient driver/runtime errors instead of caching false.
+                TLLM_CUDA_CHECK(status);
+            }
+            // Require a real sm_103a image (not an sm_100f family fallback whose SM103 body traps).
+            return attr.binaryVersion == 103 && attr.sharedSizeBytes + dynSmem <= maxSmem;
+        };
+        supported
+            = checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesHalfRing);
+    }
+    if (device >= 0 && device < kMaxDevices)
+    {
+        (supported ? supportedCtx : unsupportedCtx)[device].store(ctxId, std::memory_order_release);
+    }
+    return supported;
 #endif
 }
 

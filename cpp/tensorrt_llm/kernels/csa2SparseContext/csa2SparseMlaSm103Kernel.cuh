@@ -47,7 +47,8 @@ using namespace detail;
 
 constexpr int kNumHalfSlots = 6;
 constexpr int kHalfSlotBytes = 32768;
-constexpr int kTokQueue = 16;
+constexpr int kTokQueueShift = 4;
+constexpr int kTokQueue = 1 << kTokQueueShift;
 constexpr int kPace12w = 1;
 constexpr int kPace10w = 2;
 
@@ -262,9 +263,13 @@ __device__ __forceinline__ int4 loadBankRows(KernelParams const& p, int token, i
     {
         return __ldg(reinterpret_cast<int4 const*>(rowIndices + pos));
     }
-    return make_int4((pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : 0,
-        (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : 0, (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : 0,
-        (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : 0);
+    // Pad tail lanes with the block's first live index so unselected bank[0] (which is a real SWA row in decode)
+    // cannot inject NaN into dense PV products. Invalid live indices still clamp to 0 in sanitizeAndCheckContiguous.
+    int const padRow = __ldg(rowIndices + kBlock * kBlockKeys);
+    return make_int4((pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : padRow,
+        (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : padRow,
+        (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : padRow,
+        (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : padRow);
 }
 
 __device__ __forceinline__ bool sanitizeAndCheckContiguous(int4& r, int bankRows, int lane, int& base)
@@ -288,15 +293,27 @@ __device__ __forceinline__ uint32_t float2ToBf16x2(float2 v)
 
 __device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
 {
-    float const scale = amax * (1.0F / 448.0F);
-    uint32_t const bits = __float_as_uint(scale);
-    uint32_t exponent = ((bits >> 23) & 255U) + ((bits & 0x7FFFFFU) != 0U ? 1U : 0U);
-    exponent = scale <= 0x1p-127F ? 0U : min(exponent, 254U);
+    uint32_t exponent;
+    if (amax <= 448.0F * 0x1p-127F)
+    {
+        exponent = 0U;
+    }
+    else if (amax <= 448.0F * 0x1p-126F)
+    {
+        // Avoid FTZ flushing amax / 448 in the (2^-127, 2^-126] subnormal band.
+        exponent = 1U;
+    }
+    else
+    {
+        float const scale = amax * (1.0F / 448.0F);
+        uint32_t const bits = __float_as_uint(scale);
+        exponent = min(((bits >> 23) & 255U) + ((bits & 0x7FFFFFU) != 0U ? 1U : 0U), 254U);
+    }
     factor = (amax == 0.0F) ? 0.0F : __uint_as_float((254U - exponent) << 23);
     return exponent;
 }
 
-__device__ __forceinline__ int64_t mxfp8ScaleWordOffset(int group, int row, int word, int sfRows)
+__device__ __forceinline__ int64_t mxfp8ScaleWordByteOffset(int group, int row, int word, int sfRows)
 {
     return static_cast<int64_t>(group) * sfRows * 128 + static_cast<int64_t>(row / 128) * 16384
         + static_cast<int64_t>(row & 31) * 16 + static_cast<int64_t>((row & 127) >> 5) * 4
@@ -327,7 +344,8 @@ __device__ __forceinline__ void zeroPaddingOnce(KernelParams const& p, int t)
         {
             for (int i = t; i < kMxfp8OutputGroups * 32; i += 128)
             {
-                *reinterpret_cast<uint32_t*>(p.mxfp8Scale + mxfp8ScaleWordOffset(i >> 5, row, i & 31, p.mxfp8ScaleRows))
+                *reinterpret_cast<uint32_t*>(
+                    p.mxfp8Scale + mxfp8ScaleWordByteOffset(i >> 5, row, i & 31, p.mxfp8ScaleRows))
                     = 0U;
             }
         }
@@ -425,7 +443,7 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
                      : "memory");
     }
     *reinterpret_cast<uint32_t*>(
-        p.mxfp8Scale + mxfp8ScaleWordOffset(group, token, headInGroup * 4 + 2 * kHalf + oHalf, p.mxfp8ScaleRows))
+        p.mxfp8Scale + mxfp8ScaleWordByteOffset(group, token, headInGroup * 4 + 2 * kHalf + oHalf, p.mxfp8ScaleRows))
         = exponents;
 }
 
@@ -465,8 +483,8 @@ __device__ __forceinline__ void zeroEmptyToken(KernelParams const& p, int head, 
                     "st.global.v8.b32 [%0], {0, 0, 0, 0, 0, 0, 0, 0};" ::"l"(base + 256 * half + 128 * oHalf + 32 * j)
                     : "memory");
             }
-            *reinterpret_cast<uint32_t*>(
-                p.mxfp8Scale + mxfp8ScaleWordOffset(group, token, headInGroup * 4 + 2 * half + oHalf, p.mxfp8ScaleRows))
+            *reinterpret_cast<uint32_t*>(p.mxfp8Scale
+                + mxfp8ScaleWordByteOffset(group, token, headInGroup * 4 + 2 * half + oHalf, p.mxfp8ScaleRows))
                 = 0U;
         }
     }
@@ -492,7 +510,7 @@ __device__ __forceinline__ float const* prefetchCosSin(KernelParams const& p, in
 
 template <OutputMode kOutputMode, int kHalf>
 __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, uint32_t oBase, uint64_t* oEmptyBar,
-    float oScale, int head, int oHalf, int token, float const* cosSin)
+    float oScale, bool subnormalScale, int head, int oHalf, int token, float const* cosSin)
 {
     float o[128];
     float oMax[4] = {};
@@ -511,6 +529,29 @@ __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, ui
     tmemLoadWait();
     tcFenceBefore();
     mbarArrive(oEmptyBar);
+    if (__any_sync(0xFFFFFFFFU, subnormalScale))
+    {
+        if (subnormalScale)
+        {
+            // Pure-FP32 exponent split: oScale was pre-boosted by 2^64 to stay normal; multiply by o[i] first, then
+            // shift back by 2^-64 so large V (e.g. V=448, sink=90) brings normal BF16/MXFP8 outputs back intact.
+            float2 const s2 = make_float2(oScale, oScale);
+            float2 const sh2 = make_float2(0x1p-64F, 0x1p-64F);
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                oMax[c] = (oMax[c] * oScale) * 0x1p-64F;
+#pragma unroll
+                for (int i = 0; i < 32; i += 2)
+                {
+                    float2 const v = mulF32x2(mulF32x2(make_float2(o[32 * c + i], o[32 * c + i + 1]), s2), sh2);
+                    o[32 * c + i] = v.x;
+                    o[32 * c + i + 1] = v.y;
+                }
+            }
+            oScale = 1.0F;
+        }
+    }
     if constexpr (kOutputMode == OutputMode::kBf16)
     {
         storeBf16Half<kHalf>(p, o, oScale, head, oHalf, token);
@@ -527,36 +568,48 @@ __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, ui
 
 template <OutputMode kOutputMode, typename SmemT>
 __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams const& p, uint32_t oBase, int statsSlot,
-    int statsPar, int pvSlot, int pvPar, uint64_t* oEmpty0, uint64_t* oEmpty1, float bmm2, float sinkLog2, int head,
-    int oHalf, int token, int lane, bool prefetchEarly)
+    int statsPar, int pvSlot, int pvPar, uint64_t* oEmpty0, uint64_t* oEmpty1, float bmm1Nat, float bmm2, float sinkNat,
+    int head, int oHalf, int token, int lane, bool prefetchEarly)
 {
     float const* cosSin = prefetchEarly ? prefetchCosSin<kOutputMode>(p, oHalf, token, lane) : nullptr;
     mbarWait(&sm.statsFull[statsSlot], statsPar);
     float const l = sm.rowSum[statsSlot][head] + sm.rowSum[statsSlot][head + 64];
-    float const m = sm.rowMaxFinal[statsSlot][head];
+    float const mRaw = sm.rowMaxFinal[statsSlot][head];
     mbarArrive(&sm.statsEmpty[statsSlot]);
 
     float oScale = 0.0F;
+    bool subnormalScale = false;
     if (p.attnSinks == nullptr)
     {
         oScale = (l > 0.0F) ? (bmm2 / l) : (isnan(l) ? NAN : 0.0F);
     }
-    else if (m >= sinkLog2)
-    {
-        float const denom = l + kPScale * exp2Approx(sinkLog2 - m);
-        oScale = (denom > 0.0F) ? (bmm2 / denom) : (isnan(denom) ? NAN : 0.0F);
-    }
     else
     {
-        // Rebase PV numerator onto sinkLog2 so large finite sinks never overflow exp2(sinkLog2 - m); NaN propagates.
-        float const pvWeight = exp2Approx(m - sinkLog2);
-        float const denom = l * pvWeight + kPScale;
-        oScale = (denom > 0.0F) ? ((bmm2 * pvWeight) / denom) : (isnan(denom) ? NAN : 0.0F);
+        // Pure-FP32 fused gap avoids both log2 pre-rounding and FP64 stalls.
+        float const gapLog2 = fmaf(mRaw, bmm1Nat, -sinkNat) * kLog2e;
+        if (gapLog2 >= 0.0F)
+        {
+            float const denom = l + kPScale * exp2Approx(-gapLog2);
+            oScale = (denom > 0.0F) ? (bmm2 / denom) : (isnan(denom) ? NAN : 0.0F);
+        }
+        else if (gapLog2 < -100.0F)
+        {
+            // Keep subnormal sink-dominated gain normal by pre-boosting the exponent by +64 in pure FP32.
+            float const pvShift = exp2Approx(gapLog2 + 64.0F);
+            oScale = (bmm2 * pvShift) * (1.0F / kPScale);
+            subnormalScale = (oScale != 0.0F && isfinite(oScale));
+        }
+        else
+        {
+            float const pvWeight = exp2Approx(gapLog2);
+            float const denom = l * pvWeight + kPScale;
+            oScale = (denom > 0.0F) ? ((bmm2 * pvWeight) / denom) : (isnan(denom) ? NAN : 0.0F);
+        }
     }
 
     mbarWait(&sm.pvDone[pvSlot][0], pvPar);
     tcFenceAfter();
-    loadAndStoreOutputHalf<kOutputMode, 0>(p, oBase, oEmpty0, oScale, head, oHalf, token, cosSin);
+    loadAndStoreOutputHalf<kOutputMode, 0>(p, oBase, oEmpty0, oScale, subnormalScale, head, oHalf, token, cosSin);
 
     if (!prefetchEarly)
     {
@@ -564,7 +617,7 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
     }
     mbarWait(&sm.pvDone[pvSlot][1], pvPar);
     tcFenceAfter();
-    loadAndStoreOutputHalf<kOutputMode, 1>(p, oBase, oEmpty1, oScale, head, oHalf, token, cosSin);
+    loadAndStoreOutputHalf<kOutputMode, 1>(p, oBase, oEmpty1, oScale, subnormalScale, head, oHalf, token, cosSin);
 }
 
 __device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelParams const& p, int pushItem)
@@ -572,7 +625,7 @@ __device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelP
     int const qi = pushItem & (kTokQueue - 1);
     if (pushItem >= kTokQueue)
     {
-        mbarWait(&sm.tokEmpty[qi], ((pushItem >> 4) - 1) & 1);
+        mbarWait(&sm.tokEmpty[qi], ((pushItem >> kTokQueueShift) - 1) & 1);
     }
     int const tok = static_cast<int>(blockIdx.x) + pushItem * static_cast<int>(gridDim.x);
     bool const valid = tok < p.numTokens;
@@ -586,7 +639,7 @@ template <bool kRelease = true, bool kSyncWarp = true>
 __device__ __forceinline__ void waitToken(SharedStorageHalfRing& sm, int item, int& tok, int& keys, bool releaseLeader)
 {
     int const qi = item & (kTokQueue - 1);
-    mbarWait(&sm.tokFull[qi], (item >> 4) & 1);
+    mbarWait(&sm.tokFull[qi], (item >> kTokQueueShift) & 1);
     tok = sm.tokId[qi];
     keys = sm.tokKeys[qi];
     if constexpr (kRelease)
@@ -652,9 +705,26 @@ __device__ __forceinline__ void rescaleStepExact(
     }
 }
 
-//! Exact FP32 softmax row-max reduction using SM103 tcgen05.ld.red when all 64 keys in the lane-half are valid.
-__device__ __forceinline__ float exactRowMax64(float s[64], float mA, float mB, int valid)
+//! Exact FP32 softmax row-extremum reduction (max for non-negative scale via tcgen05.ld.red, min for negative scale).
+__device__ __forceinline__ float exactRowMax64(float s[64], float mA, float mB, int valid, bool negScale)
 {
+    if (negScale)
+    {
+        float m0 = INFINITY, m1 = INFINITY, m2 = INFINITY, m3 = INFINITY;
+#pragma unroll
+        for (int j = 0; j < 64; j += 4)
+        {
+            s[j + 0] = j + 0 < valid ? s[j + 0] : INFINITY;
+            s[j + 1] = j + 1 < valid ? s[j + 1] : INFINITY;
+            s[j + 2] = j + 2 < valid ? s[j + 2] : INFINITY;
+            s[j + 3] = j + 3 < valid ? s[j + 3] : INFINITY;
+            m0 = fminf(m0, s[j + 0]);
+            m1 = fminf(m1, s[j + 1]);
+            m2 = fminf(m2, s[j + 2]);
+            m3 = fminf(m3, s[j + 3]);
+        }
+        return fminf(fminf(m0, m1), fminf(m2, m3));
+    }
     if (valid < 64)
     {
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
@@ -676,15 +746,16 @@ __device__ __forceinline__ float exactRowMax64(float s[64], float mA, float mB, 
 }
 
 //! Exact FP32 exp2 + E4M3 P store (kPScale = 448.0). Uses a compact single-FMA fast path for normal full blocks and
-//! a centered/masked fallback when partial or |mNew * scaleLog2| >= 64 so extreme logits never lose precision.
+//! a centered/masked fallback when partial, negative-scale, overflowing scaleLog2, or |mNew * scaleLog2| >= 64.
 template <bool kSlowPath>
-__device__ __forceinline__ float exactSoftmaxWritePImpl(float const s[64], float scaleLog2, float mNewRaw,
-    float mNewScaled, int valid, uint8_t* pRow, int keyHalf, int hSwiz)
+__device__ __forceinline__ float exactSoftmaxWritePImpl(float const s[64], float bmm1Nat, float scaleLog2,
+    float mNewRaw, float mNewScaled, int valid, uint8_t* pRow, int keyHalf, int hSwiz)
 {
     float2 const scale2 = make_float2(scaleLog2, scaleLog2);
     float const bias = kSlowPath ? -mNewRaw : (kLog2PScale - mNewScaled);
     float2 const bias2 = make_float2(bias, bias);
     float2 const log2PScale2 = make_float2(kLog2PScale, kLog2PScale);
+    bool const infLog2Scale = kSlowPath && !isfinite(scaleLog2) && isfinite(bmm1Nat);
     float2 sums = make_float2(0.0F, 0.0F);
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk)
@@ -697,8 +768,18 @@ __device__ __forceinline__ float exactSoftmaxWritePImpl(float const s[64], float
             float2 x01, x23;
             if constexpr (kSlowPath)
             {
-                x01 = fmaF32x2(addF32x2(make_float2(s[j + 0], s[j + 1]), bias2), scale2, log2PScale2);
-                x23 = fmaF32x2(addF32x2(make_float2(s[j + 2], s[j + 3]), bias2), scale2, log2PScale2);
+                if (infLog2Scale)
+                {
+                    x01 = make_float2((s[j + 0] == mNewRaw) ? kLog2PScale : -INFINITY,
+                        (s[j + 1] == mNewRaw) ? kLog2PScale : -INFINITY);
+                    x23 = make_float2((s[j + 2] == mNewRaw) ? kLog2PScale : -INFINITY,
+                        (s[j + 3] == mNewRaw) ? kLog2PScale : -INFINITY);
+                }
+                else
+                {
+                    x01 = fmaF32x2(addF32x2(make_float2(s[j + 0], s[j + 1]), bias2), scale2, log2PScale2);
+                    x23 = fmaF32x2(addF32x2(make_float2(s[j + 2], s[j + 3]), bias2), scale2, log2PScale2);
+                }
             }
             else
             {
@@ -725,20 +806,20 @@ __device__ __forceinline__ float exactSoftmaxWritePImpl(float const s[64], float
     return sums.x + sums.y;
 }
 
-__device__ __forceinline__ float exactSoftmaxWriteP(
-    float const s[64], float scaleLog2, float mNewRaw, int valid, uint8_t* pRow, int keyHalf, int hSwiz)
+__device__ __forceinline__ float exactSoftmaxWriteP(float const s[64], float bmm1Nat, float scaleLog2, float mNewRaw,
+    int valid, bool negScale, uint8_t* pRow, int keyHalf, int hSwiz)
 {
     float const mNewScaled = mNewRaw * scaleLog2;
-    if (__all_sync(0xFFFFFFFFU, valid == 64 && fabsf(mNewScaled) < 64.0F))
+    if (__all_sync(0xFFFFFFFFU, valid == 64 && !negScale && isfinite(scaleLog2) && fabsf(mNewScaled) < 64.0F))
     {
-        return exactSoftmaxWritePImpl<false>(s, scaleLog2, mNewRaw, mNewScaled, 64, pRow, keyHalf, hSwiz);
+        return exactSoftmaxWritePImpl<false>(s, bmm1Nat, scaleLog2, mNewRaw, mNewScaled, 64, pRow, keyHalf, hSwiz);
     }
-    return exactSoftmaxWritePImpl<true>(s, scaleLog2, mNewRaw, mNewScaled, valid, pRow, keyHalf, hSwiz);
+    return exactSoftmaxWritePImpl<true>(s, bmm1Nat, scaleLog2, mNewRaw, mNewScaled, valid, pRow, keyHalf, hSwiz);
 }
 
 template <typename SmemT>
-__device__ __forceinline__ float loadSAndReduceMax(
-    SmemT& sm, uint32_t tmemBase, uint32_t laneOffset, int sb, int par, int valid, int t, int warp, float s[64])
+__device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase, uint32_t laneOffset, int sb, int par,
+    int valid, bool negScale, int t, int warp, float s[64])
 {
     mbarWait(&sm.sFull[sb], par);
     tcFenceAfter();
@@ -748,10 +829,11 @@ __device__ __forceinline__ float loadSAndReduceMax(
     tcFenceBefore();
     mbarArrive(&sm.sEmpty[sb]);
 
-    float const mx = exactRowMax64(s, mA, mB, valid);
+    float const mx = exactRowMax64(s, mA, mB, valid, negScale);
     sm.rowMax[sb][t] = mx;
     namedBarrierSync(kSoftmaxBarrier + (warp & 1), 64);
-    return fmaxf(mx, sm.rowMax[sb][t ^ 64]);
+    float const peer = sm.rowMax[sb][t ^ 64];
+    return negScale ? fminf(mx, peer) : fmaxf(mx, peer);
 }
 
 #endif // CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED
@@ -822,7 +904,9 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
         int const t = tid, head = t & 63, keyHalf = t >> 6, pRowOff = (head >> 3) * 1024 + (head & 7) * 128,
                   hSwiz = head & 7;
         uint32_t const laneOffset = static_cast<uint32_t>(32 * warp) << 16;
+        float const bmm1Nat = __ldg(p.bmm1Scale);
         float const scaleLog2 = __ldg(p.bmm1Scale + 1);
+        bool const negScale = (scaleLog2 < 0.0F) || (scaleLog2 == 0.0F && bmm1Nat < 0.0F);
         int g = 0, ag = 0, nzItem = 0;
         for (int item = 0;; ++item)
         {
@@ -837,19 +921,22 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
             {
                 continue;
             }
-            float mRunRaw = -INFINITY, lRun = 0.0F;
+            float mRunRaw = negScale ? INFINITY : -INFINITY, lRun = 0.0F;
             for (int k = 0; k < blocks; ++k, ++g)
             {
                 int const sb = g & 1;
                 int const valid = max(0, min(64, keys - k * kBlockKeys - keyHalf * 64));
                 float s[64];
-                float const mxRaw = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (g >> 1) & 1, valid, t, warp, s);
+                float const mxRaw
+                    = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (g >> 1) & 1, valid, negScale, t, warp, s);
 
                 float mNewRaw = mxRaw;
                 if (k > 0)
                 {
-                    mNewRaw = fmaxf(mRunRaw, mxRaw);
-                    float const alpha = exp2Approx((mRunRaw - mNewRaw) * scaleLog2);
+                    mNewRaw = negScale ? fminf(mRunRaw, mxRaw) : fmaxf(mRunRaw, mxRaw);
+                    float const alpha = (!isfinite(scaleLog2) && isfinite(bmm1Nat))
+                        ? ((mRunRaw == mNewRaw) ? 1.0F : 0.0F)
+                        : exp2Approx((mRunRaw - mNewRaw) * scaleLog2);
                     lRun *= alpha;
                     int const asb = ag & 1;
                     if (ag >= 2)
@@ -867,13 +954,14 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
                 {
                     mbarWait(&sm.pEmpty[sb], ((g >> 1) - 1) & 1);
                 }
-                lRun += exactSoftmaxWriteP(s, scaleLog2, mNewRaw, valid, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+                lRun += exactSoftmaxWriteP(
+                    s, bmm1Nat, scaleLog2, mNewRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
                 fenceProxyAsyncSmem();
                 mbarArrive(&sm.pFull[sb]);
                 mRunRaw = mNewRaw;
             }
-            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, nzItem, t, head, keyHalf, lRun,
-                mRunRaw * scaleLog2);
+            publishRowStats(
+                sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, nzItem, t, head, keyHalf, lRun, mRunRaw);
             ++nzItem;
         }
     }
@@ -882,8 +970,9 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
         setMaxRegistersInc<kEpiRegs>();
         int const t = tid - 128, head = t & 63, oHalf = t >> 6;
         uint32_t const oBase = tmemBase + (static_cast<uint32_t>(32 * (warp - 4)) << 16) + kTmemO;
+        float const bmm1Nat = __ldg(p.bmm1Scale);
         float const bmm2 = __ldg(p.bmm2Scale);
-        float const sinkLog2 = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) * kLog2e : -INFINITY;
+        float const sinkNat = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) : -INFINITY;
         zeroPaddingOnce<kOutputMode>(p, t);
 
         int g = 0, ag = 0, r = 0, nzItem = 0;
@@ -909,7 +998,8 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
                 }
                 int const gLast = g - 1;
                 finalizeAndStoreOutput<kOutputMode>(sm, p, oBase, nzItem & 1, (nzItem >> 1) & 1, gLast & 1,
-                    (gLast >> 1) & 1, &sm.oEmpty[0], &sm.oEmpty[1], bmm2, sinkLog2, head, oHalf, token, lane, false);
+                    (gLast >> 1) & 1, &sm.oEmpty[0], &sm.oEmpty[1], bmm1Nat, bmm2, sinkNat, head, oHalf, token, lane,
+                    false);
                 ++nzItem;
             }
             __syncwarp();
@@ -1059,7 +1149,7 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
                     if (pushItem >= kPace12w)
                     {
                         int const reqIdx = pushItem - kPace12w;
-                        mbarWait(&sm.prodReq[reqIdx & (kTokQueue - 1)], (reqIdx >> 4) & 1);
+                        mbarWait(&sm.prodReq[reqIdx & (kTokQueue - 1)], (reqIdx >> kTokQueueShift) & 1);
                     }
                     if (!pushNextToken(sm, p, pushItem))
                     {
@@ -1294,7 +1384,9 @@ __global__ void __launch_bounds__(512, 1)
         setMaxRegistersDec<120>();
         int const t = tid, head = t & 63, keyHalf = t >> 6;
         uint32_t const laneOffset = static_cast<uint32_t>(32 * warp) << 16;
+        float const bmm1Nat = __ldg(p.bmm1Scale);
         float const scaleLog2 = __ldg(p.bmm1Scale + 1);
+        bool const negScale = (scaleLog2 < 0.0F) || (scaleLog2 == 0.0F && bmm1Nat < 0.0F);
         int const pRowOff = (head >> 3) * 1024 + (head & 7) * 128, hSwiz = head & 7;
         int item = 0;
         for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
@@ -1308,16 +1400,18 @@ __global__ void __launch_bounds__(512, 1)
             int valid = keys - keyHalf * 64;
             valid = valid < 0 ? 0 : (valid > 64 ? 64 : valid);
             float s[64];
-            float const mxRaw = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (item >> 1) & 1, valid, t, warp, s);
+            float const mxRaw
+                = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (item >> 1) & 1, valid, negScale, t, warp, s);
             if (item >= 2)
             {
                 mbarWait(&sm.pEmpty[sb], ((item >> 1) - 1) & 1);
             }
-            float const rowSum = exactSoftmaxWriteP(s, scaleLog2, mxRaw, valid, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+            float const rowSum
+                = exactSoftmaxWriteP(s, bmm1Nat, scaleLog2, mxRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
             fenceProxyAsyncSmem();
             mbarArrive(&sm.pFull[sb]);
-            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, item, t, head, keyHalf, rowSum,
-                mxRaw * scaleLog2);
+            publishRowStats(
+                sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, item, t, head, keyHalf, rowSum, mxRaw);
             ++item;
         }
     }
@@ -1328,8 +1422,9 @@ __global__ void __launch_bounds__(512, 1)
         int const t = tid - (epiGrp == 0 ? 128 : 256);
         int const head = t & 63, oHalf = t >> 6;
         uint32_t const oBase = tmemBase + (static_cast<uint32_t>(32 * ((warp - 4) & 3)) << 16) + kTmemO;
+        float const bmm1Nat = __ldg(p.bmm1Scale);
         float const bmm2 = __ldg(p.bmm2Scale);
-        float const sinkLog2 = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) * kLog2e : -INFINITY;
+        float const sinkNat = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) : -INFINITY;
         if (epiGrp == 0)
         {
             zeroPaddingOnce<kOutputMode>(p, t);
@@ -1354,7 +1449,7 @@ __global__ void __launch_bounds__(512, 1)
             {
                 int const par = (nzItem >> 1) & 1;
                 finalizeAndStoreOutput<kOutputMode>(sm, p, oBase, epiGrp, par, epiGrp, par, &sm.oEmpty[epiGrp][0],
-                    &sm.oEmpty[epiGrp][1], bmm2, sinkLog2, head, oHalf, token, lane, true);
+                    &sm.oEmpty[epiGrp][1], bmm1Nat, bmm2, sinkNat, head, oHalf, token, lane, true);
             }
             ++nzItem;
         }
