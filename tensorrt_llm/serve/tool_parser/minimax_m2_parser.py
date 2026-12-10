@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -13,7 +12,7 @@ from tensorrt_llm.serve.tool_parser.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.tool_parser.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.tool_parser.utils import infer_type_from_json_schema, iter_delimited_spans
 
 
 def _get_param_types(param_name: str, func_name: str, tools: List[Tool]) -> Optional[str]:
@@ -68,6 +67,53 @@ def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
     return value_str
 
 
+def _find_named_open_tag(text: str, pos: int, open_prefix: str) -> Optional[Tuple[int, int, str]]:
+    """Locate the next ``<tag name=...>`` opener at or after ``pos``."""
+    prefix_len = len(open_prefix)
+    text_len = len(text)
+    while pos < text_len:
+        start = text.find(open_prefix, pos)
+        if start == -1:
+            return None
+        after_prefix = start + prefix_len
+        ws_end = after_prefix
+        while ws_end < text_len and text[ws_end].isspace():
+            ws_end += 1
+        if ws_end == after_prefix or not text.startswith("name=", ws_end):
+            pos = ws_end
+            continue
+        name_start = ws_end + 5
+        gt = text.find(">", name_start)
+        if gt == -1:
+            return None
+        raw_name = text[name_start:gt].strip()
+        if raw_name and raw_name[0] in ("'", '"'):
+            raw_name = raw_name[1:]
+        if raw_name and raw_name[-1] in ("'", '"'):
+            raw_name = raw_name[:-1]
+        return start, gt + 1, raw_name
+    return None
+
+
+def _iter_named_tags(
+    text: str, open_prefix: str, close_token: str
+) -> Iterator[Tuple[str, str, int]]:
+    """Yield ``(name, body, end_offset)`` for each closed ``<tag name=...>...</tag>``."""
+    pos = 0
+    close_len = len(close_token)
+    while True:
+        found = _find_named_open_tag(text, pos, open_prefix)
+        if found is None:
+            break
+        _, body_start, tag_name = found
+        close_idx = text.find(close_token, body_start)
+        if close_idx == -1:
+            break
+        end_offset = close_idx + close_len
+        yield tag_name, text[body_start:close_idx], end_offset
+        pos = end_offset
+
+
 class MiniMaxM2ToolParser(BaseToolParser):
     r"""Tool parser for MiniMax-M2 models.
 
@@ -88,16 +134,10 @@ class MiniMaxM2ToolParser(BaseToolParser):
         self.bot_token = "<minimax:tool_call>"  # nosec B105
         self.eot_token = "</minimax:tool_call>"  # nosec B105
 
-        # Regex patterns for parsing
-        self.tool_call_block_regex = re.compile(
-            r"<minimax:tool_call>(.*?)</minimax:tool_call>", re.DOTALL
-        )
-        self.invoke_regex = re.compile(
-            r'<invoke\s+name=["\']?(.*?)["\']?\s*>(.*?)</invoke>', re.DOTALL
-        )
-        self.param_regex = re.compile(
-            r'<parameter\s+name=["\']?(.*?)["\']?\s*>(.*?)</parameter>', re.DOTALL
-        )
+        self.invoke_open_prefix = "<invoke"  # nosec B105
+        self.invoke_close_token = "</invoke>"  # nosec B105
+        self.param_open_prefix = "<parameter"  # nosec B105
+        self.param_close_token = "</parameter>"  # nosec B105
 
         # Streaming state
         self._streamed_raw_length = 0
@@ -126,17 +166,17 @@ class MiniMaxM2ToolParser(BaseToolParser):
         normal_text = (prefix + " " + suffix).strip() if prefix and suffix else (prefix or suffix)
 
         calls: List[ToolCallItem] = []
-        tool_call_blocks = self.tool_call_block_regex.findall(text)
         tool_index = 0
 
-        for block in tool_call_blocks:
-            invocations = self.invoke_regex.findall(block)
-            for func_name, params_text in invocations:
+        for _, _, block in iter_delimited_spans(text, self.bot_token, self.eot_token):
+            for func_name, params_text, _ in _iter_named_tags(
+                block, self.invoke_open_prefix, self.invoke_close_token
+            ):
                 func_name = func_name.strip()
-                params = self.param_regex.findall(params_text)
-
                 arguments: Dict[str, Any] = {}
-                for param_name, param_value in params:
+                for param_name, param_value, _ in _iter_named_tags(
+                    params_text, self.param_open_prefix, self.param_close_token
+                ):
                     param_name = param_name.strip()
                     param_type = _get_param_types(param_name, func_name, tools)
                     arguments[param_name] = _parse_param_value(param_value, param_type)
@@ -197,27 +237,25 @@ class MiniMaxM2ToolParser(BaseToolParser):
                 after_block = inner_text[block_end + len(self.eot_token) :]
                 inner_text = inner_text[:block_end]
 
-            # Find all complete invoke blocks
-            complete_invocations = list(self.invoke_regex.finditer(inner_text))
-            # Check for a partial invoke (started but not closed) after the
-            # last complete one.
-            partial_start = complete_invocations[-1].end() if complete_invocations else 0
-            partial_invoke = re.search(
-                r'<invoke\s+name=["\']?(.*?)["\']?\s*>((?:(?!</invoke>).)*?)$',
-                inner_text[partial_start:],
-                re.DOTALL,
+            complete_invocations = list(
+                _iter_named_tags(inner_text, self.invoke_open_prefix, self.invoke_close_token)
             )
+            partial_start = complete_invocations[-1][2] if complete_invocations else 0
+            partial_invoke = None
+            partial_found = _find_named_open_tag(inner_text, partial_start, self.invoke_open_prefix)
+            if partial_found is not None:
+                _, partial_body_start, partial_name = partial_found
+                partial_invoke = (partial_name, inner_text[partial_body_start:])
 
-            # Process complete invocations that haven't been processed yet
-            for i, match in enumerate(complete_invocations):
+            for i, (raw_func_name, params_text, _) in enumerate(complete_invocations):
                 if i < self._current_invoke_count:
                     continue
-                func_name = match.group(1).strip()
-                params_text = match.group(2)
+                func_name = raw_func_name.strip()
 
-                params = self.param_regex.findall(params_text)
                 arguments: Dict[str, Any] = {}
-                for param_name, param_value in params:
+                for param_name, param_value, _ in _iter_named_tags(
+                    params_text, self.param_open_prefix, self.param_close_token
+                ):
                     param_name = param_name.strip()
                     param_type = _get_param_types(param_name, func_name, tools)
                     arguments[param_name] = _parse_param_value(param_value, param_type)
@@ -249,9 +287,9 @@ class MiniMaxM2ToolParser(BaseToolParser):
                 self._current_invoke_count = i + 1
 
             # Handle partial invoke (streaming in progress)
-            if partial_invoke:
-                func_name = partial_invoke.group(1).strip()
-                partial_params_text = partial_invoke.group(2)
+            if partial_invoke is not None:
+                func_name = partial_invoke[0].strip()
+                partial_params_text = partial_invoke[1]
 
                 # If we haven't sent the name for this tool yet
                 if not self.current_tool_name_sent and func_name:
@@ -268,10 +306,16 @@ class MiniMaxM2ToolParser(BaseToolParser):
 
                 # Stream partial arguments
                 if self.current_tool_name_sent and partial_params_text:
-                    complete_params = self.param_regex.findall(partial_params_text)
+                    complete_params = list(
+                        _iter_named_tags(
+                            partial_params_text,
+                            self.param_open_prefix,
+                            self.param_close_token,
+                        )
+                    )
                     if complete_params:
                         arguments = {}
-                        for param_name, param_value in complete_params:
+                        for param_name, param_value, _ in complete_params:
                             param_name = param_name.strip()
                             param_type = _get_param_types(param_name, func_name, tools)
                             arguments[param_name] = _parse_param_value(param_value, param_type)

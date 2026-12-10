@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -143,12 +143,11 @@ class MuseSparkToolParser(BaseToolParser):
     _HEADER_TAIL_RE = re.compile(r"(?:<\|start\|>assistant\s+|(?<!\s)\s+)to=" + _NAME + r"\s*$")
     # Both paths anchor on the opening tag; the closer is found by search, so a
     # truncated invoke is still seen. See _iter_invokes.
-    _INVOKE_START_RE = re.compile(r"<atem:invoke\s+name=(?:\"|')?(" + _NAME + r")(?:\"|')?[^>]*>")
+    _INVOKE_HEAD_RE = re.compile(r"<atem:invoke\s+name=(?:\"|')?((?>" + _NAME + r"))(?:\"|')?")
     # A parameter name is a JSON-schema property key, which may hold any
     # character: a quoted name runs to its closing quote.
-    _PARAM_RE = re.compile(
-        r"<atem:parameter\s+name=(?:\"([^\"]*)\"|'([^']*)'|(" + _NAME + r"))[^>]*>"
-        r"(.*?)</atem:parameter>",
+    _PARAM_HEAD_RE = re.compile(
+        r"<atem:parameter\s+name=(?:\"([^\"]*)\"|'([^']*)'|((?>" + _NAME + r")))",
         re.DOTALL,
     )
     _NON_TOOL_RECIPIENTS = frozenset({"self", "user", "commentary"})
@@ -213,17 +212,57 @@ class MuseSparkToolParser(BaseToolParser):
             text = text.replace(tok, "")
         return text
 
+    @staticmethod
+    def _iter_tag_openers(
+        text: str, head_re: re.Pattern[str]
+    ) -> Iterator[Tuple[int, int, re.Match[str]]]:
+        """Yield ``(start, end, head_match)`` for each ``<tag ...>`` opener."""
+        last_gt = text.rfind(">")
+        if last_gt == -1:
+            return
+        pos = 0
+        while pos < last_gt:
+            match = head_re.search(text, pos, last_gt)
+            if match is None:
+                break
+            gt = text.find(">", match.end())
+            if gt == -1:
+                break
+            end = gt + 1
+            yield match.start(), end, match
+            pos = end
+
     def _parse_params(
         self, invoke_content: str, func_name: str, tools: List[Tool]
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {}
-        for m in self._PARAM_RE.finditer(invoke_content):
+        last_close = invoke_content.rfind(self.param_end_token)
+        if last_close == -1:
+            return params
+        last_gt = invoke_content.rfind(">", 0, last_close)
+        if last_gt == -1:
+            return params
+        close_len = len(self.param_end_token)
+        pos = 0
+        while pos < last_gt:
+            m = self._PARAM_HEAD_RE.search(invoke_content, pos, last_gt)
+            if m is None:
+                break
+            gt = invoke_content.find(">", m.end())
+            if gt == -1:
+                break
+            close_idx = invoke_content.find(self.param_end_token, gt + 1)
+            if close_idx == -1:
+                break
             name = next(group for group in m.group(1, 2, 3) if group is not None)
-            if name in params:
+            if name not in params:
                 # The first value wins: streamed arguments only ever extend, so a
                 # repeated name cannot replace a value a client already has.
-                continue
-            params[name] = _parse_param_value(m.group(4), _declared_schema(name, func_name, tools))
+                raw_value = invoke_content[gt + 1 : close_idx]
+                params[name] = _parse_param_value(
+                    raw_value, _declared_schema(name, func_name, tools)
+                )
+            pos = close_idx + close_len
         return params
 
     def _parse_invoke_content(
@@ -263,15 +302,14 @@ class MuseSparkToolParser(BaseToolParser):
         that did close, so a half-written one is dropped rather than guessed.
         """
         out: List[Tuple[str, str]] = []
-        starts = list(self._INVOKE_START_RE.finditer(body))
-        for i, start in enumerate(starts):
-            content_from = start.end()
-            content_to = starts[i + 1].start() if i + 1 < len(starts) else len(body)
+        starts = list(self._iter_tag_openers(body, self._INVOKE_HEAD_RE))
+        for i, (_, content_from, start_match) in enumerate(starts):
+            content_to = starts[i + 1][0] if i + 1 < len(starts) else len(body)
             segment = body[content_from:content_to]
             closer = segment.find(self.invoke_end_token)
             if closer != -1:
                 segment = segment[:closer]
-            out.append((start.group(1), segment))
+            out.append((start_match.group(1), segment))
         return out
 
     # ------------------------------------------------------------ interface
@@ -557,12 +595,12 @@ class MuseSparkToolParser(BaseToolParser):
     def _update_tool_deltas(
         self, calls: List[ToolCallItem], tools: List[Tool], block_complete: bool = False
     ) -> None:
-        invokes = list(self._INVOKE_START_RE.finditer(self._block_text))
+        invokes = list(self._iter_tag_openers(self._block_text, self._INVOKE_HEAD_RE))
 
         while self._block_invoke_count < len(invokes):
             local = self._block_invoke_count
             idx = self._block_base_index + local
-            func_name = invokes[local].group(1)
+            func_name = invokes[local][2].group(1)
             self.current_tool_id = idx
             self.streamed_args_for_tool.append("")
             self.prev_tool_call_arr.append({"name": func_name, "arguments": {}})
@@ -570,14 +608,13 @@ class MuseSparkToolParser(BaseToolParser):
             self._block_invoke_count += 1
             calls.append(ToolCallItem(tool_index=idx, name=func_name, parameters=""))
 
-        for local, inv in enumerate(invokes[: self._block_invoke_count]):
+        for local, (_, content_start, inv_match) in enumerate(invokes[: self._block_invoke_count]):
             idx = self._block_base_index + local
             if idx in self._finished_tools:
                 continue
-            func_name = inv.group(1)
-            content_start = inv.end()
+            func_name = inv_match.group(1)
             content_end = (
-                invokes[local + 1].start() if local + 1 < len(invokes) else len(self._block_text)
+                invokes[local + 1][0] if local + 1 < len(invokes) else len(self._block_text)
             )
             invoke_content = self._block_text[content_start:content_end]
             close_pos = invoke_content.find(self.invoke_end_token)

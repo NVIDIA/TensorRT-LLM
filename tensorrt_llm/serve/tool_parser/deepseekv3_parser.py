@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
-import re
-from typing import List
+from typing import List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -15,7 +14,7 @@ from tensorrt_llm.serve.tool_parser.core_types import (
     _GetInfoFunc,
 )
 
-from .utils import is_complete_json
+from .utils import is_complete_json, iter_delimited_spans
 
 
 class DeepSeekV3Parser(BaseToolParser):
@@ -54,12 +53,32 @@ class DeepSeekV3Parser(BaseToolParser):
         super().__init__()
         self.bot_token = "<｜tool▁calls▁begin｜>"  # nosec B105
         self.eot_token = "<｜tool▁calls▁end｜>"  # nosec B105
-        self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
-        self.func_detail_regex = (
-            r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)\n```json\n(.*)\n```<｜tool▁call▁end｜>"
-        )
+        self.call_begin_token = "<｜tool▁call▁begin｜>"  # nosec B105
+        self.call_end_token = "<｜tool▁call▁end｜>"  # nosec B105
+        self.sep_token = "<｜tool▁sep｜>"  # nosec B105
+        self.json_begin_token = "\n```json\n"  # nosec B105
+        self.json_end_token = "\n```"  # nosec B105
         self._last_arguments = ""
         self.current_tool_id = -1
+
+    def _find_streaming_call(self, text: str) -> Optional[Tuple[int, str, str]]:
+        begin_idx = text.find(self.call_begin_token)
+        if begin_idx == -1:
+            return None
+        sep_idx = text.find(self.sep_token, begin_idx + len(self.call_begin_token))
+        if sep_idx == -1:
+            return None
+        name_start = sep_idx + len(self.sep_token)
+        json_idx = text.find(self.json_begin_token, name_start)
+        if json_idx == -1:
+            return None
+        args_start = json_idx + len(self.json_begin_token)
+        json_end_idx = text.find(self.json_end_token, args_start)
+        if json_end_idx == -1:
+            return None
+        func_name = text[name_start:json_idx].strip()
+        func_args_raw = text[args_start:json_end_idx].strip()
+        return begin_idx, func_name, func_args_raw
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a deepseek format tool call."""
@@ -74,18 +93,24 @@ class DeepSeekV3Parser(BaseToolParser):
         """
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
+        if idx == -1:
             return StreamingParseResult(normal_text=normal_text, calls=[])
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
-                # Get function name
-                func_detail = re.search(self.func_detail_regex, match_result, re.DOTALL)
-                func_name = func_detail.group(2)
-                func_args = func_detail.group(3)
-                func_args = json.loads(func_args)
-                # construct match_result for parse_base_json
+            for _, _, span in iter_delimited_spans(
+                text, self.call_begin_token, self.call_end_token
+            ):
+                if not span.endswith(self.json_end_token):
+                    raise ValueError("Missing closing JSON code fence in tool call")
+                body = span[: -len(self.json_end_token)]
+                json_idx = body.rfind(self.json_begin_token)
+                if json_idx == -1:
+                    raise ValueError("Missing opening JSON code fence in tool call")
+                sep_idx = body.rfind(self.sep_token, 0, json_idx)
+                if sep_idx == -1:
+                    raise ValueError("Missing tool separator in tool call")
+                func_name = body[sep_idx + len(self.sep_token) : json_idx]
+                func_args = json.loads(body[json_idx + len(self.json_begin_token) :])
                 match_result = {"name": func_name, "parameters": func_args}
                 calls.extend(self.parse_base_json(match_result, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
@@ -100,7 +125,7 @@ class DeepSeekV3Parser(BaseToolParser):
         current_text = self._buffer
 
         # Check if we have a tool call (either the start token or individual tool call)
-        start_tokens = [self.bot_token, "<｜tool▁call▁begin｜>"]
+        start_tokens = [self.bot_token, self.call_begin_token]
         start_indices = [idx for idx in map(current_text.find, start_tokens) if idx != -1]
         has_tool_call = bool(start_indices)
 
@@ -111,7 +136,7 @@ class DeepSeekV3Parser(BaseToolParser):
                 return StreamingParseResult()
             normal_text = current_text
             self._buffer = ""
-            for e_token in [self.eot_token, "<｜tool▁call▁end｜>"]:
+            for e_token in [self.eot_token, self.call_end_token]:
                 normal_text = normal_text.replace(e_token, "")
             return StreamingParseResult(normal_text=normal_text)
 
@@ -128,16 +153,9 @@ class DeepSeekV3Parser(BaseToolParser):
 
         calls: list[ToolCallItem] = []
         try:
-            # Lazy groups keep the match within the first call of the buffer; a
-            # later call is matched once this one is reported and removed.
-            partial_match = re.search(
-                pattern=r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>(.*?)\n```json\n(.*?)\n```.*",
-                string=current_text,
-                flags=re.DOTALL,
-            )
-            if partial_match:
-                func_name = partial_match.group(2).strip()
-                func_args_raw = partial_match.group(3).strip()
+            partial_match = self._find_streaming_call(current_text)
+            if partial_match is not None:
+                begin_idx, func_name, func_args_raw = partial_match
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -191,12 +209,11 @@ class DeepSeekV3Parser(BaseToolParser):
                         except json.JSONDecodeError:
                             pass
 
-                        # Find the end of the current tool call and remove only that part from buffer
-                        tool_call_end_pattern = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
-                        match = re.search(tool_call_end_pattern, current_text, re.DOTALL)
-                        if match:
-                            # Remove the completed tool call from buffer, keep any remaining content
-                            self._buffer = current_text[match.end() :]
+                        call_end_idx = current_text.find(
+                            self.call_end_token, begin_idx + len(self.call_begin_token)
+                        )
+                        if call_end_idx != -1:
+                            self._buffer = current_text[call_end_idx + len(self.call_end_token) :]
                         else:
                             self._buffer = ""
 

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import re
-from typing import Any, Dict, List, Optional
+from bisect import bisect_left
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -13,14 +13,14 @@ from tensorrt_llm.serve.tool_parser.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.tool_parser.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.tool_parser.minimax_m2_parser import _iter_named_tags
+from tensorrt_llm.serve.tool_parser.utils import infer_type_from_json_schema, iter_delimited_spans
 
 # M3's chat template prefixes every tool-call-related tag with this literal
 # namespace string (the ``ns_token`` in chat_template.jinja). It is just
 # an opaque sentinel chosen so the tag set cannot collide with anything
 # the model might naturally produce in regular text.
 _M3_NS = "]<]minimax[>["
-_M3_NS_RE = re.escape(_M3_NS)
 
 
 def _get_param_type(param_name: str, func_name: str, tools: List[Tool]) -> Optional[str]:
@@ -76,6 +76,65 @@ def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
     return value_str
 
 
+def _iter_m3_params(text: str) -> Iterator[Tuple[str, str]]:
+    """Yield ``(name, value)`` for each closed M3 parameter tag."""
+    close_prefix = f"{_M3_NS}</"
+    close_prefix_len = len(close_prefix)
+    text_len = len(text)
+    closers: Dict[str, List[int]] = {}
+    scan = 0
+    while scan < text_len:
+        close_start = text.find(close_prefix, scan)
+        if close_start == -1:
+            break
+        name_start = close_start + close_prefix_len
+        end_name = name_start
+        while (
+            end_name < text_len
+            and text[end_name] not in (">", "/")
+            and not text[end_name].isspace()
+        ):
+            end_name += 1
+        if end_name > name_start and end_name < text_len and text[end_name] == ">":
+            closers.setdefault(text[name_start:end_name], []).append(close_start)
+        scan = name_start
+
+    if not closers:
+        return
+
+    open_prefix = f"{_M3_NS}<"
+    open_prefix_len = len(open_prefix)
+    pos = 0
+    while pos < text_len:
+        start = text.find(open_prefix, pos)
+        if start == -1:
+            break
+        name_start = start + open_prefix_len
+        end_name = name_start
+        while (
+            end_name < text_len
+            and text[end_name] not in (">", "/")
+            and not text[end_name].isspace()
+        ):
+            end_name += 1
+        if end_name == name_start or end_name >= text_len or text[end_name] != ">":
+            pos = name_start
+            continue
+        tag_name = text[name_start:end_name]
+        body_start = end_name + 1
+        positions = closers.get(tag_name)
+        if not positions:
+            pos = name_start
+            continue
+        idx = bisect_left(positions, body_start)
+        if idx == len(positions):
+            pos = name_start
+            continue
+        close_start = positions[idx]
+        yield tag_name, text[body_start:close_start]
+        pos = close_start + close_prefix_len + len(tag_name) + 1
+
+
 class MiniMaxM3ToolParser(BaseToolParser):
     r"""Tool parser for MiniMax-M3 models.
 
@@ -113,22 +172,8 @@ class MiniMaxM3ToolParser(BaseToolParser):
         self.bot_token = f"{_M3_NS}<tool_call>"  # nosec B105
         self.eot_token = f"{_M3_NS}</tool_call>"  # nosec B105
 
-        self.tool_call_block_regex = re.compile(
-            f"{_M3_NS_RE}<tool_call>(.*?){_M3_NS_RE}</tool_call>",
-            re.DOTALL,
-        )
-        self.invoke_regex = re.compile(
-            f"{_M3_NS_RE}<invoke\\s+name=[\"']?(.*?)[\"']?\\s*>(.*?){_M3_NS_RE}</invoke>",
-            re.DOTALL,
-        )
-        # Match ``]<]minimax[>[<key>value]<]minimax[>[</key>`` where the
-        # key is the tag name. Backreference ``\1`` forces the opening
-        # and closing tags to use the same name so we do not accidentally
-        # span across sibling parameters.
-        self.param_regex = re.compile(
-            f"{_M3_NS_RE}<([^/\\s>]+)>(.*?){_M3_NS_RE}</\\1>",
-            re.DOTALL,
-        )
+        self.invoke_open_prefix = f"{_M3_NS}<invoke"  # nosec B105
+        self.invoke_close_token = f"{_M3_NS}</invoke>"  # nosec B105
 
     def has_tool_call(self, text: str) -> bool:
         """Return True iff ``text`` contains an M3 tool-call opening tag."""
@@ -160,11 +205,13 @@ class MiniMaxM3ToolParser(BaseToolParser):
 
         calls: List[ToolCallItem] = []
         tool_index = 0
-        for block in self.tool_call_block_regex.findall(text):
-            for func_name, params_text in self.invoke_regex.findall(block):
+        for _, _, block in iter_delimited_spans(text, self.bot_token, self.eot_token):
+            for func_name, params_text, _ in _iter_named_tags(
+                block, self.invoke_open_prefix, self.invoke_close_token
+            ):
                 func_name = func_name.strip()
                 arguments: Dict[str, Any] = {}
-                for param_name, param_value in self.param_regex.findall(params_text):
+                for param_name, param_value in _iter_m3_params(params_text):
                     param_name = param_name.strip()
                     arguments[param_name] = _coerce_value(
                         param_value, _get_param_type(param_name, func_name, tools)

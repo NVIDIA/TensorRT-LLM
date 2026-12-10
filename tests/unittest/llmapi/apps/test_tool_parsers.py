@@ -897,6 +897,11 @@ _KIMI_K2_OUTPUTS = {
     ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
      '<|tool_call_argument_begin|>{"arg": "incomplete call"}\n' +
      _KIMI_K2_SEARCH_CALL + '<|tool_calls_section_end|>'),
+    "undeclared_missing_end_then_declared_args_on_next_line":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>{"arg": "incomplete call" '
+     '<|tool_call_begin|>functions.search_web:1<|tool_call_argument_begin|>\n'
+     '{"query": "Paris"}<|tool_call_end|><|tool_calls_section_end|>'),
     "undeclared_quoted_end_and_call_then_declared":
     ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
      '<|tool_call_argument_begin|>' +
@@ -3750,6 +3755,257 @@ def test_deepseek_streaming_prefix_is_delta_independent(
 
         assert streamed == prefix, f"{deltas!r} streamed {streamed!r}"
         assert names == ["get_weather"], f"{deltas!r} called {names!r}"
+
+
+_DSV3_CALLS_BEGIN = "<｜tool▁calls▁begin｜>"
+_DSV3_CALLS_END = "<｜tool▁calls▁end｜>"
+_DSV3_CALL_BEGIN = "<｜tool▁call▁begin｜>"
+_DSV3_CALL_END = "<｜tool▁call▁end｜>"
+_DSV3_SEP = "<｜tool▁sep｜>"
+
+
+def _apply_tool_parser_for_test(tools,
+                                parser_name,
+                                text,
+                                *,
+                                streaming=False,
+                                tool_choice="auto"):
+    from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
+    from tensorrt_llm.serve.postprocess_handlers import apply_tool_parser
+
+    req = ChatCompletionRequest(
+        model="test-model",
+        messages=[{
+            "role": "user",
+            "content": "Check weather"
+        }],
+        tools=tools,
+        tool_choice=tool_choice,
+    )
+    args = ChatPostprocArgs.from_request(req)
+    args.tool_parser = parser_name
+    return apply_tool_parser(args,
+                             output_index=0,
+                             text=text,
+                             streaming=streaming,
+                             finished=streaming)
+
+
+@pytest.mark.parametrize("parser_name", ["deepseek_v3", "deepseek_v31"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "location_value",
+    [
+        f"Tokyo {_DSV3_SEP} Japan",
+        "A" * 65536,
+    ],
+    ids=["separator_in_argument", "large_argument"],
+)
+def test_deepseek_v3_and_v31_parse_calls_with_separator_and_large_arguments(
+        sample_tools, parser_name, streaming, location_value):
+    """Valid DeepSeek V3/V3.1 calls preserve embedded separators and large JSON."""
+    args_json = json.dumps({"location": location_value}, ensure_ascii=False)
+    if parser_name == "deepseek_v3":
+        call_body = (
+            f"function{_DSV3_SEP}get_weather\n```json\n{args_json}\n```")
+    else:
+        call_body = f"get_weather{_DSV3_SEP}{args_json}"
+    text = (f"Lead {_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}{call_body}"
+            f"{_DSV3_CALL_END}{_DSV3_CALLS_END}")
+
+    normal_text, calls = _apply_tool_parser_for_test(sample_tools,
+                                                     parser_name,
+                                                     text,
+                                                     streaming=streaming)
+
+    assert normal_text == ("Lead " if streaming else "Lead")
+    assert [call.name for call in calls if call.name] == ["get_weather"]
+    raw_params = "".join(call.parameters or "" for call in calls)
+    assert json.loads(raw_params) == {"location": location_value}
+
+
+@pytest.mark.parametrize("name_has_sep", [False, True])
+@pytest.mark.parametrize("arg_has_sep", [False, True])
+def test_deepseek_v31_separator_combinations_in_name_and_argument(
+        name_has_sep, arg_has_sep):
+    """DeepSeek V3.1 preserves declared names and arguments with separators."""
+    declared_name = f"ns{_DSV3_SEP}get_weather" if name_has_sep else "get_weather"
+    location = f"Tokyo {_DSV3_SEP} Japan" if arg_has_sep else "Tokyo"
+    tools = _make_tools((declared_name, _SCHEMA_LOCATION))
+    args_json = json.dumps({"location": location}, ensure_ascii=False)
+    text = (f"Lead {_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}"
+            f"{declared_name}{_DSV3_SEP}{args_json}"
+            f"{_DSV3_CALL_END}{_DSV3_CALLS_END}")
+
+    normal_text, calls = _apply_tool_parser_for_test(tools, "deepseek_v31",
+                                                     text)
+
+    assert normal_text == "Lead"
+    assert len(calls) == 1
+    assert calls[0].name == declared_name
+    assert json.loads(calls[0].parameters) == {"location": location}
+
+
+@pytest.mark.parametrize(
+    "text,tool_choice,expected_normal",
+    [
+        (
+            f"{_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}function{_DSV3_SEP}"
+            'get_weather\n```json\n{"location": "Tokyo"}'
+            f"{_DSV3_CALL_END}",
+            "auto",
+            "ORIGINAL",
+        ),
+        (
+            f"{_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}function{_DSV3_SEP}"
+            f"get_weather\n```{_DSV3_CALL_END}",
+            "auto",
+            "ORIGINAL",
+        ),
+        (
+            f"{_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}"
+            'get_weather\n```json\n{"location": "Tokyo"}\n```'
+            f"{_DSV3_CALL_END}",
+            "auto",
+            "ORIGINAL",
+        ),
+        (
+            f"Prefix {_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}function{_DSV3_SEP}"
+            'get_weather\n```json\n{"location": "Tokyo"}\n```',
+            "auto",
+            "Prefix",
+        ),
+        (
+            f"{_DSV3_CALLS_BEGIN}{_DSV3_CALL_BEGIN}"
+            f"{_DSV3_SEP}\n```json\n{_DSV3_SEP}\n```json\n"
+            '{"a": 1}\n```'
+            f"{_DSV3_CALL_END}",
+            "none",
+            "",
+        ),
+    ],
+    ids=[
+        "missing_closing_fence",
+        "missing_opening_fence",
+        "missing_separator",
+        "missing_call_end",
+        "multi_marker_with_closing_fence",
+    ],
+)
+def test_deepseek_v3_incomplete_and_fallback_delimiters(sample_tools, text,
+                                                        tool_choice,
+                                                        expected_normal):
+    """DeepSeek V3 keeps exact fallback text on incomplete and closed spans."""
+    normal_text, calls = _apply_tool_parser_for_test(sample_tools,
+                                                     "deepseek_v3",
+                                                     text,
+                                                     tool_choice=tool_choice)
+
+    assert calls == []
+    assert normal_text == (text if expected_normal == "ORIGINAL" else
+                           expected_normal)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_minimax_m2_and_m3_delimiter_scanning_and_edge_values(
+        sample_tools, streaming):
+    """MiniMax M2/M3 preserve completed calls, streaming partial names, and tag-like values."""
+    m2_text = ("Checking. <minimax:tool_call>"
+               "<invoke   name=get_weather >"
+               "<parameter name='location'>Paris</parameter>"
+               "</invoke>"
+               '<invoke name="search_web">'
+               "<parameter name=query>unclosed"
+               "</minimax:tool_call>")
+    normal_m2, calls_m2 = _apply_tool_parser_for_test(sample_tools,
+                                                      "minimax_m2",
+                                                      m2_text,
+                                                      streaming=streaming)
+    assert normal_m2 == "Checking."
+    names_m2 = [c.name for c in calls_m2 if c.name]
+    if streaming:
+        assert names_m2 == ["get_weather", "search_web"]
+        weather_params = "".join(c.parameters or "" for c in calls_m2
+                                 if c.tool_index == 0)
+        assert json.loads(weather_params) == {"location": "Paris"}
+    else:
+        assert names_m2 == ["get_weather"]
+        assert json.loads(calls_m2[0].parameters) == {"location": "Paris"}
+
+    ns = "]<]minimax[>["
+    tag_like_value = f"Paris {ns}</unfinished"
+    m3_text = (f"Checking. {ns}<tool_call>"
+               f"{ns}<invoke name='get_weather' >"
+               f"{ns}<dangling>ignored"
+               f"{ns}<location>{tag_like_value}{ns}</location>"
+               f"{ns}</invoke>"
+               f'{ns}<invoke name="incomplete">'
+               f"{ns}</tool_call>")
+    normal_m3, calls_m3 = _apply_tool_parser_for_test(sample_tools,
+                                                      "minimax_m3",
+                                                      m3_text,
+                                                      streaming=streaming)
+    assert normal_m3 == "Checking."
+    assert len(calls_m3) == 1
+    assert calls_m3[0].name == "get_weather"
+    assert json.loads(calls_m3[0].parameters) == {"location": tag_like_value}
+
+
+def test_deepseek_v31_undeclared_name_extending_declared_separator_name():
+    """An undeclared name extending a declared separator name keeps prior calls."""
+    declared_name = f"ns{_DSV3_SEP}get_weather"
+    extended_name = f"{declared_name}{_DSV3_SEP}v2"
+    tools = _make_tools((declared_name, _SCHEMA_LOCATION))
+    text = (
+        f"{_DSV3_CALLS_BEGIN}"
+        f'{_DSV3_CALL_BEGIN}{declared_name}{_DSV3_SEP}{{"location": "Tokyo"}}{_DSV3_CALL_END}'
+        f'{_DSV3_CALL_BEGIN}{extended_name}{_DSV3_SEP}{{"location": "Paris"}}{_DSV3_CALL_END}'
+        f"{_DSV3_CALLS_END}")
+
+    normal_text, calls = _apply_tool_parser_for_test(tools, "deepseek_v31",
+                                                     text)
+
+    assert normal_text == ""
+    assert [call.name for call in calls] == [declared_name, extended_name]
+    assert [json.loads(call.parameters) for call in calls] == [
+        {
+            "location": "Tokyo"
+        },
+        {
+            "location": "Paris"
+        },
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_poolside_v1_preserves_property_name_containing_closing_key_token(
+        streaming):
+    """Poolside v1 keeps a declared key whose name embeds </arg_key>."""
+    key_name = "city</arg_key>code"
+    tools = _make_tools((
+        "lookup",
+        {
+            "type": "object",
+            "properties": {
+                key_name: {
+                    "type": "string"
+                }
+            },
+        },
+    ))
+    text = (f"<tool_call>lookup\n"
+            f"<arg_key>{key_name}</arg_key>\n"
+            f"<arg_value>NYC</arg_value></tool_call>")
+
+    normal_text, calls = _apply_tool_parser_for_test(tools,
+                                                     "poolside_v1",
+                                                     text,
+                                                     streaming=streaming)
+
+    assert normal_text == ""
+    assert [call.name for call in calls if call.name] == ["lookup"]
+    raw_params = "".join(call.parameters or "" for call in calls)
+    assert json.loads(raw_params) == {key_name: "NYC"}
 
 
 # ============================================================================

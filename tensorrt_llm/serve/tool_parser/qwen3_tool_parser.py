@@ -1,6 +1,5 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/083629c23564e1a64deaa052f1df5c5d914358d8/python/sglang/srt/function_call/qwen25_detector.py
 import json
-import re
 from typing import List
 
 from tensorrt_llm.logger import logger
@@ -9,6 +8,7 @@ from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import (StreamingParseResult, StructureInfo, ToolCallItem,
                          _GetInfoFunc)
+from .utils import iter_delimited_spans
 
 
 class Qwen3ToolParser(BaseToolParser):
@@ -97,9 +97,10 @@ class Qwen3ToolParser(BaseToolParser):
                     return StreamingParseResult(normal_text="", calls=calls)
             return StreamingParseResult(normal_text=normal_text, calls=[])
 
-        # Find all <tool_call>\n...\n</tool_call> blocks
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
+        match_result_list = [
+            body for _, _, body in iter_delimited_spans(text, self.bot_token,
+                                                        self.eot_token)
+        ]
         calls = []
         for match_result in match_result_list:
             try:

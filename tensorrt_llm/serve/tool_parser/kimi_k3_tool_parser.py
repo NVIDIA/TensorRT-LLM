@@ -38,6 +38,7 @@ from tensorrt_llm.logger import logger
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, ToolCallItem, _GetInfoFunc
+from .utils import iter_regex_delimited_spans
 
 # Close tags that can only end structure, and the end-of-message token. A run
 # of them that reaches the end of the tools section is the model closing its
@@ -105,10 +106,8 @@ class KimiK3ToolParser(BaseToolParser):
         self._call_header_regex = re.compile(
             r"<\|open\|>call(?=\s|<\|sep\|>)(?P<attrs>" + attrs_pattern + r")<\|sep\|>", re.DOTALL
         )
-        # A complete argument or json block; a value ends at its first close tag.
-        self._element_regex = re.compile(
-            r"<\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>"
-            r".*?<\|close\|>(?P=kind)<\|sep\|>",
+        self._element_open_regex = re.compile(
+            r"<\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>",
             re.DOTALL,
         )
         self._open_element_regex = re.compile(
@@ -132,14 +131,12 @@ class KimiK3ToolParser(BaseToolParser):
         )
         # A run of close tags from a close tag to the end of the section.
         self._close_run_regex = re.compile(_CLOSE_TAG + r"(?:\s*" + _CLOSE_RUN_TAG + r")*\s*\Z")
-        self._argument_regex = re.compile(
-            r"<\|open\|>argument(?P<attrs>" + attrs_pattern + r")<\|sep\|>"
-            r"(?P<value>.*?)<\|close\|>argument<\|sep\|>",
+        self._argument_open_regex = re.compile(
+            r"<\|open\|>argument(?P<attrs>" + attrs_pattern + r")<\|sep\|>",
             re.DOTALL,
         )
-        self._json_regex = re.compile(
-            r"<\|open\|>json(?P<attrs>" + attrs_pattern + r")<\|sep\|>"
-            r"(?P<value>.*?)<\|close\|>json<\|sep\|>",
+        self._json_open_regex = re.compile(
+            r"<\|open\|>json(?P<attrs>" + attrs_pattern + r")<\|sep\|>",
             re.DOTALL,
         )
 
@@ -264,9 +261,12 @@ class KimiK3ToolParser(BaseToolParser):
 
     def _parse_call_arguments(self, body: str) -> str:
         """Reconstruct the OpenAI ``function.arguments`` JSON string from a call body."""
-        json_match = self._json_regex.search(body)
+        json_match = next(
+            iter_regex_delimited_spans(body, self._json_open_regex, "<|close|>json<|sep|>"),
+            None,
+        )
         if json_match is not None:
-            raw = json_match.group("value").strip()
+            raw = json_match[1].strip()
             try:
                 return json.dumps(json.loads(raw), ensure_ascii=False)
             except json.JSONDecodeError:
@@ -275,13 +275,38 @@ class KimiK3ToolParser(BaseToolParser):
                 )
                 return raw
         arguments: Dict[str, Any] = {}
-        for match in self._argument_regex.finditer(body):
+        for match, value, _ in iter_regex_delimited_spans(
+            body, self._argument_open_regex, "<|close|>argument<|sep|>"
+        ):
             attrs = _parse_attrs(match.group("attrs"))
             key = attrs.get("key")
             if key is None:
                 continue
-            arguments[key] = self._coerce_value(match.group("value"), attrs.get("type", "string"))
+            arguments[key] = self._coerce_value(value, attrs.get("type", "string"))
         return json.dumps(arguments, ensure_ascii=False)
+
+    def _iter_elements(
+        self, section: str, start: int, limit: int
+    ) -> Iterator[Tuple[int, int, str]]:
+        pos = start
+        missing_kinds: set[str] = set()
+        while pos < limit and len(missing_kinds) < 2:
+            open_match = self._element_open_regex.search(section, pos, limit)
+            if open_match is None:
+                break
+            kind = open_match.group("kind")
+            if kind in missing_kinds:
+                pos = open_match.end()
+                continue
+            close_token = f"<|close|>{kind}<|sep|>"
+            close_idx = section.find(close_token, open_match.end(), limit)
+            if close_idx == -1:
+                missing_kinds.add(kind)
+                pos = open_match.end()
+                continue
+            end_offset = close_idx + len(close_token)
+            yield open_match.start(), end_offset, kind
+            pos = end_offset
 
     def _read_calls(self, section: str) -> Iterator[Tuple[str, str, str]]:
         """Yield ``(attrs, body, missing)`` for each call block in ``section``.
@@ -314,12 +339,11 @@ class KimiK3ToolParser(BaseToolParser):
             # The call's complete elements, stopping at any next call opener.
             last = start
             next_call = None
-            for element in self._element_regex.finditer(section, start, limit):
-                next_call = self._call_open_regex.search(section, last, element.start())
+            for elem_start, elem_end, kind in self._iter_elements(section, start, limit):
+                next_call = self._call_open_regex.search(section, last, elem_start)
                 if next_call is None:
-                    kind = element.group("kind")
                     for candidate in self._next_call_in_element_regex.finditer(
-                        section, element.start(), element.end()
+                        section, elem_start, elem_end
                     ):
                         if (
                             candidate.group("kind") == kind
@@ -333,7 +357,7 @@ class KimiK3ToolParser(BaseToolParser):
                             break
                 if next_call is not None:
                     break
-                last = element.end()
+                last = elem_end
             else:
                 if self._open_element_regex.match(section, last, limit):
                     if close != -1:

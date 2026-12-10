@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import re
-from typing import List
+from typing import Iterator, List, Tuple
 
 from tensorrt_llm.logger import logger
 
@@ -34,8 +34,8 @@ class KimiK2ToolParser(BaseToolParser):
         self.tool_call_start_token: str = "<|tool_call_begin|>"
         self.tool_call_end_token: str = "<|tool_call_end|>"
 
-        self.tool_call_regex = re.compile(
-            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?P<function_arguments>\{.*?\})\s*<\|tool_call_end\|>"
+        self._call_open_regex = re.compile(
+            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?=\{)"
         )
 
         self.stream_tool_call_portion_regex = re.compile(
@@ -50,6 +50,50 @@ class KimiK2ToolParser(BaseToolParser):
         # Robust parser for ids like "functions.search:0", "functions.get-weather:0"
         # or fallback "search:0"
         self.tool_call_id_regex = re.compile(r"^(?:functions\.)?(?P<name>[\w.-]+):(?P<index>\d+)$")
+
+    def _iter_tool_calls(
+        self, text: str, start_pos: int = 0
+    ) -> Iterator[Tuple[int, int, str, str]]:
+        """Yield ``(start, end, tool_call_id, args)`` for each closed call."""
+        pos = start_pos
+        end_len = len(self.tool_call_end_token)
+        text_len = len(text)
+        line_end = -1
+        close_idx = -1
+        brace_idx = -1
+        while pos < text_len:
+            open_match = self._call_open_regex.search(text, pos)
+            if open_match is None:
+                break
+            args_start = open_match.end()
+            if args_start > line_end:
+                line_end = text.find("\n", args_start)
+                if line_end == -1:
+                    line_end = text_len
+            if close_idx < args_start:
+                search_from = args_start
+                while True:
+                    close_idx = text.find(self.tool_call_end_token, search_from)
+                    if close_idx == -1:
+                        return
+                    last = close_idx - 1
+                    while last >= args_start and text[last].isspace():
+                        last -= 1
+                    if last > args_start and text[last] == "}":
+                        brace_idx = last
+                        break
+                    search_from = close_idx + end_len
+            if brace_idx < line_end:
+                end_offset = close_idx + end_len
+                yield (
+                    open_match.start(),
+                    end_offset,
+                    open_match.group("tool_call_id"),
+                    text[args_start : brace_idx + 1],
+                )
+                pos = end_offset
+            else:
+                pos = args_start
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a KimiK2 format tool call."""
@@ -69,7 +113,7 @@ class KimiK2ToolParser(BaseToolParser):
             # tag and end-of-string so the result of
             # findall is an array of tuples where one is a function call and
             # the other is None
-            function_call_tuples = self.tool_call_regex.findall(text)
+            function_call_tuples = [(cid, args) for _, _, cid, args in self._iter_tool_calls(text)]
             tool_indices = self._get_tool_indices(tools)
 
             logger.debug("function_call_tuples: %s", function_call_tuples)
@@ -173,14 +217,15 @@ class KimiK2ToolParser(BaseToolParser):
         if not self.current_tool_name_sent and function_name not in self._tool_indices:
             # Use the same call boundary as the whole-text parser, including
             # recovery when a malformed call precedes a complete call.
-            complete = self.tool_call_regex.search(current_text, match.start())
+            complete = next(self._iter_tool_calls(current_text, match.start()), None)
             if complete is None:
                 return []
-            if complete.start() != match.start():
-                self._buffer = current_text[complete.start() :]
+            complete_start, complete_end, _, _ = complete
+            if complete_start != match.start():
+                self._buffer = current_text[complete_start:]
                 return []
             logger.warning(f"Model attempted to call undefined function: {function_name}")
-            self._buffer = current_text[complete.end() :]
+            self._buffer = current_text[complete_end:]
             return []
 
         # Initialize state if this is the first tool call
