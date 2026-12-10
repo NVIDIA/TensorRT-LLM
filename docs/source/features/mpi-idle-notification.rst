@@ -161,9 +161,13 @@ participating MPI rank through the launcher's normal environment mechanism:
     replace the fabric-card rule on that rank, for an operator who knows the
     fabric (as ``NCCL_IB_HCA`` names it for NCCL). The never rules still
     apply: a listed card that carries a default route, reaches a file system's
-    server or is LNet's is logged as "listed but excluded" and not used; with
-    no listed card left, that follower uses TCP. A malformed value keeps the
-    original wait.
+    server or is LNet's is logged as "listed but excluded" and not used. With
+    no listed card left, that follower has no RDMA. Without a socket address
+    it may still use (the front end's, with
+    ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``), the group keeps the
+    original wait; with one, it uses TCP where
+    ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE`` allows TCP, else ``ZeroMqQueue``. A
+    malformed value keeps the original wait.
 
     To see which card each GPU of a node would use, without starting a server,
     run ``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe`` on the
@@ -444,9 +448,10 @@ so no rank frees it alone. ``MPI_Finalize`` releases it with the process. If
 the leader also could not confirm its last notices to a
 remote follower, even with one more look after the meeting, that follower may
 still be waiting for them; without the meeting, no ``ZeroMqQueue`` follower is
-confirmed. The leader's executor then fails as a crashed loop does and the
-rank-crash kill ends the world, even when a client has received the error. A
-failed loop closes at once. The ready path keeps
+confirmed. The leader's executor then fails as a crashed loop does, and the
+rank-crash kill ends the world even when a client has received the error,
+unless ``TLLM_RANK_CRASH_HARD_KILL_GRACE=-1`` disables it: launcher containment
+then has to end it, as below. A failed loop closes at once. The ready path keeps
 its existing count/payload behavior; active single-round broadcasting is not
 routed through notification. No Python polling thread or periodic wake timer is
 added. The leader closes its shared-memory segment when its executor loop ends.
@@ -458,9 +463,8 @@ Cancellation and shutdown continue through the existing request queue. The
 notification protocol must deliver their normal request-count/payload path;
 it is not a separate request or cancellation transport. It retains the existing
 launcher and rank-crash containment rather than recovering a failed MPI world.
-Normal-loop communicator disposal also runs if a local profiler or queue close
-raises during teardown; a genuinely failed loop does not wait in collective
-cleanup before launcher containment.
+A genuinely failed loop does not wait in collective cleanup before launcher
+containment.
 
 A follower parked on an RDMA queue pair is not told when its leader fails: the
 queue pair reports nothing to a receiver whose peer has gone. A follower on
