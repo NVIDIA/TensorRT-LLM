@@ -7,7 +7,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.vae import (
+    MiniMaxH3QuackSwiGLU,
+    MiniMaxH3TritonSwiGLU,
     _prepare_audio_vae_decoder,
+    create_fused_vae_swiglu,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     vae_qkv_qk_rope_cute as vae_qkv_cute_module,
@@ -42,6 +45,22 @@ def test_prepare_audio_vae_decoder_folds_weight_norm_bit_exact():
     assert not hasattr(conv, "weight_g") and not hasattr(conv, "weight_v")
     actual = conv(x).detach()
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.cpu_only
+def test_create_fused_vae_swiglu_returns_distinct_backend_modules():
+    proj = torch.nn.Linear(16, 32, bias=True, dtype=torch.float16)
+    quack = create_fused_vae_swiglu(proj, backend="quack", tuned=False)
+    triton = create_fused_vae_swiglu(proj, backend="triton")
+    assert isinstance(quack, MiniMaxH3QuackSwiGLU)
+    assert not hasattr(quack, "proj")
+    assert quack.weight.shape == proj.weight.shape
+    assert quack.bias is not None and quack.bias.shape == proj.bias.shape
+    assert isinstance(triton, MiniMaxH3TritonSwiGLU)
+    assert triton.proj is proj
+    assert not hasattr(triton, "weight")
+    with pytest.raises(ValueError, match="Unsupported fused SwiGLU backend"):
+        create_fused_vae_swiglu(proj, backend="unknown")
 
 
 @pytest.mark.cpu_only

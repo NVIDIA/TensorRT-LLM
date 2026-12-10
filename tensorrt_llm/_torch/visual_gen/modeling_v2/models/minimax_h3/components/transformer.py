@@ -32,7 +32,12 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from ....catalog.attention import KeyPadding
-from ..kernels.fused_adaln import h3_adaln_supported
+from ..ops.adaln import (
+    can_use_fused_adaln_block,
+    can_use_gate_res_norm_mod_final,
+    can_use_norm_mod,
+    h3_adaln_supported,
+)
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
@@ -303,16 +308,11 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
         )
         if prev_residual_add is not None:
             prev_ff, prev_gate, adaln_indices = prev_residual_add
-            if (
-                self._fused_adaln
-                and hidden_states.numel() > 0
-                and hidden_states.dtype == torch.bfloat16
-                and hidden_states.is_cuda
-                and self.norm.weight is not None
-                and self.norm.weight.dtype == torch.bfloat16
-                and mod_out.dtype == torch.bfloat16
-                and mod_out.ndim == 2
-                and mod_out.shape[1] == 2 * hidden_states.shape[-1]
+            if can_use_gate_res_norm_mod_final(
+                enabled=self._fused_adaln,
+                hidden_states=hidden_states,
+                norm_weight=self.norm.weight,
+                mod_out=mod_out,
             ):
                 idx = (
                     timestep_indices
@@ -335,14 +335,11 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
                     0,
                 )
             hidden_states = hidden_states + prev_gate.index_select(0, adaln_indices) * prev_ff
-        elif (
-            self._fused_adaln
-            and hidden_states.numel() > 0
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.is_cuda
-            and self.norm.weight is not None
-            and self.norm.weight.dtype == torch.bfloat16
-            and mod_out.dtype == torch.bfloat16
+        elif can_use_norm_mod(
+            enabled=self._fused_adaln,
+            hidden_states=hidden_states,
+            norm_weight=self.norm.weight,
+            mod_out=mod_out,
         ):
             idx = (
                 timestep_indices
@@ -566,7 +563,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         prev_gate_mlp: Optional[torch.Tensor] = None,
         defer_mlp_residual: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self._fused_adaln and hidden_states.dtype == torch.bfloat16:
+        if can_use_fused_adaln_block(enabled=self._fused_adaln, hidden_states=hidden_states):
             return self._forward_fused_adaln(
                 hidden_states,
                 temb,

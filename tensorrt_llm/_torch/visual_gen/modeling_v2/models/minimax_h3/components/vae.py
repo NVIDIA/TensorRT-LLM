@@ -410,60 +410,64 @@ def install_fused_vae_norms(decoder, *, cross_block_fusion: bool = True) -> bool
     return True
 
 
-class MiniMaxH3FusedSwiGLU(torch.nn.Module):
-    """Drop-in replacement for diffusers ``SwiGLU`` in Video VAE ViT decoder blocks.
+class MiniMaxH3QuackSwiGLU(torch.nn.Module):
+    """Fused SM100 QuACK FP16 ``gemm_act`` SwiGLU for Video VAE ViT decoder blocks.
 
-    Supports two backends (selected internally by architecture and shape eligibility):
-      - ``"quack"``: SM100 QuACK FP16 ``gemm_act(activation="swiglu", bias=...)`` with
-        pre-interleaved ``[g0, u0, ...]`` weight and bias (eliminates the ``[M, 16384]``
-        pre-activation HBM round-trip completely; ``tuned=False`` uses default 256x256 c2x1 clc1,
-        which outperforms ``tuned=True`` by -121 ms/req on GB200).
-      - ``"triton"``: FP16 ``nn.Linear`` followed by custom vectorized Triton
-        ``vae_swiglu_fp16`` (``a * silu(gate)``).
+    Pre-interleaves ``[g0, u0, ...]`` weight and bias at load time to eliminate the intermediate
+    pre-activation HBM round-trip.
     """
 
-    def __init__(
-        self,
-        proj: torch.nn.Linear,
-        *,
-        backend: str = "quack",
-        tuned: bool = False,
-    ) -> None:
-        super().__init__()
-        if backend not in ("quack", "triton"):
-            raise ValueError(f"Unsupported fused SwiGLU backend: {backend!r}")
-        self.backend = backend
-        self.tuned = bool(tuned)
+    backend = "quack"
 
-        if backend == "quack":
-            with torch.no_grad():
-                w_interleaved, b_interleaved = pack_interleaved_swiglu_for_quack(
-                    proj.weight.data,
-                    proj.bias.data if proj.bias is not None else None,
-                    gate_first=False,
-                )
-            self.weight = torch.nn.Parameter(w_interleaved, requires_grad=False)
-            if b_interleaved is not None:
-                self.bias = torch.nn.Parameter(b_interleaved, requires_grad=False)
-            else:
-                self.register_parameter("bias", None)
-            self.proj = None
+    def __init__(self, proj: torch.nn.Linear, *, tuned: bool = False) -> None:
+        super().__init__()
+        self.tuned = bool(tuned)
+        with torch.no_grad():
+            w_interleaved, b_interleaved = pack_interleaved_swiglu_for_quack(
+                proj.weight.data,
+                proj.bias.data if proj.bias is not None else None,
+                gate_first=False,
+            )
+        self.weight = torch.nn.Parameter(w_interleaved, requires_grad=False)
+        if b_interleaved is not None:
+            self.bias = torch.nn.Parameter(b_interleaved, requires_grad=False)
         else:
-            self.proj = proj
-            self.register_parameter("weight", None)
             self.register_parameter("bias", None)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.backend == "quack":
-            if hidden_states.dtype != torch.float16:
-                hidden_states = hidden_states.to(torch.float16)
-            return gate_up_swiglu_quack_fp16(
-                hidden_states, self.weight, self.bias, tuned=self.tuned
-            )
+        if hidden_states.dtype != torch.float16:
+            hidden_states = hidden_states.to(torch.float16)
+        return gate_up_swiglu_quack_fp16(hidden_states, self.weight, self.bias, tuned=self.tuned)
+
+
+class MiniMaxH3TritonSwiGLU(torch.nn.Module):
+    """FP16 ``nn.Linear`` followed by custom Triton ``vae_swiglu_fp16`` for Video VAE blocks."""
+
+    backend = "triton"
+
+    def __init__(self, proj: torch.nn.Linear) -> None:
+        super().__init__()
+        self.proj = proj
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         y = self.proj(hidden_states)
         if y.dtype != torch.float16:
             y = y.to(torch.float16)
         return h3_vae_swiglu(y)
+
+
+def create_fused_vae_swiglu(
+    proj: torch.nn.Linear,
+    *,
+    backend: str = "quack",
+    tuned: bool = False,
+) -> MiniMaxH3QuackSwiGLU | MiniMaxH3TritonSwiGLU:
+    """Construct the selected Video VAE SwiGLU module for ``backend``."""
+    if backend == "quack":
+        return MiniMaxH3QuackSwiGLU(proj, tuned=tuned)
+    if backend == "triton":
+        return MiniMaxH3TritonSwiGLU(proj)
+    raise ValueError(f"Unsupported fused SwiGLU backend: {backend!r}")
 
 
 def _is_eligible_for_fused_vae_ffn(decoder) -> bool:
@@ -522,7 +526,7 @@ def install_fused_vae_ffn(
     for block in blocks:
         orig = getattr(block, "_orig_mod", block)
         proj = orig.ff.net[0].proj
-        orig.ff.net[0] = MiniMaxH3FusedSwiGLU(proj, backend=selected, tuned=tuned)
+        orig.ff.net[0] = create_fused_vae_swiglu(proj, backend=selected, tuned=tuned)
 
     decoder._fused_vae_ffn_backend = selected
     logger.info(

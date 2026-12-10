@@ -38,7 +38,9 @@ class H3BlockSparseAttention(H3AdapterBase):
         return KeyPadding.NONE
 
     @staticmethod
-    def check_device_support(device: torch.device | str) -> None:
+    def check_device_support(device: torch.device | str | None = None) -> None:
+        if device is None:
+            return
         if torch.device(device).type == "cuda" and torch.cuda.is_available():
             from .....catalog.attention.block_sparse_attention import (
                 is_block_sparse_attention_supported,

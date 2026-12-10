@@ -128,6 +128,20 @@ class H3TrtllmAttentionBase(H3AdapterBase):
             return H3PaddingDelivery.NONE
         return H3PaddingDelivery.HOST_PREFIX
 
+    @staticmethod
+    def check_device_support(device: torch.device | str | None = None) -> None:
+        if device is not None:
+            if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+                return
+            capability = torch.cuda.get_device_capability(device)
+        else:
+            capability = torch.cuda.get_device_capability()
+        if capability not in ((10, 0), (10, 3)):
+            raise NotImplementedError(
+                "MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. "
+                "Other architectures need model-specific numerical validation; use VANILLA."
+            )
+
     def __init__(
         self,
         *,

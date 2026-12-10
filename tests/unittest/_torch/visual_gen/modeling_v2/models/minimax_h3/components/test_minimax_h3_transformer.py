@@ -1571,7 +1571,7 @@ def test_ref2va_norm_initialization_supports_deferred_weight_loading() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="uses the CUDA op")
-def test_provider_failure_preserves_unfused_result(monkeypatch):
+def test_provider_failure_propagates_without_permanent_latch(monkeypatch):
     calls = []
 
     def fail(*args, **kwargs):
@@ -1579,17 +1579,13 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
         raise RuntimeError("test JIT failure")
 
     monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", fail)
-    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((3, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
-    gate, up = torch.nn.functional.linear(x, weight).chunk(2, dim=-1)
-    expected = torch.nn.functional.silu(gate) * up
     for _ in range(2):
-        torch.testing.assert_close(
-            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
-        )
-    assert len(calls) == 1
+        with pytest.raises(RuntimeError, match="test JIT failure"):
+            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight)
+    assert len(calls) == 2
 
 
 def _ff_modules(model: h3.MiniMaxH3Transformer3DModel) -> list[nn.Module]:
@@ -1622,7 +1618,6 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
 )
 def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """With eligible shapes every refiner and transformer block's FFN takes the fused op once."""
-    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     assert ffn_swiglu_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
     model = h3.MiniMaxH3Transformer3DModel(
         _make_model_config(num_layers=2, num_refiner_layers=1, **_NVFP4_SHAPES)

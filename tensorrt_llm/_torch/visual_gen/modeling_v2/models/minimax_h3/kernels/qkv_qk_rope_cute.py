@@ -28,7 +28,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 from .fused_rope import apply_minimax_h3_qk_norm_rope_bf16
 
@@ -842,7 +841,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
 
 
 _cache = {}
-_qkv_qk_rope_cute_failed_devices: set[int] = set()
 
 
 def _is_sm100_device(device: torch.device | None = None) -> bool:
@@ -855,14 +853,7 @@ def _is_sm100_device(device: torch.device | None = None) -> bool:
 
 def qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the SM100 CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    if not (_CUTE_DSL_AVAILABLE and _is_sm100_device(device)):
-        return False
-    dev_idx = (
-        device.index
-        if device is not None and device.index is not None
-        else torch.cuda.current_device()
-    )
-    return dev_idx not in _qkv_qk_rope_cute_failed_devices
+    return bool(_CUTE_DSL_AVAILABLE and _is_sm100_device(device))
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -978,7 +969,6 @@ def qkv_qk_rope_cute(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Opaque custom op for fused H3 QKV GEMM + QK-Norm + Partial RoPE (``torch.compile(fullgraph=True)``-safe)."""
-    global _qkv_qk_rope_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -1011,30 +1001,20 @@ def qkv_qk_rope_cute(
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
     ):
-        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
-        try:
-            _get_compiled(x.device)
-        except torch.cuda.OutOfMemoryError:
-            raise
-        except Exception as exc:
-            _qkv_qk_rope_cute_failed_devices.add(dev_idx)
-            logger.warning(
-                f"CuTe-DSL fused QKV+QK-Norm+RoPE compile failed on cuda:{dev_idx}; falling back to stock path: {exc}"
-            )
-        else:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            wq_c = _ensure_aligned_contiguous(weight_q)
-            wk_c = _ensure_aligned_contiguous(weight_k)
-            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-            cos_c = _ensure_aligned_contiguous(cos_f32)
-            sin_c = _ensure_aligned_contiguous(sin_f32)
-            q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            run(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out)
-            return q_out, k_out, v_out
+        _get_compiled(x.device)
+        x_c = _ensure_aligned_contiguous(x)
+        w_c = _ensure_aligned_contiguous(weight)
+        wq_c = _ensure_aligned_contiguous(weight_q)
+        wk_c = _ensure_aligned_contiguous(weight_k)
+        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+        cos_c = _ensure_aligned_contiguous(cos_f32)
+        sin_c = _ensure_aligned_contiguous(sin_f32)
+        q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        run(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out)
+        return q_out, k_out, v_out
     return _fallback_qkv_qk_epilogue(x, weight, weight_q, weight_k, cos, sin)
 
 
