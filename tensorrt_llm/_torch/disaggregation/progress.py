@@ -61,8 +61,8 @@ class TransferProgress:
 
         Returns:
             Whether the executor can pace on progress here: False without
-            eventfd, or when it cannot open one (out of descriptors), so the
-            caller keeps the fixed sleep.
+            eventfd, or when it cannot open one (out of descriptors) or poll
+            it, so the caller keeps the fixed sleep.
         """
         with self._lock:
             if self._fd is None and self.supported():
@@ -70,8 +70,16 @@ class TransferProgress:
                     fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
                 except OSError:
                     return False
-                poller = select.poll()
-                poller.register(fd, select.POLLIN)
+                registered = False
+                try:
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    registered = True
+                except OSError:
+                    return False
+                finally:
+                    if not registered:
+                        os.close(fd)
                 self._poller = poller
                 self._fd = fd
             return self._fd is not None
@@ -156,7 +164,11 @@ class TransferProgress:
         self._ring_when_done(done)
 
     def _ring_when_done(self, done) -> None:
-        """Hand ``done`` (anything with ``synchronize()``) to the helper thread, which rings after it."""
+        """Hand ``done`` (anything with ``synchronize()``) to the helper thread, which rings after it.
+
+        The fence goes on the queue under the lock that ``stop`` takes to detach it, so it is
+        queued before ``stop``'s None, or on a new thread's queue.
+        """
         with self._lock:
             fences = self._fences
             if fences is None:  # set and cleared with the thread
@@ -171,7 +183,7 @@ class TransferProgress:
                 # At exit, end the thread at its next fence: it is then never writing while the
                 # interpreter finalizes.
                 atexit.register(self.stop)
-        fences.put(done)
+            fences.put(done)
 
     def stop(self, timeout: Optional[float] = None) -> None:
         """End the fence helper thread once it has rung after the fences queued before.

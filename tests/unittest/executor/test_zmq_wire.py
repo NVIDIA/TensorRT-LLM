@@ -6046,6 +6046,25 @@ def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
 
 
 @pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
+@pytest.mark.parametrize("used", [False, True], ids=["unused", "used"])
+def test_zeromq_queue_fileno_after_close_raises_the_documented_error(used) -> None:
+    """ZeroMqQueue.fileno() on a closed queue raises RuntimeError, whether setup_lazily() ran or not."""
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    q = ZeroMqQueue(
+        ("tcp://127.0.0.1:1", os.urandom(32)),
+        is_server=False,
+        socket_type=_pyzmq.PUSH,
+        name="test_fileno_after_close",
+    )
+    if used:
+        assert q.fileno() >= 0
+    q.close()
+    with pytest.raises(RuntimeError, match="is closed"):
+        q.fileno()
+
+
+@pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
 def test_zeromq_queue_close_before_send_raw_noblock() -> None:
     """ZeroMqQueue.send_raw_noblock() returns False cleanly after close() (before or after setup)."""
     from tensorrt_llm.executor.ipc import ZeroMqQueue

@@ -399,12 +399,13 @@ class IntraProcessQueue:
         try:
             ring()
         except Exception as error:
-            # The item is already queued, so the put stands.
+            # The item is already queued, so the put stands. The warning names
+            # only the error's type: formatting the error itself could raise.
             if not self._ring_failed:
                 self._ring_failed = True
                 logger.warning(
                     f"IntraProcessQueue: the doorbell ring after a put failed "
-                    f"({error!r}); the item stays queued")
+                    f"({type(error).__name__}); the item stays queued")
 
     def set_ring(self, ring: Optional[Callable[[], None]]) -> None:
         """Call ``ring`` after each later put, from the putting thread; None calls nothing.

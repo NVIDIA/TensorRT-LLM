@@ -5,6 +5,7 @@
 import contextlib
 import errno
 import os
+import queue
 import select
 import threading
 import time
@@ -66,6 +67,41 @@ def test_a_doorbell_that_cannot_open_its_eventfd_does_not_start(monkeypatch):
     assert progress.start() is False
     progress.ring()
     assert not progress.started and progress.rings() == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError(errno.ENOMEM, "Cannot allocate memory"), MemoryError()],
+    ids=["os_error", "other_error"],
+)
+def test_a_doorbell_that_cannot_poll_its_eventfd_closes_it(monkeypatch, error):
+    """A failed poll setup closes the eventfd it opened. An OSError then reports that the loop
+    cannot pace on progress, as a refused eventfd does; another error propagates."""
+    if not TransferProgress.supported():
+        pytest.skip("needs eventfd and poll")
+    opened = []
+    real_eventfd = os.eventfd
+
+    def eventfd(*args):
+        opened.append(real_eventfd(*args))
+        return opened[-1]
+
+    class FailingPoll:
+        def register(self, fd, events):
+            raise error
+
+    monkeypatch.setattr(progress_module.os, "eventfd", eventfd)
+    monkeypatch.setattr(progress_module.select, "poll", FailingPoll)
+    progress = TransferProgress()
+    if isinstance(error, OSError):
+        assert progress.start() is False
+    else:
+        with pytest.raises(MemoryError):
+            progress.start()
+    assert not progress.started and len(opened) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(opened[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_an_unarmed_ring_only_counts(doorbell, writes):
@@ -268,6 +304,47 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
         assert doorbell._fence_thread is not first
     finally:
         _stop(doorbell)
+
+
+class _GatedFences(queue.SimpleQueue):
+    """The fence helper's queue, whose fence puts wait at ``gate`` while it is closed."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+        self.gate.set()
+        self.at_gate = threading.Event()
+
+    def put(self, item, block=True, timeout=None):
+        if item is not None and not self.gate.is_set():
+            self.at_gate.set()
+            self.gate.wait(5)
+        super().put(item, block, timeout)
+
+
+def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, monkeypatch):
+    """A fence goes on the helper's queue under the lock that stop() takes to detach the queue. A
+    stop that comes while a submit holds the queue then waits for the put and queues its None
+    after the fence, so the helper rings for the fence before it ends."""
+    monkeypatch.setattr(progress_module.queue, "SimpleQueue", _GatedFences)
+    since = doorbell.rings()
+    doorbell._ring_when_done(_DoneFence())  # the helper starts, on a gated queue
+    assert doorbell.wait(since, 5.0) is True
+    fences = doorbell._fences
+    fences.gate.clear()
+    since = doorbell.rings()
+    submit = threading.Thread(target=doorbell._ring_when_done, args=(_DoneFence(),))
+    submit.start()
+    assert fences.at_gate.wait(5)
+    held = doorbell._lock.locked()
+    stopper = threading.Thread(target=doorbell.stop, args=(5,))
+    stopper.start()
+    fences.gate.set()
+    submit.join(5)
+    stopper.join(5)
+    assert held, "the fence was put outside the lock, so stop's None could come first"
+    assert doorbell.wait(since, 5.0) is True
+    assert doorbell._fence_thread is None
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
@@ -702,13 +779,22 @@ def test_a_queued_resource_governor_request_is_work_the_next_pass_takes():
     assert registry.has_queued_requests() is False
 
 
-def test_a_ring_that_fails_leaves_the_governor_put_done():
+class _ErrorWithoutRepr(OSError):
+    def __repr__(self):
+        raise RuntimeError("this error cannot be formatted")
+
+
+@pytest.mark.parametrize(
+    "error", [OSError, _ErrorWithoutRepr], ids=["error", "error_whose_repr_raises"]
+)
+def test_a_ring_that_fails_leaves_the_governor_put_done(error):
     """The in-process governor queue rings after its put: a ring that raises leaves the request
-    queued, as the request queue's does."""
+    queued, as the request queue's does. The warning names the error's type, so an error that
+    cannot be formatted fails nothing either."""
     from tensorrt_llm.executor.utils import IntraProcessQueue
 
     def ring():
-        raise OSError(errno.EBADF, "closed")
+        raise error(errno.EBADF, "closed")
 
     governor = IntraProcessQueue()
     governor.set_ring(ring)
