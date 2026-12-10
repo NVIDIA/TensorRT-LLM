@@ -2098,9 +2098,18 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
         kda._packed_conv_weight.data_ptr(),
         kda._mtp_conv_weights[0].data_ptr(),
     )
+    q_conv_new = torch.arange(1, 9, dtype=torch.bfloat16).reshape(4, 1, 2)
     _reload(
-        {"model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias"},
-        {"model.language_model.layers.0.self_attn.dt_bias": torch.full((4,), 2.5)},
+        {
+            "model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias",
+            "model.layers.0.self_attn.q_conv1d.weight": (
+                "model.language_model.layers.0.self_attn.q_conv1d.weight"
+            ),
+        },
+        {
+            "model.language_model.layers.0.self_attn.dt_bias": torch.full((4,), 2.5),
+            "model.language_model.layers.0.self_attn.q_conv1d.weight": q_conv_new,
+        },
     )
     assert kda.finalized == 0
     kda.post_load_weights()
@@ -2112,6 +2121,9 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
         kda._mtp_conv_weights[0].data_ptr(),
     ) == ptrs_before
     assert torch.equal(kda._dt_bias_f32, torch.full((4,), 2.5))
+    assert torch.equal(kda._w_q_t, q_conv_new.squeeze(1).transpose(0, 1))
+    assert torch.equal(kda._packed_conv_weight[:4], q_conv_new.squeeze(1))
+    assert torch.equal(kda._mtp_conv_weights[0], q_conv_new.squeeze(1).float())
 
     # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_.
     sparse = Glm5NextSparseAttention.__new__(Glm5NextSparseAttention)
@@ -2148,10 +2160,15 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
     _reload({"model.layers.0.fused.b_proj.weight": "k_b"}, {"k_b": part_b})
     assert torch.equal(layer0.fused.fused_ab.weight.data, torch.cat([part_a, part_b], dim=0))
-    # Incomplete staged group raises at post_load_weights().
+    model.post_load_weights()
+    # Incomplete staged group raises at post_load_weights() and stays pending until pre_reload_weights().
     _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
     with pytest.raises(ValueError, match="incomplete fused projections"):
         model.post_load_weights()
+    with pytest.raises(ValueError, match="incomplete fused projections"):
+        model.post_load_weights()
+    model.pre_reload_weights()
+    model.post_load_weights()
 
     # 6. Glm5NextVLM forwarding + vision downsample GEMM cache refreshes in place.
     vlm = Glm5NextVLM.__new__(Glm5NextVLM)
@@ -2176,9 +2193,14 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     torch.nn.Module.__init__(vit)
     vit.downsample = torch.nn.Conv2d(2, 4, kernel_size=2, stride=2, dtype=torch.bfloat16)
     vit.downsample.weight.data.fill_(1.0)
-    vit._downsample_gemm_weight = (
-        vit.downsample.weight.permute(0, 2, 3, 1).reshape(4, -1).contiguous()
-    )
+    with torch.inference_mode():
+        vit._downsample_gemm_weight = (
+            vit.downsample.weight.permute(0, 2, 3, 1).reshape(4, -1).contiguous()
+        )
+    vit.downsample.weight.data.fill_(2.0)
+    vit.post_load_weights()
+    assert not vit._downsample_gemm_weight.is_inference()
+    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 2.0, dtype=torch.bfloat16))
     ds_ptr = vit._downsample_gemm_weight.data_ptr()
     vit.downsample.weight.data.fill_(3.0)
     vit.post_load_weights()

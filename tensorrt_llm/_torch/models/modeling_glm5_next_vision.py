@@ -345,6 +345,7 @@ class Glm5NextVisionPatchMerger(nn.Module):
             allreduce_strategy=model_config.allreduce_strategy,
         )
         # One fused gate|up GEMM + the clamped-swiglu kernel, as in the blocks.
+        local_context_dim = context_dim // mapping.tp_size
         self.gate_up_proj = Linear(
             dim,
             context_dim * 2,
@@ -353,6 +354,10 @@ class Glm5NextVisionPatchMerger(nn.Module):
             weights_loading_config=WeightsLoadingConfig(
                 weight_mode=WeightMode.FUSED_GATE_UP_LINEAR
             ),
+            fused_weight_shard_indices_mapping={
+                "gate": (0, local_context_dim),
+                "up": (local_context_dim, local_context_dim),
+            },
             **common,
         )
         self.down_proj = Linear(
@@ -589,7 +594,11 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         cached = self._downsample_gemm_weight
         if cached is None or cached.device != weight.device or weight.is_meta:
             # [out, C, kh, kw] -> [out, kh, kw, C] to match the tile row order.
-            cached = weight.permute(0, 2, 3, 1).reshape(weight.shape[0], -1).contiguous()
+            # Exit inference_mode when materializing the cached buffer so a later
+            # in-place refit refresh under no_grad() can copy into it.
+            with torch.inference_mode(False):
+                w = weight.detach().clone() if weight.is_inference() else weight.detach()
+                cached = w.permute(0, 2, 3, 1).reshape(w.shape[0], -1).contiguous()
             if not weight.is_meta:
                 self._downsample_gemm_weight = cached
         hidden_states = nn.functional.linear(rows, cached, self.downsample.bias)
@@ -606,13 +615,15 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             return
         updated = weight.permute(0, 2, 3, 1).reshape(weight.shape[0], -1)
         if (
-            cached.shape == updated.shape
+            not cached.is_inference()
+            and cached.shape == updated.shape
             and cached.device == updated.device
             and cached.dtype == updated.dtype
         ):
             cached.copy_(updated)
         else:
-            self._downsample_gemm_weight = None
+            with torch.inference_mode(False):
+                self._downsample_gemm_weight = updated.detach().contiguous().clone()
 
     def post_load_weights(self) -> None:
         self._refresh_downsample_weight()

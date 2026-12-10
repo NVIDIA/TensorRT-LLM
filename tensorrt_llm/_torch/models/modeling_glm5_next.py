@@ -649,15 +649,14 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             staging.clear()
 
     def post_load_weights(self) -> None:
-        super().post_load_weights()
         staging = self.__dict__.get("_partial_fused_staging")
         if staging:
             incomplete = sorted(f"{owner}:{path}" for owner, path in staging)
-            staging.clear()
             raise ValueError(
                 "glm5_next partial weight update finished with incomplete fused "
                 f"projections: {incomplete}"
             )
+        super().post_load_weights()
 
     def load_weights(
         self,
@@ -924,6 +923,30 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             ) and dest_mod.weights_loading_config.weight_mode.name == ("FUSED_GATE_UP_LINEAR"):
                 # GatedMLP: the Linear shards each half over this rank's
                 # intermediate range and stacks them [gate; up] itself.
+                fused_quant = getattr(dest_mod, "quant_config", None)
+                if (
+                    allow_partial_loading
+                    and expected_parts is not None
+                    and fused_quant is not None
+                    and fused_quant.quant_algo == QuantAlgo.NVFP4
+                ):
+                    # NVFP4 gate/up finalize couples both halves' scales, so stage
+                    # until all required tensors for both parts have arrived.
+                    req_nvfp4 = {"weight", "weight_scale", "weight_scale_2", "input_scale"}
+                    staging = self.__dict__.setdefault("_partial_fused_staging", {})
+                    key = (owner, fused_path)
+                    group_state = staging.setdefault(key, {})
+                    for pos, part_dict in parts.items():
+                        slot = group_state.setdefault(pos, {})
+                        for label, tensor in part_dict.items():
+                            slot[label] = tensor.detach().cpu().clone()
+                    if all(
+                        req_nvfp4 <= group_state.get(i, {}).keys() for i in range(expected_parts)
+                    ):
+                        ready = [group_state[i] for i in range(expected_parts)]
+                        staging.pop(key, None)
+                        load_linear(fused_path, ready)
+                    continue
                 if (
                     not allow_partial_loading
                     and expected_parts is not None
