@@ -540,10 +540,10 @@ def test_is_valid_refuses_silent_failures():
     wrong_wq = engram_gated_combine(h, kv, wk, wq_strided, gamma, scales, token_mask=mask)
     assert not torch.equal(wrong_wq, right)
 
-    # 7. Unguarded `eps = 0.0` silently produces NaNs on a zero row.
-    h_zero = h.clone()
-    h_zero[0].zero_()
-    nan_out = engram_gated_combine(h_zero, kv, wk, wq, gamma, scales, token_mask=mask, eps=0.0)
+    # 7. Unguarded `eps = 0.0` silently produces NaNs when a value row is all-zero (`0 * rsqrt(0)`).
+    kv_zero = kv.clone()
+    kv_zero[0].zero_()
+    nan_out = engram_gated_combine(h, kv_zero, wk, wq, gamma, scales, token_mask=mask, eps=0.0)
     assert torch.isnan(nan_out[0]).any()
 
     # Non-bool `token_mask` silently accepted by Triton (whereas HF `~mask` bitwise-inverts ints
@@ -569,7 +569,7 @@ def test_is_valid_refuses_silent_failures():
         with pytest.raises(AssertionError, match="bool"):
             engram_gated_combine(h, kv, wk, wq, gamma, scales, token_mask=mask_int)
         with pytest.raises(AssertionError, match="eps must be > 0"):
-            engram_gated_combine(h_zero, kv, wk, wq, gamma, scales, token_mask=mask, eps=0.0)
+            engram_gated_combine(h, kv_zero, wk, wq, gamma, scales, token_mask=mask, eps=0.0)
         with pytest.raises(AssertionError, match="eps must be > 0"):
             engram_gated_combine(h, kv, wk, wq, gamma, scales, token_mask=mask, eps=-1e-6)
         with pytest.raises(AssertionError, match="kv must have shape"):
