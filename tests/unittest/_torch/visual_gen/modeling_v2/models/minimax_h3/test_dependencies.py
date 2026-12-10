@@ -28,6 +28,7 @@ _VISUAL_GEN_SERVICES = {
     "output.CudaPhaseTimer",
     "output.PipelineOutput",
     "pipeline.BasePipeline",
+    "pipeline._PipelineUlyssesCEContext",
     "pipeline.ExtraParamSchema",
     "pipeline.RefSlotSpec",
     "pipeline.RoleSpec",

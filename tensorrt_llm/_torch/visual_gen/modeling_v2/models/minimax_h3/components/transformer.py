@@ -38,6 +38,7 @@ from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
 from ..ops.adaln import h3_adaln_supported
 from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.vsa import H3VSAMetadata
+from ..runtime import H3AttentionRuntime
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
     MiniMaxH3Attention,
@@ -369,6 +370,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         qk_norm_eps: float,
         model_config: DiffusionModelConfig,
         layer_idx: int,
+        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
     ) -> None:
         super().__init__()
@@ -383,6 +385,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             model_config=_dense_attention_model_config(model_config),
             layer_idx=layer_idx,
             module_name=f"token_refiner.refiner_blocks.{layer_idx}.attn",
+            attention_runtime=attention_runtime,
         )
         self.norm2 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
@@ -430,6 +433,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         qk_norm_eps: float,
         final_norm_eps: float,
         model_config: DiffusionModelConfig,
+        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
     ) -> None:
         super().__init__()
@@ -451,6 +455,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     qk_norm_eps=qk_norm_eps,
                     model_config=model_config,
                     layer_idx=layer_idx,
+                    attention_runtime=attention_runtime,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                 )
                 for layer_idx in range(num_layers)
@@ -505,6 +510,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         attention_cls: type[MiniMaxH3Attention] | None = None,
+        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
     ) -> None:
         super().__init__()
@@ -521,6 +527,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             model_config=model_config,
             layer_idx=layer_idx,
             module_name=f"transformer_blocks.{layer_idx}.attn",
+            attention_runtime=attention_runtime,
         )
         self.norm2 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
@@ -721,6 +728,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         model_config: DiffusionModelConfig,
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__(model_config)
         padding = key_padding(model_config.attention)
@@ -859,6 +867,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             qk_norm_eps=qk_norm_eps,
             final_norm_eps=final_norm_eps,
             model_config=model_config,
+            attention_runtime=attention_runtime,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
         )
         self.transformer_blocks = nn.ModuleList(
@@ -874,6 +883,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     qk_norm_eps=qk_norm_eps,
                     model_config=model_config,
                     layer_idx=layer_idx,
+                    attention_runtime=attention_runtime,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                 )
                 for layer_idx in range(num_layers)

@@ -23,7 +23,12 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
     fixed_quant_config,
 )
-from tensorrt_llm.visual_gen.args import AttentionConfig, LinearQuantConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    LinearQuantConfig,
+    ParallelConfig,
+    QuantAttentionConfig,
+)
 
 
 class _TinyModel(ToyDiT):
@@ -61,6 +66,7 @@ def _config(linear=(0, 1), attention=(0, 2)):
         model_configs={
             "transformer": DiffusionModelConfig(
                 component_name="transformer",
+                attention_metadata_state={},
                 quant_config=LinearQuantConfig(quant_algo="FP8", ignore_steps=list(linear)),
                 dynamic_weight_quant=True,
                 attention=AttentionConfig(
@@ -77,6 +83,7 @@ def _config(linear=(0, 1), attention=(0, 2)):
 @pytest.mark.cpu_only
 def test_ulysses_ce_context_is_shared_within_pipeline_but_not_between_pipelines():
     config = _config(linear=(0,), attention=())
+    config.parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="auto")
     config.model_configs["transformer_2"] = config.model_configs["transformer"].model_copy()
     first = _MultiTinyPipeline(config)
     second = _MultiTinyPipeline(config)
@@ -91,6 +98,20 @@ def test_ulysses_ce_context_is_shared_within_pipeline_but_not_between_pipelines(
     assert "_ulysses_ce_context" not in (
         config.model_configs["transformer"].attention_metadata_state or {}
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_state", [False, True])
+def test_default_head_plan_preserves_attention_metadata_state(with_state):
+    config = _config(linear=(), attention=())
+    state = {"existing_cache": {}} if with_state else None
+    config.model_configs["transformer"].attention_metadata_state = state
+    pipeline = _TinyPipeline(config)
+
+    assert pipeline._ulysses_ce_context is None
+    assert pipeline.transformer.model_config.attention_metadata_state is state
+    assert pipeline.pipeline_config.primary_model_config.attention_metadata_state is state
+    pipeline.post_load_weights()
 
 
 @pytest.mark.cpu_only

@@ -16,6 +16,7 @@ from tensorrt_llm._torch.visual_gen.ulysses_ce_context import (
 
 from ....catalog.comm.ulysses_ce_exchange import ulysses_ce_exchange
 from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
+from ..runtime import H3AttentionRuntime
 from .dense_attention import H3DenseAttention
 
 # These describe the full sequence and apply unchanged to every group of heads.
@@ -195,7 +196,14 @@ class H3UlyssesAttention:
         return self._run(q, k, v, batch, self.size * rows, kwargs)
 
 
-def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config):
+def wrap_parallel_attention(
+    inner,
+    *,
+    visual_gen_mapping,
+    async_ulysses,
+    config,
+    attention_runtime: H3AttentionRuntime | None = None,
+):
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
     if async_ulysses and config.parallel.ulysses_head_plan is not None:
@@ -234,8 +242,9 @@ def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config)
                 )
             log_ulysses_ce_fallback(plan, group, "torch.compile fullgraph is enabled")
         else:
-            metadata = config.attention_metadata_state
-            context = metadata.get("_ulysses_ce_context") if metadata is not None else None
+            context = (
+                attention_runtime.ulysses_ce_context if attention_runtime is not None else None
+            )
             if context is not None:
                 ce_exchange = context.get_exchange(group, plan)
             elif plan != "auto":

@@ -27,6 +27,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
+    DiffusionPipelineConfig,
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
@@ -56,6 +57,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+    MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
@@ -132,6 +136,39 @@ def _make_model_config(
         mapping=Mapping(),
         attention=AttentionConfig(backend="VANILLA"),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("plan", [None, "auto"])
+def test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata(monkeypatch, plan):
+    parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan=plan)
+    model_config = _make_model_config(num_layers=1, num_refiner_layers=1)
+    model_config.parallel = parallel
+    model_config.attention_metadata_state = {"h3_ulysses_streams": {}}
+    pipeline_config = DiffusionPipelineConfig(
+        device="cpu",
+        cuda_graph={"enable": False},
+        parallel=parallel,
+        attention=model_config.attention,
+        model_configs={"transformer": model_config},
+    )
+    metadata = pipeline_config.primary_model_config.attention_metadata_state
+    runtimes = []
+
+    def capture_runtime(inner, **kwargs):
+        runtimes.append(kwargs["attention_runtime"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", capture_runtime)
+    pipeline = MiniMaxH3Pipeline(pipeline_config)
+
+    assert len(runtimes) == 2  # Text refiner and trunk each construct one attention layer.
+    assert all(runtime is pipeline._attention_runtime for runtime in runtimes)
+    assert pipeline._attention_runtime.ulysses_ce_context is pipeline._ulysses_ce_context
+    assert (pipeline._ulysses_ce_context is not None) == (plan is not None)
+    assert pipeline.transformer.model_config.attention_metadata_state is metadata
+    assert pipeline.pipeline_config.primary_model_config.attention_metadata_state is metadata
+    assert metadata == {"h3_ulysses_streams": {}}
 
 
 def _make_dynamic_fp8_model_config(**overrides: object) -> DiffusionModelConfig:

@@ -30,7 +30,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
-from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
@@ -69,6 +69,7 @@ from .packing import (
     resolve_canvas_size,
     video_latent_num_frames,
 )
+from .runtime import H3AttentionRuntime
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
@@ -144,12 +145,18 @@ class H3PipelineBase(BasePipeline):
         vae_size = pipeline_config.parallel.parallel_vae_size
         if not 1 <= vae_size <= world_size:
             raise ValueError("MiniMax-H3 parallel_vae_size must be between 1 and world_size.")
+        self._attention_runtime = H3AttentionRuntime()
         self.audio_vae = None
         self.audio_scheduler = None
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
         super().__init__(pipeline_config)
+
+    def _with_ulysses_ce_context(self, config: DiffusionModelConfig) -> DiffusionModelConfig:
+        # BasePipeline calls this before it constructs the Transformer.
+        self._attention_runtime.ulysses_ce_context = self._ulysses_ce_context
+        return config
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
         return (("text_encoder",), ("transformer",), ("vae",), ("audio_vae",))

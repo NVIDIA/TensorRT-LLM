@@ -406,17 +406,21 @@ class BasePipeline(nn.Module):
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig"):
         super().__init__()
-        self._ulysses_ce_context = _PipelineUlyssesCEContext(
-            torch.device(getattr(pipeline_config, "device", "cuda"))
+        self._ulysses_ce_context = (
+            _PipelineUlyssesCEContext(torch.device(getattr(pipeline_config, "device", "cuda")))
+            if pipeline_config.parallel.ulysses_head_plan is not None
+            else None
         )
-        self.pipeline_config = pipeline_config.model_copy(
-            update={
-                "model_configs": {
-                    name: self._with_ulysses_ce_context(config)
-                    for name, config in pipeline_config.model_configs.items()
+        self.pipeline_config = pipeline_config
+        if self._ulysses_ce_context is not None:
+            self.pipeline_config = pipeline_config.model_copy(
+                update={
+                    "model_configs": {
+                        name: self._with_ulysses_ce_context(config)
+                        for name, config in pipeline_config.model_configs.items()
+                    }
                 }
-            }
-        )
+            )
         self.config = pipeline_config.primary_pretrained_config
         self.mapping: Mapping = getattr(pipeline_config, "mapping", None) or Mapping()
         self._device = torch.device(getattr(pipeline_config, "device", "cuda"))
@@ -454,6 +458,8 @@ class BasePipeline(nn.Module):
         self._setup_transformer_quant_graphs()
 
     def _with_ulysses_ce_context(self, config: "DiffusionModelConfig") -> "DiffusionModelConfig":
+        if self._ulysses_ce_context is None:
+            return config
         state = dict(config.attention_metadata_state or {})
         state["_ulysses_ce_context"] = self._ulysses_ce_context
         return config.model_copy(update={"attention_metadata_state": state})
@@ -1221,7 +1227,8 @@ class BasePipeline(nn.Module):
                 model.post_load_weights()
         # Model construction occurs under MetaInitMode. Initialize collectives and
         # side streams only after all weights have been materialized on the GPU.
-        self._ulysses_ce_context.prepare()
+        if self._ulysses_ce_context is not None:
+            self._ulysses_ce_context.prepare()
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.

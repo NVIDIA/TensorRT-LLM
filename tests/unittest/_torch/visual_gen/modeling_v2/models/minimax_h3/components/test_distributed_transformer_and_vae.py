@@ -36,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.runtime import H3AttentionRuntime
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
 from tensorrt_llm.logger import logger
@@ -215,8 +216,12 @@ def _logic_h3_ulysses_and_parallel_vae(
     ce_context = None
     if backend in ("VANILLA", "FA4") and not async_ulysses and head_plan is not None:
         ce_context = _PipelineUlyssesCEContext(device)
-        config.attention_metadata_state["_ulysses_ce_context"] = ce_context
-    candidate = MiniMaxH3Transformer3DModel(config).to(device).eval()
+    candidate = (
+        MiniMaxH3Transformer3DModel(config, attention_runtime=H3AttentionRuntime(ce_context))
+        .to(device)
+        .eval()
+    )
+    assert "_ulysses_ce_context" not in config.attention_metadata_state
     if async_ulysses:
         candidate.load_state_dict(_split_fused_qkv(reference.state_dict(), candidate.state_dict()))
     else:
@@ -486,20 +491,23 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
     exchange = object()
     config = SimpleNamespace(
         attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
-        attention_metadata_state={
-            "_ulysses_ce_context": SimpleNamespace(get_exchange=lambda *_: exchange)
-        },
+        attention_metadata_state={},
         parallel=SimpleNamespace(ulysses_head_plan="2,1"),
         torch_compile=SimpleNamespace(enable=False, enable_fullgraph=False),
     )
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
+    runtime = H3AttentionRuntime(SimpleNamespace(get_exchange=lambda *_: exchange))
     head_dim = 128 if backend == "FA4" else 16
     with patch.object(dist, "get_world_size", return_value=2):
         valid = H3DenseAttention(
             config, backend, num_heads=3, head_dim=head_dim, layer_idx=0, sparse_params=None
         )
         wrapped = wrap_parallel_attention(
-            valid, visual_gen_mapping=mapping, async_ulysses=False, config=config
+            valid,
+            visual_gen_mapping=mapping,
+            async_ulysses=False,
+            config=config,
+            attention_runtime=runtime,
         )
         assert wrapped.ce_exchange is exchange
         invalid = H3DenseAttention(
@@ -507,7 +515,11 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
         )
         with pytest.raises(ValueError, match="sum to 2"):
             wrap_parallel_attention(
-                invalid, visual_gen_mapping=mapping, async_ulysses=False, config=config
+                invalid,
+                visual_gen_mapping=mapping,
+                async_ulysses=False,
+                config=config,
+                attention_runtime=runtime,
             )
 
 
