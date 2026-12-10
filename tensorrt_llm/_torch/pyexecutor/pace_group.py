@@ -106,6 +106,9 @@ class PaceGroup:
         self._leader_fd = leader_fd
         self._lock = threading.Lock()
         self._relayed = True  # no relay outside a pace
+        # Relays still sending (from any ringing thread), which close() waits for.
+        self._relaying = 0
+        self._relays_done = threading.Condition(self._lock)
         self._epoch = 0
         self._poller = None
         # The leader: each relay pair by the descriptor its wait polls.
@@ -277,6 +280,7 @@ class PaceGroup:
                 return
             self._relayed = True
             epoch = self._epoch
+            self._relaying += 1
         try:
             if self._leader_fd is not None:
                 os.eventfd_write(self._leader_fd, 1)
@@ -285,24 +289,47 @@ class PaceGroup:
                 channel.send(remote_wake.seal(key, remote_wake.pace_record(False, epoch)))
         except OSError:
             pass  # the leader is gone: this rank leaves at its bound
+        finally:
+            with self._lock:
+                self._relaying -= 1
+                if not self._relaying:
+                    self._relays_done.notify_all()
 
     def close(self) -> None:
         """Close the pace's own channels, word and eventfd; any end, in any order.
 
-        The leader's wake group closes first: it publishes on the word.
+        The leader's wake group closes first: it publishes on the word. A relay
+        still sending (finishing a TCP frame, within its send deadline) is
+        waited for first, and no other starts: its channel or eventfd must not
+        close under it. One that outlives its own deadline leaves the relay
+        channels and the eventfd open, for the process's exit to free.
         """
+        with self._lock:
+            self._relayed = True
+            # A relay's send finishes by its own deadline, remote_wake's _FINISH_S from its start.
+            ends = time.monotonic() + remote_wake._FINISH_S
+            while self._relaying and (left := ends - time.monotonic()) > 0:
+                self._relays_done.wait(left)
+            stuck = self._relaying > 0
+        if stuck:
+            from tensorrt_llm.logger import logger
+
+            logger.warning(
+                "MPI idle notification: a relay to the pace's leader is still sending past its "
+                "deadline; its channel stays open until the process exits"
+            )
         if self._fanout is not None:
             self._fanout.close()
             self._fanout = None
-        for _, channel, _ in self._go + self._relays:
+        for _, channel, _ in self._go + ([] if stuck else self._relays):
             channel.close()
         self._go, self._relays, self._relay_at = [], [], {}
         if self._word is not None:
             self._word.close()
             self._word = None
-        if self._leader_fd is not None:
+        if self._leader_fd is not None and not stuck:
             os.close(self._leader_fd)
-            self._leader_fd = None
+        self._leader_fd = None
 
 
 @contextmanager

@@ -2093,3 +2093,86 @@ def test_the_packed_loop_head_starts_its_pass_as_handle_errors_synced_does() -> 
     assert c.local_error_vote() == {"error_ids": [], "blocked_ids": []}
     assert c._pace_verdict is False
     assert c._progress_seen == coordinator.TRANSFER_PROGRESS.rings()
+
+
+class _HeldRelay:
+    """A follower's relay channel whose send waits for ``release``: a TCP frame's rest still in
+    completion, as NIQL finishes it with the GIL released."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.sending, self.release = threading.Event(), threading.Event()
+
+    def send(self, data: bytes) -> None:
+        self.events.append("send")
+        self.sending.set()
+        self.release.wait(10)
+        self.events.append("sent")
+
+    def close(self) -> None:
+        self.events.append("close")
+
+
+def _relaying_follower(relay: _HeldRelay):
+    """A remote follower in a pace (its claim open, as _follow opens it) and a thread whose ring
+    relays to the leader through ``relay``."""
+    follow = _doorbell()
+    follower = PaceGroup(follow, leader=False, relays=[(0, relay, remote_wake.new_key())])
+    follower._relayed = False
+    sender = threading.Thread(target=follower.relay)
+    sender.start()
+    assert relay.sending.wait(5), "the relay did not start sending"
+    return follow, follower, sender
+
+
+def test_close_waits_for_a_relay_still_sending():
+    """A ring thread's relay can still be finishing its frame when the follower leaves the pace
+    and the group closes: close takes no new relay, waits for that one, and only then frees its
+    channel. The send is released only once close waits for it. Fail-before: close freed the
+    channel under the send."""
+    relay = _HeldRelay()
+    follow, follower, sender = _relaying_follower(relay)
+    waiting = threading.Event()
+    releaser = threading.Thread(target=lambda: waiting.wait(5) and relay.release.set())
+    try:
+        real_wait = follower._relays_done.wait
+
+        def wait(timeout=None):
+            waiting.set()
+            return real_wait(timeout)
+
+        follower._relays_done.wait = wait
+        releaser.start()
+        follower.close()
+        assert relay.events == ["send", "sent", "close"]
+        follower.relay()  # after the close: no new relay
+        assert relay.events == ["send", "sent", "close"]
+    finally:
+        relay.release.set()
+        if releaser.ident is not None:
+            releaser.join(5)
+        sender.join(5)
+        _close_doorbells(follow)
+
+
+def test_close_leaves_a_relay_past_its_deadline_open(monkeypatch):
+    """A relay whose send outlives its own deadline (remote_wake's _FINISH_S) keeps its channel:
+    close returns within that bound, warns, and never frees the channel under the send."""
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(remote_wake, "_FINISH_S", 0.2)
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    relay = _HeldRelay()
+    follow, follower, sender = _relaying_follower(relay)
+    try:
+        start = time.monotonic()
+        follower.close()
+        assert 0.15 <= time.monotonic() - start < 2.0
+        assert relay.events == ["send"]
+        assert "still sending past its deadline" in warning.call_args.args[0]
+    finally:
+        relay.release.set()
+        sender.join(5)
+        _close_doorbells(follow)
+    assert relay.events == ["send", "sent"]
