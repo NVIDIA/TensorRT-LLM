@@ -543,13 +543,20 @@ def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool =
     vae.calibrate_tile_decode_memory()
 
 
-def _prepare_audio_vae_decoder(audio_vae, device: torch.device | None = None) -> int:
+def _prepare_audio_vae_decoder(audio_vae: object, device: torch.device | None = None) -> int:
     """Fold ``weight_norm`` hooks into static weights once after loading.
 
     Eliminates per-call ``weight_norm`` forward pre-hooks and kernel launches across
     the BigVGAN Conv1d/ConvTranspose1d stack while remaining bit-exact.
     If supplied, ``device`` selects the folding device without changing the final
     placement of each layer.
+
+    Args:
+        audio_vae: The audio decoder; non-module values are left unchanged.
+        device: Optional execution device used while folding the weights.
+
+    Returns:
+        The number of weight-normalization parametrizations removed.
     """
     if not isinstance(audio_vae, torch.nn.Module):
         return 0

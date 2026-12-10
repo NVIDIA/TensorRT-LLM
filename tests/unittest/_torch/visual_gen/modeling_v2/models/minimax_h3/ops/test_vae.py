@@ -82,6 +82,7 @@ def test_post_load_audio_offload_preserves_cuda_weight_norm(
     pipeline = MiniMaxH3Pipeline(config)
     pipeline.audio_vae = audio
     pipeline.post_load_weights()
+    assert not torch.nn.utils.parametrize.is_parametrized(audio, "weight")
     assert audio.weight.device.type == "cpu"
     audio.cuda()
     torch.testing.assert_close(audio.weight, expected_weight, rtol=0, atol=0)

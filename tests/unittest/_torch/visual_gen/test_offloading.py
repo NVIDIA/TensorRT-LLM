@@ -36,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
 )
 from tensorrt_llm._torch.visual_gen.offloading import ModuleOffloadManager, OffloadPipeline
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+from tensorrt_llm._utils import prefer_pinned
 
 
 class _ToyModule(nn.Module):
@@ -45,12 +46,21 @@ class _ToyModule(nn.Module):
         self.register_buffer("bias", torch.full((2,), bias_value))
 
 
-@pytest.mark.cpu_only
-def test_component_replacement_preserves_aliases_strides_and_empty_buffers() -> None:
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_only),
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+        ),
+    ],
+)
+def test_component_replacement_preserves_aliases_strides_and_empty_buffers(device: str) -> None:
     class Aliases(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.matrix = nn.Parameter(torch.arange(49, dtype=torch.float32).reshape(7, 7))
+            self.matrix = nn.Parameter(torch.arange(81, dtype=torch.float32).reshape(9, 9))
             self.transpose = nn.Parameter(self.matrix.t())
             self.register_buffer("empty", torch.empty(0))
             self.register_buffer("tail", torch.tensor([5.0]))
@@ -59,65 +69,156 @@ def test_component_replacement_preserves_aliases_strides_and_empty_buffers() -> 
     original = nn.Linear(2, 2, bias=False)
     replacement = Aliases()
     expected = {name: tensor.clone() for name, tensor in replacement.state_dict().items()}
-    pipeline = OffloadPipeline(["encoder"], {"encoder": original}, "cpu", pin_memory=False)
+    other = _ToyModule(weight_value=11.0, bias_value=13.0)
+    pipeline = OffloadPipeline(
+        ["encoder", "other"],
+        {"encoder": original, "other": other},
+        device,
+        pin_memory=device == "cuda",
+    )
     pipeline.initialize()
     try:
-        with pipeline.replacing_component("encoder", replacement):
+        with torch.inference_mode(), pipeline.replacing_component("encoder", replacement):
+            if device == "cuda" and prefer_pinned():
+                assert all(
+                    view.is_pinned()
+                    for view in pipeline.manager.layouts["encoder"].cpu_views
+                    if view.numel()
+                )
             for _ in range(2):
                 with pipeline.context("encoder"):
                     for name, tensor in replacement.state_dict().items():
-                        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+                        assert tensor.device.type == device
+                        torch.testing.assert_close(tensor.cpu(), expected[name], rtol=0, atol=0)
                     assert replacement.matrix.data_ptr() == replacement.transpose.data_ptr()
-                    assert replacement.transpose.stride() == (1, 7)
+                    assert replacement.transpose.stride() == (1, 9)
                     assert (
                         replacement.rebuild_tensor_metadata["matrix"]["param"] is replacement.matrix
                     )
-                pipeline.cleanup()
+                with pipeline.context("other"):
+                    torch.testing.assert_close(other.weight.cpu(), torch.full((2, 2), 11.0))
     finally:
         pipeline.cleanup()
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["layout", "arena"])
-def test_component_replacement_setup_failure_restores_existing_stage(
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "layout",
+        "arena",
+        "retry",
+        "forward",
+        "cleanup",
+        "restage",
+    ],
+)
+def test_component_replacement_failure_restores_existing_stage(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    original = nn.Linear(2, 2, bias=False)
-    pipeline = OffloadPipeline(["encoder"], {"encoder": original}, "cpu", pin_memory=False)
+    original = nn.Embedding(20, 8)
+    other = nn.Embedding(20, 8)
+    pipeline = OffloadPipeline(
+        ["encoder", "other"], {"encoder": original, "other": other}, "cpu", pin_memory=False
+    )
     pipeline.initialize()
-    inputs = torch.ones(1, 2)
+    inputs = torch.tensor([1, 2])
     expected = original(inputs).detach().clone()
-    replacement = nn.Linear(17, 17, bias=False)
+    other_expected = other(inputs).detach().clone()
+    replacement = nn.Embedding(16, 16)
+    capacity = pipeline.manager.gpu_arena.numel()
+    registration_hook = None
+    allocations_available = True
+    arenas = [(StorageWeakRef(pipeline.manager.gpu_arena.untyped_storage()), capacity)]
     if failure == "layout":
-        replacement.weight = nn.Parameter(torch.ones(1).expand(17, 17))
+        replacement.weight = nn.Parameter(torch.ones(1).expand(16, 16))
     else:
-        capacity = pipeline.manager.gpu_arena.numel()
         allocate = pipeline.manager._allocate_gpu_arena
         rejected_storage: StorageWeakRef | None = None
 
         def allocate_or_fail(num_bytes: int) -> torch.Tensor:
             nonlocal rejected_storage
-            if num_bytes > capacity:
+            if not allocations_available:
+                raise RuntimeError("arena temporarily unavailable")
+            if failure == "restage":
+                live_bytes = sum(size for storage, size in arenas if not storage.expired())
+                if live_bytes + num_bytes > 1024:
+                    raise RuntimeError("arena budget exceeded")
+            if failure == "arena" and num_bytes > capacity:
                 arena = allocate(num_bytes)
                 rejected_storage = StorageWeakRef(arena.untyped_storage())
                 raise RuntimeError("replacement arena failed")
             if rejected_storage is not None and not rejected_storage.expired():
                 raise RuntimeError("rejected allocation is still live")
-            return allocate(num_bytes)
+            arena = allocate(num_bytes)
+            arenas.append((StorageWeakRef(arena.untyped_storage()), num_bytes))
+            return arena
 
         monkeypatch.setattr(pipeline.manager, "_allocate_gpu_arena", allocate_or_fail)
+    if failure == "retry":
+        allocations_available = False
+    if failure == "cleanup":
+
+        def reject_candidate_cleanup(module: nn.Module, name: str, parameter: nn.Parameter) -> None:
+            if module is replacement and pipeline.manager.active_stage_name == "encoder":
+                raise RuntimeError("candidate cleanup failed")
+
+        registration_hook = torch.nn.modules.module.register_module_parameter_registration_hook(
+            reject_candidate_cleanup
+        )
+
+    def fail_forward() -> None:
+        raise RuntimeError("candidate forward failed")
+
+    message = {
+        "layout": "overlapping or non-dense",
+        "arena": "replacement arena failed",
+        "retry": "arena temporarily unavailable",
+        "forward": "candidate forward failed",
+        "cleanup": "candidate cleanup failed",
+        "restage": "index out of range",
+    }[failure]
     try:
         with (
-            pytest.raises((ValueError, RuntimeError)) as raised,
+            pytest.raises((ValueError, RuntimeError, IndexError), match=message),
             pipeline.replacing_component("encoder", replacement),
         ):
-            pytest.fail("An invalid replacement reached encoding")
-        if failure == "arena":
-            assert str(raised.value) == "replacement arena failed"
+            if failure not in {"forward", "cleanup", "restage"}:
+                pytest.fail("An invalid replacement reached encoding")
+            with pipeline.context("encoder"):
+                if failure == "restage":
+                    replacement(torch.tensor([16]))
+                else:
+                    fail_forward()
+        allocations_available = True
         assert pipeline.components["encoder"] is original
+        assert pipeline.manager.active_stage_name is None
+        retained_error: Future[None] = Future()
+        if failure == "restage":
+            with patch.object(
+                torch.Tensor, "as_strided", side_effect=RuntimeError("stage view interrupted")
+            ):
+                with pytest.raises(RuntimeError, match="stage view interrupted") as raised:
+                    pipeline.context("encoder")
+                retained_error.set_exception(raised.value)
+        if failure == "retry":
+            with (
+                pytest.raises(RuntimeError, match="retry control rollback"),
+                pipeline.replacing_component("encoder", replacement),
+            ):
+                with pipeline.context("encoder"):
+                    raise RuntimeError("retry control rollback")
+            assert pipeline.components["encoder"] is original
+        with pipeline.context("other"):
+            torch.testing.assert_close(other(inputs), other_expected, rtol=0, atol=0)
         with pipeline.context("encoder"):
             torch.testing.assert_close(original(inputs), expected, rtol=0, atol=0)
+        if failure == "restage":
+            assert retained_error.done()
+            assert str(retained_error.exception()) == "stage view interrupted"
     finally:
+        if registration_hook is not None:
+            registration_hook.remove()
         pipeline.cleanup()
 
 
@@ -159,6 +260,7 @@ def test_component_replacement_setup_preserves_saved_error() -> None:
             pytest.fail("An invalid replacement reached encoding")
         traceback = saved_error.__traceback__
         while traceback is not None and traceback is not original_traceback:
+            assert traceback.tb_frame.f_code is not reject_registration.__code__
             traceback = traceback.tb_next
         assert traceback is original_traceback
         assert next(stream) == "caller diagnostic"

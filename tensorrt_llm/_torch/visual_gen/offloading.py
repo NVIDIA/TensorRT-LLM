@@ -24,9 +24,10 @@ Terminology used throughout this module:
 
 The offload path keeps model loading and quantization unchanged: weights are
 loaded into the modules first, then the components of each stage are copied into
-packed CPU storage. At runtime one stage at a time is brought onto a reusable GPU
-arena and the original module parameters/buffers are rebound to views of that
-storage.
+packed CPU storage. A replaced stage keeps per-tensor CPU copies to avoid another
+full-stage packing allocation while the old stage remains recoverable. At runtime
+one stage at a time is copied onto a reusable GPU arena and its tensors are rebound
+to cached views of that storage.
 """
 
 import sys
@@ -48,7 +49,14 @@ if TYPE_CHECKING:
 
 
 def _release_call_traceback(error: BaseException) -> None:
-    """Release this invocation's failed frames without touching older traceback frames."""
+    """Unlink owned failed traceback prefixes in place, preserving older caller frames.
+
+    Call directly at the error-handling boundary whose descendant frames may be
+    released. This also trims owned prefixes on the error's causes and contexts.
+
+    Args:
+        error: The exception whose failed invocation may retain tensor storage.
+    """
     owner = sys._getframe(1)
     pending: list[BaseException | None] = [error]
     visited: set[int] = set()
@@ -122,14 +130,23 @@ class _StageLayout:
     cpu_storage: torch.Tensor | None = None
     cpu_views: tuple[nn.Parameter | torch.Tensor, ...] = ()
     gpu_views: tuple[nn.Parameter | torch.Tensor, ...] = ()
+    pinned_cpu_copy_prepared: bool = False
+
+    @property
+    def has_pinned_storage(self) -> bool:
+        return self.pinned_cpu_copy_prepared or (
+            self.cpu_storage is not None and self.cpu_storage.is_pinned()
+        )
 
 
 class ModuleOffloadManager:
     """Pack component stages into CPU storage and bring one stage onto the GPU.
 
     The manager owns packed byte buffers:
-    - each layout owns ``cpu_storage`` for one offloaded stage.
-    - ``gpu_arena`` is reused for whichever stage is currently active.
+    - initial layouts own packed ``cpu_storage``; replacements own per-tensor
+      ``cpu_views``, pinned through the runtime's ``maybe_pin_memory`` policy.
+    - ``gpu_arena`` is reused for whichever stage is currently active; stage views
+      can be rebuilt lazily without reallocating correctly sized backing.
 
     Initializing the manager packs and rebinds one stage at a time. This
     requires enough host memory to allocate the current stage's packed CPU
@@ -416,18 +433,20 @@ class ModuleOffloadManager:
             spec.owner.register_buffer(spec.name, view, persistent=spec.persistent)
 
     def _component_cpu_views(self, layout: _StageLayout) -> tuple[nn.Parameter | torch.Tensor, ...]:
+        """Copy and bind CPU tensors while retaining aliases and avoiding full-stage packing."""
         views: list[nn.Parameter | torch.Tensor] = []
-        aliases: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+        cpu_copy_by_slot: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
         for spec in layout.specs:
             key = (spec.offset, spec.nbytes, spec.dtype)
-            if key not in aliases:
+            if key not in cpu_copy_by_slot:
                 tensor = getattr(spec.owner, spec.name).detach().cpu()
                 if tensor.untyped_storage().nbytes() > spec.nbytes:
                     tensor = tensor.clone()
                 if self.pin_memory:
                     tensor = maybe_pin_memory(tensor)
-                aliases[key] = tensor
-            tensor = aliases[key].as_strided(spec.shape, spec.stride)
+                layout.pinned_cpu_copy_prepared |= tensor.is_pinned()
+                cpu_copy_by_slot[key] = tensor
+            tensor = cpu_copy_by_slot[key].as_strided(spec.shape, spec.stride)
             view = (
                 nn.Parameter(tensor, requires_grad=spec.requires_grad)
                 if spec.is_parameter
@@ -438,14 +457,12 @@ class ModuleOffloadManager:
         return tuple(views)
 
     def _resize_gpu_arena(self, num_bytes: int) -> None:
-        if self.gpu_arena is not None and self.gpu_arena.numel() == num_bytes:
+        if self.gpu_arena is not None and self.gpu_arena.numel() >= num_bytes:
             return
         self.gpu_arena = None
         for layout in self.layouts.values():
             layout.gpu_views = ()
         self.gpu_arena = self._allocate_gpu_arena(num_bytes)
-        for layout in self.layouts.values():
-            layout.gpu_views = self._make_views(layout, self.gpu_arena)
 
     def initialize(self) -> None:
         """Allocate packed storage, copy current tensors, and bind CPU views."""
@@ -498,8 +515,12 @@ class ModuleOffloadManager:
         layout = self._get_layout(name)
         if self.active_stage_name == name:
             return
-        if not layout.cpu_views or self.gpu_arena is None:
+        if not layout.cpu_views:
             raise RuntimeError("ModuleOffloadManager must be initialized before staging")
+        if self.gpu_arena is None:
+            self._resize_gpu_arena(max(stage.nbytes for stage in self.layouts.values()))
+        if not layout.gpu_views:
+            layout.gpu_views = self._make_views(layout, self.gpu_arena)
 
         if self.active_stage_name is not None:
             self._rebind_to_cpu(self.active_stage_name)
@@ -542,6 +563,10 @@ class OffloadPipeline:
     This class intentionally does not use forward hooks. Pipeline code must wrap
     the relevant call site with ``with self.offloader.context("stage")`` so staging
     happens before the model invocation and outside any later CUDA graph capture.
+
+    ``pinned_storage_discard_generation`` advances when a replacement retires
+    pinned stage storage. Callers can release its cache after dropping their own
+    module references, including on failed preparation before any view was bound.
     """
 
     def __init__(
@@ -560,6 +585,7 @@ class OffloadPipeline:
         self.components = dict(components)
         self.device = torch.device(device)
         self.pin_memory = pin_memory
+        self.pinned_storage_discard_generation = 0
         self.manager = ModuleOffloadManager(
             stages=self._build_stage_modules(),
             device=self.device,
@@ -599,27 +625,41 @@ class OffloadPipeline:
 
     @contextmanager
     def replacing_component(self, name: str, component: nn.Module) -> Iterator[None]:
-        """Recover one non-nested component swap, preserving unrelated stage storage."""
+        """Keep a component swap on success, or restore its stage ownership on failure.
+
+        Rollback makes no arena allocation; later staging rebuilds missing backing
+        and views. Unrelated CPU stage storage is preserved. Not re-entrant.
+
+        Args:
+            name: The logical component whose scheduled stages must be rebuilt.
+            component: The replacement module used within the context.
+        """
         previous_component = self.components[name]
         manager = self.manager
-        if manager.gpu_arena is None:
+        if not manager.layouts:
             raise RuntimeError("OffloadPipeline must be initialized before replacement")
-        stages = tuple(stage for stage in self.stages if name in stage)
+        affected_stages = tuple(stage for stage in self.stages if name in stage)
         previous_layouts = {
-            self._stage_name(stage): manager.layouts[self._stage_name(stage)] for stage in stages
+            self._stage_name(stage): manager.layouts[self._stage_name(stage)]
+            for stage in affected_stages
         }
-        previous_modules = {name: manager.stages[name] for name in previous_layouts}
-        previous_capacity = manager.gpu_arena.numel()
+        previous_modules = {
+            stage_name: manager.stages[stage_name] for stage_name in previous_layouts
+        }
+        previous_capacity = (
+            manager.gpu_arena.numel()
+            if manager.gpu_arena is not None
+            else max(layout.nbytes for layout in manager.layouts.values())
+        )
         replacements: dict[str, _StageLayout] = {}
-        setup_complete = False
         try:
             self.cleanup()
             self.components[name] = component
-            modules = self._build_stage_modules(stages)
+            modules = self._build_stage_modules(affected_stages)
             for stage_name, module in modules.items():
                 layout = manager._collect_stage_layout(stage_name, module)
-                layout.cpu_views = manager._component_cpu_views(layout)
                 replacements[stage_name] = layout
+                layout.cpu_views = manager._component_cpu_views(layout)
             required_capacity = max(
                 [previous_capacity, *(layout.nbytes for layout in replacements.values())]
             )
@@ -628,22 +668,28 @@ class OffloadPipeline:
                 layout.gpu_views = manager._make_views(layout, manager.gpu_arena)
                 manager.layouts[stage_name] = layout
                 manager.stages[stage_name] = modules[stage_name]
-            setup_complete = True
             yield
         except BaseException as error:
-            self.cleanup()
-            self.components[name] = previous_component
-            for layout in replacements.values():
-                manager._bind_views(layout, layout.cpu_views)
-                layout.gpu_views = ()
-            manager.layouts.update(previous_layouts)
-            manager.stages.update(previous_modules)
-            if not setup_complete:
+            try:
+                self.cleanup()
+            finally:
+                if any(layout.has_pinned_storage for layout in replacements.values()):
+                    self.pinned_storage_discard_generation += 1
+                self.components[name] = previous_component
+                manager.layouts.update(previous_layouts)
+                manager.stages.update(previous_modules)
+                manager.active_stage_name = None
+                if manager.gpu_arena is not None and manager.gpu_arena.numel() > previous_capacity:
+                    manager.gpu_arena = None
+                    for layout in manager.layouts.values():
+                        layout.gpu_views = ()
+                for stage_name in previous_layouts:
+                    manager._rebind_to_cpu(stage_name)
                 _release_call_traceback(error)
-            manager._resize_gpu_arena(previous_capacity)
-            for stage_name in previous_layouts:
-                manager._rebind_to_cpu(stage_name)
             raise
+        else:
+            if any(layout.has_pinned_storage for layout in previous_layouts.values()):
+                self.pinned_storage_discard_generation += 1
 
     @staticmethod
     def _stage_name(stage: Sequence[str] | str) -> str:
@@ -823,7 +869,12 @@ class PipelineOffloader:
         return self.context(component_name, enable=component_name in self.requested_components())
 
     def replacing_component(self, name: str, component: nn.Module) -> AbstractContextManager:
-        """Keep component ownership synchronized across a recoverable replacement."""
+        """Return the runtime's replacement context, without changing pipeline attributes.
+
+        Args:
+            name: The logical offload component name, not necessarily an attribute.
+            component: The replacement module used within the context.
+        """
         if self._offload_pipeline is None:
             return nullcontext()
         return self._offload_pipeline.replacing_component(name, component)

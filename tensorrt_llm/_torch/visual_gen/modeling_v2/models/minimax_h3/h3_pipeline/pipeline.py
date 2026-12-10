@@ -264,35 +264,6 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         dist.broadcast(tensor, src=0)
         return tensor
 
-    def _try_load_and_encode_hf_text_encoder(
-        self,
-        checkpoint_dir: str,
-        token_ids: list[int],
-        vision_inputs: dict[str, torch.Tensor],
-    ) -> torch.Tensor:
-        candidate = super()._load_text_encoder(
-            checkpoint_dir,
-            self.device,
-            self.offloader.requested_components(),
-        )
-        with self.offloader.replacing_component("text_encoder", candidate):
-            try:
-                embeds = encode_text_tokens(
-                    candidate,
-                    self.processor,
-                    token_ids,
-                    vision_inputs,
-                    device=self.device,
-                    dtype=self.dtype,
-                    offloader=self.offloader,
-                )
-                if self.offloader.offload_pipeline is None:
-                    self.text_encoder = candidate
-            except BaseException as error:
-                _release_call_traceback(error)
-                raise
-        return embeds
-
     def _encode_text_tokens(
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
@@ -322,22 +293,38 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
+                candidate = None
+                pinned_discard_before = runtime.pinned_storage_discard_generation if runtime else 0
                 try:
                     if runtime is not None:
                         runtime.cleanup()
-                    if old_encoder is not None:
-                        old_encoder.to("cpu")
+                    old_encoder.to("cpu")
                     if self.device.type == "cuda":
                         torch.cuda.empty_cache()
-                    embeds = self._try_load_and_encode_hf_text_encoder(
-                        checkpoint_dir, token_ids, vision_inputs
+                    candidate = super()._load_text_encoder(
+                        checkpoint_dir,
+                        self.device,
+                        self.offloader.requested_components(),
                     )
+                    with self.offloader.replacing_component("text_encoder", candidate):
+                        embeds = encode_text_tokens(
+                            candidate,
+                            self.processor,
+                            token_ids,
+                            vision_inputs,
+                            device=self.device,
+                            dtype=self.dtype,
+                            offloader=self.offloader,
+                        )
+                        if runtime is None:
+                            self.text_encoder = candidate
                 except BaseException as error:
+                    selected = runtime.components["text_encoder"] if runtime else self.text_encoder
+                    candidate = None
                     _release_call_traceback(error)
                     gc.collect()
                     if self.device.type == "cuda":
                         torch.cuda.empty_cache()
-                    selected = runtime.components["text_encoder"] if runtime else self.text_encoder
                     if (
                         "text_encoder" not in self.offloader.requested_components()
                         and selected is old_encoder
@@ -347,7 +334,15 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                 finally:
                     if runtime is not None:
                         self.text_encoder = runtime.components["text_encoder"]
-                del old_encoder
+                    old_encoder = None
+                    candidate = None
+                    if (
+                        runtime is not None
+                        and runtime.pinned_storage_discard_generation != pinned_discard_before
+                        and self.device.type == "cuda"
+                    ):
+                        torch.cuda.synchronize(self.device)
+                        torch.accelerator.memory.empty_host_cache()
                 return embeds
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):

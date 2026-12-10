@@ -18,9 +18,9 @@
 import itertools
 import json
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import FrameType, SimpleNamespace
@@ -34,6 +34,7 @@ from PIL import Image
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
+from tensorrt_llm._torch.visual_gen import offloading
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     DiffusionPipelineConfig,
@@ -79,6 +80,10 @@ from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
 pytestmark = pytest.mark.cpu_only
 
 
+class _InjectedInterrupt(BaseException):
+    pass
+
+
 class _CheckpointTextEncoder(torch.nn.Module):
     def __init__(self, *, fused: bool, encode_error: type[BaseException] | None = None) -> None:
         super().__init__()
@@ -106,8 +111,12 @@ class _CheckpointTextEncoder(torch.nn.Module):
         return input_ids.unsqueeze(-1).float() + self.weight[:1]
 
     def forward(self, input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
-        del kwargs
-        return SimpleNamespace(hidden_states=(self.encode(input_ids),) * 51)
+        embeds = self.encode(input_ids)
+        pixel_values = kwargs.get("pixel_values")
+        if pixel_values is not None:
+            assert isinstance(pixel_values, torch.Tensor)
+            embeds = embeds + pixel_values.sum()
+        return SimpleNamespace(hidden_states=(embeds,) * 51)
 
 
 @contextmanager
@@ -130,7 +139,7 @@ def _checkpoint_text_pipeline(
         del args, kwargs
         if failure == "load":
             raise RuntimeError("checkpoint loading failed")
-        encode_error = {"encode": RuntimeError, "interrupt": KeyboardInterrupt}.get(failure)
+        encode_error = {"encode": RuntimeError, "interrupt": _InjectedInterrupt}.get(failure)
         return _CheckpointTextEncoder(fused=False, encode_error=encode_error)
 
     monkeypatch.setattr(
@@ -174,6 +183,84 @@ def _checkpoint_text_pipeline(
         pipeline.offloader.cleanup()
 
 
+@contextmanager
+def _pinned_encoder_handoff(
+    monkeypatch: pytest.MonkeyPatch, pipeline: MiniMaxH3Pipeline, *, release: bool
+) -> Iterator[None]:
+    original_storage = StorageWeakRef(pipeline.text_encoder.weight.untyped_storage())
+    replacement_storage: list[StorageWeakRef] = []
+    pinned_storage = (
+        [original_storage] if "text_encoder" in pipeline.offloader.requested_components() else []
+    )
+    encode = h3_pipeline.encode_text_tokens
+    synchronizations = 0
+    releases = 0
+
+    def pin(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.is_pinned():
+            return tensor
+        tensor = tensor.clone()
+        storage = StorageWeakRef(tensor.untyped_storage())
+        pinned_storage.append(storage)
+        replacement_storage.append(storage)
+        return tensor
+
+    def encode_on_cpu(*args: object, **kwargs: object) -> torch.Tensor:
+        kwargs["device"] = torch.device("cpu")
+        return encode(*args, **kwargs)
+
+    def synchronize(device: torch.device) -> None:
+        nonlocal synchronizations
+        assert device == torch.device("cuda")
+        synchronizations += 1
+
+    def empty_host_cache() -> None:
+        nonlocal releases
+        assert synchronizations == 1
+        retired = replacement_storage if pipeline.text_encoder.fused else [original_storage]
+        assert retired and all(storage.expired() for storage in retired)
+        releases += 1
+
+    with monkeypatch.context() as cuda:
+        runtime = pipeline.offloader.offload_pipeline
+        if runtime is not None:
+            cuda.setattr(runtime, "pin_memory", True)
+            cuda.setattr(runtime.manager, "pin_memory", True)
+        cuda.setattr(pipeline, "_device", torch.device("cuda"))
+        cuda.setattr(h3_pipeline, "encode_text_tokens", encode_on_cpu)
+        cuda.setattr(offloading, "maybe_pin_memory", pin)
+        cuda.setattr(
+            torch.Tensor,
+            "is_pinned",
+            lambda tensor: StorageWeakRef(tensor.untyped_storage()) in pinned_storage,
+        )
+        cuda.setattr(torch.cuda, "empty_cache", lambda: None)
+        cuda.setattr(torch.cuda, "synchronize", synchronize)
+        cuda.setattr(torch.accelerator.memory, "empty_host_cache", empty_host_cache)
+        yield
+    assert synchronizations == int(release)
+    assert releases == int(release)
+
+
+@pytest.fixture
+def saved_request_error() -> Iterator[tuple[ValueError, Iterator[ValueError | str]]]:
+    def requests() -> Iterator[ValueError | str]:
+        diagnostic = "caller diagnostic"
+        try:
+            raise ValueError("earlier request failed")
+        except ValueError as error:
+            yield error
+        yield diagnostic
+
+    stream = requests()
+    error = next(stream)
+    assert isinstance(error, ValueError)
+    try:
+        yield error, stream
+    finally:
+        stream.close()
+
+
 @pytest.mark.parametrize(
     "enabled,stages,load_device",
     [
@@ -201,24 +288,64 @@ def test_text_encoder_offload_preserves_fused_selection(
         (False, None),
         (True, None),
         (True, ["transformer"]),
-        (True, [["text_encoder", "transformer"]]),
+        (True, [["transformer", "text_encoder"]]),
     ],
 )
 def test_offloaded_fused_text_encoder_switches_to_vision_checkpoint(
-    monkeypatch: pytest.MonkeyPatch, enabled: bool, stages: list[str | list[str]] | None
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    stages: list[str | list[str]] | None,
+    saved_request_error: tuple[ValueError, Iterator[ValueError | str]],
 ) -> None:
     offload = CpuOffloadConfig(enable=enabled, stages=stages, pin_memory=False)
     with _checkpoint_text_pipeline(monkeypatch, offload) as (pipeline, _):
         assert pipeline.text_encoder.fused
         transformer_pointer = pipeline.transformer.weight.data_ptr()
         transformer_expected = pipeline.transformer.weight.detach().clone()
-        actual = pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
-        expected = torch.tensor([[[4.0], [5.0]]], dtype=torch.bfloat16)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         runtime = pipeline.offloader.offload_pipeline
+        if enabled and stages != ["transformer"]:
+            assert runtime is not None
+            saved_error, stream = saved_request_error
+            future: Future[None] = Future()
+            future.set_exception(saved_error)
+
+            def reject_registration(
+                module: torch.nn.Module, name: str, parameter: torch.nn.Parameter
+            ) -> None:
+                del name
+                target = (
+                    module is pipeline.transformer and parameter.data_ptr() != transformer_pointer
+                    if stages == [["transformer", "text_encoder"]]
+                    else isinstance(module, _CheckpointTextEncoder) and not module.fused
+                )
+                if target and parameter.is_pinned():
+                    assert not runtime.components["text_encoder"].weight.is_pinned()
+                    future.result()
+
+            hook = torch.nn.modules.module.register_module_parameter_registration_hook(
+                reject_registration
+            )
+            try:
+                with (
+                    _pinned_encoder_handoff(monkeypatch, pipeline, release=True),
+                    pytest.raises(ValueError, match="earlier request failed"),
+                ):
+                    pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+            finally:
+                hook.remove()
+            assert pipeline.text_encoder.fused
+            assert runtime.components["text_encoder"] is pipeline.text_encoder
+            assert pipeline.transformer.weight.data_ptr() == transformer_pointer
+            assert next(stream) == "caller diagnostic"
+        with _pinned_encoder_handoff(
+            monkeypatch, pipeline, release=enabled and stages != ["transformer"]
+        ):
+            actual = pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+        text_expected = torch.tensor([[[4.0], [5.0]]], dtype=torch.bfloat16)
+        torch.testing.assert_close(actual, text_expected + 1, rtol=0, atol=0)
         if runtime is not None:
             runtime.cleanup()
-        if stages == [["text_encoder", "transformer"]]:
+        if stages == [["transformer", "text_encoder"]]:
             assert pipeline.transformer.weight.untyped_storage().nbytes() == (
                 pipeline.transformer.weight.numel() * pipeline.transformer.weight.element_size()
             )
@@ -228,7 +355,7 @@ def test_offloaded_fused_text_encoder_switches_to_vision_checkpoint(
             pipeline.transformer.weight, transformer_expected, rtol=0, atol=0
         )
         torch.testing.assert_close(
-            pipeline._encode_text_tokens([1, 2], {}), expected, rtol=0, atol=0
+            pipeline._encode_text_tokens([1, 2], {}), text_expected, rtol=0, atol=0
         )
         assert not pipeline.text_encoder.fused
         if runtime is not None:
@@ -239,7 +366,6 @@ def test_offloaded_fused_text_encoder_switches_to_vision_checkpoint(
     "failure,enabled,stages",
     [
         ("load", True, None),
-        ("encode", True, None),
         ("encode", True, [["text_encoder", "transformer"]]),
         ("encode", False, None),
         ("interrupt", True, None),
@@ -256,13 +382,31 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
     with _checkpoint_text_pipeline(monkeypatch, offload, failure=failure) as (pipeline, _):
         original = pipeline.text_encoder
         transformer_pointer = pipeline.transformer.weight.data_ptr()
-        runtime = pipeline.offloader.offload_pipeline
-        capacity = runtime.manager.gpu_arena.numel() if enabled else None
+        execution_device = torch.device("meta")
+        placement = execution_device
+        if failure == "interrupt":
+            pipeline._device = execution_device
+
+            def move_original(device: torch.device | str) -> _CheckpointTextEncoder:
+                nonlocal placement
+                placement = torch.device(device)
+                return original
+
+            monkeypatch.setattr(original, "to", move_original)
         assert original.fused
-        error_class = KeyboardInterrupt if failure == "interrupt" else RuntimeError
-        with pytest.raises(error_class, match="checkpoint .* failed"):
+        error_class = _InjectedInterrupt if failure == "interrupt" else RuntimeError
+        cache_check = (
+            _pinned_encoder_handoff(monkeypatch, pipeline, release=failure == "encode")
+            if enabled and failure != "interrupt"
+            else nullcontext()
+        )
+        with cache_check, pytest.raises(error_class, match="checkpoint .* failed"):
             pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
         assert pipeline.text_encoder is original
+        assert pipeline.transformer.weight.data_ptr() == transformer_pointer
+        if failure == "interrupt":
+            assert placement == (torch.device("cpu") if enabled else execution_device)
+            pipeline._device = torch.device("cpu")
         expected = torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16)
         torch.testing.assert_close(
             pipeline._encode_text_tokens([1, 2], {}), expected, rtol=0, atol=0
@@ -271,7 +415,6 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
             assert pipeline.offloader.offload_pipeline.components["text_encoder"] is original
             pipeline.offloader.offload_pipeline.cleanup()
             assert pipeline.transformer.weight.data_ptr() == transformer_pointer
-            assert runtime.manager.gpu_arena.numel() == capacity
 
 
 def test_fused_text_encoder_setup_interruption_restores_next_request(
@@ -282,18 +425,17 @@ def test_fused_text_encoder_setup_interruption_restores_next_request(
         original = pipeline.text_encoder
         runtime = pipeline.offloader.offload_pipeline
         layout = runtime.manager.layouts["text_encoder"]
-        capacity = runtime.manager.gpu_arena.numel()
 
-        def interrupt_setup(frame: FrameType, event: str, arg: object):
+        def interrupt_setup(frame: FrameType, event: str, arg: object) -> Callable[..., object]:
             del frame, arg
             if event == "line" and runtime.manager.layouts["text_encoder"] is not layout:
-                raise KeyboardInterrupt("checkpoint setup interrupted")
+                raise _InjectedInterrupt("checkpoint setup interrupted")
             return interrupt_setup
 
         previous_trace = sys.gettrace()
         try:
             sys.settrace(interrupt_setup)
-            with pytest.raises(KeyboardInterrupt, match="checkpoint setup interrupted"):
+            with pytest.raises(_InjectedInterrupt, match="checkpoint setup interrupted"):
                 pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
         finally:
             sys.settrace(previous_trace)
@@ -308,7 +450,6 @@ def test_fused_text_encoder_setup_interruption_restores_next_request(
         assert original.weight.untyped_storage().data_ptr() == (
             runtime.manager.gpu_arena.untyped_storage().data_ptr()
         )
-        assert runtime.manager.gpu_arena.numel() == capacity
 
 
 def test_fused_text_encoder_handoff_interruption_keeps_committed_encoder(
@@ -324,10 +465,10 @@ def test_fused_text_encoder_handoff_interruption_keeps_committed_encoder(
         def interrupt_handoff(name: str, component: torch.nn.Module) -> Iterator[None]:
             with replace(name, component):
                 yield
-            raise KeyboardInterrupt("checkpoint handoff interrupted")
+            raise _InjectedInterrupt("checkpoint handoff interrupted")
 
         monkeypatch.setattr(pipeline.offloader, "replacing_component", interrupt_handoff)
-        with pytest.raises(KeyboardInterrupt, match="checkpoint handoff interrupted"):
+        with pytest.raises(_InjectedInterrupt, match="checkpoint handoff interrupted"):
             pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
         selected = runtime.components["text_encoder"]
         assert selected is not original
@@ -345,8 +486,10 @@ def test_fused_text_encoder_handoff_interruption_keeps_committed_encoder(
 
 
 @pytest.mark.parametrize("failure", ["embedding", "wrapped", "saved_cause", "active_replay"])
-def test_fused_text_encoder_forward_failure_releases_rejected_arena(
-    monkeypatch: pytest.MonkeyPatch, failure: str
+def test_fused_text_encoder_forward_failure_restores_memory_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    saved_request_error: tuple[ValueError, Iterator[ValueError | str]],
 ) -> None:
     stages = ["transformer"] if failure == "saved_cause" else ["text_encoder"]
     offload = CpuOffloadConfig(enable=True, stages=stages, pin_memory=False)
@@ -358,17 +501,7 @@ def test_fused_text_encoder_forward_failure_releases_rejected_arena(
         arenas = [(StorageWeakRef(manager.gpu_arena.untyped_storage()), capacity)]
         allocate = manager._allocate_gpu_arena
 
-        def requests() -> Iterator[ValueError | str]:
-            diagnostic = "caller diagnostic"
-            try:
-                raise ValueError("earlier request failed")
-            except ValueError as error:
-                yield error
-            yield diagnostic
-
-        stream = requests()
-        saved_error = next(stream)
-        assert isinstance(saved_error, ValueError)
+        saved_error, stream = saved_request_error
         original_traceback = saved_error.__traceback__
         future: Future[None] = Future()
         future.set_exception(saved_error)
@@ -400,6 +533,18 @@ def test_fused_text_encoder_forward_failure_releases_rejected_arena(
             return arena
 
         monkeypatch.setattr(manager, "_allocate_gpu_arena", allocate_with_budget)
+        encode = original.encode
+
+        def encode_with_budget(input_ids: torch.Tensor) -> torch.Tensor:
+            output = encode(input_ids)
+            allocate_with_budget(output.numel() * output.element_size())
+            return output
+
+        monkeypatch.setattr(original, "encode", encode_with_budget)
+        expected = torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            pipeline._encode_text_tokens([1, 2], {}), expected, rtol=0, atol=0
+        )
         monkeypatch.setattr(
             family_pipeline.Qwen3VLForConditionalGeneration,
             "from_pretrained",
@@ -426,37 +571,36 @@ def test_fused_text_encoder_forward_failure_releases_rejected_arena(
                 pipeline._encode_text_tokens([16], {"pixel_values": torch.ones(1)})
             return raised.value
 
-        try:
-            if failure == "active_replay":
-                try:
-                    raise saved_error
-                except ValueError:
-                    forward_error = capture_failure()
-            else:
+        if failure == "active_replay":
+            try:
+                raise saved_error
+            except ValueError:
                 forward_error = capture_failure()
-            if failure in {"wrapped", "saved_cause"}:
-                cause_type = IndexError if failure == "wrapped" else ValueError
-                assert isinstance(forward_error.__cause__, cause_type)
-            traceback = saved_error.__traceback__
-            while traceback is not None and traceback is not original_traceback:
-                traceback = traceback.tb_next
-            assert traceback is original_traceback
-            assert next(stream) == "caller diagnostic"
-            assert manager.gpu_arena.numel() == capacity
-            assert runtime.components["text_encoder"] is pipeline.text_encoder is original
-            torch.testing.assert_close(
-                pipeline._encode_text_tokens([1, 2], {}),
-                torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16),
-                rtol=0,
-                atol=0,
-            )
-        finally:
-            stream.close()
+        else:
+            forward_error = capture_failure()
+        if failure in {"wrapped", "saved_cause"}:
+            cause_type = IndexError if failure == "wrapped" else ValueError
+            assert isinstance(forward_error.__cause__, cause_type)
+        traceback = saved_error.__traceback__
+        while traceback is not None and traceback is not original_traceback:
+            traceback = traceback.tb_next
+        assert traceback is original_traceback
+        assert next(stream) == "caller diagnostic"
+        assert runtime.components["text_encoder"] is pipeline.text_encoder is original
+        torch.testing.assert_close(
+            pipeline._encode_text_tokens([1, 2], {}),
+            expected,
+            rtol=0,
+            atol=0,
+        )
+        assert sum(size for storage, size in arenas if not storage.expired()) <= capacity
 
 
 @pytest.mark.parametrize("stages", [["transformer"], []])
 def test_fused_text_encoder_failure_preserves_caller_and_placement(
-    monkeypatch: pytest.MonkeyPatch, stages: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    stages: list[str],
+    saved_request_error: tuple[ValueError, Iterator[ValueError | str]],
 ) -> None:
     offload = CpuOffloadConfig(enable=True, stages=stages, pin_memory=False)
     with _checkpoint_text_pipeline(monkeypatch, offload) as (pipeline, _):
@@ -472,6 +616,8 @@ def test_fused_text_encoder_failure_preserves_caller_and_placement(
                 self.weight = torch.nn.Parameter(torch.ones(16, 64))
                 nonlocal rejected_storage
                 rejected_storage = StorageWeakRef(self.weight.untyped_storage())
+                if not stages:
+                    raise RuntimeError("checkpoint loading failed")
 
             def to(self, device: torch.device | str) -> "FailingEncoder":
                 nonlocal rejected_storage
@@ -504,36 +650,25 @@ def test_fused_text_encoder_failure_preserves_caller_and_placement(
             lambda *args, **kwargs: FailingEncoder(),
         )
 
-        def requests() -> Iterator[ValueError | str]:
-            diagnostic = "caller diagnostic"
-            try:
-                raise ValueError("earlier request failed")
-            except ValueError as error:
-                yield error
-                yield diagnostic
-
-        stream = requests()
-        caller_error = next(stream)
-        assert isinstance(caller_error, ValueError)
+        caller_error, stream = saved_request_error
         try:
-            try:
-                raise caller_error
-            except ValueError:
-                with pytest.raises(RuntimeError, match="checkpoint forward failed") as raised:
-                    pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+            raise caller_error
+        except ValueError:
+            message = "checkpoint forward failed" if stages else "checkpoint loading failed"
+            with pytest.raises(RuntimeError, match=message) as raised:
+                pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
+        if stages:
             assert isinstance(raised.value.__cause__, IndexError)
-            assert next(stream) == "caller diagnostic"
-            assert placement == execution_device
-            assert pipeline.text_encoder is original
-            pipeline._device = torch.device("cpu")
-            torch.testing.assert_close(
-                pipeline._encode_text_tokens([1, 2], {}),
-                torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16),
-                rtol=0,
-                atol=0,
-            )
-        finally:
-            stream.close()
+        assert next(stream) == "caller diagnostic"
+        assert placement == execution_device
+        assert pipeline.text_encoder is original
+        pipeline._device = torch.device("cpu")
+        torch.testing.assert_close(
+            pipeline._encode_text_tokens([1, 2], {}),
+            torch.tensor([[[2.0], [3.0]]], dtype=torch.bfloat16),
+            rtol=0,
+            atol=0,
+        )
 
 
 @pytest.mark.parametrize("has_text_encoder", [False, True])
