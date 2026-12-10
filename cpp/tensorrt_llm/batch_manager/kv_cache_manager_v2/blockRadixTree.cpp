@@ -159,7 +159,7 @@ Hasher& Hasher::update(TokenIdExt const* tokens, size_t count, bool knownNoDiges
 
     if (knownNoDigest)
     {
-        KVCM2_CHECK_DEBUG(std::none_of(tokens, end, [](TokenIdExt const& t) { return t.isDigest(); }));
+        TLLM_CHECK_DEBUG(std::none_of(tokens, end, [](TokenIdExt const& t) { return t.isDigest(); }));
         writeNormalRun(tokens, end);
         return *this;
     }
@@ -265,7 +265,7 @@ SharedPtr<Block> NodeBase::detachNext(BlockKey const& blockKey)
     }
 
     auto block = it->second;
-    KVCM2_CHECK_DEBUG(block->next.empty()); // Subtrees are detached leaf-first by removeSubtree().
+    TLLM_CHECK_DEBUG(block->next.empty()); // Subtrees are detached leaf-first by removeSubtree().
     block->prev = nullptr;
     block->root = nullptr;
     next.erase(it);
@@ -331,7 +331,7 @@ Block::Block(BlockKey k, std::vector<TokenIdExt> toks, NodeBase* prevNode)
     // compiled out in release: this re-hashes (exactly the recomputation the param
     // exists to avoid). knownNoDigest=false lets makeKey's update() scan for digests
     // itself — correct regardless of content, so no separate scan is needed here.
-    KVCM2_CHECK_DEBUG(k == Block::makeKey(prevNode->key, tokens.data(), tokens.size(), /*knownNoDigest=*/false));
+    TLLM_CHECK_DEBUG(k == Block::makeKey(prevNode->key, tokens.data(), tokens.size(), /*knownNoDigest=*/false));
 
     if (eventSink != nullptr && eventSink->needsTokenDigestContext())
     {
@@ -359,7 +359,7 @@ LifeCycleId RootBlock::numLifeCycles() const noexcept
 
 int Block::tokensPerBlock() const noexcept
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(prev, "Block must have a prev");
+    TLLM_CHECK_DEBUG_WITH_INFO(prev, "Block must have a prev");
     // Mirrors Python: prev.tokens_per_block if isinstance(prev, RootBlock) else len(prev.tokens)
     if (prev->type() == Type::kROOT_BLOCK)
         return prev->tokensPerBlock();
@@ -377,7 +377,7 @@ void Block::releasePages()
         auto const page = storage[lcIdx];
         if (page != nullptr)
         {
-            KVCM2_CHECK_DEBUG(page->block == this);
+            TLLM_CHECK_DEBUG(page->block == this);
             unlinkPage(lcIdx);
             if (page->status() == PageStatus::DROPPABLE && page->scheduledForEviction())
             {
@@ -430,7 +430,7 @@ bool Block::canReplacePage(LifeCycleId lcIdx, int numTokensInBlock) const
 
 void Block::replacePage(LifeCycleId lcIdx, CommittedPage* page)
 {
-    KVCM2_CHECK_DEBUG(canReplacePage(lcIdx, page->numTokensInBlock));
+    TLLM_CHECK_DEBUG(canReplacePage(lcIdx, page->numTokensInBlock));
     // Unlink first: excludeFromEviction() below may drop the eviction list's last
     // reference and destroy the page, so the slot must already be empty.
     auto* existing = unlinkPage(lcIdx);
@@ -445,7 +445,7 @@ void Block::replacePage(LifeCycleId lcIdx, CommittedPage* page)
 
 void Block::adoptPagesFrom(Block& other)
 {
-    KVCM2_CHECK_DEBUG(other.ordinal() == ordinal());
+    TLLM_CHECK_DEBUG(other.ordinal() == ordinal());
     for (LifeCycleId lcIdx{0}; lcIdx < storage.size(); ++lcIdx)
     {
         auto* page = other.getPage(lcIdx);
@@ -477,7 +477,7 @@ std::vector<SharedPtr<Block>> Block::clearStaleBlocksAfterPageUnlink(
     Block& block, LifeCycleId lcIdx, LifeCycle const& lc)
 {
     std::vector<SharedPtr<Block>> detachedBlocks;
-    KVCM2_CHECK_DEBUG(block.storage.at(lcIdx) == nullptr);
+    TLLM_CHECK_DEBUG(block.storage.at(lcIdx) == nullptr);
     if (block.isOrphan())
     {
         return detachedBlocks;
@@ -515,7 +515,7 @@ std::vector<SharedPtr<Block>> Block::clearStaleBlocksAfterPageUnlink(
         if (prevNode)
         {
             auto detached = prevNode->detachNext(currKey); // may destroy curr
-            KVCM2_CHECK_DEBUG(detached && detached.get() == curr);
+            TLLM_CHECK_DEBUG(detached && detached.get() == curr);
             detachedBlocks.push_back(std::move(detached));
         }
         // Walk up only through Block nodes; stop at RootBlock.
@@ -526,11 +526,11 @@ std::vector<SharedPtr<Block>> Block::clearStaleBlocksAfterPageUnlink(
 
 SharedPtr<Block> getExistingBlock(NodeBase* prev, BlockKey const& key, TokenIdExt const* tokens, size_t numTokens)
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
+    TLLM_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
 
     // Only a full block may be a parent; that is also why returning a covering sibling
     // below is safe, since only partial blocks can be covered and never become parents.
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         prev->type() != NodeBase::Type::kBLOCK || static_cast<Block*>(prev)->isFull(), "prev must be a full block");
 
     auto& prevNext = prev->next;
@@ -563,10 +563,10 @@ SharedPtr<Block> getExistingBlock(NodeBase* prev, BlockKey const& key, TokenIdEx
 
 void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
-    KVCM2_CHECK_DEBUG(block);
+    TLLM_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
+    TLLM_CHECK_DEBUG(block);
     // Precondition: nothing in the tree supersedes this block, so we cannot shadow a sibling.
-    KVCM2_CHECK_DEBUG(getExistingBlock(prev, block->key, block->tokens.data(), block->tokens.size()) == nullptr);
+    TLLM_CHECK_DEBUG(getExistingBlock(prev, block->key, block->tokens.data(), block->tokens.size()) == nullptr);
 
     auto& prevNext = prev->next;
     auto const& tokens = block->tokens;
@@ -583,20 +583,20 @@ void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
         if (sibling->tokens.size() < tokens.size()
             && isPrefix(sibling->tokens.data(), sibling->tokens.size(), tokens.data(), tokens.size()))
         {
-            KVCM2_CHECK_DEBUG(!sibling->isFull() && sibling->key == k && sibling->next.empty());
+            TLLM_CHECK_DEBUG(!sibling->isFull() && sibling->key == k && sibling->next.empty());
             toRemove.push_back(k);
         }
     }
     // Two covered siblings would be prefixes of each other; the insertion logic
     // would already have replaced the shorter one.
-    KVCM2_CHECK_DEBUG(toRemove.size() <= 1);
+    TLLM_CHECK_DEBUG(toRemove.size() <= 1);
 
     // Redundant for a freshly constructed block; the re-attach path needs it to restore
     // the link the prune walk cleared.
     block->prev = prev;
     block->root
         = prev->type() == NodeBase::Type::kROOT_BLOCK ? static_cast<RootBlock*>(prev) : static_cast<Block*>(prev)->root;
-    KVCM2_CHECK_DEBUG(block->root != nullptr);
+    TLLM_CHECK_DEBUG(block->root != nullptr);
     // Keep the parent attached while covered children are replaced. Adding the replacement
     // first prevents detachNext() from pruning an emptied RootBlock out of the tree.
     prevNext[block->key] = block;
@@ -604,15 +604,15 @@ void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
     for (auto const& k : toRemove)
     {
         auto erasedBlock = prev->detachNext(k);
-        KVCM2_CHECK_DEBUG(erasedBlock);
+        TLLM_CHECK_DEBUG(erasedBlock);
         block->adoptPagesFrom(*erasedBlock);
-        KVCM2_CHECK_DEBUG_WITH_INFO(erasedBlock->isOrphan(), "erased sibling must be orphan after removal");
+        TLLM_CHECK_DEBUG_WITH_INFO(erasedBlock->isOrphan(), "erased sibling must be orphan after removal");
     }
 }
 
 SharedPtr<Block> addOrGetExistingBlock(NodeBase* prev, std::vector<TokenIdExt> tokens, bool knownNoDigest, bool* isNew)
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
+    TLLM_CHECK_DEBUG_WITH_INFO(prev, "prev must not be null");
 
     BlockKey const newKey = Block::makeKey(prev->key, tokens.data(), tokens.size(), knownNoDigest);
 
@@ -635,7 +635,7 @@ SharedPtr<Block> addOrGetExistingBlock(NodeBase* prev, std::vector<TokenIdExt> t
 
 SharedPtr<Block> attachOrGetExistingBlock(NodeBase* prev, SharedPtr<Block> block, bool* attached)
 {
-    KVCM2_CHECK_DEBUG(block);
+    TLLM_CHECK_DEBUG(block);
 
     if (auto existing = getExistingBlock(prev, block->key, block->tokens.data(), block->tokens.size()))
     {
@@ -682,7 +682,7 @@ SharedPtr<Block> removeSubtree(Block& root)
             NodeBase* parent = current->prev;
             BlockKey const currentKey = current->key;
             auto detached = parent->detachNext(currentKey);
-            KVCM2_CHECK_DEBUG(detached && detached.get() == current);
+            TLLM_CHECK_DEBUG(detached && detached.get() == current);
             (void) detached;
 
             if (current == &root)
@@ -691,11 +691,11 @@ SharedPtr<Block> removeSubtree(Block& root)
                 break;
             }
 
-            KVCM2_CHECK_DEBUG(parent->type() == NodeBase::Type::kBLOCK);
+            TLLM_CHECK_DEBUG(parent->type() == NodeBase::Type::kBLOCK);
             current = static_cast<Block*>(parent);
         }
     }
-    KVCM2_CHECK_DEBUG(detachedRoot);
+    TLLM_CHECK_DEBUG(detachedRoot);
     return detachedRoot;
 }
 
@@ -973,7 +973,7 @@ std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
     std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, int alignment) const
 {
     // All blocks except the last must be fully matched (mirrors Python: matched[:-1]).
-    KVCM2_CHECK_DEBUG(matched.size() <= 1
+    TLLM_CHECK_DEBUG(matched.size() <= 1
         || std::all_of(matched.begin(), matched.end() - 1,
             [this](auto const& m) { return m.numMatchedTokens == mTokensPerBlock; }));
 
@@ -1152,7 +1152,7 @@ void BlockRadixTree::clear()
             removeSubtree(*root->next.begin()->second);
         }
     }
-    KVCM2_CHECK_DEBUG(mRoots.size() == mPendingRootErases.size());
+    TLLM_CHECK_DEBUG(mRoots.size() == mPendingRootErases.size());
     mRoots.clear();
     mPendingRootErases.clear();
     if (mEventSink)

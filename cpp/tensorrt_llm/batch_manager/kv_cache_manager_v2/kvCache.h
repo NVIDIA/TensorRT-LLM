@@ -620,7 +620,7 @@ public:
         }
         else
         {
-            KVCM2_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
+            TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
         }
         mCudaStream = stream;
     }
@@ -631,7 +631,7 @@ public:
     // Sets mFinishEvent on construction, clears it on destruction (= Python's finally).
     [[nodiscard]] auto recordEventScope()
     {
-        KVCM2_CHECK_DEBUG(!mFinishEvent.has_value());
+        TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
         // When mCudaStream is nullopt the cache was never resumed — no GPU work
         // was performed, so no CUDA event synchronization is needed.  Blocks only
         // contain PageHolders (not SharedPageLocks) whose destructors do not read

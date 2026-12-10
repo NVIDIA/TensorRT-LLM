@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,15 +19,7 @@
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/tllmException.h"
 
-TRTLLM_NAMESPACE_BEGIN
-
-class DebugConfig
-{
-public:
-    static bool isCheckDebugEnabled();
-};
-
-TRTLLM_NAMESPACE_END
+#include <cstdlib>
 
 #if defined(_WIN32)
 #define TLLM_LIKELY(x) (__assume((x) == 1), (x))
@@ -36,6 +28,42 @@ TRTLLM_NAMESPACE_END
 #define TLLM_LIKELY(x) __builtin_expect((x), 1)
 #define TLLM_UNLIKELY(x) __builtin_expect((x), 0)
 #endif
+
+TRTLLM_NAMESPACE_BEGIN
+
+class DebugConfig
+{
+public:
+    //! Return whether TLLM_DEBUG_MODE=1 is active.
+    //! Initialized once via C++17 inline static const (ordered before any subsequent
+    //! dynamic initializer in every TU that includes this header, avoiding SIOF) so
+    //! hot TLLM_CHECK_DEBUG* gates compile to a single hoistable const-bool load
+    //! with no out-of-line call or link dependency.
+    static bool isCheckDebugEnabled() noexcept
+    {
+        return kCheckDebugEnabled;
+    }
+
+private:
+    static bool initCheckDebugEnabled() noexcept
+    {
+#if defined(_MSC_VER)
+        char* debugEnabled = nullptr;
+        size_t len = 0;
+        bool const enabled = (_dupenv_s(&debugEnabled, &len, "TLLM_DEBUG_MODE") == 0 && debugEnabled != nullptr
+            && debugEnabled[0] == '1');
+        std::free(debugEnabled);
+        return enabled;
+#else
+        auto const* const debugEnabled = std::getenv("TLLM_DEBUG_MODE");
+        return debugEnabled != nullptr && debugEnabled[0] == '1';
+#endif
+    }
+
+    static inline bool const kCheckDebugEnabled = initCheckDebugEnabled();
+};
+
+TRTLLM_NAMESPACE_END
 
 #define TLLM_CHECK(val)                                                                                                \
     do                                                                                                                 \

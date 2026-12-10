@@ -40,7 +40,6 @@
 
 #pragma once
 
-#include "kv_cache_manager_v2/utils/checkDebug.h"
 #include "kv_cache_manager_v2/utils/smallObjectPool.h"
 #include "tensorrt_llm/common/assert.h"
 #include <atomic>
@@ -592,14 +591,14 @@ public:
     SharedPtr<T> sharedFromThis()
     {
         auto sp = mWeakThis.lock();
-        KVCM2_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
+        TLLM_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
         return sp;
     }
 
     SharedPtr<T const> sharedFromThis() const
     {
         auto sp = mWeakThis.lock();
-        KVCM2_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
+        TLLM_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
         // Convert SharedPtr<T> to SharedPtr<T const> via the converting constructor.
         return sp;
     }

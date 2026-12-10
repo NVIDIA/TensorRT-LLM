@@ -35,7 +35,7 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 NodeRef LRUEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(!page->nodeRef.has_value(), "page must not already be scheduled for eviction");
+    TLLM_CHECK_DEBUG_WITH_INFO(!page->nodeRef.has_value(), "page must not already be scheduled for eviction");
     if (evictFirst)
     {
         mQueue.push_front(std::move(page));
@@ -52,7 +52,7 @@ NodeRef LRUEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 
 SharedPtr<Page> LRUEvictionPolicy::pop()
 {
-    KVCM2_CHECK_DEBUG(!mQueue.empty());
+    TLLM_CHECK_DEBUG(!mQueue.empty());
     auto page = mQueue.front();
     mQueue.pop_front();
     return page;
@@ -61,7 +61,7 @@ SharedPtr<Page> LRUEvictionPolicy::pop()
 SharedPtr<Page> LRUEvictionPolicy::remove(NodeRef node)
 {
     auto page = *node;
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         page->nodeRef.has_value() && page->nodeRef.value() == node, "node's page must reference this node");
     mQueue.erase(node);
     return page;
@@ -100,7 +100,7 @@ NodeRef PrioritizedEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 
 SharedPtr<Page> PrioritizedEvictionPolicy::pop()
 {
-    KVCM2_CHECK_DEBUG(!mPolicies.empty());
+    TLLM_CHECK_DEBUG(!mPolicies.empty());
     // Lowest priority key evicted first (std::map iterates in ascending key order)
     auto it = mPolicies.begin();
     auto page = it->second.pop();
@@ -117,7 +117,7 @@ SharedPtr<Page> PrioritizedEvictionPolicy::remove(NodeRef node)
     auto page = *node;
     Priority p = page->priority();
     auto it = mPolicies.find(p);
-    KVCM2_CHECK_DEBUG(it != mPolicies.end());
+    TLLM_CHECK_DEBUG(it != mPolicies.end());
     it->second.remove(node);
     if (it->second.empty())
     {
@@ -165,7 +165,7 @@ PerLevelEvictionController::PerLevelEvictionController(
             numPoolGroups = g + 1;
     }
     // Pool group indices must be contiguous 0..N-1.
-    KVCM2_CHECK_DEBUG(numPoolGroups
+    TLLM_CHECK_DEBUG(numPoolGroups
         == PoolGroupIndex{
             static_cast<int>(std::set<PoolGroupIndex>(mLifeCycleGrouping.begin(), mLifeCycleGrouping.end()).size())});
     mPolicies.resize(numPoolGroups);
@@ -186,18 +186,18 @@ PrioritizedEvictionPolicy& PerLevelEvictionController::getPolicy(LifeCycleId lcI
 
 void PerLevelEvictionController::scheduleForEviction(Page& page, bool evictFirst)
 {
-    KVCM2_CHECK_DEBUG(page.nodeRef == std::nullopt);
-    KVCM2_CHECK_DEBUG(page.cacheLevel == mCacheLevel);
+    TLLM_CHECK_DEBUG(page.nodeRef == std::nullopt);
+    TLLM_CHECK_DEBUG(page.cacheLevel == mCacheLevel);
     auto sharedPage = page.sharedFromThis();
     NodeRef ref = getPolicy(page.lifeCycle).push(sharedPage, evictFirst);
     page.nodeRef = ref;
-    KVCM2_CHECK_DEBUG_WITH_INFO(*ref == sharedPage, "stored iterator must dereference to this page");
+    TLLM_CHECK_DEBUG_WITH_INFO(*ref == sharedPage, "stored iterator must dereference to this page");
 }
 
 TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionController::evict(
     TypedVec<PoolGroupIndex, SlotCount> const& minNumPages, std::optional<LocalityDomainId> localityDomainId)
 {
-    KVCM2_CHECK_DEBUG(minNumPages.size() == numPoolGroups());
+    TLLM_CHECK_DEBUG(minNumPages.size() == numPoolGroups());
 
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> ret(numPoolGroups());
 
@@ -224,7 +224,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
                 while (slotCountValueFromSize(candidates.size()) < count)
                 {
                     auto const* candidate = gen();
-                    KVCM2_CHECK_DEBUG(candidate != nullptr);
+                    TLLM_CHECK_DEBUG(candidate != nullptr);
                     if ((*candidate)->localityDomainId() == localityDomainId)
                     {
                         candidates.push_back(*candidate);
@@ -263,11 +263,11 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
         throw;
     }
 
-    KVCM2_CHECK_DEBUG_WITH_INFO(std::all_of(ret.begin(), ret.end(),
-                                    [this](auto const& group) {
-                                        return std::all_of(group.begin(), group.end(),
-                                            [this](auto const& p) { return p->cacheLevel == mCacheLevel; });
-                                    }),
+    TLLM_CHECK_DEBUG_WITH_INFO(std::all_of(ret.begin(), ret.end(),
+                                   [this](auto const& group) {
+                                       return std::all_of(group.begin(), group.end(),
+                                           [this](auto const& p) { return p->cacheLevel == mCacheLevel; });
+                                   }),
         "Corrupted eviction controller");
 
     return ret;
@@ -276,7 +276,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
 void PerLevelEvictionController::remove(NodeRef node)
 {
     auto page = *node;
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         page->nodeRef.has_value() && page->nodeRef.value() == node, "page's nodeRef must match the node being removed");
     getPolicy(page->lifeCycle).remove(node);
     page->nodeRef = std::nullopt;

@@ -141,7 +141,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
     mManager->registerKvCache(this);
     mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 }
 
 KvCache::~KvCache()
@@ -175,7 +175,7 @@ KvCache::~KvCache()
 
 CUstream KvCache::cudaStream() const
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
+    TLLM_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
     return *mCudaStream;
 }
 
@@ -295,7 +295,7 @@ void KvCache::_collectReuseCandidates(
                 {
                     auto const& block = mBlocks[ordinal].treeBlock;
                     auto* page = block->getPage(lc);
-                    KVCM2_CHECK_DEBUG(page && !block->isOrphan() && page->numTokensInBlock > 0);
+                    TLLM_CHECK_DEBUG(page && !block->isOrphan() && page->numTokensInBlock > 0);
                     mOptionalCandidates[lc].emplace_back(ordinal, page->hold());
                 }
             }
@@ -434,7 +434,7 @@ void KvCache::_selectOptionalGroups(std::map<LifeCycleId, int> const& endpoints)
             candidates.end());
         for (auto const& [ordinal, holder] : candidates)
         {
-            KVCM2_CHECK_DEBUG(dynamicPointerCast<CommittedPage>(holder->page)->numTokensInBlock
+            TLLM_CHECK_DEBUG(dynamicPointerCast<CommittedPage>(holder->page)->numTokensInBlock
                 >= std::min(mTokensPerBlock, endpoint - ordinal.value() * mTokensPerBlock));
             if (newlySelected)
             {
@@ -522,7 +522,7 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
                 bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
                 if (isNull && mNeverResumed && _recoversGroup(lcId))
                     continue;
-                KVCM2_CHECK_DEBUG(!isNull);
+                TLLM_CHECK_DEBUG(!isNull);
                 if (!isNull)
                     result.push_back({ord, bi, lcId});
             }
@@ -541,7 +541,7 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
                 bool const isScratch = blockPageIsNull(block.pages[bi][lcId]);
                 if (isScratch && mNeverResumed && _recoversGroup(lcId))
                     continue; // Recovery writes are allocated after source activation.
-                KVCM2_CHECK_DEBUG(!isScratch || scratchRange.contains(ord));
+                TLLM_CHECK_DEBUG(!isScratch || scratchRange.contains(ord));
                 if (!isScratch)
                     result.push_back({ord, bi, lcId});
             }
@@ -554,7 +554,7 @@ SharedPtr<Page> KvCache::_page(BlockOrdinal ordinal, BeamIndex beamIdx, LifeCycl
 {
     bool const isSsm = ordinal == kBadBlockOrdinal;
 
-    KVCM2_CHECK_DEBUG((mManager->lifeCycles().isSsm(lcId)) == isSsm);
+    TLLM_CHECK_DEBUG((mManager->lifeCycles().isSsm(lcId)) == isSsm);
     auto const& blockPage = isSsm ? mSsmBlocks.at(beamIdx).at(lcId) : mBlocks.at(ordinal).pages.at(beamIdx).at(lcId);
     return blockPageGetPage(blockPage);
 }
@@ -571,8 +571,8 @@ std::optional<int> KvCache::maxInputLength() const
 
 void KvCache::activate()
 {
-    KVCM2_CHECK_DEBUG(mStatus == Status::SUSPENDED);
-    KVCM2_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "cuda_stream must be set before activate()");
+    TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED);
+    TLLM_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "cuda_stream must be set before activate()");
 
     mFinishEvent.reset();
     mFinishEventStream.reset();
@@ -642,7 +642,7 @@ void KvCache::activate()
             }
         }
         auto const& holder = std::get<SharedPtr<PageHolder>>(pageSlot(i));
-        KVCM2_CHECK_DEBUG(holder);
+        TLLM_CHECK_DEBUG(holder);
         targets.push_back({holder->page, ap.beamIdx, ap.ordinal, ap.lcId});
     }
 
@@ -651,7 +651,7 @@ void KvCache::activate()
         size_t idx = 0;
         for (auto& t : targets)
         {
-            KVCM2_CHECK_DEBUG(t.page == locks[idx].page());
+            TLLM_CHECK_DEBUG(t.page == locks[idx].page());
             BeamIndex bi = t.beamIndex;
             LifeCycleId lc = t.lifeCycle;
             if (t.ordinal == kBadBlockOrdinal)
@@ -678,7 +678,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         _setCudaStream(*stream);
     }
     TLLM_CHECK_WITH_INFO(mCudaStream.has_value(), "cuda_stream is never set");
-    KVCM2_CHECK_DEBUG(!mFinishEvent.has_value());
+    TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
 
     auto const apiLock = mManager->lockExclusive();
     if (mNeverResumed)
@@ -766,7 +766,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     // Compute scratch slot deltas UNCONDITIONALLY (mirrors Python: _take_excess_scratch_slots
     // is called outside _never_resumed).
     auto [excessScratch, scratchDeltaCounts, scratchRanges] = _takeExcessScratchSlots(mCapacity, mHistoryLength);
-    KVCM2_CHECK_DEBUG(excessScratch.size() == numLc
+    TLLM_CHECK_DEBUG(excessScratch.size() == numLc
         && std::all_of(excessScratch.begin(), excessScratch.end(), [](auto const& s) { return s.empty(); }));
 
     TypedVec<LifeCycleId, SlotCount> numSlotsNeeded(numLc, 0);
@@ -783,7 +783,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     };
     if (mNeverResumed)
     {
-        KVCM2_CHECK_DEBUG(mBeamWidth == BeamIndex{1});
+        TLLM_CHECK_DEBUG(mBeamWidth == BeamIndex{1});
         hasPartial = numCommittedTokens() % mTokensPerBlock != 0;
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
@@ -831,7 +831,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     // Add scratch slot needs UNCONDITIONALLY (mirrors Python: delta loop is outside _never_resumed).
     for (LifeCycleId lc{0}; lc < numLc; ++lc)
     {
-        KVCM2_CHECK_DEBUG(scratchDeltaCounts[lc] >= 0);
+        TLLM_CHECK_DEBUG(scratchDeltaCounts[lc] >= 0);
         numSlotsNeeded[lc] += scratchDeltaCounts[lc];
     }
 
@@ -991,7 +991,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
                 sourcePage = &mBlocks[sourceOrdinal].pages[beamIdx][lcIdx];
             }
             auto* lock = std::get_if<SharedPageLock>(sourcePage);
-            KVCM2_CHECK_DEBUG(lock && lock->isValid());
+            TLLM_CHECK_DEBUG(lock && lock->isValid());
             bool const hasPartialReuseSource = _hasReuseSource(*sourcePage);
             srcLocks.push_back(lock);
             copiedSources[lcIdx] = lock->page();
@@ -1055,7 +1055,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             if (blockOrdinal != kBadBlockOrdinal)
             {
                 auto const& source = copiedSources[lcIdx];
-                KVCM2_CHECK_DEBUG(source);
+                TLLM_CHECK_DEBUG(source);
                 newPage->inheritRetention(*source);
             }
             newPage->setSlot(newSlot);
@@ -1120,10 +1120,10 @@ bool KvCache::prefetch(CacheLevel target)
     {
         throw LogicError("Cannot prefetch while cache memory is released");
     }
-    KVCM2_CHECK_DEBUG(mStatus == Status::SUSPENDED);
+    TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED);
     auto& storageMgr = mManager->storage();
     CacheLevel const numTiers = storageMgr.numCacheLevels();
-    KVCM2_CHECK_DEBUG(kHotLevel <= target && target < numTiers);
+    TLLM_CHECK_DEBUG(kHotLevel <= target && target < numTiers);
 
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
@@ -1176,10 +1176,10 @@ void KvCache::suspend()
         throw LogicError("A KvCache in a Batch cannot be suspended; remove it from the Batch first");
     }
     auto const apiLock = mManager->lockExclusive();
-    KVCM2_CHECK_DEBUG(mStatus == Status::ACTIVE);
+    TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     mOptionalCandidates.clear();
-    KVCM2_CHECK_DEBUG(_checkSanity());
-    KVCM2_CHECK_DEBUG(!mFinishEvent.has_value());
+    TLLM_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
 
     // Copy data from external buffers back to internal vectors (mirrors Python's suspend).
     for (BeamIndex bi{0}; bi < mBeamWidth; ++bi)
@@ -1230,11 +1230,11 @@ void KvCache::releaseMemory()
         auto& bp = ap.ordinal == kBadBlockOrdinal ? mSsmBlocks[ap.beamIdx][ap.lcId]
                                                   : mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
         auto const page = blockPageGetPage(bp);
-        KVCM2_CHECK_DEBUG(page && !page->isCommitted());
+        TLLM_CHECK_DEBUG(page && !page->isCommitted());
         bp = UnmaterializedPage{page->cacheLevel};
     }
     mStatus = Status::UNMATERIALIZED;
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 }
 
 void KvCache::materializeMemory(std::vector<KvCache*> const& caches)
@@ -1327,7 +1327,7 @@ void KvCache::materializeMemory(std::vector<KvCache*> const& caches)
     for (auto* cache : caches)
     {
         cache->mStatus = Status::SUSPENDED;
-        KVCM2_CHECK_DEBUG(cache->_checkSanity());
+        TLLM_CHECK_DEBUG(cache->_checkSanity());
     }
 }
 
@@ -1340,7 +1340,7 @@ void KvCache::close()
     {
         return;
     }
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
     if (mStatus == Status::CLOSED)
         return;
     // Clearing the blocks below writes the staged row of a seated member; the destructor
@@ -1353,7 +1353,7 @@ void KvCache::close()
     mOptionalCandidates.clear();
     discardPendingStats();
     stopCommitting();
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 
     // Dummy/warmup caches are reserved at the model's full declared context, not at a realistic
     // sequence length, and mAvgSqrCapacity is an RMS -- so a handful of them dominates the
@@ -1431,7 +1431,7 @@ void KvCache::discardPendingStats()
 void KvCache::recordConnectorReuse(int tokenBegin, int tokenEnd)
 {
     KVCM2_REJECT_IF_POISONED();
-    KVCM2_CHECK_DEBUG(0 <= tokenBegin);
+    TLLM_CHECK_DEBUG(0 <= tokenBegin);
     if (tokenBegin >= tokenEnd)
     {
         return;
@@ -1500,7 +1500,7 @@ void KvCache::_recordMigratedSlots(
     {
         return;
     }
-    KVCM2_CHECK_DEBUG(pages.size() == slots.size());
+    TLLM_CHECK_DEBUG(pages.size() == slots.size());
 
     // One migration batch moves every page between the same pair of cache levels and does not
     // mutate the storage while we record, so the per-page contributions differ only by life
@@ -1824,7 +1824,7 @@ void KvCache::_snapshotSsmToTreeBlock(
         return;
     }
     int const numTokensInBlock = numTokens - treeBlock->ordinal().value() * mTokensPerBlock;
-    KVCM2_CHECK_DEBUG(0 < numTokensInBlock && numTokensInBlock <= mTokensPerBlock);
+    TLLM_CHECK_DEBUG(0 < numTokensInBlock && numTokensInBlock <= mTokensPerBlock);
 
     if (treeBlock->pageCoverage(ssmLcId) >= numTokensInBlock)
     {
@@ -1834,11 +1834,11 @@ void KvCache::_snapshotSsmToTreeBlock(
     if (fromPending)
     {
         TLLM_CHECK_WITH_INFO(mPendingSsmSnapshot.has_value(), "No pending SSM snapshot page to commit");
-        KVCM2_CHECK_DEBUG(mPendingSsmSnapshot->page()->lifeCycle == ssmLcId);
+        TLLM_CHECK_DEBUG(mPendingSsmSnapshot->page()->lifeCycle == ssmLcId);
         SharedPageLock pending = std::move(*mPendingSsmSnapshot);
         mPendingSsmSnapshot.reset();
         auto up = dynamicPointerCast<UncommittedPage>(pending.unlock());
-        KVCM2_CHECK_DEBUG(up != nullptr);
+        TLLM_CHECK_DEBUG(up != nullptr);
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
         mManager->storage().scheduleForEviction(*committed);
@@ -1847,13 +1847,13 @@ void KvCache::_snapshotSsmToTreeBlock(
 
     auto& ssmBlock = mSsmBlocks[kDefaultBeamIndex];
     auto* ssmLock = std::get_if<SharedPageLock>(&ssmBlock[ssmLcId]);
-    KVCM2_CHECK_DEBUG(ssmLock && ssmLock->isValid());
+    TLLM_CHECK_DEBUG(ssmLock && ssmLock->isValid());
     auto srcPage = ssmLock->page();
     if (move)
     {
         auto unlocked = ssmLock->unlock();
         auto up = dynamicPointerCast<UncommittedPage>(unlocked);
-        KVCM2_CHECK_DEBUG(up != nullptr);
+        TLLM_CHECK_DEBUG(up != nullptr);
         ssmBlock[ssmLcId] = std::monostate{};
         // convertToCommitted() installs via replacePage(), dropping any shorter snapshot.
         auto committed = up->convertToCommitted(treeBlock, finishEvent(), numTokensInBlock);
@@ -1877,7 +1877,7 @@ void KvCache::_reattachOrphanTreeBlocks(BlockOrdinal lastOrdinal, RootBlock& roo
     auto isDetached = [this](BlockOrdinal ord)
     {
         auto const& sb = mBlocks[ord];
-        KVCM2_CHECK_DEBUG_WITH_INFO(sb.treeBlock, "committed block must have a tree block");
+        TLLM_CHECK_DEBUG_WITH_INFO(sb.treeBlock, "committed block must have a tree block");
         return sb.treeBlock->isOrphan();
     };
 
@@ -1905,7 +1905,7 @@ void KvCache::_reattachOrphanTreeBlocks(BlockOrdinal lastOrdinal, RootBlock& roo
         // and surviving pages are intact -- re-attaching is enough, nothing to rebuild.
         bool attached = false;
         SharedPtr<Block> inTree = attachOrGetExistingBlock(prevNode, sb.treeBlock, &attached);
-        KVCM2_CHECK_DEBUG(inTree);
+        TLLM_CHECK_DEBUG(inTree);
 
         if (attached && inTree->eventSink)
         {
@@ -1930,7 +1930,7 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     int const end = std::min(start + mTokensPerBlock, static_cast<int>(mCommittedTokens.size()));
     std::vector<TokenIdExt> tokens(mCommittedTokens.begin() + start, mCommittedTokens.begin() + end);
     int const numTokens = static_cast<int>(tokens.size());
-    KVCM2_CHECK_DEBUG(0 < numTokens && numTokens < mTokensPerBlock);
+    TLLM_CHECK_DEBUG(0 < numTokens && numTokens < mTokensPerBlock);
 
     NodeBase* prevNode = nullptr;
     RootBlock& root = mManager->radixTree().addOrGetExisting(mReuseScope);
@@ -1946,10 +1946,10 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
 
     bool isNew = false;
     SharedPtr<Block> treeBlock = addOrGetExistingBlock(prevNode, tokens, textOnly(), &isNew);
-    KVCM2_CHECK_DEBUG(treeBlock);
+    TLLM_CHECK_DEBUG(treeBlock);
     // When not new we either matched exactly or were given a longer sibling that covers
     // these tokens, so our tokens are a prefix of the block we got back either way.
-    KVCM2_CHECK_DEBUG(isNew
+    TLLM_CHECK_DEBUG(isNew
         || (treeBlock->tokens.size() >= tokens.size()
             && std::equal(tokens.begin(), tokens.end(), treeBlock->tokens.begin())));
 
@@ -2013,8 +2013,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     {
         throw LogicError("Cannot resize while cache memory is released");
     }
-    KVCM2_CHECK_DEBUG(mStatus == Status::ACTIVE);
-    KVCM2_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
+    TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
+    TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
     int newCap = capacity.value_or(mCapacity);
     int newHist = historyLength.value_or(mHistoryLength);
@@ -2119,7 +2119,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         }
         mCapacity = newCap;
         _refreshGenerationAllocReady();
-        KVCM2_CHECK_DEBUG(_checkSanity());
+        TLLM_CHECK_DEBUG(_checkSanity());
         return true;
     }
     if (enableScratch && newCap != mCapacity)
@@ -2153,7 +2153,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     // materialized (capacity >= promptLength), which puts oldNumBlocks at or past
     // that boundary. Widening a beam during prefill would break the invariant and
     // silently replicate the shared prompt prefix mBeamWidth times.
-    KVCM2_CHECK_DEBUG(mBeamWidth == BeamIndex{1}
+    TLLM_CHECK_DEBUG(mBeamWidth == BeamIndex{1}
         || oldNumBlocks >= BlockOrdinal{mExpectedPromptLength.value_or(0) / mTokensPerBlock});
 
     _checkPageIndexBufferCapacity(newNumBlocks);
@@ -2171,7 +2171,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 
     if (newNumBlocks < oldNumBlocks)
     {
-        KVCM2_CHECK_DEBUG_WITH_INFO(!hasScratchSlots(), "Cannot shrink while scratch slots exist");
+        TLLM_CHECK_DEBUG_WITH_INFO(!hasScratchSlots(), "Cannot shrink while scratch slots exist");
         _subtractPendingAllocationRange(newNumBlocks, oldNumBlocks);
         auto scope = recordEventScope();
         _decreaseCapacity(newNumBlocks);
@@ -2203,7 +2203,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 int numNewBlocksToAdd;
                 if (oldNumBlocks < staleBeg)
                 {
-                    KVCM2_CHECK_DEBUG(newNumBlocks >= staleEnd);
+                    TLLM_CHECK_DEBUG(newNumBlocks >= staleEnd);
                     numNewBlocksToAdd = (staleBeg - oldNumBlocks) + (newNumBlocks - staleEnd);
                 }
                 else
@@ -2344,7 +2344,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         _recordResizePendingAllocations(oldNumBlocks, newNumBlocks, excludedRanges, recordGenerationAllocStats);
 
         // Resize page index buffers.
-        KVCM2_CHECK_DEBUG(std::all_of(mBasePageIndices.begin(), mBasePageIndices.end(),
+        TLLM_CHECK_DEBUG(std::all_of(mBasePageIndices.begin(), mBasePageIndices.end(),
             [oldNumBlocks](auto const& beamIndices)
             {
                 return std::all_of(beamIndices.begin(), beamIndices.end(),
@@ -2398,7 +2398,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             }
             mBlocks.push_back(std::move(sb));
         }
-        KVCM2_CHECK_DEBUG(std::all_of(slots.begin(), slots.end(), [](auto const& vec) { return vec.empty(); }));
+        TLLM_CHECK_DEBUG(std::all_of(slots.begin(), slots.end(), [](auto const& vec) { return vec.empty(); }));
     }
 
     for (auto const& backup : backupHolders)
@@ -2410,7 +2410,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     mCapacity = newCap;
     _publishHistoryLength(newHist);
     _refreshGenerationAllocReady();
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
     return true;
 }
 
@@ -2526,7 +2526,7 @@ void KvCache::setBeamWidth(BeamIndex beamWidth)
     }
     mBeamWidth = beamWidth;
     _onPageStorageChanged();
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 }
 
 void KvCache::_truncateBlockBeams(SeqBlock& block, BeamIndex beamWidth)
@@ -2545,7 +2545,7 @@ void KvCache::_truncateBlockBeams(SeqBlock& block, BeamIndex beamWidth)
 
 void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
 {
-    KVCM2_CHECK_DEBUG(oldBeamWidth == mBeamWidth && oldBeamWidth < newBeamWidth);
+    TLLM_CHECK_DEBUG(oldBeamWidth == mBeamWidth && oldBeamWidth < newBeamWidth);
     if (mStatus != Status::ACTIVE)
     {
         bool const hasSsmPages = std::any_of(mSsmBlocks.begin(), mSsmBlocks.end(),
@@ -2621,7 +2621,7 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
     auto copyPage = [&](SharedPtr<Page> const& sourcePage, Slot& slot, BlockOrdinal ordinal, LifeCycleId lc,
                         BeamIndex beamIdx) -> BlockPage
     {
-        KVCM2_CHECK_DEBUG(sourcePage && sourcePage->cacheLevel == kHotLevel);
+        TLLM_CHECK_DEBUG(sourcePage && sourcePage->cacheLevel == kHotLevel);
         storage.copySlotData(lc, kHotLevel, kHotLevel, slot.slotId(), sourcePage->slotId(), cudaStream());
 
         KVCacheIterationStatsDelta iterationStats;
@@ -2680,7 +2680,7 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
         mSsmBlocks.push_back(std::move(newSsmBlock));
     }
 
-    KVCM2_CHECK_DEBUG(std::all_of(newSlots.begin(), newSlots.end(), [](auto const& slots) { return slots.empty(); }));
+    TLLM_CHECK_DEBUG(std::all_of(newSlots.begin(), newSlots.end(), [](auto const& slots) { return slots.empty(); }));
 }
 
 HalfOpenRange<BlockOrdinal> KvCache::_getStaleRange(int historyLength, LifeCycle const& lc) const
@@ -2745,7 +2745,7 @@ std::vector<KvCache::StaleBackup> KvCache::_unlockStaleBlocks(int newHistoryLeng
                     // release, or a stale block created unallocated by resize().
                     continue;
                 }
-                KVCM2_CHECK_DEBUG(std::holds_alternative<SharedPageLock>(bp));
+                TLLM_CHECK_DEBUG(std::holds_alternative<SharedPageLock>(bp));
                 auto holder = blockPageGetPage(bp)->hold();
                 ret.push_back({ord, bi, lcIdx, holder});
                 bp = holdForCommit ? BlockPage{std::move(holder)} : BlockPage{std::monostate{}};
@@ -2794,7 +2794,7 @@ TypedVec<LifeCycleId, KvCache::TakenPage> KvCache::_takeUncommittedPage(SeqBlock
         }
         else if (auto* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
         {
-            KVCM2_CHECK_DEBUG(*holder);
+            TLLM_CHECK_DEBUG(*holder);
             auto up = dynamicPointerCast<UncommittedPage>((*holder)->page);
             TLLM_CHECK_WITH_INFO(up, "page must be UncommittedPage");
             result[lc] = {up, false};
@@ -2811,7 +2811,7 @@ SharedPageLock KvCache::_lockCommittedPage(
     bool const ownEvent = mFinishEvent.has_value() && readyHandle == mFinishEvent->handle();
     bool const sameStream
         = mCudaStream.has_value() && mFinishEventStream.has_value() && *mFinishEventStream == *mCudaStream;
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         !mFinishEvent.has_value() || ownEvent, "a page committed in this scope must carry the scope's finish event");
     bool const skipWait = (readyHandle == nullptr) || (ownEvent && sameStream);
     return committed->lock(*this, kDefaultBeamIndex, ordinal, lc, skipWait);
@@ -2827,8 +2827,8 @@ SharedPageLock KvCache::_lockCommittedPage(
 
 void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, bool ssmFromPending)
 {
-    KVCM2_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
-    KVCM2_CHECK_DEBUG(ord == mNumCommittedBlocks);
+    TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
+    TLLM_CHECK_DEBUG(ord == mNumCommittedBlocks);
 
     auto& sb = mBlocks.at(BlockOrdinal{ord});
 
@@ -2852,7 +2852,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     NodeBase* prevNode = &root;
     if (ord > 0)
     {
-        KVCM2_CHECK_DEBUG_WITH_INFO(mBlocks[BlockOrdinal{ord - 1}].treeBlock, "prev block must be committed");
+        TLLM_CHECK_DEBUG_WITH_INFO(mBlocks[BlockOrdinal{ord - 1}].treeBlock, "prev block must be committed");
         _reattachOrphanTreeBlocks(BlockOrdinal{ord - 1}, root);
         prevNode = mBlocks[BlockOrdinal{ord - 1}].treeBlock.get();
     }
@@ -2861,10 +2861,10 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     // or a longer sibling that covers these tokens; both are usable here.
     bool blockIsNew = false;
     SharedPtr<Block> newBlock = addOrGetExistingBlock(prevNode, tokenBlock, textOnly(), &blockIsNew);
-    KVCM2_CHECK_DEBUG(newBlock);
-    KVCM2_CHECK_DEBUG(newBlock->tokensPerBlock() == mTokensPerBlock);
+    TLLM_CHECK_DEBUG(newBlock);
+    TLLM_CHECK_DEBUG(newBlock->tokensPerBlock() == mTokensPerBlock);
     // In reuse case, verify token match (mirrors Python: tree_block.tokens[:num_tokens] == tokens).
-    KVCM2_CHECK_DEBUG(blockIsNew
+    TLLM_CHECK_DEBUG(blockIsNew
         || (newBlock->tokens.size() >= tokenBlock.size()
             && std::equal(tokenBlock.begin(), tokenBlock.end(), newBlock->tokens.begin())));
 
@@ -3036,7 +3036,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
         // are divergent generation alternatives and must be released.
         _truncateBlockBeams(sb, BeamIndex{1});
     }
-    KVCM2_CHECK_DEBUG(!didCommit || _getTreeBlock(static_cast<BlockOrdinal>(ord)) == newBlock);
+    TLLM_CHECK_DEBUG(!didCommit || _getTreeBlock(static_cast<BlockOrdinal>(ord)) == newBlock);
 
     if (didCommit && commitSsm)
     {
@@ -3123,7 +3123,7 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     if (mCommitState == CommitState::USER_STOP)
         throw LogicError("Cannot commit tokens after stop_committing()");
 
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         !mTextOnly || std::none_of(tokens.begin(), tokens.end(), [](TokenIdExt const& t) { return t.isDigest(); }),
         "Cannot commit digest tokens to a text-only KV cache");
 
@@ -3198,10 +3198,10 @@ void KvCache::stopCommitting()
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
-    KVCM2_CHECK_DEBUG(mStatus != Status::CLOSED);
+    TLLM_CHECK_DEBUG(mStatus != Status::CLOSED);
     if (mCommitState == CommitState::USER_STOP)
         return;
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 
     // Mirrors Python's stop_committing() which calls _commit_block(ordinal, True).
     if (mCommitState == CommitState::VIRTUAL_STOP)
@@ -3211,12 +3211,12 @@ void KvCache::stopCommitting()
         return;
     }
 
-    KVCM2_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
+    TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
 
     int tokensLeft = static_cast<int>(mCommittedTokens.size()) - mNumCommittedBlocks * mTokensPerBlock;
     if (tokensLeft > 0 && mManager->enablePartialCommit())
     {
-        KVCM2_CHECK_DEBUG(BlockOrdinal{mNumCommittedBlocks} < mBlocks.size());
+        TLLM_CHECK_DEBUG(BlockOrdinal{mNumCommittedBlocks} < mBlocks.size());
         auto scope = recordEventScope();
         // isLast=true: _commitBlock handles USER_STOP + _onStopCommitting() internally.
         _commitBlock(mNumCommittedBlocks, /*isLast=*/true);
@@ -3226,7 +3226,7 @@ void KvCache::stopCommitting()
         mCommitState = CommitState::USER_STOP;
         _onStopCommitting();
     }
-    KVCM2_CHECK_DEBUG(mCommitState == CommitState::USER_STOP);
+    TLLM_CHECK_DEBUG(mCommitState == CommitState::USER_STOP);
 }
 
 // ---------------------------------------------------------------------------
@@ -3281,7 +3281,7 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
     auto page = makeShared<UncommittedPage>(*this, kBadBlockOrdinal, *ssmLcId, kHotLevel, kDefaultBeamIndex);
     page->setSlot(slot);
     mPendingSsmSnapshot.emplace(page->lock(*this, kDefaultBeamIndex, kBadBlockOrdinal, *ssmLcId, /*skipWait=*/true));
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
     return slotIdToPageIndexValue(page->slotId());
 }
 
@@ -3480,11 +3480,11 @@ void KvCache::_onStopCommitting()
         BlockOrdinal start = std::max(staleRange.beg, BlockOrdinal{mNumCommittedBlocks});
         BlockOrdinal end = staleRange.end;
 
-        KVCM2_CHECK_DEBUG(end <= mBlocks.size());
+        TLLM_CHECK_DEBUG(end <= mBlocks.size());
         for (BlockOrdinal ord = start; ord < end; ++ord)
         {
             auto& sb = mBlocks[ord];
-            KVCM2_CHECK_DEBUG(!sb.isCommitted());
+            TLLM_CHECK_DEBUG(!sb.isCommitted());
             for (auto& beamPages : sb.pages)
             {
                 auto& bp = beamPages[lcIdx];
@@ -3494,13 +3494,13 @@ void KvCache::_onStopCommitting()
                     // release, or a stale block created unallocated by resize().
                     continue;
                 }
-                KVCM2_CHECK_DEBUG(std::holds_alternative<SharedPtr<PageHolder>>(bp));
+                TLLM_CHECK_DEBUG(std::holds_alternative<SharedPtr<PageHolder>>(bp));
                 bp = std::monostate{};
             }
         }
     }
     _dropPendingSsmSnapshot();
-    KVCM2_CHECK_DEBUG(_checkSanity());
+    TLLM_CHECK_DEBUG(_checkSanity());
 }
 
 // ---------------------------------------------------------------------------
@@ -3539,8 +3539,8 @@ void KvCache::_finalizeCachedTokensByLevel(
         mCachedTokensByLevel.at(sourceLevel) += blockEnd - blockStart;
     }
 
-    KVCM2_CHECK_DEBUG(countsByLevelTotal(mCachedTokensByLevel) == numTokens);
-    KVCM2_CHECK_DEBUG(mLastCachedTokenLevel.has_value());
+    TLLM_CHECK_DEBUG(countsByLevelTotal(mCachedTokensByLevel) == numTokens);
+    TLLM_CHECK_DEBUG(mLastCachedTokenLevel.has_value());
 
     // Stage the attribution alongside the reuse counters derived from the same walk, so it is
     // committed (or discarded) with them instead of being pushed back in through a public setter.
@@ -3564,7 +3564,7 @@ void KvCache::dropPartialBlockCachedTokenAttribution()
         return;
     }
     // A partial cached prefix always has a final block, so it always has a level to discount.
-    KVCM2_CHECK_DEBUG(mLastCachedTokenLevel.has_value());
+    TLLM_CHECK_DEBUG(mLastCachedTokenLevel.has_value());
     if (!mLastCachedTokenLevel.has_value())
     {
         return;
@@ -3791,12 +3791,12 @@ std::vector<TokenIdExt> KvCache::_getMatchedTokens(BlockRadixTree::ReuseMatch co
     int remaining = match.numTokens;
     for (auto const* block : match.blocks)
     {
-        KVCM2_CHECK_DEBUG(remaining > 0);
+        TLLM_CHECK_DEBUG(remaining > 0);
         int const numBlockTokens = std::min(remaining, static_cast<int>(block->tokens.size()));
         ret.insert(ret.end(), block->tokens.begin(), block->tokens.begin() + numBlockTokens);
         remaining -= numBlockTokens;
     }
-    KVCM2_CHECK_DEBUG(remaining == 0);
+    TLLM_CHECK_DEBUG(remaining == 0);
     return ret;
 }
 
@@ -3807,9 +3807,9 @@ std::vector<TokenIdExt> KvCache::_getMatchedTokens(BlockRadixTree::ReuseMatch co
 
 SharedPtr<Block> const& KvCache::_getTreeBlock(BlockOrdinal ordinal) const
 {
-    KVCM2_CHECK_DEBUG(mBlocks[ordinal].isCommitted());
+    TLLM_CHECK_DEBUG(mBlocks[ordinal].isCommitted());
     auto const& ret = mBlocks[ordinal].treeBlock;
-    KVCM2_CHECK_DEBUG(ret);
+    TLLM_CHECK_DEBUG(ret);
     if (TLLM_UNLIKELY(gDebug))
     {
 
@@ -4053,7 +4053,7 @@ void KvCache::_resizePageIndexBuffers(BlockOrdinal newNumBlocks)
             {
                 // When shrinking, assert tail entries are already BAD (mirrors Python line ~432).
                 auto const newSize = toSizeT(newNumBlocks);
-                KVCM2_CHECK_DEBUG(newSize >= vec->size()
+                TLLM_CHECK_DEBUG(newSize >= vec->size()
                     || std::all_of(vec->begin() + static_cast<ptrdiff_t>(newSize), vec->end(),
                         [](int idx) { return idx == kBadPageIndex.value(); }));
                 // Growing fills new entries with kBadPageIndex; shrinking truncates.
@@ -4071,7 +4071,7 @@ void KvCache::_resizePageIndexBuffers(BlockOrdinal newNumBlocks)
                     throw std::invalid_argument("User-provided base page indices is too short");
                 }
                 for (int i = newLen; i < ext.len; ++i)
-                    KVCM2_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
+                    TLLM_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
             }
         }
     }
@@ -4104,14 +4104,14 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
             using T = std::decay_t<decltype(b)>;
             if constexpr (std::is_same_v<T, std::vector<int>>)
             {
-                KVCM2_CHECK_DEBUG(b.size() > toSizeT(ord));
+                TLLM_CHECK_DEBUG(b.size() > toSizeT(ord));
                 int old = b[toSizeT(ord)];
                 b[toSizeT(ord)] = value;
                 return old;
             }
             else
             {
-                KVCM2_CHECK_DEBUG(ord < b.len);
+                TLLM_CHECK_DEBUG(ord < b.len);
                 int old = b[ord.value()];
                 b[ord.value()] = value;
                 return old;
@@ -4313,7 +4313,7 @@ bool KvCache::_wouldUseSwaScratchBlocks() const
 int KvCache::_swaScratchMaxRewindLen() const
 {
     auto const& cfg = mManager->config().swaScratchReuse;
-    KVCM2_CHECK_DEBUG(cfg.has_value());
+    TLLM_CHECK_DEBUG(cfg.has_value());
     return cfg->maxRewindLen;
 }
 
@@ -4348,7 +4348,7 @@ void ScratchSlots::_mirrorSentinel(size_t from, std::optional<size_t> to)
         },
         mIndices);
     auto const end = to.value_or(static_cast<size_t>(mirror.len));
-    KVCM2_CHECK_DEBUG_WITH_INFO(from <= end && end <= static_cast<size_t>(mirror.len),
+    TLLM_CHECK_DEBUG_WITH_INFO(from <= end && end <= static_cast<size_t>(mirror.len),
         "Scratch mirror range [%zu, %zu) outruns its %d entries", from, end, mirror.len);
     std::fill(mirror.ptr + from, mirror.ptr + end, kBadPageIndex.value());
 }
@@ -4448,7 +4448,7 @@ void KvCache::setEnableSwaScratchReuse(bool enable)
     }
     if (_wouldUseSwaScratchBlocks())
         throw std::invalid_argument("Cannot disable SWA scratch reuse while scratch blocks are needed");
-    KVCM2_CHECK_DEBUG(!hasScratchSlots());
+    TLLM_CHECK_DEBUG(!hasScratchSlots());
     mEnableSwaScratchReuse = false;
 }
 

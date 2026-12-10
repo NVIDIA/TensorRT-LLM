@@ -52,13 +52,13 @@ using FixedSlotCounts = TypedVec<PoolGroupIndex, std::optional<SlotCount>>;
 
 [[nodiscard]] inline SlotCount slotCountValueFromSize(std::size_t count) noexcept
 {
-    KVCM2_CHECK_DEBUG(count <= static_cast<std::size_t>(std::numeric_limits<SlotCount>::max()));
+    TLLM_CHECK_DEBUG(count <= static_cast<std::size_t>(std::numeric_limits<SlotCount>::max()));
     return static_cast<SlotCount>(count);
 }
 
 [[nodiscard]] inline std::size_t slotCountToSizeT(SlotCount count) noexcept
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(count >= 0, "Slot count must be non-negative for size_t conversion");
+    TLLM_CHECK_DEBUG_WITH_INFO(count >= 0, "Slot count must be non-negative for size_t conversion");
     return static_cast<std::size_t>(count);
 }
 

@@ -69,7 +69,7 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
 
 void SlotIdMap::append(size_t chunk)
 {
-    KVCM2_CHECK_DEBUG(mChunkIndices.count(chunk) == 0);
+    TLLM_CHECK_DEBUG(mChunkIndices.count(chunk) == 0);
     mChunkIndices[chunk] = mChunks.size();
     mChunks.push_back(chunk);
 }
@@ -173,12 +173,12 @@ Slot SlotAllocator::takeFreeSlot()
     Slot slot;
     if (mNumReadyRecycledSlots > 0)
     {
-        KVCM2_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
+        TLLM_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
         slot = std::move(mRecycledSlots.front());
         mRecycledSlots.pop_front();
-        KVCM2_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
+        TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
         --mNumReadyRecycledSlots;
-        KVCM2_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
+        TLLM_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
     }
     else if (mNumActiveSlots < std::min(mCapacity, mTargetCapacity))
     {
@@ -188,7 +188,7 @@ Slot SlotAllocator::takeFreeSlot()
     {
         slot = std::move(mRecycledSlots.front());
         mRecycledSlots.pop_front();
-        KVCM2_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
+        TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
     }
     mOccupiedMask.set(toSizeT(*localIndex(slot.slotId())));
     return slot;
@@ -240,25 +240,25 @@ void SlotAllocator::release(Slot slot)
     }
     // Readiness is scanned at the next allocation: a request releases all its slots under one
     // event, which would otherwise be queried once per slot.
-    KVCM2_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(check());
 }
 
 void SlotAllocator::expand(SlotCount newNumSlots)
 {
-    KVCM2_CHECK_DEBUG(check());
-    KVCM2_CHECK_DEBUG(mTargetCapacity == mCapacity);
-    KVCM2_CHECK_DEBUG(newNumSlots > mCapacity);
+    TLLM_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(mTargetCapacity == mCapacity);
+    TLLM_CHECK_DEBUG(newNumSlots > mCapacity);
     mOccupiedMask.resize(slotCountToSizeT(newNumSlots));
     mCapacity = newNumSlots;
     mTargetCapacity = newNumSlots;
-    KVCM2_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(check());
 }
 
 void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
 {
-    KVCM2_CHECK_DEBUG(check());
-    KVCM2_CHECK_DEBUG(mTargetCapacity == mCapacity);
-    KVCM2_CHECK_DEBUG(newNumSlots < mCapacity);
+    TLLM_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(mTargetCapacity == mCapacity);
+    TLLM_CHECK_DEBUG(newNumSlots < mCapacity);
     decltype(mRecycledSlots) newRecycled;
     SlotCount newNumReady = 0;
     SlotCount const oldNumReady = mNumReadyRecycledSlots;
@@ -280,12 +280,12 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
     mRecycledSlots = std::move(newRecycled);
     mNumReadyRecycledSlots = newNumReady;
     mTargetCapacity = newNumSlots;
-    KVCM2_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(check());
 }
 
 bool SlotAllocator::finishShrink()
 {
-    KVCM2_CHECK_DEBUG(check());
+    TLLM_CHECK_DEBUG(check());
     // Overflow-range IDs that were ever issued are exactly
     // max(0, _num_active_slots - _target_capacity); the underused case
     // (_num_active_slots <= _target_capacity) collapses to zero.
@@ -313,7 +313,7 @@ bool SlotAllocator::finishShrink()
         mCapacity = mTargetCapacity;
         mNumActiveSlots = std::min(mNumActiveSlots, mCapacity);
         scrubEvents();
-        KVCM2_CHECK_DEBUG(check());
+        TLLM_CHECK_DEBUG(check());
         return true;
     }
     throw std::runtime_error("SlotAllocator::finishShrink: cannot finish shrink yet");
@@ -387,9 +387,9 @@ GpuSlotPool::GpuSlotPool(size_t slotSize, size_t vmSize, PooledPhysMemAllocator&
     , mVirtMem(vmSize, physMemAllocator)
     , mSlotMaps(slotMaps)
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(
+    TLLM_CHECK_DEBUG_WITH_INFO(
         vmSize % physMemAllocator.physMemSize() == 0, "vm_size must be aligned to phys_mem_size");
-    KVCM2_CHECK_DEBUG(
+    TLLM_CHECK_DEBUG(
         mSlotMaps == nullptr || mSlotMaps->size() == LocalityDomainId{physMemAllocator.numLocalityDomains()});
     if (numSlots != 0)
     {
@@ -483,7 +483,7 @@ void GpuSlotPool::resize(SlotCount newNumSlots, LocalityDomainId localityDomainI
 Address GpuSlotPool::slotAddress(SlotId slot) const
 {
     // Slot ids may lie beyond numSlots() when domains interleave, so bound by the reservation.
-    KVCM2_CHECK_DEBUG_WITH_INFO(mSlotMaps == nullptr
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotMaps == nullptr
             ? isValidSlotId(slot)
             : slot >= SlotId{0} && mSlotSize * (toSizeT(slot) + 1) <= mVirtMem.virtualBytes(),
         "GpuSlotPool::slotAddress: slot index out of bounds");
@@ -542,7 +542,7 @@ void HostSlotPool::resize(SlotCount newNumSlots)
 
 Address HostSlotPool::slotAddress(SlotId slot) const
 {
-    KVCM2_CHECK_DEBUG_WITH_INFO(isValidSlotId(slot), "HostSlotPool::slotAddress: slot index out of bounds");
+    TLLM_CHECK_DEBUG_WITH_INFO(isValidSlotId(slot), "HostSlotPool::slotAddress: slot index out of bounds");
     return MemAddress(mHostMem.address() + mSlotSize * toSizeT(slot));
 }
 
@@ -611,7 +611,7 @@ Address DiskSlotPool::slotAddress(SlotId slot) const
 {
     TLLM_CHECK_WITH_INFO(isValidSlotId(slot), "DiskSlotPool::slotAddress: slot index out of bounds");
     size_t const byteOffset = toSizeT(slot) * mSlotSize;
-    KVCM2_CHECK_DEBUG_WITH_INFO(byteOffset <= static_cast<size_t>(std::numeric_limits<ssize_t>::max()),
+    TLLM_CHECK_DEBUG_WITH_INFO(byteOffset <= static_cast<size_t>(std::numeric_limits<ssize_t>::max()),
         "DiskSlotPool::slotAddress: byte offset out of range");
     return DiskAddress{mFd, static_cast<ssize_t>(byteOffset)};
 }
@@ -763,13 +763,13 @@ void PoolGroupBase::destroy()
 
 void PoolGroupBase::resizePools(std::optional<SlotCount> newNumSlots, LocalityDomainId localityDomainId)
 {
-    KVCM2_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
+    TLLM_CHECK_DEBUG(localityDomainId == LocalityDomainId{0});
     SlotCount n = newNumSlots.value_or(mSlotAllocators[LocalityDomainId{0}]->numSlots());
     for (auto& p : mPools)
         p->resize(n);
     // Mirrors Python PoolGroupBase.resize_pools: assert NDEBUG or self._check(True)
     // After resize, allocator capacity must not exceed pool capacity (allow mismatch).
-    KVCM2_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[LocalityDomainId{0}]->numSlots() <= getNumSlotsFromPools(),
         "After resizePools: allocator capacity exceeds pool capacity");
 }
 
@@ -1040,7 +1040,7 @@ void GpuPoolGroup::resizePools(std::optional<SlotCount> newNumSlots, LocalityDom
         throw;
     }
     resizeSlotMap(target, localityDomainId);
-    KVCM2_CHECK_DEBUG_WITH_INFO(mSlotAllocators[localityDomainId]->numSlots() <= getNumSlotsFromPools(localityDomainId),
+    TLLM_CHECK_DEBUG_WITH_INFO(mSlotAllocators[localityDomainId]->numSlots() <= getNumSlotsFromPools(localityDomainId),
         "After resizePools: allocator capacity exceeds pool capacity");
 }
 
@@ -1342,11 +1342,11 @@ std::pair<SlotCount, size_t> CacheLevelStorage::grainsToSlots(size_t pgGrains,
         size_t poolGrains = std::max(minPoolGrains[poolIdx], roundedGrains);
         SlotCount const poolSlots = slotCountValueFromSize(poolGrains * granularity / slotSz);
         numSlots = std::min(numSlots, poolSlots);
-        KVCM2_CHECK_DEBUG(poolGrains <= remainingPgGrains);
+        TLLM_CHECK_DEBUG(poolGrains <= remainingPgGrains);
         remainingPgGrains -= poolGrains;
     }
-    KVCM2_CHECK_DEBUG(remainingPgGrains == 0);
-    KVCM2_CHECK_DEBUG(numSlots > 0);
+    TLLM_CHECK_DEBUG(remainingPgGrains == 0);
+    TLLM_CHECK_DEBUG(numSlots > 0);
 
     auto slotsToGrains = [&](SlotCount slots) { return grainsForSlots(slots, slotSizeList, which, granularity); };
     SlotCount lo = numSlots;
@@ -1371,8 +1371,8 @@ std::pair<SlotCount, size_t> CacheLevelStorage::grainsToSlots(size_t pgGrains,
         }
     }
     size_t const used = slotsToGrains(lo);
-    KVCM2_CHECK_DEBUG(used <= pgGrains);
-    KVCM2_CHECK_DEBUG(slotsToGrains(lo + 1) > pgGrains);
+    TLLM_CHECK_DEBUG(used <= pgGrains);
+    TLLM_CHECK_DEBUG(slotsToGrains(lo + 1) > pgGrains);
     return {lo, used};
 }
 
@@ -1546,7 +1546,7 @@ TypedVec<PoolGroupIndex, SlotCount> CacheLevelStorage::ratioToSlotCountList(size
     FixedSlotCounts const& fixedSlots)
 {
     PoolGroupIndex const numPg = slotSizeLists.size();
-    KVCM2_CHECK_DEBUG(ratioList.size() == numPg);
+    TLLM_CHECK_DEBUG(ratioList.size() == numPg);
     TLLM_CHECK_WITH_INFO(granularity > 0, "Cache storage granularity must be positive");
     TLLM_CHECK_WITH_INFO(fixedSlots.empty() || fixedSlots.size() == numPg,
         "ratioToSlotCountList: fixed slot counts must be empty or cover every pool group");
@@ -1908,7 +1908,7 @@ TypedVec<PoolGroupIndex, SlotCount> CacheLevelStorage::ratioToSlotCountList(size
             tops[pgIdx] = freeRunOnQuota(slotSizeLists[pgIdx], pools[pgIdx], granularity, slotCntList[pgIdx]);
             // A group the second budget names no pool of is already at its top: its free run
             // is over the quota's pools alone.
-            KVCM2_CHECK_DEBUG(onSecond[pgIdx] || tops[pgIdx] == slotCntList[pgIdx]);
+            TLLM_CHECK_DEBUG(onSecond[pgIdx] || tops[pgIdx] == slotCntList[pgIdx]);
             wanted = wanted || tops[pgIdx] > slotCntList[pgIdx];
         }
         if (!wanted)

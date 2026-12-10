@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "kv_cache_manager_v2/utils/checkDebug.h"
 #include "tensorrt_llm/common/assert.h"
 
 #include <array>
@@ -103,7 +102,7 @@ public:
     explicit TokenIdExt(TokenId id)
         : mBits(static_cast<uint32_t>(id))
     {
-        KVCM2_CHECK_DEBUG(id >= 0 && id <= static_cast<TokenId>(kMaxValue));
+        TLLM_CHECK_DEBUG(id >= 0 && id <= static_cast<TokenId>(kMaxValue));
     }
 
     // Multi-modal digest (tag 1): stores immutable item context in a fresh pool slot.
@@ -169,7 +168,7 @@ public:
     // (the ctor range-checks id <= kMaxValue), so the raw bits are already the id.
     [[nodiscard]] TokenId tokenId() const noexcept
     {
-        KVCM2_CHECK_DEBUG(!isDigest());
+        TLLM_CHECK_DEBUG(!isDigest());
         return static_cast<TokenId>(mBits);
     }
 
@@ -213,7 +212,7 @@ public:
 private:
     [[nodiscard]] uint32_t digestIndex() const noexcept
     {
-        KVCM2_CHECK_DEBUG(isDigest());
+        TLLM_CHECK_DEBUG(isDigest());
         return mBits & kValueMask;
     }
 

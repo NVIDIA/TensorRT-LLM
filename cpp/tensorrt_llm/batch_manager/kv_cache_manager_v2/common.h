@@ -18,7 +18,6 @@
 #pragma once
 
 #include "kv_cache_manager_v2/tokenIdExt.h" // TokenId, Digest, TokenIdExt
-#include "kv_cache_manager_v2/utils/checkDebug.h"
 #include "kv_cache_manager_v2/utils/typedIndex.h"
 #include "tensorrt_llm/batch_manager/common.h"
 #include "tensorrt_llm/common/assert.h"
@@ -184,7 +183,7 @@ struct Span
 template <typename T>
 inline Span<T const> toSpan(std::vector<T> const& vec) noexcept
 {
-    KVCM2_CHECK_DEBUG(vec.size() <= static_cast<size_t>(std::numeric_limits<int>::max()));
+    TLLM_CHECK_DEBUG(vec.size() <= static_cast<size_t>(std::numeric_limits<int>::max()));
     return Span<T const>{vec.data(), static_cast<int>(vec.size())};
 }
 
