@@ -973,6 +973,164 @@ def test_k31_dspark_builds_no_separate_draft_kv_cache():
     assert separate_cache_allowed(InstanceHooks)
 
 
+# On sm_103 the tep and dep perf targets take their layouts with DSpark too, on the engine's GQA drafter: under
+# their own checks (the TRTLLM draft attention the family's drafter refuses is theirs), with its context in the
+# engine's separate draft KV cache manager.
+_DSPARK_PERF = ("tep8", "tep16-moetp4ep4", "dep16")
+
+
+@pytest.mark.parametrize("layout", _DSPARK_PERF)
+def test_k31_dspark_keeps_the_sm103_perf_targets(monkeypatch, layout):
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    spec_config = _dspark(changes=dict(attention_backend="TRTLLM"))
+    changes = dict(config_kwargs=dict(mapping=_LAYOUTS[layout], spec_config=spec_config))
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **args))
+    assert _qualified(target) == _SM103_PERF[layout]
+    disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+    assert spec_config._allow_separate_draft_kv_cache
+
+
+# The engine's GQA drafter of the tep and dep perf targets keeps its context as K / V planes, the family's drafter as
+# one row per token and layer. ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` asks a tep perf context server for the rows (for
+# a generation server on the general or the Helix target): it stays on the tep perf target, which builds the
+# family's drafter there, under the family's checks. The TRTLLM draft attention tells the two apart: the perf
+# targets' own checks take it, the family's refuse it.
+_ROWS_ENV = "TRTLLM_K31_DSPARK_CONTEXT_ROWS"
+_CONTEXT = dict(TRTLLM_DISAGG_ROLE="context")
+_ROWS_CONTEXT = dict(_CONTEXT, **{_ROWS_ENV: "1"})
+_DSPARK_TRTLLM = _dspark(changes=dict(attention_backend="TRTLLM"))
+# (``_deployment`` changes, the target).
+_DSPARK_CONTEXT_ROWS = {
+    "tep8-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep16-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    # The arguments' env_overrides ask as the environment does.
+    "tep8-context-env-overrides": (
+        dict(
+            env=_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+            env_overrides={_ROWS_ENV: "1"},
+        ),
+        _TEP_TARGET,
+    ),
+    # Without the switch a tep context server builds the engine's GQA drafter, as before.
+    "tep8-context-unset": (
+        dict(
+            env=_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep8-context-off": (
+        dict(
+            env=dict(_CONTEXT, **{_ROWS_ENV: "0"}),
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    # Generation and aggregated servers ignore the switch.
+    "tep8-generation": (
+        dict(
+            env={"TRTLLM_DISAGG_ROLE": "generation", _ROWS_ENV: "1"},
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep8-aggregated": (
+        dict(env={_ROWS_ENV: "1"}, config_kwargs=dict(spec_config=_DSPARK_TRTLLM)),
+        _TEP_TARGET,
+    ),
+    "dep16-aggregated": (
+        dict(
+            env={_ROWS_ENV: "1"},
+            config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK_TRTLLM),
+        ),
+        _DEP_TARGET,
+    ),
+    # A context server on the general target builds the family's drafter with or without it.
+    "general-context": (
+        dict(
+            capability=(10, 7),
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TARGET,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case", list(_DSPARK_CONTEXT_ROWS.values()), ids=list(_DSPARK_CONTEXT_ROWS)
+)
+def test_k31_dspark_context_rows_switch(monkeypatch, case):
+    changes, expected = case
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+    assert _qualified(target) == expected
+
+
+# (``_deployment`` changes, what the NoTarget names): the family's checks on a tep context server asked for the
+# rows, and the perf targets' context servers that have no such build.
+_DSPARK_CONTEXT_ROWS_REFUSED = {
+    "family-checks-draft-attention": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "family-checks-rejection-sampling": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True))),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
+    "dep16-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        f"{_ROWS_ENV}=1 on a context server of the dep perf target",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    list(_DSPARK_CONTEXT_ROWS_REFUSED.values()),
+    ids=list(_DSPARK_CONTEXT_ROWS_REFUSED),
+)
+def test_k31_dspark_context_rows_refusals_name_the_setting(monkeypatch, case):
+    changes, missed = case
+    config, args = _deployment(monkeypatch, changes)
+    with pytest.raises(ValueError, match=re.escape(missed)):
+        modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+
+
 # (``_deployment`` changes, what the NoTarget names).
 _DSPARK_REFUSED = {
     "non-causal-window": (
