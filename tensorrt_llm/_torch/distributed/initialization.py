@@ -75,29 +75,41 @@ def _ipv4_of_interface(ifname: str) -> str | None:
         return None
 
 
+def _is_routable_ipv4(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr)
+    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified)
+
+
 def _pick_rendezvous_host() -> str:
     """Pick a routable IPv4 host for the rank-0 TCPStore without mutating env vars."""
     for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
-        for token in os.environ.get(env_key, "").split(","):
-            ifname = token.strip().lstrip("^=")
+        raw = os.environ.get(env_key, "").strip()
+        # A leading '^' in NCCL/GLOO_SOCKET_IFNAME is an exclusion list (e.g. '^lo,docker0').
+        if not raw or raw.startswith("^"):
+            continue
+        for token in raw.split(","):
+            ifname = token.strip()
+            if not ifname or ifname.startswith("^"):
+                continue
+            ifname = ifname.lstrip("=")
             if not ifname:
                 continue
             addr = _ipv4_of_interface(ifname)
-            if addr is not None and not ipaddress.ip_address(addr).is_loopback:
+            if addr is not None and _is_routable_ipv4(addr):
                 return addr
     try:
         addr = socket.gethostbyname(socket.gethostname())
-        if not ipaddress.ip_address(addr).is_loopback:
+        if _is_routable_ipv4(addr):
             return addr
     except OSError:
         addr = "127.0.0.1"
     # Fallback for hosts whose /etc/hosts maps hostname to 127.0.1.1: ask the kernel
-    # which non-loopback interface carries outbound IPv4 traffic.
+    # which routable interface carries outbound IPv4 traffic.
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("10.255.255.255", 1))
             candidate = sock.getsockname()[0]
-        if not ipaddress.ip_address(candidate).is_loopback:
+        if _is_routable_ipv4(candidate):
             return candidate
     except OSError:
         pass

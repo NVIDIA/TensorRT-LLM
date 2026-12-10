@@ -153,8 +153,7 @@ class _TensorIdentity:
     @property
     def metadata(self) -> tuple:
         """The layout a view must match; deliberately excludes the pointer."""
-        return (self.shape, self.stride, self.dtype, self.element_size,
-                self.device)
+        return (self.shape, self.stride, self.dtype, self.element_size, self.device)
 
 
 @dataclass(frozen=True)
@@ -227,9 +226,7 @@ class LiveWeightArena:
         owner_sources: list[int] = []
         scatter_sources: list[int] = []
         destinations: list[int] = []
-        uc_ranges: list[list[tuple[int, int, str]]] = [
-            [] for _ in range(world)
-        ]
+        uc_ranges: list[list[tuple[int, int, str]]] = [[] for _ in range(world)]
         mc_ranges: list[tuple[int, int, str]] = []
 
         plane_identities: list[tuple[_TensorIdentity, ...]] = []
@@ -273,8 +270,7 @@ class LiveWeightArena:
                     )
                 if identity.pointer % expected_pointer_alignment:
                     raise ValueError(
-                        f"{view.name} pointer must be "
-                        f"{expected_pointer_alignment}-byte aligned"
+                        f"{view.name} pointer must be {expected_pointer_alignment}-byte aligned"
                     )
             if len({identity.pointer for identity in captured}) != world:
                 raise ValueError(f"{view.name} UC rank mappings must have distinct pointers")
@@ -306,32 +302,26 @@ class LiveWeightArena:
                     )
                 )
             if mc is not None:
-                mc_ranges.append(
-                    (mc.pointer, mc.pointer + slot_count * layout.nbytes, view.name)
-                )
+                mc_ranges.append((mc.pointer, mc.pointer + slot_count * layout.nbytes, view.name))
 
         weight_ranges = [
             (begin, end, f"{name}.uc[{peer}]")
             for peer, peer_ranges in enumerate(uc_ranges)
             for begin, end, name in peer_ranges
         ]
-        weight_ranges.extend(
-            (begin, end, f"{name}.mc") for begin, end, name in mc_ranges
-        )
+        weight_ranges.extend((begin, end, f"{name}.mc") for begin, end, name in mc_ranges)
         self._reject_overlaps(weight_ranges)
 
         for local_expert in range(home_count):
             for plane_index, layout in enumerate(bundle.planes):
                 owner_sources.append(
-                    plane_identities[plane_index][rank].pointer
-                    + local_expert * layout.nbytes
+                    plane_identities[plane_index][rank].pointer + local_expert * layout.nbytes
                 )
         for expert in range(world * home_count):
             owner, local_expert = divmod(expert, home_count)
             for plane_index, layout in enumerate(bundle.planes):
                 scatter_sources.append(
-                    plane_identities[plane_index][owner].pointer
-                    + local_expert * layout.nbytes
+                    plane_identities[plane_index][owner].pointer + local_expert * layout.nbytes
                 )
         # Multicast destinations exist only if every plane has its alias.
         multicast = all(mc is not None for mc in mc_identities)
@@ -339,8 +329,7 @@ class LiveWeightArena:
             physical_slot = home_count + helper_index
             for plane_index, layout in enumerate(bundle.planes):
                 destinations.append(
-                    mc_identities[plane_index].pointer
-                    + physical_slot * layout.nbytes
+                    mc_identities[plane_index].pointer + physical_slot * layout.nbytes
                 )
         helper_uc: list[int] = []
         for peer in range(world):
@@ -348,15 +337,12 @@ class LiveWeightArena:
                 physical_slot = home_count + helper_index
                 for plane_index, layout in enumerate(bundle.planes):
                     helper_uc.append(
-                        plane_identities[plane_index][peer].pointer
-                        + physical_slot * layout.nbytes
+                        plane_identities[plane_index][peer].pointer + physical_slot * layout.nbytes
                     )
 
         if self.terminals.aliases_same_backing is not True:
             raise ValueError("terminal UC/MC alias is not provider-attested")
-        terminal_local = _TensorIdentity.capture(
-            self.terminals.local_view, name="terminal.local"
-        )
+        terminal_local = _TensorIdentity.capture(self.terminals.local_view, name="terminal.local")
         terminal_mc = _TensorIdentity.capture(self.terminals.mc_view, name="terminal.mc")
         for terminal in (terminal_local, terminal_mc):
             if terminal.shape != (world,) or terminal.stride != (1,):
@@ -397,13 +383,9 @@ class LiveWeightArena:
     @staticmethod
     def _reject_overlaps(ranges: list[tuple[int, int, str]]) -> None:
         ordered = sorted(ranges)
-        for (_, previous_end, previous), (begin, _, current) in zip(
-            ordered, ordered[1:]
-        ):
+        for (_, previous_end, previous), (begin, _, current) in zip(ordered, ordered[1:]):
             if begin < previous_end:
-                raise ValueError(
-                    f"live arena mappings overlap: {previous} and {current}"
-                )
+                raise ValueError(f"live arena mappings overlap: {previous} and {current}")
 
     @staticmethod
     def _reject_terminal_overlap(
@@ -414,9 +396,7 @@ class LiveWeightArena:
         begin, end = terminal.pointer, terminal.pointer + terminal.shape[0] * 8
         for plane_begin, plane_end, name in ranges:
             if begin < plane_end and plane_begin < end:
-                raise ValueError(
-                    f"{label} terminal overlaps live weight plane {name}"
-                )
+                raise ValueError(f"{label} terminal overlaps live weight plane {name}")
 
 
 @runtime_checkable

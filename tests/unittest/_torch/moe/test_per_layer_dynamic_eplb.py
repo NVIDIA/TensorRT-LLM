@@ -814,6 +814,28 @@ def test_moe_ep_process_group_in_initialization(monkeypatch):
     assert bootstrapped == [8]
 
 
+def test_pick_rendezvous_host_ignores_caret_exclusion_and_link_local(monkeypatch):
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    ifaddrs = {
+        "lo": "127.0.0.1",
+        "docker0": "172.17.0.1",
+        "eth0": "10.0.0.42",
+        "ll0": "169.254.1.2",
+    }
+    monkeypatch.setattr(init_mod, "_ipv4_of_interface", ifaddrs.get)
+    monkeypatch.setattr(init_mod.socket, "gethostbyname", lambda _h: "10.0.0.99")
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+
+    # '^lo,docker0' is an exclusion list and must never select docker0.
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "^lo,docker0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.99"
+
+    # Link-local interfaces are skipped; explicit '=eth0' include is selected.
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "ll0,=eth0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.42"
+
+
 def test_communication_factory_disallows_deepep_under_per_layer_dynamic(monkeypatch):
     from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory as cf
     from tensorrt_llm.mapping import Mapping

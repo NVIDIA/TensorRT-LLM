@@ -506,6 +506,7 @@ def _run_live_planes_rank(
                 a_snap = module.a_plane.clone()
                 layer.finish_replica_plan(plan)
             main.synchronize()
+            dist.barrier()
             slot_stride = experts_per_rank + helper_slots
             if n_tok > 0:
                 flat_orig = sel.cpu().reshape(-1).tolist()
