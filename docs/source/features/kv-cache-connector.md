@@ -410,8 +410,10 @@ Admission-time queries require KV cache manager V2 and `disable_overlap_schedule
 executor checks at startup, and chunked prefill, without which they have no effect. They are ignored, with a
 warning, under attention data parallelism, for a capacity-only connector role, for connectors that
 reserve their prefix during admission, and for connector schedulers that do not declare
-`supports_admission_query`. Under `enable_swa_scratch_reuse` the pages a shifting offer needs are
-not booked at admission; `prepare_resources` grows them as on the final-batch path. The settings are
+`supports_admission_query`. Under `enable_swa_scratch_reuse`, or when a layer group has a sliding
+window, the pages a shifting offer needs are not booked at admission; `prepare_resources` grows them
+as on the final-batch path. The booked pages cover the offer as `prepare_resources` trims it (the
+reuse-match backoff of a one-model draft, for example), not the raw answer. The settings are
 configuration rather than environment variables because they change admission behavior and can
 differ between the context and generation servers of one disaggregated deployment.
 
@@ -963,7 +965,10 @@ its last line and skipped when there is nothing to report:
   `max_holed_tokens` the stored tokens behind a hole that are recomputed anyway. They come from the
   lookup's own existence probe, so they cost no extra store call. Only a rank that looks prefixes
   up reports them: rank 0 under tensor parallelism, every owner under attention DP. Frequent holes
-  are what [`soft_pin_ttl_ms` and `group_blocks`](#pool-eviction) address.
+  are what [`soft_pin_ttl_ms` and `group_blocks`](#pool-eviction) address. The counters count
+  lookups, not requests: with [admission-time queries](#admission-time-queries), a request asked
+  again after giving its chunk back or being dropped before `prepare_resources` is counted again,
+  so `holed_tokens` can exceed the tokens actually recomputed.
 * `mooncake-store load stats` counts loads (`start_load_kv` passes that moved pages, or with
   [`async_load`](#asynchronous-loads) each parked request's load), their `pages`, store calls
   (`batches`), `loaded_gib` and `failed_pages`, the transfer time from the destinations being ready

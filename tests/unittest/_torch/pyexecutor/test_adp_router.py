@@ -2532,7 +2532,7 @@ class TestWorkAwareADPRouter:
 
     def test_gather_all_rank_states_keeps_connector_fields(self):
         dist = _mock_dist(tp_rank=0, tp_size=1)
-        dist.tp_allgather.side_effect = lambda payload: [payload]
+        dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
         router = WorkAwareADPRouter(dist)
         single_rank = self._states((0, 0))
         self._route(router, [self._item(1, 6_000, "x")], states=single_rank)
@@ -2638,6 +2638,36 @@ class TestWorkAwareADPRouter:
         assert results0 == results1
         assert list(r0._conv_prompt_len.items()) == list(r1._conv_prompt_len.items())
         assert list(r0._estimated_work.items()) == list(r1._estimated_work.items())
+
+    def test_routing_matches_when_prompts_go_only_to_owners(self):
+        """Under prompts_to_owners, rank 0 routes the requests with their prompts.
+
+        The other ranks route copies whose request holds a one-token
+        placeholder and whose queue item carries the real length; placements
+        and tables must still agree.
+        """
+        batch = [(1, 500, "B"), (2, 8_000, "A"), (3, 400, None), (4, 3_000, "B")]
+
+        def run(tp_rank, without_prompts):
+            router = WorkAwareADPRouter(_mock_dist(tp_rank=tp_rank, tp_size=2))
+            items = []
+            for req_id, prompt_len, conversation_id in batch:
+                item = self._item(req_id, prompt_len, conversation_id)
+                if without_prompts:
+                    # As RequestBroadcaster's `_without_prompt` sends it.
+                    item.request.num_input_tokens = 1
+                    item = replace(item, num_input_tokens=prompt_len)
+                items.append(item)
+            assigned, expected = self._route(router, items)
+            return router, self._ranks(assigned), expected
+
+        r0, ranks0, expected0 = run(0, without_prompts=False)
+        r1, ranks1, expected1 = run(1, without_prompts=True)
+        assert (ranks1, expected1) == (ranks0, expected0)
+        assert ranks0 == {1: 1, 2: 0, 3: 1, 4: 1}
+        assert list(r1._conv_prompt_len.items()) == list(r0._conv_prompt_len.items())
+        assert list(r1._estimated_work.items()) == list(r0._estimated_work.items())
+        assert r1._estimated_work[2] == 8_000
 
     def test_lru_tables_are_bounded(self):
         router = WorkAwareADPRouter(_mock_dist(tp_size=2), max_entries=2)

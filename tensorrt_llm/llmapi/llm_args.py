@@ -3745,7 +3745,10 @@ class KvCacheConnectorAdmissionConfig(StrictBaseModel):
     The scheduler asks a connector that declares
     `KvCacheConnectorScheduler.supports_admission_query` for its prefix while
     it admits a first context chunk, once the chunk is sized and its pages are
-    allocated, and books the pages a shifting offer needs at that point.
+    allocated, and books the pages a shifting offer needs at that point. Under
+    enable_swa_scratch_reuse, or when a layer group has a sliding window,
+    prepare_resources grows those pages instead and max_offer_deferrals has no
+    effect.
     """
     max_uncharged_parks: NonNegativeInt = Field(
         default=0,
@@ -3824,11 +3827,13 @@ class KvCacheConnectorConfig(StrictBaseModel):
         description="Ask the connector for a first context chunk's prefix while "
         "the scheduler admits it, instead of after the batch is final. None "
         "keeps final-batch queries; {} enables admission queries and page "
-        "booking only; max_uncharged_parks > 0 also admits chunks that park for "
-        "an asynchronous load without a token charge. Requires KVCacheManagerV2 "
-        "with context chunking and disable_overlap_scheduler=True. Ignored, with "
-        "a warning, under attention DP, for a capacity-only role, for "
-        "prefix-reservation connectors, and for connectors that do not declare "
+        "booking only (no booking under enable_swa_scratch_reuse or with a "
+        "sliding-window layer group); max_uncharged_parks > 0 also admits "
+        "chunks that park for an asynchronous load without a token charge. "
+        "Requires KVCacheManagerV2 with context chunking and "
+        "disable_overlap_scheduler=True. Ignored, with a warning, under "
+        "attention DP, for a capacity-only role, for prefix-reservation "
+        "connectors, and for connectors that do not declare "
         "supports_admission_query.")
 
     @model_validator(mode="after")

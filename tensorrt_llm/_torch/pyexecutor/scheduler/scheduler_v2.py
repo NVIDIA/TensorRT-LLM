@@ -479,7 +479,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # A connector that declares `supports_admission_query` is asked for a
         # first chunk's prefix once the chunk is sized and allocated
         # (`_parks_for_async_load`), and the pages a shifting offer needs are
-        # booked right away. A first chunk the connector will load
+        # booked right away, except under SWA scratch reuse or with a
+        # sliding-window layer group. A first chunk the connector will load
         # asynchronously is parked by the executor before the forward pass, so
         # up to `max_uncharged_connector_parks` of them per pass are admitted
         # with a 0-token charge; they still take a request slot. Chunks under
@@ -2273,7 +2274,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         its pages allocated; a request dropped before `prepare_resources` is
         asked again on its next pass, as `supports_admission_query` allows.
         An offer that moves the chunk past its sized end gets its pages
-        (`KVCacheManagerV2.cover_admission_offer`). When the KV cache cannot
+        (`KVCacheManagerV2.cover_admission_offer`), except under SWA scratch
+        reuse or with a sliding-window layer group, where `prepare_resources`
+        grows them and no request defers. When the KV cache cannot
         cover them the request gives its chunk back and waits for a later pass,
         up to `max_connector_offer_deferrals` passes, rather than load only
         the blocks the chunk's pages hold and recompute the rest. Past that

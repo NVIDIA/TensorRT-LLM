@@ -709,27 +709,40 @@ def test_mooncake_e2e_work_aware_routing_under_attention_dp(mooncake_pool: Simpl
     ADP writes; this exercises routing and prefill, not a pool-hit speedup.
     """
     sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
-    llm = LLM(
-        **llm_kwargs(
-            mooncake_pool,
-            tensor_parallel_size=2,
-            enable_attention_dp=True,
-            kv_connector_config=KvCacheConnectorConfig(
-                connector="mooncake-store",
-                mooncake_store=mooncake_pool.config.model_copy(update={"role": "consumer"}),
-            ),
-            attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
-            max_batch_size=1,
-            enable_iter_perf_stats=True,
-            # Keep every iteration rather than the most recent 1000.
-            iter_stats_max_iterations=-1,
-        )
-    )
+    records_before = _segment_record_stamps(mooncake_pool.run_dir)
+    # Workers read their role from the rendered client config that
+    # `MOONCAKE_CONFIG_PATH` names, which takes precedence over `llm_args`.
+    with open(mooncake_pool.config_path) as handle:
+        rendered_role = json.load(handle).get("role", "both")
+    _set_client_settings(mooncake_pool.config_path, role="consumer")
     try:
-        outputs = llm.generate([PROMPT] * 4, sampling_params)
-        stats = llm.get_stats(timeout=30)
+        llm = LLM(
+            **llm_kwargs(
+                mooncake_pool,
+                tensor_parallel_size=2,
+                enable_attention_dp=True,
+                kv_connector_config=KvCacheConnectorConfig(
+                    connector="mooncake-store",
+                    mooncake_store=mooncake_pool.config.model_copy(update={"role": "consumer"}),
+                ),
+                attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
+                max_batch_size=1,
+                enable_iter_perf_stats=True,
+                # Keep every iteration rather than the most recent 1000.
+                iter_stats_max_iterations=-1,
+            )
+        )
+        try:
+            outputs = llm.generate([PROMPT] * 4, sampling_params)
+            stats = llm.get_stats(timeout=30)
+        finally:
+            llm.shutdown()
     finally:
-        llm.shutdown()
+        _set_client_settings(mooncake_pool.config_path, role=rendered_role)
+    joined = _records_since(mooncake_pool.run_dir, records_before)
+    assert joined == {(0, "consumer"), (1, "consumer")}, (
+        f"Expected both attention-DP ranks as consumers, got {sorted(joined)}."
+    )
 
     token_ids = [list(output.outputs[0].token_ids) for output in outputs]
     for index, replayed in enumerate(token_ids[1:], start=1):

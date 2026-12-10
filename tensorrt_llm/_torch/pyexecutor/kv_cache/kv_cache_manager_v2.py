@@ -9013,6 +9013,17 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_connector_admission_offer = offer
         return offer.parks
 
+    @cached_property
+    def _has_windowed_layer_groups(self) -> bool:
+        """Whether any layer group has a sliding window, mixed-precision tail groups included.
+
+        Read by `cover_admission_offer` on first use rather than in __init__,
+        which leaves the runtime layer list alone on its default path.
+        """
+        return any(
+            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
+        )
+
     def cover_admission_offer(self, req: LlmRequest) -> bool:
         """Grow the allocation to the window this pass's admission answer moves the chunk to.
 
@@ -9021,10 +9032,11 @@ class KVCacheManagerV2(BaseResourceManager):
         grow competes with every admission after this one in the pass; when it
         fails, `_reserve_connector_prefix` takes only the whole blocks the
         pages already hold and the rest of the offer is recomputed. Growing
-        here books the pages before the requests behind it allocate. Only the
-        capacity moves: the history stays at the local match until
-        `_reserve_connector_prefix` places the served prefix, so a
-        sliding-window layer group holds the offer's pages until then.
+        here books the pages before the requests behind it allocate. The offer
+        is trimmed as `_apply_connector_matched_prefix` trims it, so this grow
+        is the one `_reserve_connector_prefix` would make. Only the capacity
+        moves: the history stays at the local match until
+        `_reserve_connector_prefix` places the served prefix.
 
         Args:
             req: The context request just asked by `query_connector_at_admission`.
@@ -9032,9 +9044,10 @@ class KVCacheManagerV2(BaseResourceManager):
         Returns:
             False when the KV cache cannot cover the window; the scheduler then
             gives the chunk back and asks again on a later pass. True when there
-            is nothing to grow (no answer from this pass, a miss, an offer
-            inside the chunk, a shift `_reserve_connector_prefix` would refuse
-            anyway, or SWA scratch reuse) or the grow succeeded.
+            is nothing to grow (no answer from this pass, a miss, a trimmed
+            offer inside the chunk, a shift `_reserve_connector_prefix` would
+            refuse anyway, SWA scratch reuse, or a sliding-window layer group)
+            or the grow succeeded.
         """
         offer = req.py_connector_admission_offer
         if offer is None or offer.epoch != self._connector_admission_epoch:
@@ -9048,11 +9061,17 @@ class KVCacheManagerV2(BaseResourceManager):
             # chunk charged at that size, or be released and re-admitted. Leave
             # the shift to prepare_resources, as without admission queries.
             return True
+        if self._has_windowed_layer_groups:
+            # The history cannot move before the connector commits, so a
+            # sliding-window layer group would need a page per block of the
+            # offer here, where `_resize_for_served_prefix` later needs only the
+            # window. Leave the shift to prepare_resources.
+            return True
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
             return True
         local_end = offer.local_end
-        offered_end = min(local_end + offer.num_tokens, req.prompt_len - 1)
+        offered_end = self._servable_connector_end(req, local_end, offer.num_tokens)
         chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
         if offered_end <= local_end or offered_end < chunk_end:
             return True
@@ -9106,6 +9125,35 @@ class KVCacheManagerV2(BaseResourceManager):
             end = end // self.tokens_per_block * self.tokens_per_block
         return max(0, end)
 
+    def _servable_connector_end(self, req: LlmRequest, local_end: int, num_tokens: int) -> int:
+        """End of the prefix a connector offer of `num_tokens` past `local_end` may serve.
+
+        Shared by `_apply_connector_matched_prefix` and `cover_admission_offer`,
+        so the pages booked at admission match the window moved at prepare time.
+
+        Args:
+            req: The context request the connector answered for.
+            local_end: Where the local match ends and the offer starts.
+            num_tokens: The tokens the connector offered past `local_end`.
+
+        Returns:
+            The trimmed end; at most `local_end` when nothing can be served.
+        """
+        if req.py_connector_load_failed:
+            # After a failed load the request computes locally, even if the
+            # connector keeps offering tokens.
+            num_tokens = 0
+        end = self._connector_safe_prefix_end(req, local_end + num_tokens)
+        # A connector-served prefix starves a hidden-state drafter like local
+        # reuse does: leave the spec recompute tail to the forward pass.
+        # Defensive today: startup rejects a KV connector with speculative
+        # decoding on this manager (py_executor.py), so a tail never meets a
+        # connector offer until that guard is lifted.
+        limit = self.context_reuse_claim_limit(req)
+        if limit is not None:
+            end = min(end, max(limit, local_end))
+        return end
+
     def _apply_connector_matched_prefix(self, req: LlmRequest) -> bool:
         """Ask the connector for a prefix and skip the runtime past what it takes.
 
@@ -9139,28 +9187,17 @@ class KVCacheManagerV2(BaseResourceManager):
             num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
                 req, local_end
             )
-        if req.py_connector_load_failed:
-            # After a failed load the request computes locally, even if the
-            # connector keeps offering tokens.
-            num_tokens = 0
-            if load_async:
-                logger.warning_once(
-                    "KV connector started another asynchronous load after a failed load; "
-                    "decline requests with py_connector_load_failed set to avoid delaying "
-                    "local recomputation",
-                    key="kv_connector_async_reload_after_failure",
-                )
-            # A transfer an asynchronous lookup started keeps its ownership
-            # until it completes, though no prefix is used.
-        offered_end = self._connector_safe_prefix_end(req, local_end + num_tokens)
-        # A connector-served prefix starves a hidden-state drafter like local
-        # reuse does: leave the spec recompute tail to the forward pass.
-        # Defensive today: startup rejects a KV connector with speculative
-        # decoding on this manager (py_executor.py), so a tail never meets a
-        # connector offer until that guard is lifted.
-        limit = self.context_reuse_claim_limit(req)
-        if limit is not None:
-            offered_end = min(offered_end, max(limit, local_end))
+        if req.py_connector_load_failed and load_async:
+            # `_servable_connector_end` serves nothing after a failed load. A
+            # transfer an asynchronous lookup started keeps its ownership until
+            # it completes, though no prefix is used.
+            logger.warning_once(
+                "KV connector started another asynchronous load after a failed load; "
+                "decline requests with py_connector_load_failed set to avoid delaying "
+                "local recomputation",
+                key="kv_connector_async_reload_after_failure",
+            )
+        offered_end = self._servable_connector_end(req, local_end, num_tokens)
 
         position = local_end
         if offered_end > local_end:

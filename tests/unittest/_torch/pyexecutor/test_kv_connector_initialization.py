@@ -139,10 +139,7 @@ def test_admission_query_is_resolved_during_connector_init(
     executor.disable_overlap_scheduler = True
     scheduler = object.__new__(KVCacheV2Scheduler)
     executor.scheduler = scheduler
-    executor.kv_cache_manager = Mock(spec=KVCacheManagerV2, enable_block_reuse=True)
-    executor.kv_cache_manager.impl = SimpleNamespace(
-        init_config=SimpleNamespace(cache_tiers=[SimpleNamespace(tier=CacheTier.GPU_MEM)])
-    )
+    executor.kv_cache_manager = _v2_cache(AttentionLayerConfig)
     executor.model_engine = Mock()
     executor.model_engine.model.named_modules.return_value = []
     layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])

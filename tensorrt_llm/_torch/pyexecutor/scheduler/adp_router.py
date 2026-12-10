@@ -1773,6 +1773,9 @@ class WorkAwareADPRouter(ADPRouter):
 
     Every rank routes the same new requests in the same order, so the
     conversation and per-request bookkeeping stay identical across ranks.
+    Prompt lengths are read with `_item_num_input_tokens`, because under
+    `prompts_to_owners` only rank 0 holds the prompts and the other ranks
+    route copies that carry their length instead.
 
     Intended for context servers whose KV cache connector restores prefixes
     from a pool shared by all attention-DP ranks: a conversation's earlier
@@ -1836,7 +1839,7 @@ class WorkAwareADPRouter(ADPRouter):
         Returns:
             The estimated prefill tokens, at least 1.
         """
-        prompt_len = _num_input_tokens(req_item.request)
+        prompt_len = _item_num_input_tokens(req_item)
         conv_id = self._conversation_id(req_item)
         work = prompt_len
         if conv_id is not None:
