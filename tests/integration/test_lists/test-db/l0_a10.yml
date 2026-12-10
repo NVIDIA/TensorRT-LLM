@@ -43,6 +43,12 @@ l0_a10:
   - unittest/_torch/modeling/test_multimodal_encoder_mixin.py
   - unittest/_torch/sampler/test_token_ban.py
   - unittest/_torch/sampler/test_in_graph_sampling.py
+  - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
+  - unittest/_torch/sampler/test_best_of_n.py
+  - unittest/_torch/sampler/test_greedy_tokens.py
+  - unittest/_torch/sampler/test_logits_logprobs.py
+  - unittest/_torch/sampler/test_penalties_e2e.py
+  - unittest/_torch/sampler/test_watermark.py
   - unittest/_torch/sampler/test_nonfinite_logits.py
   - unittest/_torch/disaggregation/test_disagg_index_mapper_early_release.py
   - unittest/_torch/pyexecutor/kv_cache/sharing
