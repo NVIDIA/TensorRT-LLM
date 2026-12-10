@@ -5751,6 +5751,52 @@ def test_socket_addresses_keep_off_never_paths_unless_the_front_end_is_allowed(
     assert _REFUSED_PATH(addresses[netdev], frontend, root) == refused
 
 
+@pytest.mark.parametrize(
+    "flags, rules, refused, frontend_refused",
+    [
+        (0x0, (), None, None),
+        (0x10, ("default-route",), "default-route on dev0", None),
+        # A storage check that could not run: never admitted, even as the front end.
+        (0x10000, ("unchecked",), "unchecked on dev0", "unchecked on dev0"),
+        (
+            0x10010,
+            ("default-route", "unchecked"),
+            "default-route, unchecked on dev0",
+            "default-route, unchecked on dev0",
+        ),
+    ],
+)
+def test_a_path_whose_storage_check_could_not_run_is_refused(
+    monkeypatch, flags, rules, refused, frontend_refused
+) -> None:
+    def path_rules(root, address, netdev, size, out):
+        netdev.value = b"dev0"
+        out._obj.value = flags
+        return 0
+
+    helper = SimpleNamespace(path_rules=path_rules)
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: helper)
+    assert _remote_wake.path_rules("10.9.0.5") == ("dev0", rules)
+    assert _REFUSED_PATH("10.9.0.5") == refused
+    assert _REFUSED_PATH("10.9.0.5", allow_frontend=True) == frontend_refused
+
+
+def test_paths_a_storage_scan_could_not_hold_are_refused(niql_path_rules, tmp_path) -> None:
+    """NIQL's scan holds 256 file system servers; with one more, a path it did not find on its
+    way to a server is unchecked, never clean, and no socket uses it."""
+    root, addresses = _host(tmp_path, "ib-rails")
+    with open(os.path.join(root, "proc/self/mountinfo"), "a") as handle:
+        for i in range(257):
+            handle.write(
+                f"{40 + i} 1 0:{100 + i} / /m{i} rw - nfs4 s{i}:/x rw,"
+                f"addr=10.50.{i // 200}.{i % 200 + 1}\n"
+            )
+    assert _remote_wake.path_rules(addresses["ib0"], root) == ("ib0", ("unchecked",))
+    assert _REFUSED_PATH(addresses["ib0"], True, root) == "unchecked on ib0"
+    # The servers' path itself was found: the front end, which the switch still admits.
+    assert _REFUSED_PATH(addresses["front0"], True, root) is None
+
+
 def test_an_address_no_device_holds_or_routes_is_refused(niql_path_rules, tmp_path) -> None:
     root = tmp_path / "empty"
     root.mkdir()
