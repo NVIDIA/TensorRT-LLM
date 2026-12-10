@@ -212,9 +212,9 @@ class TestV1PrefixCacheInvalidation:
 def _make_proxy(cls_name, model_world_size=1, rpc_client=None):
     """Construct an IPC or RPC proxy shell without triggering ZMQ/MPI init."""
     if cls_name == "ipc":
-        from tensorrt_llm.executor.proxy import GenerationExecutorProxy as Cls
+        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy as Cls
     else:
-        from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy as Cls
+        from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy as Cls
     p = object.__new__(Cls)
     if cls_name == "ipc":
         p.workers_started = False
@@ -1873,9 +1873,10 @@ class TestListenerAbortAndShutdown:
                 sent_acks.append(payload)
 
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
         executor._sleep_wakeup_comm = FakeComm()
         executor.device_id = 0
-        executor.dist = SimpleNamespace(rank=1, pp_size=1)
+        executor.dist = SimpleNamespace(rank=1, pp_size=1, world_size=2)
         executor.disable_overlap_scheduler = True
         executor.enable_attention_dp = False
         executor.control_request_barrier = threading.Event()

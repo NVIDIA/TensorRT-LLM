@@ -39,6 +39,7 @@ def _context_request() -> SimpleNamespace:
     """Build the request fields consumed by native context send retirement."""
     request = _request()
     request.is_context_only_request = True
+    request.is_generation_only_request = False
     request.is_child = False
     request.py_kv_send_session_retired = False
     request.py_kv_transfer_timed_out = False
@@ -56,6 +57,7 @@ def _harness(
 ) -> SimpleNamespace:
     """Run real coordinator/transfer-manager/reaper code with controlled engine effects."""
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None
     transceiver._send_sessions = {} if session is None else {401: session}
@@ -304,6 +306,7 @@ def _assert_transfer_only_progress(
 ) -> PyExecutor:
     """Exercise real idle and shutdown predicates against each rank's lifecycle state."""
     executor = object.__new__(PyExecutor)
+    executor.dist = dist
     executor._disagg_coordinator = harness.coordinator
     executor.kv_cache_transceiver = harness.transceiver
     executor.async_transfer_manager = harness.transfers
@@ -316,7 +319,6 @@ def _assert_transfer_only_progress(
     assert not executor.should_stop_processing
 
     executor.is_shutdown = False
-    executor.dist = dist
     executor.enable_attention_dp = False
     executor.control_requests = []
     executor.request_accumulated = []

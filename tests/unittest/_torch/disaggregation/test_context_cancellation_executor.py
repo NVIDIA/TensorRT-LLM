@@ -18,6 +18,7 @@ import pytest
 from fake_dist import FakeDistGroup, FakeDistRank
 from test_common.interface_checks import verify_instance
 
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
@@ -101,6 +102,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine._response_channel = ResponseChannel()
     engine.gather_all_responses = False
     engine.enable_attention_dp = False
+    engine.enable_iter_perf_stats = False
     engine.kv_connector_manager = None
     engine.previous_batch = None
     engine.inflight_req_ids = set()
@@ -126,6 +128,8 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
             "request_logical_context_cancellation",
             "has_retiring_gen_receives",
             "cancel_gen_logically",
+            "supports_group_receive_cancellation",
+            "needs_post_poll_gen_cancellation",
             "defer_gen_termination",
             "request_cancellation",
             "inflight_cancel_active",
@@ -135,7 +139,9 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.disagg.supports_logical_context_cancellation.return_value = True
     engine.disagg.request_logical_context_cancellation.return_value = True
     engine.disagg.has_retiring_gen_receives = False
-    engine.disagg.cancel_gen_logically.return_value = False
+    engine.disagg.cancel_gen_logically.return_value = ReceiveCancellation.NOT_HANDLED
+    engine.disagg.supports_group_receive_cancellation = False
+    engine.disagg.needs_post_poll_gen_cancellation = False
     engine.disagg.defer_gen_termination.return_value = False
     engine.disagg.request_cancellation.return_value = False
     engine.disagg.inflight_cancel_active.return_value = False
@@ -958,7 +964,7 @@ def test_control_drain_cancels_admitted_work_without_admitting_future_work(
         assert executor._progress_context_cancellations([request]) == []
         executor.disagg.request_logical_context_cancellation.assert_called_once_with(request)
     else:
-        executor._cancel_queued_context_requests(executor.waiting_queue)
+        executor._cancel_queued_requests(executor.waiting_queue)
         executor.disagg.request_logical_context_cancellation.assert_not_called()
         executor._do_terminate_request.assert_not_called()
     executor._enqueue_responses.assert_called_once()

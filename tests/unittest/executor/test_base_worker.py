@@ -6,6 +6,7 @@ import pickle
 import sys
 import time
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -16,14 +17,19 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import \
+    ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
 from utils.llm_data import llm_models_root
@@ -34,11 +40,13 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
+from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult, LogProbsResult
-from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
@@ -64,7 +72,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         SimpleNamespace(sampling_params=SimpleNamespace(
             return_perf_metrics=return_metrics))
     }
-    monkeypatch.setattr("tensorrt_llm.executor.result._build_perf_metrics_dict",
+    monkeypatch.setattr("tensorrt_llm.executor.utils._build_perf_metrics_dict",
                         lambda value: value)
 
     wrapped = base_worker._maybe_wrap_response(
@@ -76,6 +84,36 @@ def test_response_metrics_are_deserialized_only_when_requested(
     else:
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("collective", [False, True])
+def test_shutdown_stops_response_thread_with_admission_closed(collective):
+    """Checkpoint admission does not control ownership of the response thread."""
+    worker = object.__new__(GenerationExecutorWorker)
+    worker.doing_shutdown = False
+    worker.rpc_server = None
+    worker.llm_args = SimpleNamespace(backend="pytorch")
+    worker.engine = MagicMock()
+    worker.engine.can_enqueue_requests.return_value = False
+    worker.await_response_thread = MagicMock()
+    worker.await_response_thread.is_alive.return_value = True
+    worker._handle_background_error = MagicMock()
+    thread = worker.await_response_thread
+    engine = worker.engine
+    with (
+            patch("tensorrt_llm.executor.worker.uses_collective_shutdown",
+                  return_value=collective),
+            patch("tensorrt_llm.executor.worker.mpi_comm") as comm,
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch("torch.cuda.empty_cache"),
+    ):
+        comm.return_value.allgather.side_effect = lambda value: [value]
+        worker.shutdown()
+    thread.stop.assert_called_once()
+    thread.join.assert_called_once()
+    engine.shutdown.assert_called_once()
+    assert worker.engine is None
 
 
 @pytest.mark.cpu_only
@@ -401,6 +439,7 @@ def test_enqueue_request_wraps_lora_load_error():
         "Request", (), {
             "id": 1,
             "prompt_adapter_request": None,
+            "prompt_embeds": None,
             "lora_request": type("LoraRequest", (), {"adapter_id": 999})(),
         })()
 
@@ -482,6 +521,7 @@ def test_lora_identity_rejects_conflicting_request(
             worker._enqueue_request(
                 SimpleNamespace(id=1,
                                 prompt_adapter_request=None,
+                                prompt_embeds=None,
                                 lora_request=conflict))
     assert warning.call_args.args[1:3] == ("7", (path, "hf"))
     assert worker._lora_manager.load_from_ckpt.call_count == 1
@@ -987,9 +1027,10 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     gpu_worker.RayWorkerWrapper = MagicMock()
     for name, module in dependencies.items():
         monkeypatch.setitem(sys.modules, name, module)
-    source = Path(base_worker.__file__).parent / "ray" / "executor.py"
+    package_root = Path(base_worker.__file__).parents[1]
+    source = package_root / "llmapi/engine_client/ray_executor.py"
     spec = importlib.util.spec_from_file_location(
-        "tensorrt_llm.executor.ray._submit_test", source)
+        "tensorrt_llm.llmapi.engine_client._submit_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.RayExecutor
@@ -1037,6 +1078,91 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
         assert proxy._results == {7: result, 8: peer_result}
 
 
+@pytest.fixture
+def multimodal_enqueue_case(
+) -> tuple[BaseWorker, GenerationRequest, ExecutorRequestQueue]:
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    enqueue_request=queue.enqueue_request)
+    request = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=1, end_id=2),
+        multimodal_params=MultimodalParams(
+            multimodal_data={
+                "mrope_config": {
+                    "mrope_position_deltas": torch.tensor([[7]],
+                                                          dtype=torch.int32)
+                }
+            }))
+    request.set_id(11)
+    return worker, request, queue
+
+
+@pytest.mark.cpu_only
+def test_enqueue_transfers_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    result = GenerationResult(request)
+    request_id = worker._enqueue_request(request)
+    item = queue.request_queue.get_nowait()
+    assert item.id == request_id
+    envelope = item.request
+    assert envelope is not None
+    assert envelope.inputs.multimodal_data is not None
+    delta = envelope.inputs.multimodal_data["mrope_config"][
+        "mrope_position_deltas"]
+    tensor_ref = weakref.ref(delta)
+    storage_ref = StorageWeakRef(delta.untyped_storage())
+    del delta
+    assert request.multimodal_params is None
+    assert result._generation_request.multimodal_params is None
+    assert torch.equal(tensor_ref(), torch.tensor([[7]], dtype=torch.int32))
+    assert not storage_ref.expired()
+    envelope.inputs.multimodal_data = None
+    assert tensor_ref() is None
+    assert storage_ref.expired()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("accept_first", [False, True])
+def test_failed_enqueue_preserves_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+    accept_first: bool,
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    original_params = request.multimodal_params
+    assert original_params is not None
+    assert original_params.multimodal_data is not None
+    assert worker.engine is not None
+
+    def failing_enqueue(envelope: ExecutorRequest) -> None:
+        if accept_first:
+            queue.enqueue_request(envelope)
+        raise RuntimeError("enqueue failed")
+
+    worker.engine.enqueue_request = failing_enqueue
+    with pytest.raises(RequestError, match="enqueue failed"):
+        worker._enqueue_request(request)
+    assert request.multimodal_params is original_params
+    assert torch.equal(
+        original_params.multimodal_data["mrope_config"]
+        ["mrope_position_deltas"], torch.tensor([[7]], dtype=torch.int32))
+    if accept_first:
+        queued_request = queue.request_queue.get_nowait().request
+        assert queued_request is not None
+        assert queued_request.py_multimodal_data is original_params.multimodal_data
+    else:
+        assert queue.request_queue.empty()
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("ignore_eos", [False, True])
 @pytest.mark.parametrize("simple", [False, True])
@@ -1076,12 +1202,14 @@ def test_worker_enqueues_serializable_python_input_envelope(
         arrival_time=123.0,
     ).set_id(11)
 
+    request._checkpoint_validation_token = "private-probe" if simple else None
     assert worker._enqueue_request(request) == 42
     assert len(captured) == 1
     envelope = captured[0]
     assert isinstance(envelope, ExecutorRequest)
     assert not hasattr(envelope.request, "py_logprobs_mode")
     restored = pickle.loads(pickle.dumps(envelope))
+    assert restored.py_checkpoint_validation_token == request._checkpoint_validation_token
     parent = executor_request_to_llm_request(42, restored, [43, 44], False)
     for translated in (parent, *parent.child_requests):
         assert translated.py_client_id == 11
@@ -1093,6 +1221,201 @@ def test_worker_enqueues_serializable_python_input_envelope(
         assert translated.py_return_routed_experts
         torch.testing.assert_close(translated.py_multimodal_data["embedding"],
                                    torch.ones(2, 4))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+def test_first_postproc_params_carry_prompt_embeds_identity(
+        request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds(None, torch.ones(3, 8))
+    result = SimpleNamespace(
+        _params_transmitted=False,
+        sampling_params=None,
+        postproc_params=None,
+        disaggregated_params=DisaggregatedParams(request_type=request_type),
+        _generation_request=SimpleNamespace(prompt_embeds=embeds))
+
+    _, _, params = base_worker._get_params_for_first_rsp(
+        SimpleNamespace(_results={1: result}), 1)
+
+    if request_type == "context_only":
+        # A postproc record has no request, so the context result reads it here.
+        assert params.prompt_embeds.digest == embeds.digest
+        assert params.prompt_embeds.embeds is None
+    else:
+        assert params.prompt_embeds is None
+    assert base_worker._get_params_for_first_rsp(
+        SimpleNamespace(_results={1: result}), 1) == (None, None, None)
+
+
+def _prompt_embeds_worker(torch_dtype: str,
+                          keys_rows: bool = True) -> SimpleNamespace:
+    """A worker serving a hidden-size-4 model that admits prompt_embeds.
+
+    The checkpoint config names no dtype; the model runs in ``torch_dtype``.
+    """
+    model = SimpleNamespace(
+        supports_prompt_embeds=True,
+        prompt_embeds_config_unsupported_reason=lambda: None,
+        config=SimpleNamespace(hidden_size=4, torch_dtype=None),
+        model_config=SimpleNamespace(torch_dtype=torch_dtype),
+    )
+    return SimpleNamespace(
+        llm_args=SimpleNamespace(
+            speculative_config=None,
+            parallel_config=SimpleNamespace(enable_attention_dp=False,
+                                            cp_size=1),
+        ),
+        engine=SimpleNamespace(model_engine=SimpleNamespace(model=model)),
+        _cache_manager_keys_rows=lambda: keys_rows,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("speculative_decoding", "with speculative decoding"),
+        ("attention_dp", "with attention data parallelism"),
+        ("context_parallel", "with context parallelism"),
+        ("model_refusal", "by SimpleNamespace: it reads token ids"),
+        ("hidden_size",
+         r"hidden size \(3\) does not match the model hidden size \(4\)"),
+        ("past_prompt", "positions exceed the prompt length"),
+        # The float16 limit, the largest bfloat16 below it, and 65536 in each.
+        ("float32_at_limit", None),
+        ("float32_above_limit", "float16 range"),
+        ("bfloat16_below_limit", None),
+        ("bfloat16_above_limit", "float16 range"),
+        # A bfloat16 model: float32 rows up to its limit, and the float32 limit.
+        ("float32_at_bfloat16_limit", None),
+        ("float32_above_bfloat16_limit", "bfloat16 range"),
+    ])
+def test_prompt_embeds_admission(case: str, match: str | None) -> None:
+    # Each rejection reaches the caller with its reason; the worker serves a
+    # float16 model unless the case names bfloat16's limit.
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    worker = _prompt_embeds_worker(
+        "bfloat16" if case.endswith("bfloat16_limit") else "float16")
+    rows, prompt_len = torch.ones(2, 4), 2
+    if case == "speculative_decoding":
+        worker.llm_args.speculative_config = object()
+    elif case == "attention_dp":
+        worker.llm_args.parallel_config.enable_attention_dp = True
+    elif case == "context_parallel":
+        worker.llm_args.parallel_config.cp_size = 2
+    elif case == "model_refusal":
+        worker.engine.model_engine.model.prompt_embeds_config_unsupported_reason = (
+            lambda: "it reads token ids")
+    elif case == "hidden_size":
+        rows = torch.ones(2, 3)
+    elif case == "past_prompt":
+        prompt_len = 1
+    else:
+        value = {
+            "float32_at_limit": 65504.0,
+            "bfloat16_below_limit": 65280.0,
+            "float32_at_bfloat16_limit": torch.finfo(torch.bfloat16).max,
+            "float32_above_bfloat16_limit": torch.finfo(torch.float32).max,
+        }.get(case, 65536.0)
+        dtype = torch.float32 if case.startswith("float32") else torch.bfloat16
+        rows = torch.tensor([[0.5, -value, 1.0, 2.0]], dtype=dtype)
+    _, embeds = build_prompt_embeds(None, rows)
+    request = GenerationRequest(list(range(prompt_len)),
+                                SamplingParams(max_tokens=1),
+                                prompt_embeds=embeds)
+    if match is None:
+        BaseWorker._check_prompt_embeds(worker, request)
+    else:
+        with pytest.raises(RequestError, match=match):
+            BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("v2", [True, False], ids=["v2", "v1"])
+@pytest.mark.parametrize("schedule_style",
+                         [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
+def test_prompt_embeds_disaggregated_deployment_checks(
+        request_type: str, v2: bool, schedule_style: str | None) -> None:
+    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows,
+    # and with generation_first neither role can check the other's rows.
+    # The generation role holds only the identity of float32 rows for a float16 model.
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1),
+        prompt_embeds=pe.identity_only()
+        if request_type == "generation_only" else pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=None
+            if schedule_style is None else DisaggScheduleStyle[schedule_style],
+        ),
+    )
+    worker = _prompt_embeds_worker("float16", keys_rows=v2)
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError,
+                           match="schedule_style generation_first"):
+            BaseWorker._check_prompt_embeds(worker, request)
+    elif v2:
+        BaseWorker._check_prompt_embeds(worker, request)
+    else:
+        with pytest.raises(RequestError, match="use_kv_cache_manager_v2"):
+            BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "v2, connector, keys_rows",
+    [(True, None, True), (False, None, False), (True, object(), False)],
+    ids=["v2", "v1", "v2_connector"],
+)
+def test_prompt_embeds_cache_salt(v2: bool, connector: object | None,
+                                  keys_rows: bool) -> None:
+    # Where blocks are keyed by ids alone (V1, external KV stores) the salt scopes the prompt.
+    import pickle
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+        KVCacheManagerV2
+    from tensorrt_llm.inputs.prompt_embeds import (build_prompt_embeds,
+                                                   prompt_embeds_cache_salt)
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    params = SamplingParams(max_tokens=1)
+    worker = SimpleNamespace(
+        llm_args=SimpleNamespace(kv_connector_config=connector),
+        _cache_manager_keys_rows=lambda: v2,
+    )
+    worker._kv_cache_keys_prompt_embeds = lambda: BaseWorker._kv_cache_keys_prompt_embeds(
+        worker)
+    plain = GenerationRequest([1, 2, 3], params, cache_salt="s")
+    embeds = GenerationRequest([1, 2, 3],
+                               params,
+                               cache_salt="s",
+                               prompt_embeds=pe)
+    assert embeds.cache_salt == "s"
+    assert BaseWorker._effective_cache_salt(worker, plain) == "s"
+    salt = BaseWorker._effective_cache_salt(worker, embeds)
+    assert salt == ("s" if keys_rows else prompt_embeds_cache_salt(
+        "s", pe.digest))
+    assert KVCacheManagerV2.keys_prompt_embeds_rows
+    # A plain request cannot claim the derived salt of an embedding request.
+    derived = prompt_embeds_cache_salt("s", pe.digest)
+    claimed = GenerationRequest([1, 2, 3], params, cache_salt=derived)
+    assert BaseWorker._effective_cache_salt(worker,
+                                            claimed) not in (derived, None)
+    restored = pickle.loads(pickle.dumps(embeds))
+    assert torch.equal(restored.prompt_embeds.embeds, pe.embeds)
+    assert restored.prompt_embeds.row_digests == pe.row_digests
 
 
 @pytest.mark.cpu_only
