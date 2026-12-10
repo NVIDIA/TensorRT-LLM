@@ -36,15 +36,18 @@ its own shard and the engine build is agreed across the TP group (``tp_agree_bui
 collective).  The boundary's TP all-reduce is excluded (``push=None``): ``_moe`` returns the rank's
 partial, as production does before the decode layer's boundary reduction.
 
-Stages are the production MoE's unfused sub-steps on prestaged intermediates: ``router``
-(``_decode_router_logits``), ``routed`` (``DecodeTarget._routed_chunks`` on the prestaged logits)
-and ``shared`` (``DecodeTarget._swiglu_mlp``).  The fused engine folds all three into one launch,
-so the stages time the composition ``_moe`` falls back to when no engine is built.
+One stage, ``engine``: the production ``m3_moe_engine`` launch on the layer's prebuilt engine
+(``core.engine(i, rows, shared=True)``), the one call ``_moe`` makes for 1..8 rows.  The engine
+fuses router, routed experts and shared expert, so their split is not observable in this path;
+``stage.other`` (chain minus the engine) is ``_moe``'s own dispatch.  ``build`` checks with an AST
+guard that ``DecodeTarget._moe`` still resolves the engine and launches ``m3_moe_engine``
+(``check_composition``), and ``stages()`` fails loudly when no engine is built for the rows.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
 import types
 from dataclasses import replace
 from typing import Any, Callable, Sequence
@@ -58,6 +61,7 @@ from moduleperf.adapters.moe_op import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
+from moduleperf.recipes import production as _composition
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "minimax_m3_1_flash_moe_module"
@@ -122,7 +126,7 @@ RECIPE = register(
         module="moe",
         model_core="minimax_m3",
         import_path=__name__,
-        stages=("router", "routed", "shared"),
+        stages=("engine",),
         weight_layout_source=(
             f"{_FAMILY}/m31_weights.py (MiniMaxM31Weights.WEIGHTS MoE entries, manifest, _fill); "
             f"{_TARGET}/modeling.py (MiniMaxM3Tp4ModelingV2._derive_moe, _build_engine_agreed, "
@@ -215,9 +219,7 @@ def chain_provenance() -> dict[str, Any]:
         "name": RECIPE_NAME,
         "stages": list(RECIPE.stages),
         "chain": f"{_TARGET}/modeling.py:DecodeTarget._moe(i, h, return_parts=False, push=None)",
-        "router": f"{_TARGET}/modeling.py:_decode_router_logits",
-        "routed": f"{_TARGET}/modeling.py:DecodeTarget._routed_chunks",
-        "shared": f"{_TARGET}/modeling.py:DecodeTarget._swiglu_mlp",
+        "engine": f"{_TARGET}/modeling.py:m3_moe_engine(h, core.engine(i, rows, shared=True))",
         "holder": "MiniMaxM3Tp4ModelingV2 without __init__: MoE attributes + one MoE layer's params",
         "excluded": ["tp all_reduce of rank partials (push=None)"],
     }
@@ -374,6 +376,15 @@ def build_holder(*, mapping: Any, device: Any, seed: int) -> Any:
     return core
 
 
+#: ``DecodeTarget._moe``'s fused path in source order: the engine lookup, then its launch.
+COMPOSITION = ("engine", "m3_moe_engine")
+
+
+def check_composition(source: str) -> None:
+    """Raise when production ``DecodeTarget._moe`` no longer launches the engine ``stages()`` times."""
+    _composition.check_composition(RECIPE_NAME, "DecodeTarget._moe", source, COMPOSITION)
+
+
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
 
@@ -402,11 +413,12 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
         )
     engines[(num_tokens, True, True)] = engine
     modeling = _import(_MODELING)
+    check_composition(inspect.getsource(modeling.DecodeTarget._moe))
     module = types.SimpleNamespace(
         core=core,
         target=modeling.DecodeTarget(core),
         layer=LAYER,
-        decode_router_logits=modeling._decode_router_logits,
+        m3_moe_engine=modeling.m3_moe_engine,
     )
     engine_kind = (
         modeling.TP4_MOE_ENGINE_PATH
@@ -469,16 +481,16 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
 
 
 def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """The production MoE's unfused sub-steps: router logits, routed experts on them, shared expert."""
+    """The production fused MoE engine launch ``_moe`` makes for the decode rows (see the module doc)."""
     m = handle.module
-    x = inputs.tensors["x"]
-    router_logits = m.decode_router_logits(m.core, m.layer, x)
-    shared_prefix = f"l{m.layer}_sh"
-    return (
-        ChainStage("router", lambda: m.decode_router_logits(m.core, m.layer, x)),
-        ChainStage("routed", lambda: m.target._routed_chunks(m.layer, x, router_logits)),
-        ChainStage("shared", lambda: m.target._swiglu_mlp(x, shared_prefix, False)[0]),
-    )
+    x = inputs.tensors["x"].contiguous()
+    engine = m.core.engine(m.layer, x.shape[0], shared=True)
+    if engine is None:
+        raise RuntimeError(
+            f"{RECIPE_NAME}: no {x.shape[0]}-row MoE engine for layer {m.layer}; "
+            "_moe would take the unfused path the engine stage does not time"
+        )
+    return (ChainStage("engine", lambda: m.m3_moe_engine(x, engine, None, None)),)
 
 
 __all__ = [

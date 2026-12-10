@@ -53,7 +53,7 @@ def test_recipe_is_registered_as_production_module():
     assert registered.module == "moe"
     assert registered.model_core == "minimax_m3"
     assert registered.weight_semantics == "production_loader_synthetic"
-    assert registered.stages == ("router", "routed", "shared")
+    assert registered.stages == ("engine",)
     assert recipe.QUANT == "NVFP4"
 
 
@@ -65,7 +65,7 @@ def test_production_row_validates_with_real_tp4_geometry():
     assert case.config["local_num_experts"] == 128
     assert case.workload["hidden_size"] == 6144 and case.workload["top_k"] == 4
     assert case.provenance["recipe"]["weight_semantics"] == "production_loader_synthetic"
-    assert registered_stages(case) == ["router", "routed", "shared"]
+    assert registered_stages(case) == ["engine"]
 
 
 @pytest.mark.parametrize(
@@ -83,33 +83,25 @@ def test_production_row_rejects_unsupported_layouts(overrides, match):
         MoeV2ModuleAdapter().validate_row(_row(**overrides))
 
 
-def _handle(events: list, x):
-    logits = torch.zeros(x.shape[0], 128)
-
+def _handle(events: list, x, engine="engine"):
     class FakeTarget:
         def _moe(self, i, h, *, return_parts, do_finalize=True, push=None):
             events.append(("moe", i, return_parts, push))
             assert h is x
             return torch.ones_like(h), None, False, False
 
-        def _routed_chunks(self, i, h, router_logits):
-            events.append(("routed", i))
-            assert h is x and router_logits is logits
-            return torch.zeros_like(h)
+    class FakeCore:
+        def engine(self, i, rows, shared):
+            events.append(("engine_lookup", i, rows, shared))
+            return engine
 
-        def _swiglu_mlp(self, h, prefix, low_m_gemm, push=None, dense=False):
-            events.append(("shared", prefix, low_m_gemm))
-            return torch.zeros_like(h), False
-
-    core = types.SimpleNamespace()
-
-    def decode_router_logits(c, i, h):
-        events.append(("router", i))
-        assert c is core and h is x
-        return logits
+    def m3_moe_engine(h, eng, residual, arp):
+        events.append(("m3_moe_engine", eng, residual, arp))
+        assert h is x
+        return torch.zeros_like(h)
 
     module = types.SimpleNamespace(
-        core=core, target=FakeTarget(), layer=0, decode_router_logits=decode_router_logits
+        core=FakeCore(), target=FakeTarget(), layer=0, m3_moe_engine=m3_moe_engine
     )
     return ModuleHandle(module=module, state={}, introspection={}), InputPack(
         tensors={"x": x}, metadata={}, seed=0
@@ -125,18 +117,48 @@ def test_chain_is_the_production_decode_moe_without_its_push():
     assert torch.equal(out, torch.ones_like(x))
 
 
-def test_stages_call_production_sub_steps_on_prestaged_logits():
+def test_the_stage_is_the_production_engine_launch_the_chain_takes():
     events: list = []
     x = torch.zeros(4, 6144, dtype=torch.bfloat16)
     handle, inputs = _handle(events, x)
     stages = recipe.stages(handle, inputs)
-    assert [s.name for s in stages] == list(recipe.RECIPE.stages)
+    assert [s.name for s in stages] == list(recipe.RECIPE.stages) == ["engine"]
     assert all(isinstance(s, ChainStage) for s in stages)
-    assert events == [("router", 0)], "stages() prestages only the router logits"
+    assert events == [("engine_lookup", 0, 4, True)], "stages() resolves the engine once"
     events.clear()
-    for stage in stages:
-        stage.call()
-    assert events == [("router", 0), ("routed", 0), ("shared", "l0_sh", False)]
+    stages[0].call()
+    assert events == [("m3_moe_engine", "engine", None, None)]
+
+
+def test_stages_fail_loudly_without_a_built_engine():
+    x = torch.zeros(4, 6144, dtype=torch.bfloat16)
+    handle, inputs = _handle([], x, engine=None)
+    with pytest.raises(RuntimeError, match="no 4-row MoE engine"):
+        recipe.stages(handle, inputs)
+
+
+_M31_MODELING = (
+    "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
+    "minimax_m3_1_flash_nvfp4__sm_107__tp4/modeling.py"
+)
+
+
+def test_production_moe_launches_the_engine_the_stage_times(production_source):
+    recipe.check_composition(production_source(_M31_MODELING, "DecodeTarget._moe"))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("folded = m3_moe_engine(", "folded = m31_moe_engine("),
+        ("engine = core.engine(", "engine = core.moe_engine("),
+    ],
+)
+def test_check_composition_fails_when_the_engine_path_changes(production_source, old, new):
+    source = production_source(_M31_MODELING, "DecodeTarget._moe")
+    assert old in source
+    with pytest.raises(RuntimeError, match="production DecodeTarget._moe calls"):
+        recipe.check_composition(source.replace(old, new, 1))
 
 
 def _fake_runtime(monkeypatch, engine):
@@ -168,15 +190,20 @@ def _fake_runtime(monkeypatch, engine):
         holders.append(FakeCore(mapping))
         return holders[-1]
 
+    def decode_target(core):
+        return ("target", core)
+
+    decode_target._moe = lambda: None
     modeling = types.SimpleNamespace(
-        DecodeTarget=lambda core: ("target", core),
-        _decode_router_logits=object(),
+        DecodeTarget=decode_target,
+        m3_moe_engine=object(),
         TP4_MOE_ENGINE_PATH="m31_tp4_moe_engine",
         MOE_ENGINE=types.SimpleNamespace(path="m3_moe"),
         m31_tp4_moe_engine=types.SimpleNamespace(is_engine=lambda e: False),
     )
     monkeypatch.setattr(recipe, "build_holder", build_holder)
     monkeypatch.setattr(recipe, "_import", lambda name: modeling)
+    monkeypatch.setattr(recipe, "check_composition", lambda source: built.append("composition"))
     return built, holders
 
 
@@ -194,7 +221,7 @@ def test_build_agrees_the_production_engine_for_the_row_count(monkeypatch):
     run, ctx = _run(rank=1)
     handle = recipe.build(run, ctx)
     (core,) = holders
-    assert built == [(recipe.LAYER, 4)]
+    assert built == [(recipe.LAYER, 4), "composition"]
     assert core.moe_engines[recipe.LAYER] == {(4, True, True): engine}
     assert core.mapping.tp_size == 4 and core.mapping.rank == 1 and core.mapping.moe_ep_size == 1
     assert handle.module.target == ("target", core)
