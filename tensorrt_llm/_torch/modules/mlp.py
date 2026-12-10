@@ -9,14 +9,13 @@ import torch
 from torch import nn
 
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.mapping import Mapping
 
 from ..custom_ops.nvfp4_sfc_finalize import FP8_MAX
 from ..model_config import ModelConfig
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..utils import Fp4QuantizedTensor, gelu_tanh, relu2
-from .linear import (Linear, TensorParallelMode, UnquantizedLinearMethod,
-                     WeightMode, WeightsLoadingConfig,
+from .linear import (FP8QDQLinearMethod, Linear, TensorParallelMode,
+                     UnquantizedLinearMethod, WeightMode, WeightsLoadingConfig,
                      is_dynamic_nvfp4_input_eligible,
                      is_static_nvfp4_input_eligible)
 
@@ -126,17 +125,10 @@ class MLP(nn.Module):
         self.mapping = config.mapping
         if overridden_tp_size is not None:
             assert config.mapping.tp_size % overridden_tp_size == 0
-            tp_size = overridden_tp_size
-            # "Misuse" pp_size here to perform all-reduce within smaller groups
-            pp_size = config.mapping.pp_size * config.mapping.tp_size // overridden_tp_size
-            mapping = Mapping(
-                world_size=tp_size * pp_size,
-                rank=self.mapping.rank,
-                gpus_per_node=self.mapping.gpus_per_node,
-                tp_size=tp_size,
-                pp_size=pp_size,
-                enable_attention_dp=self.mapping.enable_attention_dp,
-            )
+            # All-reduce within smaller groups of ranks.
+            mapping = config.mapping.split_tp(
+                config.mapping.tp_size // overridden_tp_size,
+                enable_attention_dp=self.mapping.enable_attention_dp)
         else:
             mapping = config.mapping
 
@@ -178,6 +170,7 @@ class MLP(nn.Module):
         )
 
         self._use_fused_relu2_quant = False
+        self._use_fp8_gelu_fusion = False
         self._use_fused_gelu = False
         self._use_fused_gelu_fp4out = False
         self._use_fused_gelu_deferred_fp4out = False
@@ -208,13 +201,40 @@ class MLP(nn.Module):
     # the (still fused) bf16-out path.
     _FP4OUT_MIN_M = 128
 
+    def enable_fp8_gelu_fusion(self) -> bool:
+        """Run up_proj with bias + GELU(tanh) + FP8 output in its GEMM epilogue, feeding
+        down_proj's static FP8 input directly. Call after weights are loaded; returns whether
+        the fusion applies (static FP8 up/down projections on the cuBLAS path)."""
+        up, down = self.up_proj, self.down_proj
+        self._use_fp8_gelu_fusion = (
+            self.activation is gelu_tanh
+            and up.quant_method.supports_cublas_epilogues(up)
+            and isinstance(down.quant_method, FP8QDQLinearMethod)
+            and not down.quant_method.requires_unquantized_activation
+            and down.quant_method.get_static_input_scale(down) is not None
+            and not up.gather_output)
+        return self._use_fp8_gelu_fusion
+
     def forward(
         self,
         x: Union[torch.Tensor, Fp4QuantizedTensor],
         lora_params: Optional[dict] = None,
+        defer_down_bias: bool = False,
     ) -> torch.Tensor:
+        """With defer_down_bias, returns down_proj's output without its bias (the caller adds it)."""
         if lora_params is not None:
+            if defer_down_bias:
+                raise ValueError("defer_down_bias is not supported with LoRA.")
             return self.forward_lora(x, lora_params=lora_params)
+
+        down_proj = (self.down_proj.forward_without_bias
+                     if defer_down_bias else self.down_proj)
+
+        if self._use_fp8_gelu_fusion and isinstance(x, torch.Tensor):
+            up = self.up_proj
+            return down_proj(
+                up.quant_method.apply_gelu_fp8_out(
+                    up, x, self.down_proj.inv_input_scale))
 
         # Fuse up_proj GEMM + bias + GELU(tanh) (+ NVFP4-quant) into the GEMM
         # epilogue (mirrors GatedMLP). Static eligibility can go stale: quant_method
@@ -230,17 +250,17 @@ class MLP(nn.Module):
                     and hasattr(getattr(self.down_proj, "quant_method", None),
                                 "_input_prepare")):
                 m = self._token_count(x)
-                return self.down_proj(
+                return down_proj(
                     self._fused_gelu(x, fp4_out=m >= MLP._FP4OUT_MIN_M))
             elif (self._use_fused_gelu_deferred_fp4out
                   and is_dynamic_nvfp4_input_eligible(self.down_proj)
                   and hasattr(getattr(self.down_proj, "quant_method", None),
                               "_input_prepare")):
                 m = self._token_count(x)
-                return self.down_proj(
+                return down_proj(
                     self._fused_gelu(x, deferred_fp4_out=m
                                      >= MLP._FP4OUT_MIN_M))
-            return self.down_proj(self._fused_gelu(x))
+            return down_proj(self._fused_gelu(x))
 
         if self._unquantized_gelu_fusion_eligible(x):
             x_act = self._fused_up_proj_gelu(x)
@@ -254,9 +274,7 @@ class MLP(nn.Module):
             else:
                 x_act = self.activation(x_up)
 
-        x_down = self.down_proj(x_act)
-
-        return x_down
+        return down_proj(x_act)
 
     def _unquantized_gelu_fusion_eligible(self, x: torch.Tensor) -> bool:
         """Whether the unquantized up projection can use the cuBLASLt GELU

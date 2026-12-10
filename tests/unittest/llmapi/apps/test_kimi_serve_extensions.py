@@ -298,6 +298,13 @@ class TestKimiExtensionMapping:
         req = self.apply(thinking={"type": "enabled", "keep": "all"}, reasoning_effort=effort)
         assert self.kwargs_of(req)["thinking_effort"] == effort
 
+    @pytest.mark.parametrize("effort, k3_effort", [("minimal", "low"), ("xhigh", "max")])
+    def test_openai_efforts_take_the_lowest_and_highest_k3_effort(
+        self, effort: str, k3_effort: str
+    ) -> None:
+        req = self.apply(reasoning_effort=effort)
+        assert self.kwargs_of(req) == {"thinking_effort": k3_effort}
+
     def test_reasoning_effort_none_disables_thinking_when_alone(self) -> None:
         req = self.apply(reasoning_effort="none")
         assert self.kwargs_of(req)["thinking"] is False
@@ -718,3 +725,21 @@ class TestKimiK3StrictGrammar:
         strict["function"]["strict"] = True
         fmt = self.build(monkeypatch, [strict])
         xgrammar.Grammar.from_structural_tag(json.dumps({"type": "structural_tag", "format": fmt}))
+
+
+def test_tool_grammar_argument_schemas_drop_negative_lower_bounds():
+    """Preserve other schema keywords when omitting negative lower bounds for xgrammar."""
+    from tensorrt_llm.serve.extensions.kimi_k31 import _without_negative_lower_bounds
+
+    schema = {
+        "type": "object",
+        "properties": {"v": {"type": "integer", "minimum": -10, "maximum": 10, "default": -1}},
+        "anyOf": [{"exclusiveMinimum": -1.5}, {"minimum": 0}],
+        "enum": [{"minimum": -3}],
+    }
+    assert _without_negative_lower_bounds(schema) == {
+        "type": "object",
+        "properties": {"v": {"type": "integer", "maximum": 10, "default": -1}},
+        "anyOf": [{}, {"minimum": 0}],
+        "enum": [{"minimum": -3}],
+    }

@@ -12,7 +12,7 @@ from .llm_request import LlmResponse
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
-__all__ = ["ResponseChannel"]
+__all__ = ["ResponseChannel", "mark_shutdown"]
 
 
 class ResponseChannel:
@@ -23,6 +23,12 @@ class ResponseChannel:
         self.response_cv = threading.Condition(self.response_lock)
         self.responses: dict[int, list[LlmResponse]] = {}
         self.result_wait_queues: dict[int, ActorHandle | None] = {}
+        self._closed = False
+
+    def close(self) -> None:
+        """Reject future publications while keeping responses already stored for readers."""
+        with self.response_cv:
+            self._closed = True
 
     def register(self, request_ids: Iterable[int], result_wait_queue: ActorHandle) -> None:
         """Forward the requests' future responses to a Ray result wait queue.
@@ -79,6 +85,8 @@ class ResponseChannel:
             routed: Triples from ``route``, in delivery order.
         """
         with self.response_cv:
+            if self._closed:
+                return
             for req_id, resp, result_wait_queue in routed:
                 if req_id in self.responses.keys():
                     self.responses[req_id].append(resp)
@@ -120,7 +128,7 @@ class ResponseChannel:
         *,
         is_shutdown: Callable[[], bool],
         read_error: Callable[[], BaseException | None],
-        mark_error_delivered: Callable[[], None],
+        mark_error_delivered: Callable[[BaseException], None],
     ) -> list[LlmResponse]:
         """Wait for one request's responses and take them.
 
@@ -128,8 +136,9 @@ class ResponseChannel:
             request_id: The request.
             timeout: Seconds to wait; None waits until a response arrives or shutdown.
             is_shutdown: Whether the executor has shut down, which ends the wait early.
-            read_error: The error that ended the executor loop, if any.
-            mark_error_delivered: Called once that error is raised to this caller.
+            read_error: The executor's terminal error, if any. It can be known
+                before the loop ends.
+            mark_error_delivered: Called with that error once it is raised to this caller.
 
         Returns:
             The request's stored responses, or an empty list on timeout.
@@ -156,10 +165,32 @@ class ResponseChannel:
                 if error is not None:
                     # The caller is about to see the original exception, so
                     # the crash is reportable without killing the world.
-                    mark_error_delivered()
+                    mark_error_delivered(error)
                     raise RuntimeError(f"Event loop terminated with error: {error}") from error
                 raise RuntimeError(
                     f"Event loop shut down before a response was received for request {request_id}."
                 )
             # Timed out without shutdown: return [] like the other timeouts.
             return []
+
+
+def mark_shutdown(executor, channel: ResponseChannel | None) -> None:
+    """Set ``executor.is_shutdown`` and wake every waiter of its response channel.
+
+    The waiters (``ResponseChannel.await_any`` and ``await_single``) wait for a
+    response or for shutdown, and an empty response batch is not delivered, so
+    whatever shuts an executor down wakes them itself. The flag is set under the
+    response condition, then every waiter is woken: one woken alone may be
+    waiting for another request. An executor without a response channel has no
+    waiters.
+
+    Args:
+        executor: The executor whose ``is_shutdown`` is set.
+        channel: Its response channel, or None.
+    """
+    if channel is None:
+        executor.is_shutdown = True
+        return
+    with channel.response_cv:
+        executor.is_shutdown = True
+        channel.response_cv.notify_all()
