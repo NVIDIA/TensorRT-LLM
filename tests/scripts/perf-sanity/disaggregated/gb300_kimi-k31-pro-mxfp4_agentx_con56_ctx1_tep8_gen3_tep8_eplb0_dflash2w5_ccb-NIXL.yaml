@@ -116,8 +116,6 @@ worker_config:
     disable_mm_encoder: true
     cuda_graph_config:
       max_batch_size: 1
-    prefill_cuda_graph_backend: breakable
-    prefill_capture_num_tokens: [256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 4096]
     max_batch_size: 8
     max_num_tokens: 16384
     max_seq_len: 1048576
