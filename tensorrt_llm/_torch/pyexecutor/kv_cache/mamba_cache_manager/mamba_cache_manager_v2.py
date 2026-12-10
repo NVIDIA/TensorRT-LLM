@@ -181,10 +181,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
+    describes_own_target_layers = True
+    appended_draft_layers_use_target_kv_factor = True
 
     # The buffer role through which the manager addresses a recurrent layer's
     # state slots: their layer group, page index scale and page count. A
@@ -226,6 +224,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
+        conv_section_widths: Optional[List[int]] = None,
         **kwargs,
     ) -> None:
         """See the class docstring."""
@@ -368,7 +367,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 )
             # TP-mismatch disaggregated transfers split the flat convolution
             # state at the semantic boundaries selected by the layout.
-            if conv_state_layout == "x_b_c":
+            if conv_section_widths is not None:
+                if sum(conv_section_widths) != conv_dim * tp_size or any(
+                    width <= 0 or width % tp_size for width in conv_section_widths
+                ):
+                    raise ValueError(
+                        "Convolution sections must cover the global width and divide over TP"
+                    )
+                self.conv_section_dims = [width // tp_size for width in conv_section_widths]
+            elif conv_state_layout == "x_b_c":
                 self.conv_section_dims = [
                     d_inner_local,
                     grouped_state_dim_local,
