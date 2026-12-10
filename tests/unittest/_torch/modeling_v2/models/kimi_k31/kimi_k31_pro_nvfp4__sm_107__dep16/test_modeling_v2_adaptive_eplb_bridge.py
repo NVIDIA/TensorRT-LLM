@@ -107,6 +107,7 @@ def _bridge(_register_names=False, **extra):
         "MegaMoeRouteStaging": _route_staging_type(),
         "MegaMoeBucket": object,
         "TOPK_DTYPE": "int32",
+        "NamedTuple": typing.NamedTuple,
     }
     namespace.update(extra)
     names = [
@@ -118,6 +119,9 @@ def _bridge(_register_names=False, **extra):
         "router_kwargs",
         "record_routed_rows",
         "route_fallback",
+        "RouteSlotMap",
+        "ROUTE_SLOT_MAP_MIN_ROWS",
+        "route_slot_map",
     ]
     if _register_names:
         names.append("register_layers")
@@ -631,9 +635,10 @@ class _RoutingHandle(_Handle):
         return ids + _SLOT_OFFSET
 
 
-def _chunk(monkeypatch, *, routes_adaptive):
+def _chunk(monkeypatch, *, routes_adaptive, max_tokens=64):
     """``_moe_megamoe_chunk`` of the target (and the two helpers it calls) over the real bridge, the
-    kernels replaced by recorders: ``(namespace, launches)``."""
+    kernels replaced by recorders: ``(namespace, launches)``. The routing stand-in writes the expert ids, or with a
+    slot map the slots ``e + 1000`` (as the route op's stand-in maps them) and records the map."""
     import torch
 
     _live_rows(monkeypatch)
@@ -642,9 +647,9 @@ def _chunk(monkeypatch, *, routes_adaptive):
     bucket = SimpleNamespace(
         routes_adaptive=routes_adaptive,
         masks_invalid_routes=True,
-        max_tokens=64,
+        max_tokens=max_tokens,
         combine_output=SimpleNamespace(device="cuda:0"),
-        topk_idx=torch.full((64, 16), -1, dtype=torch.int32),
+        topk_idx=torch.full((max_tokens, 16), -1, dtype=torch.int32),
     )
 
     def rubin_megamoe(x4, sf, ids, weights, *planes_ws_chunk_rows, **_):
@@ -657,8 +662,12 @@ def _chunk(monkeypatch, *, routes_adaptive):
         launches.append(dict(entry="bucket", ids=b.topk_idx[:rows].clone(), ak=ak, rows=rows))
         return "out"
 
-    def _moe_bucket_route(L, logits, b, rows):
-        b.topk_idx[:rows].copy_(_expert_ids(rows))
+    def _moe_bucket_route(L, logits, b, rows, slot_map=None):
+        if slot_map is None:
+            b.topk_idx[:rows].copy_(_expert_ids(rows))
+        else:
+            b.topk_idx[:rows].copy_(_expert_ids(rows) + _SLOT_OFFSET)
+            launches.append(dict(entry="route", slot_map=slot_map))
 
     ns.update(
         torch=torch,
@@ -687,11 +696,11 @@ def _layer(handle):
     return SimpleNamespace(layer_lb=handle, **{p: p for p in planes})
 
 
-def _run(ns, rt, handle, rows):
+def _run(ns, rt, handle, rows, chunk_max=64):
     import torch
 
     x = torch.zeros(rows, 32)
-    return ns["_moe_megamoe_chunk"](_layer(handle), x, x, 64, rt)
+    return ns["_moe_megamoe_chunk"](_layer(handle), x, x, chunk_max, rt)
 
 
 def test_a_staged_launch_of_an_adaptive_bucket_gets_the_expert_ids_and_the_route(monkeypatch):
@@ -743,6 +752,75 @@ def test_a_launch_in_its_bucket_gets_expert_ids_and_the_route_or_mapped_slots(
     else:
         assert launch["ak"] is None
         assert bool((launch["ids"] == _expert_ids(8) + _SLOT_OFFSET).all())
+
+
+# ---- the routing launch maps the slots itself (``route_slot_map``): more than 256 rows, pure decode steps ------------
+
+
+class _SlotHandle(_RoutingHandle):
+    """A layer handle with the balancer fields ``route_slot_map`` reads: its manager (EP rank, the counted rows of a
+    batch with context requests) and the layer's slots."""
+
+    num_slots = 960
+
+    def __init__(self, route, counted_rows=None):
+        super().__init__(route)
+        self.manager = SimpleNamespace(ep_rank=3, counted_rows=counted_rows)
+
+
+@pytest.mark.parametrize(
+    "case", ["no-balancer", "min-rows-raised", "cluster-rows", "mixed-step", "no-route"]
+)
+def test_the_routing_launch_keeps_expert_ids_where_the_router_must_map(monkeypatch, case):
+    _live_rows(monkeypatch)
+    ns = _bridge()
+    route = (TABLE, STATS, FORWARDS, True, True)
+    handle, rows = _SlotHandle(route), 510
+    if case == "no-balancer":
+        handle = None
+    elif case == "min-rows-raised":  # how a measurement compares the router's map at this width
+        ns["ROUTE_SLOT_MAP_MIN_ROWS"] = rows + 1
+    elif case == "cluster-rows":
+        rows = ns["ROUTE_SLOT_MAP_MIN_ROWS"] - 1
+    elif case == "mixed-step":
+        handle = _SlotHandle(route, counted_rows=(0, 100))
+    else:
+        handle = _SlotHandle(None)
+    assert ns["route_slot_map"](handle, _bucket(max_tokens=512), rows, first=True) is None
+    if case in ("min-rows-raised", "cluster-rows", "mixed-step"):
+        assert handle.calls == []  # the router's route is left for the launch
+
+
+def test_a_wide_launch_in_its_bucket_gets_the_routing_slots_and_no_route(monkeypatch):
+    """510 rows: the routing writes and counts the slots, the launch takes no adaptive route and the route op does not
+    run; with ``ROUTE_SLOT_MAP_MIN_ROWS`` raised past them the launch's router maps the expert ids as before."""
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
+    handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
+    _run(ns, rt, handle, 510, chunk_max=510)
+    route, launch = launches
+    slot_map = route["slot_map"]
+    assert route["entry"] == "route" and slot_map.stats_tokens == 510
+    # What the routing launch maps with: the layer's table, statistics, forward count, recording flag
+    # and first call, its EP rank and slots, and the live rows of the step (all of a chunked launch's
+    # rows when it has chunks).
+    assert (slot_map.tables, slot_map.stats, slot_map.forwards) == (TABLE, STATS, FORWARDS)
+    assert slot_map.stats_enabled is True and slot_map.stats_first is True
+    assert (slot_map.ep_rank, slot_map.num_slots) == (3, 960)
+    assert slot_map.live_word == ("current", "cuda:0")
+    chunked = ns["route_slot_map"](
+        _SlotHandle(handle._route), _bucket(max_tokens=512), 300, first=True, multi_chunk=True
+    )
+    assert chunked.live_word == ("all", "cuda:0")
+    assert launch["entry"] == "bucket" and launch["ak"] is None
+    assert bool((launch["ids"] == _expert_ids(510) + _SLOT_OFFSET).all())
+    assert handle.calls == [(True, {})] and handle.counted == []
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
+    ns["ROUTE_SLOT_MAP_MIN_ROWS"] = 511
+    handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
+    _run(ns, rt, handle, 510, chunk_max=510)
+    (launch,) = launches
+    assert launch["ak"]["adaptive_route_tables"] == TABLE
+    assert bool((launch["ids"] == _expert_ids(510)).all())
 
 
 # ---- the target reaches the balancer and its own kernels, not the engine's MoE backends -----------------------------

@@ -161,7 +161,13 @@ from ..ops.vision.moonvit_rope_2d import (
     moonvit_rope_table,
 )
 from . import weights as _weights
-from .adaptive_eplb import record_routed_rows, register_layers, route_fallback, router_kwargs
+from .adaptive_eplb import (
+    record_routed_rows,
+    register_layers,
+    route_fallback,
+    route_slot_map,
+    router_kwargs,
+)
 from .ops.activation.rubin_situ_and_mul_mxfp8 import rubin_situ_and_mul_mxfp8
 from .ops.attention.rubin_mla_ctx_q_fp8 import rubin_mla_ctx_q_fp8
 from .ops.moe.rubin_megamoe import (
@@ -2820,14 +2826,16 @@ def _moe_bucket_rows(rows: int) -> bool:
     return 0 < rows <= _MOE_ROUTE_MAX_M and rows not in _MOE_ROUTE_SKIP_M
 
 
-def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int) -> None:
-    """The top-16 of the chunk's ``rows`` rows of logits into rows ``[0, rows)`` of bucket ``b``."""
+def _moe_bucket_route(L: _MoeW, logits: torch.Tensor, b, rows: int, slot_map=None) -> None:
+    """The top-16 of the chunk's ``rows`` rows of logits into rows ``[0, rows)`` of bucket ``b``: expert ids, or
+    with ``slot_map`` (``adaptive_eplb.route_slot_map``) the slots of the layer's adaptive EPLB route, counted."""
     rubin_route_topk_out(
         logits,
         L.router_bias,
         _MOE_SCALE,
         b.topk_idx[:rows],
         b.topk_weights[:rows, :_MOE_TOP_K],
+        slot_map=slot_map,
     )
 
 
@@ -2847,17 +2855,22 @@ def _moe_bucket_launch(
     first: bool = True,
     last: bool = True,
     multi_chunk: bool = False,
+    slots_mapped: bool = False,
 ) -> torch.Tensor:
     """MegaMoE on bucket ``b`` as its two producers left it: ``[rows, latent]`` BF16.
 
     Under adaptive EPLB the bucket holds expert ids: the launch's dispatch router maps and counts them
-    (``router_kwargs``); where it cannot, the route op maps them to slots in the bucket first."""
-    ak = router_kwargs(L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk)
-    if ak is not None:
-        record_routed_rows(L.layer_lb, b.topk_idx[:rows])
-    elif L.layer_lb is not None:
-        ids = b.topk_idx[:rows].clone()
-        b.topk_idx[:rows].copy_(route_fallback(L.layer_lb, ids, first=first, last=last))
+    (``router_kwargs``); where it cannot, the route op maps them to slots in the bucket first. With
+    ``slots_mapped`` the routing launch already wrote and counted the slots (``route_slot_map``): the launch takes
+    them as it does without a balancer."""
+    ak = None
+    if not slots_mapped:
+        ak = router_kwargs(L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk)
+        if ak is not None:
+            record_routed_rows(L.layer_lb, b.topk_idx[:rows])
+        elif L.layer_lb is not None:
+            ids = b.topk_idx[:rows].clone()
+            b.topk_idx[:rows].copy_(route_fallback(L.layer_lb, ids, first=first, last=last))
     return rubin_megamoe_in_bucket(
         b,
         L.fc1_w,
@@ -2894,9 +2907,19 @@ def _moe_megamoe_chunk(
     rows = latent_in.shape[0]
     if _moe_bucket_rows(rows):
         b = megamoe_bucket(rt.megamoe, chunk_max, rows)
-        _moe_bucket_route(L, logits, b, rows)
+        slot_map = route_slot_map(L.layer_lb, b, rows, first=first, multi_chunk=multi_chunk)
+        _moe_bucket_route(L, logits, b, rows, slot_map)
         _moe_bucket_quantize(L, latent_in, b)
-        return _moe_bucket_launch(L, b, rows, rt, first=first, last=last, multi_chunk=multi_chunk)
+        return _moe_bucket_launch(
+            L,
+            b,
+            rows,
+            rt,
+            first=first,
+            last=last,
+            multi_chunk=multi_chunk,
+            slots_mapped=slot_map is not None,
+        )
     # The staged path: the stage writes the expert ids into the bucket, whose router maps them (adaptive EPLB),
     # else the route op maps them to slots here.
     ak = (
@@ -3039,9 +3062,10 @@ def _moe_dep_gen_streams(L: _MoeW, x: torch.Tensor, st: _Step, rt: _Rt, xf=None)
     logits = rubin_linear(xf, L.router, False)  # FP32, TF32 off (_moe_router_fp32)
     c.shared_fork.record()
     if b is not None:
-        _moe_bucket_route(L, logits[:rows], b, rows)
+        slot_map = route_slot_map(L.layer_lb, b, rows, first=True)
+        _moe_bucket_route(L, logits[:rows], b, rows, slot_map)
         c.latent_ready.wait()  # right before MegaMoE, the bucket's reader
-        routed = _moe_bucket_launch(L, b, rows, rt)
+        routed = _moe_bucket_launch(L, b, rows, rt, slots_mapped=slot_map is not None)
     else:
         c.latent_ready.wait()
         routed = _moe_megamoe(L, logits, latent_in, st, rt)

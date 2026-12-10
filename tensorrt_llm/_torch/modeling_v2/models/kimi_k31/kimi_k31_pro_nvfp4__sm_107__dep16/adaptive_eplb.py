@@ -11,10 +11,12 @@ itself (``kernels/moe/rubin_megamoe.py``) from its own weight table, so it suppl
   slots) through ``catalog/moe/eplb.py``. :class:`K31Dep16AdaptiveBackend` is the layer's ``AdaptiveEplbBackend``:
   it names the seven slot planes of the weight table (``core.w``; no copy), which the balancer moves into MNNVL
   memory and installs replicas into, and times the decode kernels for the time model.
-* **The in-router route.** :func:`router_kwargs` hands the balancer's ``router_route`` to the launch (the op's
-  ``adaptive_route_*`` tail), so the dispatch router maps the expert ids that the bucket routing writes into the
-  launch bucket to slots and counts them. The gate is the bucket's kernel capability and the balancer, not the
-  routing method (the router reads ids only).
+* **The route.** A routing launch of more than 256 rows (the multi-CTA top-16) maps the expert ids to slots and
+  counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and the launch takes no
+  adaptive route. Below that, and in a batch with context requests, :func:`router_kwargs` hands the balancer's
+  ``router_route`` to the launch (the op's ``adaptive_route_*`` tail), so the dispatch router maps the expert ids
+  that the bucket routing writes into the launch bucket to slots and counts them. The gate is the bucket's kernel
+  capability and the balancer, not the routing method (the router reads ids only).
 * **Mixed steps.** On a generation server a batch with context requests counts its generation rows only: with a
   balancer that records routed rows (``records_routed_rows``) the router maps every row without counting and
   :func:`record_routed_rows` counts them; otherwise :func:`route_fallback` maps and counts with the adaptive route
@@ -29,7 +31,7 @@ from __future__ import annotations
 
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 from torch import nn
@@ -435,6 +437,71 @@ def router_kwargs(
         adaptive_route_live_word=word,
         adaptive_route_stats_tokens=int(num_tokens),
         adaptive_route_stats_first=bool(route.first_call),
+    )
+
+
+#: Routing launches of at least this many rows (the multi-CTA top-16) write slot ids themselves
+#: (``ops.moe.rubin_route_topk_out``'s ``slot_map``); the cluster kernel of fewer rows has no slot map, so the
+#: dispatch router maps those. A measurement that compares the two paths at one width raises it past that width.
+ROUTE_SLOT_MAP_MIN_ROWS = 257
+
+
+class RouteSlotMap(NamedTuple):
+    """The operands of a routing launch that writes slot ids (``kernels.moe.rubin_route_slots``): the layer's packed
+    route table row (int32 ``counts | starts | slots | cumulative_shares``), statistics row (float32 per expert),
+    forward count (int64), recording flag (int32), live-row word (int32), the rows the launch counts at most, whether
+    it is the layer's first call of the forward, this EP rank and the layer's slots (all ranks)."""
+
+    tables: torch.Tensor
+    stats: torch.Tensor
+    forwards: torch.Tensor
+    stats_enabled: torch.Tensor
+    live_word: torch.Tensor
+    stats_tokens: int
+    stats_first: bool
+    ep_rank: int
+    num_slots: int
+
+
+def route_slot_map(
+    handle: Any, bucket: MegaMoeBucket, num_tokens: int, *, first: bool, multi_chunk: bool = False
+) -> Optional[Any]:
+    """The ``slot_map`` of the routing launch of ``num_tokens`` rows into ``bucket``, or None: the routing then
+    writes expert ids and the launch maps them as before (:func:`router_kwargs`, else :func:`route_fallback`).
+
+    None without a balancer, below ``ROUTE_SLOT_MAP_MIN_ROWS`` rows (the cluster kernel has no slot map), and in a
+    batch with context requests (only its generation rows count, which the router's ``record_routed_rows`` path
+    counts from the expert ids). Otherwise it takes the layer's route
+    exactly as :func:`router_kwargs` would (one ``router_route`` per launch, the same live-row word rule and
+    counted rows), so the slots and the statistics are the router's; the MegaMoE launch then takes no
+    ``adaptive_route_*`` arguments (its kernel without the adaptive route)."""
+    if handle is None or num_tokens < ROUTE_SLOT_MAP_MIN_ROWS:
+        return None
+    manager = getattr(handle, "manager", None)
+    if manager is None or getattr(manager, "counted_rows", None) is not None:
+        return None
+    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import adaptive_route
+    from tensorrt_llm._torch.moe import live_rows
+
+    route = adaptive_route(handle, first)
+    if route is None:
+        return None
+    device = bucket.combine_output.device
+    word = (
+        live_rows.current_word(device)
+        if bucket.masks_invalid_routes and not multi_chunk
+        else live_rows.all_rows_word(device)
+    )
+    return RouteSlotMap(
+        tables=route.table,
+        stats=route.stats,
+        forwards=route.forwards,
+        stats_enabled=route.stats_enabled,
+        live_word=word,
+        stats_tokens=int(num_tokens),
+        stats_first=bool(route.first_call),
+        ep_rank=int(manager.ep_rank),
+        num_slots=int(handle.num_slots),
     )
 
 
