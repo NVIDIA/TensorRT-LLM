@@ -2768,10 +2768,20 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
         try:
             cold_graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(cold_graph):
-                run(True)
+                cold_captured = run(True)
             assert seen_preq[-1] is None
+            hidden.neg_()
+            positions.add_(1)
+            cold_graph.replay()
+            torch.cuda.synchronize()
+            cold_out = cold_captured.clone()
         finally:
             projection._COMPILED.update(saved_compiled)
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_o_a_mxfp8_scale", None)
+            cold_ref = run(False)
+        torch.testing.assert_close(cold_out, cold_ref, atol=0, rtol=0)
+        assert torch.isfinite(cold_out).all() and cold_out.abs().max().item() > 0
     finally:
         for r in reqs:
             manager.free_resources(r)
