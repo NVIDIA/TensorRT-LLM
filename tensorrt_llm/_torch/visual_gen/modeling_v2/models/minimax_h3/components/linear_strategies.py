@@ -41,6 +41,10 @@ def _param(tensor: torch.Tensor) -> nn.Parameter:
     return nn.Parameter(tensor, requires_grad=False)
 
 
+def _cuda_sm_version() -> int:
+    return int(get_sm_version()) if torch.cuda.is_available() else 0
+
+
 def _low_m_runner_for(linear: Linear, x: torch.Tensor):
     if torch.compiler.is_compiling() or x.ndim == 0 or x.shape[-1] == 0:
         return None
@@ -50,7 +54,11 @@ def _low_m_runner_for(linear: Linear, x: torch.Tensor):
 
 
 class H3LinearStrategy:
-    """Base contract for quantization-specific weight allocation, packing, and GEMM execution."""
+    """Quantization-specific weight allocation, post-load packing, and GEMM execution.
+
+    Checkpoint loading lives in ``projection_weights.py`` and TP shard alignment lives in
+    ``linear.py``.
+    """
 
     packed_sm100: bool = False
 
@@ -105,8 +113,7 @@ class H3Fp8QdqLinearStrategy(H3LinearStrategy):
     """Per-tensor FP8 QDQ projection with optional static/dynamic activation quantization."""
 
     def __init__(self) -> None:
-        sm = get_sm_version() if torch.cuda.is_available() else 0
-        self.enable_cuda_core = sm in (89, 120, 121)
+        self.enable_cuda_core = _cuda_sm_version() in (89, 120, 121)
 
     def create_weights(self, linear: Linear) -> None:
         n, k = linear.out_features, linear.in_features
@@ -167,8 +174,8 @@ class H3Fp8BlockLinearStrategy(H3LinearStrategy):
     """Block-scaled FP8 projection with Blackwell packed weight layout and low-M dispatch."""
 
     def __init__(self) -> None:
-        sm = get_sm_version() if torch.cuda.is_available() else 0
-        self.packed_sm100 = torch.cuda.is_available() and is_sm_100f()
+        sm = _cuda_sm_version()
+        self.packed_sm100 = sm > 0 and is_sm_100f(sm)
         self.packed_sm120 = sm in (120, 121)
         self.fp8_low_m_limit = 0
 
@@ -189,7 +196,7 @@ class H3Fp8BlockLinearStrategy(H3LinearStrategy):
             weight, scales = fp8_block_weight_layout(weight, scales)
             linear.weight.data = weight
             linear.weight_scale.data = scales
-            if self.packed_sm100 and get_sm_version() != 107 and IS_CUTLASS_DSL_AVAILABLE:
+            if self.packed_sm100 and _cuda_sm_version() != 107 and IS_CUTLASS_DSL_AVAILABLE:
                 self.fp8_low_m_limit = low_m_limit(linear.out_features, linear.in_features)
 
     def forward(

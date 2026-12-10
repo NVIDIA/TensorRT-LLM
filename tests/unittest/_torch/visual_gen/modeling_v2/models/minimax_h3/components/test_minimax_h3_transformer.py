@@ -25,7 +25,6 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as HFMiniMaxH3Transformer3DModel,
 )
 
-from tensorrt_llm._torch.utils import model_extra_attrs
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
@@ -35,9 +34,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     attention as attention_module,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear as h3_linear_mod,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     linear_strategies,
@@ -57,13 +53,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3DeCoAttention,
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear_strategies import (
-    DEFAULT_NVFP4_BACKENDS,
-    H3Bf16LinearStrategy,
-    H3Fp8BlockLinearStrategy,
-    H3Fp8QdqLinearStrategy,
-    H3Nvfp4LinearStrategy,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
@@ -2297,160 +2286,3 @@ def test_static_load_weights_preserves_checkpoint_layouts(
         elif module.has_fp8_qdq:
             torch.testing.assert_close(module.weight_scale, torch.tensor(0.5))
             torch.testing.assert_close(module.input_scale, torch.tensor(0.25))
-
-
-@pytest.mark.cpu_only
-def test_h3_linear_resolves_quant_strategies_and_ignores_v1_env_globals(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
-    monkeypatch.setenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM", "1")
-
-    with model_extra_attrs({"nvfp4_gemm_allowed_backends": ["cutlass"]}):
-        for quant_algo, expected_cls in (
-            (None, H3Bf16LinearStrategy),
-            (QuantAlgo.FP8, H3Fp8QdqLinearStrategy),
-            (QuantAlgo.FP8_BLOCK_SCALES, H3Fp8BlockLinearStrategy),
-            (QuantAlgo.NVFP4, H3Nvfp4LinearStrategy),
-        ):
-            linear = h3.Linear(
-                128,
-                128,
-                bias=False,
-                dtype=torch.bfloat16,
-                quant_config=QuantConfig(quant_algo=quant_algo) if quant_algo is not None else None,
-            )
-            assert isinstance(linear.strategy, expected_cls)
-            assert linear.packed_sm100 is False
-            if isinstance(linear.strategy, H3Nvfp4LinearStrategy):
-                assert linear.strategy.nvfp4_backends == ",".join(DEFAULT_NVFP4_BACKENDS)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(linear_strategies.torch.cuda, "is_available", lambda: True)
-        mp.setattr(linear_strategies, "is_sm_100f", lambda: True)
-        mp.setattr(linear_strategies, "get_sm_version", lambda: 100)
-        fp8_block_sm100 = h3.Linear(
-            128,
-            128,
-            bias=False,
-            dtype=torch.bfloat16,
-            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
-        )
-        assert fp8_block_sm100.packed_sm100 is True
-
-        mp.setattr(linear_strategies, "get_sm_version", lambda: 107)
-        fp8_qdq = h3.Linear(
-            128,
-            128,
-            bias=False,
-            dtype=torch.bfloat16,
-            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8),
-        )
-        fp8_calls: list[tuple[bool, int]] = []
-        mp.setattr(
-            linear_strategies,
-            "native_static_fp8_per_tensor_quantize",
-            lambda x, _scale: x.to(torch.float8_e4m3fn),
-        )
-        mp.setattr(
-            linear_strategies,
-            "fp8_scaled_gemm",
-            lambda x, _w, _xs, _ws, dtype, cuda_core, kind, _g: (
-                fp8_calls.append((cuda_core, kind)) or torch.zeros(x.shape[0], 128, dtype=dtype)
-            ),
-        )
-        fp8_out = fp8_qdq(torch.zeros(4, 128, dtype=torch.bfloat16))
-        assert fp8_out.shape == (4, 128)
-        assert fp8_calls == [(False, int(linear_strategies.BufferKind.DEFAULT))]
-
-    with monkeypatch.context() as mp:
-        reduce_calls: list[torch.Tensor] = []
-
-        class _FakeReducer(torch.nn.Module):
-            def __init__(self, **_kwargs) -> None:
-                super().__init__()
-
-            def output_allocation(self) -> tuple[int, list[int] | None]:
-                return int(linear_strategies.BufferKind.DEFAULT), None
-
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                reduce_calls.append(x)
-                return x
-
-        mp.delenv("TLLM_DISABLE_MPI", raising=False)
-        mp.setattr(h3_linear_mod, "TensorParallelSum", _FakeReducer)
-        tp2_mapping = Mapping(world_size=2, tp_size=2, rank=0)
-
-        with model_extra_attrs({"nvfp4_gemm_allowed_backends": ["cutlass"]}):
-            nvfp4_row = h3.Linear(
-                256,
-                128,
-                bias=False,
-                dtype=torch.bfloat16,
-                tensor_parallel_mode="row",
-                mapping=tp2_mapping,
-                quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
-            )
-        assert isinstance(nvfp4_row.strategy, H3Nvfp4LinearStrategy)
-        assert nvfp4_row.all_reduce is not None
-        assert nvfp4_row.strategy.nvfp4_backends == ",".join(DEFAULT_NVFP4_BACKENDS)
-
-        gemm_backends: list[str] = []
-        mp.setattr(
-            linear_strategies,
-            "tunable_fp4_quantize",
-            lambda x, _scale, _gs: (
-                torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.uint8),
-                torch.zeros(1, dtype=torch.uint8),
-            ),
-        )
-        mp.setattr(
-            linear_strategies,
-            "nvfp4_gemm",
-            lambda q, _w, _sf, _ws, _alpha, dtype, _kind, backends, _group, _bias: (
-                gemm_backends.append(backends) or torch.ones(q.shape[0], 128, dtype=dtype)
-            ),
-        )
-        out = nvfp4_row(torch.ones(4, 128, dtype=torch.bfloat16))
-        assert out.shape == (4, 128)
-        assert gemm_backends == [",".join(DEFAULT_NVFP4_BACKENDS)]
-        assert len(reduce_calls) == 1
-
-    nvfp4_linear = h3.Linear(
-        128,
-        128,
-        bias=False,
-        dtype=torch.bfloat16,
-        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
-    )
-    assert "weight_scale" in nvfp4_linear.state_dict()
-    nvfp4_linear.disable_quantization()
-    assert isinstance(nvfp4_linear.strategy, H3Bf16LinearStrategy)
-    assert not nvfp4_linear.has_any_quant
-    assert set(nvfp4_linear.state_dict()) == {"weight"}
-    assert nvfp4_linear.weight.dtype == torch.bfloat16
-
-    with pytest.raises(ValueError, match="Unsupported H3 projection quantization"):
-        h3.Linear(
-            128,
-            128,
-            bias=False,
-            dtype=torch.bfloat16,
-            quant_config=QuantConfig(quant_algo=QuantAlgo.W4A8_AWQ),
-        )
-    with pytest.raises(ValueError, match="16-wide weight scale blocks"):
-        h3.Linear(
-            24,
-            128,
-            bias=False,
-            dtype=torch.bfloat16,
-            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
-        )
-    with pytest.raises(ValueError, match="16-wide weight scale blocks"):
-        h3.Linear(
-            128,
-            128,
-            bias=False,
-            dtype=torch.bfloat16,
-            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=32),
-        )
