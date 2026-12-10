@@ -756,6 +756,11 @@ class BatchState:
 @dataclasses.dataclass
 class BatchStatePP(BatchState):
     microbatch_id: int = -1
+    # The guided decoder failures of this microbatch. Only the last PP rank
+    # has a guided decoder; the sample-state relay carries them to the other
+    # ranks, so every rank fails them when it handles the microbatch.
+    guided_decoder_failures: List[Tuple[int, str]] = dataclasses.field(
+        default_factory=list)
 
 
 @dataclasses.dataclass
@@ -5225,6 +5230,7 @@ class PyExecutor:
                     # categories so trtllm-serve /start_profile output exposes
                     # per-iteration boundaries to downstream trace viewers.
                     # Elided entirely when no profile window is active.
+                    guided_decoder_failed_requests = None
                     if not self.dist.is_last_pp_rank:
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
@@ -5260,7 +5266,6 @@ class PyExecutor:
                                     "model forward failed on the last PP rank; "
                                     "see the preceding forward error")
 
-                            guided_decoder_failed_requests = None
                             if self.guided_decoder is not None:
                                 self.guided_decoder.add_batch(scheduled_batch)
                                 guided_decoder_failed_requests = self.guided_decoder.execute(
@@ -5289,12 +5294,6 @@ class PyExecutor:
 
                             assert sample_state is not None, "Sampling failed"
 
-                            # Handle guided decoder errors after _sample_async to avoid state conflicts.
-                            # If called before, failed requests would be marked as GENERATION_COMPLETE,
-                            # causing _sample_async to fail when accessing context_chunk_size property.
-                            self._handle_guided_decoder_errors(
-                                scheduled_batch, guided_decoder_failed_requests)
-
                             self._update_request_states(scheduled_batch)
                             if not self.disable_overlap_scheduler:
                                 self._update_generation_requests_that_will_complete_next_iteration(
@@ -5314,6 +5313,8 @@ class PyExecutor:
                         gpu_forward_events_from_perf_pool,
                         guided_batch_id=self._capturable_guided_batch_id(),
                         microbatch_id=microbatch_id,
+                        guided_decoder_failures=guided_decoder_failed_requests
+                        or [],
                     )
 
                     self.micro_batches[microbatch_id] = batch_state
@@ -5807,10 +5808,12 @@ class PyExecutor:
         if not self.dist.is_last_pp_rank:
             # Receive tokens from previous pp rank (w.r.t model forward direction)
             with nvtx_range("recv_sample_state"):
-                sample_state.host, py_result_diffs = self.dist.recv_object(
-                    src=self.dist.prev_pp_rank,
-                    tag=tag,
-                )
+                (sample_state.host, py_result_diffs,
+                 executed_batch.guided_decoder_failures
+                 ) = self.dist.recv_object(
+                     src=self.dist.prev_pp_rank,
+                     tag=tag,
+                 )
 
             for request, py_result_diff in zip(requests, py_result_diffs):
                 request.py_result.apply_diff(py_result_diff)
@@ -5828,7 +5831,8 @@ class PyExecutor:
             self.wait_on_pp_send_handles(self.send_handles, microbatch_id)
             with nvtx_range("send_sample_state"):
                 self.send_handles[microbatch_id] = self.dist.isend_object(
-                    (sample_state.host, py_result_diffs),
+                    (sample_state.host, py_result_diffs,
+                     executed_batch.guided_decoder_failures),
                     dest=self.dist.next_pp_rank,
                     tag=tag,
                 )
@@ -5890,6 +5894,8 @@ class PyExecutor:
                     finished_ctx_reqs = scheduled_requests.context_requests_last_chunk
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
+                self._handle_guided_decoder_errors(
+                    scheduled_requests, executed_batch.guided_decoder_failures)
                 self._handle_capturable_guided_decoder_errors(
                     scheduled_requests, executed_batch.guided_batch_id)
                 self._handle_canceled_requests()

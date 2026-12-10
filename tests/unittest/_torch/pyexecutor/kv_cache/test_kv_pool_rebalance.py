@@ -1333,7 +1333,7 @@ class TestPpLoopDrainWiring:
         sampling_calls.attach_mock(exe.sample_stream.wait_stream, "stream_wait")
         sampling_calls.attach_mock(exe._sample_async, "sample")
         sampling_calls.attach_mock(exe.finish_sample_event.record, "event_record")
-        exe._handle_guided_decoder_errors = MagicMock(side_effect=StopAfterSampling)
+        exe._update_request_states = MagicMock(side_effect=StopAfterSampling)
         monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
 
         with pytest.raises(StopAfterSampling):

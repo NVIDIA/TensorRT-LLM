@@ -63,6 +63,7 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
+    BatchStatePP,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
@@ -6319,6 +6320,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     microbatch_id=-1,
+                    guided_decoder_failures=[],
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
                 members_only=True,
@@ -6332,6 +6334,36 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor.resource_manager.update_resources.assert_called_once_with(
         batch, metadata, 2.0, skip_kv_cache_manager=True
     )
+
+
+def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled():
+    """Only the last PP rank finds guided decoding failures; the others fail them from the relay."""
+    request = types.SimpleNamespace(py_request_id=7, py_result=MagicMock())
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+    executed = BatchStatePP(
+        scheduled_requests=batch,
+        sample_state=types.SimpleNamespace(requests=[request], host=None),
+        microbatch_id=0,
+    )
+    executor = MagicMock(enable_iter_perf_stats=False, _disagg_pp_termination_handler=None)
+    executor.dist = MagicMock(is_last_pp_rank=False, is_second_last_pp_rank=False)
+    executor.dist.recv_object.return_value = ("host", [None], [(7, "bad grammar")])
+    executor.send_handles = [None]
+    executor._handle_guided_decoder_errors = types.MethodType(
+        PyExecutor._handle_guided_decoder_errors, executor
+    )
+
+    PyExecutor._ring_broadcast_sample_state(executor, executed)
+    PyExecutor._handle_executed_batch(executor, executed)
+
+    # A middle rank relays them on to the next one.
+    assert executor.dist.isend_object.call_args.args[0][2] == [(7, "bad grammar")]
+    executor._handle_errors.assert_called_once_with(
+        "bad grammar", requests=[request], charge_budget=False
+    )
+    calls = [name for name, *_ in executor.method_calls]
+    assert calls.index("_handle_errors") < calls.index("_handle_responses")
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------
