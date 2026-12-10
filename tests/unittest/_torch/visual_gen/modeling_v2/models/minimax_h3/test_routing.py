@@ -150,5 +150,10 @@ def test_fast_checkpoint_rejects_unsupported_cuda_backend(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
     monkeypatch.setattr(block_sparse_attention, "CUTE_AVAILABLE", cute_available)
-    with pytest.raises(NotImplementedError, match=f"FastH3 {backend} attention requires"):
+    expected_match = (
+        r"MiniMax-H3.*TRTLLM.*SM100 or SM103"
+        if backend == "TRTLLM"
+        else "FastH3 CUTEDSL attention requires"
+    )
+    with pytest.raises(NotImplementedError, match=expected_match):
         AutoPipeline.resolve_class(config, str(tmp_path))
