@@ -733,6 +733,26 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity() -> None:
         _, extra = wrapped(inputs, None)
         assert ("multimodal_input" in extra) is hashed
     assert processor.multimodal_hashing_supported is True
+    # Without per-request settings a count that does not fit stays an error.
+    processor.get_num_tokens_per_image = lambda *, image: 3
+    with pytest.raises(AssertionError, match="does not match sum of per-unit lengths"):
+        wrapped(default, None)
+
+
+def test_item_metadata_that_contradicts_the_prompt_stays_an_error() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # The prompt has two embedding slots and the item declares one.
+            metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1])
+            data = {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
+            return [10, 101, 102, 20], {"multimodal_data": data}
+
+    wrapped = create_input_processor_with_hash(Processor())
+    inputs = {"prompt": "x", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
+    # Per-request settings excuse only the token count.
+    for request in (inputs, {**inputs, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}):
+        with pytest.raises(ValueError, match="do not match the prompt embedding slots"):
+            wrapped(request, None)
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:

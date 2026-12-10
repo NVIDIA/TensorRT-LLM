@@ -68,6 +68,10 @@ _MISSING_MROPE_POSITION_CHECK = (
     "An mRoPE input processor must implement check_mrope_positions")
 
 
+class _MediaTokenCountMismatch(ValueError):
+    """A count from processor defaults does not fit the request's prompt."""
+
+
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
                               hash_lib=default_hasher) -> Optional[str]:
     hasher = hash_lib()
@@ -1774,6 +1778,13 @@ def create_input_processor_with_hash(
                 mm_token_ids=mm_ids,
                 mm_special_token_ids=mm_special_token_ids,
             )
+            if (inputs.get("mm_processor_kwargs")
+                    and int(mm_mask.sum()) != sum(num_mm_tokens)):
+                # The counters read processor defaults and do not see the
+                # request's settings, such as a resized image.
+                raise _MediaTokenCountMismatch(
+                    f"The prompt has {int(mm_mask.sum())} multimodal tokens; "
+                    f"counted without mm_processor_kwargs: {num_mm_tokens}")
             _cache_mm_embed_cumsum(multimodal_data, embed_mask)
             start_positions, start_special_token_positions = (
                 _find_mm_token_start_pos_from_masks(mm_mask, special_mask,
@@ -1873,10 +1884,10 @@ def create_input_processor_with_hash(
             extra_processed_inputs = multimodal_hashing_process(
                 inputs, hashed, prompt_token_ids, extra_processed_inputs)
         except Exception as error:
-            # The hashes could not be placed on this request's processed
-            # prompt, such as a token count taken from processor defaults
-            # for a resized image. Requests that hashed before do not turn
-            # that into an error.
+            # A count that cannot know the request's processor settings is
+            # not an error, also after other requests hashed.
+            if supported and not isinstance(error, _MediaTokenCountMismatch):
+                raise
             keep_without_identity(error)
         else:
             if supported is None:
