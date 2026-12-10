@@ -1221,7 +1221,10 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         # Without one it is an image when the request has images and a video
         # otherwise. An explicit marker names its modality in the text. A
         # prompt with none of these markers is used as written and must hold
-        # one <|media_pad|> per media chunk.
+        # one <|media_pad|> per media chunk. A request with videos only may
+        # also mark its first videos and write the others after them as in a
+        # prompt without markers; a pad before the last marker would take the
+        # chunk of a marked video.
         image_pattern = r"<\|media_(?:begin|start)\|>(?:image<\|media_content\|>)?<\|media_pad\|><\|media_end\|>"
         video_marker = getattr(self._config, "video_placeholder", "<|kimi_k25_video_placeholder|>")
         pattern = re.compile(f"{image_pattern}|{re.escape(video_marker)}")
@@ -1229,7 +1232,13 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         manifest = inputs.get("mm_item_order")
         refs = tuple((entry["modality"], entry["index"]) for entry in manifest or ())
         typed = video_marker in markers
-        if not refs and typed:
+        leading = (
+            not images
+            and 0 < len(markers) < len(videos)
+            and "<|media_pad|>"
+            not in pattern.sub("", text_prompt[: text_prompt.rindex(markers[-1])])
+        )
+        if not refs and typed and not leading:
             counts = {"video": 0, "image": 0}
             ordered = []
             for marker in markers:
@@ -1238,13 +1247,14 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 counts[modality] += 1
             refs = tuple(ordered)
         refs = refs or tuple(item_media)
-        if markers and len(markers) != len(item_media):
+        if markers and len(markers) != len(item_media) and not leading:
             raise ValueError(
                 f"Kimi prompt has {len(markers)} media markers for {len(item_media)} media items; "
                 "mark every image and video (an image with <|media_begin|>image"
                 f"<|media_content|><|media_pad|><|media_end|>, a video with {video_marker}) "
                 "or none of them, and without markers write one <|media_pad|> per image and "
-                "per video chunk"
+                "per video chunk; a request with videos only may mark its first videos and "
+                "write the others after them"
             )
         if (
             len(refs) != len(item_media)

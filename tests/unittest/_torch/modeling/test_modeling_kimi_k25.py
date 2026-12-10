@@ -792,16 +792,32 @@ class TestKimiK25Structure(unittest.TestCase):
             for prompt in (placeholder * 2, placeholder + framed)
         ]
         self.assertEqual(*marked)
-        # A prompt marks every item or none of them.
+
+        def two(prompt, second=clip, **order):
+            request = {"prompt": prompt, "multi_modal_data": {"video": [clip, second]}, **order}
+            ids, extra = wrapped(request, None)
+            record = extra["multimodal_input"]
+            return ids.count(pad), record.multimodal_hashes, record.multimodal_lengths
+
+        # A marker for the first video only: the other one follows as written.
+        for marker in (placeholder, framed):
+            self.assertEqual(two(marker + "<|media_pad|>"), two(placeholder * 2))
+        self.assertEqual(
+            two(placeholder + "<|media_pad|>" * 3, clip * 3), two(placeholder * 2, clip * 3)
+        )
+        # An item order names the video of the marker and of the written chunk.
+        order = {"mm_item_order": [{"modality": "video", "index": i} for i in (1, 0)]}
+        self.assertEqual(
+            two(placeholder + "<|media_pad|>", clip * 3, **order),
+            two(placeholder * 2, clip * 3, **order),
+        )
+        # Any other prompt marks every item or none of them. A pad before the
+        # marker would take the chunk of the first video.
         rule = "1 media markers for 2 media items; mark every image and video"
         with self.assertRaisesRegex(ValueError, rule):
-            wrapped(
-                {
-                    "prompt": placeholder + "<|media_pad|>",
-                    "multi_modal_data": {"video": [clip] * 2},
-                },
-                None,
-            )
+            two("<|media_pad|>" + placeholder)
+        with self.assertRaisesRegex(ValueError, "2 media placeholders for 4 media chunks"):
+            two(placeholder + "<|media_pad|>", clip * 3)
 
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
