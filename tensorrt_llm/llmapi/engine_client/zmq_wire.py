@@ -160,6 +160,8 @@ class ProxyThinkingBudget:
             )
         if sp.params_imply_top_p_decay_active(sp.top_p_decay):
             raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
+        if sp.guided_decoding is not None:
+            raise StrictProtoWireError("thinking_token_budget does not support guided_decoding")
 
     def __init__(
         self,

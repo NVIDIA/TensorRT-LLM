@@ -2063,3 +2063,126 @@ def test_frontend_postproc_non_incremental_prefix_rewrite_uses_snapshot(
         assert public.outputs[0].text == "a\u00e9!."
     finally:
         proxy.shutdown()
+
+
+def test_control_stats_mm_key_roundtrip_preserves_non_digest_hashes() -> None:
+    from tensorrt_llm.executor.zmq_wire.control_stats import (
+        kv_event_from_native,
+        kv_event_to_native,
+    )
+
+    event = {
+        "event_id": 10,
+        "window_size": 0,
+        "data": {
+            "type": "stored",
+            "parent_hash": None,
+            "blocks": [
+                {
+                    "block_hash": 1,
+                    "cache_level": 0,
+                    "priority": 0,
+                    "tokens": [],
+                    "mm_keys": [
+                        {"start_offset": 0, "hash": "deadbeef"},
+                        {"start_offset": 1, "hash": "DEADBEEF"},
+                        {"start_offset": 2, "hash": "de ad"},
+                        {"start_offset": 3, "hash": ""},
+                        {"start_offset": 4, "hash": "0102", "uuid": "u-4"},
+                    ],
+                }
+            ],
+        },
+    }
+    rebuilt = kv_event_to_native(kv_event_from_native(event))
+    mm_keys = rebuilt["data"]["blocks"][0]["mm_keys"]
+    assert [(k["start_offset"], k["hash"], k.get("uuid")) for k in mm_keys] == [
+        (0, "deadbeef", None),
+        (1, "DEADBEEF", None),
+        (2, "de ad", None),
+        (3, "", None),
+        (4, "0102", "u-4"),
+    ]
+    bad = {
+        "event_id": 11,
+        "window_size": 0,
+        "data": {
+            "type": "stored",
+            "parent_hash": None,
+            "blocks": [
+                {
+                    "block_hash": 2,
+                    "cache_level": 0,
+                    "priority": 0,
+                    "tokens": [],
+                    "mm_keys": [{"start_offset": 0, "hash": "", "uuid": "u-1"}],
+                }
+            ],
+        },
+    }
+    with pytest.raises(ValueError, match="non-digest hash and a distinct uuid"):
+        kv_event_from_native(bad)
+
+
+def test_attached_frontend_init_negotiation_failure_cleans_up_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    key = os.urandom(32)
+    monkeypatch.setattr(
+        GenerationExecutorFrontendProxy,
+        "_connect_control",
+        lambda self, addr, hmac_key: (_ for _ in ()).throw(
+            StrictProtoWireError("negotiation failed")
+        ),
+    )
+    with pytest.raises(StrictProtoWireError, match="negotiation failed"):
+        GenerationExecutorFrontendProxy(
+            {
+                "request_addr": get_unique_ipc_addr(),
+                "result_addrs": [get_unique_ipc_addr(), get_unique_ipc_addr()],
+                "hmac_key": key.hex(),
+                "control_addr": get_unique_ipc_addr(),
+                "rpc_hmac_key": key.hex(),
+            },
+            frontend_id=1,
+            postproc_worker_config=PostprocWorkerConfig(1),
+        )
+    assert not any(t.name.startswith("frontend_postproc_") for t in threading.enumerate())
+
+
+def test_proxy_submit_resets_wire_generated_only_on_early_exit() -> None:
+    from tensorrt_llm.llmapi.thinking_budget import ThinkingBudgetLogitsProcessor
+
+    proxy = _proxy("strict", os.urandom(32))
+    req = GenerationRequest(
+        [1, 28],
+        SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            logits_processor=ThinkingBudgetLogitsProcessor(1, [28], [30]),
+        ),
+    )
+
+    def mark_dead_on_start() -> None:
+        proxy._engine_dead = True
+
+    proxy._start_dispatch_threads = lambda: None
+    proxy._get_logprob_params = lambda _r: (mark_dead_on_start(), None)[1]
+    try:
+        with pytest.raises(EngineDeadError):
+            proxy.submit(req)
+        assert req._wire_generated_only is False
+        assert not proxy._results and not proxy._thinking_requests
+
+        # Plain request preserves caller-set _wire_generated_only=True when submit fails.
+        proxy._engine_dead = False
+        proxy._get_logprob_params = lambda _r: None
+        proxy.peer_protocol_minor = 1
+        plain = GenerationRequest([1, 2], SamplingParams(max_tokens=5, watermarking=False))
+        plain._wire_generated_only = True
+        with pytest.raises(StrictProtoWireError, match=r"require protocol v1\.2"):
+            proxy.submit(plain)
+        assert plain._wire_generated_only is True
+    finally:
+        proxy.shutdown()

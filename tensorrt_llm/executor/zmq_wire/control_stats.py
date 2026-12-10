@@ -157,10 +157,23 @@ def _encode_stored_block(data: dict) -> stats_pb2.KvStoredBlock:
         mm_key = msg.mm_keys.add(start_offset=key["start_offset"])
         if key.get("uuid") is not None:
             mm_key.uuid = key["uuid"]
-        try:
-            mm_key.hash = bytes.fromhex(key["hash"])
-        except ValueError:
-            mm_key.uuid = key["hash"]
+        raw_hash = key["hash"]
+        parsed = None
+        if raw_hash:
+            try:
+                candidate = bytes.fromhex(raw_hash)
+                if candidate.hex() == raw_hash:
+                    parsed = candidate
+            except ValueError:
+                pass
+        if parsed is not None:
+            mm_key.hash = parsed
+        elif key.get("uuid") is None:
+            mm_key.uuid = raw_hash
+        elif raw_hash != key["uuid"]:
+            raise ValueError(
+                "KV event mm_key cannot represent both a non-digest hash and a distinct uuid"
+            )
     return msg
 
 

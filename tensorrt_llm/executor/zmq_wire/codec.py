@@ -729,7 +729,13 @@ def dense_embedding_bias_size(sp: object) -> int | None:
         or _is_sparse_embedding_bias(bias)
     ):
         return None
-    size = len(bias)
+    shape = getattr(bias, "shape", None)
+    if shape is not None:
+        if len(shape) != 1:
+            raise ValueError(f"embedding_bias must be 1D, got shape {tuple(shape)}")
+        size = int(shape[0])
+    else:
+        size = len(bias)
     if size >= DENSE_BIAS_SIZE_SUB_TAG:
         raise ValueError("embedding_bias length exceeds the ZeroMQ request limit")
     return size

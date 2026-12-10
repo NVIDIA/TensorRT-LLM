@@ -2035,46 +2035,50 @@ class GenerationExecutorProxy(GenerationExecutor):
                 thinking = ProxyThinkingBudget(request, processor,
                                                effective_max_tokens)
                 wire_request = thinking.request
+
+        prev_wire_generated_only = request._wire_generated_only
+        if wire_request is not request:
             request._wire_generated_only = True
 
-        result = GenerationResult(
-            request,
-            background_error_handler=self._handle_background_error,
-            executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
-        with self._thinking_lock:
-            if self.doing_shutdown:
-                raise EngineDeadError(RuntimeError("Frontend is shutting down"))
-            self._results[request.id] = result
-            if thinking is not None:
-                self._thinking_requests[request.id] = thinking
-
-        # Close the submit-vs-death race: _mark_engine_dead() runs on the
-        # error-monitor thread and its one-shot sweep snapshots _results, so a
-        # result registered just after that snapshot would never be unblocked
-        # and would hang forever on a dead worker. Re-check after registering
-        # and fail fast if the engine died in that window.
-        if self._engine_dead or self._fatal_error is not None:
-            self._retire_postprocessed_result(request.id, result)
-            raise EngineDeadError(self._fatal_error)
-
-        # Requests that read their full prompt keep it (see prompt_tail.py).
-        if self._prompt_tail is not None:
-            tail = self._prompt_tail(request)
-            if tail:
-                wire_request._prompt_tail_tokens = tail
-
+        result = None
         sent = False
         try:
+            result = GenerationResult(
+                request,
+                background_error_handler=self._handle_background_error,
+                executor=self,
+                disaggregated_params=request.disaggregated_params,
+                logprob_params=logprob_params)
+            with self._thinking_lock:
+                if self.doing_shutdown:
+                    raise EngineDeadError(
+                        RuntimeError("Frontend is shutting down"))
+                self._results[request.id] = result
+                if thinking is not None:
+                    self._thinking_requests[request.id] = thinking
+
+            # Close the submit-vs-death race: _mark_engine_dead() runs on the
+            # error-monitor thread and its one-shot sweep snapshots _results, so a
+            # result registered just after that snapshot would never be unblocked
+            # and would hang forever on a dead worker. Re-check after registering
+            # and fail fast if the engine died in that window.
+            if self._engine_dead or self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
+
+            # Requests that read their full prompt keep it (see prompt_tail.py).
+            if self._prompt_tail is not None:
+                tail = self._prompt_tail(request)
+                if tail:
+                    wire_request._prompt_tail_tokens = tail
+
             with nvtx_range_debug("request_queue.put"):
                 sent = self._send_request(wire_request) is not False
         finally:
             # A request that never reached the worker gets no response.
             if not sent:
-                self._retire_postprocessed_result(request.id, result)
-                if wire_request is not request:
-                    request._wire_generated_only = False
+                if result is not None:
+                    self._retire_postprocessed_result(request.id, result)
+                request._wire_generated_only = prev_wire_generated_only
 
         self._handle_background_error()
 
@@ -2641,38 +2645,58 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._resource_governor_queue = None
 
         hmac_key = bytes.fromhex(attach_info["hmac_key"])
-        self.request_queue = IpcQueue(
-            (attach_info["request_addr"], hmac_key),
-            is_server=False,
-            socket_type=zmq.PUSH,
-            name=f"frontend_{frontend_id}_request_queue",
-            **self._serve_engine_queue_kwargs())
-        self._request_sender = _create_request_sender(
-            self.request_queue,
-            self._error_queue,
-            self._serve_engine_wire_mode,
-            frontend_postproc=self._frontend_postproc_pool is not None)
-        self.result_queue = FusedIpcQueue(
-            (attach_info["result_addrs"][frontend_id], hmac_key),
-            is_server=True,
-            fuse_message=False,
-            socket_type=zmq.PULL,
-            name=f"frontend_{frontend_id}_result_queue",
-            **self._serve_engine_queue_kwargs())
+        self.request_queue = None
+        self._request_sender = None
+        self.result_queue = None
+        self.rpc_client = None
+        try:
+            self.request_queue = IpcQueue(
+                (attach_info["request_addr"], hmac_key),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                name=f"frontend_{frontend_id}_request_queue",
+                **self._serve_engine_queue_kwargs())
+            self._request_sender = _create_request_sender(
+                self.request_queue,
+                self._error_queue,
+                self._serve_engine_wire_mode,
+                frontend_postproc=self._frontend_postproc_pool is not None)
+            self.result_queue = FusedIpcQueue(
+                (attach_info["result_addrs"][frontend_id], hmac_key),
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                name=f"frontend_{frontend_id}_result_queue",
+                **self._serve_engine_queue_kwargs())
 
-        # Stats / KV events / disagg params share the rank0 worker's stats
-        # RPC server with the launcher (ROUTER socket, multi-client).
-        if self._serve_engine_wire_mode != "off" and attach_info.get(
-                "control_addr"):
-            self._connect_control(attach_info["control_addr"],
-                                  bytes.fromhex(attach_info["rpc_hmac_key"]))
-            _validate_serve_engine_prompt_tail(prompt_tail,
-                                               self._serve_engine_wire_mode,
-                                               self.peer_protocol_minor)
-        if attach_info.get("rpc_addr"):
-            self.rpc_client = RPCClient(attach_info["rpc_addr"],
-                                        hmac_key=bytes.fromhex(
-                                            attach_info["rpc_hmac_key"]))
+            # Stats / KV events / disagg params share the rank0 worker's stats
+            # RPC server with the launcher (ROUTER socket, multi-client).
+            if self._serve_engine_wire_mode != "off" and attach_info.get(
+                    "control_addr"):
+                self._connect_control(
+                    attach_info["control_addr"],
+                    bytes.fromhex(attach_info["rpc_hmac_key"]))
+                _validate_serve_engine_prompt_tail(prompt_tail,
+                                                   self._serve_engine_wire_mode,
+                                                   self.peer_protocol_minor)
+            if attach_info.get("rpc_addr"):
+                self.rpc_client = RPCClient(attach_info["rpc_addr"],
+                                            hmac_key=bytes.fromhex(
+                                                attach_info["rpc_hmac_key"]))
+        except Exception:
+            try:
+                self.shutdown()
+            except Exception as exc:  # noqa: BLE001 - preserve the init error
+                logger.error(
+                    f"Shutdown after attached frontend init failure failed: {exc}"
+                )
+            for queue in (self.request_queue, self.result_queue):
+                if queue is not None:
+                    try:
+                        queue.close()
+                    except Exception:  # noqa: BLE001 - best-effort cleanup
+                        pass
+            raise
 
     def _get_next_client_id(self) -> int:
         # Embed the frontend id in the top bits so the worker routes the

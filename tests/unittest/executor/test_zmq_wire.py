@@ -1702,6 +1702,7 @@ def test_single_beam_wire_appends_decoder_prefix_logprobs_once() -> None:
         (None, {"return_generation_logits": True}, "return_generation_logits"),
         (None, {"return_routed_experts": True}, "token-aligned generation outputs"),
         (None, {"additional_model_outputs": ["hidden_gen"]}, "token-aligned generation outputs"),
+        (None, {"guided_decoding": {"json_object": True}}, "guided_decoding"),
     ],
 )
 def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
@@ -1718,7 +1719,13 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
     from tensorrt_llm.llmapi.thinking_budget import (
         ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
     )
-    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+
+    resolved_sp_kwargs = dict(extra_sp_kwargs)
+    if isinstance(resolved_sp_kwargs.get("guided_decoding"), dict):
+        resolved_sp_kwargs["guided_decoding"] = GuidedDecodingParams(
+            **resolved_sp_kwargs["guided_decoding"]
+        )
 
     class _Proxy:
         _serve_engine_wire_mode = "strict"
@@ -1783,7 +1790,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
             end_id=2,
             max_tokens=5,
             logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
-            **extra_sp_kwargs,
+            **resolved_sp_kwargs,
         ),
     )
     if reject_match is not None:
@@ -2305,6 +2312,24 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         assert decoded78.result.effective_max_tokens == 3
     finally:
         reset_worker_wire_state(worker)
+
+
+def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm.executor.zmq_wire.codec import dense_embedding_bias_size
+
+    for bad in (np.array(1.0, dtype=np.float32), np.zeros((2, 2), dtype=np.float32)):
+        with pytest.raises(ValueError, match="embedding_bias must be 1D"):
+            dense_embedding_bias_size(SimpleNamespace(embedding_bias=bad, logit_bias=None))
+    assert (
+        dense_embedding_bias_size(
+            SimpleNamespace(embedding_bias=np.zeros((4,), dtype=np.float32), logit_bias=None)
+        )
+        == 4
+    )
 
 
 @pytest.mark.parametrize("watermarking", [None, True, False])
