@@ -1622,9 +1622,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 and rid in self._profile_send_observers
             ):
                 try:
-                    # Legacy cancellation can replace status while retaining the error.
+                    # A peer cancellation can hide a failure already committed on the request.
                     if (
-                        getattr(session, "status", None) == SessionStatus.ERROR
+                        getattr(req, "py_kv_transfer_committed_cause", None) == "error"
+                        or getattr(session, "status", None) == SessionStatus.ERROR
                         or session.exception is not None
                     ):
                         observed_outcome = "failed"

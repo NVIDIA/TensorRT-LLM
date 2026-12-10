@@ -1060,6 +1060,43 @@ def test_cancel_request_keeps_a_committed_legacy_receive_outcome(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("writer_failed", [False, True], ids=["clean-cancel", "writer-failed"])
+def test_profiled_direct_legacy_receive_cancel(
+    monkeypatch: pytest.MonkeyPatch, writer_failed: bool
+) -> None:
+    """Direct cancellation traces a previously failed writer once when the receive retires."""
+    rid = 84
+    session = _make_rx_session(_LegacyReceiverProbe(), rid)
+    owner, _ = _legacy_cancel_transceiver(rid, session)
+    req = owner._recv_reqs[rid]
+    req.prompt_len = 1
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    monkeypatch.setattr(
+        owner, "request_and_receive_async", lambda req: session.receive(_sole_piece())
+    )
+    select_regions(monkeypatch, "kv")
+    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        wrapper.request_and_receive_async(req)
+        if writer_failed:
+            _publish_report_tokens(session, ranks=range(1))
+            _report_writer(session, 0, AgentResult.FAILED)
+            assert session.status is SessionStatus.ERROR
+        assert wrapper.cancel_request(req) is True
+        assert session.status is SessionStatus.CANCELLED
+        assert req.py_kv_transfer_committed_cause == ("error" if writer_failed else None)
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert owner._recv_sessions == owner._recv_reqs == {}
+        assert wrapper.cancel_request(req) is True
+
+    assert [e.name for e in profile.events() if e.name.startswith("trtllm::kv_transfer_")] == [
+        "trtllm::kv_transfer_submit",
+        "trtllm::kv_transfer_failed" if writer_failed else "trtllm::kv_transfer_cancelled",
+    ]
+
+
+@pytest.mark.cpu_only
 def test_poll_reports_a_failure_committed_before_a_deferred_legacy_cancel() -> None:
     """A cancel that cannot retire yet must not hide the failure from the next poll."""
     rid = 85

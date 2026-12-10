@@ -638,12 +638,16 @@ def test_v2_send_cancellation_without_session_status(
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["cancelled", "task-failed"])
-@pytest.mark.parametrize("retirement_path", ["cancel", "poll", "peer_cancel"])
+@pytest.mark.parametrize(
+    ("retirement_path", "checks_before_drain"),
+    [("cancel", 2), ("poll", 2), ("peer_cancel", 2), ("direct_peer_cancel", 0)],
+)
 def test_v2_legacy_task_failure_survives_deferred_cancellation(
     monkeypatch: pytest.MonkeyPatch,
     events: list,
     failed: bool,
     retirement_path: str,
+    checks_before_drain: int,
     request: pytest.FixtureRequest,
 ) -> None:
     """A failed task's ERROR status must survive cancellation until safe retirement."""
@@ -691,7 +695,7 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
     owner._send_sessions[17] = session
     owner._send_reqs[17] = req
 
-    if retirement_path == "peer_cancel":
+    if retirement_path in ("peer_cancel", "direct_peer_cancel"):
         owner._ever_had_send_session = True
         owner._dist = Mock()
         owner._transfer_worker = Mock()
@@ -702,7 +706,7 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
         assert session.cancelled_by_peer
         assert session.committed_failure is failed
 
-    for _ in range(2):
+    for _ in range(checks_before_drain):
         if retirement_path == "peer_cancel":
             status = wrapper.check_context_transfer_status(0)
             assert not status.cancelled_request_ids
@@ -724,7 +728,7 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
         assert status.backend_failed_request_ids == ((17,) if failed else ())
         assert not status.error_request_ids and not status.completed_request_ids
         assert not wrapper.check_context_transfer_status(0).cancelled_request_ids
-    elif retirement_path == "cancel":
+    elif retirement_path in ("cancel", "direct_peer_cancel"):
         assert wrapper.cancel_request(req) is True
     else:
         owner._retire_send_session(17, req, outcome="cancelled")
