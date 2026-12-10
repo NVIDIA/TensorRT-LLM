@@ -333,6 +333,13 @@ def BUILD_BRANCH = "build_branch"
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
 def STORED_WHEEL_BUILD = "stored_wheel_build"
+// Passed to Build-x86_64 only: it then announces, in this build's description, when the
+// tarballs the tests consume are uploaded (see announceTestBuild in Build.groovy).
+@Field
+def ANNOUNCE_TEST_BUILD = "announce_test_build"
+// The text Build.groovy's announceTestBuild adds to this build's description.
+@Field
+def X86_TEST_BUILD_READY_MARKER = "====x86_64 Test Build Ready===="
 @Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
@@ -2746,6 +2753,30 @@ def launchJob(pipeline, jobName, reuseBuild, enableFailFast, globalVars, additio
     return buildStatus
 }
 
+// Whether this pre-merge pipeline starts the x86_64 tests as soon as Build-x86_64 has uploaded
+// the tarballs they consume, instead of when the whole job ends: its other builds are compile
+// checks that no test stage reads. Other pipelines keep the tests after the job.
+def startsX86TestsOnTestBuild(testFilter, reuseBuild, boolean runContainerScanning)
+{
+    if (env.JOB_NAME ==~ /.*PostMerge.*/ || runMode == "nightly_release" || testFilter[(IS_POST_MERGE)]) {
+        return false
+    }
+    if (GEN_POST_MERGE_BUILDS_ONLY || runContainerScanning || testFilter[INFRA_DRY_RUN]) {
+        return false
+    }
+    // A reused build copies cached artifacts and announces nothing.
+    if (reuseBuild || X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {
+        return false
+    }
+    return true
+}
+
+// Whether Build-x86_64 has announced that the tarballs the tests consume are uploaded.
+def x86TestBuildAnnounced()
+{
+    return currentBuild.description?.contains(X86_TEST_BUILD_READY_MARKER) ?: false
+}
+
 def launchInfraDryRunTestJob(pipeline, arch, testFilter, globalVars, imageParameters)
 {
     String testFilterJson = writeJSON returnText: true, json: testFilter
@@ -2888,182 +2919,216 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // (Layer 3).
                 // Nightly publishes the PackageSanityCheck wheel, while this
                 // build still provides the source tar consumed by test runners.
-                def testStageName = "[Build-x86_64] Remote Run"
-                def buildInfraIncomplete = false
-                stage(testStageName) {
-                    def additionalParameters = [
-                        'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
-                        // Re-BOLT the packed tarball with the target branch's promoted
-                        // profile bundle so the tests below exercise bolted binaries.
-                        // Off unless resolveBoltConsume() allowed it (pre-merge, main).
-                        'boltConsume': globalVars[BOLT_CONSUME_BUILD],
-                        // Publish the BOLTed build beside an untouched canonical rather
-                        // than replacing it. Post-merge only: canonical is the un-BOLTed
-                        // tarball BoltProfileGen profiles.
-                        'boltPublishVariant': globalVars[BOLT_PUBLISH_VARIANT],
-                    ]
-                    // launchJob returns UNSTABLE (without throwing) when the build
-                    // sub-job was infra-incomplete: only infra aborts, no genuine
-                    // build failure (see runBranchesWithInfraDefer in Build.groovy).
-                    def buildStatus = launchJob(pipeline, "/LLM/helpers/Build-x86_64", reuseBuild, enableFailFast, globalVars, additionalParameters)
-                    buildInfraIncomplete = (buildStatus == "UNSTABLE")
-                }
-
-                if (GEN_POST_MERGE_BUILDS_ONLY) {
-                    echo "Skipping x86_64 tests (GenPostMergeBuilds mode: builds only)"
-                    return
-                }
-                if (runContainerScanning && runMode != "nightly_release") {
-                    echo "Skipping x86_64 tests (PLC container scanning)"
-                    return
-                }
-                if (testFilter[INFRA_DRY_RUN]) {
-                    def imageParameters = [
-                        'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                        'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
-                    ]
-                    launchInfraDryRunTestJob(pipeline, "x86_64", testFilter, globalVars, imageParameters)
-                    return
-                }
-
-                // Build was infra-incomplete (UNSTABLE): the wheel/tar this arch's
-                // test sub-jobs would consume was never produced, so launching them
-                // can only fail on a missing artifact. Skip them WITHOUT throwing --
-                // throwing is exactly what trips the arch-level failFast and cancels
-                // the healthy sibling architecture and its consumers. Keep the build
-                // UNSTABLE (already set by launchJob); do NOT escalate to FAILURE.
-                // Unlike the single-GPU-infra-incomplete policy below, post-merge
-                // skips too: with no artifact there is no signal to be had.
-                if (buildInfraIncomplete) {
-                    stage("[Test-x86_64] Blocked - build infra-incomplete") {
-                        echo "x86_64 build was infra-incomplete (UNSTABLE); skipping x86_64 test sub-jobs (no artifact to test). Build stays UNSTABLE."
+                // In pre-merge, the tests start once Build-x86_64 has uploaded the tarballs
+                // they consume, while its compile-only builds are still running.
+                def testsOnTestBuild = startsX86TestsOnTestBuild(testFilter, reuseBuild, runContainerScanning)
+                def buildState = [done: false, status: null]
+                def runBuild = {
+                    stage("[Build-x86_64] Remote Run") {
+                        def additionalParameters = [
+                            'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
+                            'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
+                            // Re-BOLT the packed tarball with the target branch's promoted
+                            // profile bundle so the tests below exercise bolted binaries.
+                            // Off unless resolveBoltConsume() allowed it (pre-merge, main).
+                            'boltConsume': globalVars[BOLT_CONSUME_BUILD],
+                            // Publish the BOLTed build beside an untouched canonical rather
+                            // than replacing it. Post-merge only: canonical is the un-BOLTed
+                            // tarball BoltProfileGen profiles.
+                            'boltPublishVariant': globalVars[BOLT_PUBLISH_VARIANT],
+                        ]
+                        def buildGlobalVars = testsOnTestBuild ? globalVars + [(ANNOUNCE_TEST_BUILD): true] : globalVars
+                        try {
+                            // launchJob returns UNSTABLE (without throwing) when the build
+                            // sub-job was infra-incomplete: only infra aborts, no genuine
+                            // build failure (see runBranchesWithInfraDefer in Build.groovy).
+                            buildState.status = launchJob(pipeline, "/LLM/helpers/Build-x86_64", reuseBuild, enableFailFast, buildGlobalVars, additionalParameters)
+                        } finally {
+                            buildState.done = true
+                        }
                     }
-                    return
                 }
 
-                testStageName = "[Test-x86_64-Single-GPU] Remote Run"
-                def singleGpuTestFailed = false
-                def singleGpuInfraIncomplete = false
-                stage(testStageName) {
-                    if (X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {
-                        echo "x86_64 test job is skipped due to Jenkins configuration"
+                def runTests = { boolean buildInfraIncomplete ->
+                    if (GEN_POST_MERGE_BUILDS_ONLY) {
+                        echo "Skipping x86_64 tests (GenPostMergeBuilds mode: builds only)"
                         return
                     }
-                    try {
-                        String testFilterJson = writeJSON returnText: true, json: testFilter
-                        def additionalParameters = [
-                            'testFilter': testFilterJson,
+                    if (runContainerScanning && runMode != "nightly_release") {
+                        echo "Skipping x86_64 tests (PLC container scanning)"
+                        return
+                    }
+                    if (testFilter[INFRA_DRY_RUN]) {
+                        def imageParameters = [
                             'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
                             'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
                         ]
-
-                        // launchJob returns UNSTABLE (without throwing) when the single-GPU
-                        // sub-job was infra-incomplete: only infra aborts, no real failure.
-                        def singleGpuStatus = launchJob(pipeline, "L0_Test-x86_64-Single-GPU", false, enableFailFast, globalVars, additionalParameters)
-                        singleGpuInfraIncomplete = (singleGpuStatus == "UNSTABLE")
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        if (X86_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
-                            catchError(
-                                buildResult: 'SUCCESS',
-                                stageResult: 'FAILURE') {
-                                error "x86_64 test failed but ignored due to Jenkins configuration"
-                            }
-                        } else {
-                            catchError(
-                                buildResult: 'FAILURE',
-                                stageResult: 'FAILURE') {
-                                error "x86_64 single-GPU test failed"
-                            }
-                            singleGpuTestFailed = true
-                        }
+                        launchInfraDryRunTestJob(pipeline, "x86_64", testFilter, globalVars, imageParameters)
+                        return
                     }
-                }
-                uploadArchCoverage("x86_64", pipeline, testFilter)
 
-                def requireMultiGpuTesting = currentBuild.description?.contains("Require x86_64 Multi-GPU Testing") ?: false
-                echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
-                if (!requireMultiGpuTesting) {
-                    if (singleGpuTestFailed) {
-                        error "x86_64 single-GPU test failed"
-                    }
-                    return
-                }
-
-                if (singleGpuTestFailed) {
-                    if (env.JOB_NAME ==~ /.*PostMerge.*/) {
-                        echo "In the official post-merge pipeline, x86_64 single-GPU test failed, whereas multi-GPU test is still kept running."
-                    } else {
-                        stage("[Test-x86_64-Multi-GPU] Blocked") {
-                            error "This pipeline requires running multi-GPU test, but x86_64 single-GPU test has failed."
+                    // Build was infra-incomplete (UNSTABLE): the wheel/tar this arch's
+                    // test sub-jobs would consume was never produced, so launching them
+                    // can only fail on a missing artifact. Skip them WITHOUT throwing --
+                    // throwing is exactly what trips the arch-level failFast and cancels
+                    // the healthy sibling architecture and its consumers. Keep the build
+                    // UNSTABLE (already set by launchJob); do NOT escalate to FAILURE.
+                    // Unlike the single-GPU-infra-incomplete policy below, post-merge
+                    // skips too: with no artifact there is no signal to be had.
+                    if (buildInfraIncomplete) {
+                        stage("[Test-x86_64] Blocked - build infra-incomplete") {
+                            echo "x86_64 build was infra-incomplete (UNSTABLE); skipping x86_64 test sub-jobs (no artifact to test). Build stays UNSTABLE."
                         }
                         return
                     }
-                }
 
-                // Single-GPU was infra-incomplete (UNSTABLE): its coverage is a
-                // prerequisite for multi-GPU. In pre-merge, explicitly block multi-GPU
-                // rather than mark it skipped: it is required but cannot run until the
-                // single-GPU sub-job is re-run. Post-merge keeps running multi-GPU for
-                // maximum signal, mirroring the single-GPU-failed policy.
-                if (singleGpuInfraIncomplete) {
-                    if (env.JOB_NAME ==~ /.*PostMerge.*/) {
-                        echo "In the official post-merge pipeline, x86_64 single-GPU test was infra-incomplete (UNSTABLE); multi-GPU test is still kept running."
-                    } else {
+                    def testStageName = "[Test-x86_64-Single-GPU] Remote Run"
+                    def singleGpuTestFailed = false
+                    def singleGpuInfraIncomplete = false
+                    stage(testStageName) {
+                        if (X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {
+                            echo "x86_64 test job is skipped due to Jenkins configuration"
+                            return
+                        }
+                        try {
+                            String testFilterJson = writeJSON returnText: true, json: testFilter
+                            def additionalParameters = [
+                                'testFilter': testFilterJson,
+                                'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
+                                'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
+                            ]
+
+                            // launchJob returns UNSTABLE (without throwing) when the single-GPU
+                            // sub-job was infra-incomplete: only infra aborts, no real failure.
+                            def singleGpuStatus = launchJob(pipeline, "L0_Test-x86_64-Single-GPU", false, enableFailFast, globalVars, additionalParameters)
+                            singleGpuInfraIncomplete = (singleGpuStatus == "UNSTABLE")
+                        } catch (InterruptedException e) {
+                            throw e
+                        } catch (Exception e) {
+                            if (X86_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
+                                catchError(
+                                    buildResult: 'SUCCESS',
+                                    stageResult: 'FAILURE') {
+                                    error "x86_64 test failed but ignored due to Jenkins configuration"
+                                }
+                            } else {
+                                catchError(
+                                    buildResult: 'FAILURE',
+                                    stageResult: 'FAILURE') {
+                                    error "x86_64 single-GPU test failed"
+                                }
+                                singleGpuTestFailed = true
+                            }
+                        }
+                    }
+                    uploadArchCoverage("x86_64", pipeline, testFilter)
+
+                    def requireMultiGpuTesting = currentBuild.description?.contains("Require x86_64 Multi-GPU Testing") ?: false
+                    echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
+                    if (!requireMultiGpuTesting) {
+                        if (singleGpuTestFailed) {
+                            error "x86_64 single-GPU test failed"
+                        }
+                        return
+                    }
+
+                    if (singleGpuTestFailed) {
+                        if (env.JOB_NAME ==~ /.*PostMerge.*/) {
+                            echo "In the official post-merge pipeline, x86_64 single-GPU test failed, whereas multi-GPU test is still kept running."
+                        } else {
+                            stage("[Test-x86_64-Multi-GPU] Blocked") {
+                                error "This pipeline requires running multi-GPU test, but x86_64 single-GPU test has failed."
+                            }
+                            return
+                        }
+                    }
+
+                    // Single-GPU was infra-incomplete (UNSTABLE): its coverage is a
+                    // prerequisite for multi-GPU. In pre-merge, explicitly block multi-GPU
+                    // rather than mark it skipped: it is required but cannot run until the
+                    // single-GPU sub-job is re-run. Post-merge keeps running multi-GPU for
+                    // maximum signal, mirroring the single-GPU-failed policy.
+                    if (singleGpuInfraIncomplete) {
+                        if (env.JOB_NAME ==~ /.*PostMerge.*/) {
+                            echo "In the official post-merge pipeline, x86_64 single-GPU test was infra-incomplete (UNSTABLE); multi-GPU test is still kept running."
+                        } else {
+                            stage("[Test-x86_64-Multi-GPU] Blocked") {
+                                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                    error "This pipeline requires running x86_64 multi-GPU test, but x86_64 single-GPU test is infra-incomplete (UNSTABLE)."
+                                }
+                            }
+                            return
+                        }
+                    }
+
+                    // Label gate: check before entering the Remote Run stage so a
+                    // missing/unauthorized label shows as "Blocked" (not a Remote Run
+                    // failure) and does not trigger fail-fast.
+                    def x86LabelBlock = requireMultiGpuApprovalLabel(pipeline, globalVars, "x86_64")
+                    if (x86LabelBlock) {
                         stage("[Test-x86_64-Multi-GPU] Blocked") {
                             catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                                error "This pipeline requires running x86_64 multi-GPU test, but x86_64 single-GPU test is infra-incomplete (UNSTABLE)."
+                                error x86LabelBlock
                             }
                         }
                         return
                     }
-                }
 
-                // Label gate: check before entering the Remote Run stage so a
-                // missing/unauthorized label shows as "Blocked" (not a Remote Run
-                // failure) and does not trigger fail-fast.
-                def x86LabelBlock = requireMultiGpuApprovalLabel(pipeline, globalVars, "x86_64")
-                if (x86LabelBlock) {
-                    stage("[Test-x86_64-Multi-GPU] Blocked") {
-                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-                            error x86LabelBlock
+                    testStageName = "[Test-x86_64-Multi-GPU] Remote Run"
+                    stage(testStageName) {
+                        if (X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {
+                            echo "x86_64 test job is skipped due to Jenkins configuration"
+                            return
+                        }
+                        try {
+                            def testFilterJson = writeJSON returnText: true, json: testFilter
+                            def additionalParameters = [
+                                'testFilter': testFilterJson,
+                                'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
+                                'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
+                            ]
+
+                            launchJob(pipeline, "L0_Test-x86_64-Multi-GPU", false, enableFailFast, globalVars, additionalParameters)
+
+                        } catch (InterruptedException e) {
+                            throw e
+                        } catch (Exception e) {
+                            if (X86_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
+                                catchError(
+                                    buildResult: 'SUCCESS',
+                                    stageResult: 'FAILURE') {
+                                    error "x86_64 test failed but ignored due to Jenkins configuration"
+                                }
+                            } else {
+                                throw e
+                            }
                         }
                     }
+                }
+
+                if (!testsOnTestBuild) {
+                    runBuild()
+                    runTests(buildState.status == "UNSTABLE")
                     return
                 }
-
-                testStageName = "[Test-x86_64-Multi-GPU] Remote Run"
-                stage(testStageName) {
-                    if (X86_TEST_CHOICE == STAGE_CHOICE_SKIP) {
-                        echo "x86_64 test job is skipped due to Jenkins configuration"
-                        return
-                    }
-                    try {
-                        def testFilterJson = writeJSON returnText: true, json: testFilter
-                        def additionalParameters = [
-                            'testFilter': testFilterJson,
-                            'dockerImage': globalVars["LLM_DOCKER_IMAGE"],
-                            'wheelDockerImagePy312': globalVars["LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"],
-                        ]
-
-                        launchJob(pipeline, "L0_Test-x86_64-Multi-GPU", false, enableFailFast, globalVars, additionalParameters)
-
-                    } catch (InterruptedException e) {
-                        throw e
-                    } catch (Exception e) {
-                        if (X86_TEST_CHOICE == STAGE_CHOICE_IGNORE) {
-                            catchError(
-                                buildResult: 'SUCCESS',
-                                stageResult: 'FAILURE') {
-                                error "x86_64 test failed but ignored due to Jenkins configuration"
-                            }
-                        } else {
-                            throw e
+                parallel(
+                    "x86_64 build": runBuild,
+                    "x86_64 tests": {
+                        waitUntil(initialRecurrencePeriod: 15000) {
+                            buildState.done || x86TestBuildAnnounced()
                         }
-                    }
-                }
+                        // A build that succeeded has uploaded the tarballs even when its
+                        // announcement did not reach this description.
+                        if (x86TestBuildAnnounced() || buildState.status == "SUCCESS") {
+                            runTests(false)
+                        } else if (buildState.status == "UNSTABLE") {
+                            runTests(true)
+                        } else {
+                            echo "Build-x86_64 failed before uploading the tarballs the tests consume; not starting the x86_64 tests."
+                        }
+                    },
+                    failFast: enableFailFast,
+                )
             }
         },
         "SBSA-Linux": {
