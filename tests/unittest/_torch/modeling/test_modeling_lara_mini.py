@@ -23,12 +23,16 @@ import torch
 from _lara_mini_golden import (
     GOLDEN_PATH,
     PROMPTS,
+    TINY_CONFIG,
     state_dict_sha256,
     tiny_state_dict,
     write_tiny_checkpoint,
 )
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm._torch.configs import LaraMiniConfig
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_lara_mini import LaraMiniMoE
 from tensorrt_llm.llmapi import KvCacheConfig, RequestOutput
 
 DECODE_TOKENS = 16
@@ -108,3 +112,10 @@ def test_decode_matches_prefill_of_the_same_tokens(generations: Generations):
         decode_logprobs = _token_logprobs(completion.logprobs, completion.token_ids)
         diffs.append(decode_logprobs - prefill_logprobs)
     assert torch.cat(diffs).abs().mean() < TOLERANCE
+
+
+@pytest.mark.cpu_only
+def test_unnormalized_routing_is_rejected():
+    config = LaraMiniConfig(**{**TINY_CONFIG, "norm_topk_prob": False})
+    with pytest.raises(ValueError, match="norm_topk_prob"):
+        LaraMiniMoE(ModelConfig(pretrained_config=config), layer_idx=0, aux_stream_dict={})
