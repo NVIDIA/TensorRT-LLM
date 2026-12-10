@@ -1111,6 +1111,60 @@
       "path": "kv_connector_config.transfer_timeout_sec"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_pool_config.check"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_pool_config.free_high_mark"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_pool_config.free_low_mark"
+    },
+    {
+      "allowed_values": [
+        "ctx",
+        "all",
+        "none"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "kv_pool_config.gpu_room"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_pool_config.host_free_high_mark"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_pool_config.host_free_low_mark"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_pool_config.load_workers"
+    },
+    {
+      "allowed_values": [
+        "context",
+        "generation"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "kv_pool_config.role"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_pool_config.spare_window_s"
+    },
+    {
       "capture_policy": "list[int]|none",
       "kind": "value",
       "path": "layer_wise_benchmarks_config.calibration_layer_indices"

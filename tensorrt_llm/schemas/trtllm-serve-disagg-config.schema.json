@@ -3331,6 +3331,19 @@
           "description": "The config for KV cache connector.",
           "status": "prototype"
         },
+        "kv_pool_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvPoolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "One pool of KV blocks over all servers of a disaggregated deployment, in which every block exists once: on a GPU or in host memory. Set on every context and generation server.",
+          "status": "prototype"
+        },
         "layer_wise_benchmarks_config": {
           "$ref": "#/$defs/LayerwiseBenchmarksConfig",
           "status": "prototype"
@@ -6642,6 +6655,141 @@
         }
       },
       "title": "KvCacheConnectorConfig",
+      "type": "object"
+    },
+    "KvPoolConfig": {
+      "additionalProperties": false,
+      "description": "One pool of KV blocks over all servers of a disaggregated deployment.\n\nWith the pool every committed KV block exists once: in a KV slot of some\nrank's GPU, or in host memory a rank lends to the pool. A context request\ntakes the blocks of its prefix from where they are, and a GPU that needs\nroom moves the blocks only it has to host memory on another node instead\nof dropping them. GPU KV memory then adds to the cache instead of holding\ncopies of what a host-memory store already has.\n\nSet it in the yaml of every context and generation server, with the same\n`master_address_file`. Nothing else has to be started: the first rank to\nclaim that file starts the pool's master as a child process, and every\nrank registers its own memory with its own transfer agent.\n\nWhat the role sets, so that the yaml needs no other pool setting: a\ncontext server takes prefix blocks through the `kv-pool` connector with\nearly admission of their loads; a generation server commits and keeps the\nprompt blocks it receives, and spreads requests over its ranks by load.\n\nPaths and sizes opt out of telemetry: they describe one site.",
+      "properties": {
+        "check": {
+          "default": false,
+          "description": "Correctness runs only: a rank reports a checksum of every block it writes and compares every block it loads with it. Slows the server.",
+          "title": "Check",
+          "type": "boolean"
+        },
+        "free_high_mark": {
+          "default": 0.2,
+          "description": "Share of free KV slots at which the rank stops letting blocks go.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Free High Mark",
+          "type": "number"
+        },
+        "free_low_mark": {
+          "default": 0.1,
+          "description": "Share of a GPU's KV slots the rank keeps free. Below it the rank lets its oldest kept blocks go, to host memory if no other GPU has them. An admission that needs more room raises the mark for a while.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Free Low Mark",
+          "type": "number"
+        },
+        "gpu_room": {
+          "default": "ctx",
+          "description": "Which servers lend spare room of their GPUs to the pool: context servers ('ctx'), all servers ('all') or none ('none'). When host memory is full the pool parks its oldest blocks in that room, so that a block is dropped only when no slot is free anywhere, and then the oldest one of the pool. With 'none' the oldest block in host memory is dropped instead. Set the same value on every server.",
+          "enum": [
+            "ctx",
+            "all",
+            "none"
+          ],
+          "title": "Gpu Room",
+          "type": "string"
+        },
+        "host_free_high_mark": {
+          "default": 0.02,
+          "description": "Share of free host slots at which the pool stops parking and dropping. Set the same value on every server.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "title": "Host Free High Mark",
+          "type": "number"
+        },
+        "host_free_low_mark": {
+          "default": 0.01,
+          "description": "Share of all host slots of the pool that is kept free, so that a block leaving a GPU finds a slot at once. Below it the pool parks its oldest host blocks in spare GPU room, or drops the oldest block of the pool. Set the same value on every server.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "title": "Host Free Low Mark",
+          "type": "number"
+        },
+        "host_memory": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "0",
+          "description": "Host memory each rank of this server lends to the pool, in bytes or as a size such as '224GiB'. A comma-separated list gives one size per rank in rank order, the last one repeating. The memory is locked, allocated on the NUMA node of the rank's GPU and charged to the rank's process: size it so that every node stays under its memory limit with everything else that runs there. '0' lends none.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Memory"
+        },
+        "load_workers": {
+          "default": 2,
+          "description": "Context servers: prefix loads one rank runs at the same time.",
+          "minimum": 1,
+          "title": "Load Workers",
+          "type": "integer"
+        },
+        "master_address_file": {
+          "description": "A path that every server of the deployment sees. The first rank to claim it starts the pool's master and writes its address there; all other ranks read it. The master's log is this path plus '.log'.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Master Address File",
+          "type": "string"
+        },
+        "max_transfer_range": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "0",
+          "description": "No address range handed to the transfer agent is longer than this, in bytes or as a size such as '512MiB'. '0' sets no limit.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Max Transfer Range"
+        },
+        "role": {
+          "description": "What this server does in the deployment: 'context' (prefill) or 'generation' (decode).",
+          "enum": [
+            "context",
+            "generation"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "spare_window_s": {
+          "default": 30.0,
+          "description": "Seconds a part of a GPU's KV memory has to stay free of the rank's own use before the rank lends it to the pool.",
+          "exclusiveMinimum": 0.0,
+          "title": "Spare Window S",
+          "type": "number"
+        },
+        "transport_parameters": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Parameters for the transport backend of each rank's transfer agent, by name. They replace the pool's defaults (8 threads, no peer-failure handling).",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Transport Parameters",
+          "type": "object"
+        }
+      },
+      "required": [
+        "master_address_file",
+        "role"
+      ],
+      "title": "KvPoolConfig",
       "type": "object"
     },
     "KvPoolRebalanceConfig": {
@@ -12271,6 +12419,19 @@
       ],
       "default": null,
       "description": "The config for KV cache connector.",
+      "status": "prototype"
+    },
+    "kv_pool_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KvPoolConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "One pool of KV blocks over all servers of a disaggregated deployment, in which every block exists once: on a GPU or in host memory. Set on every context and generation server.",
       "status": "prototype"
     },
     "layer_wise_benchmarks_config": {

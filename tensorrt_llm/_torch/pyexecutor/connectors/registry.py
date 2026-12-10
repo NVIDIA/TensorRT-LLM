@@ -45,6 +45,11 @@ CONNECTOR_REGISTRY: dict[str, dict[str, str]] = {
         "connector_scheduler_class": "MooncakeStoreConnectorScheduler",
         "connector_worker_class": "MooncakeStoreConnectorWorker",
     },
+    "kv-pool": {
+        "connector_module": "tensorrt_llm._torch.pyexecutor.connectors.kv_pool",
+        "connector_scheduler_class": "KvPoolConnectorScheduler",
+        "connector_worker_class": "KvPoolConnectorWorker",
+    },
 }
 
 

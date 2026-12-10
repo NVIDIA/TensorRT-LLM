@@ -3625,6 +3625,127 @@ class MooncakeStoreConfig(StrictBaseModel):
         return value
 
 
+class KvPoolConfig(StrictBaseModel):
+    """One pool of KV blocks over all servers of a disaggregated deployment.
+
+    With the pool every committed KV block exists once: in a KV slot of some
+    rank's GPU, or in host memory a rank lends to the pool. A context request
+    takes the blocks of its prefix from where they are, and a GPU that needs
+    room moves the blocks only it has to host memory on another node instead
+    of dropping them. GPU KV memory then adds to the cache instead of holding
+    copies of what a host-memory store already has.
+
+    Set it in the yaml of every context and generation server, with the same
+    `master_address_file`. Nothing else has to be started: the first rank to
+    claim that file starts the pool's master as a child process, and every
+    rank registers its own memory with its own transfer agent.
+
+    What the role sets, so that the yaml needs no other pool setting: a
+    context server takes prefix blocks through the `kv-pool` connector with
+    early admission of their loads; a generation server commits and keeps the
+    prompt blocks it receives, and spreads requests over its ranks by load.
+
+    Paths and sizes opt out of telemetry: they describe one site.
+    """
+    master_address_file: str = Field(
+        ...,
+        telemetry=False,
+        description="A path that every server of the deployment sees. The "
+        "first rank to claim it starts the pool's master and writes its "
+        "address there; all other ranks read it. The master's log is this "
+        "path plus '.log'.")
+    role: Literal["context", "generation"] = Field(
+        ...,
+        description="What this server does in the deployment: 'context' "
+        "(prefill) or 'generation' (decode).")
+    host_memory: Union[int, str] = Field(
+        "0",
+        telemetry=False,
+        description="Host memory each rank of this server lends to the pool, "
+        "in bytes or as a size such as '224GiB'. A comma-separated list "
+        "gives one size per rank in rank order, the last one repeating. The "
+        "memory is locked, allocated on the NUMA node of the rank's GPU and "
+        "charged to the rank's process: size it so that every node stays "
+        "under its memory limit with everything else that runs there. '0' "
+        "lends none.")
+    free_low_mark: float = Field(
+        0.10,
+        ge=0.0,
+        le=1.0,
+        description="Share of a GPU's KV slots the rank keeps free. Below it "
+        "the rank lets its oldest kept blocks go, to host memory if no other "
+        "GPU has them. An admission that needs more room raises the mark for "
+        "a while.")
+    free_high_mark: float = Field(
+        0.20,
+        ge=0.0,
+        le=1.0,
+        description="Share of free KV slots at which the rank stops letting "
+        "blocks go.")
+    load_workers: int = Field(
+        2,
+        ge=1,
+        description="Context servers: prefix loads one rank runs at the same "
+        "time.")
+    gpu_room: Literal["ctx", "all", "none"] = Field(
+        "ctx",
+        description="Which servers lend spare room of their GPUs to the "
+        "pool: context servers ('ctx'), all servers ('all') or none "
+        "('none'). When host memory is full the pool parks its oldest blocks "
+        "in that room, so that a block is dropped only when no slot is free "
+        "anywhere, and then the oldest one of the pool. With 'none' the "
+        "oldest block in host memory is dropped instead. Set the same value "
+        "on every server.")
+    spare_window_s: float = Field(
+        30.0,
+        gt=0.0,
+        description="Seconds a part of a GPU's KV memory has to stay free of "
+        "the rank's own use before the rank lends it to the pool.")
+    host_free_low_mark: float = Field(
+        0.01,
+        ge=0.0,
+        lt=1.0,
+        description="Share of all host slots of the pool that is kept free, "
+        "so that a block leaving a GPU finds a slot at once. Below it the "
+        "pool parks its oldest host blocks in spare GPU room, or drops the "
+        "oldest block of the pool. Set the same value on every server.")
+    host_free_high_mark: float = Field(
+        0.02,
+        ge=0.0,
+        lt=1.0,
+        description="Share of free host slots at which the pool stops "
+        "parking and dropping. Set the same value on every server.")
+    transport_parameters: Dict[str, str] = Field(
+        default_factory=dict,
+        telemetry=False,
+        description="Parameters for the transport backend of each rank's "
+        "transfer agent, by name. They replace the pool's defaults (8 "
+        "threads, no peer-failure handling).")
+    max_transfer_range: Union[int, str] = Field(
+        "0",
+        telemetry=False,
+        description="No address range handed to the transfer agent is longer "
+        "than this, in bytes or as a size such as '512MiB'. '0' sets no "
+        "limit.")
+    check: bool = Field(
+        False,
+        description="Correctness runs only: a rank reports a checksum of "
+        "every block it writes and compares every block it loads with it. "
+        "Slows the server.")
+
+    @model_validator(mode="after")
+    def _validate_marks(self) -> "KvPoolConfig":
+        if self.free_high_mark < self.free_low_mark:
+            raise ValueError(
+                "kv_pool_config: free_high_mark must not be below free_low_mark"
+            )
+        if self.host_free_high_mark < self.host_free_low_mark:
+            raise ValueError(
+                "kv_pool_config: host_free_high_mark must not be below host_free_low_mark"
+            )
+        return self
+
+
 class KvCacheConnectorConfig(StrictBaseModel):
     """Configuration for the KV Cache Connector.
 
@@ -9352,6 +9473,14 @@ class TorchLlmArgs(BaseLlmArgs):
     kv_connector_config: Optional[KvCacheConnectorConfig] = Field(
         default=None,
         description="The config for KV cache connector.",
+        status="prototype",
+    )
+
+    kv_pool_config: Optional[KvPoolConfig] = Field(
+        default=None,
+        description="One pool of KV blocks over all servers of a "
+        "disaggregated deployment, in which every block exists once: on a "
+        "GPU or in host memory. Set on every context and generation server.",
         status="prototype",
     )
 

@@ -79,6 +79,10 @@ from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from .kv_pool_adapter import configure as configure_kv_pool
+from .kv_pool_adapter import configured_role as configured_kv_pool_role
+from .kv_pool_adapter import kv_pool_enabled
+from .kv_pool_adapter import set_default_role as set_default_kv_pool_role
 from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
@@ -1039,6 +1043,23 @@ def _create_py_executor(
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config
     kv_connector_config = llm_args.kv_connector_config
+    # The KV pool: the yaml gives the pool and this server's role, the role sets the rest. Must happen before the
+    # KV cache manager is built, which reads the pool settings.
+    kv_pool_config = llm_args.kv_pool_config
+    configure_kv_pool(kv_pool_config)
+    if kv_pool_config is not None and kv_pool_config.role == "context" and kv_connector_config is None:
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+
+        # a context server takes the blocks of a prefix from where they are, through the connector
+        kv_connector_config = KvCacheConnectorConfig(connector="kv-pool")
+        llm_args.kv_connector_config = kv_connector_config
+    kv_pool_role = None
+    if kv_pool_enabled():
+        # Without a role from the yaml or the environment: the server with the pool's connector is a context
+        # server, any other server of the pool a generation server.
+        set_default_kv_pool_role("context" if uses_connector(
+            kv_connector_config, "kv-pool") else "generation")
+        kv_pool_role = configured_kv_pool_role()
 
     scheduler_config = llm_args.scheduler_config
     # Reserve paused-request headroom only when startup prerequisites allow it.
@@ -1054,6 +1075,35 @@ def _create_py_executor(
 
     assert llm_args.kv_cache_config, "Expect llm_args.kv_cache_config is not None"
     kv_cache_config = llm_args.kv_cache_config
+    if kv_pool_role is not None:
+        if kv_cache_config.use_kv_cache_manager_v2 is False:
+            raise ValueError("The unified KV pool requires KV cache manager V2")
+        if not llm_args.enable_attention_dp and llm_args.tensor_parallel_size > 1:
+            raise ValueError(
+                "Each rank in the unified pool must hold complete pages; use attention DP"
+            )
+        if kv_cache_config.host_cache_size:
+            raise ValueError(
+                "Set host_cache_size to 0 and allocate host memory through the unified KV pool"
+            )
+        if (kv_pool_role == "context") != uses_connector(
+                kv_connector_config, "kv-pool"):
+            raise ValueError(
+                "The kv-pool connector must be installed on context servers only"
+            )
+        if kv_pool_role == "generation" and kv_connector_config is not None:
+            raise ValueError(
+                "A generation server with the unified KV pool cannot attach a second connector"
+            )
+        kv_cache_config.use_kv_cache_manager_v2 = True
+        kv_cache_config.host_cache_size = 0
+    if kv_pool_role == "context":
+        # a context server commits what it computes and what it loads: its pool blocks are pages of its tree
+        kv_cache_config.enable_block_reuse = True
+    elif kv_pool_role == "generation":
+        # A generation server commits nothing: a request's own cache holds the blocks it received. Every
+        # millisecond of tree work on one rank would be added to the decode step of all ranks.
+        kv_cache_config.enable_block_reuse = False
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         # Disable KV cache reuse for deterministic mode
         kv_cache_config.enable_block_reuse = False

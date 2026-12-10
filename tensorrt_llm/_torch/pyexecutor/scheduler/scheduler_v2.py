@@ -83,6 +83,7 @@ class BudgetTracker:
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = max_num_requests
         self.num_tokens = 0
+        self.held_tokens = 0
         self.num_requests = 0
 
         # PEFT accounting
@@ -101,7 +102,9 @@ class BudgetTracker:
 
     def can_fit_tokens(self, num_tokens: int) -> bool:
         """Check if *num_tokens* fits within the remaining token budget."""
-        if self.max_num_tokens is not None and (self.num_tokens + num_tokens > self.max_num_tokens):
+        if self.max_num_tokens is not None and (
+            self.num_tokens + self.held_tokens + num_tokens > self.max_num_tokens
+        ):
             return False
         return True
 
@@ -110,7 +113,7 @@ class BudgetTracker:
         """Remaining token budget, or ``None`` if unlimited."""
         if self.max_num_tokens is None:
             return None
-        return self.max_num_tokens - self.num_tokens
+        return self.max_num_tokens - self.num_tokens - self.held_tokens
 
     def commit(self, req: LlmRequest, num_tokens: int, peft_pages: int) -> None:
         """Record a successfully scheduled request's token and PEFT consumption."""
@@ -317,6 +320,29 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
 
+        connector = kv_cache_manager.kv_connector_manager
+        pool = getattr(kv_cache_manager, "kv_pool", None)
+        pool_prefill = pool is not None and not pool.light_gen
+        kv_cache_manager._scheduler_async_load_admission = (
+            (pool_prefill or os.environ.get("TRTLLM_MOONCAKE_EARLY_ADMISSION", "0") == "1")
+            and self.chunking_enabled
+            and enable_prefix_aware_scheduling
+            and draft_kv_cache_manager is None
+            and cross_kv_cache_manager is None
+            and peft_cache_manager is None
+            and not self.has_cp_helix
+            and kv_cache_manager.mapping.pp_size == 1
+            and kv_cache_manager.mapping.cp_size == 1
+            and connector is not None
+            and connector.supports_scheduler_async_load is True
+            and connector.scheduler_async_load_capacity > 0
+        )
+        if kv_cache_manager._scheduler_async_load_admission:
+            logger.info(
+                f"{'KV pool' if pool_prefill else 'Mooncake'} early async admission enabled: "
+                f"{connector.scheduler_async_load_capacity} owner-local load credits"
+            )
+
         # State value caches for fast comparison.
         # Default range [CONTEXT_INIT, GENERATION_TO_COMPLETE) matches C++
         # MicroBatchScheduler. For encoder-decoder models, caller should pass
@@ -402,6 +428,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         # tokens go first. With a starvation limit, a request pending for more
         # scheduler iterations than that first takes up to a quarter of
         # max_num_tokens in whole chunks, oldest first (see _starved_ctx_shares).
+        self._ctx_short_first = (
+            os.environ.get("TLLM_V2_CTX_SHORT_FIRST", "0") == "1"
+            and max_num_tokens is not None
+            and self.chunking_enabled
+        )
+        self._ctx_long_share = min(
+            1.0, max(0.0, float(os.environ.get("TLLM_V2_CTX_LONG_SHARE", "0.25")))
+        )
+        if self._ctx_short_first:
+            logger.info(
+                f"KVCacheV2Scheduler: short-first context order ON, "
+                f"long_share={self._ctx_long_share}"
+            )
         self._ctx_shortest_first = (
             context_scheduling_policy == ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
         )
@@ -734,6 +773,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         disagg_candidates: RequestList = []
         scheduled_beam_width = 0
         has_chunking = False
+        async_loads_admitted = 0
 
         budget = BudgetTracker(
             self.max_num_tokens,
@@ -1085,7 +1125,19 @@ class KVCacheV2Scheduler(RequestScheduler):
             # A DEFER re-appends its request to the tail of this pass, so the
             # pass iterates over its own copy.
             ctx_requests = list(ctx_requests)
+            first_long = len(ctx_requests)
+            if self._ctx_short_first:
+                ctx_requests, first_long = self._order_pending_context(ctx_requests)
+                budget.held_tokens = (
+                    int(self.max_num_tokens * self._ctx_long_share)
+                    if first_long < len(ctx_requests)
+                    else 0
+                )
             for idx, req in enumerate(ctx_requests):
+                if idx == first_long:
+                    budget.held_tokens = 0
+                if self._ctx_short_first and self._waits_for_load_worker(req):
+                    continue
                 token_cap = None
                 if starved_pass:
                     # Its own share plus what the shortest-first fill left,
@@ -1183,6 +1235,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                         demoted_ids.add(req.py_request_id)
                         ctx_requests.append(req)
                         continue
+                    if (
+                        self.kv_cache_manager._scheduler_async_load_admission is True
+                        and self.kv_cache_manager.try_admit_async_connector_load(req)
+                    ):
+                        async_loads_admitted += 1
+                        continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
                     if self._prefix_wait_planner is not None:
@@ -1228,6 +1286,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
+            or async_loads_admitted
         )
         if (
             self.remote_tail_phase is None
@@ -1397,6 +1456,60 @@ class KVCacheV2Scheduler(RequestScheduler):
         if limit is not None:
             reusable = min(reusable, limit)
         return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+
+    def _order_pending_context(self, pending_ctx: RequestList) -> tuple[RequestList, int]:
+        """Order one iteration's context requests so that short work runs first.
+
+        Returns the ordered list and the index of its first long request.
+
+        In arrival order the oldest prompt takes the whole token budget of
+        every iteration until it is done, so a prompt with a few thousand
+        tokens left, or one whose prefix only has to be loaded, waits behind
+        every larger prompt ahead of it. The order here is, each class in
+        arrival order:
+
+        1. started prompts that finish within one iteration's budget;
+        2. prompts not started yet: what they have left is unknown until the
+           caches have been asked, and a load takes no token budget;
+        3. started prompts with more than one iteration's budget left.
+
+        The caller keeps ``_ctx_long_share`` of the budget back from classes 1
+        and 2, so class 3 advances in every iteration whatever the load, and
+        hands class 3 everything the others left.
+        """
+        limit = self.max_num_tokens
+        short: RequestList = []
+        fresh: RequestList = []
+        long: RequestList = []
+        for req in pending_ctx:
+            if req.state_value != self._context_init_state_value:
+                short.append(req)
+            elif req.is_first_context_chunk and not req.py_connector_allocation_reported:
+                fresh.append(req)
+            elif req.context_remaining_length <= limit:
+                short.append(req)
+            else:
+                long.append(req)
+        return short + fresh + long, len(short) + len(fresh)
+
+    def _waits_for_load_worker(self, req: LlmRequest) -> bool:
+        """Whether a prompt the connector has not been asked about should wait.
+
+        With every load worker busy, early admission is refused and the prompt
+        would be charged a chunk sized before the connector answered, of which
+        only the part behind the loaded prefix is computed. Waiting for a
+        worker keeps that budget for prompts that use it.
+        """
+        manager = self.kv_cache_manager
+        if (
+            not manager._scheduler_async_load_admission
+            or req.state_value != self._context_init_state_value
+            or not req.is_first_context_chunk
+            or req.py_connector_allocation_reported
+        ):
+            return False
+        connector = manager.kv_connector_manager
+        return connector.get_num_pending_loads() >= connector.scheduler_async_load_capacity
 
     def _order_ctx_shortest_first(self, pending_ctx: RequestList) -> RequestList:
         """Order context requests by uncached prompt tokens, fewest first.
@@ -2203,6 +2316,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _try_allocate_context(self, req: LlmRequest, num_tokens: int) -> bool:
         """Admit one context chunk in both target and draft KV pools."""
+        if getattr(self.kv_cache_manager, "kv_pool", None) is not None:
+            if not self.kv_cache_manager.reserve_context_completion(req):
+                return False
         if not self.kv_cache_manager.resize_context(req, num_tokens):
             self._short_manager = self.kv_cache_manager
             if self.enable_joint_kv_cache_reuse:

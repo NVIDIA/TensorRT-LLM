@@ -185,6 +185,25 @@ def conversation_affinity_enabled(llm: Any) -> bool:
     )
 
 
+def kv_balanced_generation_only(llm: Any, disaggregated_params: Any) -> bool:
+    """Whether TensorRT-LLM places this generation-only request itself.
+
+    With ``attention_dp_config.enable_kv_balanced_admission`` the attention-DP
+    router admits generation-only requests by per-rank KV and request count, so a
+    lockstep decode step is not held back by one overfilled rank. An external
+    per-rank hint would bypass that planner, so the servicer drops it.
+    """
+    args = getattr(llm, "args", None)
+    config = getattr(args, "attention_dp_config", None)
+    return (
+        disaggregated_params is not None
+        and getattr(disaggregated_params, "request_type", None) == "generation_only"
+        and getattr(args, "enable_attention_dp", False) is True
+        and getattr(config, "enable_kv_balanced_admission", False) is True
+        and not conversation_affinity_enabled(llm)
+    )
+
+
 def token_ids_input_supported(llm: Any) -> bool:
     """Whether the loaded input processor consumes pre-tokenized prompts."""
     input_processor = getattr(llm, "input_processor", None)

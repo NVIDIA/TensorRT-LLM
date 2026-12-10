@@ -51,7 +51,9 @@ def _executor() -> PyExecutor:
     executor.kv_connector_manager.has_pending_loads.return_value = False
     executor.kv_connector_manager.get_finished.return_value = []
     executor.kv_connector_manager.take_finished_load_terminations.return_value = []
+    executor.kv_connector_manager.take_failed_loads.return_value = []
     executor.kv_cache_manager = Mock()
+    executor.kv_cache_manager.kv_pool = None
     # A bare Mock answers both of these truthily, which would route every
     # finished request through the deferred-preemption path.
     executor.kv_cache_manager.try_complete_preemption.return_value = False
@@ -704,6 +706,64 @@ def test_a_finished_request_still_takes_the_transfer_release() -> None:
     request.reset_for_recompute.assert_not_called()
 
 
+def test_a_failed_load_is_recomputed_not_fatal() -> None:
+    """A load whose bytes never arrived is a prefix miss: release, reset, prefill again."""
+    executor = _preemption_executor()
+    request = _preemption_victim()
+    request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    executor.active_requests = [request]
+    executor._kv_connector_recomputed_ids = set()
+    connector = executor.kv_connector_manager
+    connector.request_finished.return_value = False
+    connector.take_failed_loads.return_value = [request]
+
+    executor._kv_connector_terminate_requests()
+
+    assert not executor._kv_connector_failed
+    assert executor.kv_cache_manager.released == [request.py_request_id]
+    executor._free_request_resources.assert_called_once_with(request)
+    request.reset_for_recompute.assert_called_once()
+    assert request.state == LlmRequestState.CONTEXT_INIT
+    assert executor.active_requests == [request]
+    assert executor._kv_connector_load_fallbacks == 1
+    assert executor._kv_connector_recomputed_ids == {request.py_request_id}
+    executor._release_transfer.assert_not_called()
+
+
+def test_a_failed_load_waits_for_a_pending_save_before_recomputing() -> None:
+    """If a save still reads the pages, the release completes through the preemption path."""
+    executor = _preemption_executor()
+    request = _preemption_victim()
+    executor.active_requests = [request]
+    connector = executor.kv_connector_manager
+    connector.request_finished.return_value = True
+    connector.take_failed_loads.return_value = [request]
+
+    executor._kv_connector_terminate_requests()
+
+    assert executor.kv_cache_manager.has_pending_preemption()
+    executor._free_request_resources.assert_not_called()
+    request.reset_for_recompute.assert_not_called()
+
+    connector.take_failed_loads.return_value = []
+    connector.get_finished.return_value = [request]
+    executor._kv_connector_terminate_requests()
+
+    executor._free_request_resources.assert_called_once_with(request)
+    request.reset_for_recompute.assert_called_once()
+
+
+def test_a_failed_load_stays_fatal_on_the_legacy_cache_manager() -> None:
+    executor = _preemption_executor()
+    executor._is_kv_manager_v2 = False
+    request = _preemption_victim()
+    executor.kv_connector_manager.take_failed_loads.return_value = [request]
+
+    with pytest.raises(RuntimeError, match="failed to load the prefix"):
+        executor._kv_connector_terminate_requests()
+    assert executor._kv_connector_failed
+
+
 def test_a_cancellation_waits_for_a_deferred_preemption() -> None:
     """Cancelling a parked victim now would be undone by its own completion.
 
@@ -905,3 +965,28 @@ def test_repeated_failed_load_fails_request_without_restarting_again() -> None:
         "charge_budget": False,
     }
     executor.kv_cache_manager.drop_context_allocation.assert_not_called()
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_early_admission_votes_on_errors_before_later_adp_collectives(local_failure):
+    executor = _executor()
+    executor.enable_attention_dp = True
+    executor.kv_cache_manager._scheduler_async_load_admission = True
+    executor._maybe_record_hang_diagnostic_phase = Mock()
+    executor.inflight_req_ids = set()
+    executor.ctx_decoder_batcher = None
+    executor.scheduler = Mock()
+    executor._balance_adp_requests = Mock()
+    if local_failure:
+        executor.scheduler.schedule_request.side_effect = ValueError("store lookup failed")
+
+    def vote(waiting, error):
+        assert waiting is False
+        assert error == ("ValueError: store lookup failed" if local_failure else None)
+        raise RuntimeError("fleet stopped")
+
+    executor._kv_connector_sync_status = Mock(side_effect=vote)
+    with pytest.raises(RuntimeError, match="fleet stopped"):
+        executor._schedule()
+    executor._kv_connector_sync_status.assert_called_once()
+    executor._balance_adp_requests.assert_not_called()

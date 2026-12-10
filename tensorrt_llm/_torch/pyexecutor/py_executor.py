@@ -1732,6 +1732,10 @@ class PyExecutor:
         self._fatal_error: Optional[BaseException] = None
         self._kv_connector_failed = False
         self._kv_connector_has_pending = False
+        # Requests whose connector load failed and that went back to prefill
+        # from scratch: how many on this rank, and which since the batch start.
+        self._kv_connector_load_fallbacks = 0
+        self._kv_connector_recomputed_ids: set[int] = set()
         self._kv_connector_deadlines: dict[int,
                                            _KvConnectorTransferDeadline] = {}
         self._error_budget = ErrorBudget()
@@ -6903,6 +6907,9 @@ class PyExecutor:
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
         self.disagg.check_transfer_timeouts()
+        kv_pool = getattr(self.kv_cache_manager, "kv_pool", None)
+        if kv_pool is not None:
+            kv_pool.poll()
         # After the polls so a transfer that completed this iteration releases
         # its parked failure before scheduling can admit the request.
         self._sweep_transfer_held_failures()
@@ -7096,6 +7103,9 @@ class PyExecutor:
             loading_context = self._kv_connector_prepare_batch(scheduled_batch)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+        # A request whose load fails below lost its pages and starts over: it
+        # is not put back into this batch, and counts as settled for padding.
+        recomputed = self._kv_connector_recomputed_ids = set()
 
         while True:
             waiting = bool(loading_context and scheduled_batch.batch_size == 0
@@ -7133,9 +7143,11 @@ class PyExecutor:
                         scheduled_batch.reset_context_requests([
                             req for req in loading_context
                             if req.state == LlmRequestState.CONTEXT_INIT
+                            and req.py_request_id not in recomputed
                         ])
                         if (scheduled_batch.batch_size == 0
                                 and all(req.is_finished
+                                        or req.py_request_id in recomputed
                                         for req in loading_context)):
                             # Response flushing in the status vote may need to
                             # release a canceled load's slot before padding can
@@ -7442,6 +7454,8 @@ class PyExecutor:
                 # Runs after the terminations, so a deferred cancellation has
                 # already finished and is not restarted.
                 self._recover_failed_async_loads()
+            for req in self.kv_connector_manager.take_failed_loads():
+                self._recompute_failed_connector_load(req)
         except Exception as exc:
             if not self.enable_attention_dp or not synchronize:
                 raise
@@ -7548,6 +7562,35 @@ class PyExecutor:
         self._free_request_resources(request)
         self._pause_recompute_request(request)
         return True
+
+    def _recompute_failed_connector_load(self, request: LlmRequest) -> None:
+        """Treat a failed connector load as a prefix miss and prefill again.
+
+        The pages reserved for the load hold no valid KV and were never
+        committed to the prefix cache (commits follow the forward pass), so the
+        request gives them up the way a preemption victim does and re-prefills
+        from what the cache still matches. Its connector offers it no load
+        again (``load_failed``), so this happens at most once per request.
+        """
+        if not self._is_kv_manager_v2:
+            # The legacy manager has no preemption path to release them with.
+            self._kv_connector_fail(
+                f"failed to load the prefix for request {request.request_id}")
+        self._kv_connector_load_fallbacks += 1
+        fallbacks = self._kv_connector_load_fallbacks
+        if fallbacks <= 20 or fallbacks % 100 == 0:
+            logger.warning(
+                f"KV connector load for request {request.py_request_id} failed; "
+                f"recomputing its prefix ({fallbacks} recomputed on this rank)")
+        self._kv_connector_recomputed_ids.add(request.py_request_id)
+        # Out of the parked state, as a finished load leaves it.
+        request.state = LlmRequestState.CONTEXT_INIT
+        if not self.kv_cache_manager.preempt_request(request):
+            # A save still reads these pages; `_resume_preempted_request`
+            # completes the release when it retires.
+            return
+        self._free_request_resources(request)
+        self._pause_recompute_request(request)
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
@@ -10416,6 +10459,9 @@ class PyExecutor:
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
             timeout = datetime.timedelta(
                 seconds=1200) if self._disable_mpi else None
+            kv_pool = getattr(self.kv_cache_manager, "kv_pool", None)
+            if kv_pool is not None and kv_pool.managed:
+                timeout = datetime.timedelta(seconds=0.1)
             # Context-only requests leave active_requests once their forward
             # is done but stay in the AsyncTransferManager until the
             # generation side has pulled their KV. Blocking on the request
@@ -11295,7 +11341,12 @@ class PyExecutor:
 
             new_requests = new_requests_cur_rank
 
-        if getattr(self, "_is_kv_manager_v2", False):
+        # pick_locality_domain returns None with one locality domain; skip it
+        # then, since its argument request.input_token_ids builds a Python list
+        # of the whole prompt (~10 ms at 500k tokens on the request's owner,
+        # which the attention-DP fleet then waits for at its next collective).
+        if (getattr(self, "_is_kv_manager_v2", False)
+                and self.kv_cache_manager.num_locality_domains > 1):
             for req_item in new_requests:
                 if req_item.is_normal_request:
                     request = req_item.request
@@ -11961,8 +12012,21 @@ class PyExecutor:
         if batcher is not None:
             batcher.before_schedule(scheduling_requests, self.inflight_req_ids)
         try:
-            scheduler_output = self.scheduler.schedule_request(
-                scheduling_requests, self.inflight_req_ids)
+            if (self.enable_attention_dp and getattr(
+                    self.kv_cache_manager, "_scheduler_async_load_admission",
+                    False) is True):
+                # Early admission invokes the connector before the usual batch
+                # preparation gate. Every owner must vote before later collectives.
+                error = None
+                try:
+                    scheduler_output = self.scheduler.schedule_request(
+                        scheduling_requests, self.inflight_req_ids)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                self._kv_connector_sync_status(False, error)
+            else:
+                scheduler_output = self.scheduler.schedule_request(
+                    scheduling_requests, self.inflight_req_ids)
         finally:
             if batcher is not None:
                 batcher.after_schedule()

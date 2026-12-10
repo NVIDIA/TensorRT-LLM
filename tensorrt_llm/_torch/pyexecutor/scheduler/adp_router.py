@@ -327,6 +327,9 @@ class ADPRouter(ABC):
             and attention_dp_config.enable_kv_cache_aware_routing
             and kv_cache_manager is not None
             and kv_cache_manager.enable_block_reuse
+            # With the KV pool a rank keeps blocks for the whole deployment, not for its own next requests:
+            # routing by what a rank holds would only pile requests onto the ranks that hold most.
+            and getattr(kv_cache_manager, "kv_pool", None) is None
         ):
             if dist.has_cp_helix:
                 # Each helix CP rank probes prefix matches in its own slice of the

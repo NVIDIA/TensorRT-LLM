@@ -4675,6 +4675,10 @@ class KvCacheCreator:
         # attribute unset there (PyExecutor._get_ctx_mla_kv_len_cap does not cap during warmup).
         if not estimating_kv_cache and kv_cache_manager is not None:
             kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
+            # Only the real manager joins the KV pool; the estimation build is torn down after its dummies.
+            kv_pool = getattr(kv_cache_manager, "kv_pool", None)
+            if kv_pool is not None:
+                kv_pool.serving = True
 
         # Each pool is a separate allocation, usually the largest in the
         # process, so the memory monitor is handed the managers here, where
