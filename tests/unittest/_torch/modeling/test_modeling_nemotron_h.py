@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+
 import pytest
 import torch
 from utils.llm_data import llm_models_root
@@ -156,7 +158,8 @@ def _run_nemotron_h_prefill_backend(backend: PrefillCudaGraphBackend,
 @pytest.mark.gpu2
 @pytest.mark.mpi_ray_parity
 @pytest.mark.parametrize("tp_size", [pytest.param(2, id="tp2")])
-def test_nemotron_h_breakable_prefill_cuda_graph(tp_size):
+def test_nemotron_h_breakable_prefill_cuda_graph(tp_size, monkeypatch,
+                                                 tmp_path):
     """Compare eager and breakable prefill with NCCL allreduce on two ranks.
 
     Compare the first-token distributions for each prefill shape, including
@@ -165,8 +168,24 @@ def test_nemotron_h_breakable_prefill_cuda_graph(tp_size):
     """
     eager = _run_nemotron_h_prefill_backend(PrefillCudaGraphBackend.DISABLED,
                                             tp_size)
+    # PyExecutor profiles the serving loop after warmup. Decode-only CUDA
+    # graphs do not call this prefill replay method.
+    monkeypatch.setenv("TLLM_LINE_PROFILER_PATH",
+                       str(tmp_path / "replay-{pid}.txt"))
+    monkeypatch.setenv(
+        "TLLM_LINE_PROFILER_FUNCTIONS",
+        "tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph."
+        "BreakableCUDAGraph.replay")
     bcg = _run_nemotron_h_prefill_backend(PrefillCudaGraphBackend.BREAKABLE,
                                           tp_size)
+    reports = list(tmp_path.glob("replay-*.txt"))
+    assert len(reports) == tp_size, f"Missing TP serving profiles: {reports}"
+    for report in reports:
+        profile = report.read_text()
+        elapsed = re.search(r"^Total time: (\S+) s$", profile, re.MULTILINE)
+        assert "BreakableCUDAGraph.replay" in profile, profile
+        assert elapsed and float(elapsed[1]) > 0, (
+            f"No breakable prefill graph replay during serving in {report}")
     assert len(eager) == len(bcg) == _BCG_NUM_REQUESTS
 
     identical = 0

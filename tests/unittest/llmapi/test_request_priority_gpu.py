@@ -19,9 +19,15 @@ def _check_priority_order(max_wait_s: float | None = None) -> None:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             stats = llm.get_stats(timeout=0.1)
-            if any(r["inflightBatchingStats"]["numQueuedContextRequests"] == count for r in stats):
-                return
-        pytest.fail(f"Worker did not report {count} queued context requests")
+            for row in stats:
+                inflight = row["inflightBatchingStats"]
+                # An older idle heartbeat can count the blocker itself as queued.
+                if (
+                    inflight["numGenRequests"] == 1
+                    and inflight["numQueuedContextRequests"] == count
+                ):
+                    return
+        pytest.fail(f"Worker did not report the blocker decoding with {count} queued requests")
 
     with LLM(
         model=llama_model_path,
