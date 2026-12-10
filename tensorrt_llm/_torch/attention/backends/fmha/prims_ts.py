@@ -1316,6 +1316,48 @@ class PrimsTSFmha(PhasedFmha):
             validate=False,
         )
 
+    def _workspace_prepare_key(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+    ) -> Optional[tuple]:
+        del v
+        block_offsets = metadata.kv_cache_block_offsets
+        if block_offsets is None:
+            return None
+        input_type = forward_args.attention_input_type
+        has_context = metadata.num_contexts > 0 and input_type != AttentionInputType.generation_only
+        has_generation = (
+            metadata.num_generations > 0 and input_type != AttentionInputType.context_only
+        )
+        column_capacity = int(block_offsets.shape[-1])
+        ctx_key: Optional[tuple] = None
+        if has_context:
+            if self.attn.is_mla_enable:
+                if k is None:
+                    return None
+                ctx_key = (int(metadata.num_contexts), tuple(q.shape), tuple(k.shape), k.dtype)
+            else:
+                ctx_key = (int(metadata.num_contexts), int(metadata.num_ctx_tokens))
+        gen_key: Optional[tuple] = None
+        if has_generation:
+            output = forward_args.output
+            if output is None:
+                return None
+            gen_key = (
+                int(metadata.num_generations),
+                q.shape[0],
+                int(metadata.tokens_per_block),
+                output.dtype,
+                forward_args.attention_mask,
+                forward_args.attention_mask_data is not None,
+                self._mla_cp_geometry(metadata) if self.attn.is_mla_enable else None,
+            )
+        return (q.device, q.dtype, column_capacity, input_type, ctx_key, gen_key)
+
     def prepare_workspace(
         self,
         q: torch.Tensor,

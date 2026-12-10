@@ -177,7 +177,6 @@ class QKNormRoPEAttention(Attention):
         mapping_with_cp: Optional[Mapping] = None,
         head_dim: Optional[int] = None,
         use_gqa_decode_fmha: bool = False,
-        cache_context_plan: bool = False,
         fp8_output_gate: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
@@ -222,7 +221,6 @@ class QKNormRoPEAttention(Attention):
             mapping_with_cp=mapping_with_cp,
             head_dim=head_dim,
             use_gqa_decode_fmha=use_gqa_decode_fmha,
-            cache_context_plan=cache_context_plan,
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
