@@ -2424,7 +2424,7 @@ def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
         setattr(layer, backend_name, backend)
     owner = _fmha_prewarm_owner([remote_layer, *local_layers], pp_size=4)
 
-    with patch.object(TrtllmGenFmha, "prewarm") as prewarm:
+    with patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm:
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_called_once_with()
@@ -2455,7 +2455,7 @@ def test_fmha_prewarm_is_noop(case: str) -> None:
         assert not hasattr(layer, "_weights_removed")
     owner = _fmha_prewarm_owner([layer], pp_size=1 if case == "no_pipeline_parallelism" else 2)
 
-    with patch.object(TrtllmGenFmha, "prewarm") as prewarm:
+    with patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm:
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
 
     prewarm.assert_not_called()
@@ -2485,8 +2485,8 @@ def test_fmha_prewarm_checks_later_layers_after_ineligible_layer() -> None:
     first.attn._fmha_manager.fmha_libs.insert(0, object.__new__(FallbackFmha))
     owner = _fmha_prewarm_owner([first, second], pp_size=4)
     with (
-        patch.object(TrtllmGenFmha, "prewarm") as prewarm,
-        patch.object(FallbackFmha, "prewarm") as fallback_prewarm,
+        patch.object(TrtllmGenFmha, "prewarm", autospec=True) as prewarm,
+        patch.object(FallbackFmha, "prewarm", autospec=True) as fallback_prewarm,
     ):
         DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
     prewarm.assert_called_once_with()

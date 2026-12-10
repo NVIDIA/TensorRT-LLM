@@ -225,7 +225,7 @@ def _cp_prep_table(
             + dd
         )
         tl.store(seg_q + pid.to(tl.int64) * HH * D + e, tl.load(src, mask=em), mask=em)
-    # segment_attention launches _seg_pdl_wait_kernel before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
+    # segment_attention launches pdl_wait_barrier before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
     # are visible before the FMHA's pre-wait reads.
 
 
@@ -344,7 +344,7 @@ def _cp_prep_draft(
         )
     tl.store(extra_o + (row.to(tl.int64) * HQL + h) * D + d, o_suf.to(extra_o.dtype.element_ty))
     tl.store(extra_lse + row.to(tl.int64) * HQL + h, lse_suf)
-    # segment_attention waits on this grid (_seg_pdl_wait_kernel) before launching the trtllm-gen FMHA.
+    # segment_attention waits on this grid (pdl_wait_barrier) before launching the trtllm-gen FMHA.
 
 
 def kv_replica_partial_merge_free(

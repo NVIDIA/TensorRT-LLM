@@ -119,7 +119,7 @@ def _seg_prep_kernel(
     g = rem % G
     src = q + (r * QL + t).to(tl.int64) * q_stride_tok + (kvh * G + g) * q_stride_head + dd
     tl.store(seg_q + pid.to(tl.int64) * HH * D + e, tl.load(src, mask=em), mask=em)
-    # segment_attention launches _seg_pdl_wait_kernel before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
+    # segment_attention launches pdl_wait_barrier before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
     # are visible before the FMHA's pre-wait reads.
 
 
@@ -305,7 +305,7 @@ def segment_attention(
 
     Runs the layer's native trtllm-gen generation (``params``, the call the segments split) on the prepared folded
     query over the segment page table. Because the PDL-launched FMHA reads the segment tables / lengths before its
-    own dependency wait, ``_seg_pdl_wait_kernel`` waits on the preceding prep grid first so those writes are visible.
+    own dependency wait, ``pdl_wait_barrier`` waits on the preceding prep grid first so those writes are visible.
     """
     num_requests, num_heads, _ = seg_q.shape
     assert counter.numel() * counter.element_size() >= 4 * num_requests * num_heads, (

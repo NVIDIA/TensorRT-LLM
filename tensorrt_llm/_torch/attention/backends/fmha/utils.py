@@ -261,9 +261,11 @@ def _pdl_wait_kernel(_anchor):
 def pdl_wait_barrier(anchor: torch.Tensor) -> None:
     """Flush preceding grid writes before a PDL-enabled trtllm-gen FMHA reads tables/lengths.
 
-    No-op when ``TRTLLM_ENABLE_PDL`` is off; otherwise launches a 1-CTA wait kernel so the
-    preceding producer grid's global-memory writes are visible before the FMHA reads metadata ahead
-    of its own ``griddepcontrol.wait``.
+    Launches a 1-CTA wait kernel on every call so the preceding producer grid's global-memory
+    writes are visible before the FMHA reads metadata ahead of its own ``griddepcontrol.wait``.
+    Always launching (and only gating ``launch_pdl`` on Python's ``get_env_enable_pdl()``) keeps
+    the barrier effective even when C++ ``getEnvEnablePDL()`` and Python's ``TRTLLM_ENABLE_PDL``
+    parsing disagree (C++ enables PDL for any value other than exact ``"0"``).
     """
-    if get_env_enable_pdl():
-        _pdl_wait_kernel[(1,)](anchor, num_warps=1, launch_pdl=True)
+    # pyrefly: ignore [unexpected-keyword]
+    _pdl_wait_kernel[(1,)](anchor, num_warps=1, launch_pdl=get_env_enable_pdl())

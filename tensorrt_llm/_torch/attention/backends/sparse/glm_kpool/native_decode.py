@@ -104,7 +104,9 @@ class GlmKpoolNativeDecode:
             query = q.clamp(min=-bound, max=bound).to(kv_rows.dtype)
         else:
             query = q
-        pdl_wait_barrier(packed)
+            # On the BF16 path compact_sparse_rows is the FMHA's direct predecessor; on FP8
+            # the clamp/cast kernels above already serialize the compacted table writes.
+            pdl_wait_barrier(packed)
         output = trtllm_gen_mla_decode(
             query=query.unsqueeze(1),
             kv_cache=kv_rows.view(-1, 1, 32, 512),

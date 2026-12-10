@@ -326,17 +326,18 @@ def minimax_m3_trtllm_gen_dense_decode(
             f"MiniMax-M3 dense decode got a {q.dtype} query for a {kv_pool.dtype} KV pool; "
             "a non-FP8 pool is read with a query of its own dtype."
         )
-    if staged_subpage_table is None or staged_subpages_per_slot != subpages_per_slot:
-        staged_subpage_table = subpage_block_table(
-            block_table, subpages_per_slot, torch.cuda.is_current_stream_capturing()
-        )
-
     from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
     from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
     from tensorrt_llm._torch.attention.backends.interface import (
         AttentionForwardArgs,
         AttentionInputType,
     )
+
+    if staged_subpage_table is None or staged_subpages_per_slot != subpages_per_slot:
+        staged_subpage_table = subpage_block_table(
+            block_table, subpages_per_slot, torch.cuda.is_current_stream_capturing()
+        )
+        pdl_wait_barrier(staged_subpage_table)
 
     # BF16/FP16 runs take the softmax scale from q_scaling; FP8 runs read the device scales.
     attn, fmha = _dense_attention(
@@ -355,7 +356,6 @@ def minimax_m3_trtllm_gen_dense_decode(
     # M3 dense layers are fully causal: a window covering both the page table
     # and the length bound never slides.
     window = max(int(staged_subpage_table.shape[-1]) * tokens_per_block, int(max_seq_len))
-    pdl_wait_barrier(staged_subpage_table)
     fmha.run_generation(
         FmhaParams(
             attn=attn,

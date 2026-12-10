@@ -128,6 +128,8 @@ def dflash_trtllm_gen_unavailability_reason() -> Optional[str]:
     required_ops = (
         "get_trtllm_gen_context_workspace_layout",
         "get_trtllm_gen_generation_workspace_layout",
+        "trtllm_gen_is_supported",
+        "trtllm_gen_run_generation",
     )
     missing_ops = [op for op in required_ops if not hasattr(thop, op)]
     if missing_ops:
@@ -180,6 +182,11 @@ def _native_batch_context_with_kv_cache(
         assert isinstance(result, torch.Tensor)
         return result
 
+    if window_left >= 0:
+        raise ValueError(
+            "Non-causal folded DFlash attention does not support sliding windows "
+            f"(got window_left={window_left})."
+        )
     num_heads, head_dim = int(query.shape[1]), int(query.shape[2])
     k_pool = kv_cache[0] if isinstance(kv_cache, tuple) else kv_cache[:, 0]  # type: ignore[index]
     num_kv_heads = int(k_pool.shape[1])
