@@ -92,7 +92,9 @@ def test_gpt_oss_hf_config_without_rope_scaling_factor() -> None:
         pretrained_config=hf_cfg,
         mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
     )
-    with patch.object(modeling_gpt_oss, "Transformer", return_value=torch.nn.Module()):
+    with patch.object(modeling_gpt_oss,
+                      "Transformer",
+                      return_value=torch.nn.Module()):
         model = GptOssForCausalLM(model_config)
     assert model.config.rope_scaling["factor"] == 32.0
     assert model.config.num_local_experts == 4
@@ -128,7 +130,9 @@ def test_gpt_oss_legacy_config_with_rope_scaling_factor() -> None:
         pretrained_config=legacy_cfg,
         mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
     )
-    with patch.object(modeling_gpt_oss, "Transformer", return_value=torch.nn.Module()):
+    with patch.object(modeling_gpt_oss,
+                      "Transformer",
+                      return_value=torch.nn.Module()):
         model = GptOssForCausalLM(model_config)
     assert model.config.num_local_experts == 8
     assert model.config.num_experts_per_tok == 2
