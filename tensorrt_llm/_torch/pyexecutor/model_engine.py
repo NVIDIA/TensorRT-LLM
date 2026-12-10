@@ -912,11 +912,15 @@ class ModelEngine:
             outputs["encoder_seq_lens"],
         )
 
+    def warmup_without_kv_cleanup(self, resource_manager: ResourceManager | None = None) -> None:
+        """Run model warmup without the full-pool KV cache scrub (for keep-cache reloads)."""
+        with self.warmup_scope():
+            self._warmup_impl(resource_manager)
+
     @warmup_with_kv_cache_cleanup
     def warmup(self, resource_manager: ResourceManager | None = None) -> None:
         """Run model warmup and record its total wall-clock duration."""
-        with self.warmup_scope():
-            self._warmup_impl(resource_manager)
+        self.warmup_without_kv_cleanup(resource_manager)
 
     def _configure_allreduce_tuning(self) -> None:
         """Configure profiling buckets from the resolved budget before runner warmup."""
