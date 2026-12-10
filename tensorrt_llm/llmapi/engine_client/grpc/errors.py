@@ -42,27 +42,37 @@ _UNBRACKETED_IPV6_ENTRY_PAT = (
     rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?(?!%){_IPV_ENTRY_END_PAT}"
 )
 _SCHEME_CHAR_CLASS = r"[^\s\"'<>()\[\]{},;]"
+_SCHEME_SUFFIX_CONT_PAT = r"[^\s\"'<>()\[\]{},;`:]*"
 _HOST_SUFFIX_GUARD = (
-    r"(?!(?<=[.-])(?:ipv4|ipv6|dns|unix-abstract|unix|vsock):\d+"
-    r"(?![0-9A-Za-z_\[%]|[-.][0-9A-Za-z_]|::|:\d|:[0-9a-fA-F]{1,4}(?![0-9A-Za-z_])|:[/\[]))"
+    r"(?!(?<=[.-])(?:ipv4|ipv6|dns|unix|vsock):\d+"
+    r"(?![0-9A-Za-z_\[%/]|[-.][0-9A-Za-z_]|::|:\d|:[0-9a-fA-F]{1,4}(?![0-9A-Za-z_])|:[/\[]))"
 )
-_IPV_ENTRY_PAT = (
+_SCHEME_SUFFIX_HOST_RE = re.compile(
+    r"[.-](?:ipv4|ipv6|dns|unix-abstract|unix|vsock)$",
+    flags=re.IGNORECASE,
+)
+_IPV4_ENTRY_PAT = r"(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"
+_IPV6_ENTRY_PAT = (
     rf"(?:\[{_IPV6_LITERAL_PAT}\](?::\d+)?"
     rf"|%5[Bb]{_IPV6_LITERAL_PAT}%5[Dd](?::\d+)?"
-    rf"|(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?::\d+)?"
     rf"|{_UNBRACKETED_IPV6_ENTRY_PAT})"
 )
-_IPV_LIST_MEMBER_PAT = (
-    rf"(?:{_IPV_ENTRY_PAT}|(?=[0-9a-fA-F]{{0,4}}:[0-9a-fA-F]{{0,4}}:){_SCHEME_CHAR_CLASS}+)"
+_IPV4_LIST_MEMBER_PAT = _IPV4_ENTRY_PAT
+_IPV6_LIST_MEMBER_PAT = (
+    rf"(?:{_IPV6_ENTRY_PAT}|{_IPV4_ENTRY_PAT}"
+    rf"|(?=[0-9a-fA-F]{{0,4}}:[0-9a-fA-F]{{0,4}}:){_SCHEME_CHAR_CLASS}+)"
 )
 _GRPC_ADDRESS_RE = re.compile(
-    rf"(?:\b{_HOST_SUFFIX_GUARD}(?:ipv4|ipv6):(?:///)?(?:{_IPV_ENTRY_PAT}(?:,{_IPV_LIST_MEMBER_PAT})*|{_SCHEME_CHAR_CLASS}+)"
+    rf"(?:\b{_HOST_SUFFIX_GUARD}ipv4:(?:///)?(?:{_IPV4_ENTRY_PAT}(?:,{_IPV4_LIST_MEMBER_PAT})*|{_SCHEME_CHAR_CLASS}+)"
+    rf"|\b{_HOST_SUFFIX_GUARD}ipv6:(?:///)?(?:{_IPV6_ENTRY_PAT}(?:,{_IPV6_LIST_MEMBER_PAT})*|{_SCHEME_CHAR_CLASS}+)"
     rf"|\b{_HOST_SUFFIX_GUARD}dns:(?:{_SCHEME_CHAR_CLASS}|\[{_IPV6_LITERAL_PAT}\])+"
     rf"|\b{_HOST_SUFFIX_GUARD}(?:unix|unix-abstract|vsock):{_SCHEME_CHAR_CLASS}+"
     rf"|(?<!\w)(?:\[\s*{_IPV6_LITERAL_PAT}\s*\]|%5[Bb]{_IPV6_LITERAL_PAT}%5[Dd]):\d+\b"
     rf"|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}:\d+\b)"
 )
-_IPV_LIST_TAIL_RE = rf"(?:,{_IPV_LIST_MEMBER_PAT})*"
+_IPV4_LIST_TAIL_RE = rf"(?:,{_IPV4_LIST_MEMBER_PAT})*"
+_IPV6_LIST_TAIL_RE = rf"(?:,{_IPV6_LIST_MEMBER_PAT})*"
+_LOGICAL_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _MAX_IPV6_SCAN_CHARS = 64
 
 # Mapping from trtllm.engine.v1 ErrorCode to native-compatible HTTPStatus.
@@ -264,7 +274,8 @@ def _redact_ipv6_variant(
     or ``addr.port`` notation (``fd00::1.50051``).
     """
     has_zone = "%" in variant
-    word_char = _is_ascii_word_char if len(variant) >= 4 else str.isalnum
+    has_hex_digit = any(ch in "0123456789abcdefABCDEF" for ch in variant)
+    word_char = _is_ascii_word_char if has_hex_digit else str.isalnum
     if has_port:
         host_part, _, port_part = variant.rpartition(":")
         if not has_zone and allow_zone_suffix:
@@ -300,7 +311,7 @@ def _redact_ipv6_variant(
                         return matched_text
                     j = end + 1
                     j_limit = min(len(text), end + _MAX_IPV6_SCAN_CHARS)
-                    while j < j_limit and (text[j].isalnum() or text[j] in "_-:."):
+                    while j < j_limit and (_is_ascii_word_char(text[j]) or text[j] in "_-:."):
                         j += 1
                     ext = text[start:j].rstrip(":.")
                     if len(ext) > end - start:
@@ -338,6 +349,23 @@ def _redact_ipv6_variant(
             while i > i_limit and (text[i - 1].isalnum() or text[i - 1] in "_-:."):
                 i -= 1
             prefix = text[i : start - 1]
+            # Preserve a longer valid IPv6 literal glued to CJK/non-ASCII text (e.g.
+            # "连接2001:db8::1失败") only when the ASCII tail after non-ASCII text has an explicit
+            # multi-group IPv6 prefix (contains ":") or is an unambiguous 4-char hex group
+            # (e.g. "连接2001:db8::1"), while keeping short CJK labels like "节点1:fd00::1" or
+            # "节点12:fd00::1" recognized as labels rather than IPv6 groups.
+            ascii_prefix = prefix
+            if prefix and not prefix.isascii():
+                last_non_ascii = max(idx for idx, ch in enumerate(prefix) if not ch.isascii())
+                tail_after_non_ascii = prefix[last_non_ascii + 1 :]
+                if ":" in tail_after_non_ascii:
+                    ascii_prefix = tail_after_non_ascii.lstrip(":")
+                elif len(tail_after_non_ascii) == 4 and all(
+                    ch in "0123456789abcdefABCDEF" for ch in tail_after_non_ascii
+                ):
+                    ascii_prefix = tail_after_non_ascii
+                else:
+                    ascii_prefix = ""
             check_body = matched_text.rpartition(":")[0] if has_port else matched_text
             if start >= 2 and text[start - 2] == ":":
                 # Two preceding colons may be part of a larger IPv6 literal (e.g. "fe80::1" for
@@ -345,28 +373,28 @@ def _redact_ipv6_variant(
                 # Reject only when a valid larger IPv6 literal includes "::".
                 if _is_valid_ipv6_literal(f"::{check_body}"):
                     return matched_text
-                if prefix and _is_valid_ipv6_literal(f"{prefix}:{check_body}"):
+                if ascii_prefix and _is_valid_ipv6_literal(f"{ascii_prefix}:{check_body}"):
                     return matched_text
-                if ":" in prefix:
-                    sep_pos = prefix.find(":")
+                if ":" in ascii_prefix:
+                    sep_pos = ascii_prefix.find(":")
                     while sep_pos != -1:
-                        suffix = prefix[sep_pos + 1 :]
+                        suffix = ascii_prefix[sep_pos + 1 :]
                         if suffix and _is_valid_ipv6_literal(f"{suffix}:{check_body}"):
                             return matched_text
-                        sep_pos = prefix.find(":", sep_pos + 1)
-            elif prefix:
+                        sep_pos = ascii_prefix.find(":", sep_pos + 1)
+            elif ascii_prefix:
                 # Inspect the full prefix first; if an outer non-IPv6 label precedes a real
                 # IPv6 prefix (e.g. "peer:2001:db8::1"), test colon-delimited suffixes of the
                 # prefix as well so "db8::1" does not corrupt "2001:db8::1".
-                if _is_valid_ipv6_literal(f"{prefix}:{check_body}"):
+                if _is_valid_ipv6_literal(f"{ascii_prefix}:{check_body}"):
                     return matched_text
-                if ":" in prefix:
-                    sep_pos = prefix.find(":")
+                if ":" in ascii_prefix:
+                    sep_pos = ascii_prefix.find(":")
                     while sep_pos != -1:
-                        suffix = prefix[sep_pos + 1 :]
+                        suffix = ascii_prefix[sep_pos + 1 :]
                         if suffix and _is_valid_ipv6_literal(f"{suffix}:{check_body}"):
                             return matched_text
-                        sep_pos = prefix.find(":", sep_pos + 1)
+                        sep_pos = ascii_prefix.find(":", sep_pos + 1)
         return "<engine>"
 
     return pattern.sub(_replace, text)
@@ -385,9 +413,9 @@ def redact_addresses(text: str, target: str = "") -> str:
       groups of 1–4 digits and a colon before the host (e.g. ``dead:fd00::1``, ``2001:db8::1``),
       or ``:`` and hex groups after it (e.g. ``fd00::1:dead``, ``fd00::1:9000``), keep the match
       only when together they form a longer valid IPv6 literal, while ``::`` or a ``%`` that does
-      not start an expected zone right after the host preserve it. Zoned ``addr%zone.port``
-      strings (e.g. ``fe80::1%eth0.50051``) are likewise preserved because a numeric dotted tail
-      cannot be distinguished from a VLAN zone such as ``eth0.100``.
+      not start an expected zone right after the host preserve it. For explicitly zoned targets,
+      zoned ``addr%zone.port`` strings (e.g. ``fe80::1%eth0.50051``) are likewise preserved
+      because a numeric dotted tail cannot be distinguished from a VLAN zone such as ``eth0.100``.
     """
     if target:
         exact_variants: list[str] = []
@@ -491,14 +519,20 @@ def redact_addresses(text: str, target: str = "") -> str:
         # like "ipv4:10.0.0.1:9000" are replaced as a single unit when target is "10.0.0.1:9000".
         if is_scheme_target:
             scheme_pat = re.escape(target)
-            if target.startswith(("ipv4:", "ipv6:")):
-                scheme_pat += _IPV_LIST_TAIL_RE + _IPV_ENTRY_END_PAT + r"(?!:\d|%|[-.][0-9A-Za-z_])"
+            if target.startswith("ipv4:"):
+                scheme_pat += _IPV4_LIST_TAIL_RE + _IPV_ENTRY_END_PAT + r"(?!:\d|[-.][0-9A-Za-z_])"
+            elif target.startswith("ipv6:"):
+                if "]" not in target and "%5d" not in target.lower() and "%" not in target:
+                    scheme_pat += rf"(?:{_IPV6_ZONE_PAT}(?::\d+)?)?"
+                scheme_pat += _IPV6_LIST_TAIL_RE + _IPV_ENTRY_END_PAT + r"(?!:\d|[-.][0-9A-Za-z_])"
+            elif target.startswith("dns:"):
+                scheme_pat += rf"(?:[^\s\"'<>()\[\]{{}},;`:]|\[{_IPV6_LITERAL_PAT}\]|:\d+)*"
             else:
-                scheme_pat += rf"{_SCHEME_CHAR_CLASS}*"
+                scheme_pat += _SCHEME_SUFFIX_CONT_PAT
             text = re.sub(scheme_pat, "<engine>", text, flags=re.IGNORECASE)
         for alt_target in sorted(set(pre_regex_exact_targets), key=len, reverse=True):
             text = re.sub(
-                rf"{re.escape(alt_target)}{_SCHEME_CHAR_CLASS}*",
+                rf"{re.escape(alt_target)}{_SCHEME_SUFFIX_CONT_PAT}",
                 "<engine>",
                 text,
                 flags=re.IGNORECASE,
@@ -510,6 +544,28 @@ def redact_addresses(text: str, target: str = "") -> str:
                 text,
                 flags=re.IGNORECASE,
             )
+        # Pre-redact configured host:port variants whose hostname ends with a gRPC scheme word
+        # (e.g. "gpu-node-ipv6:50051", "dns:///gpu-node-dns:50051", "node-unix:50051") before
+        # _GRPC_ADDRESS_RE so suffixes like ":404" or ":503" cannot cause _GRPC_ADDRESS_RE to
+        # split the hostname and leak its prefix.
+        for candidate_hp in sorted(set(exact_variants), key=len, reverse=True):
+            if candidate_hp.startswith("/") or "://" in candidate_hp:
+                continue
+            hp_host, hp_sep, hp_port = candidate_hp.rpartition(":")
+            if (
+                hp_sep
+                and hp_port.isdigit()
+                and ":" not in hp_host
+                and _SCHEME_SUFFIX_HOST_RE.search(hp_host)
+            ):
+                text = _sub_outside_placeholders(
+                    re.compile(
+                        rf"(?<![A-Za-z0-9_.-]){re.escape(candidate_hp)}(?![0-9A-Za-z_.-])",
+                        flags=re.IGNORECASE,
+                    ),
+                    "<engine>",
+                    text,
+                )
         text = _GRPC_ADDRESS_RE.sub("<engine>", text)
         if not is_bare_ipv6_target and not is_scheme_target:
             text = _sub_outside_placeholders(
@@ -712,7 +768,14 @@ def error_info_to_exception(
         if callable(has_field_fn) and has_field_fn("field")
         else None
     )
-    field_name = redact_addresses(raw_field_name, target) if raw_field_name is not None else None
+    if raw_field_name is None:
+        field_name = None
+    elif _LOGICAL_FIELD_RE.fullmatch(raw_field_name):
+        # Preserve standard dotted protobuf field paths (e.g. "sampling.top_k") even if the
+        # configured engine hostname happens to match a field segment (e.g. "dns:///sampling").
+        field_name = raw_field_name
+    else:
+        field_name = redact_addresses(raw_field_name, target)
     msg = redact_addresses(str(getattr(error_info, "message", "")), target)
     return EngineRequestError(
         code=code,

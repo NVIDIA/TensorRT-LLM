@@ -3809,6 +3809,11 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         == "<engine>:Failed"
     )
     assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed") == "<engine>:Failed"
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>: Failed"
+    )
+    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed") == "<engine>: Failed"
     assert redact_addresses("peer `ipv6:fd00::1` down", "[fd00::1]:50051") == "peer `<engine>` down"
     assert redact_addresses("peer `ipv6:fd00::1` down") == "peer `<engine>` down"
     assert (
@@ -3817,19 +3822,65 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     )
     assert redact_addresses("err ipv6:fe80::1%eth0|next") == "err <engine>|next"
     assert redact_addresses("ipv6:2001:db8::1/64") == "<engine>/64"
+    assert redact_addresses("ipv6:fd00::1!boom") == "<engine>!boom"
     assert redact_addresses("ipv6:[::1],ipv6:[::2]") == "<engine>,<engine>"
     assert redact_addresses("ipv6:[::1],retrying") == "<engine>,retrying"
     assert redact_addresses("ipv6:[::1],face:book") == "<engine>,face:book"
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,[fd00::2]%eth0", "ipv6:[fd00::1]:50051")
+        == "<engine>%eth0"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,10.0.0.2%20failed", "ipv4:10.0.0.1:50051")
+        == "<engine>%20failed"
+    )
+    assert (
+        redact_addresses("peer ipv6:fe80::1%eth0 failed", "ipv6:fe80::1") == "peer <engine> failed"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503")
+        == "<engine>,12:34:56,status=503"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503", "ipv4:10.0.0.1:50051")
+        == "<engine>,12:34:56,status=503"
+    )
+    assert (
+        redact_addresses("connect dns://10.0.0.1:53/[fd00::1] failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect dns://[fd00::1]:53/[fd00::2] failed", "dns://[fd00::1]:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect dns://10.0.0.1:53/[fd00::1]:50051 failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("dial `dns://10.0.0.1:53/svc` failed", "dns://10.0.0.1:53")
+        == "dial `<engine>` failed"
+    )
+    assert (
+        redact_addresses("dial dns://10.0.0.1:53/svc: Connection refused", "dns://10.0.0.1:53")
+        == "dial <engine>: Connection refused"
+    )
     # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted,
-    # while longer dotted IPv4-embedded IPv6 literals and CJK-adjacent "::" remain intact.
+    # while longer valid IPv6 literals (including dotted IPv4-embedded IPv6) and CJK "::" stay intact.
     assert redact_addresses("连接fd00::1失败", "[fd00::1]:50051") == "连接<engine>失败"
     assert (
         redact_addresses("fd00::1に接続できません", "[fd00::1]:50051") == "<engine>に接続できません"
     )
     assert redact_addresses("连接fe80::1%eth0失败", "[fe80::1%eth0]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接fd00::1:50051失败", "[fd00::1]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接::1失败", "[::1]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接2001:db8::1失败", "[db8::1]:50051") == "连接2001:db8::1失败"
+    assert redact_addresses("连接fe80::1:2失败", "[fe80::1]:50051") == "连接fe80::1:2失败"
+    assert redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：fd00::1:9000失败"
+    assert redact_addresses("连接：fd00::1失败", "[fd00::1]:50051") == "连接：<engine>失败"
     assert redact_addresses("节点1:fd00::1 refused", "[fd00::1]:50051") == "节点1:<engine> refused"
     assert (
-        redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：<engine>:9000失败"
+        redact_addresses("节点12:fd00::1 refused", "[fd00::1]:50051") == "节点12:<engine> refused"
     )
     assert redact_addresses("模块::函数", "[::]:50051") == "模块::函数"
     assert (
@@ -3848,7 +3899,11 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         redact_addresses("peer fe80::1:2.50051 reset", "[fe80::1]:50051")
         == "peer fe80::1:2.50051 reset"
     )
-    # Hostnames ending in -ipv6/-dns/-unix/.vsock, parenthesized unix: targets followed by
+    assert (
+        redact_addresses("peer fe80::1%eth0.50051 reset", "[fe80::1%eth0]:50051")
+        == "peer fe80::1%eth0.50051 reset"
+    )
+    # Hostnames ending in -ipv6/-dns/-unix/.vsock, parenthesized/comma unix: targets followed by
     # gRPC's ": reason", and a host named "engine" do not leak or nest "<engine>".
     assert (
         redact_addresses(
@@ -3857,16 +3912,45 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
         == "DNS resolution failed for <engine>: timeout"
     )
     assert (
+        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:404", "gpu-node-ipv6:50051")
+        == "DNS resolution failed for <engine>:404"
+    )
+    assert (
+        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:bad", "gpu-node-ipv6:50051")
+        == "DNS resolution failed for <engine>:bad"
+    )
+    assert (
         redact_addresses(
             "DNS resolution failed for gpu-node-dns:50051: timeout",
             "dns:///gpu-node-dns:50051",
         )
         == "DNS resolution failed for <engine>: timeout"
     )
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-dns:50051:503",
+            "dns:///gpu-node-dns:50051",
+        )
+        == "DNS resolution failed for <engine>:503"
+    )
+    assert (
+        redact_addresses("connect failed for node-unix:50051", "node-unix:50051")
+        == "connect failed for <engine>"
+    )
+    assert (
+        redact_addresses("connect failed for a.vsock:50051", "a.vsock:50051")
+        == "connect failed for <engine>"
+    )
     assert redact_addresses("peer-unix:/workspace/peer.sock refused") == "peer-<engine> refused"
+    assert redact_addresses("peer-unix:1234/engine.sock refused") == "peer-<engine> refused"
+    assert redact_addresses("peer-unix-abstract:12345 refused") == "peer-<engine> refused"
     assert redact_addresses("kv-vsock:3:50051 refused") == "kv-<engine> refused"
     assert (
         redact_addresses("KV peer 10.0.0.9:8001 unreachable", "engine:50051")
+        == "KV peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "dns:///engine:50051")
         == "KV peer <engine> unreachable"
     )
     assert (
@@ -3874,28 +3958,56 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
             "unix:///workspace/run/(private)/engine.sock: Connection refused",
             "unix:///workspace/run/(private)/engine.sock",
         )
-        == "<engine> Connection refused"
+        == "<engine>: Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/run/(private)/engine.sock:Connection refused",
+            "unix:///workspace/run/(private)/engine.sock",
+        )
+        == "<engine>:Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "dial `unix:///run/(private)/engine.sock` failed",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial `<engine>` failed"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/a,b/engine.sock: refused",
+            "unix:///run/a,b/engine.sock",
+        )
+        == "dial <engine>: refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/(private)/engine.sock.bak failed",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial <engine> failed"
     )
     assert (
         redact_addresses(
             "unix:/workspace/models/llama(70b)/engine.sock: No such file or directory",
             "unix:///workspace/models/llama(70b)/engine.sock",
         )
-        == "<engine> No such file or directory"
+        == "<engine>: No such file or directory"
     )
     assert (
         redact_addresses(
             "unix:///workspace/models/llama(70b)/engine.sock: No such file or directory",
             "unix:/workspace/models/llama(70b)/engine.sock",
         )
-        == "<engine> No such file or directory"
+        == "<engine>: No such file or directory"
     )
     assert (
         redact_addresses(
             "unix-abstract:trtllm-engine(0): Address already in use",
             "unix-abstract:trtllm-engine(0)",
         )
-        == "<engine> Address already in use"
+        == "<engine>: Address already in use"
     )
     # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
     assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
@@ -4016,7 +4128,7 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
             == "request unsupported on engine"
         )
 
-    # ErrorInfo.field is also redacted.
+    # ErrorInfo.field redacts embedded addresses while preserving standard dotted logical field paths.
     err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
@@ -4028,6 +4140,18 @@ def test_redact_addresses_hardening_and_error_info_field() -> None:
     assert err.field == "route[<engine>]"
     assert "10.0.0.1" not in str(err)
     assert "10.0.0.2" not in str(err)
+
+    for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
+        logical_err = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                message="invalid value from sampling",
+                field="sampling.top_k",
+            ),
+            target=logical_target,
+        )
+        assert logical_err.field == "sampling.top_k"
+        assert "<engine>" in str(logical_err)
 
 
 def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
