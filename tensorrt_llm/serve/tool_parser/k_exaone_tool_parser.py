@@ -43,6 +43,19 @@ class KExaoneToolParser(Qwen3ToolParser):
         if self.bot_token not in text:
             return super().detect_and_parse(text, tools)
 
+        # A bare JSON call (no tag) can carry the opening tag inside a string
+        # argument. Try it first so that text is not mistaken for a tagged call.
+        stripped = text.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                bare, _end = json.JSONDecoder().raw_decode(stripped)
+            except json.JSONDecodeError:
+                bare = None
+            if isinstance(bare, (dict, list)):
+                bare_calls = self.parse_base_json(bare, tools)
+                if bare_calls:
+                    return StreamingParseResult(normal_text="", calls=bare_calls)
+
         # Decode each JSON call before looking for the closing tag, so a
         # "</tool_call>" inside a string argument does not end the call.
         idx = text.find(self.bot_token)

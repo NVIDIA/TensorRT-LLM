@@ -1683,6 +1683,16 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
         assert json.loads(result.calls[0].parameters) == {"location": "Seoul"}
         assert json.loads(result.calls[1].parameters) == {"query": "AI"}
 
+    def test_bare_call_with_opening_tag_in_string_argument(self, sample_tools):
+        text = ('{"name": "search_web", "arguments": '
+                '{"query": "what does <tool_call> mean"}}')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == ["search_web"]
+        assert json.loads(result.calls[0].parameters) == {
+            "query": "what does <tool_call> mean"
+        }
+
     def test_streaming_matches_whole_text_parse(self, sample_tools):
         text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
                 '{"location": "Seoul"}}</tool_call>')
