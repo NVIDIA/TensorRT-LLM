@@ -141,11 +141,17 @@ def test_a_finalized_refit_turns_the_nonfinite_logits_check_on() -> None:
     assert extension.engine.sampler.fail_nonfinite_logits
 
 
-def test_a_failed_refit_leaves_the_nonfinite_logits_check_off() -> None:
+@pytest.mark.parametrize("failing_step", ["finalize", "recapture"])
+def test_a_failed_refit_leaves_the_nonfinite_logits_check_off(failing_step: str) -> None:
     extension, _, model_loader = _make_worker_extension()
-    model_loader.finalize_update_weights.side_effect = RuntimeError("missing weights")
+    failing = (
+        model_loader.finalize_update_weights
+        if failing_step == "finalize"
+        else extension.engine.model_engine.restore_compiled_model_after_refit
+    )
+    failing.side_effect = RuntimeError("refit failed")
 
-    with pytest.raises(RuntimeError, match="missing weights"):
+    with pytest.raises(RuntimeError, match="refit failed"):
         _refit_with_nonfinite_check_off(extension)
 
     assert not extension.engine.sampler.fail_nonfinite_logits

@@ -491,7 +491,6 @@ class WorkerExtension:
             else:
                 logger.info("Finalize update weights")
                 self.finalize_weight_update()
-                self.engine.sampler.fail_nonfinite_logits = True
                 moe_load_balancer = getattr(self.engine.model_engine, "moe_load_balancer", None)
                 if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
                     moe_load_balancer.register_weight_slots_after_to_cuda()
@@ -508,6 +507,7 @@ class WorkerExtension:
                 torch.cuda.ipc_collect()
                 torch.cuda.empty_cache()
                 self.finish_weight_update()
+                self.engine.sampler.fail_nonfinite_logits = True
 
         except Exception as e:
             self.engine.model_engine.model_loader.abort_update_weights()
