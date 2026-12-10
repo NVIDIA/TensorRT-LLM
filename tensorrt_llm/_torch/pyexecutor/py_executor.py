@@ -14506,7 +14506,6 @@ class PyExecutor:
         requests = sample_state.requests
         if not requests:
             return
-        # Per-request hot loop: bound-type attribute reads are hoisted.
         max_draft_len = self.max_draft_len
         acc_mod = spec_host.get(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR)
         if acc_mod is not None:
@@ -14516,6 +14515,7 @@ class PyExecutor:
             )
             acc_mod.fast_accumulate_spec_stats(requests, max_draft_len)
             return
+        # Per-request hot loop: bound-type attribute reads are hoisted.
         for request in requests:
             drafted_step = request.py_num_draft_tokens_verified
             if drafted_step <= 0:
@@ -15822,38 +15822,7 @@ class PyExecutor:
         check_preemption = self._has_pending_preemption()
         perf_metrics_enabled = self.perf_manager.enabled
 
-        iter_active_requests = self.active_requests
-        slow_indices: Optional[List[int]] = None
-        filt_mod = (spec_host.get(spec_host.SPEC_HOST_FILTER_RESPONSES_ENV_VAR)
-                    if (not check_preemption and not perf_metrics_enabled
-                        and type(iter_active_requests) is list
-                        and len(iter_active_requests) >= 4) else None)
-        if filt_mod is not None:
-            spec_host.log_engaged(
-                "fast_filter_in_prog_responses",
-                "PyExecutor._handle_responses",
-            )
-            fast_requests, slow_indices = (
-                filt_mod.fast_filter_in_prog_responses(
-                    iter_active_requests,
-                    LlmRequestState.GENERATION_IN_PROGRESS.value,
-                    getattr(self, "stream_interval", 1),
-                    getattr(self, "first_content_emit_iters", 1),
-                ))
-            if not fast_requests:
-                slow_indices = None
-            else:
-                for request in fast_requests:
-                    publish_execution_metadata(request)
-                if not slow_indices:
-                    new_active_requests = list(iter_active_requests)
-                    iter_active_requests = []
-                else:
-                    iter_active_requests = [
-                        iter_active_requests[idx] for idx in slow_indices
-                    ]
-
-        for request in iter_active_requests:
+        for request in self.active_requests:
             req_id = request.py_request_id
             # no responses for dummy request, and finish it
             if request.is_attention_dp_dummy:
@@ -15983,21 +15952,6 @@ class PyExecutor:
                     requests_to_terminate.append(request)
             else:
                 new_active_requests.append(request)
-
-        if slow_indices:
-            slow_pos = kept_pos = 0
-            n_slow, n_kept = len(slow_indices), len(new_active_requests)
-            merged_active = []
-            for idx, req in enumerate(self.active_requests):
-                if slow_pos < n_slow and idx == slow_indices[slow_pos]:
-                    slow_pos += 1
-                    if kept_pos < n_kept and new_active_requests[
-                            kept_pos] is req:
-                        merged_active.append(req)
-                        kept_pos += 1
-                else:
-                    merged_active.append(req)
-            new_active_requests = merged_active
 
         # A request can finish in the iteration of its first token: sample
         # it before it leaves active_requests.

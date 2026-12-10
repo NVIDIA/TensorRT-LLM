@@ -48,7 +48,11 @@ from ..pyexecutor.sampler import (
 )
 from ..pyexecutor.sampler.penalties import has_occurrence_penalty
 from ..pyexecutor.sampler.sampler_common import _request_get_sampling_params, top_p_decay_active
-from ..pyexecutor.sampler.sampler_features import max_token_room, meet_stop_token_criteria
+from ..pyexecutor.sampler.sampler_features import (
+    handle_stop_criteria,
+    max_token_room,
+    meet_stop_token_criteria,
+)
 from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits, spec_host
@@ -62,21 +66,22 @@ def _add_tokens_with_stop_words(
     request: LlmRequest,
     tokens: list[int],
     num_new_tokens: int,
-    room: int,
+    max_seq_len: int,
     beam_idx: int = DEFAULT_BEAM_IDX,
 ) -> None:
-    end_id = request.py_end_id
+    """Append sampled tokens and stop on END_ID, length, or stop words.
+
+    Args:
+        request: Request receiving the accepted tokens.
+        tokens: Accepted token IDs for this request and step.
+        num_new_tokens: Number of leading tokens in ``tokens`` to process.
+        max_seq_len: Maximum total sequence length for the engine.
+        beam_idx: Beam index to update.
+    """
     for i in range(num_new_tokens):
         new_token = tokens[i]
         request.add_new_token(new_token, beam_idx)
-        if new_token == end_id:
-            request.finish_by(_UPDATE_CONSTS[1], beam_idx)
-            break
-        if i + 1 >= room:
-            request.finish_by(_UPDATE_CONSTS[2], beam_idx)
-            break
-        if meet_stop_token_criteria(request, new_token, beam_idx):
-            request.finish_by(FinishReason.STOP_WORDS, beam_idx)
+        if handle_stop_criteria(request, new_token, max_seq_len=max_seq_len, beam_idx=beam_idx):
             break
 
 
@@ -765,7 +770,24 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             and rlen >= 0
         )
         if not valid:
-            spec_host.log_declined("fused_update", "host snapshot is not contiguous int32")
+            if not (nt.dtype is lens.dtype is drafts.dtype is torch.int32):
+                decline_reason = (
+                    f"non-int32 host snapshot ({nt.dtype}, {lens.dtype}, {drafts.dtype})"
+                )
+            elif not (nt.device == lens.device == drafts.device == _CPU_DEVICE):
+                decline_reason = (
+                    f"non-CPU host snapshot ({nt.device}, {lens.device}, {drafts.device})"
+                )
+            elif not (nt.is_contiguous() and lens.is_contiguous() and drafts.is_contiguous()):
+                decline_reason = "non-contiguous host snapshot"
+            elif type(rlen) is not int or rlen < 0:
+                decline_reason = f"invalid runtime_draft_len ({rlen!r})"
+            else:
+                decline_reason = (
+                    f"unsupported host snapshot shape ({nt_s}, {lens_s}, {dr_s}, "
+                    f"max_accepted_path_len={self.max_accepted_path_len})"
+                )
+            spec_host.log_declined("fused_update", decline_reason)
             return False
         p1 = (state.requests, nt.data_ptr(), lens.data_ptr(), drafts.data_ptr(), nt_s[1], nt_s[0])
         p2 = (dr_s[1], rlen, state.draft_lens, self.max_seq_len, self.max_accepted_path_len)
@@ -904,6 +926,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         finished_context_requests = scheduled_requests.context_requests_last_chunk
         sampling_requests = finished_context_requests + scheduled_requests.generation_requests
 
+        o_verify_lens = outputs.get("verify_lens")
+        native_uniform = outputs.get("native_uniform_verify", False)
         # Snapshot each request's draft count for THIS step before
         # _add_dummy_draft_tokens below installs placeholder drafts on
         # finished-context requests; update_requests pairs these with the
@@ -912,26 +936,17 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         # graphs before the forward, so prefer the pre-padding count the
         # drafter recorded; min() guards against a stale count when the
         # buffer was since cleared (e.g. speculation dynamically disabled).
-        o_verify_lens = outputs.get("verify_lens")
-        native_uniform = outputs.get("native_uniform_verify", False)
         scan_mod = (
             spec_host.get(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
             if type(sampling_requests) is list
             else None
         )
-        scanned = None
         if scan_mod is not None:
-            try:
-                scanned = scan_mod.scan_sample2(
-                    sampling_requests,
-                    check_verify_len=(o_verify_lens is None and native_uniform is False),
-                )
-            except AttributeError:
-                scanned = None
-            else:
-                spec_host.log_engaged("scan_sample2", "SpecSampler.sample_async")
-        if scanned is not None:
-            draft_lens, slot_ids, any_verify_len = scanned
+            draft_lens, slot_ids, any_verify_len = scan_mod.scan_sample2(
+                sampling_requests,
+                check_verify_len=(o_verify_lens is None and native_uniform is False),
+            )
+            spec_host.log_engaged("scan_sample2", "SpecSampler.sample_async")
         else:
             draft_lens = [
                 min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
