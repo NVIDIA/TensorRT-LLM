@@ -18,6 +18,12 @@
 import com.nvidia.bloom.SlurmConfig
 
 LLM_ROOT = "llm"
+// The pipeline's own checkout (the branch this Jenkinsfile was loaded from). The
+// duration generator runs from here, so it does not depend on what TARGET_BRANCH
+// holds; TARGET_BRANCH (LLM_ROOT) supplies the test lists and receives the results.
+SCM_ROOT = "scm"
+GENERATE_DURATION_CMD = "python3 ../${SCM_ROOT}/jenkins/scripts/generate_duration.py " +
+    "--test-list-dir tests/integration/test_lists/test-db"
 
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
@@ -182,6 +188,9 @@ pipeline {
                         // Initialize submodules for older arbitrary refs; this is a no-op after their removal.
                         trtllm_utils.checkoutSource(sourceRepo, params.TARGET_BRANCH, LLM_ROOT, true, false)
                     }
+                    dir(SCM_ROOT) {
+                        checkout scm
+                    }
                 }
             }
         } // stage Checkout
@@ -191,7 +200,7 @@ pipeline {
                 container('trt-llm') {
                     sh """
                         cd ${LLM_ROOT}
-                        python3 jenkins/scripts/generate_duration.py \
+                        ${GENERATE_DURATION_CMD} \
                             --days ${params.DAYS} \
                             --duration-file new_test_durations.json
                         echo "Generated file size: \$(wc -l < new_test_durations.json) lines"
@@ -235,7 +244,7 @@ pipeline {
                             def outFile = "new_test_durations_${clusterKey}.json"
                             sh """
                                 cd ${LLM_ROOT}
-                                python3 jenkins/scripts/generate_duration.py \
+                                ${GENERATE_DURATION_CMD} \
                                     --days ${params.DAYS} \
                                     --cluster ${clusterName} \
                                     --duration-file ${outFile}
